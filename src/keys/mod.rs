@@ -349,7 +349,10 @@ fn norm_hash(h: &str) -> String {
 }
 
 pub(super) fn overlaps(a: &[(u32, u32)], s: u32, e: u32) -> bool {
-    a.iter().any(|&(x, y)| x < e && s < y)
+    a.iter().any(|&(x, y)| {
+        step();
+        x < e && s < y
+    })
 }
 
 // `SHA-256("freemkv-vid-fp-v1" ‖ VID)`, the only form of a VID that may be written.

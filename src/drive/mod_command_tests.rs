@@ -2432,6 +2432,8 @@ struct DriveState {
     /// It left the bus and was opened again; the transport has not said so yet.
     returned: bool,
     reads: u32,
+    /// The last PREVENT ALLOW it carried out locked the tray.
+    locked: bool,
 }
 
 fn attention(opcode: u8, asc: u8) -> Error {
@@ -2499,6 +2501,7 @@ impl ScsiTransport for ResettableDrive {
             }
             SCSI_MODE_SELECT => drive.reports_recovered = data[FLAGS] & ERP_FLAG_PER != 0,
             crate::scsi::SCSI_READ_10 => drive.reads += 1,
+            SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL => drive.locked = cdb[4] & 1 != 0,
             _ => {}
         }
         Ok(ScsiResult {
@@ -3238,6 +3241,16 @@ fn a_disc_change_told_to_the_tray_lock_fails_the_next_read() {
     state.lock().unwrap().attentions = vec![0x28];
     d.lock_tray();
     assert_the_next_read_tells_the_change(&mut d, &state);
+}
+
+// A pending unit attention answers a command in place of its result.
+#[test]
+fn the_tray_lock_gets_past_pending_unit_attentions() {
+    let state = SharedDrive::default();
+    let mut d = session(&state, false);
+    state.lock().unwrap().attentions = vec![0x28, 0x29];
+    d.lock_tray();
+    assert!(state.lock().unwrap().locked, "the tray is not locked");
 }
 
 // Nor is the block device a way around it.

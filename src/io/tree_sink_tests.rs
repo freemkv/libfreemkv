@@ -515,3 +515,24 @@ fn a_disc_entry_named_like_the_claim_file_is_renamed() {
         .unwrap();
     assert_eq!(sub, Path::new("sub").join(".fmkv_claim.lock"));
 }
+
+#[test]
+fn a_taken_spare_name_is_reported_as_it_is_spelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = TreeSink::create(dir.path(), false)
+        .unwrap()
+        .with_case_insensitive(true)
+        .with_identity(|p| std::fs::metadata(p).map(|_| (1, 1)));
+    sink.published.lock().unwrap().insert((1, 1));
+    std::fs::create_dir(dir.path().join("Extras")).unwrap();
+    std::fs::write(dir.path().join("Extras/b.bin.partial"), b"taken").unwrap();
+    let spare = spare_partial(&dir.path().join("Extras/b.bin"));
+    let rel = spare.strip_prefix(dir.path()).unwrap();
+    let rel = rel.to_string_lossy().into_owned();
+    sink.seen.insert(rel.to_lowercase(), "/x".into());
+    let err = sink.begin(Path::new("Extras/b.bin"), 3).err();
+    assert!(
+        matches!(&err, Some(Error::DirNameCollision { host }) if *host == rel),
+        "{err:?}"
+    );
+}

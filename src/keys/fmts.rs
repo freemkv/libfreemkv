@@ -402,6 +402,8 @@ pub(crate) fn filter_addressable_segments(
     segments
         .into_iter()
         .filter(|s| {
+            #[cfg(test)]
+            extents.iter().for_each(|_| super::step());
             crate::aacs::segment::clip_byte_to_lba(extents, s.start_spn as u64 * SPN_BYTES)
                 .is_some()
         })

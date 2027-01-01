@@ -132,7 +132,7 @@ fn pieces_index_helpers_match_the_linear_forms() {
         let query = rand_ranges(&mut state, 3, 4000);
         let mut want: Vec<usize> = titles
             .iter()
-            .filter(|&&(_, s, e)| super::super::overlaps(&query, s, e))
+            .filter(|&&(_, s, e)| query.iter().any(|&(x, y)| x < e && s < y))
             .map(|&(t, _, _)| t)
             .collect();
         want.sort_unstable();
@@ -335,4 +335,16 @@ fn each_clip_starts_a_grid_of_its_own() {
         title_spans(&[(1000, 4), (2000, 8)], &[(0, 8192), (8192, 24576)]),
         [(1000, 4, 1000), (2000, 8, 2000)]
     );
+}
+
+#[test]
+fn a_range_is_looked_up_in_a_sorted_list() {
+    let list: Vec<(u32, u32)> = (0..5000).map(|i| (i * 10, i * 10 + 5)).collect();
+    let (hits, steps) = steps_in(|| {
+        (0..5000u32)
+            .filter(|&i| super::super::overlaps(&list, i * 10 + 5, i * 10 + 10))
+            .count()
+    });
+    assert_eq!(hits, 0);
+    assert!(steps > 0 && steps <= 5000 * 16, "{steps} comparisons");
 }

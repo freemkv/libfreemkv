@@ -594,3 +594,29 @@ fn an_encrypted_title_behind_a_bad_point_keeps_the_verdict() {
         ]
     ));
 }
+
+// Give `title` one clip per `(start, end)` feed span, in sectors.
+fn set_clips(title: &mut crate::disc::DiscTitle, spans: &[(u64, u64)]) {
+    title.clips = spans
+        .iter()
+        .map(|&(start, end)| crate::disc::Clip {
+            marks_on_pes_clock: true,
+            feed_span: Some((start * 2048, end * 2048)),
+            clip_id: "00001".into(),
+            in_time: 0,
+            out_time: 1,
+            duration_secs: 1.0,
+            source_packets: 0,
+        })
+        .collect();
+}
+
+// KS-1: the second clip starts a unit grid of its own, one sector into a unit of the first.
+#[test]
+fn touching_clips_are_sampled_on_their_own_grids() {
+    let mut disc = disc_with_extents(&[(1_000, 301), (1_301, 900)]);
+    set_clips(&mut disc.titles[0], &[(0, 301), (301, 1_201)]);
+    let ranges = vec![(1_000, 301, Kind::Clear), (1_301, 900, Kind::Encrypted)];
+    apply_folder_encryption_verdict(&mut Layout(ranges, 0), &mut disc, None).expect("verdict");
+    assert!(disc.encrypted);
+}

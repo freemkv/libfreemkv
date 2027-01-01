@@ -1645,3 +1645,19 @@ fn a_hanging_filesystem_sector_keeps_a_keyless_title_on_its_extents() {
         }
     }
 }
+
+// No source and no key: the refusal is certain at the first encrypted unit.
+#[test]
+fn a_disc_with_no_source_is_refused_without_probing_every_file() {
+    let files: Vec<BdFile> = (1..=20).map(|n| stream(n, 60, Some(K1))).collect();
+    let own: Vec<[usize; 1]> = (0..20).map(|i| [i]).collect();
+    let own: Vec<&[usize]> = own.iter().map(|t| &t[..]).collect();
+    for declared in [1, 2] {
+        let fx = fixture(&files, declared, &own);
+        let mut src = CountingSource::new(fx.source());
+        let log = src.log();
+        let r = resolve_from(&fx, &mut src, KeyScope::WholeDisc, &[]);
+        assert_eq!(code(r), E7032, "declared {declared}");
+        assert!(log.count() < 200, "{} reads", log.count());
+    }
+}
