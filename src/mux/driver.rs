@@ -1049,7 +1049,12 @@ fn drive_mux_with(
         };
     // The consumer has written on since the pump's last report.
     progress.last_word();
-    undelivered_streams.extend(late_lpcm.refused);
+    undelivered_streams.extend(
+        late_lpcm
+            .refused
+            .into_iter()
+            .filter(|t| carried.contains(t)),
+    );
     for &track in &late.bare {
         tracing::warn!(target: "mux", track, "a track's decoder configuration never arrived; the track cannot be decoded");
     }
@@ -1271,9 +1276,14 @@ impl WriteSink {
             true => self.output.finish(),
             false => self.output.finish_incomplete(),
         };
-        // A Stop only ends the wait on a cut-short output's flush: its bytes are written.
+        // A Stop that only ended a flush's wait left every byte written; one that refused a write
+        // did not.
         match ended.map_err(Error::from) {
-            Err(Error::Halted) if !complete => {}
+            Err(Error::Halted) if !complete => {
+                if self.flush.write_stopped() {
+                    tracing::warn!(target: "mux", "a Stop ended the output before its last writes; its index or end is missing");
+                }
+            }
             r => r?,
         }
         // Sample AFTER finish(): the mp4 sink decides its drops there.
