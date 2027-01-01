@@ -3009,8 +3009,9 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     let (mut codec_id, mut lang, mut name) = (String::new(), String::from("eng"), String::new());
     let mut bcp47: Option<String> = None;
     let mut video = VideoMeta::default();
-    // RFC 9559 5.1.4.1.29.3: Channels defaults to 1 (5.1.4.1.29.1: the rate, to 8000 Hz).
-    let (mut sr, mut ch, mut forced) = (0.0f64, 1u8, false);
+    // RFC 9559 5.1.4.1.29.3: Channels defaults to 1.
+    let mut sr: Option<f64> = None;
+    let (mut ch, mut forced) = (1u8, false);
     let mut bit_depth = 0u64;
     let mut flag_default = true; // RFC 9559: FlagDefault defaults to 1.
     let mut codec_priv: Option<Vec<u8>> = None;
@@ -3082,7 +3083,9 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
                     }
                     arem -= consumed;
                     match aid {
-                        ebml::SAMPLING_FREQUENCY => sr = read_float_bounded(r, as_)?,
+                        ebml::SAMPLING_FREQUENCY => {
+                            sr = (as_ > 0).then(|| read_float_bounded(r, as_)).transpose()?;
+                        }
                         // Clamp instead of `as u8`: a CHANNELS value that's a multiple of
                         // 256 would truncate to 0 (invalid) on a bare cast; saturate to
                         // u8::MAX so an absurd count degrades to "many", never to 0.
@@ -3138,6 +3141,9 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
     let cid = codec_id.as_str();
     let (mut pcm, mut infer) = (None, None);
     let is_pcm = cid == ebml::CODEC_PCM_BE || cid == ebml::CODEC_PCM_LE;
+    // An absent rate is 8000 Hz. Only PCM depends on it: other codecs state theirs in the
+    // bitstream, and this crate's writer leaves out a rate it does not know.
+    let sr = sr.unwrap_or(if is_pcm { 8000.0 } else { 0.0 });
     let codec = if is_pcm && bit_depth == 0 {
         infer = Some(PcmInfer {
             le: cid == ebml::CODEC_PCM_LE,
