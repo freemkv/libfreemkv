@@ -49,7 +49,7 @@ fn a_veto_does_not_outlive_its_buffer() {
             unframed: true,
         },
     );
-    let mut frame = vec![0u8; 16];
+    let mut frame = [0u8; 16];
     frame[..4].copy_from_slice(&[0xFF, 0xF1, 0x10, 0x00]);
     af.veto_end = Some(16);
     let pes = PesPacket {
@@ -61,7 +61,7 @@ fn a_veto_does_not_outlive_its_buffer() {
         discontinuity: true,
     };
     let frames = af.parse(&pes, 4, |d| {
-        (d[..2] == [0xFF, 0xF1]).then(|| Header {
+        (d[..2] == [0xFF, 0xF1]).then_some(Header {
             bytes: 16,
             skip: 0,
             samples: 1,
