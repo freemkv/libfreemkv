@@ -3888,3 +3888,44 @@ fn a_dac3_layout_without_an_lfe_is_not_named_2_1() {
         assert_eq!(info.channels, count);
     }
 }
+
+// A `FakeBigReader` file holding one AC-3 track of these tables, opened.
+fn big_ac3_reader(
+    sizes: &[u32],
+    chunks: &[u32],
+    stsc: &[(u32, u32, u32)],
+) -> Mp4Reader<FakeBigReader> {
+    let stsd = stsd_with(b"ac-3", &audio_entry(2, 0, &[]));
+    let stts = [(sizes.len() as u32, 1536)];
+    let trak = table_trak(b"soun", &stsd, sizes, chunks, stsc, &stts);
+    let mut prefix = mp4_box(b"moov", &trak);
+    prefix.extend_from_slice(&[0, 0, 0, 0]);
+    prefix.extend_from_slice(b"mdat");
+    let rd = FakeBigReader {
+        prefix,
+        pos: 0,
+        len: MAX_ALLOC_BYTES + 16_384,
+    };
+    Mp4Reader::from_reader(rd, "big".into()).unwrap()
+}
+
+// Whole in the file but over the buffer cap: lost, and said so at open.
+#[test]
+fn a_sample_over_the_buffer_cap_is_counted_at_open() {
+    let mut rd = big_ac3_reader(&[MAX_ALLOC_BYTES as u32 + 1], &[4096], &[(1, 1, 1)]);
+    assert_eq!((rd.errors(), rd.lost_bytes()), (1, MAX_ALLOC_BYTES + 1));
+    assert!(rd.read().unwrap().is_none());
+}
+
+// The sample behind an impossible size in one chunk has no offset either.
+#[test]
+fn an_impossible_size_counts_its_whole_chunk_at_open() {
+    let mut rd = big_ac3_reader(
+        &[MAX_ALLOC_BYTES as u32 + 1, 10, 10],
+        &[4096, 3000],
+        &[(1, 2, 1), (2, 1, 1)],
+    );
+    assert_eq!((rd.errors(), rd.lost_bytes()), (1, MAX_ALLOC_BYTES + 11));
+    assert_eq!(rd.read().unwrap().unwrap().data.len(), 10);
+    assert!(rd.read().unwrap().is_none());
+}

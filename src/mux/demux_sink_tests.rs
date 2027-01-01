@@ -2794,3 +2794,27 @@ fn sparse_subtitles_inside_right_marks_are_no_alarm() {
     result.expect("right marks do not fail an export");
     assert_eq!(warns, 0);
 }
+
+// The export counts a damaged video unit, and names a track of which nothing was whole.
+#[test]
+fn a_cut_video_unit_is_counted_by_the_export() {
+    let rec = vec![
+        1, 0x42, 0x00, 0x1F, 0xFF, 0xE1, 0, 2, 0x67, 0x42, 1, 0, 1, 0x68,
+    ];
+    let title = title_with(vec![video_stream(Codec::H264)], vec![Some(rec)]);
+    let export = |frames: &[&[u8]]| {
+        let flush = crate::io::FlushProgress::new(crate::halt::Liveness::new());
+        let halt = crate::halt::Halt::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = shared_sink(dir.path(), &title, &flush, &halt);
+        for data in frames {
+            sink.write(&plain_frame(data.to_vec())).unwrap();
+        }
+        let _ = sink.finish();
+        (flush.lost(), sink.undelivered_streams())
+    };
+    let whole: &[u8] = &[0, 0, 0, 2, 0x65, 0x88];
+    let part: &[u8] = &[0, 0, 0, 2, 0x41, 0x9A, 0, 0, 0, 9, 0x41];
+    assert_eq!(export(&[whole, part]), (1, vec![]));
+    assert_eq!(export(&[&[0, 0, 0, 9, 0x65]]), (1, vec![0]));
+}

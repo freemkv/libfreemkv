@@ -1474,3 +1474,27 @@ fn pictures_lost_to_a_damaged_time_are_counted_once() {
 fn pictures_lost_to_a_damaged_time_are_counted_in_a_title_of_two_clips() {
     assert_eq!(lost_by(2), 6);
 }
+
+// A damaged access unit is one loss for the run, however it is cut, and is counted once.
+#[test]
+fn damaged_video_units_are_handed_to_the_run_once() {
+    let title = make_title();
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+    let flush = crate::io::FlushProgress::default();
+    stream.set_flush(flush.clone());
+    // 1-byte NAL lengths: one whole NAL and one cut, then none whole.
+    let frames = [
+        fake_idr_pes_data(),
+        vec![5, 2, 1, 1, 2, 3, 9, 2, 1],
+        vec![9, 2, 1],
+    ];
+    for (i, data) in frames.into_iter().enumerate() {
+        let f = frame(0, i as i64 * 40_000_000, i == 0, data);
+        stream.write(&f).unwrap();
+    }
+    stream.finish().unwrap();
+    assert_eq!(flush.lost(), 2);
+    let _ = stream.finish();
+    assert_eq!(flush.lost(), 2);
+}
