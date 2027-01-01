@@ -1395,7 +1395,15 @@ impl Disc {
                 }
             } else {
                 room -= extents.len();
-                clip_extents.insert(name.to_ascii_lowercase(), (name.clone(), *size, extents));
+                // A size not read at the mount: what its extents hold, as for Blu-ray and DVD.
+                let size = match *size {
+                    0 => extents
+                        .iter()
+                        .map(|e| u64::from(e.sector_count) * 2048)
+                        .sum(),
+                    n => n,
+                };
+                clip_extents.insert(name.to_ascii_lowercase(), (name.clone(), size, extents));
             }
         }
 
