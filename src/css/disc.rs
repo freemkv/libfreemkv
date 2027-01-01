@@ -30,6 +30,9 @@ struct Group {
     suspect: bool,
     // A key scan from a pack is run only with fewer of the group's sectors than this left.
     scan_below: u64,
+    // A scan damage cut short left scrambled packs unkeyed: the next one runs only with fewer
+    // of the group's sectors than this left.
+    cut_below: u64,
 }
 
 pub(crate) struct DiscKeys {
@@ -123,6 +126,7 @@ impl DiscKeys {
                 },
                 suspect: false,
                 scan_below: u64::MAX,
+                cut_below: u64::MAX,
             };
             for entry in files {
                 if !seen.insert(entry.meta_lba) {
@@ -402,15 +406,30 @@ impl DiscKeys {
             if !refused && left >= group.scan_below {
                 return Ok(());
             }
+            if refused && left >= group.cut_below {
+                self.unopened += marks.sealed();
+                return Ok(());
+            }
             let usable = |k: &[u8; 5]| fits(k, run);
-            key = scan(&rest)?.key.filter(usable);
+            let got = scan(&rest)?;
+            let mut looked = got.looked;
+            key = got.key.filter(usable);
             if key.is_none() {
                 let before = super::extents_before(&group.spans, from, super::MAX_TRIES);
-                key = scan(&before)?.key.filter(usable);
+                let got = scan(&before)?;
+                key = got.key.filter(usable);
+                looked &= got.looked;
             }
             if key.is_none() {
-                if refused {
+                if refused && looked {
                     return Err(refuse(group));
+                }
+                let below = left.saturating_sub(u64::from(super::MAX_TRIES));
+                if refused {
+                    tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, "css: scrambled packs yield no key, but too little around them can be read to say there is none; they stay scrambled");
+                    self.unopened += marks.sealed();
+                    self.groups[i].cut_below = below;
+                    return Ok(());
                 }
                 tracing::warn!(
                     target: "freemkv::css",
@@ -419,7 +438,7 @@ impl DiscKeys {
                     "css: a pack is marked scrambled, but no key opens it and nothing shows it is; passed as it is"
                 );
                 // The next scan waits until the copy is past the sectors this one tried.
-                self.groups[i].scan_below = left.saturating_sub(u64::from(super::MAX_TRIES));
+                self.groups[i].scan_below = below;
                 return Ok(());
             }
         }

@@ -54,6 +54,7 @@ fn disc_keys(spans: &[&[(u32, u32)]]) -> DiscKeys {
                 relative: None,
                 suspect: false,
                 scan_below: u64::MAX,
+                cut_below: u64::MAX,
             })
             .collect(),
         hidden: None,
@@ -630,6 +631,7 @@ fn group(vts: u8, key: Option<[u8; 5]>) -> Group {
         relative: None,
         suspect: false,
         scan_below: u64::MAX,
+        cut_below: u64::MAX,
     }
 }
 
