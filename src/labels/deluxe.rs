@@ -52,7 +52,8 @@ fn parse_with_budget(
 
     // A jar that decodes may still give no usable label: the walk then goes on with the next one.
     let mut tried: HashSet<String> = HashSet::new();
-    // A jar could not be read: it may have held the list the labels should come from.
+    // A jar, or a class in one, could not be read: it may have held the list the labels should
+    // come from.
     let mut unread = false;
     let mut reads = super::ReadBudget::new();
     for round in 0..MAX_RATED_JARS {
@@ -81,6 +82,8 @@ fn parse_with_budget(
                     &mut budget,
                 );
                 let sweep = kept?;
+                // Also when this jar is rejected below: such a class may have held its list.
+                unread |= sweep.unusable() > 0;
                 let mut classes = Classes::Kept(&sweep);
                 if enums.is_empty() {
                     tracing::info!(
@@ -212,7 +215,9 @@ fn parse_with_budget(
         }
         if !result.labels.is_empty() {
             if unread && result.confidence > super::Confidence::Medium {
-                tracing::warn!("deluxe: a jar could not be read; labels may be incomplete");
+                tracing::warn!(
+                    "deluxe: a jar or a class in one could not be read; labels may be incomplete"
+                );
                 result.confidence = super::Confidence::Medium;
             }
             return Some(result);
