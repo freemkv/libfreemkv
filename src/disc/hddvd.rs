@@ -68,7 +68,9 @@ pub(crate) fn hddvd_content_scrambled(
         .collect();
     evos.sort_by_key(|e| std::cmp::Reverse(e.1));
     let mut read_any = false;
-    for (name, _) in evos.into_iter().take(SCRAMBLE_SAMPLE_EVOS) {
+    let mut read_largest = false;
+    let largest_first = evos.into_iter().take(SCRAMBLE_SAMPLE_EVOS);
+    for (rank, (name, _)) in largest_first.enumerate() {
         let exts = match udf_fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) {
             Ok(exts) => exts,
             Err(e) if fatal_read_of(reader, &e) => return Err(e),
@@ -94,6 +96,7 @@ pub(crate) fn hddvd_content_scrambled(
                 Err(_) => continue,
             };
             read_any = true;
+            read_largest |= rank == 0;
             let pack_scrambled = |p: &[u8; crate::consts::SECTOR_BYTES]| {
                 crate::aacs::hddvd::classify(p) == crate::aacs::hddvd::PackKind::Scrambled
             };
@@ -106,6 +109,12 @@ pub(crate) fn hddvd_content_scrambled(
                 return Ok(Some(true));
             }
         }
+    }
+    if read_any && !read_largest {
+        tracing::warn!(
+            target: "freemkv::disc",
+            "taking the EVOs as clear, but no window of the largest one could be read"
+        );
     }
     Ok(read_any.then_some(false))
 }
