@@ -169,6 +169,9 @@ pub struct ExtentWalk {
     bytes_read: u64,
     bytes_total: u64,
     loss: Arc<ReadLoss>,
+    // Each warned once per walk: a decrypt refusal, and a source cut short of a file.
+    refused: bool,
+    short_warned: bool,
     ctx: Ctx,
 }
 
@@ -204,6 +207,8 @@ impl ExtentWalk {
             bytes_read: 0,
             bytes_total,
             loss: Arc::default(),
+            refused: false,
+            short_warned: false,
             ctx: ctx.clone(),
         })
     }
@@ -261,14 +266,28 @@ impl ExtentWalk {
             }
             ReadPolicy::Recover { batch } => {
                 self.ctx.halt.check()?;
-                let sectors = whole_unit_batch(remaining.min(u32::from(batch)));
+                // Whole decrypt units per read, so the next one starts on the unit grid.
+                let cap = u32::from(batch).min(READ_BATCH_SECTORS);
+                let cap = (cap - cap % self.unit_align).max(self.unit_align);
+                let sectors = whole_unit_batch(remaining).min(cap);
                 let bytes = sectors as usize * SECTOR;
                 buf.resize(bytes, 0);
-                let lost = read_batch_narrowed(reader, lba, sectors, buf)?;
+                let mut undecryptable = false;
+                let lost = read_batch_noting(reader, lba, sectors, buf, &mut undecryptable)?;
+                if undecryptable && !self.refused {
+                    self.refused = true;
+                    tracing::warn!(target: "freemkv::decrypt", lba, count = sectors, "no held key opens part of this read; its units are tried one by one");
+                }
                 if lost > 0 {
                     self.skip(lba, lost);
+                    let end = u64::from(lba) + u64::from(sectors);
+                    let cap = reader.capacity_sectors();
+                    if cap != 0 && end > u64::from(cap) && !self.short_warned {
+                        self.short_warned = true;
+                        tracing::warn!(target: "freemkv::io", lba, capacity = cap, "the source ends before this file does; the missing part is zero-filled, not read damage");
+                    }
                 }
-                self.read_progress(bytes);
+                self.read_progress(bytes.saturating_sub(lost as usize));
                 self.advance(sectors, ext_sectors);
                 Ok(true)
             }
@@ -342,7 +361,7 @@ impl ExtentWalk {
         }
     }
 
-    // A read failure no policy may skip or retry past (`Err`): Stop, the key set's loud
+    // A read failure Live may not skip or retry past (`Err`): Stop, the key set's loud
     // stop, a wedged transport, a dead source, or an image that ends before the read.
     // `Ok` hands a soft failure back.
     fn soft(&self, lba: u32, e: Error) -> std::result::Result<Error, Error> {
@@ -440,13 +459,35 @@ impl ExtentWalk {
                     return Ok(true);
                 }
                 Err(e) => {
-                    self.soft(lba, e)?;
+                    let e = self.soft(lba, e)?;
+                    self.adaptive.streak_sectors = 0;
+                    if matches!(e, Error::DecryptFailed) && !self.refused {
+                        self.refused = true;
+                        tracing::warn!(target: "freemkv::decrypt", lba, sectors, "no held key opens part of this read; the drive read it");
+                    }
                     if (sectors as u32) > align {
-                        // Shrink and retry at the same LBA with a smaller batch.
-                        if let Some(ev) = self.adaptive.on_failure() {
+                        // Shrink until the request itself is smaller, then retry at this LBA.
+                        let mut shrunk = None;
+                        while let Some(ev) = self.adaptive.on_failure() {
+                            shrunk = Some(ev);
+                            if self.adaptive.current() < sectors {
+                                break;
+                            }
+                        }
+                        if let Some(ev) = shrunk {
                             self.ctx.emit(ev);
                         }
                         continue;
+                    }
+                    // The drive read it: a recovery read would return the same bytes.
+                    if matches!(e, Error::DecryptFailed) {
+                        if !skip_errors {
+                            return Err(e);
+                        }
+                        buf[..bytes].fill(0);
+                        self.skip(lba, bytes as u64);
+                        self.advance(sectors as u32, ext_sectors);
+                        return Ok(true);
                     }
                     // Bottomed out with no later pass to recover: one full ECC recovery
                     // read (~60 s) before skip/fail — a single bounded read, never a loop.
@@ -468,7 +509,10 @@ impl ExtentWalk {
                         Err(rec) => {
                             let rec = self.soft(lba, rec)?;
                             if !skip_errors {
-                                return Err(Self::disc_read(lba, Some(&rec)));
+                                return Err(match rec {
+                                    Error::DecryptFailed => rec,
+                                    rec => Self::disc_read(lba, Some(&rec)),
+                                });
                             }
                             // Skip the WHOLE failed unit: advancing by the full unit keeps
                             // the cursor AACS-aligned.
@@ -514,12 +558,24 @@ pub(crate) fn whole_unit_batch(remaining: u32) -> u32 {
 
 // Reads a batch (one retry); if it fails, re-reads it one AACS unit at a time, once each. A
 // media-bad unit zero-fills, unread, up to the first unit at/after its ECC block's end; past
-// MAX_FAILED_UNIT_READS the rest is zero-filled; an undecryptable unit loses only itself. Returns zero-filled bytes; Err = stop/key set.
+// MAX_FAILED_UNIT_READS the rest is zero-filled; an undecryptable unit loses only itself. Returns zero-filled bytes; Err = as `read_batch`.
 pub(crate) fn read_batch_narrowed<S: SectorSource + ?Sized>(
     dec: &mut S,
     lba: u32,
     count: u32,
     buf: &mut [u8],
+) -> Result<u64> {
+    read_batch_noting(dec, lba, count, buf, &mut false)
+}
+
+// [`read_batch_narrowed`], setting `undecryptable` when the whole batch was refused by the
+// decrypt rather than the drive.
+fn read_batch_noting<S: SectorSource + ?Sized>(
+    dec: &mut S,
+    lba: u32,
+    count: u32,
+    buf: &mut [u8],
+    undecryptable: &mut bool,
 ) -> Result<u64> {
     if count > 0 && lba.checked_add(count - 1).is_none() {
         buf.fill(0);
@@ -532,8 +588,10 @@ pub(crate) fn read_batch_narrowed<S: SectorSource + ?Sized>(
         buf.fill(0);
         return Ok(buf.len() as u64);
     }
-    if read_tries(dec, lba, count, buf, 1)? == Tried::Good {
-        return Ok(0);
+    match read_tries(dec, lba, count, buf, 1)? {
+        Tried::Good => return Ok(0),
+        Tried::Undecryptable => *undecryptable = true,
+        Tried::Media => {}
     }
     let mut lost = 0u64;
     let mut off = 0u32;
@@ -575,8 +633,8 @@ pub(crate) fn read_batch_narrowed<S: SectorSource + ?Sized>(
     Ok(lost)
 }
 
-// One batch with bounded retries; Ok(false) = hole. Short reads retry; DecryptFailed
-// holes at once (never succeeds). The only Err is `Halted` (a user Stop).
+// One batch with bounded retries; Ok(false) = hole. Short reads retry; DecryptFailed holes
+// at once (never succeeds). Err = a Stop, a key-set stop, a dead bus or a dead source.
 pub(crate) fn read_batch<S: SectorSource + ?Sized>(
     dec: &mut S,
     lba: u32,
@@ -611,16 +669,13 @@ pub(crate) fn read_tries<S: SectorSource + ?Sized>(
             Ok(_) => {}
             Err(Error::Halted) => return Err(Error::Halted),
             // The key set's loud stop (KU §2.4): never a hole, the run stops `.partial`.
-            Err(
-                e @ (Error::WholeDiscKeyMissing
-                | Error::NoDiscKey { .. }
-                | Error::CssKeyMissing
-                | Error::CssNoDiscKey),
-            ) => return Err(e),
+            Err(e) if is_key_stop(&e) => return Err(e),
             // A dead bus or gone source is not a hole: zero-filling the rest of the tree
             // would finalize every remaining file as complete (the Read stage's rule too).
             Err(e) if e.is_scsi_transport_failure() || e.is_source_terminated() => return Err(e),
             Err(Error::DecryptFailed) => return Ok(Tried::Undecryptable),
+            // The image ends before the read: a hole no retry fills.
+            Err(Error::ImageEndsBeforeRead { .. }) => return Ok(Tried::Media),
             Err(_) if last => return Ok(Tried::Media),
             Err(_) => {}
         }
