@@ -102,8 +102,9 @@ pub struct MuxOutcome {
     pub streams: usize,
     /// `title.streams` indices the output planned to carry but could not, or wrote unplayable
     /// (`PesSink::undelivered_streams`), a late LPCM track whose layout did not match its header,
-    /// a track whose decoder configuration came too late or changed mid-track. What the plan
-    /// leaves out beforehand is in [`crate::fit_report`].
+    /// a track whose decoder configuration came too late or changed mid-track,
+    /// a track its reader lists but does not read. What the plan leaves out beforehand is in
+    /// [`crate::fit_report`].
     ///
     /// Non-empty means the file does NOT match the pre-mux plan even with `completed = true`, and
     /// a caller reporting a successful export must report these too: a loss is never silent.
@@ -839,6 +840,19 @@ fn drive_mux_with(
                     .is_none_or(Option::is_none)
         })
         .collect();
+    // Carried tracks their reader never reads. The text outputs hold no frames anyway.
+    let unread: Vec<usize> = match &dest {
+        Ok(PesOutput::Chapters(_) | PesOutput::Json(_)) => Vec::new(),
+        _ => (carried.iter().copied())
+            .filter(|&i| {
+                let declared = &info.selection_evidence.declared;
+                info.streams.get(i).is_some_and(|s| {
+                    let pid = super::m2ts::stream_pid(s);
+                    declared.iter().any(|d| d.unread && d.pid == pid)
+                })
+            })
+            .collect(),
+    };
     let mut late = LateTracks {
         waiting,
         bare: Vec::new(),
@@ -1104,6 +1118,7 @@ fn drive_mux_with(
         tracing::warn!(target: "mux", track, "a track's decoder configuration never arrived; the track cannot be decoded");
     }
     undelivered_streams.extend(&late.bare);
+    undelivered_streams.extend(unread);
     undelivered_streams.extend(
         late_configs
             .lost

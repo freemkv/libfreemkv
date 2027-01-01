@@ -499,6 +499,23 @@ impl<R: Read + Seek> Mp4Reader<R> {
             // at a time.
             if table.fixed && matches!(codec, Codec::Unknown(_)) {
                 track_idx += 1;
+                if table.declared > 0 {
+                    tracing::warn!(
+                        target: "mux",
+                        track = track_idx,
+                        "mp4: a track of an unknown codec with samples of one size is not read; \
+                         it is listed without them"
+                    );
+                    title.selection_evidence.declared.push(DeclaredTrack {
+                        pid: crate::mux::m2ts::stream_pid(&stream),
+                        default: false,
+                        pixels: None,
+                        field_order: None,
+                        sample_rate_hz: None,
+                        channels: None,
+                        unread: true,
+                    });
+                }
                 title.streams.push(stream);
                 codec_privates.push(config);
                 continue;
@@ -826,6 +843,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
                         field_order: None,
                         sample_rate_hz: None,
                         channels: None,
+                        unread: false,
                     });
                 }
             }

@@ -3960,6 +3960,7 @@ fn parse_track(r: &mut impl Read, size: u64, inflate_left: &mut usize) -> io::Re
             field_order,
             sample_rate_hz,
             channels,
+            unread: false,
         },
         decode: enc.frames,
         undecodable: enc.undecodable,

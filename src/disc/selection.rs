@@ -115,6 +115,8 @@ pub(crate) struct DeclaredTrack {
     pub(crate) sample_rate_hz: Option<u32>,
     /// Channel count of an audio track whose `AudioChannels` is unknown.
     pub(crate) channels: Option<u8>,
+    /// The reader lists the track but reads none of its samples.
+    pub(crate) unread: bool,
 }
 
 #[cfg(test)]
