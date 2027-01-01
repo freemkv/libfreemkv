@@ -3495,3 +3495,32 @@ fn the_studio_search_reads_a_bounded_number_of_small_files() {
     assert_eq!(detect_studio(&mut disc, &udf), None);
     assert!(!disc.reads.contains(&(PART_START + 5000)));
 }
+
+// Four `new Sub(slot, language, null)` bindings: the constructor names `CodingType`, so it
+// does not show that the class lists subtitles.
+fn null_coding_subtitle_class() -> Vec<u8> {
+    let mut cp = Cp::new();
+    let sub = cp.class("com/bydeluxe/Sub").to_be_bytes();
+    let descriptor = "(ILcom/bydeluxe/Lang;Lorg/bluray/ti/CodingType;)V";
+    let init = cp.member(true, "com/bydeluxe/Sub", "<init>", descriptor);
+    let mut code = Vec::new();
+    for (slot, language) in (1u8..).zip(["English", "French", "Spanish", "Dutch"]) {
+        code.push(NEW);
+        code.extend(sub);
+        code.extend([DUP, BIPUSH, slot, GETSTATIC]);
+        code.extend(cp.language(language));
+        code.extend([ACONST_NULL, INVOKESPECIAL]);
+        code.extend(init);
+        code.push(POP);
+    }
+    cp.into_class("com/bydeluxe/Subs", code)
+}
+
+// With no class known to list subtitles, none is guessed beside a kept class that builds
+// enum objects of its own.
+#[test]
+fn no_subtitle_class_is_guessed_beside_an_object_builder() {
+    let (mut disc, udf) = bd_disc(&screen_jar(null_coding_subtitle_class()), &[]);
+    let r = parse(&mut disc, &udf).expect("deluxe labels");
+    assert_eq!(subtitle_numbers(&r), Vec::<u16>::new());
+}

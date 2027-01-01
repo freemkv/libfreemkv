@@ -816,3 +816,31 @@ fn a_unicode_escape_in_a_name_is_decoded() {
         assert_eq!(labels[0].name, want, "{value}");
     }
 }
+
+#[test]
+fn a_button_name_states_a_descriptive_or_score_track() {
+    for (kind, name, want) in [
+        (
+            "audio_production",
+            "Descriptive Audio",
+            LabelPurpose::Descriptive,
+        ),
+        ("audio_production", "Isolated Score", LabelPurpose::Score),
+        (
+            "audio_commentary",
+            "Isolated Score",
+            LabelPurpose::Commentary,
+        ),
+    ] {
+        let ls = format!("1,{kind},1,eng\n");
+        let mb =
+            format!("audio_1.streamNumber=1\naudio_1.name={name}\naudio_1.audioLanguage=eng\n");
+        let (mut disc, udf) = jar_disc(&[
+            ("language_streams.txt", ls.as_bytes()),
+            ("menu_base.prop", mb.as_bytes()),
+        ]);
+        let got = parse(&mut disc, &udf).expect("labels");
+        assert_eq!(got.labels.len(), 1);
+        assert_eq!(got.labels[0].purpose, want, "{kind} {name}");
+    }
+}

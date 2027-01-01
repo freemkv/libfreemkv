@@ -1029,3 +1029,31 @@ fn a_jar_costs_no_more_than_its_stated_size() {
         );
     });
 }
+
+#[test]
+fn in_place_jar_reads_are_bounded_per_scan() {
+    let body = vec![0x5A; 1 << 20];
+    let (mut disc, udf) = disc_with_jar(stored_zip_of(&[("assets/bg.png".to_string(), body)]));
+    let budget: u64 = 1 << 20;
+    with_jar_cache(|| {
+        JAR_CACHE.with(|c| {
+            c.borrow_mut().as_mut().expect("cache").reads_left = budget;
+        });
+        let mut counting = Counting(&mut disc, 0);
+        for _ in 0..4 {
+            let _: Option<()> = visit_jars_limited(&mut counting, &udf, 0, |_, jar| {
+                if let Ok(mut entry) = jar?.by_index(0) {
+                    let _ = std::io::copy(&mut entry, &mut std::io::sink());
+                }
+                None
+            });
+        }
+        assert!(read_budget_spent());
+        // The File Entry reads are not charged.
+        assert!(
+            counting.1 <= budget / 2048 + 64,
+            "read {} sectors",
+            counting.1
+        );
+    });
+}

@@ -421,27 +421,17 @@ fn feature_without_sub_attr_yields_no_subtitle_labels() {
     assert!(s.is_empty(), "no subtitle labels when sub is absent");
 }
 
-/// Spec: audio stream_number is the cell's 1-based position and never
-/// wraps; past the u16 space the parser stops emitting.
-/// Mutation: cast `i + 1` to u16 → stream numbers wrap to 0, skipping apply.
+/// Spec: audio stream_number is the cell's 1-based position.
+/// Mutation: number two cells in swapped order.
 #[test]
-fn audio_stream_number_never_wraps() {
-    // 65535 tracks is impossible on a real disc but must not panic/produce 0.
+fn audio_stream_numbers_are_consecutive() {
     // 300 slots is sufficient to exercise the number-assignment logic
     // via labels_from_feature without building the full 65535-entry CSV.
     let aud: String = (0..300).map(|_| "eng").collect::<Vec<_>>().join(",");
     let feature = format!(r#"<playlist name="Feature" aud="{}" />"#, aud);
     let labels = labels_from_feature(&feature);
-    assert_eq!(labels.len(), 300);
-    // Numbers must be strictly increasing, never 0.
-    let mut last = 0u16;
-    for l in &labels {
-        if let Some(t) = l.stream_number.checked_sub(last) {
-            assert!(t > 0, "stream_number must be strictly increasing");
-        }
-        last = l.stream_number;
-    }
-    assert_eq!(last, 300);
+    let numbers: Vec<u16> = labels.iter().map(|l| l.stream_number).collect();
+    assert_eq!(numbers, (1..=300).collect::<Vec<u16>>());
 }
 
 /// Spec: past the u16 STN space both audio and sub stop emitting; the last
@@ -743,4 +733,13 @@ fn parse_surfaces_the_feature_playlist() {
     let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
     let got = parse(&mut disc, &udf).expect("labels");
     assert_eq!(got.feature_playlist.and_then(|h| h.playlist_id), Some(800));
+}
+
+#[test]
+fn an_exact_name_tie_without_durations_goes_to_the_most_audio() {
+    let doc = r#"
+            <playlist name="Feature" id="00800" aud="eng"/>
+            <playlist name="Feature" id="00801" aud="eng,fra"/>
+        "#;
+    assert_eq!(hint_id(doc), Some(801));
 }
