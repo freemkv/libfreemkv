@@ -108,6 +108,8 @@ pub(crate) struct Decodable {
     last_decode: Option<i64>,
     /// Accumulated 33-bit wrap offset (ns).
     wrap: i64,
+    /// Pictures since the last one observed: they had no PTS.
+    unobserved: i64,
     /// Whether a random-access picture always displays after every earlier picture (HEVC
     /// IRAP, VC-1 entry point), so any backward step at one is a join.
     strict: bool,
@@ -134,6 +136,7 @@ impl Decodable {
             seg_steps: 0,
             last_decode: None,
             wrap: 0,
+            unobserved: 0,
             strict,
         }
     }
@@ -167,7 +170,9 @@ impl Decodable {
             // A 2:3 pulldown frame decodes 1.5 periods after the one before it, an I field
             // half a period after the P field it pairs with.
             let step = self.unwrap(d).saturating_sub(last);
-            return step < p * 3 / 8 || step > p * 7 / 4;
+            // Pictures without a PTS were not observed: each adds up to a pulldown frame.
+            let most = (p * 7 / 4).saturating_add((p * 3 / 2).saturating_mul(self.unobserved));
+            return step < p * 3 / 8 || step > most;
         }
         let (Some(pts), Some(high)) = (pts, self.high) else {
             return false;
@@ -182,6 +187,17 @@ impl Decodable {
             step < -window(self.frame_period().unwrap_or(FALLBACK_PERIOD_NS))
         };
         forward || back
+    }
+
+    // Whether a random-access picture is half a frame after the last picture: the I field of a
+    // P/I pair, whose step is no frame period.
+    fn is_field_step(&self, pts: Option<i64>, dts: Option<i64>) -> bool {
+        let (Some(t), Some(last), Some(p)) = (dts.or(pts), self.last_decode, self.frame_period())
+        else {
+            return false;
+        };
+        let step = self.unwrap(t).saturating_sub(last);
+        (p * 3 / 8..=p * 5 / 8).contains(&step)
     }
 
     // Move the frontier, decode clock and measured period to `pts` / `dts`; a join re-bases
@@ -203,6 +219,7 @@ impl Decodable {
                 self.seg_steps = self.seg_steps.saturating_add(1);
             }
         }
+        self.unobserved = 0;
         self.last = Some(u);
         self.last_decode = Some(decode);
         self.high = Some(match self.high {
@@ -222,11 +239,16 @@ impl Decodable {
     ) -> Option<Frame> {
         let rap = matches!(need, Need::Rap { .. });
         let joined = rap && self.joined(pts, dts);
-        // Steps are measured frame to frame: a second field is half a frame after its first.
+        let field_step = rap && !joined && self.is_field_step(pts, dts);
+        // Steps are measured frame to frame: the second field of a pair is half a frame after
+        // its first.
         if let Some(p) = pts
             && need != Need::SecondField
+            && !field_step
         {
             self.observe(p, dts, joined);
+        } else if pts.is_none() && !matches!(need, Need::Nothing | Need::SecondField) {
+            self.unobserved = self.unobserved.saturating_add(1);
         }
         if rap && (joined || self.seg_steps >= MIN_SEG_STEPS) {
             self.period = self.frame_period();
