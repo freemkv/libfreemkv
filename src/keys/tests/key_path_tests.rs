@@ -1262,3 +1262,47 @@ fn a_provisional_key_vouches_for_damage_in_its_own_batch() {
     assert_eq!(read(&mut r, &fx, 1, 5, 3).expect("damage, not E7022"), want);
     assert_eq!(r.blanked_units(), 2);
 }
+
+// ── Refusals that must stay ─────────────────────────────────────────────────
+
+#[test]
+fn a_keyless_disc_with_ciphertext_beside_damage_still_refuses() {
+    let files = [stream(1, 10, None), stream(2, 10, Some(K2))];
+    let fx = fixture(&files, 2, &[&[0, 1]]);
+    for (scope, want) in [(titles(&[0]), E7022), (KeyScope::WholeDisc, E7032)] {
+        let mut src = fx.source();
+        src.kill(fx.unit(0, 3), fx.unit(0, 3) + 1);
+        let calls = Calls::default();
+        let r = resolve_from(&fx, &mut src, scope, &[Spec::keydb(&[], &calls)]);
+        assert_eq!(code(r), want);
+    }
+}
+
+/// Base content that reads clear does not excuse a missing base key when the forensic
+/// segments are encrypted: the disc is refused before any output.
+#[test]
+fn a_clear_fmts_disc_with_encrypted_segments_and_a_bad_sector_is_still_refused() {
+    let mut fx = fmts_fixture_keyed(None, 2);
+    // The forensic clip's units outside its two segments, in the clear.
+    for u in (16..20).chain(36..60) {
+        let at = fx.unit(1, u) as usize * 2048;
+        let plain = masked(&fx.img.plain[at..at + ALIGNED_UNIT_LEN]);
+        fx.img.image[at..at + ALIGNED_UNIT_LEN].copy_from_slice(&plain);
+    }
+    let mut src = fx.source();
+    src.kill(fx.unit(0, 3), fx.unit(0, 3) + 1);
+    let calls = Calls::default();
+    let mut keydb = Spec::keydb(&[], &calls);
+    keydb.fmts = vec![F1, F2];
+    let r = resolve_from(&fx, &mut src, KeyScope::WholeDisc, &[keydb]);
+    assert_eq!(code(r), E7032);
+}
+
+#[test]
+fn a_small_encrypted_file_with_no_key_still_refuses_up_front() {
+    let files = [stream(1, 10, Some(K1)), stream(2, 6, Some(K2))];
+    let fx = fixture(&files, 2, &[&[0, 1]]);
+    let calls = Calls::default();
+    let r = resolve(&fx, titles(&[0]), &[Spec::keydb(&[K1], &calls)]);
+    assert_eq!(code(r), E7022);
+}
