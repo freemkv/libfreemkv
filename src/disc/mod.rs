@@ -76,7 +76,8 @@ pub struct Disc {
     /// spec), and [`DiscRegion::Unknown`] for Blu-ray and HD DVD, whose region check is
     /// the disc's own program code rather than a static field.
     pub region: DiscRegion,
-    /// AACS state; None without AACS, or when its unit key file could not be read
+    /// AACS state. `None` without AACS, on a DVD (CSS protects it, whatever AACS folder it
+    /// carries), or when its unit key file could not be read
     pub aacs: Option<AacsState>,
     /// CSS key state from an image scan; `None` for a clear disc and for every live scan,
     /// whose keys are cracked per title at read time
@@ -96,8 +97,9 @@ pub struct Disc {
     pub aacs_error: Option<crate::error::Error>,
     /// Why an image scan has no CSS key. [`Error::CssKeyMissing`](crate::error::Error::CssKeyMissing):
     /// scrambled sectors seen, no key found; every gate refuses the disc with `CssNoDiscKey`.
-    /// A read error: the content could not be sampled, each title's own crack decides. `None`
-    /// when no key was needed or one was recovered, and for a live scan.
+    /// A read error: too little of the content could be sampled, each title's own crack decides.
+    /// `None` when no key was needed or one was recovered, when a few packs alone are marked
+    /// scrambled (taken as damage), and for a live scan.
     pub css_error: Option<crate::error::Error>,
     /// Content format (BD transport stream vs DVD program stream)
     pub content_format: ContentFormat,
@@ -2728,7 +2730,10 @@ impl Disc {
     ) -> Result<Vec<(u32, u32)>> {
         let mut buffered = udf::BufferedSectorReader::new(reader, DEFAULT_BATCH_SECTORS_OPTICAL);
         let udf_fs = udf::read_filesystem_buffered(&mut buffered, self.capacity_sectors)?;
-        let mut ranges = udf_fs.non_stream_ranges(&mut buffered)?;
+        // A sector that hangs the drive is damage here as in the rest of a scan.
+        let mut reads = ScanReads::buffered(&mut buffered);
+        let ranges = udf_fs.non_stream_ranges(&mut reads);
+        let mut ranges = reads.verdict(ranges)?;
         for &i in titles {
             let t = self.titles.get(i).ok_or(Error::DiscTitleRange {
                 index: i,
@@ -2913,6 +2918,10 @@ impl Disc {
                     }
                     crate::css::CrackOutcome::ScrambledUncracked if few => {
                         tracing::warn!(target: "freemkv::scan", "image css: a few packs are marked scrambled and yield no key; taken as damage");
+                        // Most of the sample did not read: no verdict, as when none of it does.
+                        if scan.lost {
+                            disc.css_error = scan.read_err;
+                        }
                     }
                     crate::css::CrackOutcome::ScrambledUncracked => {
                         // Scrambled image data with no recoverable key — a hard
@@ -3186,8 +3195,8 @@ impl Disc {
     }
 
     // The size a mount needs to find a backup anchor; 0, with no READ CAPACITY, when sector 256
-    // holds the anchor. `Err` for a Stop or a dead drive. Asked once: a drive that does not
-    // tell is mounted without.
+    // holds the anchor. `Err` for a Stop, or a drive that is dead at sector 256. Asked once: a
+    // drive that does not tell its size is mounted without it, and the mount reports a dead one.
     fn anchor_capacity(drive: &mut Drive) -> Result<u32> {
         let mut sector = [0u8; SECTOR_BYTES];
         let mut reads = ScanReads::new(drive);

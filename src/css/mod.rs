@@ -333,6 +333,8 @@ pub(crate) struct Scan {
     pub(crate) packs: Vec<u8>,
     /// What the marked packs met are.
     pub(crate) marks: verify::Marks,
+    /// The first read error, when `outcome` does not hold it.
+    pub(crate) read_err: Option<crate::error::Error>,
 }
 
 impl Scan {
@@ -346,6 +348,7 @@ impl Scan {
             tried: 0,
             packs: Vec::new(),
             marks: Default::default(),
+            read_err: None,
         }
     }
 
@@ -509,7 +512,9 @@ pub(crate) fn crack_key_scan(
     let outcome = if marks.scrambled() || saw_locked {
         CrackOutcome::ScrambledUncracked
     } else if lost {
-        first_err.map_or(CrackOutcome::ScrambledUncracked, CrackOutcome::Unreadable)
+        first_err
+            .take()
+            .map_or(CrackOutcome::ScrambledUncracked, CrackOutcome::Unreadable)
     } else {
         CrackOutcome::Unencrypted
     };
@@ -521,6 +526,7 @@ pub(crate) fn crack_key_scan(
         tried,
         packs,
         marks,
+        read_err: first_err,
     }
 }
 
