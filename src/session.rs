@@ -91,8 +91,8 @@ pub struct DiscSession {
     device: String,
     spec: KeySpec,
     disc: Option<Disc>,
-    /// A sector source other than the drive, which wins over it; a live drive is
-    /// staged in place instead (see `staged`).
+    /// A sector source put in place of the drive, which it wins over. Only tests set it
+    /// (`from_parts_for_test`); a live drive is staged in place instead (see `staged`).
     reader: Option<Box<dyn SectorSource>>,
     /// The op token from [`Self::open_with`] (stop design §2.2): every CDB, the scan and
     /// the key resolution observe it. `None` for [`Self::open`].
@@ -308,6 +308,7 @@ impl DiscSession {
     ///
     /// [`Error::DeviceNotReady`] for `Unlock`/`Eject` when the drive has left the session (a
     /// live mux takes it, and dropping the mux unlocks its tray); the eject's own error.
+    /// An unlock the drive refuses is logged, not returned.
     pub fn finish(mut self, how: Finish) -> Result<()> {
         let Some(mut drive) = self.drive.take() else {
             return match how {
@@ -389,8 +390,9 @@ impl DiscSession {
     }
 
     /// Take ownership of the scanned disc out of the session, leaving `None`.
-    /// Consumers that need the owned `Disc` alongside a live `&mut Drive`
-    /// (key-resolution, per-title crack) take the disc, then borrow the drive.
+    /// A consumer that needs the owned `Disc` and the drive takes the disc first, then borrows
+    /// the source with [`Self::source_mut`], or moves the drive out with [`Self::into_drive`],
+    /// which ends the session.
     pub fn take_disc(&mut self) -> Option<Disc> {
         self.disc.take()
     }
