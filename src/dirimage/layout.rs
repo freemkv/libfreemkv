@@ -138,12 +138,20 @@ fn dir_bytes(dirs: &[DirNode], files: &[FileNode]) -> usize {
     n
 }
 
+// Sectors of every directory's entry list: the reader refuses a tree past its own limit.
+fn dir_sectors(dir: &DirNode) -> u64 {
+    let own = dir_bytes(&dir.dirs, &dir.files).div_ceil(SECTOR) as u64;
+    own + dir.dirs.iter().map(dir_sectors).sum::<u64>()
+}
+
 // Metadata is materialized up front and held for the image's life, so bound its
 // size here rather than at OOM. Count the FULL footprint — File Entries AND each
 // directory's FID-list sectors (a wide, shallow tree's dir data can dwarf them).
 fn check_footprint(tree: &DirNode) -> Result<()> {
     let meta_bytes = metadata_block_count(tree).saturating_mul(SECTOR as u64);
-    if meta_bytes > MAX_META_BYTES {
+    if meta_bytes > MAX_META_BYTES
+        || dir_sectors(tree) > u64::from(crate::udf::MAX_TOTAL_DIR_SECTORS)
+    {
         return Err(Error::DirImageTooLarge);
     }
     Ok(())
