@@ -94,6 +94,42 @@ pub(super) fn stream_codec(s: &crate::disc::Stream) -> crate::disc::Codec {
     }
 }
 
+fn au_to_pes(pid: u16, au: super::au_assembly::AssembledAu) -> PesPacket {
+    PesPacket {
+        source: au.source,
+        pid,
+        pts: au.pts,
+        dts: au.dts,
+        data: au.data,
+        discontinuity: au.discontinuity,
+    }
+}
+
+// B1: whether `frame` passes its track's gate; `anchor` marks a resync point the parser
+// does not flag as a keyframe.
+fn gate_admits(
+    gate: Option<&mut super::resync::ResyncGate>,
+    track: usize,
+    pid: u16,
+    is_video: bool,
+    anchor: bool,
+    frame: &super::codec::Frame,
+) -> bool {
+    let Some(gate) = gate else { return true };
+    let (was_armed, dropped) = (gate.is_armed(), gate.dropped_in_run());
+    let admit = gate.admit(is_video, frame.discontinuity, frame.keyframe || anchor);
+    if admit && was_armed {
+        tracing::warn!(
+            target: "mux",
+            track,
+            pid,
+            dropped,
+            "B1: resynced at keyframe after concealed gap"
+        );
+    }
+    admit
+}
+
 impl PipelinedPesStream {
     // Wire up the stream; takes ownership of DemuxThread so cleanup is bounded
     // on drop. pub(crate): external callers go through super::resolve::input /
@@ -268,26 +304,8 @@ impl PipelinedPesStream {
                         // B1: after a concealed/lost gap, drop forward to the next video
                         // keyframe so no dangling-reference frame is emitted. Read PER-FRAME
                         // (post-gap picture); audio/subtitle admit, no-gate track emits as-is.
-                        let emit = match self.resync.get_mut(track) {
-                            Some(gate) => {
-                                let was_armed = gate.is_armed();
-                                let dropped = gate.dropped_in_run();
-                                let admit =
-                                    gate.admit(is_video, frame.discontinuity, frame.keyframe);
-                                if admit && was_armed {
-                                    tracing::warn!(
-                                        target: "mux",
-                                        track,
-                                        pid,
-                                        dropped,
-                                        "B1: resynced at keyframe after concealed gap"
-                                    );
-                                }
-                                admit
-                            }
-                            None => true,
-                        };
-                        if emit {
+                        let gate = self.resync.get_mut(track);
+                        if gate_admits(gate, track, pid, is_video, false, &frame) {
                             self.pending_frames
                                 .push_back(PesFrame::from_codec_frame(track, frame));
                         }
@@ -370,14 +388,7 @@ impl PipelinedPesStream {
                 Some(asm) => asm
                     .push_owned(ps.data, pts_i64, dts_i64, src, false)
                     .into_iter()
-                    .map(|au| PesPacket {
-                        source: au.source,
-                        pid,
-                        pts: au.pts,
-                        dts: au.dts,
-                        data: au.data,
-                        discontinuity: au.discontinuity,
-                    })
+                    .map(|au| au_to_pes(pid, au))
                     .collect(),
                 None => vec![PesPacket {
                     source: src,
@@ -458,17 +469,8 @@ impl PipelinedPesStream {
                         // the parser's own buffer (MPEG-2 final GOP, DTS-HD tail).
                         let mut frames = Vec::new();
                         let tail = au_asm.get_mut(track).map(|a| a.flush()).unwrap_or_default();
-                        let mut tail: Vec<PesPacket> = tail
-                            .into_iter()
-                            .map(|au| PesPacket {
-                                source: au.source,
-                                pid: *pid,
-                                pts: au.pts,
-                                dts: au.dts,
-                                data: au.data,
-                                discontinuity: au.discontinuity,
-                            })
-                            .collect();
+                        let mut tail: Vec<PesPacket> =
+                            tail.into_iter().map(|au| au_to_pes(*pid, au)).collect();
                         if let Some(m) = field_merge.get_mut(track).and_then(Option::as_mut) {
                             tail = tail.into_iter().flat_map(|p| m.push(p)).collect();
                             tail.extend(m.flush());
@@ -478,15 +480,9 @@ impl PipelinedPesStream {
                         }
                         parser.flush_into(&mut frames);
                         for frame in frames {
-                            let emit = match resync.get_mut(track) {
-                                Some(gate) => gate.admit(
-                                    is_video.get(track).copied().unwrap_or(false),
-                                    frame.discontinuity,
-                                    frame.keyframe,
-                                ),
-                                None => true,
-                            };
-                            if emit {
+                            let gate = resync.get_mut(track);
+                            let video = is_video.get(track).copied().unwrap_or(false);
+                            if gate_admits(gate, track, *pid, video, false, &frame) {
                                 pending.push_back(PesFrame::from_codec_frame(track, frame));
                             }
                         }
