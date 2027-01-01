@@ -77,6 +77,15 @@ pub(crate) fn chapter_name(i: usize) -> String {
     (i + 1).to_string()
 }
 
+// Chapters at `times` (seconds; before the start is at it), named by their ordinal.
+pub(crate) fn numbered_chapters(times: impl Iterator<Item = f64>) -> Vec<Chapter> {
+    let chapter = |(i, time_secs): (usize, f64)| Chapter {
+        time_secs: time_secs.max(0.0),
+        name: chapter_name(i),
+    };
+    times.enumerate().map(chapter).collect()
+}
+
 /// A contiguous range of sectors on disc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Extent {
