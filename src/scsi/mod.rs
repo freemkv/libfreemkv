@@ -976,7 +976,7 @@ pub(crate) fn tur_disc_presence(mut tur: impl FnMut() -> Result<()>) -> Result<P
 const ASC_MEDIUM_MAY_HAVE_CHANGED: u8 = 0x28;
 
 // NOT READY ASC/ASCQ -> presence, derived from MMC-6 Tables F.3 / F.10.
-fn not_ready_presence(asc: u8, ascq: u8) -> DiscPresence {
+pub(crate) fn not_ready_presence(asc: u8, ascq: u8) -> DiscPresence {
     match (asc, ascq) {
         (0x3A, _) => DiscPresence::Absent,
         // Initializing cmd required, format / operation / long write in progress.
