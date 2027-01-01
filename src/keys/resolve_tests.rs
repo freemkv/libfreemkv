@@ -93,6 +93,7 @@ fn a_clip_listed_out_of_order_is_in_scope() {
             clip: vec![ext(500, 30), ext(100, 30)],
             ranges: vec![],
             unresolved: false,
+            holed: false,
         }),
         hd_extents: Vec::new(),
         segments_hidden: false,
