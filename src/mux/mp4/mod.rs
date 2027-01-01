@@ -822,26 +822,57 @@ impl VideoTiming {
     }
 }
 
+// Samples within which a damaged forward jump must come back; later it is a real gap.
+const AUDIO_JUMP_SAMPLES: usize = 64;
+
+// Times that jump ahead by more than `slack` and return within `slack` of where they left
+// were damaged: those samples are spread evenly between their good neighbours.
+fn repair_forward_jumps(at: &mut [i64], slack: i64) {
+    let Some(&first) = at.first() else {
+        return;
+    };
+    let mut good = first;
+    let mut i = 1;
+    while i < at.len() {
+        if at[i].saturating_sub(good) > slack {
+            let end = at.len().min(i + 1 + AUDIO_JUMP_SAMPLES);
+            let back = (i + 1..end).find(|&j| at[j].saturating_sub(good).saturating_abs() <= slack);
+            if let Some(back) = back {
+                let step = at[back].saturating_sub(good).max(0) / (back - i + 1) as i64;
+                for (k, t) in at[i..back].iter_mut().enumerate() {
+                    *t = good.saturating_add(step.saturating_mul(k as i64 + 1));
+                }
+                i = back;
+            }
+        }
+        good = at[i];
+        i += 1;
+    }
+}
+
 /// Per-sample audio decode durations; a backward PTS step is recovered from the samples
 /// after it. The last sample repeats the last non-zero duration.
 fn audio_sample_durations(samples: &[Sample], timescale: u32) -> Vec<u32> {
-    let ticks = |ns: i64| (ns as i128 * timescale as i128 / NS as i128) as i64;
+    let ticks =
+        |ns: i64| (ns as i128 * timescale as i128 + NS as i128 / 2).div_euclid(NS as i128) as i64;
     let mut durs = Vec::with_capacity(samples.len());
-    // Where the next sample starts in the written track.
-    let start = samples.iter().map(|s| ticks(s.pts_ns)).min().unwrap_or(0);
-    let first = samples.first().map_or(0, |s| ticks(s.pts_ns));
-    let mut placed = start;
     // Past the timeline's own 3 s discontinuity limit the overshoot is not paid back.
     let slack = i64::from(timescale).saturating_mul(3);
-    for w in samples.windows(2) {
-        let next = ticks(w[1].pts_ns);
+    let mut at: Vec<i64> = samples.iter().map(|s| ticks(s.pts_ns)).collect();
+    repair_forward_jumps(&mut at, slack);
+    // Where the next sample starts in the written track.
+    let start = at.iter().copied().min().unwrap_or(0);
+    let first = at.first().copied().unwrap_or(0);
+    let mut placed = start;
+    for w in at.windows(2) {
+        let next = w[1];
         if placed.saturating_sub(next) > slack {
             // A lone timestamp far before the first must not delay the track: plain deltas.
             if start < first {
-                durs = samples
+                durs = at
                     .windows(2)
                     .map(|w| {
-                        let step = ticks(w[1].pts_ns).saturating_sub(ticks(w[0].pts_ns));
+                        let step = w[1].saturating_sub(w[0]);
                         step.clamp(0, i64::from(u32::MAX)) as u32
                     })
                     .collect();
