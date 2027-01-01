@@ -242,19 +242,18 @@ fn session_with_drive() -> DiscSession {
     DiscSession::from_drive_for_test(Drive::from_transport_for_test(Box::new(NoopTransport)))
 }
 
-/// `stage_drive_as_reader` moves the owned `Drive` into the `reader` slot:
-/// afterward the reader is staged (`into_reader` is `Some`) and the drive
-/// slot is emptied. The cached `device_path` survives the move.
+/// `stage_drive_as_reader` stages the drive: `into_reader` hands it out, and the
+/// cached `device_path` survives that.
 #[test]
 fn stage_drive_as_reader_moves_drive_into_reader_slot() {
     let mut session = session_with_drive();
     assert_eq!(session.device_path(), "test");
     session.stage_drive_as_reader();
-    // device_path still resolves after the drive has moved out.
+    // device_path still resolves after the drive is staged.
     assert_eq!(
         session.device_path(),
         "test",
-        "device_path is cached and survives the drive move"
+        "device_path is cached and survives staging"
     );
     assert!(
         session.into_reader().is_some(),
@@ -313,9 +312,8 @@ fn stage_drive_as_reader_is_noop_without_a_drive() {
     );
 }
 
-/// A double stage is idempotent: the first moves the drive into the reader,
-/// the second is a no-op (drive slot already empty), and the single staged
-/// reader remains available.
+/// A double stage is idempotent: the first stages the drive, the second changes
+/// nothing, and the staged reader remains available.
 #[test]
 fn stage_drive_as_reader_is_idempotent() {
     let mut session = session_with_drive();

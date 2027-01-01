@@ -80,19 +80,21 @@ pub struct KeySpec {
 /// live mux) reach it via [`Self::into_drive`]; the
 /// scanned [`Disc`] comes out via [`Self::disc`] / [`Self::take_disc`].
 pub struct DiscSession {
-    /// The opened drive. `Some` from [`Self::open`] until
-    /// [`Self::stage_drive_as_reader`] (live-drive mux) or [`Self::into_drive`]
-    /// moves it out. The cached [`Self::device_path`] survives that move so the
-    /// mux driver can still name the device in an error without the drive.
+    /// The opened drive. `Some` from [`Self::open`] until [`Self::take_reader`]
+    /// (live-drive mux) or [`Self::into_drive`] moves it out. The cached
+    /// [`Self::device_path`] survives that move so the mux driver can still name
+    /// the device in an error without the drive.
     drive: Option<Drive>,
-    /// The drive's device path, cached at [`Self::open`] so it outlives a
-    /// [`Self::stage_drive_as_reader`] that moves the drive into `reader`.
+    /// The drive is staged as the mux's reader ([`Self::stage_drive_as_reader`]): it is still
+    /// held here, for [`Self::finish`], until [`Self::take_reader`] hands it out.
+    staged: bool,
+    /// The drive's device path, cached at [`Self::open`] so it outlives the
+    /// drive's move into the mux.
     device: String,
     spec: KeySpec,
     disc: Option<Disc>,
-    /// Sector source for a later file/live mux to `.take()` (steps 3–4). The
-    /// file path stages a `FileSectorSource`; the live-drive path stages the
-    /// drive itself via [`Self::stage_drive_as_reader`].
+    /// A sector source other than the drive, which wins over it; a live drive is
+    /// staged in place instead (see `staged`).
     reader: Option<Box<dyn SectorSource>>,
     /// The op token from [`Self::open_with`] (stop design §2.2): every CDB, the scan and
     /// the key resolution observe it. `None` for [`Self::open`].
@@ -170,6 +172,7 @@ impl DiscSession {
         let device = drive.device_path().to_string();
         DiscSession {
             drive: Some(drive),
+            staged: false,
             device,
             spec: KeySpec::default(),
             disc: None,
@@ -230,6 +233,7 @@ impl DiscSession {
         let device = drive.device_path().to_string();
         Ok(DiscSession {
             drive: Some(drive),
+            staged: false,
             device,
             spec,
             disc: None,
@@ -256,10 +260,12 @@ impl DiscSession {
     /// Fast disc identification — name/format only, no playlist parse. Wraps
     /// [`Disc::identify`].
     pub fn identify(&mut self) -> Result<DiscId> {
-        // Same reachability as `scan`/`resolve_key_set`: public `stage_drive_as_reader`/
-        // `into_drive` move the drive out, so this slot can legitimately be empty.
+        // Same reachability as `scan`/`acquire_keys`: after `stage_drive_as_reader` or
+        // `into_drive` there is legitimately no usable drive.
         // A library must not panic from public API, so return typed `DeviceNotReady`.
-        let drive = self.drive.as_mut().ok_or_else(|| Error::DeviceNotReady {
+        let staged = self.staged;
+        let drive = self.drive.as_mut().filter(|_| !staged);
+        let drive = drive.ok_or_else(|| Error::DeviceNotReady {
             path: self.device.clone(),
         })?;
         Disc::identify(drive)
@@ -326,8 +332,8 @@ impl DiscSession {
     ///
     /// # Errors
     ///
-    /// [`Error::DeviceNotReady`] for `Unlock`/`Eject` when the drive has left the session;
-    /// the eject's own error.
+    /// [`Error::DeviceNotReady`] for `Unlock`/`Eject` when the drive has left the session (a
+    /// live mux takes it, and dropping the mux unlocks its tray); the eject's own error.
     pub fn finish(mut self, how: Finish) -> Result<()> {
         let Some(mut drive) = self.drive.take() else {
             return match how {
@@ -416,8 +422,8 @@ impl DiscSession {
     }
 
     /// The opened drive's device path. Cached at [`Self::open`], so it remains
-    /// available after [`Self::stage_drive_as_reader`] moves the drive into the
-    /// reader slot (the mux driver names the device here without the drive).
+    /// available after a live mux has taken the drive (the mux driver names the
+    /// device here without it).
     pub fn device_path(&self) -> &str {
         &self.device
     }
@@ -438,20 +444,20 @@ impl DiscSession {
     /// [`Error::DeviceNotReady`] when the drive is no longer held — reachable through ordinary
     /// use, not just caller error.
     pub fn into_drive(self) -> Result<Drive> {
-        self.drive.ok_or_else(|| Error::DeviceNotReady {
-            path: self.device.clone(),
-        })
+        match self.drive {
+            Some(drive) if !self.staged => Ok(drive),
+            _ => Err(Error::DeviceNotReady { path: self.device }),
+        }
     }
 
-    /// Stage the owned drive as the session's boxed sector source so a live
-    /// single-pass mux can drive it through
-    /// [`Source::from_session`](crate::mux::Source::from_session). Moves the `Drive`
-    /// (itself a [`SectorSource`]) into the `reader` slot; the cached
-    /// [`Self::device_path`] keeps the device name available afterward. A no-op
-    /// if the drive was already staged or moved out.
+    /// Stage the owned drive as the session's sector source, so a live single-pass
+    /// mux can take it through
+    /// [`Source::from_session`](crate::mux::Source::from_session). The drive stays
+    /// in the session, for [`Self::finish`], until [`Self::take_reader`]. A no-op
+    /// if the drive has left the session.
     pub fn stage_drive_as_reader(&mut self) {
-        if let Some(drive) = self.drive.take() {
-            self.reader = Some(Box::new(drive));
+        if self.drive.is_some() {
+            self.staged = true;
         }
     }
 
@@ -465,10 +471,10 @@ impl DiscSession {
         }
     }
 
-    /// Consume the session, returning the sector source staged for a later mux
-    /// (steps 3–4). `None` until that path populates it.
-    pub fn into_reader(self) -> Option<Box<dyn SectorSource>> {
-        self.reader
+    /// Consume the session, returning the sector source staged for a later mux.
+    /// `None` until that path populates it.
+    pub fn into_reader(mut self) -> Option<Box<dyn SectorSource>> {
+        self.take_reader()
     }
 
     /// Take the staged sector source out of the session by mutable borrow,
@@ -476,15 +482,26 @@ impl DiscSession {
     /// [`Source::from_session`](crate::mux::Source::from_session) arm, which drives
     /// the mux from `&mut DiscSession` and so cannot consume the whole session.
     /// A second call (or a call before the reader is staged) returns `None`, and
-    /// the driver maps that to a clean error rather than a panic (see Q2 of the
-    /// boundary-audit contract).
+    /// the driver maps that to a clean error rather than a panic.
     pub fn take_reader(&mut self) -> Option<Box<dyn SectorSource>> {
-        self.reader.take()
+        if let Some(r) = self.reader.take() {
+            return Some(r);
+        }
+        if !std::mem::take(&mut self.staged) {
+            return None;
+        }
+        self.drive
+            .take()
+            .map(|d| Box::new(d) as Box<dyn SectorSource>)
     }
 
     // The staged sector source, still in place (checks that must not consume it).
     pub(crate) fn staged_reader(&self) -> Option<&dyn SectorSource> {
-        self.reader.as_deref()
+        match (&self.reader, &self.drive) {
+            (Some(r), _) => Some(r.as_ref()),
+            (None, Some(d)) if self.staged => Some(d),
+            _ => None,
+        }
     }
 
     // Test-only: build a session over an injected reader + already-scanned disc without opening
@@ -496,6 +513,7 @@ impl DiscSession {
     ) -> DiscSession {
         DiscSession {
             drive: None,
+            staged: false,
             device: "test://session".to_string(),
             spec: KeySpec::default(),
             disc,
@@ -513,6 +531,7 @@ impl DiscSession {
         let device = drive.device_path().to_string();
         DiscSession {
             drive: Some(drive),
+            staged: false,
             device,
             spec: KeySpec::default(),
             disc: None,
