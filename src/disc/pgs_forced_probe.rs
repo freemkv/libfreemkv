@@ -87,10 +87,10 @@ pub(super) fn plan_windows(sector_count: u32, share: u32) -> Vec<SampleWindow> {
     }
     let windows = (share / WINDOW_SECTORS).clamp(1, MAX_WINDOWS_PER_EXTENT);
     let len = align_down((share / windows).max(MIN_WINDOW_SECTORS));
-    if len == 0 || len >= sector_count {
+    if len >= sector_count {
         return vec![SampleWindow {
             offset: 0,
-            len: sector_count.min(len.max(crate::aacs::content::ALIGNED_UNIT_SECTORS)),
+            len: sector_count,
         }];
     }
     // The last window ENDS at the extent's end, so the plan covers the whole
@@ -175,11 +175,13 @@ pub(crate) struct CachedEvidence {
 }
 
 impl CachedEvidence {
-    // Whether this entry may stand in for re-reading the extent for a run that
-    // would otherwise cover `wanted` sectors: `non_forced` settles it outright
-    // (positive evidence); an absence claim needs coverage >= `wanted`.
+    // Whether this entry may stand in for re-reading the extent for a run that would cover
+    // `wanted` sectors: `non_forced` settles it outright, an absence claim needs at least half
+    // that coverage. So each re-read doubles it, and all of them cost two full reads at most.
     fn answers(&self, wanted: u32) -> bool {
-        self.evidence.non_forced || !self.evidence.sampled || self.covered >= wanted
+        self.evidence.non_forced
+            || !self.evidence.sampled
+            || self.covered.saturating_mul(2) >= wanted
     }
 }
 
@@ -247,8 +249,8 @@ fn plan_probe(
         fresh.clear();
         for &pid in pg_pids {
             match cache.get(&(ext.start_lba, ext.sector_count, pid)) {
-                // The entry covers at least as much of the extent as this run
-                // meant to, or settles the track outright.
+                // The entry covers at least half of what this run meant to read, or
+                // settles the track outright.
                 Some(hit) if hit.answers(wanted) => {
                     if let Some(slot) = evidence.get_mut(&pid) {
                         slot.merge(hit.evidence);
@@ -299,6 +301,23 @@ impl StopReason {
         match self {
             Self::Exhausted | Self::Budget => true,
             Self::Halted | Self::ReadFailed => false,
+        }
+    }
+}
+
+// Parse demuxed packets into display sets, each shown to its track's tracker.
+fn observe(
+    packets: Vec<crate::mux::ts::PesPacket>,
+    parsers: &mut HashMap<u16, PgsParser>,
+    trackers: &mut HashMap<u16, ForcedTracker>,
+) {
+    for pes in packets {
+        if let (Some(parser), Some(tracker)) =
+            (parsers.get_mut(&pes.pid), trackers.get_mut(&pes.pid))
+        {
+            for frame in parser.parse(&pes) {
+                tracker.observe(&frame.data);
+            }
         }
     }
 }
@@ -421,8 +440,8 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
     };
 
     if todo.is_empty() {
-        // Every extent's evidence reached a designed stop and covered at least as
-        // much as planned, so an absence claim over it is as sound as its source.
+        // Every extent's evidence reached a designed stop and covered at least half
+        // of what was planned, so an absence claim over it is as sound as its source.
         apply_verdicts(title, &verdicts(&evidence, true));
         return;
     }
@@ -517,15 +536,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                     // Less than one aligned unit came back: feed the real bytes (never
                     // lose an observation), then retry the same lba, bounded by
                     // [`STALL_RETRY_LIMIT`] since boolean evidence is monotone to repeats.
-                    for pes in demux.feed(&buf[..n.min(want)]) {
-                        if let (Some(parser), Some(tracker)) =
-                            (parsers.get_mut(&pes.pid), trackers.get_mut(&pes.pid))
-                        {
-                            for frame in parser.parse(&pes) {
-                                tracker.observe(&frame.data);
-                            }
-                        }
-                    }
+                    observe(demux.feed(&buf[..n.min(want)]), &mut parsers, &mut trackers);
                     stalled += 1;
                     if stalled > STALL_RETRY_LIMIT {
                         tracing::debug!(
@@ -541,15 +552,11 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                     continue;
                 }
                 stalled = 0;
-                for pes in demux.feed(&buf[..got as usize * SECTOR_BYTES]) {
-                    if let (Some(parser), Some(tracker)) =
-                        (parsers.get_mut(&pes.pid), trackers.get_mut(&pes.pid))
-                    {
-                        for frame in parser.parse(&pes) {
-                            tracker.observe(&frame.data);
-                        }
-                    }
-                }
+                observe(
+                    demux.feed(&buf[..got as usize * SECTOR_BYTES]),
+                    &mut parsers,
+                    &mut trackers,
+                );
                 // Saturating: a malformed extent can put the last chunk at the top of
                 // the 32-bit LBA space; `remaining` is already 0 by then, so pinning is
                 // harmless — wrapping (or a debug-build panic) is not.
@@ -569,15 +576,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
             // Drain the window's tail: the demuxer holds the last PES open until the
             // next PUSI, which a sampled read may put in another window (or nowhere),
             // so without this every window loses its last display set.
-            for pes in demux.flush() {
-                if let (Some(parser), Some(tracker)) =
-                    (parsers.get_mut(&pes.pid), trackers.get_mut(&pes.pid))
-                {
-                    for frame in parser.parse(&pes) {
-                        tracker.observe(&frame.data);
-                    }
-                }
-            }
+            observe(demux.flush(), &mut parsers, &mut trackers);
             // ...then any display set the PARSER still holds pending.
             for (pid, parser) in parsers.iter_mut() {
                 if let Some(tracker) = trackers.get_mut(pid) {

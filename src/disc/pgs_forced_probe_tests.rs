@@ -1528,9 +1528,9 @@ fn cached_evidence_answers_only_what_its_coverage_supports() {
         },
         covered: 1_000,
     };
-    assert!(absence.answers(1_000), "as much coverage as asked for");
+    assert!(absence.answers(2_000), "half of what is asked for");
     assert!(
-        !absence.answers(1_001),
+        !absence.answers(2_001),
         "an absence claim must not answer for sectors nobody read"
     );
     let positive = CachedEvidence {
