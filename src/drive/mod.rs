@@ -134,17 +134,15 @@ pub struct Drive {
     /// UDF/nav sectors and CPI=0 units are left untouched. `None` = de-bus every read
     /// sector (a content-only reader). Ignored entirely under `BusStage::Passthrough`.
     bus_gate: Option<crate::sector::bus_removal::BusGate>,
-    /// Linux only: raw fd for the corresponding block device (`/dev/sr*`)
-    /// used as a recovery fallback when SCSI READ via `/dev/sg*` returns
-    /// an error. The kernel `sr_mod` driver auto-retries failed reads
-    /// (~5× per command) — historically the reason `dd if=/dev/sr0`
-    /// recovers ~50% of bad sectors that single-shot `SG_IO` READ
-    /// misses on the same drive. `None` when the block device couldn't
-    /// be resolved or opened (no fallback in that case; SCSI read
-    /// errors propagate as before).
+    /// Linux only: handle on the drive's block device (`/dev/sr*`), a second try for sectors
+    /// that SCSI READ could not get, through `sr_mod`: it has recovered about half of the bad
+    /// sectors one `SG_IO` READ missed. `None` while it cannot be opened; then the READ's error
+    /// is the answer.
     #[cfg(target_os = "linux")]
     block_dev_fd: Option<std::os::unix::io::RawFd>,
-    /// Linux only: `block_dev_fd` was for a node the drive has since left.
+    /// Linux only: open the block node (again) at the next recovery read: `block_dev_fd` is
+    /// `None`, or from before the disc was known to be ready, or its size did not reach the
+    /// sector.
     #[cfg(target_os = "linux")]
     block_dev_stale: bool,
     /// Linux only: where the transport says the drive is now.
@@ -774,14 +772,34 @@ impl Drive {
         r
     }
 
-    // The node the drive is on, with a handle on it for the block fallback where one can be had.
+    // The node the drive is on. Its handle is opened again at the first recovery read: by then the
+    // kernel can learn the disc's size, and a first open that failed gets another try.
     #[cfg(target_os = "linux")]
     fn use_block_node(&mut self, node: crate::scsi::linux::CurrentNode) {
         self.block_dev_fd = open_block_device_for_sg(&node.path());
         self.block_node = Some(node);
+        self.block_dev_stale = true;
     }
 
-    // Close the block fd; `read_one` opens the drive's new node when it next needs one.
+    // The handle for the block fallback, opened anew while it is stale.
+    #[cfg(target_os = "linux")]
+    fn block_fd(&mut self) -> Result<Option<std::os::unix::io::RawFd>> {
+        // A Stop that landed since exec's check opens nothing.
+        self.check_token()?;
+        if self.block_dev_stale {
+            let node = self.block_node.as_ref();
+            if let Some(fd) = node.and_then(|n| open_block_device_for_sg(&n.path())) {
+                // The old one last: the kernel unlocks the tray when no handle is left.
+                if let Some(old) = self.block_dev_fd.replace(fd) {
+                    crate::scsi::linux::close_block_fd(old);
+                }
+                self.block_dev_stale = false;
+            }
+        }
+        Ok(self.block_dev_fd)
+    }
+
+    // Close the block fd; `block_fd` opens the drive's new node when it is next needed.
     #[cfg(target_os = "linux")]
     fn drop_block_fd(&mut self) {
         if let Some(fd) = self.block_dev_fd.take() {
@@ -1737,20 +1755,16 @@ impl Drive {
                     return Err(e);
                 }
 
-                // /dev/sr0 pread fallback: sr_mod auto-retries reads (~5x), which recovers ~50%
-                // of the bad sectors one SG_IO READ misses (BU40N, UHD disc, 2026-05-08). Not
-                // after the report of a reset, which `exec` made the answer.
-                #[cfg(target_os = "linux")]
-                if recovery && self.block_dev_stale {
-                    let node = self.block_node.as_ref();
-                    self.block_dev_fd = node.and_then(|n| open_block_device_for_sg(&n.path()));
-                    self.block_dev_stale = self.block_dev_fd.is_none();
-                }
+                // /dev/srN pread fallback, through sr_mod: it has recovered about half of the bad
+                // sectors one SG_IO READ missed (BU40N, UHD disc, 2026-05-08). Not after the report
+                // of a reset or a changed disc, nor while the drive is not ready: that stands.
                 #[cfg(target_os = "linux")]
                 if recovery
                     && !(self.counts_on_setup() && crate::scsi::reports_reset(&e))
-                    && let Some(fd) = self.block_dev_fd
+                    && !crate::scsi::reports_medium_change(&e)
+                    && !is_loading(&e)
                     && buf.len() >= count as usize * 2048
+                    && let Some(fd) = self.block_fd()?
                 {
                     let len = count as usize * 2048;
                     let offset = lba as i64 * 2048;
@@ -1768,6 +1782,10 @@ impl Drive {
                             "Drive::read recovered via /dev/sr0 pread fallback"
                         );
                         return Ok(len);
+                    }
+                    // Past the size the kernel has, which can be from before the disc was ready.
+                    if n == 0 {
+                        self.block_dev_stale = true;
                     }
                     tracing::debug!(
                         target: "freemkv::drive",
@@ -2051,12 +2069,39 @@ fn block_node_for(opened: &Path, sys: &Path) -> Option<std::path::PathBuf> {
     Some(Path::new("/dev").join(block))
 }
 
+// Not ready, so no sector failed: the kernel would wait for the disc and take the report of a
+// changed one. 04/3E is what a drive in its fast-fail state says of a bad sector.
+#[cfg(target_os = "linux")]
+fn is_loading(e: &Error) -> bool {
+    e.scsi_sense()
+        .is_some_and(|s| s.is_not_ready() && (s.asc, s.ascq) != (0x04, 0x3E))
+}
+
+// Each last close of a node makes the kernel send ALLOW to its drive, which can undo a tray lock
+// another program set: another drive's node is not opened at all, and is told of once.
+#[cfg(target_os = "linux")]
+fn warn_other_drive(sg_path: &Path, block_path: &str) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            target: "freemkv::drive",
+            sg = %sg_path.display(),
+            block_path,
+            "the block node by that name is another drive's; no block fallback"
+        );
+    });
+}
+
 // Open the block device of the drive at `sg_path` (its sg or sr node) for read, no O_DIRECT.
 // None on any error ("no fallback available").
 #[cfg(target_os = "linux")]
 fn open_block_device_for_sg(sg_path: &Path) -> Option<std::os::unix::io::RawFd> {
     let block_node = block_node_for(sg_path, Path::new("/sys"))?;
     let block_path = block_node.to_str()?;
+    if !crate::scsi::linux::names_same_drive(sg_path, &block_node) {
+        warn_other_drive(sg_path, block_path);
+        return None;
+    }
 
     let fd = crate::scsi::linux::open_block_ro(block_path);
     if fd < 0 {
@@ -2065,17 +2110,13 @@ fn open_block_device_for_sg(sg_path: &Path) -> Option<std::os::unix::io::RawFd> 
             sg = %sg_path.display(),
             block_path,
             errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
-            "Failed to open block device for fallback; sr0 fallback disabled"
+            "Failed to open block device for fallback; the next recovery read tries again"
         );
         None
     } else if !crate::scsi::linux::is_same_drive(sg_path, fd) {
+        // The name went to another drive between the look and the open.
         crate::scsi::linux::close_block_fd(fd);
-        tracing::warn!(
-            target: "freemkv::drive",
-            sg = %sg_path.display(),
-            block_path,
-            "the block node by that name is another drive's; no block fallback"
-        );
+        warn_other_drive(sg_path, block_path);
         None
     } else {
         tracing::info!(

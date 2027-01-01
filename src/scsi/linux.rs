@@ -1262,7 +1262,9 @@ pub(super) fn disc_presence(path: &Path) -> Result<super::PresenceProbe> {
     r
 }
 
-/// Open a block device read-only (no O_DIRECT). Negative on failure.
+/// Open a block device read-only (no O_DIRECT). Negative on failure. O_NONBLOCK: a blocking open
+/// of an optical drive closes an open tray, fails while no disc is ready, and then unlocks the
+/// tray. Reads on the handle block as usual.
 pub(crate) fn open_block_ro(path: &str) -> i32 {
     let mut bytes = path.as_bytes().to_vec();
     bytes.push(0);
@@ -1270,7 +1272,7 @@ pub(crate) fn open_block_ro(path: &str) -> i32 {
     unsafe {
         libc::open(
             bytes.as_ptr() as *const libc::c_char,
-            libc::O_RDONLY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     }
 }
@@ -1284,6 +1286,14 @@ pub(crate) fn is_same_drive(opened: &Path, fd: i32) -> bool {
     }
 }
 
+/// [`is_same_drive`] of two nodes, asked before either is opened.
+pub(crate) fn names_same_drive(a: &Path, b: &Path) -> bool {
+    match (device_at(a), device_at(b)) {
+        (Some(a), Some(b)) => same_drive(a, b, Path::new(SYSFS)),
+        _ => true,
+    }
+}
+
 fn same_drive(a: DeviceNo, b: DeviceNo, sys: &Path) -> bool {
     let drive = |n: DeviceNo| std::fs::canonicalize(sysfs_node(n, sys)?.join("device")).ok();
     match (drive(a), drive(b)) {
@@ -1292,10 +1302,21 @@ fn same_drive(a: DeviceNo, b: DeviceNo, sys: &Path) -> bool {
     }
 }
 
-/// Close a block fd opened by [`open_block_ro`]; the caller must not reuse it.
+/// Close a block fd opened by [`open_block_ro`]; the caller must not reuse it. The last close of
+/// a node makes the kernel unlock the tray, which a wedged drive can hold up for a long time, so
+/// the wait is bounded.
 pub(crate) fn close_block_fd(fd: i32) {
-    // SAFETY: the caller owns fd and passes it here exactly once.
-    unsafe { libc::close(fd) };
+    let close = move || {
+        // SAFETY: the caller owns fd and passes it here exactly once.
+        unsafe { libc::close(fd) };
+    };
+    match run_bounded(DROP_UNLOCK_WAIT, close, || {}) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(target: "freemkv::scsi", phase = "block_close", "the drive holds up the close of its block device; going on without waiting");
+        }
+        Err(_) => close(),
+    }
 }
 
 // The range widened to whole pages, as (offset, length): posix_fadvise(2) ignores a request to
