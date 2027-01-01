@@ -1393,7 +1393,7 @@ pub fn locate_ranges(raw: &[(u64, u64)], title: &DiscTitle) -> crate::progress::
     } else {
         sized.iter().fold(0u64, |sum, r| sum.saturating_add(r.0))
     };
-    sized.sort_by(|a, b| (b.0, b.2).cmp(&(a.0, a.2)));
+    sized.sort_by_key(|r| std::cmp::Reverse((r.0, r.2)));
     let largest_gap_ms = sized.first().map_or(0.0, |r| ms(r.0));
     let truncated = sized.len().saturating_sub(MAX_LOCATED) as u32;
     sized.truncate(MAX_LOCATED);

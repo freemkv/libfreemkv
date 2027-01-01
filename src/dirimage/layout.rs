@@ -418,8 +418,10 @@ fn part_start(part: &FileNode) -> Option<u32> {
         .read_to_end(&mut head)
         .ok()?;
     let i = head
-        .chunks_exact(SECTOR)
-        .position(crate::disc::is_nav_pack)?;
+        .as_chunks::<SECTOR>()
+        .0
+        .iter()
+        .position(|s| crate::disc::is_nav_pack(s))?;
     be_u32(&head[i * SECTOR..], 0x40B)?.checked_sub(i as u32)
 }
 
