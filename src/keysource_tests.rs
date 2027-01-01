@@ -21,7 +21,7 @@ fn encrypted_units_outside(
     skip: &[(u32, u32)],
 ) -> Vec<Vec<u8>> {
     let flagged = |u: &[u8]| crate::aacs::content::aacs_unit_encrypted(u, format);
-    encrypted_units_until(reader, extents, format, n, skip, None, &flagged)
+    encrypted_units_until(reader, &[extents], format, n, skip, None, &flagged)
 }
 
 fn units(n: usize) -> Vec<Vec<u8>> {
@@ -946,7 +946,7 @@ fn a_clear_title_is_sampled_thinly() {
     let extents: Vec<_> = (0..200).map(|i| bd_extent(i * 2000, 400)).collect();
     let format = crate::disc::ContentFormat::BdTs;
     let none = |_: &[u8]| false;
-    let out = encrypted_units_until(&mut src, &extents, format, 8, &[], None, &none);
+    let out = encrypted_units_until(&mut src, &[&extents], format, 8, &[], None, &none);
     assert!(out.is_empty());
     assert!(src.reads.len() <= 256, "{} reads", src.reads.len());
 }

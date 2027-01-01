@@ -129,6 +129,8 @@ pub(crate) struct AacsEvidence {
 pub(crate) struct MainTitle {
     pub(crate) extents: Vec<Extent>,
     pub(crate) format: ContentFormat,
+    // Where its clips start (`clip_starts`).
+    pub(crate) starts: Vec<u64>,
 }
 
 /// What a source can tell key acquisition (design §2.6), scoped to what the rip decrypts:
@@ -205,6 +207,7 @@ impl KeyEvidence {
             main: disc.main_title().map(|t| MainTitle {
                 extents: t.extents.clone(),
                 format: t.content_format,
+                starts: clip_starts(&t.clips),
             }),
             container: disc.content_format,
             fmts: None,
@@ -348,6 +351,35 @@ pub(crate) fn pieces(
     pieces_of(&disc.titles, files, sel, whole, halt)
 }
 
+// The feed sectors the clips start at, ascending: each has a unit grid of its own (KS-1).
+pub(crate) fn clip_starts(clips: &[crate::disc::Clip]) -> Vec<u64> {
+    let mut starts: Vec<u64> = clips
+        .iter()
+        .filter_map(|c| c.feed_span)
+        .map(|s| s.0 / SECTOR_BYTES as u64)
+        .collect();
+    starts.sort_unstable();
+    starts
+}
+
+// `extents` cut where a clip of `starts` begins: one slice per clip, one in all when none is
+// known.
+pub(crate) fn by_clip<'e>(extents: &'e [Extent], starts: &[u64]) -> Vec<&'e [Extent]> {
+    let mut out = Vec::new();
+    let (mut from, mut fed) = (0usize, 0u64);
+    for (i, e) in extents.iter().enumerate() {
+        if i > from && starts.binary_search(&fed).is_ok() {
+            out.push(&extents[from..i]);
+            from = i;
+        }
+        fed += u64::from(e.sector_count);
+    }
+    if from < extents.len() {
+        out.push(&extents[from..]);
+    }
+    out
+}
+
 // Title links all pieces may hold in all (32 MiB). Past it a piece keeps only its largest title:
 // it lends samples to fewer pieces, nothing else.
 const MAX_TITLE_LINKS: usize = 1 << 22;
@@ -366,13 +398,7 @@ pub(crate) fn pieces_of(
     let mut anchors: Vec<u64> = Vec::new();
     for &t in sel {
         // Each clip starts a grid of its own (KS-1).
-        let mut starts: Vec<u64> = titles[t]
-            .clips
-            .iter()
-            .filter_map(|c| c.feed_span)
-            .map(|s| s.0 / SECTOR_BYTES as u64)
-            .collect();
-        starts.sort_unstable();
+        let starts = clip_starts(&titles[t].clips);
         let (mut off, mut fed) = (0u64, 0u64);
         for e in titles[t].extents.iter().filter(|e| e.sector_count > 0) {
             if starts.binary_search(&fed).is_ok() {
@@ -619,7 +645,7 @@ impl<'a> Sampler<'a> {
             .map(|m| {
                 crate::keysource::encrypted_units_until(
                     self.reader,
-                    &m.extents,
+                    &by_clip(&m.extents, &m.starts),
                     m.format,
                     n,
                     segments,

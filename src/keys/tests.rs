@@ -1913,6 +1913,7 @@ fn main_samples_skip_forensic_segment_units() {
             sector_count: n,
         }],
         format: ContentFormat::BdTs,
+        starts: Vec::new(),
     };
     let mut sampler = Sampler::new(&mut src);
     let skipped = sampler
@@ -3913,7 +3914,7 @@ fn damaged_main_samples_still_reach_the_online_source_after_a_keydb_miss() {
     let min = crate::keysource::MIN_SAMPLE_UNITS;
     let sampled = crate::keysource::encrypted_units_until(
         &mut src,
-        &[extent],
+        &[&[extent]],
         ContentFormat::BdTs,
         min,
         &[],
@@ -4329,7 +4330,7 @@ fn samples_keep_the_files_unit_grid_across_extents() {
     });
     let got = crate::keysource::encrypted_units_until(
         &mut fx.source(),
-        &cut,
+        &[&cut],
         ContentFormat::BdTs,
         8,
         &[],
