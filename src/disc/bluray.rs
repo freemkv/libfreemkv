@@ -26,6 +26,9 @@ type Resolved = (Option<Extents>, bool, Option<u16>);
 
 // Reads a failing clip file gets in one scan: a marginal sector often reads on a later try.
 const MAX_CLIP_TRIES: u8 = 8;
+
+// Repeats of failed `.clpi` reads in one scan, over all clips: the count is only a size hint.
+const MAX_CLPI_REPEATS: u8 = 8;
 // Title files tried per folder: one per language.
 const MAX_META_FILES: usize = 32;
 // Folders of META looked at, and title files read over all of them: room for three full
@@ -58,6 +61,8 @@ pub(super) struct ClipMemo<'a> {
     ids: std::collections::HashSet<ClipId>,
     // What is left of `MAX_SCAN_BYTES`.
     room: usize,
+    // What is left of `MAX_CLPI_REPEATS`.
+    clpi_repeats: u8,
 }
 
 impl<'a> ClipMemo<'a> {
@@ -71,6 +76,7 @@ impl<'a> ClipMemo<'a> {
             ssif: udf::FileIndex::of(udf_fs.find_dir("/BDMV/STREAM/SSIF")),
             ids: std::collections::HashSet::new(),
             room: MAX_SCAN_BYTES,
+            clpi_repeats: MAX_CLPI_REPEATS,
         }
     }
 
@@ -263,7 +269,8 @@ impl Disc {
 
     // Parse one MPLS playlist into a DiscTitle. `Ok(None)`: under 30 s, or lost, which clears
     // `complete` (as truncation and a dropped clip do). `Err`: a Stop, a gone source or a dead
-    // bus. A failed clip read is tried `MAX_CLIP_TRIES` times a scan, then replayed.
+    // bus. A failed clip read is tried `MAX_CLIP_TRIES` times a scan, then replayed; `.clpi`
+    // repeats also share `MAX_CLPI_REPEATS`.
     pub(super) fn parse_playlist_memo(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -367,7 +374,9 @@ impl Disc {
                 // stream file's extents; a clip the disc lists no `.clpi` for gives no title.
                 let known = memo.bad_pkts.get(&play_item.clip_id).copied();
                 let read = match known {
-                    Some((tries, code)) if tries >= MAX_CLIP_TRIES => Err(code),
+                    Some((tries, code)) if tries >= MAX_CLIP_TRIES || memo.clpi_repeats == 0 => {
+                        Err(code)
+                    }
                     _ => match udf_fs
                         .read_file_prefix(reader, &clpi_path, clpi::HEADER_BYTES)
                         .and_then(|head| clpi::packet_count(&head))
@@ -377,6 +386,10 @@ impl Disc {
                         // unresolvable clip would truncate the title list at success.
                         Err(e) if fatal_read_of(reader, &e) => return Err(e),
                         Err(e) => {
+                            // An absent file costs no read.
+                            if known.is_some() && e.code() != crate::error::E_UDF_NOT_FOUND {
+                                memo.clpi_repeats = memo.clpi_repeats.saturating_sub(1);
+                            }
                             let tries = known.map_or(0, |k| k.0) + 1;
                             let failed = (tries, e.code());
                             memo.bad_pkts.insert(play_item.clip_id.clone(), failed);
@@ -393,18 +406,30 @@ impl Disc {
                         // The REAL code, not a fixed one: DiscRead, UdfNotFound and
                         // ClpiParse are different populations, and flattening them
                         // would send anyone triaging the first after the third.
-                        tracing::warn!(
-                            target: "freemkv::disc",
-                            playlist = ?filename,
-                            clip = ?play_item.clip_id,
-                            "E{}", code
-                        );
-                        let cut = udf_fs
-                            .find_dir("/BDMV/CLIPINF")
-                            .or_else(|| udf_fs.find_dir("/BDMV"))
-                            .is_some_and(|d| udf_fs.cut_short(d).is_some());
-                        if code == crate::error::E_UDF_NOT_FOUND && !cut {
-                            return Ok(None);
+                        // Once per clip: later playlists only replay it.
+                        if known.is_none() {
+                            tracing::warn!(
+                                target: "freemkv::disc",
+                                playlist = ?filename,
+                                clip = ?play_item.clip_id,
+                                "E{}", code
+                            );
+                        } else {
+                            tracing::debug!(
+                                target: "freemkv::disc",
+                                playlist = ?filename,
+                                clip = ?play_item.clip_id,
+                                "E{}", code
+                            );
+                        }
+                        if code == crate::error::E_UDF_NOT_FOUND {
+                            let cut = udf_fs
+                                .find_dir("/BDMV/CLIPINF")
+                                .or_else(|| udf_fs.find_dir("/BDMV"))
+                                .is_some_and(|d| udf_fs.cut_short(d).is_some());
+                            if !cut {
+                                return Ok(None);
+                            }
                         }
                         0
                     }
