@@ -778,3 +778,152 @@ fn a_dead_bus_while_keying_a_group_is_the_bus_error() {
     assert!(is_bus(r.err()));
     assert_eq!(src.reads.len(), 2, "{:?}", src.reads);
 }
+
+// Clear sectors up to LBA 50,000, past the crack scan's budget, then `tail`.
+struct LateSource {
+    tail: Vec<u8>,
+}
+
+const PAST_SAMPLE: u32 = 50_000;
+
+impl SectorSource for LateSource {
+    fn capacity_sectors(&self) -> u32 {
+        PAST_SAMPLE + (self.tail.len() / 2048) as u32
+    }
+
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        for (i, sect) in buf[..usize::from(count) * 2048]
+            .chunks_mut(2048)
+            .enumerate()
+        {
+            sect.fill(0);
+            if let Some(at) = (lba + i as u32).checked_sub(PAST_SAMPLE) {
+                let at = at as usize * 2048;
+                sect.copy_from_slice(&self.tail[at..at + 2048]);
+            }
+        }
+        Ok(usize::from(count) * 2048)
+    }
+}
+
+// A DVD title over `tail`, prepared as a rip prepares it, its sample all clear.
+fn late_title(tail: Vec<u8>) -> impl SectorSource {
+    let src = LateSource { tail };
+    let extents = spans(&[(0, src.capacity_sectors())]);
+    crate::whole_disc::prepare_title(
+        src,
+        &extents,
+        DecryptKeys::None,
+        crate::sector::read_stage::ReadPolicy::Image { batch: 64 },
+        crate::disc::ContentFormat::DvdPs,
+        false,
+        &crate::ctx::Ctx::default(),
+    )
+    .expect("the clear sample prepares")
+}
+
+#[test]
+fn a_title_scrambled_past_the_sample_is_keyed_when_read() {
+    let (bare, plain) = sector(&B, false);
+    let (crib, _) = sector(&B, true);
+    let mut reader = late_title([bare, crib].concat());
+    let mut buf = vec![0; 2048];
+    reader
+        .read_sectors(PAST_SAMPLE, 1, &mut buf, false)
+        .unwrap();
+    assert!(buf == plain, "the late pack must be descrambled");
+}
+
+#[test]
+fn a_late_scrambled_title_with_no_key_is_refused_once() {
+    let (wire, _) = crate::css::checkable_sectors(&B, 4, 1);
+    let mut reader = late_title(wire);
+    let mut buf = vec![0; 2048];
+    let r = reader.read_sectors(PAST_SAMPLE, 1, &mut buf, false);
+    assert!(matches!(r, Err(Error::CssKeyMissing)), "{r:?}");
+    let scans = crate::css::CRACK_SCANS.with(|n| n.get());
+    let r = reader.read_sectors(PAST_SAMPLE, 1, &mut buf, false);
+    assert!(matches!(r, Err(Error::CssKeyMissing)), "{r:?}");
+    assert_eq!(crate::css::CRACK_SCANS.with(|n| n.get()), scans);
+}
+
+#[test]
+fn a_whole_disc_copy_keys_a_file_from_its_later_packs() {
+    use std::io::{Seek, SeekFrom, Write};
+    let (bare, plain) = sector(&B, false);
+    let (crib, _) = sector(&B, true);
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("VIDEO_TS");
+    std::fs::create_dir(&video).unwrap();
+    let mut vob = std::fs::File::create(video.join("VTS_01_1.VOB")).unwrap();
+    vob.set_len(u64::from(PAST_SAMPLE) * 2048).unwrap();
+    vob.seek(SeekFrom::End(0)).unwrap();
+    vob.write_all(&[bare, crib].concat()).unwrap();
+    drop(vob);
+    let mut image = crate::DirImage::open(dir.path()).unwrap();
+    let fs = crate::udf::read_filesystem(&mut image).unwrap();
+    let lba = fs
+        .file_extents(&mut image, "/VIDEO_TS/VTS_01_1.VOB")
+        .unwrap()[0]
+        .0;
+    let disc = crate::Disc {
+        volume_id: String::new(),
+        meta_title: None,
+        format: crate::DiscFormat::Dvd,
+        capacity_sectors: image.capacity_sectors(),
+        capacity_bytes: u64::from(image.capacity_sectors()) * 2048,
+        layers: 1,
+        titles: Vec::new(),
+        region: crate::disc::DiscRegion::Free,
+        aacs: None,
+        css: None,
+        encrypted: true,
+        aacs_error: None,
+        css_error: None,
+        layer_map: None,
+        content_format: crate::ContentFormat::MpegPs,
+    };
+    let mut reader = crate::keys::KeyRing::none()
+        .whole_disc_reader(&disc, image, None)
+        .unwrap();
+    let mut buf = vec![0; 2048];
+    reader
+        .read_sectors(lba + PAST_SAMPLE, 1, &mut buf, false)
+        .unwrap();
+    assert!(buf == plain, "the late pack must be descrambled");
+}
+
+// Fails its first read, non-fatally; serves `image` from LBA 0 after that.
+struct FailsFirst {
+    image: Vec<u8>,
+    failed: bool,
+}
+
+impl SectorSource for FailsFirst {
+    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
+        if !std::mem::replace(&mut self.failed, true) {
+            return Err(disc_read(lba));
+        }
+        let (at, n) = (lba as usize * 2048, usize::from(count) * 2048);
+        buf[..n].copy_from_slice(&self.image[at..at + n]);
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_failed_sample_does_not_rule_out_the_title_sets_key() {
+    let (image, _) = crate::css::checkable_sectors(&A, 8, 5);
+    let mut src = FailsFirst {
+        image,
+        failed: false,
+    };
+    let groups = [group(1, Some(A))];
+    let mut menu = group(1, None);
+    menu.relative = Some(0);
+    menu.spans = spans(&[(0, 8)]);
+    let got = key_group(&groups, &menu, &mut src, &menu.spans, None);
+    assert!(
+        matches!(got, Ok(DecryptKeys::Css { title_key }) if title_key == A),
+        "the title set's key verifies on the menu's packs"
+    );
+}

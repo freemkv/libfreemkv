@@ -509,3 +509,10 @@ fn overflowing_tt_srpt_sector_abstains() {
     vmgi[VMGI_TT_SRPT_PTR..VMGI_TT_SRPT_PTR + 4].copy_from_slice(&u32::MAX.to_be_bytes());
     assert_eq!(resolve_from_vmg(&vmgi), None);
 }
+
+#[test]
+fn goto_line_zero_goes_on_with_the_next_command() {
+    let pre = [h("0001000000000000"), h("3002000000010000")];
+    let vmgi = build_vmgi(&pre, 1, &[(2, 1)]);
+    assert_eq!(resolve_from_vmg(&vmgi).map(|r| r.title), Some(1));
+}

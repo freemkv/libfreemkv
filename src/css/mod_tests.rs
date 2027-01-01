@@ -152,12 +152,9 @@ fn a_genuine_key_change_after_a_false_positive_run_is_still_picked_up() {
         "the genuine key change after the false-positive run must be adopted \
              within the same call, not ridden out on the stale cached key"
     );
-    let last = &buf[buf.len() - 2048..];
-    assert_eq!(
-        last,
-        &expected_plain[..],
-        "once the new key is adopted, later real sectors must decrypt correctly"
-    );
+    for (i, sect) in buf[FALSE_POSITIVE_RUN * 2048..].chunks(2048).enumerate() {
+        assert!(sect == &expected_plain[..], "real sector {i} is garbled");
+    }
 }
 
 /// `CssState` is reachable via the public `Disc.css` field, so a `{:?}` on a
