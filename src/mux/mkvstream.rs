@@ -291,7 +291,7 @@ fn skip_bytes(r: &mut impl Read, n: u64) -> io::Result<()> {
 // size is checked against a cap first (OOM/panic guard).
 
 const MAX_BLOCK_SIZE: u64 = 64 * 1024 * 1024; // largest accepted SIMPLE_BLOCK payload
-// Bytes one file may inflate in frames that are then refused.
+// Bytes one file may inflate and then throw away.
 const MAX_REFUSED_INFLATE: usize = if cfg!(test) { 128 << 20 } else { 1 << 30 };
 /// Largest accepted CODEC_PRIVATE payload. hvcC/avcC/setup blobs are a
 /// few KB in practice; 16 MiB is far above any legitimate value.
@@ -391,7 +391,7 @@ struct ReadState {
     damaged: bool,
     /// A damaged block was dropped and no good one was read since: its size may be wrong too.
     recheck: bool,
-    /// Bytes this file may still inflate in frames that are then refused.
+    /// Bytes this file may still inflate and then throw away.
     refused_left: usize,
     /// PTS rebuild for VC-1 VfW-compatibility tracks, whose block timestamps are
     /// decode-order (see `vfw_pts`); `None` when the file has none, or was written by a
@@ -569,8 +569,8 @@ impl ReadState {
             tracing::warn!(
                 target: "mux",
                 code = crate::error::E_MKV_SOURCE_INVALID,
-                "mkv read-back: too much compressed data was refused; further compressed \
-                 frames are not inflated. Counted in lost_bytes/errors"
+                "mkv read-back: too much compressed data was inflated for nothing; further \
+                 compressed frames are not inflated. Counted in lost_bytes/errors"
             );
         }
         if !lost.is_empty() && first_time(&mut self.warned.inflate) {
@@ -3830,6 +3830,9 @@ fn parse_block_counted(
             match decode_content(steps, std::mem::take(&mut f.data), budget) {
                 Ok((d, work)) => {
                     budget = budget.saturating_sub(work.max(d.len()));
+                    // What the steps inflated beyond the frame they gave was thrown away.
+                    let kept = d.len().saturating_mul(steps.len());
+                    *refused_left = refused_left.saturating_sub(work.saturating_sub(kept));
                     f.data = d;
                 }
                 Err(work) => {
