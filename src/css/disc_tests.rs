@@ -44,6 +44,7 @@ fn disc_keys(spans: &[&[(u32, u32)]]) -> DiscKeys {
                 vts: 0,
                 relative: None,
                 suspect: false,
+                scan_below: u64::MAX,
             })
             .collect(),
     }
@@ -361,7 +362,8 @@ fn clear_verdict_group_cracks_or_refuses_a_later_scrambled_pack() {
     css.decrypt(10, &mut buf, &mut DecryptKeys::None).unwrap();
     assert_eq!(buf, [p1, p2].concat());
 
-    let mut css = disc_keys(&[&[(10, 1)]]);
+    // Another file's key makes this a disc known to be encrypted.
+    let mut css = disc_keys(&[&[(10, 1)], &[(20, 1)]]);
     css.groups[0].keys = DecryptKeys::None;
     let (mut wire, _) = sector(&B, false);
     assert!(matches!(
@@ -610,6 +612,7 @@ fn group(vts: u8, key: Option<[u8; 5]>) -> Group {
         vts,
         relative: None,
         suspect: false,
+        scan_below: u64::MAX,
     }
 }
 
@@ -1114,7 +1117,7 @@ fn whole_disc_title_set_no_later_key_opens_is_refused() {
 
 #[test]
 fn a_stray_pack_does_not_pass_the_ciphertext_beside_it() {
-    let mut css = disc_keys(&[&[(10, 2)]]);
+    let mut css = disc_keys(&[&[(10, 2)], &[(20, 1)]]);
     css.groups[0].keys = DecryptKeys::None;
     let (wire, _) = sector(&B, false);
     let mut buf = [stray_packs()[..2048].to_vec(), wire].concat();
