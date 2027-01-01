@@ -58,14 +58,23 @@ pub(crate) struct SeamPlan {
     // be trusted to identify a clip. If not, provenance is disabled.
     spans_trusted: bool,
     clips: Vec<SeamClip>,
-    // The first clip of each feed span, in feed order.
-    by_byte: Vec<usize>,
+    // The run of clips on each feed span, in feed order.
+    by_byte: Vec<Run>,
     // Frames dropped (per track) for falling outside every clip's marks, or for predicting
     // from a picture that did. Counted so an unexpected volume is visible instead of silent.
     dropped: Vec<u64>,
     // Per-track position: (clip index, last raw PTS seen). Each track crosses a join on its OWN
     // frame, since overlap tails arrive after the next clip's video.
     cursors: Vec<TrackPos>,
+}
+
+// Consecutive clips that share one feed span.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    first: usize,
+    end: usize,
+    // The marks rise without overlap: a timestamp is found by binary search.
+    rising: bool,
 }
 
 /// Where one track currently sits in the clip list.
@@ -251,6 +260,18 @@ impl SeamPlan {
             "seam plan built"
         );
 
+        let by_byte = by_byte
+            .into_iter()
+            .map(|first| {
+                let same = |c: &&SeamClip| c.feed_span == out[first].feed_span;
+                let end = first + out[first..].iter().take_while(same).count();
+                let rising = out[first..end]
+                    .windows(2)
+                    .all(|w| w[0].out_ns <= w[1].in_ns);
+                Run { first, end, rising }
+            })
+            .collect();
+
         Some(Self {
             spans_trusted,
             clips: out,
@@ -282,30 +303,35 @@ impl SeamPlan {
             .fold(0i64, |a, b| a.saturating_add(b))
     }
 
-    // Which clip owns feed byte `b`, by BINARY SEARCH (spans tile the feed contiguously, so a
-    // scan would be ~900 comparisons per frame on a large disc).
+    // Which clip owns feed byte `b`: the first of its run.
+    #[cfg(test)]
     fn clip_at_byte(&self, b: u64) -> Option<usize> {
+        self.run_at_byte(b).map(|r| r.first)
+    }
+
+    // The run that owns feed byte `b`, by BINARY SEARCH (spans tile the feed contiguously, so a
+    // scan would be ~900 comparisons per frame on a large disc).
+    fn run_at_byte(&self, b: u64) -> Option<Run> {
         let i = self
             .by_byte
-            .partition_point(|&c| self.clips[c].feed_span.is_some_and(|(s, _)| s <= b));
-        let first = self.by_byte[i.checked_sub(1)?];
-        let (s, e) = self.clips[first].feed_span?;
-        (b >= s && b < e).then_some(first)
+            .partition_point(|r| self.clips[r.first].feed_span.is_some_and(|(s, _)| s <= b));
+        let run = self.by_byte[i.checked_sub(1)?];
+        let (s, e) = self.clips[run.first].feed_span?;
+        (b >= s && b < e).then_some(run)
     }
 
     // Pick the member of a shared-span run whose marks contain `raw_ns` (several PlayItems can
-    // reference one file). Falls back to `first`.
-    fn clip_in_run_for(&self, first: usize, raw_ns: i64) -> usize {
-        let span = self.clips[first].feed_span;
-        let mut i = first;
-        while i < self.clips.len() && self.clips[i].feed_span == span {
-            let c = self.clips[i];
-            if raw_ns >= c.in_ns && raw_ns <= c.out_ns {
-                return i;
-            }
-            i += 1;
-        }
-        first
+    // reference one file). Falls back to the first.
+    fn clip_in_run_for(&self, run: Run, raw_ns: i64) -> usize {
+        let clips = &self.clips[run.first..run.end];
+        let holds = |c: &SeamClip| raw_ns >= c.in_ns && raw_ns <= c.out_ns;
+        let found = if run.rising {
+            let i = clips.partition_point(|c| c.out_ns < raw_ns);
+            clips.get(i).is_some_and(holds).then_some(i)
+        } else {
+            clips.iter().position(holds)
+        };
+        run.first + found.unwrap_or(0)
     }
 
     /// [`Self::place`] a video picture, also dropping one that predicts from a picture
@@ -372,12 +398,12 @@ impl SeamPlan {
         // (byte offset) beats inference for overlaps; heuristics below are the fallback.
         if self.spans_trusted
             && let Some(b) = src_byte
-            && let Some(found) = self.clip_at_byte(b)
+            && let Some(run) = self.run_at_byte(b)
         {
             // One FILE can be referenced by several PlayItems sharing one feed span, so
             // provenance narrows only to the RUN; timestamp then picks the reference —
             // without it, frames past the first PlayItem's OUT were wrongly dropped.
-            let found = self.clip_in_run_for(found, raw_ns);
+            let found = self.clip_in_run_for(run, raw_ns);
             let c = self.clips[found];
             let placed = raw_ns >= c.in_ns && raw_ns <= c.out_ns;
             self.cursors[track] = TrackPos {
