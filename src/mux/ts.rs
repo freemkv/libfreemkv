@@ -294,6 +294,7 @@ impl PesAssembler {
     fn flush(&mut self) -> Option<PesPacket> {
         self.head.clear();
         if self.declared_len > 0 && self.cut_short(self.hole, false, true) {
+            tracing::warn!(target: "mux", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, "bd-ts: the last PES lost its tail; it is left out");
             self.drop_partial();
             return None;
         }
@@ -546,6 +547,16 @@ impl TsDemuxer {
         offset + (data.len() - offset) / step * step
     }
 
+    // The stretch without sync is a hole in every PID already seen.
+    fn spread_hole(&mut self) {
+        if self.skipped > 0 {
+            let lost = std::mem::take(&mut self.skipped).div_ceil(BD_SOURCE_PACKET_BYTES);
+            for a in self.assemblers.iter_mut().filter(|a| a.last_cc.is_some()) {
+                a.hole = a.hole.saturating_add(lost);
+            }
+        }
+    }
+
     // Demux a single 192-byte BD-TS packet (4-byte TP_extra_header + 188-byte
     // TS). Routes payload bytes into the per-PID `PesAssembler`; completed PES packets go
     // to `completed`. `at` is the packet's offset in `feed`, `None` for the boundary packet.
@@ -562,13 +573,7 @@ impl TsDemuxer {
             self.skipped += BD_SOURCE_PACKET_BYTES;
             return;
         }
-        // The stretch without sync is a hole in every PID already seen.
-        if self.skipped > 0 {
-            let lost = std::mem::take(&mut self.skipped).div_ceil(BD_SOURCE_PACKET_BYTES);
-            for a in self.assemblers.iter_mut().filter(|a| a.last_cc.is_some()) {
-                a.hole = a.hole.saturating_add(lost);
-            }
-        }
+        self.spread_hole();
         let ts = &packet[4..]; // 188-byte standard TS packet
 
         let pid = (((ts[1] & 0x1F) as u16) << 8) | ts[2] as u16;
@@ -645,8 +650,10 @@ impl TsDemuxer {
         if same_cc && asm.last_pusi == pusi && asm.last_payload.matches(feed, payload) {
             return;
         }
-        // Stuffing with no optional field means the PES had no more bytes to send.
-        let stuffed = adaptation == 0x03 && (ts[4] == 0 || (ts[4] > 1 && ts[5] & 0x1F == 0));
+        // Stuffing with no optional field means the PES had no more bytes to send. A field of
+        // only a flags byte is stuffing when no flag is set.
+        let stuffed =
+            adaptation == 0x03 && (ts[4] == 0 || ts[5] == 0 || (ts[4] > 1 && ts[5] & 0x1F == 0));
         let ended = std::mem::replace(&mut asm.ended, stuffed);
         let hole = std::mem::take(&mut asm.hole);
         // A hole of a whole counter cycle can hide in step.
@@ -727,6 +734,7 @@ impl TsDemuxer {
 
     /// Flush all assemblers, returning any remaining PES packets.
     pub fn flush(&mut self) -> Vec<PesPacket> {
+        self.spread_hole();
         let mut completed = Vec::new();
         for asm in &mut self.assemblers {
             if let Some(pkt) = asm.flush() {
@@ -1087,6 +1095,7 @@ fn psi_section_ok(section: &[u8]) -> bool {
 /// Scan BD-TS data for streams by parsing PAT and PMT tables.
 /// Returns None if no valid program is found.
 pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
+    use super::tsmux::{STREAM_TYPE_AAC_ADTS, STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG2_AUDIO};
     use crate::consts::coding_type as c;
     use crate::disc::*;
 
@@ -1160,8 +1169,12 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
             let codec = match stream_type {
                 0x01 => Codec::Mpeg1,
                 // MPEG-1/2 audio covers Layers I-III; only the ES says which.
-                0x03 | 0x04 if head().and_then(|h| h.1) == Some(AudioSync::Layer(3)) => Codec::Mp3,
-                0x03 | 0x04 => Codec::Mp2,
+                STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO
+                    if head().and_then(|h| h.1) == Some(AudioSync::Layer(3)) =>
+                {
+                    Codec::Mp3
+                }
+                STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO => Codec::Mp2,
                 // PES private data (as other m2ts muxers write it): an MPEG-audio stream_id plus the ES
                 // sync names AAC/MP2/MP3 (13818-1 Table 2-22); anything else stays unknown.
                 0x06 => match head() {
@@ -1170,7 +1183,7 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
                     Some((0xC0..=0xDF, Some(AudioSync::Layer(_)))) => Codec::Mp2,
                     _ => Codec::Unknown(stream_type),
                 },
-                0x0f => Codec::Aac,
+                STREAM_TYPE_AAC_ADTS => Codec::Aac,
                 0x87 => Codec::Ac3Plus,
                 _ => Codec::from_coding_type(stream_type),
             };
