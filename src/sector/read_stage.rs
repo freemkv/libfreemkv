@@ -205,8 +205,8 @@ pub struct ExtentWalk {
     // Live: the extent whose rest is proven missing and counted: zeros, no reads.
     absent: Option<usize>,
     narrow: Option<Narrow>,
-    // The zero-filled parts of the last `Recover` chunk: (offset in it, bytes).
-    holes: Vec<(u64, u64)>,
+    // Recover: bytes of the walk still wanted; what is lost past them is no loss.
+    pub(crate) wanted: u64,
     // Recover: sectors lost in a row to an image's I/O errors.
     pub(crate) host_lost: u32,
 }
@@ -251,7 +251,7 @@ impl ExtentWalk {
             last_good: None,
             absent: None,
             narrow: None,
-            holes: Vec::new(),
+            wanted: u64::MAX,
             host_lost: 0,
         })
     }
@@ -259,12 +259,6 @@ impl ExtentWalk {
     /// The loss this walk counts, for the stream that reports it.
     pub fn loss(&self) -> Arc<ReadLoss> {
         self.loss.clone()
-    }
-
-    /// Zero-filled bytes among the first `end` of the last [`ReadPolicy::Recover`] chunk.
-    pub(crate) fn lost_before(&self, end: u64) -> u64 {
-        let cut = |&(at, n): &(u64, u64)| at.saturating_add(n).min(end).saturating_sub(at);
-        self.holes.iter().map(cut).sum()
     }
 
     /// Total sectors across the extents (advisory; clamped to `u32`).
@@ -343,17 +337,18 @@ impl ExtentWalk {
                     }
                     _ => self.host_lost = 0,
                 }
-                self.holes.clear();
-                let offset = |at: u32| u64::from(at.saturating_sub(lba)) * SECTOR_BYTES as u64;
-                self.holes
-                    .extend(holes.iter().map(|&(at, n)| (offset(at), n)));
                 if undecryptable && !self.refused {
                     self.refused = true;
                     tracing::warn!(target: "freemkv::decrypt", lba, count = sectors, "no held key opens part of this read; each unit that stays closed is zero-filled");
                 }
                 if lost > 0 {
                     for &(at, bytes) in &holes {
-                        self.skip(at, bytes);
+                        let from =
+                            u64::from(at.saturating_sub(lba)) * crate::consts::SECTOR_BYTES_U64;
+                        let bytes = bytes.min(self.wanted.saturating_sub(from));
+                        if bytes > 0 {
+                            self.skip(at, bytes);
+                        }
                     }
                     let end = u64::from(lba) + u64::from(sectors);
                     let cap = reader.capacity_sectors();
@@ -362,6 +357,7 @@ impl ExtentWalk {
                         tracing::warn!(target: "freemkv::io", lba, capacity = cap, "the source ends before this file does; the missing part is zero-filled, not read damage");
                     }
                 }
+                self.wanted = self.wanted.saturating_sub(bytes as u64);
                 self.read_progress(bytes.saturating_sub(lost as usize));
                 self.advance(sectors, ext_sectors);
                 Ok(true)
