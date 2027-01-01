@@ -488,6 +488,7 @@ impl DiscKeys {
             Some(_) => None,
             None => super::crack_buffer(run).flatten(),
         };
+        let cribbed = found.is_some();
         let mut key = carried.or(found.filter(|k| fits(k, run)));
         if key.is_none() && found.is_none() {
             key = css_key(fallback)
@@ -500,6 +501,7 @@ impl DiscKeys {
             let seen = hidden.scans.range(..=from).next_back().map(|(_, s)| *s);
             found = match seen.filter(|s| from < s.0) {
                 Some((_, k)) => k,
+                None if hidden.scans.len() >= MAX_PLACES => None,
                 None => {
                     let reach = end.min(from + u64::from(super::MAX_TRIES));
                     // An earlier scan that starts within reach answers for the rest.
@@ -526,11 +528,19 @@ impl DiscKeys {
             Some(title_key) => {
                 let mut keys = DecryptKeys::Css { title_key };
                 crate::decrypt::decrypt_sectors(run, &mut keys, 0)?;
-                // A key changed inside the run holds for certain only after it.
-                let last = css_key(&keys).unwrap_or(title_key);
-                Some((vec![(0, title_key), (run.len() / 2048, last)], 0))
+                // A key changed inside the run holds for certain only on its last pack.
+                let last = css_key(&keys).filter(|k| *k != title_key);
+                let mut starts = vec![(0, title_key)];
+                starts.extend(last.map(|k| (run.len() / 2048 - 1, k)));
+                Some((starts, 0))
             }
-            None => open_packs(run, &near.into_iter().chain(found).collect::<Vec<_>>())?,
+            None => {
+                let mut keys: Vec<[u8; 5]> = near.into_iter().chain(found).collect();
+                if cribbed {
+                    add_crib_keys(run, &mut keys);
+                }
+                open_packs(run, &keys)?
+            }
         };
         let Some((starts, left)) = opened else {
             if scanned {
@@ -547,7 +557,9 @@ impl DiscKeys {
         };
         for (i, k) in starts {
             let lba = from + i as u64;
-            if own(hidden.opened.range(..=lba).next_back()) != Some(k) {
+            if hidden.opened.len() < MAX_PLACES
+                && own(hidden.opened.range(..=lba).next_back()) != Some(k)
+            {
                 hidden.opened.insert(lba, (end, k));
             }
         }
@@ -556,8 +568,29 @@ impl DiscKeys {
     }
 }
 
+// Places remembered of each kind; a real disc has a few per hidden VOB.
+const MAX_PLACES: usize = 1 << 16;
+
+// Keys tried on one run: it touches few VOBs.
+const RUN_KEYS: usize = 4;
+
+// Adds to `keys` the key of each crib in `run` that none of them shows.
+fn add_crib_keys(run: &[u8], keys: &mut Vec<[u8; 5]>) {
+    for s in run.chunks(2048) {
+        if keys.len() >= RUN_KEYS {
+            break;
+        }
+        let Some(at) = super::scrambled_at(s) else {
+            continue;
+        };
+        if !keys.iter().any(|k| passed(k, s).is_some_and(|p| p.1)) {
+            keys.extend(super::crack_pack_at(s, at));
+        }
+    }
+}
+
 // Opens the marked packs of `run` that one of `keys` is proven on, and those between such packs
-// or beside one with no pack that refuses every key in between. Where each key begins and the
+// or beside one with no pack in between that the key fails on. Where each key begins and the
 // packs left as they were; `None` when no key is proven on any.
 fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>> {
     // One check passes by chance in about 1 pack in 10,000. A key is proven where its crib shows,
@@ -578,29 +611,30 @@ fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>>
         of
     };
     let of: Vec<_> = keys.iter().map(judge).collect();
-    // Per pack: the key proven on it, and whether every key fails on it.
-    let judged: Vec<(Option<[u8; 5]>, bool)> = (0..run.len() / 2048)
+    // Per pack: the key proven on it, and the keys that fail on it (bit n: `keys[n]`).
+    let judged: Vec<(Option<usize>, u8)> = (0..run.len() / 2048)
         .map(|i| {
-            let proven = keys
+            let proven = of.iter().position(|of| of[i].is_some_and(|n| n > 0));
+            let fails = of
                 .iter()
-                .zip(&of)
-                .find(|(_, of)| of[i].is_some_and(|n| n > 0));
-            (proven.map(|(k, _)| *k), of.iter().all(|of| of[i].is_none()))
+                .enumerate()
+                .filter(|(_, of)| of[i].is_none())
+                .fold(0u8, |fails, (k, _)| fails | (1 << k));
+            (proven, fails)
         })
         .collect();
     if judged.iter().all(|j| j.0.is_none()) {
         return Ok(None);
     }
-    // The nearest proven key on one side of each pack, and whether no refusing pack is between.
+    // The nearest proven key on one side of each pack, and the keys that fail from there to it.
     let side = |order: &mut dyn Iterator<Item = usize>| {
-        let mut out: Vec<(Option<[u8; 5]>, bool)> = vec![(None, true); judged.len()];
-        let mut near: (Option<[u8; 5]>, bool) = (None, true);
+        let mut out: Vec<(Option<usize>, u8)> = vec![(None, 0); judged.len()];
+        let mut near: (Option<usize>, u8) = (None, 0);
         for i in order {
-            match judged[i] {
-                (Some(k), _) => near = (Some(k), true),
-                (None, true) => near.1 = false,
-                (None, false) => {}
-            }
+            near = match judged[i] {
+                (Some(k), _) => (Some(k), 0),
+                (None, fails) => (near.0, near.1 | fails),
+            };
             out[i] = near;
         }
         out
@@ -614,10 +648,10 @@ fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>>
             continue;
         }
         let key = match (before[i], after[i]) {
-            ((b, true), (a, true)) if a.is_none() || b.is_none() || a == b => a.or(b),
-            _ => None,
+            ((Some(b), _), (Some(a), _)) if a != b => None,
+            ((b, fb), (a, fa)) => a.or(b).filter(|k| (fb | fa) & (1 << k) == 0),
         };
-        match key.filter(|k| passed(k, s).is_some()) {
+        match key.map(|k| keys[k]) {
             // One pack at a time: a key found in one must not carry to the next.
             Some(title_key) => {
                 crate::decrypt::decrypt_sectors(s, &mut DecryptKeys::Css { title_key }, 0)?;
