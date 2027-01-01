@@ -1216,7 +1216,9 @@ fn a_lone_unjudged_pack_on_a_clear_disc_is_passed_as_it_is() {
 fn packs_that_read_as_plain_cost_no_key_search() {
     let mut clear = stray_packs();
     for pack in clear.chunks_mut(2048) {
-        for (i, b) in pack.iter_mut().enumerate().take(0x80).skip(0x59) {
+        // A run longer than the longest period tried, and a byte that ends it.
+        pack[0x2F] = 0xFF;
+        for (i, b) in pack.iter_mut().enumerate().take(0x80).skip(0x30) {
             *b = (i % 4) as u8;
         }
     }

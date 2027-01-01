@@ -778,7 +778,7 @@ fn build_iso_pipeline_zero_batch_rejected() {
 fn build_iso_pipeline_dvd_none_keys_scrambled_hard_fails() {
     // Spawns the prefetch producer, a Drive holder.
     let _serial = crate::sector::prefetched::holder_test_lock();
-    // One CSS-scrambled, crib-less (uncrackable) MPEG-PS sector.
+    // CSS-scrambled, crib-less (uncrackable) MPEG-PS sectors, enough to be no stray bits.
     let key = [0x11u8, 0x22, 0x33, 0x44, 0x55];
     let mut sec = vec![0u8; 2048];
     sec[0..4].copy_from_slice(&crate::css::PACK_START);
@@ -797,11 +797,13 @@ fn build_iso_pipeline_dvd_none_keys_scrambled_hard_fails() {
     let mut title = aac_audio_title(0x1100);
     title.extents = vec![Extent {
         start_lba: 0,
-        sector_count: 1,
+        sector_count: 4,
     }];
 
     let res = build_iso_pipeline(
-        MemSource { data: sec },
+        MemSource {
+            data: sec.repeat(4),
+        },
         title,
         DecryptKeys::None,
         8192,
