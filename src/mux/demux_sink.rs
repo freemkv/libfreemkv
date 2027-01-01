@@ -861,6 +861,20 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
+// Most bytes of the title, and of a language tag, in a file name. With the track number,
+// codec, DELAY tag and extension a name stays under the 255 bytes file systems allow.
+const BASE_MAX: usize = 170;
+const LANG_MAX: usize = 35;
+
+// `s` cut to at most `max` bytes, between characters.
+fn clip(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 // ── The sink ─────────────────────────────────────────────────────────────────
 
 /// One open output track.
@@ -900,6 +914,9 @@ pub struct DemuxSink {
 impl DemuxSink {
     /// Create the sink: make `dir`, and open one file per selected track.
     pub fn create(dir: &Path, title: &DiscTitle, opts: &DemuxOptions) -> io::Result<Self> {
+        let mut opts = opts.clone();
+        opts.base = clip(&opts.base, BASE_MAX).to_string();
+        let opts = &opts;
         std::fs::create_dir_all(dir)?;
         let mut tracks: Vec<Option<TrackOut>> = Vec::with_capacity(title.streams.len());
         let mut ref_video_track = None;
@@ -1001,7 +1018,7 @@ impl DemuxSink {
                 let mut parts = vec![sanitize(&opts.base), format!("t{idx:02}")];
                 // The language is disc bytes too, and got none of the
                 // treatment `opts.base` two lines up already had.
-                let lang = sanitize(lang);
+                let lang = sanitize(clip(lang, LANG_MAX));
                 if !lang.is_empty() {
                     parts.push(lang);
                 }
