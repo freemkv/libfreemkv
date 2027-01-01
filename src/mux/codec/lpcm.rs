@@ -306,6 +306,9 @@ impl CodecParser for LpcmParser {
             DVD_LPCM_HEADER_SIZE
         };
         if pes.data.len() <= hdr {
+            if pes.discontinuity {
+                self.carry.clear();
+            }
             return Vec::new();
         }
         let parsed = if self.bd {

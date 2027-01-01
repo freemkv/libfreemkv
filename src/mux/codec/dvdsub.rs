@@ -152,6 +152,11 @@ impl CodecParser for DvdSubParser {
     // The SPU's first PES is moved into the open unit.
     fn parse_into(&mut self, pes: PesPacket, out: &mut Vec<Frame>) {
         if pes.data.is_empty() {
+            // A join on an empty packet still ends the open unit; cut there, it is no loss.
+            if pes.discontinuity {
+                out.extend(self.take_if_complete(true));
+                self.cut = false;
+            }
             return;
         }
 

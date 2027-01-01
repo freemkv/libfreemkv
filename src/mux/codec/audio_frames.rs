@@ -166,9 +166,6 @@ impl AudioFrames {
         min_header: usize,
         header: impl FnMut(&[u8]) -> Option<Header>,
     ) -> Vec<Frame> {
-        if pes.data.is_empty() {
-            return Vec::new();
-        }
         let facts = PesFacts::of(pes);
         if pes.discontinuity {
             // Bytes cleared at a gap are a fragment of an AU cut by the loss, not counted as one;
@@ -181,6 +178,9 @@ impl AudioFrames {
             // The PES after a gap may start inside an AU whose payload holds a false header.
             self.unlocked = true;
             self.gap_pts = None;
+        }
+        if pes.data.is_empty() {
+            return Vec::new();
         }
         // Preserve the existing raw-AAC/nonframed passthrough contract. Once
         // sync has been seen, later nonsync bytes are continuations, not units.
