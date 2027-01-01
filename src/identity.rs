@@ -85,30 +85,50 @@ impl DriveId {
         // bounded by the reply's own Data/Additional Length, not the transfer count.
         let mut gc = vec![0u8; 256];
         let cdb_gc = [0x46, 0x02, 0x01, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
-        let (firmware_date, raw_gc_010c) =
-            match exec(&cdb_gc, DataDirection::FromDevice, &mut gc, 5000) {
-                Ok(r) => {
-                    let date = gc_feature_descriptor(&gc, r.bytes_transferred, 0x010C)
-                        .map(|d| gc_text(&d[4..d.len().min(16)]))
-                        .unwrap_or_default();
-                    (date, gc[..gc_reply_len(&gc, r.bytes_transferred)].to_vec())
-                }
-                Err(crate::error::Error::Halted) => return Err(crate::error::Error::Halted),
-                Err(_) => (String::new(), Vec::new()),
-            };
+        let mut bus_ok = true;
+        let (firmware_date, raw_gc_010c) = match exec(
+            &cdb_gc,
+            DataDirection::FromDevice,
+            &mut gc,
+            5000,
+        ) {
+            Ok(r) => {
+                let date = gc_feature_descriptor(&gc, r.bytes_transferred, 0x010C)
+                    .map(|d| gc_text(&d[4..d.len().min(16)]))
+                    .unwrap_or_default();
+                (date, gc[..gc_reply_len(&gc, r.bytes_transferred)].to_vec())
+            }
+            Err(crate::error::Error::Halted) => return Err(crate::error::Error::Halted),
+            Err(e) if e.is_scsi_transport_failure() => {
+                tracing::warn!(target: "freemkv::drive", error = %e,
+                        "GET CONFIGURATION ended on a transport fault: firmware date and serial number unknown");
+                bus_ok = false;
+                (String::new(), Vec::new())
+            }
+            Err(_) => (String::new(), Vec::new()),
+        };
 
         // GET CONFIGURATION Feature 0108h — Serial Number. Best-effort like
         // 010Ch: optional feature, so lacking it (CHECK CONDITION) or too few
         // bytes deliberately yields an empty serial rather than failing.
         let mut gc_serial = vec![0u8; 256];
         let cdb_serial = [0x46, 0x02, 0x01, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
-        let serial_number = match exec(&cdb_serial, DataDirection::FromDevice, &mut gc_serial, 5000)
-        {
-            Ok(r) => gc_feature_descriptor(&gc_serial, r.bytes_transferred, 0x0108)
-                .map(|d| gc_text(&d[4..]))
-                .unwrap_or_default(),
-            Err(crate::error::Error::Halted) => return Err(crate::error::Error::Halted),
-            Err(_) => String::new(),
+        // The drive just faulted: send it nothing more.
+        let serial_number = if bus_ok {
+            match exec(&cdb_serial, DataDirection::FromDevice, &mut gc_serial, 5000) {
+                Ok(r) => gc_feature_descriptor(&gc_serial, r.bytes_transferred, 0x0108)
+                    .map(|d| gc_text(&d[4..]))
+                    .unwrap_or_default(),
+                Err(crate::error::Error::Halted) => return Err(crate::error::Error::Halted),
+                Err(e) if e.is_scsi_transport_failure() => {
+                    tracing::warn!(target: "freemkv::drive", error = %e,
+                        "GET CONFIGURATION ended on a transport fault: serial number unknown");
+                    String::new()
+                }
+                Err(_) => String::new(),
+            }
+        } else {
+            String::new()
         };
 
         Ok(DriveId {
@@ -150,10 +170,10 @@ impl DriveId {
     pub fn match_key(&self) -> String {
         format!(
             "{}|{}|{}|{}",
-            self.vendor_id.trim(),
-            self.product_id.trim(),
-            self.product_revision.trim(),
-            self.vendor_specific.trim()
+            trimmed(&self.vendor_id),
+            trimmed(&self.product_id),
+            trimmed(&self.product_revision),
+            trimmed(&self.vendor_specific)
         )
     }
 }
@@ -163,18 +183,23 @@ impl std::fmt::Display for DriveId {
         write!(
             f,
             "{} {} {} {}",
-            self.vendor_id.trim(),
-            self.product_id.trim(),
-            self.product_revision.trim(),
-            self.vendor_specific.trim()
+            trimmed(&self.vendor_id),
+            trimmed(&self.product_id),
+            trimmed(&self.product_revision),
+            trimmed(&self.vendor_specific)
         )
     }
 }
 
-// A GET CONFIGURATION text field: trims spaces and the NUL padding `trim` keeps.
+// Drive text without its space or NUL padding (`str::trim` keeps NULs).
+fn trimmed(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c == '\0')
+}
+
+// A GET CONFIGURATION text field, without its padding.
 fn gc_text(field: &[u8]) -> String {
     let text = String::from_utf8_lossy(field);
-    printable(text.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
+    printable(trimmed(&text))
 }
 
 // Drive-supplied text is untrusted: control characters (bar NUL padding) become `?`
