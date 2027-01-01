@@ -479,7 +479,56 @@ impl UdfFs {
     /// `STREAM` directories (case-insensitive) are not descended, and files over 50 MB are
     /// skipped.
     pub fn metadata_sector_ranges(&self, reader: &mut dyn SectorSource) -> Result<Vec<(u32, u32)>> {
-        self.metadata_sector_ranges_for(reader, &|_| Some(WHOLE_FILE))
+        let mut ranges = self.metadata_sector_ranges_for(reader, &|_| Some(WHOLE_FILE))?;
+        if self.metadata_sectors == 0 {
+            self.push_tree_ranges(reader, &mut ranges)?;
+            ranges.sort_by_key(|r| r.0);
+            ranges = merge_ranges(&ranges);
+        }
+        Ok(ranges)
+    }
+
+    // Without a metadata partition the structures, folders and File Entries lie anywhere.
+    fn push_tree_ranges(
+        &self,
+        reader: &mut dyn SectorSource,
+        ranges: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        ranges.extend(self.mount_ranges.iter().copied());
+        let mut stack = vec![&self.root];
+        let mut seen = HashSet::new();
+        let mut aed_sectors = 0u32;
+        while let Some(e) = stack.pop() {
+            if e.is_dir {
+                stack.extend(e.entries.iter().rev());
+            }
+            ranges.push((self.meta_to_abs(e.meta_lba)?, 1));
+            // A file's data is the caller's choice; a folder's is always read by a mount.
+            if !seen.insert(e.meta_lba) || !e.is_dir {
+                continue;
+            }
+            let mut aeds = Vec::new();
+            match self.data_extents_abs(reader, e, &mut aeds) {
+                Ok(exts) => ranges.extend(
+                    exts.iter()
+                        .filter(|x| x.recorded && x.len > 0)
+                        .map(|x| (x.lba, (x.len as u64).div_ceil(SECTOR_BYTES_U64) as u32)),
+                ),
+                // Embedded data lives in the File Entry pushed above.
+                Err(Error::UdfEmbeddedData) => {}
+                Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
+                Err(err) => tracing::warn!(
+                    target: "freemkv::udf",
+                    icb_lba = e.meta_lba,
+                    error_code = err.code(),
+                    "folder's extent list cannot be read; left out of the ranges"
+                ),
+            }
+            charge_dir_sectors(&mut aed_sectors, aeds.len() as u32, &self.meta)?;
+            ranges.extend(aeds.iter().map(|&a| (a, 1)));
+            compact_ranges(ranges, self.meta.start())?;
+        }
+        Ok(())
     }
 
     /// [`Self::metadata_sector_ranges`] over the files `wanted` accepts, by absolute path
