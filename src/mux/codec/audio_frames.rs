@@ -423,6 +423,8 @@ impl AudioFrames {
             } else {
                 self.settle_run();
                 self.anchor = None;
+                // Still inside the corrupt bytes: the next frame must chain.
+                self.unlocked = true;
             }
         }
         if self.anchor.is_none() {
