@@ -447,7 +447,7 @@ fn open_container(
             )?))
         }
         StreamUrl::Stdio => {
-            let mut stdio = StdioStream::input_staged(opts.raw);
+            let mut stdio = StdioStream::input_staged(opts.raw, ctx.halt.clone())?;
             // A selection is resolved against the title at open: read the header first.
             if !opts.selection.is_all() {
                 stdio.prime()?;

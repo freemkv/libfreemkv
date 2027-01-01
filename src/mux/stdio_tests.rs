@@ -230,11 +230,12 @@ fn prime_reads_the_header_before_the_first_frame() {
     assert_eq!(f.data, vec![1, 2, 3]);
 }
 
-// A zero-byte stdin is a clean headerless end, and never header-ready.
+// A zero-byte stdin has no header: it is named, not read as an empty title.
 #[test]
-fn empty_input_is_clean_eof_not_ready() {
+fn empty_input_has_no_metadata() {
     let mut r = reader(Vec::new());
-    assert!(r.read().unwrap().is_none());
+    let e = r.read().unwrap_err();
+    assert_eq!(code(&e), Some(crate::error::E_NO_METADATA));
     assert!(!r.headers_ready(), "no header was parsed");
 }
 
@@ -263,4 +264,97 @@ fn failed_header_is_not_retried_as_frames() {
         Some(crate::error::E_NO_METADATA)
     );
     assert!(r.read().is_err(), "retry must not yield a frame");
+}
+
+// A sink ended incomplete, or dropped before its end, is not a complete title to the reader.
+#[test]
+fn a_title_cut_short_is_an_error_at_the_reader() {
+    for (frames, dropped) in [(1, false), (0, false), (1, true)] {
+        let out = Shared::default();
+        let mut w = StdioStream::from_writer(&title_with_codec_privates(), Box::new(out.clone()));
+        for _ in 0..frames {
+            w.write(&frame(&[1, 2, 3])).unwrap();
+        }
+        if !dropped {
+            w.finish_incomplete().unwrap();
+        }
+        drop(w);
+        let mut r = reader(out.0.lock().unwrap().clone());
+        for _ in 0..frames {
+            assert!(r.read().unwrap().is_some());
+        }
+        let e = r.read().expect_err("a cut title must not end cleanly");
+        assert_eq!(
+            e.kind(),
+            io::ErrorKind::UnexpectedEof,
+            "frames={frames} dropped={dropped}"
+        );
+    }
+}
+
+// An input that stays silent until the test drops the sender.
+struct Silent(crossbeam_channel::Receiver<()>);
+impl Read for Silent {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        let _ = self.0.recv();
+        Ok(0)
+    }
+}
+
+#[test]
+fn a_stop_ends_a_silent_input() {
+    let (hold, gate) = crossbeam_channel::bounded::<()>(0);
+    let halt = crate::halt::Halt::new();
+    let mut r = StdioStream::over(Silent(gate), false, halt.clone()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(r.read().map(|f| f.is_some()));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    halt.cancel();
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a Stop must end the read");
+    let e = got.expect_err("a stopped read is an error");
+    assert!(crate::error::is_halt(&e), "{e}");
+    drop(hold);
+}
+
+// `info()` is the stream's title as soon as the input is open: consumers copy it then.
+#[test]
+fn the_stdio_input_has_its_title_at_open() {
+    let out = Shared::default();
+    let mut w = StdioStream::from_writer(&title_with_codec_privates(), Box::new(out.clone()));
+    w.finish().unwrap();
+    let bytes = out.0.lock().unwrap().clone();
+    TEST_STDIN.with(|s| *s.borrow_mut() = Some(Box::new(io::Cursor::new(bytes))));
+    let input =
+        crate::mux::resolve::input("stdio://", &Default::default(), &crate::ctx::Ctx::default())
+            .unwrap();
+    assert_eq!(input.info().playlist, "StdioTitle");
+}
+
+// Binary frames reach the pipe in large blocks, not one write per buffer of a few KiB.
+#[test]
+fn frames_reach_the_pipe_in_large_writes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Clone, Default)]
+    struct Counting(std::sync::Arc<AtomicUsize>);
+    impl Write for Counting {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let writes = Counting::default();
+    let mut w = StdioStream::from_writer(&title_with_codec_privates(), Box::new(writes.clone()));
+    for _ in 0..1000 {
+        w.write(&frame(&[7; 100])).unwrap();
+    }
+    w.finish().unwrap();
+    let n = writes.0.load(Ordering::SeqCst);
+    assert!(n <= 2, "{n} writes for 1000 small frames");
 }

@@ -1203,9 +1203,8 @@ fn finalize_failed_forces_incomplete_outcome() {
     );
 }
 
-// FIX 4: `MuxSource::Session` with a `title_index` past the disc's title
-// count must surface a clean `Error::MuxTrackRange` (E9011), NOT panic
-// on the out-of-range `titles.get(idx)`.
+// A session `title_index` past the disc's titles is `Error::DiscTitleRange` (E6005), the
+// same as an image's, and never a panic.
 #[test]
 fn mux_session_out_of_range_title_is_clean_error_not_panic() {
     // A live mux spawns the prefetch producer, a Drive holder.
@@ -1244,10 +1243,10 @@ fn mux_session_out_of_range_title_is_clean_error_not_panic() {
         &crate::ctx::Ctx::new(halt.clone()),
     )
     .expect_err("an out-of-range title index must be a clean error, not a panic");
-    // MuxTrackRange renders as "E9011: track/tracks".
-    assert!(
-        err.to_string().contains("E9011"),
-        "expected MuxTrackRange (E9011), got: {err}"
+    assert_eq!(
+        crate::error::error_code(&err),
+        Some(crate::error::E_DISC_TITLE_RANGE),
+        "got {err}"
     );
 }
 
@@ -1985,7 +1984,7 @@ fn write_progress_is_rate_limited() {
         (2..N as u64 / 4).contains(&writes),
         "{writes} BytesWritten for {N} frames"
     );
-    assert!(events.last.load(Ordering::SeqCst) <= out.bytes_written);
+    assert_eq!(events.last.load(Ordering::SeqCst), out.bytes_written);
 }
 
 // ── Regression C: Session key selection special-cases DVD ───────────────
@@ -3065,5 +3064,220 @@ fn the_selection_prunes_every_arm() {
         .unwrap_or_else(|e| panic!("{arm}: {e}"));
         let opened = spy.0.lock().unwrap().take().expect("opened");
         assert_eq!(opened.streams.len(), 1, "{arm}");
+    }
+}
+
+// A read that ends in `Halted` leaves the output cut short, whoever raised it.
+#[test]
+fn a_halted_read_ends_the_output_incomplete() {
+    let fs = FakeStream::new(1).with_frames(1000).halt_errs_at(2);
+    let (res, log) = run_into_spy(fs, &Halt::new(), None);
+    assert!(!res.expect("a stop is not an error").completed);
+    assert_eq!(log, vec!["finish_incomplete"]);
+}
+
+// `MuxOptions::default()` muxes a pre-scanned image and a bare live reader.
+#[test]
+fn default_options_read_an_image_and_a_live_reader() {
+    // A live mux spawns the prefetch producer, a Drive holder.
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("clip.iso");
+    std::fs::write(&iso, clear_audio_image(2)).unwrap();
+    let image = Source::from_image(
+        &iso,
+        ScannedTitle::new(clear_title(2), crate::disc::ContentFormat::BdTs),
+    );
+    for (arm, src) in [("image", image), ("live", clear_live(2, None))] {
+        let out = mux_with_keys(
+            src,
+            None,
+            "null://",
+            &MuxOptions::default(),
+            &Ctx::default(),
+        )
+        .unwrap_or_else(|e| panic!("{arm}: {e}"));
+        assert!(out.completed, "{arm}");
+    }
+}
+
+// The last `BytesWritten` is the final count, however far the consumer lags the pump.
+#[test]
+fn the_last_bytes_written_is_the_final_count() {
+    struct SlowSink(DiscTitle);
+    impl crate::pes::PesSink for SlowSink {
+        fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(())
+        }
+        fn finish(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn info(&self) -> &DiscTitle {
+            &self.0
+        }
+    }
+    let fs = FakeStream::new(1).with_frames(10);
+    let sink = SlowSink(fs.info.clone());
+    TEST_SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
+    let last = Arc::new(AtomicU64::new(0));
+    let seen = last.clone();
+    let ctx = Ctx::default().with_events(Arc::new(move |e: &Event<'_>| {
+        if let Event::BytesWritten { bytes, .. } = e {
+            seen.store(*bytes, Ordering::SeqCst);
+        }
+    }));
+    let out = drive_mux(Box::new(fs), "null://", &ctx, None, None).expect("muxes cleanly");
+    assert_eq!(last.load(Ordering::SeqCst), out.bytes_written);
+}
+
+// The TrueHD label probe is optional: a metadata export needs no frames.
+#[test]
+fn a_metadata_export_survives_an_unreadable_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.json");
+    let mut s = unsynced_truehd_stream(4, 64);
+    s.fail_read_at = Some(0);
+    let url = format!("json://{}", path.display());
+    let out = drive_mux(Box::new(s), &url, &Ctx::default(), None, None).expect("exports");
+    assert!(out.completed);
+    assert!(std::fs::metadata(&path).unwrap().len() > 0);
+}
+
+// `LateAacStream` with its late track made 16-bit stereo 48 kHz LPCM, whose config
+// (`cp`) is likewise known only once its first frame is read.
+struct LateLpcmStream {
+    inner: LateAacStream,
+    cp: Vec<u8>,
+}
+
+impl LateLpcmStream {
+    fn new(cp: Vec<u8>) -> Self {
+        let mut inner = LateAacStream::new();
+        if let crate::disc::Stream::Audio(a) = &mut inner.info.streams[1] {
+            a.codec = crate::disc::Codec::Lpcm;
+            a.sample_rate = crate::disc::SampleRate::S48;
+        }
+        LateLpcmStream { inner, cp }
+    }
+}
+
+impl crate::pes::PesSource for LateLpcmStream {
+    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+        crate::pes::PesSource::read(&mut self.inner)
+    }
+
+    fn info(&self) -> &DiscTitle {
+        &self.inner.info
+    }
+
+    fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
+        match track {
+            0 => crate::pes::PesSource::codec_private(&self.inner, 0),
+            _ => self.inner.aac_seen.then(|| self.cp.clone()),
+        }
+    }
+}
+
+// The header gave up on the config and declared 24-bit: 16-bit samples are widened to it.
+#[test]
+fn a_late_16_bit_lpcm_track_is_widened() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("late.mkv");
+    let url = format!("mkv://{}", path.display());
+    let src = LateLpcmStream::new(b"DVLP\x10".to_vec());
+    let out = drive_mux(Box::new(src), &url, &Ctx::default(), None, None).expect("muxes");
+    assert!(out.completed && out.undelivered_streams.is_empty());
+    let mut back =
+        crate::mux::mkvstream::MkvStream::open(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut audio = 0;
+    while let Some(f) = back.read().unwrap() {
+        if f.track != 1 {
+            continue;
+        }
+        audio += 1;
+        assert_eq!(f.data.len(), 48);
+        assert_eq!(f.data[..6], [0x11, 0x11, 0x00, 0x11, 0x11, 0x00]);
+    }
+    assert!(audio > 0);
+}
+
+// A late layout that differs from the declared track would be noise under its header.
+#[test]
+fn a_late_lpcm_layout_mismatch_is_left_out_and_reported() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("mkv://{}", dir.path().join("late.mkv").display());
+    // 0xB1: 7.1 at 48 kHz, on a track declared stereo.
+    let src = LateLpcmStream::new(crate::mux::codec::lpcm::tagged_layout(0xB1, 16));
+    let out = drive_mux(Box::new(src), &url, &Ctx::default(), None, None).expect("muxes");
+    assert!(out.completed);
+    assert_eq!(out.undelivered_streams, vec![1]);
+}
+
+// A title read with no key: 64 HD DVD audio packs, as written by `pack`.
+fn keyless_hddvd_mux(pack: impl Fn(u8) -> Vec<u8>) -> std::io::Result<MuxOutcome> {
+    use crate::disc::{
+        ColorSpace, ContentFormat, FrameRate, HdrFormat, Resolution, Stream, VideoStream,
+    };
+    let data: Vec<u8> = (0..64u8).flat_map(pack).collect();
+    let mut title = DiscTitle::empty();
+    title.content_format = ContentFormat::MpegPs;
+    title.streams = vec![Stream::Video(VideoStream {
+        pid: crate::mux::ps::DVD_VIDEO_PID,
+        codec: crate::disc::Codec::Mpeg2,
+        resolution: Resolution::R1080i,
+        frame_rate: FrameRate::F29_97,
+        hdr: HdrFormat::Sdr,
+        color_space: ColorSpace::Bt709,
+        display_aspect: None,
+        secondary: false,
+        label: Default::default(),
+        measured_cicp: None,
+    })];
+    title.extents = vec![crate::disc::Extent {
+        start_lba: 0,
+        sector_count: 64,
+    }];
+    let src = Source::from_reader(
+        Box::new(BadSectorImage { data, bad: None }),
+        ScannedTitle::new(title, ContentFormat::MpegPs),
+    );
+    let opts = MuxOptions {
+        batch_sectors: 64,
+        ..Default::default()
+    };
+    mux_with_keys(src, None, "null://", &opts, &Ctx::default())
+}
+
+// No key set says an HD DVD is encrypted: its packs do, and ciphertext is never written.
+#[test]
+fn an_encrypted_hd_dvd_title_without_keys_is_refused() {
+    use crate::aacs::hddvd::encrypt_pack;
+    use crate::aacs::hddvd::tests::{audio_pack, cpi};
+    // A live mux spawns the prefetch producer, a Drive holder.
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    let refused = keyless_hddvd_mux(|seed| {
+        let mut p = audio_pack(seed);
+        encrypt_pack(&mut p, &[0x42; 16], &cpi(1, 0));
+        p
+    })
+    .expect_err("ciphertext is not content");
+    assert_eq!(
+        crate::error::error_code(&refused),
+        Some(crate::error::E_NO_DISC_KEY),
+        "{refused}"
+    );
+    // A stale scrambling flag on clear packs is no refusal.
+    let stale = keyless_hddvd_mux(|seed| {
+        let mut p = audio_pack(seed);
+        p[20] |= 0x10;
+        p
+    });
+    if let Err(e) = stale {
+        assert_ne!(
+            crate::error::error_code(&e),
+            Some(crate::error::E_NO_DISC_KEY),
+            "{e}"
+        );
     }
 }

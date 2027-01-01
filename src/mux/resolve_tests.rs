@@ -811,3 +811,42 @@ fn build_iso_pipeline_dvd_none_keys_scrambled_hard_fails() {
         "a scrambled DVD title with no key must hard-fail, not build a scrambled-passthrough pipeline"
     );
 }
+
+// A container holds one title: any index opens it, says so, and is reported as title 0.
+#[test]
+fn a_container_opens_its_only_title_whatever_the_index() {
+    let url = "mkv:///no/such.mkv";
+    let opts = super::InputOptions {
+        title_index: Some(3),
+        ..Default::default()
+    };
+    let (opened, ev) = crate::testlog::capture(|| input(url, &opts, &crate::ctx::Ctx::default()));
+    let Err(e) = opened else {
+        panic!("no such file")
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    let warns = ev
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("one title"))
+        .count();
+    assert_eq!(warns, 1, "{ev:?}");
+    let source = crate::mux::source::open_source(
+        url,
+        crate::disc::ScanOptions::default(),
+        &crate::ctx::Ctx::default(),
+    )
+    .unwrap();
+    assert_eq!(source.provenance(3).title, 0);
+}
+
+#[test]
+fn an_empty_mp4_input_path_is_refused() {
+    let opened = input("mp4://", &Default::default(), &crate::ctx::Ctx::default());
+    let Err(e) = opened else {
+        panic!("an empty path opens nothing")
+    };
+    assert_eq!(
+        crate::error::error_code(&e),
+        Some(crate::error::E_STREAM_URL_MISSING_PATH)
+    );
+}
