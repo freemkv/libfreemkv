@@ -45,20 +45,31 @@ pub struct MkbRecord {
     pub body: Vec<u8>,
 }
 
+/// The most records [`walk_mkb`] returns; an MKB has one record of each type it carries.
+const MAX_MKB_RECORDS: usize = 65_536;
+
 /// Walk an MKB into a flat list of records.
 ///
 /// MKB record framing per AACS: 1 byte type, 3 bytes BE length
 /// INCLUDING the 4-byte header, followed by payload. The walker stops
 /// at the first `(type=0, len=0)` end marker or at end of buffer.
+/// At most 65,536 records are returned.
 pub fn walk_mkb(mkb: &[u8]) -> Vec<MkbRecord> {
-    mkb_records(mkb)
+    let mut records = mkb_records(mkb);
+    let out: Vec<MkbRecord> = records
+        .by_ref()
+        .take(MAX_MKB_RECORDS)
         .map(|(offset, rec_type, rec_len)| MkbRecord {
             offset,
             rec_type,
             rec_len,
             body: mkb[offset + 4..offset + rec_len].to_vec(),
         })
-        .collect()
+        .collect();
+    if records.next().is_some() {
+        tracing::warn!(target: "freemkv::disc", kept = out.len(), "MKB with too many records: the rest are ignored");
+    }
+    out
 }
 
 // THE single MKB record-framing walker: 4-byte header (type + BE24 length) then body, stopping
@@ -112,10 +123,9 @@ pub enum AacsVersion {
     V21,
 }
 
-/// AACS major version as the small integer threaded through the scan / key
-/// paths (`AacsState.version`, `DiscInputs.version`, `DiscInputsCtx::new`):
-/// 1 = AACS 1.0 (BD), 2 = AACS 2.x (UHD). Centralised so the bare `1`/`2` — and
-/// the V10-vs-else stride choice it drives — lives in exactly one place.
+/// AACS major version as the small integer threaded through the scan / key paths
+/// (`AacsState.version`, `DiscInputs.version`): 1 = AACS 1.0 (BD), 2 = AACS 2.x (UHD).
+/// Compare with these names or [`AacsVersion::from_major`], not with a literal.
 pub const AACS_MAJOR_BD: u8 = 1;
 
 /// AACS major version 2 (UHD-BD, 2.0 / 2.1): see [`AACS_MAJOR_BD`].
@@ -173,14 +183,18 @@ pub fn resolve_aacs_version(
     }
 }
 
+// Whether a record is a Verify-Media-Key record (0x81 AACS 1.0, 0x86 AACS 2.x) that holds
+// the 16 bytes of mk_dv.
+pub(crate) fn is_mk_dv_record(rec_type: u8, body_len: usize) -> bool {
+    matches!(rec_type, REC_VERIFY_MEDIA_KEY_V1 | REC_VERIFY_MEDIA_KEY_V2) && body_len >= 16
+}
+
 /// Find Verify Media Key Record (type 0x81 for AACS 1.0, 0x86 for AACS 2.0/2.1) in MKB.
 /// 0x81: `[C]` §3.2.5.1.4. 0x86 (AACS 2.x): `[RE]` — not in the public spec (from real 2.x MKBs).
 pub(crate) fn mkb_find_mk_dv(mkb: &[u8]) -> Option<[u8; 16]> {
     // Verify-Media-Key record (0x81 for AACS 1.0, 0x86 for AACS 2.x): mk_dv is
     // the 16 bytes at record offset 4 (body offset 0). Needs rec_len >= 20.
-    let found = mkb_records(mkb).find(|&(_, rt, len)| {
-        (rt == REC_VERIFY_MEDIA_KEY_V1 || rt == REC_VERIFY_MEDIA_KEY_V2) && len >= 20
-    });
+    let found = mkb_records(mkb).find(|&(_, rt, len)| is_mk_dv_record(rt, len - 4));
     match found {
         Some((o, rec_type, rec_len)) => {
             let mut dv = [0u8; 16];

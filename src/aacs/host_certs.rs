@@ -25,6 +25,9 @@ pub fn collect_host_certs_with_halt(
     mkb: Option<u32>,
     halt: Option<&Halt>,
 ) -> Result<Vec<crate::aacs::types::HostCert>> {
+    if let Some(halt) = halt {
+        halt.check()?;
+    }
     let mut host_certs: Vec<crate::aacs::types::HostCert> = Vec::new();
     if let Some(c) = &opts.credentials {
         host_certs.extend(c.host_certs.iter().cloned());

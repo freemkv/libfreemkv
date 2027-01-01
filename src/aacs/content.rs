@@ -301,12 +301,13 @@ pub fn ts_sync_count(unit: &[u8]) -> usize {
     count
 }
 
-/// Number of BD-TS packets in the unit — the maximum possible sync count.
+/// The most sync bytes [`ts_sync_count`] can find in `unit`: one per BD-TS packet, a trailing
+/// partial one included when its sync byte is there.
 pub fn ts_packet_total(unit: &[u8]) -> usize {
-    // One sync byte per 192-byte BD-TS packet (at offset 4 of each). The old
-    // `(len - 4) / BD_SOURCE_PACKET_BYTES + 1` over-counted by one for lengths of the
-    // form `4 + k·192`.
-    unit.len() / BD_SOURCE_PACKET_BYTES
+    // Offsets 4, 196, ... below the length.
+    unit.len()
+        .saturating_sub(4)
+        .div_ceil(BD_SOURCE_PACKET_BYTES)
 }
 
 // The Program-Stream arm of [`is_clean`] (HD-DVD `.evo`): no pack still flagged scrambled and

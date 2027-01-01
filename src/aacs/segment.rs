@@ -181,7 +181,7 @@ pub fn fmts_key_ranges(
         let sector = crate::consts::SECTOR_BYTES as u64;
         let expected_delta = (end_byte - 1) / sector - start_byte / sector;
         if b >= a && (b - a) as u64 == expected_delta {
-            ranges.push((a, b + 1, index_to_key_idx(s.index)));
+            ranges.push((a, b.saturating_add(1), index_to_key_idx(s.index)));
         }
     }
     ranges
