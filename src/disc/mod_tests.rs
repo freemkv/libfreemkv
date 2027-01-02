@@ -1,5 +1,4 @@
 use super::*;
-use crate::test_util::parts;
 use crate::test_util::parts::{audio_stream, extent, subtitle_stream, video_stream};
 use crate::udf::fixture::{dir, mount};
 

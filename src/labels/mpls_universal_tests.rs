@@ -117,7 +117,7 @@ fn parse_dedups_across_playlists_and_skips_a_bad_one() {
         )],
     );
     let (mut disc, udf) = mount(&root);
-    let got = parse(&mut disc, &udf).expect("labels");
+    let got = parse(&mut disc, &udf, &Playlists::default()).expect("labels");
     assert_eq!(got.labels.len(), 1);
 }
 

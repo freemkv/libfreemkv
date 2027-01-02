@@ -34,7 +34,7 @@ impl MemDisc {
 }
 impl SectorRead for MemDisc {
     fn read_sectors(&mut self, lba: u32, buf: &mut [u8], _retry: bool) -> std::io::Result<usize> {
-        for (i, s) in buf.chunks_exact_mut(2048).enumerate() {
+        for (i, s) in buf.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
             let at = lba + i as u32;
             s.copy_from_slice(self.sectors.get(&at).unwrap_or(&[0u8; 2048]));
         }
@@ -1240,26 +1240,6 @@ fn scan_dvd_titles_nav_target_is_matched_by_vts_number() {
     let (titles, nav_feature, _) = scan_dvd_titles(&mut disc, &udf).expect("scan");
     assert_eq!(titles.len(), 2);
     assert_eq!(nav_feature, Some(1));
-}
-
-fn one_title_dvd(disc: &mut MemDisc) -> udf::UdfFs {
-    build_video_ts_fs(
-        disc,
-        &[
-            FileSpec {
-                name: "VIDEO_TS.IFO".into(),
-                icb_lba: 60,
-                data_lba: 5000,
-                contents: build_vmg(&[(1, 1, 1)]),
-            },
-            FileSpec {
-                name: "VTS_01_0.IFO".into(),
-                icb_lba: 62,
-                data_lba: 6000,
-                contents: build_vts(0, 0x00, &[], &[], &[(0, 9)], false),
-            },
-        ],
-    )
 }
 
 /// chapter_times from the IFO become Chapter entries with ordinal
