@@ -2320,7 +2320,12 @@ fn damage_in_the_input_is_counted_once_per_pes() {
     let next = next.concat();
     let mut noise = vec![0xEE; BD_SOURCE_PACKET_BYTES];
     noise[4] = 0;
-    let rows: [(&str, Vec<u8>, u64); 17] = [
+    let rows: [(&str, Vec<u8>, u64); 18] = [
+        (
+            "a damaged start behind a whole PES",
+            [&whole[..], &next, &rest(8)].concat(),
+            1,
+        ),
         (
             "a damaged start behind a cut PES",
             [&s0[..], &c1, &c2, &next, &rest(8)].concat(),
@@ -2389,6 +2394,32 @@ fn damage_in_the_input_is_counted_once_per_pes() {
         demux.flush();
         assert_eq!(lost_count(&demux), want, "{row}");
     }
+}
+
+// Sound joined across a hole that hides in step, then cut at the end: left out, and said so once.
+#[test]
+fn sound_left_out_at_the_end_is_logged_once() {
+    let pid = 0x1100;
+    let sound = audio_pes(pid, 0);
+    let mut noise = [0xEE_u8; BD_SOURCE_PACKET_BYTES];
+    noise[4] = 0;
+    let data = [
+        &sound[0][..],
+        &noise.repeat(32),
+        &sound[1],
+        &noise.repeat(3),
+    ]
+    .concat();
+    let mut demux = TsDemuxer::new(&[pid]);
+    let (out, events) = crate::testlog::capture(|| {
+        let mut out = demux.feed_at(0, &data);
+        out.extend(demux.flush());
+        out
+    });
+    assert!(out.is_empty());
+    assert_eq!(lost_count(&demux), 1);
+    let said = (events.iter()).filter(|e| e.message().contains("lost its tail"));
+    assert_eq!(said.count(), 1);
 }
 
 #[test]
