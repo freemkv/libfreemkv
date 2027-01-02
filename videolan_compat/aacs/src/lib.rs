@@ -169,14 +169,6 @@ impl Aacs {
 
     // Decrypts an aligned unit with the key in use, or looks for the one that fits.
     fn decrypt(&self, keys: &[UnitCipher], unit: &mut [u8]) -> bool {
-        let opens = |key: &UnitCipher, unit: &mut [u8]| {
-            key.decrypt(unit);
-            let whole = content::ts_sync_count(unit) == ALIGNED_UNIT_LEN / 192;
-            if whole {
-                content::mark_clear(unit);
-            }
-            whole
-        };
         let known = match keys {
             [_] => 0,
             _ => self.unit.load(Ordering::Relaxed),
@@ -184,6 +176,11 @@ impl Aacs {
         if known != NOT_KNOWN {
             return keys.get(known).is_some_and(|key| opens(key, unit));
         }
+        self.search(keys, unit)
+    }
+
+    // Decrypts an aligned unit with the key that fits, and keeps to that key.
+    fn search(&self, keys: &[UnitCipher], unit: &mut [u8]) -> bool {
         keys.iter().enumerate().any(|(at, key)| {
             let mut copy = unit.to_vec();
             let fits = opens(key, &mut copy);
@@ -194,6 +191,15 @@ impl Aacs {
             fits
         })
     }
+}
+
+fn opens(key: &UnitCipher, unit: &mut [u8]) -> bool {
+    key.decrypt(unit);
+    let whole = content::ts_sync_count(unit) == ALIGNED_UNIT_LEN / 192;
+    if whole {
+        content::mark_clear(unit);
+    }
+    whole
 }
 
 // The place of the key of a title; title 0 is the Top Menu.

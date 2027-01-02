@@ -194,6 +194,34 @@ fn a_selected_title_uses_the_key_of_its_unit() {
 }
 
 #[test]
+fn a_search_leaves_a_title_that_was_selected_meanwhile() {
+    let test = Test::blu_ray();
+    test.keys(&format!("| V | {}", hex(&vuk())));
+    let aacs = test.opened();
+    unsafe { aacs_select_title(aacs.0, 1) };
+    let keys = UNITS.map(|key| UnitCipher::new(&key));
+    let (mut sealed, plain) = unit(&UNITS[1], 5);
+    assert!(unsafe { &*aacs.0 }.search(&keys, &mut sealed));
+    assert!(sealed == plain);
+    assert!(plays(&aacs, &UNITS[0], 5));
+}
+
+#[test]
+fn a_handle_that_opens_again_starts_anew() {
+    let test = Test::blu_ray();
+    let (aacs, error) = test.open();
+    assert_eq!(error, disc::NO_CONFIG);
+    test.keys(&format!("| V | {}", hex(&vuk())));
+    let disc = c_path(&test.path("disc"));
+    let open = || unsafe { aacs_open_device(aacs.0, disc.as_ptr(), null()) };
+    assert_eq!(open(), 0);
+    unsafe { aacs_select_title(aacs.0, 2) };
+    assert!(plays(&aacs, &UNITS[1], 5));
+    assert_eq!(open(), 0);
+    assert!(plays(&aacs, &UNITS[0], 5));
+}
+
+#[test]
 fn a_disc_opens_with_any_of_the_keys_of_its_entry() {
     let test = Test::blu_ray();
     let [a, b] = UNITS.map(|key| hex(&key));
