@@ -220,11 +220,7 @@ impl KeyLoss {
 pub fn append_length_prefixed_as_annex_b_sized(out: &mut Vec<u8>, data: &[u8], length_size: usize) {
     for (_, nal) in prefixed_nals(data, clamp_length_size(length_size)) {
         out.extend_from_slice(&START_CODE);
-        // In pieces: glibc copies a large block with `rep movsb`, and where the two places do
-        // not line up that is slow on AMD Zen 3 and 4: M2TS took half as long again.
-        for piece in nal.chunks(2048) {
-            out.extend_from_slice(piece);
-        }
+        out.extend_from_slice(nal);
     }
 }
 
