@@ -163,10 +163,14 @@ volume_set() { # IMAGE THEIRS OURS
     for place in 20 28; do
         at+=($(($(od -An -t u4 -j $((256 * 2048 + place)) -N 4 "$1") * 2048 + 72)))
     done
-    cmp -n 128 -i "${at[0]}:0" "$1" "$3" || fail "not the volume set of the main descriptors"
-    cmp -n 128 -i "${at[1]}:0" "$1" "$2" || fail "volume_set: theirs answers something new"
     ! cmp -s -n 128 "$2" "$3" || fail "volume_set: there is no difference any more"
-    dd if="$3" of="$2" bs=128 count=1 conv=notrunc status=none
+    # udfread.c opens the image twice and writes the same each time, this first.
+    for place in 0 $(($(wc -c < "$2") / 2)); do
+        cmp -n 128 -i "${at[0]}:$place" "$1" "$3" ||
+            fail "not the volume set of the main descriptors"
+        cmp -n 128 -i "${at[1]}:$place" "$1" "$2" || fail "volume_set: theirs answers something new"
+        dd if="$3" of="$2" bs=1 skip="$place" seek="$place" count=128 conv=notrunc status=none
+    done
 }
 
 # Compares the run `name.$2` with the one that used their library.
@@ -280,7 +284,7 @@ for name in udfread-api udf-conformance; do
     echo "$name: $tests tests"
 done
 for folder in "$theirs/lib" "$work/lib"; do
-    "$theirs/tests/abi_check.sh" "$folder/libudfread.so.3" "$theirs" | tee "$work/abi.txt"
+    bash "$theirs/tests/abi_check.sh" "$folder/libudfread.so.3" "$theirs" | tee "$work/abi.txt"
     # It ends with 0 as well when it could not look.
     grep -q '^abi_check: OK' "$work/abi.txt" || fail "libudfread of $folder exports other functions"
 done
