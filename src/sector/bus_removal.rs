@@ -5,7 +5,6 @@ use crate::error::{Error, Result};
 
 use super::SectorSource;
 
-pub(crate) use ::aacs::bus_removal::{BusGate, debus_read};
 pub use ::aacs::bus_removal::{BusMap, BusStage, UnmappedStreamFile};
 
 /// Refuse a whole-disc image (`iso://`, sweep, patch) read through `reader`
