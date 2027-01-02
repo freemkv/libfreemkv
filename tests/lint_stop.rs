@@ -390,7 +390,7 @@ fn no_thread_sleep_on_op_paths() {
         ),
         (
             "src/mux/network.rs",
-            "accept_staged",
+            "accept_from",
             "halt-checked accept poll; open item: convert to Halt::wait",
         ),
     ];
