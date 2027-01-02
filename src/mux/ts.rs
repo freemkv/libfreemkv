@@ -445,7 +445,7 @@ impl TsDemuxer {
     /// aligned input by buffering leftover bytes between calls. Returns
     /// completed PES packets.
     ///
-    /// An ISO batch (510 sectors) is a whole number of 192-byte packets, but a read cut
+    /// An ISO batch (1020 sectors) is a whole number of 192-byte packets, but a read cut
     /// short, an extent tail or another source's chunk need not be. Such a remainder is not
     /// joined with the next input into a combined Vec: one boundary packet is spliced from
     /// a stack buffer, then the rest of `data` is processed in place.

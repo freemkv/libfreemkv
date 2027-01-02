@@ -46,6 +46,12 @@ pub fn setup<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     })
 }
 
+/// Close an image just written, once it is on the disk: writing it out would slow the first case.
+pub fn on_disk(image: std::io::BufWriter<std::fs::File>) {
+    let file = image.into_inner().expect("flush image");
+    file.sync_all().expect("sync image");
+}
+
 /// User plus system CPU seconds this process has used so far.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn cpu_seconds() -> f64 {

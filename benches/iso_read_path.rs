@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{bench_mib, encrypted_unit, measure, repeat, report, setup, wanted};
+use common::{bench_mib, encrypted_unit, measure, on_disk, repeat, report, setup, wanted};
 use libfreemkv::sector::{FileSectorSource, SectorSource};
 use libfreemkv::test_util::keyed_reader;
 use std::io::Write;
@@ -65,7 +65,7 @@ fn write_image(path: &std::path::Path, units: u32) {
     for n in 0..units {
         w.write_all(&encrypted_unit(n, &KEY)).expect("write unit");
     }
-    w.flush().expect("flush image");
+    on_disk(w);
 }
 
 fn run(name: &str, path: &std::path::Path, file_sectors: u32, batch: u16, threads: usize) {
