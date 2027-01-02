@@ -7,7 +7,7 @@ use crate::bytes::{be16_at, be32_at};
 
 /// One playback/title object in `index.bdmv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlaybackObj {
+pub enum PlaybackObj {
     /// HDMV title. `id_ref` indexes `MovieObject.bdmv`; `0xffff` means "no
     /// object".
     Hdmv { id_ref: u16 },
@@ -21,7 +21,7 @@ pub(crate) enum PlaybackObj {
 /// The parsed index: the two entry objects plus the title table (title numbers
 /// `1..=titles.len()` map to `titles[i-1]`; title 0 is the Top Menu).
 #[derive(Debug, Clone)]
-pub(crate) struct Index {
+pub struct Index {
     pub first_play: PlaybackObj,
     pub top_menu: PlaybackObj,
     pub titles: Vec<PlaybackObj>,
@@ -47,7 +47,7 @@ fn parse_obj(d: &[u8], o: usize) -> Option<PlaybackObj> {
 }
 
 /// Parse `index.bdmv`. Returns `None` on any structural problem.
-pub(crate) fn parse(d: &[u8]) -> Option<Index> {
+pub fn parse(d: &[u8]) -> Option<Index> {
     if d.get(0..4)? != b"INDX" {
         return None;
     }

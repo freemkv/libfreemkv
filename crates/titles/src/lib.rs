@@ -2,7 +2,6 @@
 
 // Items hidden from the documentation are for libfreemkv alone.
 
-mod bdnav;
 mod bluray;
 mod bytes;
 pub mod clpi;
@@ -13,7 +12,6 @@ pub mod diag;
 pub mod dvd;
 #[doc(hidden)]
 pub mod dvd_streams;
-mod dvdnav;
 mod error;
 #[cfg(test)]
 mod harness;
@@ -33,11 +31,11 @@ pub mod text;
 mod text_ids;
 mod title;
 
-pub use bdnav::bdjo;
 pub use error::{Error, Result};
 pub use hddvd::playlist_name as hddvd_playlist_name;
 #[doc(hidden)]
 pub use hddvd::{HDDVD_CLIP_EXT, MAX_HDDVD_CLIPS, MAX_HDDVD_EXTENTS, MAX_XPL_TITLES};
+pub use menus::bluray::bdjo;
 pub use ranking::{
     CANONICAL_TITLE_ORDER_KEYS, FeaturePlaylistHint, MAIN_FEATURE_ORDER_KEYS, TitleRank,
     canonical_title_order, first_play_bluray, main_feature_order, rank_titles, sort_canonical,

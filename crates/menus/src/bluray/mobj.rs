@@ -9,9 +9,9 @@
 
 use crate::bytes::be16_at;
 
-// One decoded 12-byte navigation command.
+/// One decoded 12-byte navigation command, by the fields of its opcode word and its operands.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Cmd {
+pub struct Cmd {
     pub op_cnt: u8,
     pub grp: u8,
     pub sub_grp: u8,
@@ -26,7 +26,7 @@ pub(crate) struct Cmd {
 
 /// One HDMV navigation program.
 #[derive(Debug, Clone)]
-pub(crate) struct MovieObject {
+pub struct MovieObject {
     pub cmds: Vec<Cmd>,
 }
 
@@ -57,7 +57,7 @@ fn decode_cmd(b: &[u8]) -> Cmd {
 
 /// Parse `MovieObject.bdmv` into its programs. Returns `None` on any structural
 /// problem.
-pub(crate) fn parse(d: &[u8]) -> Option<Vec<MovieObject>> {
+pub fn parse(d: &[u8]) -> Option<Vec<MovieObject>> {
     if d.get(0..4)? != b"MOBJ" {
         return None;
     }

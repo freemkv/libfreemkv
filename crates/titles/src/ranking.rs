@@ -1,6 +1,6 @@
 //! Title order: the canonical physical order and the main-feature choice on top of it.
 
-use crate::{AudioChannels, AudioStream, Codec, DiscTitle, Stream, bdnav};
+use crate::{AudioChannels, AudioStream, Codec, DiscTitle, Stream};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, HashSet};
 use udf::{SectorRead, UdfFs};
@@ -66,7 +66,7 @@ impl Ord for TotalF64 {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TitleRank {
     /// The disc's own HDMV navigation (played like a real player by the
-    /// `bdnav` VM) reaches this video-bearing title as the feature —
+    /// `menus` crate) reaches this video-bearing title as the feature —
     /// the authoritative `nav-feature` signal, above `authoring`.
     pub nav: bool,
     /// The disc's authoring names this (video-bearing, non-composite,
@@ -213,7 +213,7 @@ pub fn first_play_bluray<R: SectorRead + ?Sized>(
         })
         .map(|t| t.playlist_id)
         .collect();
-    bdnav::resolve_feature(&mut reader, fs, |id| candidates.contains(&id))
+    menus::bluray::first_play(&mut reader, fs, |id| candidates.contains(&id))
 }
 
 // The one definition of the canonical order, as a sort key: a sort computes each title's

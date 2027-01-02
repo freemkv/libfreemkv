@@ -12,7 +12,7 @@ use crate::{
 };
 use udf::{Fault, SECTOR_BYTES, SectorRead};
 
-// Reads and parses a VMG copy (VIDEO_TS.IFO or .BUP), returning its bytes for dvdnav reuse.
+// Reads and parses a VMG copy (VIDEO_TS.IFO or .BUP), returning its bytes for the navigation.
 fn load_vmg(
     reader: &mut dyn SectorRead,
     udf_fs: &udf::UdfFs,
@@ -196,11 +196,20 @@ pub(crate) fn scan_dvd_titles(
     // Follow the disc's First-Play navigation like a player would, to find the
     // nav-chosen feature title (issue #40); a failure yields `None`, so it only re-ranks.
     // A title the BUP's table restored is missing from the IFO's.
-    let nav_target = dvd_info
-        .bup_vmg
-        .as_deref()
-        .and_then(|bup| crate::dvdnav::resolve_main_title(reader, udf_fs, Some(bup)))
-        .or_else(|| crate::dvdnav::resolve_main_title(reader, udf_fs, Some(&vmg_bytes)));
+    let first_play = |vmg: &[u8]| {
+        let first = menus::dvd::first_play(vmg)?;
+        tracing::debug!(
+            target: "titles",
+            title = first.title,
+            vtsn = first.vtsn,
+            vts_ttn = first.vts_ttn,
+            "nav resolved main-feature title from First-Play program"
+        );
+        Some(first)
+    };
+    let nav_target = (dvd_info.bup_vmg.as_deref())
+        .and_then(first_play)
+        .or_else(|| first_play(&vmg_bytes));
     let mut nav_feature: Option<u16> = None;
 
     let mut titles = Vec::new();

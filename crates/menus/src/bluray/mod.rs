@@ -1,35 +1,32 @@
-//! BD/UHD HDMV navigation resolver — "mimic a real player" for main-feature
-//! title selection. It reads `/BDMV/index.bdmv` + `/BDMV/MovieObject.bdmv` and
-//! runs a faithful, bounded HDMV navigation VM to find the playlist the disc's
-//! own First-Play navigation plays as the feature.
-//!
-//!
-//! Contract: read-only, bounded, and never panics or hard-fails.
+//! What a Blu-ray or UHD plays when it is put in a player: its index, its navigation programs and
+//! its BD-J objects, read as data, and a bounded interpreter of the programs.
 
 pub mod bdjo;
-pub(crate) mod index;
-pub(crate) mod mobj;
+pub mod index;
+pub mod mobj;
 pub(crate) mod vm;
 
 use udf::SectorRead;
 use udf::UdfFs;
 
-// Resolve the playlist id First-Play navigation plays as the feature, among ids the caller
-// marks as feature candidates (`is_feature_candidate`). Returns `None` for BD-J discs,
-// malformed nav data, or non-convergence.
-pub fn resolve_feature(
+/// The number of the playlist that First Play leads to, among those that `is_feature` accepts: a
+/// film and not a logo or trailer. `None` for a disc that starts a Java program, for damaged navigation
+/// files, and when the programs come to no end or depend on a setting of the player.
+///
+/// It reads `/BDMV/index.bdmv` and `/BDMV/MovieObject.bdmv`. It never panics.
+pub fn first_play(
     reader: &mut dyn SectorRead,
-    udf: &UdfFs,
-    is_feature_candidate: impl Fn(u16) -> bool,
+    fs: &UdfFs,
+    is_feature: impl Fn(u16) -> bool,
 ) -> Option<u16> {
     // Belt-and-suspenders: the parsers and VM are written panic-free and bounded,
     // but a navigation resolver must NEVER take down a scan — swallow any
     // unexpected panic and abstain.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        resolve_inner(reader, udf, &is_feature_candidate)
+        resolve_inner(reader, fs, &is_feature)
     }))
     .unwrap_or_else(|_| {
-        tracing::warn!(target: "titles", "bdnav: the navigation resolver panicked; the main title is ranked without it");
+        tracing::warn!(target: "menus", "bdnav: the navigation resolver panicked; the main title is ranked without it");
         None
     })
 }
@@ -56,14 +53,14 @@ fn nav_file<T>(
         Ok(data) => {
             let parsed = parse(&data);
             if parsed.is_none() {
-                tracing::warn!(target: "titles", path, "bdnav: navigation file does not parse; the main title is ranked without it");
+                tracing::warn!(target: "menus", path, "bdnav: navigation file does not parse; the main title is ranked without it");
             }
             parsed
         }
         Err(udf::Error::NotFound { .. }) => None,
         Err(e) if e.ends(reader) => None,
         Err(e) => {
-            tracing::warn!(target: "titles", path, error = %e, "bdnav: navigation file unreadable; the main title is ranked without it");
+            tracing::warn!(target: "menus", path, error = %e, "bdnav: navigation file unreadable; the main title is ranked without it");
             None
         }
     }

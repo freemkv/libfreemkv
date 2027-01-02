@@ -32,3 +32,6 @@ does not decrypt or read drives. The streams of an HD DVD and the stream names i
 are not here either.
 
 Part of [freemkv](https://github.com/freemkv/freemkv). MIT licence.
+
+Missing: the discs of DVD recorders, DVD-Audio, and the sector of a time in a title. See the
+[roadmap](https://github.com/freemkv/libfreemkv/blob/main/ROADMAP.md).
