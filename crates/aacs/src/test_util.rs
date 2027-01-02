@@ -208,6 +208,35 @@ pub fn container(kind: u8, title_key_ptr: u16, data: &[u8]) -> Vec<u8> {
     file
 }
 
+/// The same as a disc has it: `name` and the data encrypted with `key` as `kind` asks for, and behind
+/// them room for the hashes or the MAC.
+pub fn encapsulated(
+    kind: u8,
+    title_key_ptr: u8,
+    name: &[u8],
+    data: &[u8],
+    key: &[u8; 16],
+) -> Vec<u8> {
+    let mut file = container(kind, title_key_ptr.into(), data);
+    let (start, name_len) = (crate::container::START_LEN, name.len());
+    file[start..crate::hddvd::FILE_DATA].fill(0);
+    file[start..start + name_len].copy_from_slice(name);
+    let encrypted = match kind {
+        0x01 | 0x11 => file.len() - start,
+        0x21 => crate::hddvd::FILE_DATA - start,
+        _ => 0,
+    };
+    let more = match kind {
+        0x11 => 4 * (file.len() - start).div_ceil(512),
+        0x02 => 16,
+        0x12 => 4,
+        _ => 0,
+    };
+    crate::crypto::aes_cbc_encrypt(key, &mut file[start..][..encrypted / 16 * 16]);
+    file.resize(file.len() + more, 0xA5);
+    file
+}
+
 /// A CPS Unit Usage File with the first two bytes of its Basic CCI and its number of titles,
 /// `enhanced` the first eight of them.
 pub fn cps_unit_usage(flags: [u8; 2], titles: u16, enhanced: u8) -> Vec<u8> {

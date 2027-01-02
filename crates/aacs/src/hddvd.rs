@@ -9,6 +9,7 @@
 //! `01` or `10` (§4.3.2). NV_PCK and ADV_PCK are never encrypted (§4.3.1).
 
 use crate::SECTOR_BYTES;
+use crate::container::{self, Container};
 use crate::crypto::{
     aes_ecb_decrypt_with_cipher, cbc_decrypt_blocks, new_cipher_for, new_decrypt_cipher,
 };
@@ -145,11 +146,8 @@ fn content_key(title_key: &aes::Aes128, pack: &[u8], cpi: &Cpi) -> [u8; 16] {
     kc
 }
 
-// A file in an AACS container: "AACS", its kind, the number of its Title Key, the length of its
-// data, its name, then zeros up to the data. Not in `[HD]`: measured on discs.
-const FILE_KEY_PTR: usize = 5;
-const FILE_LEN: usize = 7;
-const FILE_CIPHERTEXT: usize = 11;
+// `[HD]` Table 4-10: a container is encrypted from its name on. See [`crate::container`].
+const FILE_CIPHERTEXT: usize = container::START_LEN;
 /// Where the data of a file in an AACS container starts.
 pub const FILE_DATA: usize = 283;
 
@@ -165,14 +163,10 @@ pub struct FileHeader {
 /// The header of `file`, a whole AACS container; `None` for anything else, a container that is not
 /// encrypted, and one that is cut short.
 pub fn file_header(file: &[u8]) -> Option<FileHeader> {
-    let head = file.get(..FILE_DATA)?;
-    // 0x11 is a text file that a content hash table lists.
-    if !head.starts_with(b"AACS") || !matches!(head[4], 0x01 | 0x11) {
-        return None;
-    }
-    let len = u32::from_be_bytes(*head[FILE_LEN..].first_chunk()?) as usize;
+    let found = Container::parse(file.get(..FILE_DATA)?).filter(Container::is_encrypted)?;
+    let len = found.len as usize;
     (len <= file.len() - FILE_DATA).then_some(FileHeader {
-        title_key_ptr: u16::from_be_bytes(*head[FILE_KEY_PTR..].first_chunk()?).into(),
+        title_key_ptr: found.title_key_ptr,
         len,
     })
 }
@@ -193,7 +187,7 @@ pub fn encrypt_file(file: &mut [u8], title_key: &[u8; 16]) {
 
 /// A Title Key made ready for use; make one per key, not one per pack.
 #[derive(Clone)]
-pub struct PackCipher(aes::Aes128);
+pub struct PackCipher(pub(crate) aes::Aes128);
 
 impl PackCipher {
     /// Makes `title_key` ready.
