@@ -14,7 +14,7 @@ use super::*;
 use crate::Error;
 use crate::error::held;
 use crate::testlog::{CapturedEvent, capture};
-use packetizer::{Frame, FrameSource as _};
+use packetizer::FrameSource as _;
 use std::io::Cursor;
 
 const DISPLAY_UNIT: u32 = 0x54B2;

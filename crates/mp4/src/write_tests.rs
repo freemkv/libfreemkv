@@ -811,7 +811,7 @@ fn a_real_audio_step_back_is_not_repaired() {
 // A keyframe at 100 s, then 400 AC-3 frames from `start`, frame 300 at `bad`.
 fn audio_with_one_bad_time(start: i64, bad: i64) -> Mp4Sink<Out> {
     let mut s = sink(&marked_title(&[Codec::Ac3]));
-    let sound = |n| ac3(1, if n == 300 { bad } else { start + n * 32 * MS });
+    let sound = |n: i64| ac3(1, if n == 300 { bad } else { start + n * 32 * MS });
     let frames = std::iter::once(picture(100 * NS, true)).chain((0..400).map(sound));
     for (byte, mut f) in (0..).zip(frames) {
         f.source = Some(SourcePos::at_byte(byte));

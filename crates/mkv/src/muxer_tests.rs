@@ -1569,7 +1569,8 @@ fn mp2_channels_come_from_the_bitstream() {
     let cut = &five_one[..20];
 
     // (declared, frames, count read; `None` leaves the declared one)
-    let rows: [(u8, &[&[u8]], Option<u8>); 15] = [
+    type Row<'a> = (u8, &'a [&'a [u8]], Option<u8>);
+    let rows: [Row; 15] = [
         (6, &[&ext_stereo], Some(2)),
         (6, &[&ext_mono], Some(1)),
         (6, &[&ext_dual], Some(2)),
@@ -1991,7 +1992,7 @@ fn mkv_stream_leaves_out_unmappable_codecs() {
     s.set_track_timing(1, Default::default()).unwrap();
     for track in 0..4 {
         let data = vec![0x10 + track as u8; 8];
-        let frame = packetizer::test_util::pes_frame(track, 0, true, data);
+        let frame = pes_frame(track, 0, true, data);
         s.write(&frame).unwrap();
     }
     s.finish().unwrap();
