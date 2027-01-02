@@ -1,6 +1,5 @@
-//! Fallback for targets without a known sequential-readahead hint
-//! (BSDs, illumos, etc.). No-op — reads still work, they just don't
-//! get the OS-level prefetch widening.
+//! Systems without these hints. Windows takes one only when a file is opened, and as a flag that
+//! `File::open` does not set.
 
 use std::fs::File;
 

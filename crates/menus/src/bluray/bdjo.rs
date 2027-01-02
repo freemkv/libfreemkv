@@ -1,22 +1,9 @@
-//! Minimal, read-only parser for `/BDMV/BDJO/*.bdjo` — the BD-J Object files.
-//!
-//! Only the Application Management Table (AMT) is decoded, and only the four
-//! fields the issue #45 Tier-2 menu-walk needs from each application record:
-//! its `application_control_code` (1 = AUTOSTART), `base_directory`,
-//! `classpath_extension`, and `initial_class` (the Xlet's fully-qualified class
-//! name). Everything else in the file is skipped by width.
-//!
-//! Layout follows the published BD-J Object (BDJO) file format: a fixed 48-byte
-//! header (8-byte magic+version, then a 40-byte section-address table that real
-//! players skip), followed by the terminal-info, app-cache-info,
-//! accessible-playlists, and application-management-table sections in sequence.
-//!
-//! This is a DOCUMENTED BINARY FORMAT read as data, never executed. Every field
-//! is bounds-checked and any malformed input yields `None`; Tier-2 then
-//! falls back to scanning every jar.
+//! The BD-J objects `/BDMV/BDJO/*.bdjo`: which Java programs a title runs, and from which jars. Of
+//! the whole file only its Application Management Table is read.
 
-/// One application record from a BDJO Application Management Table — only the
-/// fields the menu-walk consumes.
+use crate::bytes::be16;
+
+/// One Java program of a title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BdjoApp {
     /// `application_control_code`: 1 = AUTOSTART, 2 = PRESENT.
@@ -27,20 +14,20 @@ pub struct BdjoApp {
     /// `classpath_extension`: further `;`-separated classpath entries, or empty. "/00002/dir" is
     /// a directory in another jar; without the leading "/" it is one in the base jar.
     pub classpath_extension: String,
-    /// `initial_class` — the autostart Xlet's fully-qualified class name
-    /// (e.g. "com.foxbd.StandardMenuXlet").
+    /// `initial_class`: the full name of the class it starts with, such as
+    /// "com.studio.MainXlet".
     pub initial_class: String,
 }
 
 impl BdjoApp {
-    /// Whether this application autostarts (the one whose Xlet drives the disc).
+    /// Whether it starts with the title.
     pub fn is_autostart(&self) -> bool {
         self.control_code == AUTOSTART
     }
 
-    /// The jars of this app's classpath, `base_directory`'s first, each once: the `<id>` of
-    /// `/BDMV/JAR/<id>.jar`. As libbluray's `BDJClassLoader.translateClassPath`: the first five
-    /// characters of a path name the jar, the rest is a directory in it. Shorter names no jar.
+    /// The jars of its classpath, `base_directory`'s first, each once: the `<id>` of
+    /// `/BDMV/JAR/<id>.jar`. The first five characters of a path name the jar, the rest is a
+    /// directory in it. A shorter path names no jar.
     pub fn jar_ids(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         // An entry without a leading "/" is a directory in the base jar: no further jar.
@@ -67,169 +54,91 @@ fn jar_of(path: &str) -> Option<String> {
 
 const AUTOSTART: u8 = 1;
 
-// "BDJO" magic. The 4-byte version that follows ("0100"/"0200"/"0240"/"0300")
-// is read but not validated — a future revision must still let Tier-2 fall back
-// gracefully rather than mis-reject a readable table.
-const MAGIC: u32 = u32::from_be_bytes(*b"BDJO");
-
-/// Parse a `.bdjo` file's Application Management Table. Returns the list of
-/// application records (in file order), or `None` on any structural problem.
+/// Parses a `.bdjo` file as far as its Application Management Table: the applications in the order
+/// of the file, or `None` when it is damaged or cut short.
 pub fn parse(data: &[u8]) -> Option<Vec<BdjoApp>> {
-    let mut r = BitReader::new(data);
-
-    // ── Header ──────────────────────────────────────────────────────────────
-    if r.read(32)? as u32 != MAGIC {
+    let mut r = Fields(data);
+    if r.take(4)? != b"BDJO" {
         return None;
     }
-    r.skip(32)?; // version_number (not load-bearing for resolution)
-    r.skip(40 * 8)?; // section-address table (players read sections sequentially)
+    // The version, which a newer file may raise, and the table of section addresses: the sections
+    // follow in order.
+    r.skip(4 + 40)?;
 
-    // ── TerminalInfo ────────────────────────────────────────────────────────
-    r.skip(32)?; // length
-    r.skip(5 * 8)?; // default_font (5 bytes)
-    r.skip(4 + 1 + 1)?; // initial_havi_config_id + menu_call_mask + title_search_mask
-    r.skip(34)?; // padding
+    // TerminalInfo: length, font, and five bytes of flags.
+    r.skip(4 + 5 + 5)?;
 
-    // ── AppCacheInfo ──────────────────────────────────────────────────────────
-    r.skip(32)?; // length
-    let num_item = r.read(8)? as usize;
-    r.skip(8)?; // padding
-    for _ in 0..num_item {
-        r.skip(12 * 8)?; // each item: type(1) + ref_to_name(5) + lang_code(3) + pad(3)
-    }
+    // AppCacheInfo: each item has a type, a name, a language code and padding.
+    r.skip(4)?;
+    let items = r.byte()?;
+    r.skip(1 + usize::from(items) * 12)?;
 
-    // ── AccessiblePlaylists ───────────────────────────────────────────────────
-    r.skip(32)?; // length
-    let num_pl = r.read(11)? as usize;
-    r.skip(1 + 1)?; // access_to_all_flag + autostart_first_playlist_flag
-    r.skip(19)?; // padding
-    for _ in 0..num_pl {
-        r.skip(6 * 8)?; // each: name(5) + pad(1)
-    }
+    // AccessiblePlaylists: 11 bits of count, then flags; each is a name and padding.
+    r.skip(4)?;
+    let playlists = r.u16()? >> 5;
+    r.skip(2 + usize::from(playlists) * 6)?;
 
-    // ── ApplicationManagementTable ────────────────────────────────────────────
-    r.skip(32)?; // length
-    let num_app = r.read(8)? as usize;
-    r.skip(8)?; // padding
-    // num_app is a u8 read, so it is bounded at 255 by construction.
-    let mut apps = Vec::with_capacity(num_app);
-    for _ in 0..num_app {
-        apps.push(parse_app(&mut r)?);
-    }
-    Some(apps)
+    // ApplicationManagementTable
+    r.skip(4)?;
+    let apps = r.byte()?;
+    r.skip(1)?;
+    (0..apps).map(|_| parse_app(&mut r)).collect()
 }
 
-// Parse one Application() record from the Application Management Table.
-fn parse_app(r: &mut BitReader<'_>) -> Option<BdjoApp> {
-    let control_code = r.read(8)? as u8;
-    r.skip(4)?; // application_type
-    r.skip(4)?; // reserved
-    r.skip(32)?; // organization_id
-    r.skip(16)?; // application_id
-    r.skip(80)?; // descriptor tag + length (10 bytes)
-
-    // application descriptor
-    let num_profile = r.read(4)? as usize;
-    r.skip(12)?; // padding
-    for _ in 0..num_profile {
-        r.skip(6 * 8)?; // profile_number(2) + major/minor/micro(3) + pad(1)
-    }
-
-    r.skip(8)?; // application_priority
-    r.skip(2 + 2 + 4)?; // binding + visibility + reserved
-
-    // application_name section: u16 data_length, then that many bytes, word-aligned.
-    let names_len = r.read(16)? as usize;
-    r.skip(names_len * 8)?;
-    if !names_len.is_multiple_of(2) {
-        r.skip(8)?;
-    }
-
-    // icon_locator (word-aligned string), then icon_flags(16).
-    read_app_string(r)?;
-    r.skip(16)?;
-
-    let base_directory = read_app_string(r)?;
-    let classpath_extension = read_app_string(r)?;
-    let initial_class = read_app_string(r)?;
-
-    // application_parameters: u8 data_length, that many bytes, word-aligned.
-    let params_len = r.read(8)? as usize;
-    r.skip(params_len * 8)?;
-    if params_len.is_multiple_of(2) {
-        r.skip(8)?;
-    }
-
-    Some(BdjoApp {
+fn parse_app(r: &mut Fields<'_>) -> Option<BdjoApp> {
+    let control_code = r.byte()?;
+    // Type, organization, application, and the descriptor's tag and length.
+    r.skip(1 + 4 + 2 + 10)?;
+    // The profiles: 4 bits of count, then padding.
+    let profiles = r.u16()? >> 12;
+    // Six bytes each, then priority, binding and visibility.
+    r.skip(usize::from(profiles) * 6 + 2)?;
+    // The names in all languages, padded to an even length.
+    let names = usize::from(r.u16()?);
+    r.skip(names.next_multiple_of(2))?;
+    // The icon's place and flags.
+    r.string()?;
+    r.skip(2)?;
+    let app = BdjoApp {
         control_code,
-        base_directory,
-        classpath_extension,
-        initial_class,
-    })
+        base_directory: r.string()?,
+        classpath_extension: r.string()?,
+        initial_class: r.string()?,
+    };
+    // The parameters.
+    r.string()?;
+    Some(app)
 }
 
-// A word-aligned length-prefixed string (`_read_app_string`): u8 length, then
-// `length` bytes, then one pad byte when `length` is EVEN. Bytes are Latin-1
-// decoded (FQCNs/jar ids are ASCII); trailing NULs are trimmed.
-fn read_app_string(r: &mut BitReader<'_>) -> Option<String> {
-    let len = r.read(8)? as usize;
-    let mut s = String::with_capacity(len);
-    for _ in 0..len {
-        s.push(r.read(8)? as u8 as char);
-    }
-    if len.is_multiple_of(2) {
-        r.skip(8)?;
-    }
-    Some(s.trim_end_matches('\0').to_string())
-}
+// The rest of the file, read from the front. `None` past its end.
+struct Fields<'a>(&'a [u8]);
 
-// ── MSB-first bit reader ─────────────────────────────────────────────────────
-// BDJO integers are bit-packed and consumed most-significant-first.
-// Every read/skip is bounds-checked and returns `None` past the end.
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit_pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        BitReader { data, bit_pos: 0 }
+impl<'a> Fields<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
     }
 
-    fn total_bits(&self) -> usize {
-        self.data.len() * 8
-    }
-
-    // Read up to 64 bits, MSB-first. `None` if fewer than `n` bits remain.
-    fn read(&mut self, n: u32) -> Option<u64> {
-        if n == 0 {
-            return Some(0);
-        }
-        if n > 64 {
-            return None;
-        }
-        let end = self.bit_pos.checked_add(n as usize)?;
-        if end > self.total_bits() {
-            return None;
-        }
-        let mut v: u64 = 0;
-        for _ in 0..n {
-            let byte = self.data[self.bit_pos >> 3];
-            let bit = (byte >> (7 - (self.bit_pos & 7))) & 1;
-            v = (v << 1) | bit as u64;
-            self.bit_pos += 1;
-        }
-        Some(v)
-    }
-
-    // Advance `n` bits. `None` if that would run past the end.
     fn skip(&mut self, n: usize) -> Option<()> {
-        let end = self.bit_pos.checked_add(n)?;
-        if end > self.total_bits() {
-            return None;
-        }
-        self.bit_pos = end;
-        Some(())
+        self.take(n).map(|_| ())
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        self.take(2).map(|b| be16(b, 0))
+    }
+
+    // A length byte and as many of Latin-1, padded to an even length together. Trailing NULs go.
+    fn string(&mut self) -> Option<String> {
+        let len = usize::from(self.byte()?);
+        let text = self.take(len)?;
+        self.skip(1 - len % 2)?;
+        let text: String = text.iter().map(|&b| char::from(b)).collect();
+        Some(text.trim_end_matches('\0').to_string())
     }
 }
 

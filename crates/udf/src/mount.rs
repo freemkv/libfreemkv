@@ -18,7 +18,7 @@ pub(super) struct MetadataMirror {
     pub(super) duplicated: bool,
 }
 
-/// The usual sector of the Anchor Volume Descriptor Pointer (ECMA-167 3/8.4.2.1).
+/// The usual sector of the anchor, which says where the volume is described (ECMA-167 3/8.4.2.1).
 pub const ANCHOR_LBA: u32 = 256;
 
 /// Whether `sector` starts with the anchor's descriptor tag (2).
@@ -58,12 +58,16 @@ fn read_anchor(reader: &mut dyn SectorRead, capacity: u32) -> Result<(u32, [u8; 
 /// A descriptor of the volume, as [`volume_descriptors`] gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VolumeDescriptor {
+    /// The names of the volume.
     Primary {
+        /// The Volume Identifier.
         volume_id: String,
-        /// As recorded.
+        /// The Volume Set Identifier, as recorded.
         volume_set_id: [u8; 128],
     },
+    /// Where a partition is.
     Partition,
+    /// How the partitions make a file system.
     LogicalVolume,
 }
 
@@ -272,9 +276,8 @@ fn volume(
     }
 
     if partition_start == 0 {
-        // No Partition Descriptor in any candidate sequence. A sweep read fault
-        // is transient/retryable; "read fine, bytes say no" is a real verdict
-        // that `mux::resolve` caches for the whole disc — don't conflate the two.
+        // No Partition Descriptor anywhere. A failed read may work the next time; only sectors that
+        // did read make it no UDF disc.
         return Err(sweep_err.unwrap_or(Error::NotUdf));
     }
 
@@ -306,9 +309,7 @@ fn volume(
         let recorded =
             metadata_file_location(&lvd, pm2_map).and_then(|loc| partition_start.checked_add(loc));
         let mut meta_icb = [0u8; SECTOR_BYTES];
-        // Track whether ANY candidate was readable: "read fine, not a File
-        // Entry" is deterministic, "could not read either" is transient —
-        // collapsing them risks `mux::resolve` caching a flaky read as `UdfNotFilesystem`.
+        // A failed read is kept: it is no proof that there is no File Entry.
         let mut last_err = None;
         let located = recorded.map(|l| (l, true));
         let mut fe = None;
@@ -345,8 +346,6 @@ fn volume(
                 Err(e) => mirror_err = Some(e),
             }
         }
-        // The RECORDED candidate can fault while block 0 reads fine as some other
-        // descriptor: without this check the fault is laundered into a verdict.
         if fe.is_none()
             && let Some(e) = last_err
         {
@@ -363,8 +362,8 @@ fn volume(
             && let Some(start) =
                 locate_metadata_by_fsd(reader, partition_start, fsd_block.unwrap_or(0))?
         {
-            // An all-zero File Entry was never recorded: an image staged by
-            // 1.8.0-1.8.4 left it out (#75). The partition is found by its FSD.
+            // An all-zero File Entry was never recorded: images of freemkv 1.8.0 to 1.8.4 lack it.
+            // The partition is found by its File Set Descriptor.
             tracing::warn!(
                 target: "udf",
                 metadata_start = start,

@@ -62,58 +62,6 @@ fn list_lost_a_sector(fids: &[u8], end: usize, at_zero: bool, proven: Option<usi
     (fids.chunks(SECTOR_BYTES).take(reached).enumerate()).any(|(i, c)| blank(c) && !own(i, c))
 }
 
-// `Walk::directory` from given counters, which get what it spent.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn walk_directory(
-    reader: &mut dyn SectorRead,
-    dir_sectors: &mut u32,
-    meta: &MetaMap,
-    meta_lba: u32,
-    name: &str,
-    depth: u32,
-    budget: &mut usize,
-    visited: &mut HashSet<u64>,
-    read_leaf_sizes: bool,
-    incomplete: &mut Vec<u32>,
-) -> Result<DirEntry> {
-    let mut walk = Walk::new(reader, meta, read_leaf_sizes);
-    (walk.dir_sectors, walk.budget) = (*dir_sectors, *budget);
-    walk.visited = std::mem::take(visited);
-    let found = walk.directory(meta_lba, name, depth);
-    (*dir_sectors, *budget) = (walk.dir_sectors, walk.budget);
-    *visited = walk.visited;
-    incomplete.append(&mut walk.incomplete);
-    found
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn read_directory(
-    reader: &mut dyn SectorRead,
-    dir_sectors: &mut u32,
-    meta: &MetaMap,
-    meta_lba: u32,
-    name: &str,
-    depth: u32,
-    budget: &mut usize,
-    visited: &mut HashSet<u64>,
-    read_leaf_sizes: bool,
-) -> Result<DirEntry> {
-    walk_directory(
-        reader,
-        dir_sectors,
-        meta,
-        meta_lba,
-        name,
-        depth,
-        budget,
-        visited,
-        read_leaf_sizes,
-        &mut Vec::new(),
-    )
-}
-
 // Bytes of a directory's `have` that are its list: what lies past the information length is
 // padding. 0 states none.
 pub(super) fn fid_list_len(entry: &FileEntry, have: usize) -> usize {
@@ -163,7 +111,7 @@ impl Fid {
 }
 
 // What `visited` knows a folder by.
-fn icb_key(meta: &MetaMap, icb_lba: u32) -> u64 {
+pub(super) fn icb_key(meta: &MetaMap, icb_lba: u32) -> u64 {
     (u64::from(meta.start()) << 32) | u64::from(icb_lba)
 }
 
@@ -173,10 +121,10 @@ pub(super) struct Walk<'a> {
     meta: &'a MetaMap,
     read_leaf_sizes: bool,
     // FIDs visited, and sectors read.
-    budget: usize,
+    pub(super) budget: usize,
     dir_sectors: u32,
     // The folders opened, to detect ICB-LBA cycles.
-    visited: HashSet<u64>,
+    pub(super) visited: HashSet<u64>,
     // The File Entry block of each folder whose files are left out.
     pub(super) incomplete: Vec<u32>,
 }
@@ -214,8 +162,7 @@ impl<'a> Walk<'a> {
             && charge_dir_sectors(&mut self.dir_sectors, cost, self.meta).is_ok()
     }
 
-    fn directory(&mut self, meta_lba: u32, name: &str, depth: u32) -> Result<DirEntry> {
-        // Read ICB for this directory
+    pub(super) fn directory(&mut self, meta_lba: u32, name: &str, depth: u32) -> Result<DirEntry> {
         let entry = FileEntry::read(self.reader, self.meta.to_abs(meta_lba)?)?;
         let icb_abs = entry.abs;
 
@@ -377,8 +324,7 @@ impl<'a> Walk<'a> {
                 // covering real BD-ROM nesting (e.g. BDMV/BACKUP/BDJO/*.bdjo is 3 levels deep).
                 match self.directory(icb_lba, &child.name, depth + 1) {
                     Ok(subdir) => child = subdir,
-                    // Lose only this folder, as Linux/libudfread do. The tree-wide caps
-                    // still end the walk.
+                    // Lose only this folder. The caps of the whole tree still end the walk.
                     Err(e) if matches!(e, Error::TooManyDescriptors) || self.absorbs(&e) => {
                         tracing::warn!(target: "udf", error = %e, icb_lba, "subdirectory listed empty");
                         self.incomplete.push(icb_lba);

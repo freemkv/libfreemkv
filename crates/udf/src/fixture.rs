@@ -17,12 +17,14 @@ pub struct MemDisc {
 
 impl MemDisc {
     pub fn new() -> Self {
-        Self {
-            sectors: HashMap::new(),
-        }
+        Self::default()
     }
-    fn put(&mut self, lba: u32, data: [u8; 2048]) {
+    pub fn put(&mut self, lba: u32, data: [u8; 2048]) {
         self.sectors.insert(lba, data);
+    }
+    /// The sector at `lba`.
+    pub fn sector(&self, lba: u32) -> [u8; 2048] {
+        self.sectors.get(&lba).copied().unwrap_or([0u8; 2048])
     }
     /// A copy holding only the sectors inside `ranges` (`(lba, sectors)`): what an image
     /// staged with that scope holds, everything else reading as zeroes.
@@ -51,11 +53,7 @@ impl SectorRead for MemDisc {
     fn read_sectors(&mut self, lba: u32, buf: &mut [u8], _retry: bool) -> std::io::Result<usize> {
         let (sectors, _) = buf.as_chunks_mut::<2048>();
         for (i, s) in sectors.iter_mut().enumerate() {
-            *s = self
-                .sectors
-                .get(&(lba + i as u32))
-                .copied()
-                .unwrap_or([0u8; 2048]);
+            *s = self.sector(lba + i as u32);
         }
         Ok(sectors.len() * 2048)
     }
@@ -111,22 +109,11 @@ pub fn dir_at(
     }
 }
 
-/// Build an Extended File Entry ICB (tag 266) with one allocation descriptor.
+/// Build an Extended File Entry ICB (tag 266) with one allocation descriptor. A `size` past what
+/// that can state is in the entry alone, as on a hostile disc.
 pub fn build_file_icb(size: u64, data_lba: u32, long_ad: bool) -> [u8; 2048] {
-    let mut s = [0u8; 2048];
-    s[0..2].copy_from_slice(&266u16.to_le_bytes()); // Extended File Entry
-    if long_ad {
-        s[34..36].copy_from_slice(&1u16.to_le_bytes()); // ICB flags → Long AD
-    }
-    s[56..64].copy_from_slice(&size.to_le_bytes()); // info_length
-    s[208..212].copy_from_slice(&0u32.to_le_bytes()); // l_ea
-    let ad_size: u32 = if long_ad { 16 } else { 8 };
-    s[212..216].copy_from_slice(&ad_size.to_le_bytes()); // l_ad
-    // AD length field is 32-bit; a size beyond u32 can't be backed by it,
-    // which is the disc-vs-reality mismatch a hostile fixture must express.
-    let ad_len = (size.min(u32::MAX as u64) as u32) & 0x3FFF_FFFF;
-    s[216..220].copy_from_slice(&ad_len.to_le_bytes());
-    s[220..224].copy_from_slice(&data_lba.to_le_bytes());
+    let mut s = build_file_icb_ads(&[(data_lba, size.min(u32::MAX as u64) as u32)], long_ad);
+    s[56..64].copy_from_slice(&size.to_le_bytes());
     s
 }
 
@@ -150,19 +137,20 @@ pub fn build_file_icb_ads(ads: &[(u32, u32)], long_ad: bool) -> [u8; 2048] {
     s
 }
 
-fn build_dir_icb(dir_data_lba: u32, dir_data_len: u32) -> [u8; 2048] {
-    build_file_icb(dir_data_len as u64, dir_data_lba, false)
-}
-
-/// Append one File Identifier Descriptor (tag 257) to `buf`.
-fn push_fid(buf: &mut Vec<u8>, name: &str, icb_lba: u32, is_dir: bool, is_parent: bool) {
+/// Append one File Identifier Descriptor (tag 257) to `buf`, with `l_iu` bytes of implementation
+/// use before its name. An empty name, as a parent's entry has, takes no byte.
+pub fn push_fid(
+    buf: &mut Vec<u8>,
+    name: &str,
+    icb_lba: u32,
+    is_dir: bool,
+    is_parent: bool,
+    l_iu: u16,
+) {
     let start = buf.len();
-    let name_field: Vec<u8> = if is_parent {
-        Vec::new()
-    } else {
-        let mut v = vec![0x08u8];
-        v.extend_from_slice(name.as_bytes());
-        v
+    let name_field: Vec<u8> = match name {
+        "" => Vec::new(),
+        _ => [&[0x08], name.as_bytes()].concat(),
     };
     let l_fi = name_field.len();
     let mut fid = vec![0u8; 38];
@@ -177,7 +165,8 @@ fn push_fid(buf: &mut Vec<u8>, name: &str, icb_lba: u32, is_dir: bool, is_parent
     fid[18] = file_chars;
     fid[19] = l_fi as u8;
     fid[24..28].copy_from_slice(&icb_lba.to_le_bytes()); // ICB long_ad LBA @24
-    fid[36..38].copy_from_slice(&0u16.to_le_bytes()); // l_iu @36
+    fid[36..38].copy_from_slice(&l_iu.to_le_bytes());
+    fid.resize(38 + usize::from(l_iu), 0xC3);
     buf.extend_from_slice(&fid);
     buf.extend_from_slice(&name_field);
     let used = buf.len() - start;
@@ -188,9 +177,9 @@ fn push_fid(buf: &mut Vec<u8>, name: &str, icb_lba: u32, is_dir: bool, is_parent
 /// Recursively lay a [`DirSpec`] into the [`MemDisc`].
 pub fn lay_dir(disc: &mut MemDisc, dir: &DirSpec) {
     let mut fids = Vec::new();
-    push_fid(&mut fids, "", dir.icb_lba, true, true);
+    push_fid(&mut fids, "", dir.icb_lba, true, true, 0);
     for f in &dir.files {
-        push_fid(&mut fids, &f.name, f.icb_lba, false, false);
+        push_fid(&mut fids, &f.name, f.icb_lba, false, false, 0);
         disc.put(
             PART_START + f.icb_lba,
             if f.ads.is_empty() {
@@ -204,11 +193,11 @@ pub fn lay_dir(disc: &mut MemDisc, dir: &DirSpec) {
         }
     }
     for sub in &dir.subdirs {
-        push_fid(&mut fids, &sub.name, sub.icb_lba, true, false);
+        push_fid(&mut fids, &sub.name, sub.icb_lba, true, false, 0);
     }
     disc.put(
         PART_START + dir.icb_lba,
-        build_dir_icb(dir.dir_data_lba, fids.len() as u32),
+        build_file_icb(fids.len() as u64, dir.dir_data_lba, false),
     );
     disc.put_bytes(PART_START + dir.dir_data_lba, &fids);
     for sub in &dir.subdirs {
@@ -223,10 +212,7 @@ pub fn build_udf_skeleton(disc: &mut MemDisc, root_icb_lba: u32) {
     avdp[0..2].copy_from_slice(&2u16.to_le_bytes());
     disc.put(256, avdp);
 
-    let mut pd = [0u8; 2048];
-    pd[0..2].copy_from_slice(&5u16.to_le_bytes());
-    pd[188..192].copy_from_slice(&PART_START.to_le_bytes());
-    disc.put(32, pd);
+    disc.put(32, partition_descriptor(0, 0, PART_START));
 
     let mut lvd = [0u8; 2048];
     lvd[0..2].copy_from_slice(&6u16.to_le_bytes());
@@ -241,6 +227,30 @@ pub fn build_udf_skeleton(disc: &mut MemDisc, root_icb_lba: u32) {
     fsd[0..2].copy_from_slice(&256u16.to_le_bytes());
     fsd[404..408].copy_from_slice(&root_icb_lba.to_le_bytes());
     disc.put(PART_START, fsd);
+}
+
+/// An anchor naming `main` and `reserve` descriptor sequences of 16 sectors, tagged as sector `at`.
+pub fn anchor(at: u32, main: Option<u32>, reserve: Option<u32>) -> [u8; 2048] {
+    let mut s = [0u8; 2048];
+    s[0..2].copy_from_slice(&2u16.to_le_bytes());
+    s[12..16].copy_from_slice(&at.to_le_bytes());
+    for (off, lba) in [(16, main), (24, reserve)] {
+        if let Some(lba) = lba {
+            s[off..off + 4].copy_from_slice(&(16u32 * 2048).to_le_bytes());
+            s[off + 4..off + 8].copy_from_slice(&lba.to_le_bytes());
+        }
+    }
+    s
+}
+
+/// A Partition Descriptor of partition `number`, sequence number `seq`.
+pub fn partition_descriptor(number: u16, seq: u32, start: u32) -> [u8; 2048] {
+    let mut s = [0u8; 2048];
+    s[0..2].copy_from_slice(&5u16.to_le_bytes());
+    s[16..20].copy_from_slice(&seq.to_le_bytes());
+    s[22..24].copy_from_slice(&number.to_le_bytes());
+    s[188..192].copy_from_slice(&start.to_le_bytes());
+    s
 }
 
 /// A disc holding only the tree under `root`.
@@ -278,26 +288,17 @@ pub fn file_with(
     long_ad: bool,
 ) -> FileSpec {
     FileSpec {
-        name: name.to_string(),
-        icb_lba,
-        data_lba,
         size: contents.len() as u64,
-        long_ad,
         contents,
-        ads: Vec::new(),
+        ..file(name, icb_lba, data_lba, 0, long_ad)
     }
 }
 
 /// A file whose ICB lists exactly `ads` as `(partition-relative LBA, byte length)`.
 pub fn file_ads(name: &str, icb_lba: u32, ads: &[(u32, u32)], long_ad: bool) -> FileSpec {
     FileSpec {
-        name: name.to_string(),
-        icb_lba,
-        data_lba: 0,
-        size: 0,
-        long_ad,
-        contents: Vec::new(),
         ads: ads.to_vec(),
+        ..file(name, icb_lba, 0, 0, long_ad)
     }
 }
 
@@ -307,7 +308,6 @@ pub struct GenReader {
     pub ads: usize,
     pub reads: HashMap<u32, usize>,
     pub over: HashMap<u32, [u8; 2048]>,
-    pub halt_from: Option<u32>,
 }
 
 impl GenReader {
@@ -316,7 +316,6 @@ impl GenReader {
             ads,
             reads: HashMap::new(),
             over: HashMap::new(),
-            halt_from: None,
         }
     }
 }
@@ -349,9 +348,6 @@ impl SectorRead for GenReader {
         _recovery: bool,
     ) -> std::io::Result<usize> {
         let count = (buf.len() / 2048) as u32;
-        if self.halt_from.is_some_and(|h| lba >= h) {
-            return Err(std::io::Error::other("stopped"));
-        }
         for i in 0..count {
             *self.reads.entry(lba + i).or_default() += 1;
             let s = match self.over.get(&(lba + i)) {
@@ -382,6 +378,17 @@ pub fn listed_file(name: &str, meta_lba: u32) -> crate::DirEntry {
     }
 }
 
+/// A folder, as a mount lists it.
+pub fn listed_dir(name: &str, meta_lba: u32, entries: Vec<crate::DirEntry>) -> crate::DirEntry {
+    crate::DirEntry {
+        name: name.to_string(),
+        is_dir: true,
+        meta_lba,
+        size: 0,
+        entries,
+    }
+}
+
 /// A mounted file system of these `entries`, in partition 0.
 pub fn fs_of(
     meta_start: u32,
@@ -389,13 +396,7 @@ pub fn fs_of(
     entries: Vec<crate::DirEntry>,
 ) -> crate::UdfFs {
     crate::UdfFs {
-        root: crate::DirEntry {
-            name: String::new(),
-            is_dir: true,
-            meta_lba: 0,
-            size: 0,
-            entries,
-        },
+        root: listed_dir("", 0, entries),
         volume_id: String::new(),
         volume_set_id: [0; 128],
         partition_start: 0,
@@ -424,15 +425,8 @@ pub fn lay_aed_chain(r: &mut GenReader) {
 
 /// One with `files` in `/BDMV/STREAM`.
 pub fn stream_fs(files: Vec<crate::DirEntry>) -> crate::UdfFs {
-    let dir = |name: &str, meta_lba, entries| crate::DirEntry {
-        name: name.into(),
-        is_dir: true,
-        meta_lba,
-        size: 0,
-        entries,
-    };
-    let stream = dir("STREAM", 51, files);
-    fs_of(0, 1, vec![dir("BDMV", 50, vec![stream])])
+    let stream = listed_dir("STREAM", 51, files);
+    fs_of(0, 1, vec![listed_dir("BDMV", 50, vec![stream])])
 }
 
 /// How a [`FaultyDisc`] goes on after a read of its bad sectors failed.

@@ -32,8 +32,7 @@ impl MetaMap {
         Err(Error::unread(self.start()))
     }
 
-    pub(super) fn to_abs(&self, rel: u32) -> Result<u32> {
-        let mut rel = rel;
+    pub(super) fn to_abs(&self, mut rel: u32) -> Result<u32> {
         let last = self.0.len().saturating_sub(1);
         for (i, &(start, n)) in self.0.iter().enumerate() {
             if rel < n || i == last {
@@ -45,34 +44,34 @@ impl MetaMap {
     }
 }
 
-/// One allocation extent of a file, as recorded in its ICB.
-///
-/// `recorded` distinguishes the two extent types (ECMA-167 4/14.14.1.1):
-/// type 0 — recorded and allocated: `len` bytes of real data live at `lba`.
-/// Type 1 — allocated but NOT recorded: the space belongs to the file's byte
-/// space but nothing was written, so its contents are zeros; `lba` is where
-/// the space is allocated, not where readable data lives. Dropping a type-1
-/// descriptor would slide later extents' data down, corrupting the file.
+/// One allocation extent of a file, as its File Entry records it: `lba` counts from the start of a
+/// partition. The rest is as in [`AbsExtent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct IcbExtent {
-    /// Partition-relative LBA of the extent.
     pub(super) lba: u32,
-    /// Declared length of the extent in bytes.
     pub(super) len: u32,
-    /// `false` for an ECMA-167 4/14.14.1.1 type-1 (allocated, not recorded)
-    /// extent, whose bytes are logically zeros and must not be read off media.
     pub(super) recorded: bool,
 }
 
+impl IcbExtent {
+    pub(super) fn at(&self, lba: u32) -> AbsExtent {
+        AbsExtent {
+            lba,
+            len: self.len,
+            recorded: self.recorded,
+        }
+    }
+}
+
 /// An extent of a file, by its place on the disc. An unrecorded one stands for `len` zeros and
-/// is not to be read.
+/// is not to be read; without it the data behind it would move up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AbsExtent {
-    /// Absolute disc LBA of the extent.
+    /// The first sector, counted from the start of the disc.
     pub lba: u32,
-    /// Declared length of the extent in bytes.
+    /// Its length in bytes, as recorded.
     pub len: u32,
-    /// `false` for an ECMA-167 4/14.14.1.1 type-1 (allocated, not recorded) extent.
+    /// `false` where nothing was written (ECMA-167 4/14.14.1.1, types 1 and 2).
     pub recorded: bool,
 }
 
@@ -132,6 +131,14 @@ impl FileEntry {
         (held.filter(|_| self.is_entry())).ok_or(Error::unread(self.abs))
     }
 
+    // The file's or folder's bytes when the entry itself holds them.
+    pub(super) fn embedded(&self) -> Result<Option<&[u8]>> {
+        match self.is_entry() && self.embeds() {
+            true => self.field().map(Some),
+            false => Ok(None),
+        }
+    }
+
     // The list of extents the field starts. `seen` must come in empty: it is the loop guard, and
     // gets every continuation block read.
     pub(super) fn chain<'a>(&self, seen: &'a mut Vec<u32>) -> AdChain<'a> {
@@ -152,6 +159,31 @@ impl FileEntry {
             seen,
             overran: false,
         }
+    }
+
+    // Every extent of the file or folder, in file order, unrecorded ones too. The continuation
+    // blocks read go in `seen`, which must come in empty: it is the loop guard.
+    pub(super) fn extents(
+        &self,
+        reader: &mut dyn SectorRead,
+        meta: &MetaMap,
+        seen: &mut Vec<u32>,
+    ) -> Result<Vec<IcbExtent>> {
+        let field = self.field()?;
+        // Embedded data is file content: read as descriptors it would give extents that are not
+        // the file's. An empty file may be recorded so too, and has none.
+        if self.embeds() {
+            return match field {
+                [] => Ok(Vec::new()),
+                _ => Err(Error::EmbeddedData),
+            };
+        }
+        let mut chain = self.chain(seen);
+        let mut extents = Vec::new();
+        while let Some(extent) = chain.next_extent(reader, |rel| meta.to_abs(rel))? {
+            extents.push(extent);
+        }
+        Ok(extents)
     }
 }
 
@@ -215,75 +247,22 @@ impl AdChain<'_> {
 }
 
 impl UdfFs {
-    // Returns the file's first RECORDED extent (not extents.first(), which may be an unrecorded
-    // type-1 hole).
-    pub(super) fn read_icb_extent(
-        &self,
-        reader: &mut dyn SectorRead,
-        meta_lba: u32,
-    ) -> Result<IcbExtent> {
-        let extents = self.read_icb_extents(reader, meta_lba)?;
-        extents
-            .iter()
-            .find(|e| e.recorded)
-            .copied()
-            // Diagnostic sector only: 0 where a crafted `meta_lba` overflows.
-            .ok_or(Error::unread(self.meta_to_abs(meta_lba).unwrap_or(0)))
-    }
-
-    // If this ICB embeds its data inline (ICB Tag flags low 3 bits == 3), return those bytes;
-    // `Ok(None)` for the normal extent-backed case.
-    pub(super) fn read_inline_data(
-        &self,
-        reader: &mut dyn SectorRead,
-        meta_lba: u32,
-    ) -> Result<Option<Vec<u8>>> {
-        let entry = FileEntry::read(reader, self.meta_to_abs(meta_lba)?)?;
-        if !entry.is_entry() || !entry.embeds() {
-            return Ok(None);
-        }
-        // For an embedded file the allocation-descriptor field holds the data itself.
-        Ok(Some(entry.field()?.to_vec()))
-    }
-
-    // Read ALL allocation extents for a file from its ICB, in file order,
-    // including multi-block continuation (extent_type 3) descriptors.
-    // Unrecorded (type-1) extents are returned too — see [`IcbExtent`].
+    // [`FileEntry::extents`] of the file or folder at `meta_lba`.
     pub(super) fn read_icb_extents(
         &self,
         reader: &mut dyn SectorRead,
         meta_lba: u32,
-    ) -> Result<Vec<IcbExtent>> {
-        self.read_icb_extents_noting(reader, meta_lba, &mut Vec::new())
-    }
-
-    // [`Self::read_icb_extents`], also listing the continuation blocks it read in `seen_aeds`,
-    // which must come in empty: it is the chain's loop guard.
-    pub(super) fn read_icb_extents_noting(
-        &self,
-        reader: &mut dyn SectorRead,
-        meta_lba: u32,
-        seen_aeds: &mut Vec<u32>,
+        seen: &mut Vec<u32>,
     ) -> Result<Vec<IcbExtent>> {
         let entry = FileEntry::read(reader, self.meta_to_abs(meta_lba)?)?;
-        let field = entry.field()?;
-        // EMBEDDED data is file content, not ADs; misreading it as (length, LBA) pairs
-        // manufactures bogus extents a rip emits as stream data at rc=0, so this must ERROR.
-        // Only tiny files use it (2 KiB cap, e.g. AACS keys).
-        if entry.embeds() {
-            // ...except a zero-length file, legally encodable as embedded-with-nothing:
-            // no extents and no content, so the empty list.
-            return match field {
-                [] => Ok(Vec::new()),
-                _ => Err(Error::EmbeddedData),
-            };
-        }
-        let mut chain = entry.chain(seen_aeds);
-        let mut extents = Vec::new();
-        while let Some(extent) = chain.next_extent(reader, |rel| self.meta_to_abs(rel))? {
-            extents.push(extent);
-        }
-        Ok(extents)
+        entry.extents(reader, &self.meta, seen)
+    }
+
+    // Where an extent of a file is: file data counts from the start of the physical partition, not
+    // of the metadata partition, where File Entries and folders are.
+    pub(super) fn in_partition(&self, x: &IcbExtent) -> Result<AbsExtent> {
+        let lba = self.partition_start.checked_add(x.lba);
+        Ok(x.at(lba.ok_or(Error::unread(self.partition_start))?))
     }
 
     /// If the ICB at `meta_lba` stores its data inline (embedded, AD type 3),
@@ -295,7 +274,8 @@ impl UdfFs {
         mut reader: &mut R,
         meta_lba: u32,
     ) -> Result<Option<Vec<u8>>> {
-        self.read_inline_data(&mut reader, meta_lba)
+        let entry = FileEntry::read(&mut reader, self.meta_to_abs(meta_lba)?)?;
+        Ok(entry.embedded()?.map(<[u8]>::to_vec))
     }
 
     /// The size the File Entry at `meta_lba` states. `Err` for a bad tag, which the listing
@@ -332,20 +312,8 @@ impl UdfFs {
         meta_lba: u32,
         aeds: &mut Vec<u32>,
     ) -> Result<Vec<AbsExtent>> {
-        let alloc = self.read_icb_extents_noting(&mut reader, meta_lba, aeds)?;
-        let mut out = Vec::with_capacity(alloc.len());
-        for ext in alloc {
-            let abs = self
-                .partition_start
-                .checked_add(ext.lba)
-                .ok_or(Error::unread(self.partition_start))?;
-            out.push(AbsExtent {
-                lba: abs,
-                len: ext.len,
-                recorded: ext.recorded,
-            });
-        }
-        Ok(out)
+        let extents = self.read_icb_extents(&mut reader, meta_lba, aeds)?;
+        extents.iter().map(|x| self.in_partition(x)).collect()
     }
 }
 

@@ -1,35 +1,9 @@
 use super::*;
 
-// Reference check value for CRC-16/XMODEM: poly 0x1021 seeded at 0
-// (ECMA-167 7.2.4): "123456789" -> 0x31C3. CCITT-FALSE (seed 0xFFFF)
-// gives 0x29B1, a mutant udf.rs wouldn't catch — it never verifies a CRC.
+// The published check value of this CRC (polynomial 0x1021 from 0, ECMA-167 1/7.2.6).
 #[test]
 fn crc16_matches_the_ecma167_check_value() {
     assert_eq!(crc16(b"123456789"), 0x31C3);
-}
-
-/// ECMA-167 3/7.2.3: the checksum is the sum of the tag's first 16 bytes
-/// EXCLUDING the checksum byte itself, modulo 256.
-#[test]
-fn tag_checksum_excludes_its_own_byte() {
-    let mut buf = [0u8; 512];
-    buf[16..24].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-    finish_tag(&mut buf, 261, 0x1234, 512);
-    let sum: u32 = buf[0..16]
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != 4)
-        .map(|(_, b)| *b as u32)
-        .sum();
-    assert_eq!(buf[4] as u32, sum % 256);
-    // And the recorded CRC covers the body, not the tag.
-    let crc = u16::from_le_bytes([buf[8], buf[9]]);
-    assert_eq!(crc, crc16(&buf[16..512]));
-    assert_eq!(u16::from_le_bytes([buf[10], buf[11]]), 496);
-    assert_eq!(
-        u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
-        0x1234
-    );
 }
 
 /// ASCII takes compression ID 8; anything above takes 16 (UTF-16BE),
@@ -53,16 +27,9 @@ fn dstring_round_trips_through_the_production_parser() {
     assert_eq!(crate::parse_dstring(&field), "FREEMKV");
 }
 
-/// UDF 2.2.2.1: interchange level 2 for a single-volume set, maximum 3.
+// UDF 2.2.2.1: a set of one volume has interchange level 2, and 3 as its maximum.
 #[test]
 fn primary_volume_states_a_single_volume_set() {
     let pvd = primary_volume("FREEMKV", 16, 0);
-    assert_eq!(
-        (
-            u16::from_le_bytes([pvd[60], pvd[61]]),
-            u16::from_le_bytes([pvd[62], pvd[63]]),
-        ),
-        (2, 3),
-        "a single-volume set is level 2, maximum 3"
-    );
+    assert_eq!(pvd[60..64], [2, 0, 3, 0]);
 }

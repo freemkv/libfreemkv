@@ -49,8 +49,7 @@ struct FileRef {
     host: PathBuf,
     disc_path: String,
     size: u64,
-    /// Host mtime at plan time — see `layout::FileNode::mtime` for why size
-    /// alone is not enough.
+    /// Of an IFO or BUP: `layout::FileNode::mtime`.
     mtime: Option<std::time::SystemTime>,
     /// A failed open or read of it has been warned about.
     warned: bool,
@@ -58,8 +57,7 @@ struct FileRef {
 
 /// A synthesized UDF disc image over a host directory.
 ///
-/// Owns everything it reads through (`PathBuf`s and its own file handles), so
-/// it is `Send + 'static` and can be moved into the mux's read thread.
+/// It owns what it reads through, so it can be moved to another thread.
 pub struct DirImage {
     meta: MetaSectors,
     /// Sorted by `start_lba`, non-overlapping.
@@ -94,9 +92,7 @@ impl DirImage {
         let plan = layout::plan(root)?;
         let meta = encode::encode(&plan)?;
 
-        let mut nodes = Vec::new();
-        layout::flatten(&plan.root, &mut nodes);
-
+        let nodes = layout::files(&plan.root);
         let mut files = Vec::with_capacity(nodes.len());
         let mut ranges = Vec::new();
         for (idx, node) in nodes.iter().enumerate() {
@@ -199,9 +195,6 @@ impl DirImage {
             }
             Err(e) => return Err(self.io_failed(file, e, "folder file cannot be opened")),
         };
-        // Size AND mtime: size alone is content-blind, and VOB placement depends on
-        // IFO bytes 0xC0/0xC4 — an IFO rewritten in place keeps its sector-aligned
-        // length, so size alone would miss it. mtime only compared if both present.
         let changed_size = md.len() != self.files[file].size;
         let changed_mtime = match (self.files[file].mtime, md.modified().ok()) {
             (Some(planned), Some(live)) => planned != live,
@@ -218,8 +211,7 @@ impl DirImage {
         Ok(&mut self.open[0].1)
     }
 
-    // Fill `out` (whole sectors) from one data range starting at `lba`, zero-padding past the
-    // file's bytes — matching `file_extents`' div_ceil(2048) (`udf::file_extents`).
+    // Fills `out` (whole sectors) from one data range, with zeros past the file's bytes.
     fn fill(&mut self, r: &DataRange, lba: u32, out: &mut [u8]) -> Result<()> {
         let within = (lba - r.start_lba) as u64 * SECTOR as u64;
         let want = (r.bytes.saturating_sub(within)).min(out.len() as u64) as usize;
@@ -284,14 +276,10 @@ impl DirImage {
         if count > 0 && lba >= self.total_sectors {
             return Err(Error::unread(lba));
         }
-        // Walk the request in RUNS (one sequential read per extent, not a seek per sector),
-        // writing each sector once. A batch overshooting the end reads its tail past capacity
-        // as zeros (gaps), which the mux's final batch and the FS scan's probes expect.
+        // One read per extent, not per sector. A read that only ends past the image gets zeros
+        // there.
         let mut i = 0u32;
         while i < count {
-            // Checked: callers saturate their LBAs, so a crafted IFO can present a
-            // request at the top of the address space. Wrapping here would fold
-            // `at` to a LOW sector, handing the muxer a different file's bytes.
             let Some(at) = lba.checked_add(i) else {
                 buf[i as usize * SECTOR..].fill(0);
                 break;
@@ -311,8 +299,7 @@ impl DirImage {
                     self.fill(&r, at, &mut buf[off..end])?;
                     i += run;
                 }
-                // A gap between planned extents. Reads as zeros, exactly as an
-                // unrecorded sector of a real image does.
+                // Between the files nothing is recorded.
                 None => {
                     buf[off..off + SECTOR].fill(0);
                     i += 1;

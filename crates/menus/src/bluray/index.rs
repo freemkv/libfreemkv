@@ -86,4 +86,4 @@ pub fn parse(d: &[u8]) -> Option<Index> {
 
 #[cfg(test)]
 #[path = "index_tests.rs"]
-mod tests;
+pub(crate) mod tests;

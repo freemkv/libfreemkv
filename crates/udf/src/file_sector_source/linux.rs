@@ -1,42 +1,26 @@
-//! Linux read-side platform hooks: sequential-access hint at open +
-//! periodic page-cache eviction during streaming reads.
-//!
-//! `POSIX_FADV_SEQUENTIAL` at open widens the kernel's readahead window
-//! so each pread aggregates into fewer NFS round-trips. `DONTNEED` on
-//! the consumed window (called periodically by the caller) drops the
-//! already-read pages from the page cache so a large streaming read
-//! doesn't fill memory and starve concurrent writes. Together they
-//! mirror the write-side WritebackPipeline's policy.
+//! Linux: a wider readahead window from the start, and pages that were read are dropped again. Both
+//! are advice, so a failure changes nothing and is not looked at.
 
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 
 pub(crate) fn hint_sequential(file: &File) {
-    // Best-effort: return value ignored. A fadvise failure has no
-    // user-observable consequence.
-    // SAFETY: a valid borrowed fd; an advisory call.
-    unsafe {
-        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
-    }
+    advise(file, 0, 0, libc::POSIX_FADV_SEQUENTIAL);
 }
 
-/// Drop pages in the half-open byte range `[start, start+len)` from
-/// the page cache. Called periodically by `read_sectors` to bound the
-/// read-side page cache pressure.
+/// Drops the pages of `len` bytes from `start` on from the page cache.
 pub(crate) fn drop_window(file: &File, start: u64, len: u64) {
+    advise(file, start, len, libc::POSIX_FADV_DONTNEED);
+}
+
+fn advise(file: &File, start: u64, len: u64, advice: libc::c_int) {
     // SAFETY: a valid borrowed fd; an advisory call.
     unsafe {
-        libc::posix_fadvise(
-            file.as_raw_fd(),
-            start as i64,
-            len as i64,
-            libc::POSIX_FADV_DONTNEED,
-        );
+        libc::posix_fadvise(file.as_raw_fd(), start as i64, len as i64, advice);
     }
 }
 
-// Async-prefetch `len` bytes at `offset`: queues readahead(2) without waiting, so the next
-// batch's I/O overlaps current-batch processing.
+/// Starts to read `len` bytes at `offset` into the page cache, without waiting for them.
 pub(crate) fn prefetch(file: &File, offset: u64, len: u64) {
     // SAFETY: a valid borrowed fd; an advisory call.
     unsafe {

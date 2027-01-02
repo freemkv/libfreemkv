@@ -285,15 +285,14 @@ fn clear_whole_disc_names_metadata_damage_copies_and_halt_propagates() {
     let mut raw = fx.img.source();
     let fs = crate::udf::read_filesystem(&mut raw).unwrap();
     let directory = fs.metadata_start() + fs.root.meta_lba;
+    // The mount reads the root's File Entry once, and the plan of the new names once more.
     for (lba, hit, halted) in [
         (256, 1, false),
         (directory, 1, false),
         (directory, 2, false),
-        (directory, 3, false),
         (256, 1, true),
         (directory, 1, true),
         (directory, 2, true),
-        (directory, 3, true),
     ] {
         let mut source = ProbeSource::new(fx.img.image.clone(), fx.disc.capacity_sectors);
         source.fail = Some((lba, hit));
