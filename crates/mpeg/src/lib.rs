@@ -16,5 +16,5 @@ pub use m2ts::M2tsStream;
 pub use mpg::MpgSink;
 
 #[cfg(test)]
-#[path = "../../../src/testlog.rs"]
+#[path = "../../../tests/testlog.rs"]
 mod testlog;

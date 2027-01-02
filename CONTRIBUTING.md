@@ -13,26 +13,20 @@ Thanks for your interest in contributing!
 ## Development
 
 ```bash
-cargo build
-cargo test
+cargo build --workspace
+cargo test --workspace
+cargo test -p freemkv-udf    # one crate
 ```
 
-### Parity goldens
-
-`parity_*` tests pin what every input-to-output path produces today (output hashes, loss
-counters, refusal codes) in `tests/goldens/*.golden`. A change that moves one must say why.
-Re-bless on purpose, then review the diff:
-
-```bash
-FREEMKV_BLESS_GOLDENS=1 cargo test --lib parity_
-git diff tests/goldens
-```
+Each crate in `crates/` has its tests beside its code. `tests/` holds the checks of the whole repository and what
+the tests of several crates share. Whole rips are tested in
+[freemkv-engine](https://github.com/freemkv/freemkv-engine); CI runs its tests against your change.
 
 ## Code style
 
 - Follow Rust conventions (`cargo fmt`, `cargo clippy`)
 - Field names follow SPC-4 and MMC-6 SCSI standards
-- Error codes are structured — no user-facing text in the library
+- Each crate has an error type of its own, without message texts for users; the engine gives the numbers
 
 ## License
 

@@ -1,8 +1,8 @@
 [package]
 name = "freemkv-mkv"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "MIT"
 description = "Write and read Matroska files of disc titles, Blu-ray 3D, HDR and Dolby Vision included"
 repository = "https://github.com/freemkv/libfreemkv"
@@ -25,5 +25,13 @@ titles = { workspace = true }
 tracing = "0.1"
 
 [dev-dependencies]
+# Micro-benches; no plotting.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+# The app's allocator, so that the benches measure what it does. Never a dependency of a crate.
+mimalloc = "0.1"
 packetizer = { workspace = true, features = ["test-util"] }
 titles = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "mux_mkv_write"
+harness = false

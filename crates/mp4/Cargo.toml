@@ -1,8 +1,8 @@
 [package]
 name = "freemkv-mp4"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "MIT"
 description = "Write and read MP4 files: HEVC and H.264 video with Dolby, DTS, AAC and MPEG audio"
 repository = "https://github.com/freemkv/libfreemkv"

@@ -28,6 +28,7 @@ libfreemkv::dvdnav menus::dvd
 libfreemkv::(clpi|ifo|labels|mpls) titles::\1
 libfreemkv::disc::selection titles::selection
 libfreemkv::disc::(DiscTitle|Extent) titles::title::\1
+libfreemkv::(drive|halt|identity|scsi) drive::\1
 libfreemkv::mux::codec::Frame packetizer::codec::AccessUnit
 libfreemkv::mux::ts::PesPacket packetizer::frame::Packet
 libfreemkv::pes::PesFrame packetizer::frame::Frame

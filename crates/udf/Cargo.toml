@@ -1,8 +1,8 @@
 [package]
 name = "freemkv-udf"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "MIT"
 description = "Read the UDF file system of DVD, HD DVD, Blu-ray and UHD discs and images"
 repository = "https://github.com/freemkv/libfreemkv"

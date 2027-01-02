@@ -210,11 +210,6 @@ impl FakeHandle {
         self.0.lock().live
     }
 
-    /// Threads holding a Drive (`spawn_drive_holder`) still running, process-wide.
-    pub fn drive_holders(&self) -> usize {
-        crate::halt::live_drive_holders()
-    }
-
     /// The tray lock as the fake drive sees it.
     pub fn tray_locked(&self) -> bool {
         self.0.lock().tray_locked
