@@ -226,23 +226,13 @@ pub(crate) fn push_u16_prefixed(out: &mut Vec<u8>, nal: &[u8]) {
     out.extend_from_slice(nal);
 }
 
-/// Bytes reserved at the front of every assembled access unit so [`lead_with_param_sets`] can
-/// splice in without reallocating: the sets are typically well under 1 KiB on BD/UHD streams.
-/// Oversized sets just reallocate once.
+/// Bytes reserved in every assembled access unit for what [`lead_with_param_sets`] puts first:
+/// the sets are typically well under 1 KiB on BD/UHD streams. Larger ones just reallocate once.
 pub(crate) const PARAM_REASSERT_HEADROOM: usize = 1024;
 
-// Per-thread count of keyframe re-asserts that had to reallocate. Test-only:
-// proves the splice stays in-place rather than reasoning about it. See
-// `keyframe_param_reassert_does_not_reallocate_the_frame`.
-#[cfg(test)]
-thread_local! {
-    pub(crate) static PARAM_REASSERT_REALLOCS: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
-}
-
-/// Put parameter sets in front of an access unit, in the order of `sets`: for each kind what
-/// the unit redefined in-band, else with `repeat` the active body, as far as `credit` covers
-/// them. The order matters: a PPS is parsed against the SPS before it.
+/// Open an access unit, still empty, with parameter sets, in the order of `sets`: for each kind
+/// what the unit redefined in-band, else with `repeat` the active body, as far as `credit`
+/// covers them. The order matters: a PPS is parsed against the SPS before it.
 pub(crate) fn lead_with_param_sets<const N: usize>(
     frame_data: &mut Vec<u8>,
     sets: [(&[u8], &ParamSet); N],
@@ -252,22 +242,10 @@ pub(crate) fn lead_with_param_sets<const N: usize>(
     let active = credit.take_all(
         sets.map(|(inband, set)| (set.cur.as_deref()).filter(|_| repeat && inband.is_empty())),
     );
-    let mut prefix = Vec::new();
     for ((inband, _), active) in sets.into_iter().zip(active) {
-        prefix.extend_from_slice(inband);
+        frame_data.extend_from_slice(inband);
         if let Some(active) = active {
-            push_length_prefixed(&mut prefix, active);
-        }
-    }
-    if !prefix.is_empty() {
-        // Spliced in place, sized via PARAM_REASSERT_HEADROOM: a second whole-frame alloc+copy
-        // per keyframe would cost 14-28 GB over the ~7,200 keyframes of a 2h UHD title.
-        #[cfg(test)]
-        let cap_before = frame_data.capacity();
-        frame_data.splice(0..0, prefix);
-        #[cfg(test)]
-        if frame_data.capacity() != cap_before {
-            PARAM_REASSERT_REALLOCS.with(|c| c.set(c.get() + 1));
+            push_length_prefixed(frame_data, active);
         }
     }
 }

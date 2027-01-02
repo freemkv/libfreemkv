@@ -5,8 +5,6 @@
 //! non-IDR recovery points BD titles use — see the intra promotion in `parse`).
 //! Each PES packet = one access unit = one frame.
 
-#[cfg(test)]
-use super::PARAM_REASSERT_REALLOCS;
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Need, PictureOut};
 use super::reorder::PicOrder;
@@ -155,10 +153,9 @@ impl CodecParser for H264Parser {
         // never precede a redefined SPS.
         let mut inband_sps = Vec::new();
         let mut inband_pps = Vec::new();
-        // Pre-sized so the keyframe parameter-set re-assert below splices in front without a
-        // realloc. A tiny picture reserves no more than its own size.
-        let headroom = PARAM_REASSERT_HEADROOM.min(pes.data.len());
-        let mut frame_data = Vec::with_capacity(pes.data.len() + 64 + headroom);
+        // The NALs to keep. Which parameter sets go before them is known after the last one, and
+        // to move a finished picture for them is slow.
+        let mut nals: Vec<&[u8]> = Vec::with_capacity(16);
 
         // MVC dependent-view passthrough: keep ALL param sets in-band (the frame
         // is a self-contained BlockAdditional access unit), never strip/re-assert.
@@ -241,12 +238,12 @@ impl CodecParser for H264Parser {
                         }
                     }
                     saw_vcl |= is_slice;
-                    push_length_prefixed(&mut frame_data, nal);
+                    nals.push(nal);
                 }
             }
         }
 
-        if frame_data.is_empty() && inband_sps.is_empty() && inband_pps.is_empty() {
+        if nals.is_empty() && inband_sps.is_empty() && inband_pps.is_empty() {
             return Vec::new();
         }
 
@@ -293,13 +290,18 @@ impl CodecParser for H264Parser {
 
         // Repeat the active SPS/PPS at every keyframe the credit covers: a decoder that dropped one
         // recovers, and a stale avcC re-apply can't revert it. A type this AU redefined goes in-band
-        // instead, in its place.
+        // instead, in its place. A tiny picture reserves no more than its own size for them.
+        let headroom = PARAM_REASSERT_HEADROOM.min(pes.data.len());
+        let mut frame_data = Vec::with_capacity(pes.data.len() + 64 + headroom);
         lead_with_param_sets(
             &mut frame_data,
             [(&inband_sps, &self.sps), (&inband_pps, &self.pps)],
             keyframe && !mvc,
             &mut self.reassert,
         );
+        for nal in nals {
+            push_length_prefixed(&mut frame_data, nal);
+        }
 
         let frame = AccessUnit {
             // Coding-type only: H.264 field order is not decoded here, so

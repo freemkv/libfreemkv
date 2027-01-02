@@ -4,8 +4,6 @@
 //! Detects keyframes (IRAP pictures: IDR, CRA, BLA).
 //! Each PES packet = one access unit = one frame.
 
-#[cfg(test)]
-use super::PARAM_REASSERT_REALLOCS;
 use super::coding::{CodingType, Hdr10Metadata, PictureInfo};
 use super::decodable::{Need, PictureOut};
 use super::startcode::{
@@ -304,12 +302,11 @@ impl CodecParser for HevcParser {
         let mut inband_vps = Vec::new();
         let mut inband_sps = Vec::new();
         let mut inband_pps = Vec::new();
-        // Pre-sized so a 150-300 KB UHD frame and the keyframe parameter-set re-assert fit without
-        // a realloc. A tiny picture reserves no more than its own size.
-        let headroom = PARAM_REASSERT_HEADROOM.min(data.len());
-        let mut frame_data = Vec::with_capacity(data.len() + 64 + headroom);
+        // The NALs to keep. Which parameter sets go before them is known after the last one, and
+        // to move a finished picture for them is slow.
+        let mut nals: Vec<&[u8]> = Vec::with_capacity(16);
 
-        // Single-pass NAL scan: extract params, detect keyframes, build length-prefixed output
+        // Single-pass NAL scan: extract params, detect keyframes, pick the NALs to keep.
         for nal in NalIterator::new(data) {
             // HEVC NAL header: 2 bytes. Type is bits 1-6 of first byte.
             let nal_type = (nal[0] >> 1) & 0x3F;
@@ -361,35 +358,24 @@ impl CodecParser for HevcParser {
                 t if (NAL_BLA_W_LP..=NAL_RSV_IRAP_VCL23).contains(&t) => {
                     keyframe = true;
                     vcl_type = Some(t);
-                    // Splice-aware CRA→BLA: a CRA at a join becomes BLA_W_LP so
-                    // NoRaslOutput drops its RASL. Only a CRA is rewritten.
-                    if joined && t == NAL_CRA_NUT {
-                        bla_au = true;
-                        // Rewrite EVERY CRA slice of this picture (7.4.2.4.4:
-                        // one type per picture). NAL type is bits 1-6 of
-                        // byte 0: byte = (byte & 0x81) | (type << 1).
-                        let mut rewritten = nal.to_vec();
-                        rewritten[0] = (rewritten[0] & 0x81) | (NAL_BLA_W_LP << 1);
-                        push_length_prefixed(&mut frame_data, &rewritten);
-                    } else {
-                        push_length_prefixed(&mut frame_data, nal);
-                    }
+                    bla_au |= joined && t == NAL_CRA_NUT;
+                    nals.push(nal);
                 }
                 NAL_SEI_PREFIX | NAL_SEI_SUFFIX => {
                     // Observe HDR10 static metadata (mastering display /
                     // content light level) but pass the SEI through
                     // unchanged — scanning is non-destructive.
                     self.scan_sei(nal);
-                    push_length_prefixed(&mut frame_data, nal);
+                    nals.push(nal);
                 }
                 _ => {
                     // All other NAL types (slices, DV RPU, etc.) pass through
-                    push_length_prefixed(&mut frame_data, nal);
+                    nals.push(nal);
                 }
             }
         }
 
-        if frame_data.is_empty()
+        if nals.is_empty()
             && inband_vps.is_empty()
             && inband_sps.is_empty()
             && inband_pps.is_empty()
@@ -399,7 +385,10 @@ impl CodecParser for HevcParser {
 
         // A player re-applies hvcC param sets at every keyframe; if the source stopped repeating a
         // redefined one, that desyncs CABAC. Repeat the active sets at every keyframe the credit
-        // covers; a redefined type goes instead.
+        // covers; a redefined type goes instead. Sized so that a 150-300 KB UHD frame and the sets
+        // fit without a realloc; a tiny picture reserves no more than its own size for them.
+        let headroom = PARAM_REASSERT_HEADROOM.min(data.len());
+        let mut frame_data = Vec::with_capacity(data.len() + 64 + headroom);
         lead_with_param_sets(
             &mut frame_data,
             [
@@ -410,6 +399,15 @@ impl CodecParser for HevcParser {
             keyframe,
             &mut self.reassert,
         );
+        for nal in nals {
+            let at = frame_data.len() + LENGTH_PREFIX_SIZE;
+            push_length_prefixed(&mut frame_data, nal);
+            // CRA→BLA: a CRA at a join becomes BLA_W_LP so NoRaslOutput drops its RASL. Every CRA
+            // slice of the picture (7.4.2.4.4: one type); the type is bits 1-6 of byte 0.
+            if bla_au && (nal[0] >> 1) & 0x3F == NAL_CRA_NUT {
+                frame_data[at] = (nal[0] & 0x81) | (NAL_BLA_W_LP << 1);
+            }
+        }
 
         // Test-only seam: append a stray byte so the guard below sees a desync,
         // exercising its drop branch end-to-end (no real input can desync here).
