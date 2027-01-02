@@ -436,12 +436,13 @@ pub(super) fn replay(p: &Parsed, aus: &Aus) -> Result<Found, String> {
             let bs = i64::from(bound.1) * if bound.0 { 1024 } else { 128 };
             let big = (size + x.sub_hdr.len()) as i64 > bs;
             if big {
-                oversize.push((key.0, t_first, dec));
+                oversize.push((key.0, t_first, dec.max(t_last)));
             }
             if t_last > dec || big {
                 found.late_aus += 1;
             }
-            events.push((dec, key.0, -(size as i64) - au_of_pes_hdr[a]));
+            // A late AU leaves once it is in.
+            events.push((dec.max(t_last), key.0, -(size as i64) - au_of_pes_hdr[a]));
             j += size;
         }
         for x in &pes {

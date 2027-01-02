@@ -155,3 +155,19 @@ fn map_type_2_without_a_sequence_extension_is_mpeg1() {
     // A head cut before any slice does not tell.
     assert_eq!(codec(&es[..12]), Codec::Mpeg2);
 }
+
+// The map names the codec; with no sequence header nothing else of the picture is known.
+#[test]
+fn video_without_a_sequence_header_has_no_known_colour() {
+    let probed = probe_video(&[0, 0, 1, 0x01, 0x22], Some(0x02)).unwrap();
+    assert_eq!(
+        probed,
+        (
+            Codec::Mpeg2,
+            Resolution::Unknown,
+            FrameRate::Unknown,
+            None,
+            ColorSpace::Unknown
+        )
+    );
+}

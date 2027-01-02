@@ -12,6 +12,7 @@ use crate::bytes::{be16_at, be32_at};
 use crate::consts::pes_stream_id::{
     PADDING_STREAM, PRIVATE_STREAM_1, PRIVATE_STREAM_2, PROGRAM_STREAM_MAP, SYSTEM_HEADER,
 };
+use crate::mpg::pack::crc32;
 use memchr::memmem::Finder;
 use packetizer::codec::startcode::find_start_code;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -155,6 +156,10 @@ pub struct VobuNav {
     last: Option<(u16, u8, usize)>,
     // While an extent's cell is unknown: another program's id and where its next unit starts.
     other: Option<((u16, u8), Option<u64>)>,
+    // In an interleaved block: the sector behind the title's own unit, and where its next starts.
+    own: Option<(u64, Option<u64>)>,
+    // Whether content left out because nothing names its program has been reported.
+    unowned_logged: bool,
     // Whether a missing first navigation pack has been reported.
     first_lost_logged: bool,
     // Whether each extent starts away from where the one before it ended.
@@ -169,6 +174,9 @@ pub struct VobuNav {
 
 // A jump smaller than this (1 ms) is rounding, not a new clock.
 const JOIN_SLACK_TICKS: i64 = 90;
+// The largest clock shift, 141 days: no title plays that long, and every shifted time still fits
+// in nanoseconds.
+const MAX_SHIFT_TICKS: i64 = 1 << 40;
 
 impl VobuNav {
     /// Navigation for a title read as `extents`, back to back.
@@ -217,6 +225,7 @@ impl VobuNav {
             self.skipped |= self.skips.get(self.extent) == Some(&true);
             self.cell = None;
             self.other = None;
+            self.own = None;
             self.keep = true;
         }
         if ps.is_nav() {
@@ -226,6 +235,9 @@ impl VobuNav {
                 _ => {}
             }
             return self.keep;
+        }
+        if self.due.is_some_and(|due| at / SECTOR_BYTES >= due) {
+            self.overdue(at / SECTOR_BYTES);
         }
         if self.keep && self.shift != 0 {
             let moved = |t: u64| (t as i64).saturating_add(self.shift).max(0) as u64;
@@ -240,6 +252,29 @@ impl VobuNav {
     #[inline]
     pub fn take_join(&mut self) -> bool {
         std::mem::take(&mut self.joined)
+    }
+
+    // The VOBU is over and the navigation pack due is missing: who owns `sector` is told by where
+    // the title's own units lie. `due` becomes the sector where that changes.
+    #[cold]
+    fn overdue(&mut self, sector: u64) {
+        self.lost = true;
+        (self.keep, self.due) = match self.own {
+            Some((end, _)) if sector < end => (true, Some(end)),
+            Some((_, Some(next))) if sector < next => (false, Some(next)),
+            Some((_, next)) => (next.is_some(), None),
+            // Nothing is interleaved, or nothing is known yet: the cell goes on.
+            None => (self.cell.is_some() || self.other.is_none(), None),
+        };
+        if self.keep {
+            return;
+        }
+        self.skipped = true;
+        if self.due.is_some() {
+            self.dropped_vobus += 1;
+        } else if !std::mem::replace(&mut self.unowned_logged, true) {
+            tracing::warn!(target: "mpeg", sector, "dvd: a navigation pack is missing and nothing names the program behind it; left out up to the next one");
+        }
     }
 
     fn on_dsi(&mut self, dsi: &[u8], sector: u64) {
@@ -258,6 +293,14 @@ impl VobuNav {
             self.skipped = true;
             return;
         }
+        self.own = match unit {
+            Some(u) if u.interleaved() && u.ilvu_ea != 0 => match self.own {
+                // The unit's first VOBU has placed it.
+                Some((end, next)) if !u.unit_start() && sector < end => Some((end, next)),
+                _ => Some((sector + u64::from(u.ilvu_ea) + 1, u.next(sector))),
+            },
+            _ => None,
+        };
         let Some((start, end)) = self.pci.take() else {
             // Kept but untimed: `end` lacks its time, as after a lost pack.
             self.lost = true;
@@ -276,7 +319,7 @@ impl VobuNav {
                 })
                 && start + self.shift > prev;
             if !gap {
-                self.shift = prev - start;
+                self.shift = (prev - start).min(MAX_SHIFT_TICKS);
                 self.joins += 1;
                 self.joined |= self.skipped;
                 self.skip_joins += u64::from(self.skipped);
@@ -488,12 +531,19 @@ pub struct PsDemuxer {
     /// The current pack is an ISO/IEC 11172-1 (MPEG-1) pack: its packets use the MPEG-1
     /// header form (mpg-output-design v5 §4 step 1, chosen per pack, J6).
     mpeg1: bool,
-    /// The first program stream map (0xBC) seen, for the `mpg://` stream scan.
+    /// The first program stream map (0xBC) seen whose CRC_32 is right, else the first, for the
+    /// `mpg://` stream scan.
     psm: Option<Vec<u8>>,
+    /// The CRC_32 of `psm` is right.
+    psm_sound: bool,
     /// PES packets lost to damage: dropped as unparsable, or cut short.
     malformed: Arc<AtomicU64>,
     /// The first dropped packet has been logged.
     malformed_warned: bool,
+    /// The last unit was whole, so bytes between it and the next one are a loss.
+    synced: bool,
+    /// Such bytes have been passed over.
+    junk: bool,
 }
 
 impl PsDemuxer {
@@ -510,7 +560,7 @@ impl PsDemuxer {
         self.malformed.clone()
     }
 
-    /// The first program stream map seen, start code included.
+    /// The program stream map, start code included: the first whose CRC_32 is right, else the first.
     pub(crate) fn psm(&self) -> Option<&[u8]> {
         self.psm.as_deref()
     }
@@ -551,9 +601,13 @@ impl PsDemuxer {
                 tracing::warn!(target: "mpeg", stream_id = id, bytes, "ps: an unfinished header hides the packets after it; they are left out");
             }
         }
+        if self.junk {
+            tracing::debug!(target: "mpeg", "ps: bytes behind the last packet belong to none; they are left out");
+        }
         self.buffer.clear();
         // The buffer the cursor indexes into is gone.
         self.pending_scan = None;
+        (self.synced, self.junk) = (false, false);
         let malformed = self.malformed.load(Ordering::Relaxed);
         if malformed > 0 {
             tracing::warn!(target: "mpeg", packets = malformed, "ps: PES packets were lost to damage");
@@ -608,14 +662,31 @@ impl PsDemuxer {
     // `flushing`, a trailing unbounded PES runs to the end of `buf` (EOF terminates it).
     fn extract_from(&mut self, buf: &[u8], flushing: bool, packets: &mut Vec<PsPacket>) -> usize {
         let mut pos = 0;
+        let mut pack_at = (1, 0);
 
         while let Some(sc) = find_start_code(buf, pos) {
+            if sc > pos {
+                // Zeros are stuffing.
+                self.junk = self.junk || (self.synced && buf[pos..sc].iter().any(|&b| b != 0));
+                pos = sc;
+            }
             if sc + 3 >= buf.len() {
                 // Not enough bytes to read the start code ID.
                 break;
             }
 
             let code = buf[sc + 3];
+            // Every id of the pack layer is from here on; the ones below are a video's.
+            if code >= PROGRAM_END_ID {
+                if self.junk {
+                    if !std::mem::replace(&mut self.malformed_warned, true) {
+                        tracing::warn!(target: "mpeg", "ps: bytes between two packets belong to none, so a packet is damaged; counted until EOF");
+                    }
+                    self.count_loss();
+                }
+                // A Video CD image has sector headers between its packs.
+                self.synced = !self.mpeg1;
+            }
 
             match code {
                 PROGRAM_END_ID => {
@@ -629,6 +700,7 @@ impl PsDemuxer {
                         Some(0) => pos = sc + 4,
                         Some(n) if sc + n <= buf.len() => {
                             self.mpeg1 = n == 12;
+                            self.synced &= !self.mpeg1;
                             pos = sc + n;
                         }
                         _ => break, // wait for more data
@@ -647,9 +719,14 @@ impl PsDemuxer {
                     if (is_map && holds_pack(body)) || (!is_map && packet_follows(body, 0)) {
                         self.note_hidden(code, total);
                     }
-                    // The map is kept once, never parsed as packets.
-                    if is_map && self.psm.is_none() {
-                        self.psm = Some(buf[sc..sc + total].to_vec());
+                    // The map is kept once, never parsed as packets. A damaged one gives way to
+                    // a good one.
+                    let map = &buf[sc..sc + total];
+                    if is_map && !self.psm_sound {
+                        self.psm_sound = crc32(map) == 0;
+                        if self.psm_sound || self.psm.is_none() {
+                            self.psm = Some(map.to_vec());
+                        }
                     }
                     pos = sc + total;
                 }
@@ -691,7 +768,7 @@ impl PsDemuxer {
                                     "ps: unbounded PES passed the buffer cap; emitted truncated"
                                 );
                                 // What is past the cap is lost.
-                                self.malformed.fetch_add(1, Ordering::Relaxed);
+                                self.count_loss();
                                 buf.len()
                             }
                             None => {
@@ -709,7 +786,8 @@ impl PsDemuxer {
                         e
                     };
 
-                    let Some(next) = own_end(buf, sc, end, self.mpeg1, flushing) else {
+                    let Some(next) = own_end(buf, sc, end, self.mpeg1, flushing, &mut pack_at)
+                    else {
                         break; // wait for more data
                     };
                     if next > buf.len() {
@@ -732,14 +810,18 @@ impl PsDemuxer {
                         if !std::mem::replace(&mut self.malformed_warned, true) {
                             tracing::warn!(target: "mpeg", stream_id = id, "ps: malformed PES packet dropped; counted until EOF");
                         }
-                        self.malformed.fetch_add(1, Ordering::Relaxed);
+                        self.count_loss();
                     } else if buf.get(sc + 6..end).is_some_and(holds_pack) {
                         self.note_hidden(id, end - sc);
                     }
                     pos = next;
                 }
                 _ => {
-                    // Unknown start code — skip past it.
+                    // Unknown start code — skip past it. From 0xF0 on it is a packet of a kind
+                    // not carried here: its body is no loss.
+                    if code >= 0xF0 {
+                        self.synced = false;
+                    }
                     pos = sc + 3;
                 }
             }
@@ -753,7 +835,13 @@ impl PsDemuxer {
         if !std::mem::replace(&mut self.malformed_warned, true) {
             tracing::warn!(target: "mpeg", stream_id = id, bytes, "ps: a header with a damaged length hid the packets after it; counted until EOF");
         }
+        self.count_loss();
+    }
+
+    // One loss; what is passed over up to the next unit belongs to it.
+    fn count_loss(&mut self) {
         self.malformed.fetch_add(1, Ordering::Relaxed);
+        (self.synced, self.junk) = (false, false);
     }
 
     // `pos` bytes of the logical buffer were consumed and `buffer` now holds the rest.
@@ -778,6 +866,7 @@ impl PsDemuxer {
         if self.buffer.len() > START_CODE_PREFIX_KEEP && find_start_code(&self.buffer, 0).is_none()
         {
             let drop = self.buffer.len() - START_CODE_PREFIX_KEEP;
+            self.junk = self.junk || (self.synced && self.buffer[..drop].iter().any(|&b| b != 0));
             self.buffer.drain(..drop);
             if let Some(base) = &mut self.buffer_base {
                 *base += drop as u64;
@@ -816,7 +905,9 @@ fn find_ps_boundary(data: &[u8], from: usize) -> (Option<usize>, usize) {
             // A start code whose ID byte has not arrived yet: undecided, so
             // the next scan must look at it again.
             None => return (None, sc),
-            Some(PACK_HEADER_ID | SYSTEM_HEADER | PROGRAM_END_ID) => return (Some(sc), sc),
+            Some(PACK_HEADER_ID | SYSTEM_HEADER | PROGRAM_STREAM_MAP | PROGRAM_END_ID) => {
+                return (Some(sc), sc);
+            }
             Some(id) if is_pes_stream_id(id) => return (Some(sc), sc),
             Some(_) => {}
         }
@@ -884,6 +975,14 @@ const MAX_SWALLOW_CHECKS: usize = 8;
 fn packets_run_over(buf: &[u8], at: usize, end: usize) -> Option<bool> {
     let (mut pos, mut content) = (at, false);
     while pos < end {
+        // Zeros up to the end or the next start code are stuffing or a blanked sector.
+        let zeros = buf[pos..end].iter().take_while(|&&b| b == 0).count();
+        if pos + zeros == end {
+            break;
+        }
+        if buf[pos + zeros] == 1 {
+            pos += zeros.saturating_sub(2);
+        }
         let head = &buf[pos..];
         if head.iter().zip(&[0, 0, 1]).any(|(a, b)| a != b) {
             return Some(false);
@@ -912,7 +1011,15 @@ fn packets_run_over(buf: &[u8], at: usize, end: usize) -> Option<bool> {
 // Where the packet at `sc` really ends: before the packs its damaged length took in, else `end`
 // (past `buf` only when flushing). A pack header is proof in video only; elsewhere packets must
 // run from it over the end. `None`: more bytes are needed.
-fn own_end(buf: &[u8], sc: usize, end: usize, mpeg1: bool, flushing: bool) -> Option<usize> {
+fn own_end(
+    buf: &[u8],
+    sc: usize,
+    end: usize,
+    mpeg1: bool,
+    flushing: bool,
+    // The offset a pack header was last looked for from, and where it is.
+    pack_at: &mut (usize, usize),
+) -> Option<usize> {
     let id = buf[sc + 3];
     if !is_lost_packet(id) {
         return Some(end);
@@ -929,8 +1036,16 @@ fn own_end(buf: &[u8], sc: usize, end: usize, mpeg1: bool, flushing: bool) -> Op
         return Some(end);
     };
     if (0xE0..=0xEF).contains(&id) {
-        let hit = packs(body).next().and_then(|_| find_ps_boundary(body, 0).0);
-        return Some(hit.map_or(end, |i| from + i));
+        // Many short packets can lie ahead of one pack header: it is looked for once.
+        if !(pack_at.0..=pack_at.1).contains(&from) {
+            let next = packs(&buf[from..]).next();
+            *pack_at = (from, next.map_or(buf.len(), |(i, _)| from + i));
+        }
+        // One is in the packet when its marker, the byte behind the start code, is.
+        if pack_at.1 + 4 >= stop {
+            return Some(end);
+        }
+        return Some(find_ps_boundary(body, 0).0.map_or(end, |i| from + i));
     }
     for (i, _) in packs(body).take(MAX_SWALLOW_CHECKS) {
         match packets_run_over(buf, from + i, stop) {

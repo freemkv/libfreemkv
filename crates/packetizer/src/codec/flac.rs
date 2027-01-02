@@ -29,8 +29,8 @@ const FLAC_SAMPLE_RATE_TABLE: [u32; 16] = [
 ];
 
 // Best-effort duration (ns) from header block-size/sample-rate codes; the
-// explicit-in-trailing-bytes and STREAMINFO-derived codes return None. Used
-// only for dropped-audio accounting, so a None (→ 0) is harmless.
+// explicit-in-trailing-bytes and STREAMINFO-derived codes return None: a
+// frame without a timestamp behind such a one keeps its time.
 fn flac_frame_duration_ns(frame: &[u8]) -> Option<i64> {
     if frame.len() < 3 {
         return None;
@@ -45,11 +45,13 @@ fn flac_frame_duration_ns(frame: &[u8]) -> Option<i64> {
     Some((blocksize as i64 * 1_000_000_000 + rate as i64 / 2) / rate as i64)
 }
 
+/// Passes on FLAC frames, one for each packet, and drops those with a wrong checksum.
 pub struct FlacParser {
     tally: DropTally,
-    /// Last emitted PTS (ns), carried forward across a PES with no PTS rather than
-    /// resetting the timeline to 0 (see the AC-3/DTS parsers) — preserves A/V sync.
-    last_pts_ns: i64,
+    /// Where the last frame, kept or dropped, ends (ns): the time of a PES with no PTS.
+    next_pts_ns: i64,
+    /// Duration of the last good frame (ns).
+    last_dur_ns: Option<i64>,
 }
 
 impl Default for FlacParser {
@@ -59,10 +61,12 @@ impl Default for FlacParser {
 }
 
 impl FlacParser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             tally: DropTally::new("flac"),
-            last_pts_ns: 0,
+            next_pts_ns: 0,
+            last_dur_ns: None,
         }
     }
 }
@@ -77,20 +81,28 @@ impl CodecParser for FlacParser {
             return;
         }
         let facts = super::pesbuf::PesFacts::of(&pes);
-        let pts_ns = facts.pts_ns.unwrap_or(self.last_pts_ns);
-        self.last_pts_ns = pts_ns;
-
+        let pts_ns = facts.pts_ns.unwrap_or(self.next_pts_ns);
+        let synced = has_flac_sync(&pes.data);
         // Gate: a packet with a FLAC frame sync but nonzero whole-frame CRC-16
         // residue is corrupt → drop. Non-sync packets pass through unvalidated;
         // a poisoned track drops everything.
-        let corrupt = has_flac_sync(&pes.data) && crc16_ansi(&pes.data) != 0;
+        let corrupt = synced && crc16_ansi(&pes.data) != 0;
+        let stated = synced.then(|| flac_frame_duration_ns(&pes.data)).flatten();
+        // The header of a corrupt frame may be what is damaged.
+        let dur = if corrupt {
+            self.last_dur_ns.or(stated)
+        } else {
+            self.last_dur_ns = stated;
+            stated
+        };
+        let dur = dur.unwrap_or(0);
+        self.next_pts_ns = pts_ns.saturating_add(dur);
         if self.tally.is_poisoned() || corrupt {
             let reason = if self.tally.is_poisoned() {
                 "track-poisoned"
             } else {
                 "crc"
             };
-            let dur = flac_frame_duration_ns(&pes.data).unwrap_or(0);
             self.tally.record_drop(pts_ns, dur, pes.data.len(), reason);
             return;
         }

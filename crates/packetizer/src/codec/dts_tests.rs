@@ -331,6 +331,8 @@ fn discontinuity_drops_truncated_partial() {
         pts_to_ns(99000),
         "post-gap AU re-bases to the post-gap PTS, not the stranded pre-gap one"
     );
+    assert_eq!(parser.tally.dropped_frames(), 0, "cut by the gap, no fault");
+    assert_eq!(parser.lost_units(), 0);
 }
 
 #[test]
@@ -2123,4 +2125,37 @@ fn units_are_added_to_the_callers_list_byte_for_byte() {
     let times: Vec<i64> = out.iter().map(|f| f.pts_ns).collect();
     assert_eq!(times, [90_000, 91_920, 92_880].map(pts_to_ns));
     assert_eq!(parser.tally.dropped_frames(), 1);
+}
+
+// Whole DTS Express frames too few to know the track by are lost at a gap or the end.
+#[test]
+fn dts_express_frames_too_few_to_frame_are_counted() {
+    let frame = make_exss(64, None);
+    for gap in [false, true] {
+        let mut parser = DtsParser::new();
+        // The third is cut: no loss of its own.
+        let data = [&frame.repeat(2)[..], &frame[..40]].concat();
+        let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+        if gap {
+            frames.extend(parser.parse(&gap_pes()));
+            frames.extend(parser.parse(&make_pes(frame.repeat(4), Some(180_000))));
+        }
+        frames.extend(parser.flush());
+        assert_eq!(frames.len(), if gap { 4 } else { 0 });
+        assert_eq!(parser.lost_units(), 2, "gap {gap}");
+    }
+}
+
+#[test]
+fn dts_express_frames_dropped_before_the_track_is_known_are_counted() {
+    // The third frame loses its sync. Behind it come enough to know the track by, or too few.
+    for (sent, kept) in [(6, 3), (5, 0)] {
+        let mut data = make_exss(64, None).repeat(sent);
+        data[128] ^= 0xFF;
+        let mut parser = DtsParser::new();
+        let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+        frames.extend(parser.flush());
+        assert_eq!(frames.len(), kept);
+        assert_eq!(parser.lost_units(), (sent - kept) as u64);
+    }
 }

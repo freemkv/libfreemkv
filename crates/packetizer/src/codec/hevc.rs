@@ -152,7 +152,7 @@ impl HevcParser {
             pps: ParamSet::default(),
             pps_num_extra: [None; HEVC_MAX_PPS_COUNT],
             oversized_warned: false,
-            pictures: PictureOut::new(true),
+            pictures: PictureOut::new(true).carrying_sets(is_param_set),
             reassert: ReassertCredit::new(),
             sei_mastering: None,
             sei_content_light: None,
@@ -163,7 +163,7 @@ impl HevcParser {
     /// No-op (leaves timestamps as parsed) for a transport-stream source.
     pub(crate) fn with_ps_reorder(mut self, enabled: bool) -> Self {
         if enabled {
-            self.pictures = PictureOut::reordering();
+            self.pictures = PictureOut::reordering().carrying_sets(is_param_set);
         }
         self
     }
@@ -226,6 +226,10 @@ impl HevcParser {
             }
         }
     }
+}
+
+fn is_param_set(header: u8) -> bool {
+    matches!((header >> 1) & 0x3F, NAL_VPS..=NAL_PPS)
 }
 
 // Whether a parameter set can seed the hvcC.

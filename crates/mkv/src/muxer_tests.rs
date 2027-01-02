@@ -7048,16 +7048,31 @@ fn subtitles_beside_a_silent_sound_track_are_written() {
 
 // The block times, in 0.1 ms ticks, of one AC-3 track written at `times_ms`.
 fn sound_block_ticks(times_ms: &[i64]) -> Vec<i64> {
+    sound_blocks_at(times_ms.iter().map(|ms| ms * 1_000_000))
+}
+
+fn sound_blocks_at(times_ns: impl Iterator<Item = i64>) -> Vec<i64> {
     let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
     let writer = SharedWriter(shared.clone());
     let mut m = MkvMuxer::new(writer, &[make_audio_track()], None, 0.0, &[]).unwrap();
-    for &ms in times_ms {
-        m.write_frame(0, ms * 1_000_000, true, &[1; 8], None, None)
-            .unwrap();
+    for ns in times_ns {
+        m.write_frame(0, ns, true, &[1; 8], None, None).unwrap();
     }
     m.finish().unwrap();
     let data = shared.lock().unwrap().clone().into_inner();
     all_block_timestamps(&data).iter().map(|b| b.2).collect()
+}
+
+// A clean TrueHD track whose clock steps back: every block is later than the one before, and the
+// sound is at its own time again behind them.
+#[test]
+fn truehd_blocks_rise_where_the_clock_steps_back() {
+    use packetizer::test_util::{TRUEHD_EARLY_TIMES, truehd_frames};
+    let frames = truehd_frames(0, &TRUEHD_EARLY_TIMES);
+    let at = sound_blocks_at(frames.iter().map(|f| f.pts));
+    assert_eq!(at.len(), 8);
+    assert!(at.windows(2).all(|w| w[1] > w[0]), "{at:?}");
+    assert_eq!(at[7] - at[0], 50, "{at:?}");
 }
 
 // Without video the sound itself must open a new epoch where the clock restarts.

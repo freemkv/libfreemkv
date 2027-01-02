@@ -44,6 +44,8 @@ pub(crate) fn is_video_pid(pid: u16) -> bool {
 // Headroom below the first frame's PTS for frames presented before it but emitted after it:
 // ISO/IEC 13818-1 §2.4.2.6 caps T-STD buffer delay at 1 s. In 90 kHz ticks.
 const ORIGIN_HEADROOM_TICKS: i64 = 90_000;
+// A frame this far before the one that seeded the origin proves that one's time damaged.
+const ORIGIN_DOUBT_TICKS: i64 = 10 * 90_000;
 
 // Start-up hold cap (design §2.3): "1 s of IR timeline or 64 MiB", then release in
 // arrival order and count `dts_hold_overflow`.
@@ -51,6 +53,8 @@ const HOLD_CAP_TICKS: u64 = 90_000;
 const HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
 // A held frame costs more than its payload, and empty ones can share one timestamp.
 const HOLD_CAP_FRAMES: usize = 65_536;
+// Units of a dependent view kept while its base view waits for a keyframe (HOLD_CAP_BYTES too).
+const VIEW_WAIT_UNITS: usize = 256;
 
 /// PID of the program_map_section (BD-ROM convention); no stream may use it.
 pub(crate) const PMT_PID: u16 = 0x0100;
@@ -63,6 +67,10 @@ const PACKET_STC: u64 = 188 * 8 * 27_000_000 / 128_000_000;
 // PCR at most 100 ms apart (BD-ROM, 13818-1 §2.7.2); a timeline jump past 10 s restarts it.
 const PCR_INTERVAL: u64 = 2_700_000;
 const STC_RESET: u64 = 10 * 27_000_000;
+// PCR packets that only fill clock steps, in bytes: this much and PCR_FILL_RATIO times the input.
+// Past it a step restarts the clock. A real title needs 1920 B/s, so 120 B/s of input covers it.
+const PCR_FILL_FLOOR: u64 = 256 * 1024;
+const PCR_FILL_RATIO: u64 = 16;
 // PAT/PMT repeat at the first frame 100 ms of PTS past the last ones: with reordered video, about
 // once per anchor picture. A PTS this far below the highest seen restarts the schedule.
 const PSI_INTERVAL_TICKS: u64 = 9_000;
@@ -79,6 +87,22 @@ struct Held {
     pts_90k: u64,
     keyframe: bool,
     data: Vec<u8>,
+}
+
+/// The pictures an MVC base view left out, by time: a unit of its dependent view after `kept`
+/// and up to `lost` has no picture to predict from.
+struct BaseGap {
+    /// Highest time the base view wrote.
+    top: i64,
+    /// `top` when the gap began.
+    kept: i64,
+    lost: i64,
+    /// The base view still waits for a keyframe.
+    open: bool,
+    /// A lost keyframe is the cause, not a start without one.
+    damaged: bool,
+    /// Units past `lost` of an open gap: (track, time, keyframe, data).
+    waiting: VecDeque<(usize, i64, bool, Vec<u8>)>,
 }
 
 /// What the muxer keeps for one track.
@@ -114,6 +138,11 @@ struct Track {
     /// `Some(base)` for an MVC dependent view, whose deriver follows the base
     /// view's R and frame period.
     mvc_base: Option<usize>,
+    /// For the base view of a dependent one.
+    gap: Option<BaseGap>,
+    /// Not video: the time of a frame that moved the clock over `STC_LEAD` ahead, until the
+    /// track goes on past it or steps back.
+    leapt: Option<u64>,
 }
 
 impl Track {
@@ -133,6 +162,8 @@ impl Track {
             key_loss: KeyLoss::default(),
             dts: None,
             mvc_base: None,
+            gap: None,
+            leapt: None,
         }
     }
 
@@ -164,6 +195,8 @@ pub struct TsMuxer<W: Write> {
     /// PTS origin in 90 kHz ticks, `ORIGIN_HEADROOM_TICKS` before the FIRST frame of any kind,
     /// so every track is rebased alike; only a frame earlier than that saturates to 0.
     origin_ticks: Option<i64>,
+    /// The track whose frame seeded the origin, until another frame confirms it.
+    origin_from: Option<usize>,
     /// PES frames emitted, without those dropped before the first keyframe and those of an MVC
     /// dependent view, which no player shows alone. Zero makes `finish()` return
     /// [`Error::Empty`](crate::Error::Empty).
@@ -195,17 +228,22 @@ pub struct TsMuxer<W: Write> {
     pcr_discontinuity: bool,
     /// Frames whose packets arrived after their DTS (input interleave beyond `STC_LEAD`).
     late_frames: u64,
+    /// Bytes of the accepted frames, and the PCR packets that filled clock steps.
+    fed_bytes: u64,
+    pcr_fill: u64,
     /// Write no access unit delimiter, as the pinned historic digests did.
     #[cfg(test)]
     omit_aud: bool,
 }
 
 impl<W: Write> TsMuxer<W> {
+    /// A muxer that writes one track for each of `pids` to `writer`.
     pub fn new(writer: W, pids: &[u16]) -> Self {
         Self {
             writer,
             tracks: pids.iter().copied().map(Track::new).collect(),
             origin_ticks: None,
+            origin_from: None,
             frame_count: 0,
             annex_b: Vec::new(),
             behind_cut: 0,
@@ -220,6 +258,8 @@ impl<W: Write> TsMuxer<W> {
             last_pcr: None,
             pcr_discontinuity: false,
             late_frames: 0,
+            fed_bytes: 0,
+            pcr_fill: 0,
             #[cfg(test)]
             omit_aud: false,
         }
@@ -306,21 +346,27 @@ impl<W: Write> TsMuxer<W> {
     }
 
     // Set the system clock for a frame decoded at `dts` (90 kHz): STC_LEAD before it, never
-    // backwards; a jump past STC_RESET either way restarts it.
+    // backwards; a jump past STC_RESET either way, or past the PCR fill budget, restarts it.
     fn clock_frame(&mut self, dts: u64) {
         if self.stream_types.is_none() {
             return;
         }
         let (dts, target) = (dts * 300, (dts * 300).saturating_sub(STC_LEAD));
         let stc = match self.stc {
-            Some(stc) if target <= stc + STC_RESET && stc <= target + STC_RESET => {
-                self.late_frames += u64::from(dts < stc);
-                stc.max(target)
-            }
-            Some(_) => {
-                self.pcr_discontinuity = true;
-                self.last_pcr = None;
-                target
+            Some(stc) => {
+                let fill = target.saturating_sub(stc) / PCR_INTERVAL;
+                let over = fill > 0
+                    && (self.pcr_fill + fill) * BD_SOURCE_PACKET_BYTES as u64
+                        > PCR_FILL_FLOOR + PCR_FILL_RATIO * self.fed_bytes;
+                if over || stc.abs_diff(target) > STC_RESET {
+                    self.pcr_discontinuity = true;
+                    self.last_pcr = None;
+                    target
+                } else {
+                    self.pcr_fill += fill;
+                    self.late_frames += u64::from(dts < stc);
+                    stc.max(target)
+                }
             }
             None => target,
         };
@@ -382,6 +428,14 @@ impl<W: Write> TsMuxer<W> {
     /// indexes of tracks.
     pub(crate) fn set_mvc_base(&mut self, track: usize, base: usize) {
         self.tracks[track].mvc_base = Some(base);
+        self.tracks[base].gap = Some(BaseGap {
+            top: i64::MIN,
+            kept: i64::MIN,
+            lost: i64::MIN,
+            open: false,
+            damaged: false,
+            waiting: VecDeque::new(),
+        });
     }
 
     /// Set codec_private data for a track: its VPS/SPS/PPS go out as Annex B NALs before the
@@ -441,7 +495,7 @@ impl<W: Write> TsMuxer<W> {
         track: usize,
         pts_ns: i64,
         keyframe: bool,
-        data: Cow<'_, [u8]>,
+        mut data: Cow<'_, [u8]>,
     ) -> io::Result<()> {
         self.track_mut(track)?;
         let t = &mut self.tracks[track];
@@ -465,29 +519,41 @@ impl<W: Write> TsMuxer<W> {
                 } else {
                     t.cut += 1;
                 }
+                self.base_left_out(track, pts_ns);
                 return Ok(());
             }
         }
+        if t.mvc_base.is_some() && self.behind_base(track, pts_ns, keyframe, &mut data) {
+            return Ok(());
+        }
+        let t = &mut self.tracks[track];
 
         // Arrival rules (design §2.3 rule 1) run before the hold, so a replay decides alike.
         // Non-key video before any keyframe is dropped (no parameter sets). A dependent
         // view never has a keyframe; its base view's anchors it.
         if is_video && !keyframe && !t.arrival_armed && t.mvc_base.is_none() {
             t.unkeyed += 1;
+            self.base_left_out(track, pts_ns);
             return Ok(());
         }
         if is_video {
             t.arrival_armed = true;
+            if t.gap.is_some() {
+                self.base_written(track, pts_ns)?;
+            }
         }
 
         // One integer-tick origin for every track (J16), seeded by the FIRST frame of any
         // kind and set 90 000 ticks below its tick, so a frame emitted later but presented
         // earlier (video behind its GOP) keeps its offset.
         let ticks = ns_to_ticks(pts_ns);
-        let origin = *self
-            .origin_ticks
-            .get_or_insert(ticks.saturating_sub(ORIGIN_HEADROOM_TICKS));
+        let origin = match self.origin_ticks {
+            Some(origin) if self.origin_from.is_none() => origin,
+            _ => self.seed_origin(track, ticks),
+        };
         let pts_90k = ticks.saturating_sub(origin).max(0) as u64;
+
+        self.fed_bytes += data.len() as u64;
 
         // The deriver sees exactly the PTS the header carries (design §2.3 rule 3);
         // dropped frames never reach it (rule 2).
@@ -496,6 +562,7 @@ impl<W: Write> TsMuxer<W> {
         }
 
         if self.hold.is_empty() && !self.dts_pending() {
+            self.check_leap(track, pts_90k);
             return self.emit(track, pts_90k, keyframe, &data);
         }
         self.hold_push(track, pts_90k, keyframe, data.into_owned());
@@ -508,6 +575,142 @@ impl<W: Write> TsMuxer<W> {
         self.drain_hold()
     }
 
+    // The origin while it is in doubt: sound or a subtitle ahead of the video may have a damaged
+    // time. The frames written for it stay where they are, at the start; the DTS, the clock and
+    // the PAT/PMT schedule begin anew with the frame that seeds the origin again.
+    fn seed_origin(&mut self, track: usize, ticks: i64) -> i64 {
+        let first = (self.origin_ticks).map(|o| o.saturating_add(ORIGIN_HEADROOM_TICKS));
+        let seeds = first.is_none_or(|f| ticks < f.saturating_sub(ORIGIN_DOUBT_TICKS));
+        if seeds && first.is_some() {
+            self.derivers().for_each(|d| d.forget_above(0));
+            self.restart_clock_above(0);
+        }
+        let first = first.filter(|_| !seeds).unwrap_or(ticks);
+        // The base video is never in doubt: the timeline places every later frame next to it. One
+        // damaged PES time stamps several frames, so its track confirms it only after 1 s.
+        let base = |t: &Track| is_video_pid(t.pid) && t.mvc_base.is_none();
+        let doubt = (seeds || self.origin_from == Some(track))
+            && ticks.saturating_sub(first) < 90_000
+            && !base(&self.tracks[track])
+            && self.tracks.iter().any(base);
+        self.origin_from = doubt.then_some(track);
+        *(self.origin_ticks).insert(first.saturating_sub(ORIGIN_HEADROOM_TICKS))
+    }
+
+    // A base view's picture was left out: the dependent view's units up to its time go too.
+    fn base_left_out(&mut self, track: usize, pts: i64) {
+        let t = &mut self.tracks[track];
+        let damaged = matches!(t.key_loss, KeyLoss::Waiting);
+        let waits = damaged || !t.arrival_armed;
+        let Some(g) = t.gap.as_mut().filter(|_| waits) else {
+            return;
+        };
+        if !g.open {
+            (g.open, g.kept, g.lost, g.damaged) = (true, g.top, pts, false);
+        }
+        g.damaged |= damaged;
+        g.lost = g.lost.max(pts);
+        let (lost, damaged) = (g.lost, g.damaged);
+        let mut gone = Vec::new();
+        g.waiting.retain(|w| {
+            if w.1 <= lost {
+                gone.push(w.0);
+            }
+            w.1 > lost
+        });
+        self.count_behind_base(&gone, damaged);
+    }
+
+    // The base view writes a picture of time `pts`. After a gap it is the keyframe that ends it:
+    // the units that waited and are not before it go ahead of it, as they arrived.
+    fn base_written(&mut self, track: usize, pts: i64) -> io::Result<()> {
+        let t = &mut self.tracks[track];
+        let waits = matches!(t.key_loss, KeyLoss::Waiting);
+        let Some(g) = &mut t.gap else {
+            return Ok(());
+        };
+        g.top = g.top.max(pts);
+        if !g.open || waits {
+            return Ok(());
+        }
+        (g.open, g.lost) = (false, pts.saturating_sub(1));
+        let damaged = g.damaged;
+        for (dependent, at, keyframe, data) in std::mem::take(&mut g.waiting) {
+            if at < pts {
+                self.count_behind_base(&[dependent], damaged);
+            } else {
+                self.write_frame_data(dependent, at, keyframe, Cow::Owned(data))?;
+            }
+        }
+        Ok(())
+    }
+
+    // Whether a dependent view's unit is not to be written now: its base picture was left out, or
+    // is still to come while the base view waits for a keyframe (the unit is then kept).
+    fn behind_base(
+        &mut self,
+        track: usize,
+        pts: i64,
+        keyframe: bool,
+        data: &mut Cow<'_, [u8]>,
+    ) -> bool {
+        let Some(base) = self.tracks[track].mvc_base else {
+            return false;
+        };
+        let Some(g) = &mut self.tracks[base].gap else {
+            return false;
+        };
+        if pts <= g.kept || (!g.open && pts > g.lost) {
+            return false;
+        }
+        let damaged = g.damaged;
+        let mut gone = Vec::new();
+        if pts > g.lost {
+            let data = std::mem::take(data).into_owned();
+            g.waiting.push_back((track, pts, keyframe, data));
+            let mut bytes: usize = g.waiting.iter().map(|w| w.3.len()).sum();
+            while g.waiting.len() > VIEW_WAIT_UNITS || bytes > HOLD_CAP_BYTES {
+                let Some(w) = g.waiting.pop_front() else {
+                    break;
+                };
+                bytes -= w.3.len();
+                gone.push(w.0);
+            }
+        } else {
+            gone.push(track);
+        }
+        self.count_behind_base(&gone, damaged);
+        true
+    }
+
+    // Count units of a dependent view, by track, as their base pictures were counted.
+    fn count_behind_base(&mut self, gone: &[usize], damaged: bool) {
+        for &track in gone {
+            let t = &mut self.tracks[track];
+            self.behind_cut += u64::from(damaged);
+            t.unkeyed += u64::from(!damaged || !t.arrival_armed);
+        }
+    }
+
+    // A sound or subtitle time that moved the clock far ahead, and that its track then steps back
+    // from by over 1 s, was damaged: the clock it moved restarts.
+    fn check_leap(&mut self, track: usize, pts_90k: u64) {
+        let Some(stc) = self.stc else {
+            return;
+        };
+        let t = &mut self.tracks[track];
+        match t.leapt {
+            _ if is_video_pid(t.pid) => {}
+            Some(at) if pts_90k + 90_000 < at => {
+                t.leapt = None;
+                // Low enough that this frame brings the PAT and PMT.
+                self.restart_clock_above(pts_90k.saturating_sub(PSI_INTERVAL_TICKS));
+            }
+            Some(at) if pts_90k < at + 90_000 => {}
+            _ => t.leapt = (pts_90k * 300 > stc + 2 * STC_LEAD).then_some(pts_90k),
+        }
+    }
+
     // Timestamps above `limit_ns` proved damaged: the next DTS need not pass them.
     pub(crate) fn forget_above(&mut self, limit_ns: i64) {
         let Some(origin) = self.origin_ticks else {
@@ -517,8 +720,12 @@ impl<W: Write> TsMuxer<W> {
         for d in self.derivers() {
             d.forget_above(limit);
         }
-        let limit = limit as u64;
-        // The clock and the PAT/PMT schedule that the damage moved ahead restart at the next frame.
+        self.restart_clock_above(limit as u64);
+    }
+
+    // The clock and the PAT/PMT schedule, where damage moved them above `limit` (90 kHz), restart
+    // at the next frame.
+    fn restart_clock_above(&mut self, limit: u64) {
         if self.stc.is_some_and(|stc| stc > limit * 300) {
             self.stc = None;
             self.last_pcr = None;
@@ -575,6 +782,7 @@ impl<W: Write> TsMuxer<W> {
         self.hold_bytes = 0;
         self.hold_span = None;
         while let Some(h) = self.hold.pop_front() {
+            self.check_leap(h.track, h.pts_90k);
             self.emit(h.track, h.pts_90k, h.keyframe, &h.data)?;
         }
         Ok(())
@@ -835,6 +1043,14 @@ impl<W: Write> TsMuxer<W> {
     /// Returns [`Error::Empty`](crate::Error::Empty) when not a single frame was emitted: a
     /// header-only file must not pass as a successful rip.
     pub fn finish(&mut self) -> io::Result<()> {
+        // The base view never went on: what waited for it has no picture.
+        for track in 0..self.tracks.len() {
+            if let Some(g) = &mut self.tracks[track].gap {
+                let gone: Vec<usize> = g.waiting.drain(..).map(|w| w.0).collect();
+                let damaged = g.damaged;
+                self.count_behind_base(&gone, damaged);
+            }
+        }
         // EOF (design §2.3): resolve open start-up windows over the units that arrived and
         // drain the hold BEFORE the check for an empty output, so a short input is written, not failed.
         self.derivers().for_each(DtsDeriver::finish);

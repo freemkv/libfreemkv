@@ -2284,3 +2284,344 @@ fn a_pes_short_of_its_stated_length_at_the_end_is_counted() {
     assert_eq!(out.len(), 1);
     assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+fn lost_count(demux: &TsDemuxer) -> u64 {
+    demux
+        .lost_packets()
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// Four packets of one audio PES that states its length, the first with counter `cc`.
+fn audio_pes(pid: u16, cc: u8) -> Vec<Vec<u8>> {
+    let len = (3 + 175 + 3 * 184u16).to_be_bytes();
+    let mut start = vec![0, 0, 1, 0xBD, len[0], len[1], 0x80, 0, 0];
+    start.extend_from_slice(&[0x5A; 175]);
+    let mut out = vec![ts_payload_packet(pid, true, cc, &start)];
+    out.extend((1..4).map(|i| ts_payload_packet(pid, false, cc + i, &[0x5A; 184])));
+    out
+}
+
+// Damage that came with the input is counted once per PES. What the read stage blanked or
+// marked it has counted itself, and a clip join loses nothing.
+#[test]
+fn damage_in_the_input_is_counted_once_per_pes() {
+    let pid = 0x1100;
+    let first = audio_pes(pid, 0);
+    let [s0, c1, c2, c3] = [0usize, 1, 2, 3].map(|i| first[i].clone());
+    let whole = first.concat();
+    let mut errored = c2.clone();
+    errored[5] |= 0x80;
+    let zeros = vec![0u8; BD_SOURCE_PACKET_BYTES];
+    let garbage = ts_payload_packet(pid, true, 4, &[0xAB; 184]);
+    let blanked_payload = ts_payload_packet(pid, true, 4, &[]);
+    let rest = |cc: u8| audio_pes(pid, cc).concat();
+    let mut next = audio_pes(pid, 4);
+    next[0][5] |= 0x80;
+    let next = next.concat();
+    let mut noise = vec![0xEE; BD_SOURCE_PACKET_BYTES];
+    noise[4] = 0;
+    let rows: [(&str, Vec<u8>, u64); 17] = [
+        (
+            "a damaged start behind a cut PES",
+            [&s0[..], &c1, &c2, &next, &rest(8)].concat(),
+            2,
+        ),
+        ("a damaged first start", [&next[..], &rest(8)].concat(), 1),
+        (
+            "a damaged start behind a blanked tail",
+            [&s0[..], &c1, &zeros, &zeros, &next, &rest(8)].concat(),
+            1,
+        ),
+        (
+            "damaged packets in two PES",
+            [&s0[..], &c1, &errored, &c3, &next, &rest(8)].concat(),
+            2,
+        ),
+        (
+            "noise with a zero for its sync byte",
+            [&s0[..], &c1, &noise, &c3, &rest(4)].concat(),
+            1,
+        ),
+        ("intact", [whole.clone(), rest(4)].concat(), 0),
+        (
+            "a packet is missing",
+            [&s0[..], &c1, &c3, &rest(4)].concat(),
+            1,
+        ),
+        ("two are missing", [&s0[..], &c2, &rest(4)].concat(), 1),
+        (
+            "a damaged packet",
+            [&s0[..], &c1, &errored, &c3, &rest(4)].concat(),
+            1,
+        ),
+        ("the tail is missing", [&s0[..], &c1, &rest(4)].concat(), 1),
+        (
+            "no PES header",
+            [&whole[..], &garbage, &rest(5)].concat(),
+            1,
+        ),
+        (
+            "a byte slip",
+            [&s0[..], &c1, &[0xEE; 50], &c3, &rest(4)].concat(),
+            1,
+        ),
+        ("a clip join", [whole.clone(), rest(9)].concat(), 0),
+        ("blanked", [&s0[..], &c1, &zeros, &c3, &rest(4)].concat(), 0),
+        (
+            "blanked to the next start",
+            [&s0[..], &c1, &zeros, &zeros, &rest(4)].concat(),
+            0,
+        ),
+        (
+            "marked",
+            [&s0[..], &c1, &null_marker_packet(), &c3, &rest(4)].concat(),
+            0,
+        ),
+        (
+            "blanked from a payload on",
+            [&whole[..], &blanked_payload, &zeros, &rest(6)].concat(),
+            0,
+        ),
+    ];
+    for (row, data, want) in rows {
+        let mut demux = TsDemuxer::new(&[pid]);
+        demux.feed_at(0, &data);
+        demux.flush();
+        assert_eq!(lost_count(&demux), want, "{row}");
+    }
+}
+
+#[test]
+fn only_the_first_lost_pes_is_a_warning() {
+    let pid = 0x1100;
+    let mut data = Vec::new();
+    for cc in [0, 4, 8] {
+        let mut packets = audio_pes(pid, cc);
+        if cc < 8 {
+            packets.remove(1);
+        }
+        data.extend(packets.concat());
+    }
+    let mut demux = TsDemuxer::new(&[pid]);
+    let (out, events) = crate::testlog::capture(|| {
+        let mut out = demux.feed_at(0, &data);
+        out.extend(demux.flush());
+        out
+    });
+    assert_eq!(out.len(), 1);
+    assert_eq!(lost_count(&demux), 2);
+    let warned = (events.iter())
+        .filter(|e| e.level == tracing::Level::WARN)
+        .count();
+    assert_eq!(warned, 1);
+}
+
+// The parser of a subtitle track counts the display set a lost PES cuts.
+#[test]
+fn a_lost_subtitle_pes_is_flagged_but_left_to_its_parser_to_count() {
+    let pid = 0x1200;
+    let mut first = audio_pes(pid, 0);
+    first.remove(1);
+    let data = [first, audio_pes(pid, 4)].concat().concat();
+    let mut demux = TsDemuxer::new(&[pid]);
+    demux.complete_by_length(pid);
+    let out = demux.feed_at(0, &data);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].discontinuity);
+    assert_eq!(lost_count(&demux), 0);
+}
+
+// Each PID's share of the buffer is 512 KiB here.
+#[test]
+fn a_pes_over_the_buffer_cap_is_counted() {
+    let pids: Vec<u16> = (0x1000..0x1400).collect();
+    let pid = pids[0];
+    let mut data = ts_payload_packet(pid, true, 0, &pes_start(&[0x5A; 175]));
+    for i in 1..3000u16 {
+        data.extend(ts_payload_packet(pid, false, (i % 16) as u8, &[0x5A; 184]));
+    }
+    let mut demux = TsDemuxer::new(&pids);
+    assert!(demux.feed_at(0, &data).is_empty());
+    assert_eq!(lost_count(&demux), 1);
+}
+
+// A damaged header length reaches past the PES: nothing of it comes out, so the next is flagged.
+#[test]
+fn a_pes_whose_header_outruns_its_data_flags_the_next() {
+    let pid = 0x1100;
+    let mut pes = vec![0, 0, 1, 0xBD, 0, 178, 0x80, 0x80, 0xFF];
+    pes.extend(ts5(0x21, 90_000));
+    pes.extend_from_slice(&[0x5A; 170]);
+    let mut demux = TsDemuxer::new(&[pid]);
+    let mut out = demux.feed_at(0, &ts_payload_packet(pid, true, 0, &pes));
+    out.extend(demux.feed_at(192, &ts_payload_packet(pid, true, 1, &pes_start(b"CCCC"))));
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 1);
+    assert!(out[0].data.starts_with(b"CCCC"));
+    assert!(out[0].discontinuity);
+    assert_eq!(lost_count(&demux), 1);
+}
+
+#[test]
+fn a_padding_pes_gives_no_packet() {
+    let pid = 0x1100;
+    for stuffing in [2usize, 10] {
+        let mut padding = vec![0, 0, 1, 0xBE, 0, stuffing as u8];
+        padding.extend(vec![0xFF; stuffing]);
+        let mut demux = TsDemuxer::new(&[pid]);
+        let mut data = es_packet_exact(pid, true, &pes_start(b"AAAA"));
+        data.extend(es_packet_exact(pid, true, &padding));
+        data.extend(es_packet_exact(pid, true, &pes_start(b"CCCC")));
+        let mut out = demux.feed_at(0, &data);
+        out.extend(demux.flush());
+        let got: Vec<(&[u8], bool)> = (out.iter())
+            .map(|p| (&p.data[..], p.discontinuity))
+            .collect();
+        let want: Vec<(&[u8], bool)> = vec![(b"AAAA", false), (b"CCCC", false)];
+        assert_eq!(got, want, "{stuffing} bytes");
+        assert_eq!(lost_count(&demux), 0);
+    }
+}
+
+// Too few bytes of the last packet came to show its sync byte: it is cut all the same.
+#[test]
+fn an_input_cut_in_the_first_bytes_of_a_packet_is_counted() {
+    let pid = 0x1011;
+    let full = ts_payload_packet(pid, true, 0, &pes_start(&[b'A'; 175]));
+    let next = ts_payload_packet(pid, false, 1, &[b'B'; 184]);
+    for (bytes, want) in [(0, (1, 0)), (1, (0, 1)), (4, (0, 1)), (5, (0, 1))] {
+        let mut demux = TsDemuxer::new(&[pid]);
+        let mut out = demux.feed_at(0, &[&full[..], &next[..bytes]].concat());
+        out.extend(demux.flush());
+        assert_eq!((out.len(), lost_count(&demux)), want, "{bytes} bytes");
+    }
+}
+
+// A PMT names no colour: HEVC can be BT.2020, the HD codecs are BT.709.
+#[test]
+fn scanned_hevc_has_no_known_colour() {
+    use titles::{ColorSpace, Stream};
+    for (stream_type, want) in [
+        (0x01, ColorSpace::Unknown),
+        (0x02, ColorSpace::Bt709),
+        (0x1B, ColorSpace::Bt709),
+        (0x24, ColorSpace::Unknown),
+    ] {
+        let mut data = pat_packet(0x0100);
+        data.extend(pmt_packet(0x0100, &[(stream_type, 0x1011)]));
+        data.extend(pat_packet(0x0100));
+        let streams = scan_streams(&data).expect("streams");
+        assert!(
+            matches!(&streams[..], [Stream::Video(v)] if v.color_space == want),
+            "stream_type {stream_type:#04x}: {streams:?}"
+        );
+    }
+}
+
+// A track's channels and rate come from the frame header its first packet opens with. Without
+// one they are those of the usual Blu-ray track.
+#[test]
+fn scanned_audio_takes_its_channels_and_rate_from_the_first_frame() {
+    use titles::{AudioChannels as Ch, SampleRate as Hz, Stream};
+    type Row = (&'static str, u8, &'static [u8], (Ch, Hz));
+    let usual = (Ch::Surround51, Hz::S48);
+    let rows: [Row; 18] = [
+        (
+            "AAC 2.0",
+            0x0F,
+            &[0xFF, 0xF1, 0x50, 0x80],
+            (Ch::Stereo, Hz::S44_1),
+        ),
+        ("AAC 5.1", 0x0F, &[0xFF, 0xF1, 0x4D, 0x80], usual),
+        (
+            "AAC 7.1",
+            0x0F,
+            &[0xFF, 0xF1, 0x4D, 0xC0],
+            (Ch::Surround71, Hz::S48),
+        ),
+        (
+            "AAC 24 kHz",
+            0x0F,
+            &[0xFF, 0xF1, 0x58, 0x40],
+            (Ch::Mono, Hz::Unknown),
+        ),
+        (
+            "AAC, private data",
+            0x06,
+            &[0xFF, 0xF1, 0x50, 0x80],
+            (Ch::Stereo, Hz::S44_1),
+        ),
+        ("AAC, no header", 0x0F, &[0x21, 0x10], usual),
+        (
+            "MP3",
+            0x03,
+            &[0xFF, 0xFB, 0x90, 0xC4],
+            (Ch::Mono, Hz::S44_1),
+        ),
+        (
+            "MP2",
+            0x04,
+            &[0xFF, 0xFD, 0x94, 0x00],
+            (Ch::Stereo, Hz::S48),
+        ),
+        ("MP2, no header", 0x03, &[0x11, 0x22], usual),
+        // fscod 1, bsid 8, 2/0.
+        (
+            "AC-3",
+            0x81,
+            &[0x0B, 0x77, 0, 0, 0x54, 0x40, 0x40],
+            (Ch::Stereo, Hz::S44_1),
+        ),
+        ("AC-3, no header", 0x81, &[0x11, 0x22], usual),
+        // Six blocks at 48 kHz, 2/0, bsid 16.
+        (
+            "E-AC-3",
+            0x87,
+            &[0x0B, 0x77, 0, 0x7F, 0x34, 0x80],
+            (Ch::Stereo, Hz::S48),
+        ),
+        ("E-AC-3, no header", 0x87, &[0x11, 0x22], usual),
+        // AMODE 2, SFREQ 8.
+        (
+            "DTS",
+            0x82,
+            &[0x7F, 0xFE, 0x80, 0x01, 0xFC, 0x3C, 0x3F, 0xF0, 0xA0],
+            (Ch::Stereo, Hz::S44_1),
+        ),
+        ("DTS, no header", 0x82, &[0x11, 0x22], usual),
+        ("DTS-HD MA, no core", 0x86, &[0x64, 0x58, 0x20, 0x25], usual),
+        ("TrueHD", 0x83, &[0x0B, 0x77, 0, 0, 0x54, 0x40, 0x40], usual),
+        ("LPCM", 0x80, &[0x03, 0xC0, 0x31, 0x40], usual),
+    ];
+    for (row, stream_type, head, want) in rows {
+        let mut pes = vec![0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x00, 0x00];
+        pes.extend_from_slice(head);
+        pes.resize(64, 0);
+        let mut data = pat_packet(0x0100);
+        data.extend(pmt_packet(0x0100, &[(stream_type, 0x1100)]));
+        data.extend(es_packet_exact(0x1100, true, &pes));
+        let streams = scan_streams(&data).expect("streams");
+        let [Stream::Audio(a)] = &streams[..] else {
+            panic!("{row}: {streams:?}");
+        };
+        assert_eq!((a.channels, a.sample_rate), want, "{row}");
+    }
+}
+
+// What a damaged stretch at the very end cut is counted: a picture left out, sound passed on.
+#[test]
+fn a_damaged_stretch_at_the_end_is_counted_unless_it_was_blanked() {
+    let (pid, sound) = (0x1011, 0x1100);
+    let picture = ts_payload_packet(pid, true, 0, &pes_start(&[b'A'; 175]));
+    let begun = audio_pes(sound, 0)[..2].concat();
+    for (fill, lost) in [(0xEE, 1), (0, 0)] {
+        for (pid, head, kept) in [(pid, &picture, 0), (sound, &begun, 1)] {
+            let mut demux = TsDemuxer::new(&[pid]);
+            let tail = [fill; 3 * BD_SOURCE_PACKET_BYTES];
+            let mut out = demux.feed_at(0, &[&head[..], &tail].concat());
+            out.extend(demux.flush());
+            let got = (out.len(), lost_count(&demux));
+            assert_eq!(got, (kept, lost), "{pid:#06x} {fill:#04x}");
+        }
+    }
+}

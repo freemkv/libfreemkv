@@ -29,19 +29,32 @@ fn valid_frame_is_kept() {
 }
 
 #[test]
-fn pes_without_pts_carries_last_timestamp_not_zero() {
-    // A PES with no PTS (legal for audio, e.g. after a discontinuity) must
-    // carry the last known timestamp forward — resetting to 0 would corrupt
-    // A/V sync. Mirrors the adts.rs guard test.
+fn pes_without_pts_starts_where_the_last_frame_ends() {
+    // A PES with no PTS (legal for audio, e.g. after a discontinuity) goes on
+    // from the last frame: resetting to 0 would corrupt A/V sync. Mirrors the
+    // adts.rs guard test.
     let mut p = FlacParser::new();
     p.parse(&make_pes(make_flac_frame(100), Some(90000)));
     let f = p.parse(&make_pes(make_flac_frame(100), None));
     assert_eq!(f.len(), 1);
-    assert_eq!(
-        f[0].pts_ns,
-        pts_to_ns(90000),
-        "carried forward, not reset to 0"
-    );
+    assert_eq!(f[0].pts_ns, pts_to_ns(90000) + FRAME_NS);
+}
+
+// 192 samples at 44.1 kHz.
+const FRAME_NS: i64 = (192 * 1_000_000_000 + 44_100 / 2) / 44_100;
+
+#[test]
+fn a_dropped_frame_moves_the_clock() {
+    // In the payload, and in the header: 32768 samples at 8 kHz.
+    for (at, damage) in [(20, 0xFF), (2, 0xF4)] {
+        let mut p = FlacParser::new();
+        p.parse(&make_pes(make_flac_frame(100), Some(90_000)));
+        let mut bad = make_flac_frame(100);
+        bad[at] = damage;
+        assert!(p.parse(&make_pes(bad, None)).is_empty());
+        let f = p.parse(&make_pes(make_flac_frame(100), None));
+        assert_eq!(f[0].pts_ns, pts_to_ns(90_000) + 2 * FRAME_NS, "byte {at}");
+    }
 }
 
 #[test]

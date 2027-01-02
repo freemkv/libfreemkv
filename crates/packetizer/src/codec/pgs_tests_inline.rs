@@ -270,9 +270,9 @@ fn num_objects_read_from_offset_13() {
 // --- duration computation and clamping ---
 
 #[test]
-fn duration_clamps_to_zero_when_clear_precedes_display() {
-    // A clear PTS earlier than the display PTS (corrupt/out-of-order stream)
-    // must clamp duration to 0 via saturating_sub, never wrap to a huge u64.
+fn a_clear_before_its_display_is_an_unknown_end() {
+    // A clear PTS earlier than the display PTS (clock restart, PTS wrap, damage)
+    // says nothing of the end: the fallback dwell, not 0 and not a huge u64.
     let mut parser = PgsParser::new();
     let _ = parser.parse(&make_pes(pcs_bytes(1), Some(270000))); // display @ 3s
     let f = parser.parse(&make_pes(pcs_bytes(0), Some(90000))); // clear @ 1s
@@ -280,8 +280,8 @@ fn duration_clamps_to_zero_when_clear_precedes_display() {
     assert_eq!(f[0].pts_ns, 3_000_000_000, "keeps display start");
     assert_eq!(
         f[0].duration_ns,
-        Some(0),
-        "clear-before-display clamps to 0, no u64 wrap"
+        Some(DEFAULT_PGS_DURATION_NS),
+        "the end is unknown"
     );
 }
 

@@ -73,8 +73,8 @@ fn free_format_next_at(data: &[u8], i: usize) -> bool {
 }
 
 // Size of the free-format frame at `data[0]` (its size is the spacing to the next header),
-// or `bytes > data.len()` to wait. `free_size` is the learned size without padding, trusted
-// only while the next header is where it predicts. At `eos`, a lone last frame is emitted.
+// or `bytes > data.len()` to wait. `free_size` is the learned size without padding, trusted while
+// the next header is where it predicts, or whole frames on. At `eos`, a lone last frame is emitted.
 fn free_format_bytes(
     data: &[u8],
     free_size: &mut Option<usize>,
@@ -99,8 +99,34 @@ fn free_format_bytes(
     #[cfg(test)]
     FREE_SEARCHED.with(|c| c.set(c.get() + found.unwrap_or(last)));
     if let Some(d) = found {
-        *free_size = Some(d - pad);
-        return Some(d);
+        let slot = if (data[1] >> 1) & 3 == LAYER_I { 4 } else { 1 };
+        // Whether the frame at `d` is `n` bytes long, or a slot more.
+        let holds = |n| free_format_next_at(data, d + n) || free_format_next_at(data, d + n + slot);
+        // Whole frames further on, each padded or not: the headers between are damaged, and the
+        // size stands if the next frame has it too.
+        if let Some(n) = *free_size {
+            let (frames, padding) = ((d - pad) / n, (d - pad) % n);
+            if frames > 1 && padding <= (frames - 1) * slot && padding.is_multiple_of(slot) {
+                let short = data.len() < d + n + slot + 3;
+                if holds(n) || (short && eos) {
+                    return Some(n + pad);
+                }
+                if short {
+                    return Some(wait);
+                }
+            }
+        }
+        // Two frames with a damaged header between them: the frame behind them tells.
+        let twice = [d - pad, (d - pad).saturating_sub(slot)];
+        let halves = (twice.into_iter().filter(|s| s.is_multiple_of(2 * slot)))
+            .map(|s| s / 2)
+            .filter(|&n| n > 4);
+        let half = halves.clone().find(|&n| holds(n));
+        if half.is_none() && !eos && halves.clone().any(|n| data.len() < d + n + slot + 3) {
+            return Some(wait);
+        }
+        *free_size = Some(half.unwrap_or(d - pad));
+        return Some(half.map_or(d, |n| n + pad));
     }
     if data.len() >= max + 3 {
         return None; // no successor within the largest legal frame: not a real header
@@ -183,11 +209,12 @@ fn mpa_stream_key(d: &[u8]) -> u32 {
     u32::from(d[1] & 0x1E) << 8 | u32::from(d[2] & 0x0C)
 }
 
-// Size of a valid frame at the slice head, with no parser state touched.
+/// Size of a valid frame at the slice head, with no parser state touched.
 pub fn mpa_frame_len(d: &[u8]) -> Option<usize> {
     frame_header(d, &mut None, false).map(|h| h.bytes)
 }
 
+/// Cuts an MPEG audio track (Layers I to III) into frames.
 pub struct MpegAudioParser {
     pub(super) frames: AudioFrames,
     // Free-format frame size (without padding), learned from the first sync spacing.
@@ -199,6 +226,7 @@ impl Default for MpegAudioParser {
     }
 }
 impl MpegAudioParser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             frames: AudioFrames::new(
