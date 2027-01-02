@@ -37,7 +37,7 @@ use fixups::{
     ChannelFixup, ChannelSource, ChannelTally, FlagInterlacedFixup, FrameRateFixup, PgsForcedFixup,
     is_generated_truehd_name, uint_len,
 };
-use state::{CuePoint, TrackMap};
+use state::{CuePoint, TrackMap, TrackTraits};
 pub use track::MkvTrack;
 pub use track::fit_refusal;
 pub(crate) use track::is_mappable;
@@ -84,24 +84,8 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// players and decoders reject non-monotonic DTS, and some audio PES PTS land on
     /// the same tick (or tick back one from rounding).
     last_pts_ticks: TrackMap<i64>,
-    /// Per-track-index flag: true if the track is video. The strictly-monotonic
-    /// block-timestamp nudge must be skipped for EVERY video track stamped with PTS
-    /// (all but a VfW one, see `vfw_dts`), not just track 0 — a title can carry a
-    /// second video track (e.g. a Dolby Vision enhancement layer at index 1) whose
-    /// B-frame PTS is just as legitimately non-monotonic. Keying the exemption on
-    /// track type (not index) keeps that EL's true PTS instead of clobbering it.
-    track_is_video: Vec<bool>,
-    /// Per-track-index flag: true if the track is a subtitle track
-    /// (`track_type == 17`). A subtitle block must NEVER be written as a bare
-    /// `SimpleBlock`: subtitle tracks carry no `DefaultDuration`, so without a
-    /// `BlockDuration` a demuxer has nothing to bound the cue and ffmpeg reports
-    /// "Timestamps are unset in a packet for stream N" (issue #52). Keyed on
-    /// track type (mirroring `track_is_video`) so the invariant holds for every
-    /// subtitle track — including a sparse forced-narrative second track.
-    track_is_subtitle: Vec<bool>,
-    /// Per-track-index flag: true for an `S_VOBSUB` track, whose SPU carries its
-    /// own display duration.
-    track_is_vobsub: Vec<bool>,
+    /// What each track is, by track index.
+    traits: Vec<TrackTraits>,
     /// Index of the PRIMARY video track — the first track whose type is video.
     /// This (not the literal index 0) is the clip-boundary epoch driver: the
     /// M2TS/PMT path orders streams by PMT declaration order and may list an
@@ -109,12 +93,6 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// the primary video. `None` when the title has no video track (no track
     /// drives epochs).
     primary_video_track: Option<usize>,
-    /// Per-track: whether the track declared an `mvcC` BlockAdditionMapping (its
-    /// `mvc_params` was set at activation). A `BlockAdditional` with BlockAddID=2
-    /// is only conforming when the track carries the matching mapping, so
-    /// `write_frame_at_with_padding`'s additional is dropped for a track without it (e.g.
-    /// the dependent view's parameter sets were never captured before activation).
-    track_has_mvc_mapping: Vec<bool>,
     /// Cross-clip timeline-continuity corrector (clip-boundary PTS rebasing).
     continuity: TimelineContinuity,
     /// The run's counters, told what damaged timestamps cost at finish.
@@ -134,8 +112,6 @@ pub struct MkvMuxer<W: Write + Seek> {
     pre_key: VecDeque<HeldBlock>,
     /// Without video: the track whose keyframes open every cluster after the first.
     sound_driver: usize,
-    /// Per track: DefaultDuration in ns (0 = none).
-    default_durations: Vec<u64>,
     pre_key_bytes: usize,
     // Without video: PTS of the first held keyframe that waits at most SOUND_WAIT_NS for the
     // sound driver: sound, or any frame where all tracks are subtitles.
@@ -381,10 +357,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let mut codec_private_reserves: TrackMap<u64> = TrackMap::new();
         let mut flag_interlaced_fixups: TrackMap<FlagInterlacedFixup> = TrackMap::new();
         let mut frame_rate_fixups: TrackMap<FrameRateFixup> = TrackMap::new();
-        // Per track: whether it emitted a conforming `mvcC` BlockAdditionMapping.
-        // Filled below from the SAME built record that drives the CodecPrivate
-        // mvcC extension, so the three MVC signals never diverge.
-        let mut track_has_mvc_mapping: Vec<bool> = Vec::with_capacity(tracks.len());
+        let mut traits: Vec<TrackTraits> = Vec::with_capacity(tracks.len());
         for (i, track) in tracks.iter().enumerate() {
             let track_uid = (i + 1) as u64 | 0x100_0000;
             track_uids.push(track_uid);
@@ -395,7 +368,13 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 .mvc_params
                 .as_ref()
                 .and_then(|(sps, pps)| mvc_decoder_config_record(sps, pps));
-            track_has_mvc_mapping.push(mvc_record.is_some());
+            traits.push(TrackTraits {
+                is_video: track.track_type == ebml::TRACK_TYPE_VIDEO,
+                is_subtitle: track.track_type == ebml::TRACK_TYPE_SUBTITLE,
+                is_vobsub: track.codec_id == ebml::CODEC_VOBSUB,
+                has_mvc_mapping: mvc_record.is_some(),
+                default_duration_ns: track.default_duration_ns,
+            });
             let entry_pos = ebml::start_master(&mut writer, ebml::TRACK_ENTRY)?;
             ebml::write_uint(&mut writer, ebml::TRACK_NUMBER, (i + 1) as u64)?;
             ebml::write_uint(&mut writer, ebml::TRACK_UID, track_uid)?;
@@ -592,7 +571,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     ebml::end_master(&mut writer, map_pos)?;
                 }
                 // `mvc_params` present but the record failed to build (malformed params):
-                // no mapping, `track_has_mvc_mapping` is already `false`, so
+                // no mapping, `has_mvc_mapping` is already `false`, so
                 // BlockAdditionals are dropped — file stays conforming, no orphan BlockAddID.
                 (None, Some((s, p))) => {
                     tracing::warn!(
@@ -731,22 +710,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
             cluster_ts_ticks: 0,
             base_pts_ticks: None,
             last_pts_ticks: TrackMap::new(),
-            track_is_video: tracks
-                .iter()
-                .map(|t| t.track_type == ebml::TRACK_TYPE_VIDEO)
-                .collect(),
-            track_is_subtitle: tracks
-                .iter()
-                .map(|t| t.track_type == ebml::TRACK_TYPE_SUBTITLE)
-                .collect(),
-            track_is_vobsub: tracks
-                .iter()
-                .map(|t| t.codec_id == ebml::CODEC_VOBSUB)
-                .collect(),
+            traits,
             primary_video_track: tracks
                 .iter()
                 .position(|t| t.track_type == ebml::TRACK_TYPE_VIDEO),
-            track_has_mvc_mapping,
             continuity: TimelineContinuity::new(),
             lost: None,
             cues: Vec::new(),
@@ -763,7 +730,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
                         && t.track_type != ebml::TRACK_TYPE_SUBTITLE
                 })
                 .unwrap_or(0),
-            default_durations: tracks.iter().map(|t| t.default_duration_ns).collect(),
             additionals_dropped: 0,
             origin_lead_ticks: 0,
             subtitle_open_end: TrackMap::new(),
@@ -831,10 +797,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
     /// Whether the track declared the mapping its dependent-view units need.
     pub(crate) fn has_mvc_mapping(&self, track: usize) -> bool {
-        self.track_has_mvc_mapping
-            .get(track)
-            .copied()
-            .unwrap_or(false)
+        self.traits.get(track).is_some_and(|t| t.has_mvc_mapping)
     }
 
     /// Put the timeline origin `lead_ns` before the first video keyframe (the
@@ -962,23 +925,19 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
 
         // A block for an undeclared TrackNumber would make the file inconsistent.
-        if track_idx >= self.track_uids.len() {
+        let Some(&traits) = self.traits.get(track_idx) else {
             return Err(crate::Error::TrackRange {
                 track: track_idx,
-                tracks: self.track_uids.len(),
+                tracks: self.traits.len(),
             }
             .into());
-        }
+        };
 
-        // Is this a video track? Used for the monotonic block-timestamp nudge
-        // below, which must exempt EVERY video track (incl. a Dolby Vision EL).
-        let is_video = self.track_is_video.get(track_idx).copied().unwrap_or(false);
-
+        let is_video = traits.is_video;
         // Clip-boundary epochs are driven by the PRIMARY video track only (not literal
         // index 0 — M2TS/PMT can list audio first): a Dolby Vision EL's overlapping PTS
         // would false-trigger a reset every GOP, inflating a 1-clip title to ~7h.
-        let is_sub = self.track_is_subtitle.get(track_idx).copied();
-        let is_sound = !is_video && !is_sub.unwrap_or(false);
+        let is_sound = !is_video && !traits.is_subtitle;
         let drives_epoch = self
             .continuity
             .drives(track_idx, self.primary_video_track, is_sound);
