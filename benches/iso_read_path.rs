@@ -23,10 +23,9 @@ const SECTOR: usize = 2048;
 const LEAD: u32 = 300;
 
 fn main() {
-    let cases = [0, 1].into_iter().flat_map(|threads| {
-        [510u16, 1536, 3072, 8190].map(|batch| (name(batch, threads), batch, threads))
-    });
+    let cases = [510u16, 1536, 3072, 8190].map(|batch| (format!("iso read batch {batch}"), batch));
     let cases: Vec<_> = cases
+        .into_iter()
         .filter(|c| wanted(&format!("iso_read/{}", c.0)))
         .collect();
     if cases.is_empty() {
@@ -43,21 +42,11 @@ fn main() {
     setup(|| write_image(&path, units));
     let file_sectors = units * 3;
     println!("iso read path bench: {mib} MiB image at {}", path.display());
-    for (name, batch, threads) in cases {
+    for (name, batch) in cases {
         for _ in 0..repeat() {
-            run(&name, &path, file_sectors, batch, threads);
+            run(&name, &path, file_sectors, batch);
         }
     }
-    libfreemkv::set_decrypt_threads(0);
-}
-
-fn name(batch: u16, threads: usize) -> String {
-    libfreemkv::set_decrypt_threads(threads);
-    let threads = match threads {
-        0 => format!("default({})", libfreemkv::decrypt_threads()),
-        n => n.to_string(),
-    };
-    format!("iso read batch {batch} threads {threads}")
 }
 
 fn write_image(path: &std::path::Path, units: u32) {
@@ -72,8 +61,7 @@ fn write_image(path: &std::path::Path, units: u32) {
     on_disk(w);
 }
 
-fn run(name: &str, path: &std::path::Path, file_sectors: u32, batch: u16, threads: usize) {
-    libfreemkv::set_decrypt_threads(threads);
+fn run(name: &str, path: &std::path::Path, file_sectors: u32, batch: u16) {
     let file = FileSectorSource::open(path).expect("open image");
     let mut reader = keyed_reader(file, KEY, &[(LEAD, LEAD + file_sectors)]);
     let mut buf = vec![0u8; batch as usize * SECTOR];
