@@ -1,9 +1,5 @@
 use super::*;
-use crate::test_util::pes_packet;
-
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
-    pes_packet(0x1100, pts, data)
-}
+use crate::test_util::make_pes;
 
 /// A valid MPEG-1 Layer III header: sync 0xFFF, version MPEG-1 (11), layer
 /// III (01), bitrate_index 9, sample-rate 0 (44.1 kHz), no CRC. Bytes:
@@ -17,28 +13,10 @@ fn mp3_frame() -> Vec<u8> {
 }
 
 #[test]
-fn mp3_frame_fixture_is_exactly_one_frame() {
-    let f = mp3_frame();
-    assert_eq!(
-        frame_header(&f, &mut None, false).map(|h| h.bytes),
-        Some(f.len())
-    );
-}
-
-#[test]
-fn valid_header_is_kept() {
-    let mut p = MpegAudioParser::new();
-    let f = p.parse(&make_pes(mp3_frame(), Some(90000)));
-    assert_eq!(f.len(), 1);
-    assert_eq!(f[0].pts_ns, pts_to_ns(90000));
-    assert_eq!(p.dropped_frames(), 0);
-}
-
-#[test]
 fn pes_without_pts_advances_by_sample_count() {
     // A PES with no PTS (legal for audio, e.g. after a discontinuity) must
     // advance from the last timestamp by sample count — resetting to 0 would corrupt
-    // A/V sync. Mirrors the adts.rs guard test.
+    // A/V sync.
     let mut p = MpegAudioParser::new();
     p.parse(&make_pes(mp3_frame(), Some(90000)));
     let f = p.parse(&make_pes(mp3_frame(), None));
@@ -63,9 +41,13 @@ fn dropped_frames_are_counted_but_their_duration_is_not_invented() {
         let out = parser.parse(&make_pes(bad.clone(), Some(i * 90_000)));
         assert!(out.is_empty(), "an invalid MPEG-audio frame is not emitted");
     }
-    assert_eq!(parser.dropped_frames(), 3, "every drop is counted");
     assert_eq!(
-        parser.dropped_duration_ns(),
+        parser.frames.tally.dropped_frames(),
+        3,
+        "every drop is counted"
+    );
+    assert_eq!(
+        parser.frames.tally.dropped_duration_ns(),
         0,
         "the duration comes from the header that just failed validation, so \
              it is reported as unmeasured rather than guessed"
@@ -73,62 +55,19 @@ fn dropped_frames_are_counted_but_their_duration_is_not_invented() {
 }
 
 #[test]
-fn reserved_version_field_is_dropped() {
-    // version field = 01 (reserved) → rejected. byte1 = 111_01_01_1 = 0xEB
-    // keeps the 11-bit sync (0xFF + top 3 bits 111) but sets version bits to 01.
-    let mut p = MpegAudioParser::new();
-    let mut frame = mp3_frame();
-    frame[1] = 0xEB;
-    let f = p.parse(&make_pes(frame, Some(90000)));
-    assert!(f.is_empty(), "reserved version dropped");
-    assert_eq!(p.dropped_frames(), 1);
-}
-
-#[test]
-fn reserved_sample_rate_is_dropped() {
-    // Sync present but sample-rate field = 3 (reserved) → rejected per spec.
-    // 0xFF 0xFB then byte2 with bits 11..10 = 11: 0x9C.
-    let mut p = MpegAudioParser::new();
-    let mut frame = mp3_frame();
-    frame[2] = 0x9C; // freq field = 3
-    let f = p.parse(&make_pes(frame, Some(90000)));
-    assert!(f.is_empty(), "reserved sample rate dropped");
-    assert_eq!(p.dropped_frames(), 1);
-}
-
-#[test]
-fn reserved_layer_is_dropped() {
-    // Layer field 00 (reserved). byte1 bits 2..1 = 00 → 0xF9 keeps sync
-    // (0xFFF needs byte1 top 3 bits set) and sets layer=00.
-    let mut p = MpegAudioParser::new();
-    let mut frame = mp3_frame();
-    frame[1] = 0xF9; // 1111_1001: sync ok (top 3 =111), version 11, layer 00
-    let f = p.parse(&make_pes(frame, Some(0)));
-    assert!(f.is_empty(), "reserved layer dropped");
-    assert_eq!(p.dropped_frames(), 1);
-}
-
-#[test]
-fn bad_bitrate_index_15_is_dropped() {
-    let mut p = MpegAudioParser::new();
-    let mut frame = mp3_frame();
-    frame[2] = 0xF0; // bitrate_index = 1111
-    assert!(p.parse(&make_pes(frame, Some(0))).is_empty());
-    assert_eq!(p.dropped_frames(), 1);
-}
-
-#[test]
-fn free_format_bitrate_zero_is_kept() {
-    // Free format (bitrate_index == 0) is legal and decodable — it must NOT
-    // be dropped (that would be a false positive on a clean stream).
-    let mut p = MpegAudioParser::new();
-    let mut frame = mp3_frame();
-    frame[2] = 0x00; // bitrate_index = 0000 (free format); sync/layer/rate ok
-    // Its size is the spacing to the next header: the last frame waits for EOS.
-    let mut f = p.parse(&make_pes(frame.repeat(2), Some(0)));
-    f.extend(p.flush());
-    assert_eq!(f.len(), 2, "free-format frames kept");
-    assert_eq!(p.dropped_frames(), 0);
+fn reserved_header_fields_are_dropped() {
+    for (at, value, field) in [
+        (1, 0xEB, "version 01"),
+        (1, 0xF9, "layer 00"),
+        (2, 0x9C, "sampling_frequency 11"),
+        (2, 0xF0, "bitrate_index 1111"),
+    ] {
+        let mut p = MpegAudioParser::new();
+        let mut frame = mp3_frame();
+        frame[at] = value;
+        assert!(p.parse(&make_pes(frame, Some(0))).is_empty(), "{field}");
+        assert_eq!(p.frames.tally.dropped_frames(), 1, "{field}");
+    }
 }
 
 // Free-format frame: bitrate_index 0, 44.1 kHz, no padding, 300 bytes total.
@@ -151,6 +90,7 @@ fn free_format_frames_in_one_pes_are_split_with_distinct_pts() {
         assert_eq!(fr.data, free_frame());
         assert_eq!(fr.pts_ns, i as i64 * (1152 * 1_000_000_000i64 / 44100));
     }
+    assert_eq!(p.frames.tally.dropped_frames(), 0);
 }
 
 // A learned free-format size excludes padding: a padded frame (padding bit set) is one slot
@@ -174,7 +114,7 @@ fn free_format_frames_with_alternating_padding_keep_their_exact_bytes() {
         for (got, want) in f.iter().zip(frames) {
             assert_eq!(got.data, want);
         }
-        assert_eq!(p.dropped_frames(), 0);
+        assert_eq!(p.frames.tally.dropped_frames(), 0);
     }
 }
 
@@ -295,7 +235,7 @@ fn pending_free_format_frame_survives_a_discontinuity() {
         3,
         "both pre-gap frames plus the first post-gap one"
     );
-    assert_eq!(p.dropped_frames(), 0);
+    assert_eq!(p.frames.tally.dropped_frames(), 0);
 }
 
 // At EOS the learned size frames the last unit; trailing ID3v1 "TAG" bytes are not
@@ -312,7 +252,7 @@ fn eos_uses_learned_size_not_trailing_junk() {
     assert!(f.iter().all(|fr| fr.data == free_frame()));
 }
 
-// L042: a first PES that starts mid-frame frames from the first chained header.
+// A first PES that starts mid-frame frames from the first chained header.
 #[test]
 fn a_first_pes_starting_mid_frame_frames_from_the_first_header() {
     let mut data = vec![0x11; 100];
@@ -369,23 +309,7 @@ fn good_then_corrupt_frames_keep_the_good_one() {
     f.extend(p.flush());
     assert_eq!(f.len(), 3);
     assert!(f.iter().all(|fr| fr.data == mp3_frame()));
-    assert_eq!(p.dropped_frames(), 2);
-}
-
-// [11172-3 §2.4.2.3] "'00' stereo / '01' joint_stereo (intensity_stereo and/or ms_stereo)":
-// a stereo stream may code any frame as joint_stereo, so after a drop that frame is kept.
-#[test]
-fn a_joint_stereo_frame_in_a_stereo_stream_is_kept_after_a_drop() {
-    let mut bad = mp3_frame();
-    bad[2] = 0x9C; // reserved sample rate
-    let mut joint = mp3_frame();
-    joint[3] = 0x40; // mode '01' joint_stereo
-    let data = [mp3_frame(), bad.clone(), joint.clone(), bad, mp3_frame()].concat();
-    let mut p = MpegAudioParser::new();
-    let mut f = p.parse(&make_pes(data, Some(0)));
-    f.extend(p.flush());
-    assert_eq!(f.len(), 3);
-    assert_eq!(f[1].data, joint);
+    assert_eq!(p.frames.tally.dropped_frames(), 2);
 }
 
 // [11172-3 §2.4.2.3] "To change the layer, a reset of the decoder is required." and "A reset
@@ -400,7 +324,7 @@ fn a_mode_change_is_kept_after_a_drop() {
     };
     let mut bad = mp3_frame();
     bad[2] = 0x9C; // reserved sample rate
-    for (from, to) in [(0, 3), (1, 2)] {
+    for (from, to) in [(0, 3), (1, 2), (0, 1)] {
         let data = [
             with_mode(from),
             bad.clone(),
@@ -430,14 +354,11 @@ fn hdr(f: &[u8]) -> Option<Header> {
 #[test]
 fn spec_syncword() {
     let f = mpa(3, 1, 9, 0, 0, 0);
-    assert!(matches!(mpa_verdict(&f), MpaVerdict::Valid));
+    assert!(mpa_valid(&f));
     for bit in 0..11 {
         let mut g = f.clone();
         g[bit / 8] &= !(0x80 >> (bit % 8));
-        assert!(
-            matches!(mpa_verdict(&g), MpaVerdict::NoSync),
-            "sync bit {bit}"
-        );
+        assert!(!mpa_valid(&g), "sync bit {bit}");
     }
 }
 
@@ -455,10 +376,7 @@ fn spec_id_selects_the_sampling_frequency_table() {
 #[test]
 fn spec_sampling_frequency_11_is_reserved() {
     for version in [3, 2] {
-        assert!(matches!(
-            mpa_verdict(&mpa(version, 2, 4, 3, 0, 0)),
-            MpaVerdict::Invalid
-        ));
+        assert!(!mpa_valid(&mpa(version, 2, 4, 3, 0, 0)));
     }
 }
 
@@ -470,10 +388,7 @@ fn spec_layer_table() {
         [samples(3), samples(2), samples(1)],
         [Some(384), Some(1152), Some(1152)]
     );
-    assert!(matches!(
-        mpa_verdict(&mpa(3, 0, 4, 0, 0, 0)),
-        MpaVerdict::Invalid
-    ));
+    assert!(!mpa_valid(&mpa(3, 0, 4, 0, 0, 0)));
 }
 
 // [11172-3 §2.4.2.3] bit_rate_index rows (Layer I / II / III kbit/s): '0001' 32 32 32,
@@ -502,14 +417,8 @@ fn spec_mpeg2_bitrate_table() {
         assert_eq!((MPEG2_L1[i], MPEG2_L23[i]), (l1, l23), "index {i}");
     }
     for layer in 1..4 {
-        assert!(matches!(
-            mpa_verdict(&mpa(2, layer, 15, 0, 0, 0)),
-            MpaVerdict::Invalid
-        ));
-        assert!(matches!(
-            mpa_verdict(&mpa(3, layer, 15, 0, 0, 0)),
-            MpaVerdict::Invalid
-        ));
+        assert!(!mpa_valid(&mpa(2, layer, 15, 0, 0, 0)));
+        assert!(!mpa_valid(&mpa(3, layer, 15, 0, 0, 0)));
     }
 }
 
@@ -517,10 +426,7 @@ fn spec_mpeg2_bitrate_table() {
 // condition": legal, sized by the distance to the next syncword.
 #[test]
 fn spec_free_format_is_legal() {
-    assert!(matches!(
-        mpa_verdict(&mpa(3, 1, 0, 0, 0, 0)),
-        MpaVerdict::Valid
-    ));
+    assert!(mpa_valid(&mpa(3, 1, 0, 0, 0, 0)));
 }
 
 // [11172-3 §2.4.3.1] "N = 12 * bit_rate / sampling_frequency." for Layer I, in slots of
@@ -549,7 +455,7 @@ fn spec_protection_bit_does_not_change_the_frame_size() {
     let plain = mpa(3, 1, 9, 0, 0, 0);
     let mut crc = plain.clone();
     crc[1] &= !1;
-    assert!(matches!(mpa_verdict(&crc), MpaVerdict::Valid));
+    assert!(mpa_valid(&crc));
     let (a, b) = (hdr(&crc).unwrap(), hdr(&plain).unwrap());
     assert_eq!((a.bytes, a.skip), (b.bytes, b.skip));
 }
@@ -576,6 +482,9 @@ fn spec_stream_key() {
     assert_ne!(base, key(mpa(3, 2, 9, 0, 0, 0)), "layer");
     assert_ne!(base, key(mpa(3, 1, 9, 1, 0, 0)), "sampling_frequency");
     assert_ne!(base, key(mpa(2, 1, 9, 0, 0, 0)), "ID");
+    let mut crc = mpa(3, 1, 9, 0, 0, 0);
+    crc[1] &= !1;
+    assert_eq!(base, key(crc), "protection bit");
 }
 
 #[test]
@@ -585,7 +494,7 @@ fn a_packet_without_sync_is_no_frame() {
     let f = p.parse(&make_pes(vec![0x00, 0x11, 0x22, 0x33, 0x44], Some(0)));
     assert!(f.is_empty());
     assert!(p.flush().is_empty());
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.frames.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -616,7 +525,7 @@ fn flush_adds_no_phantom_frame_after_the_last_real_packet() {
     // An invalid header (version field 01 = reserved) is dropped, not buffered.
     emitted.extend(p.parse(&make_pes(vec![0xFF, 0xEB, 0x90, 0x00, 0xAA], Some(270_000))));
     assert_eq!(emitted.len(), 2, "two valid packets out, one dropped");
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.frames.tally.dropped_frames(), 1);
 
     let tail = p.flush();
     assert!(
@@ -626,9 +535,6 @@ fn flush_adds_no_phantom_frame_after_the_last_real_packet() {
             .map(|f| (f.pts_ns, f.data.len()))
             .collect::<Vec<_>>()
     );
-    // Total frame count over the whole stream equals the valid input count —
-    // a manufactured tail frame would break this even if it were non-empty.
-    assert_eq!(emitted.len() + tail.len(), 2);
 }
 
 // The `codec/mod.rs` text guard can't see `source: facts.source`; only a
@@ -656,7 +562,7 @@ fn every_pes_split_reassembles_a_complete_mpeg_frame() {
         assert_eq!(frames.len(), 1, "split {split}");
         assert_eq!(frames[0].data, data);
         assert_eq!(frames[0].pts_ns, 1_000_000_000);
-        assert_eq!(p.dropped_frames(), 0);
+        assert_eq!(p.frames.tally.dropped_frames(), 0);
     }
 }
 
@@ -781,15 +687,6 @@ fn free_format_bytes_ceiling_and_eos_boundaries() {
 }
 
 #[test]
-fn stream_key_ignores_the_protection_bit() {
-    let a = mpa(3, 1, 9, 0, 0, 0);
-    let mut b = a.clone();
-    b[1] &= !1;
-    assert_ne!(a[1], b[1]);
-    assert_eq!(mpa_stream_key(&a), mpa_stream_key(&b));
-}
-
-#[test]
 fn measured_drop_duration_is_reported_by_the_parser() {
     let mut p = MpegAudioParser::new();
     p.parse(&make_pes(mp3_frame(), Some(0)));
@@ -801,8 +698,11 @@ fn measured_drop_duration_is_reported_by_the_parser() {
         Some(3 * 2351),
     ));
     p.flush();
-    assert!(p.dropped_frames() >= 1);
-    assert!(p.dropped_duration_ns() > 0, "the timestamp gap is measured");
+    assert!(p.frames.tally.dropped_frames() >= 1);
+    assert!(
+        p.frames.tally.dropped_duration_ns() > 0,
+        "the timestamp gap is measured"
+    );
 }
 
 // A stream joined mid-frame, whose first header runs past the packet, waits for that frame.
@@ -832,7 +732,7 @@ fn a_false_bitrate_at_the_end_keeps_the_frames_behind_it() {
     f.extend(p.flush());
     let lens: Vec<usize> = f.iter().map(|f| f.data.len()).collect();
     assert_eq!(lens, [MP3_FRAME_BYTES; 3]);
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.frames.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -844,7 +744,7 @@ fn a_leading_fragment_is_not_a_frame() {
     assert_eq!(f.len(), 2);
     assert!(f.iter().all(|f| f.data == mp3_frame()));
     assert_eq!(f[0].pts_ns, pts_to_ns(92_351));
-    assert_eq!(p.dropped_frames(), 0);
+    assert_eq!(p.frames.tally.dropped_frames(), 0);
 }
 
 #[test]

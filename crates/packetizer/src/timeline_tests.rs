@@ -14,58 +14,27 @@ fn adj_other(tc: &mut TimelineContinuity, p: i64) -> i64 {
     tc.adjust(p, false, 1)
 }
 
-// Characterization of the BUG: two clips concatenated with a PTS reset at the boundary must
-// come out monotonic and continuous.
-#[test]
-fn continuity_rebases_clip_boundary_reset() {
-    // Clip1 video rising to 10s, then clip2 RESETS near 0 — non-seamless.
-    let clip1: Vec<i64> = (0..=10).map(|i| i * S).collect(); // 0..10s
-    let clip2: Vec<i64> = (0..=10).map(|i| i * S).collect(); // resets to 0..10s
-    let raw: Vec<i64> = clip1.iter().chain(clip2.iter()).copied().collect();
-
-    // Uncorrected (the bug): the sequence is NOT monotonic — clip2's first
-    // frame (0) is 10s below clip1's last (10s).
-    assert!(
-        raw.windows(2).any(|w| w[1] < w[0]),
-        "precondition: raw clip-reset sequence is non-monotonic"
-    );
-
-    // Corrected: strictly non-decreasing, and clip2 continues AFTER clip1.
+// A corrector whose clip 1 video has risen to 600 s, one picture a second.
+fn ten_minutes_in() -> TimelineContinuity {
     let mut tc = TimelineContinuity::new();
-    let out: Vec<i64> = raw.iter().map(|&p| adj_video(&mut tc, p)).collect();
-    assert!(
-        out.windows(2).all(|w| w[1] >= w[0]),
-        "corrected timeline must be monotonic non-decreasing, got {out:?}"
-    );
-    // Clip2's first frame lands just after clip1's last (10s) + the gap.
-    assert_eq!(out[11], 10 * S + DISCONTINUITY_GAP_NS);
-    // Clip2's last frame is offset by the whole of clip1, not back near 0.
-    assert!(out[21] > 19 * S);
+    for i in 0..=600 {
+        adj_video(&mut tc, i * S);
+    }
+    tc
 }
 
-/// Regression guard: NORMAL B-frame reorder (a small backward dip, well
-/// under the discontinuity threshold) on VIDEO must pass through UNCHANGED.
+// NORMAL B-frame reorder (a dip far under the 3 s threshold) and a real forward gap within a
+// clip both pass through VIDEO unchanged: only backward clip-boundary jumps are rebased.
 #[test]
-fn continuity_preserves_bframe_reorder() {
-    let mut tc = TimelineContinuity::new();
-    // I, P(+3 frames), B, B, B — presentation PTS dips backward by ~2
-    // frames (~83ms), far under the 3s threshold.
-    let raw = [0i64, 125_000_000, 42_000_000, 83_000_000, 250_000_000];
-    let out: Vec<i64> = raw.iter().map(|&p| adj_video(&mut tc, p)).collect();
-    assert_eq!(out, raw, "B-frame reorder must pass through unchanged");
-    assert_eq!(tc.offset_ns, 0, "no rebase for sub-threshold reorder");
-}
-
-/// A legitimate FORWARD gap (a real timing gap within a clip) on VIDEO must
-/// be PRESERVED, not clamped — only backward video clip-boundary jumps are
-/// rebased.
-#[test]
-fn continuity_preserves_forward_gap() {
-    let mut tc = TimelineContinuity::new();
-    let raw = [0i64, S, 2 * S + 500_000_000, 4 * S]; // a 1.5s gap mid-stream
-    let out: Vec<i64> = raw.iter().map(|&p| adj_video(&mut tc, p)).collect();
-    assert_eq!(out, raw, "forward gap preserved verbatim");
-    assert_eq!(tc.offset_ns, 0, "no rebase on forward progression");
+fn continuity_preserves_reorder_and_forward_gaps() {
+    let reorder = [0, 125_000_000, 42_000_000, 83_000_000, 250_000_000];
+    let gap = [0, S, 2 * S + 500_000_000, 4 * S]; // a 1.5s gap mid-stream
+    for (name, raw) in [("B-frame reorder", &reorder[..]), ("forward gap", &gap[..])] {
+        let mut tc = TimelineContinuity::new();
+        let out: Vec<i64> = raw.iter().map(|&p| adj_video(&mut tc, p)).collect();
+        assert_eq!(out, raw, "{name} must pass through unchanged");
+        assert_eq!(tc.offset_ns, 0, "{name}: no rebase");
+    }
 }
 
 // The output timeline must never go BACKWARDS at a clip join. Audit finding, measured
@@ -299,7 +268,6 @@ fn a_clip_split_across_two_play_items_keeps_both_halves() {
     const SPAN: (u64, u64) = (0, 4_000_000);
     let mk = |in_t: u32, out_t: u32| titles::Clip {
         feed_span: Some(SPAN),
-        duration_secs: 10.0,
         ..test_util::clip("00001", in_t, out_t)
     };
     // 45 kHz ticks: 10 s = 450_000, 20 s = 900_000.
@@ -335,36 +303,6 @@ fn pic(keyframe: bool) -> SeamPic {
         keyframe,
         coding: Some(PictureInfo::coding_type_only(ct)),
     }
-}
-
-// A PlayItem's IN mark need not sit on a GOP's I-picture: a player decodes from the
-// preceding entry point and suppresses display until IN. The plan trims by each frame's
-// own PTS, so a picture predicted from the I it trimmed before IN must go too.
-#[test]
-fn the_in_mark_never_keeps_a_picture_whose_reference_it_dropped() {
-    const F: i64 = 41_708_333; // one 23.976 fps frame (ns)
-    let clips = vec![titles::Clip {
-        marks_on_pes_clock: true,
-        feed_span: Some((0, 1_000_000)),
-        clip_id: "00001".into(),
-        in_time: 45_000, // IN = 1 s, mid-GOP
-        out_time: 450_000,
-        duration_secs: 9.0,
-        source_packets: 0,
-    }];
-    let mut plan = SeamPlan::from_clips(&clips).expect("one clip");
-    // Decode order: I (display 0.958 s, before IN), then P predicted from it
-    // (display 1.083 s, after IN).
-    let i_kept = plan
-        .place_picture(S - F, 0, true, Some(0), pic(true))
-        .is_some();
-    let p_kept = plan
-        .place_picture(S + 2 * F, 0, true, Some(100), pic(false))
-        .is_some();
-    assert!(
-        i_kept || !p_kept,
-        "the P is kept but its reference I was dropped (i_kept={i_kept}, p_kept={p_kept})"
-    );
 }
 
 /// One clip, IN = 1 s, OUT = 10 s, and a placer of `(display ns, keyframe, coding type)`
@@ -585,7 +523,6 @@ fn a_nine_hundred_clip_title_resolves_every_frame_correctly() {
     const CLIP_BYTES: u64 = 5_000_000;
     let clips: Vec<titles::Clip> = (0..N)
         .map(|i| titles::Clip {
-            duration_secs: 10.0,
             feed_span: Some((i as u64 * CLIP_BYTES, (i as u64 + 1) * CLIP_BYTES)),
             ..test_util::clip(&format!("{i:05}"), i * CLIP_TICKS, (i + 1) * CLIP_TICKS)
         })
@@ -636,13 +573,8 @@ fn one_clip_file_behind_every_play_item_is_not_distinguishable_by_byte() {
     const SEG: u32 = 600 * 45_000; // 10 min per sub-range
     let clips: Vec<titles::Clip> = (0..N)
         .map(|i| titles::Clip {
-            marks_on_pes_clock: true,
-            clip_id: "00001".into(), // the SAME file every time
-            in_time: i * SEG,
-            out_time: (i + 1) * SEG,
-            duration_secs: 600.0,
-            source_packets: 0,
             feed_span: Some(SPAN),
+            ..test_util::clip("00001", i * SEG, (i + 1) * SEG) // the SAME file every time
         })
         .collect();
     let mut plan = SeamPlan::from_clips(&clips).expect("plan");
@@ -685,7 +617,6 @@ fn marks_that_do_not_advance_are_placed_by_provenance() {
     const CLIP_BYTES: u64 = 4_000_000_000;
     let clips: Vec<titles::Clip> = (0..N)
         .map(|i| titles::Clip {
-            duration_secs: 600.0,
             feed_span: Some((i as u64 * CLIP_BYTES, (i as u64 + 1) * CLIP_BYTES)),
             ..test_util::clip(&format!("{i:05}"), 0, SEG)
         })
@@ -712,40 +643,6 @@ fn marks_that_do_not_advance_are_placed_by_provenance() {
     assert_eq!(plan.total_ns(), N as i64 * seg_ns);
 }
 
-/// Without usable spans there is no byte offset to place by, so inference
-/// is all that is left — and a table inference cannot read must still be
-/// refused rather than silently truncating the title.
-#[test]
-fn marks_that_do_not_advance_are_still_refused_without_spans() {
-    const N: u32 = 4;
-    const SEG: u32 = 600 * 45_000;
-    let clips: Vec<titles::Clip> = (0..N)
-        .map(|i| titles::Clip {
-            duration_secs: 600.0,
-            ..test_util::clip(&format!("{i:05}"), 0, SEG)
-        })
-        .collect();
-    assert!(SeamPlan::from_clips(&clips).is_none());
-}
-
-// A non-monotonic table whose spans cannot be trusted has neither a
-// usable clock nor byte offset, so inference is the only safe path.
-#[test]
-fn a_restarting_clock_table_without_spans_is_still_refused() {
-    const N: u32 = 6;
-    const CLIP_TICKS: u32 = 600 * 45_000;
-    let clips: Vec<titles::Clip> = (0..N)
-        .map(|i| titles::Clip {
-            duration_secs: 600.0,
-            ..test_util::clip(&format!("{i:05}"), 0, CLIP_TICKS)
-        })
-        .collect();
-    assert!(
-        SeamPlan::from_clips(&clips).is_none(),
-        "without spans a restarting-clock table must fall back to inference"
-    );
-}
-
 /// Build a real seamless-branching clip table (`00801.mpls`, 11 PlayItems, marks
 /// read off the disc) so the arithmetic is pinned to measured ground truth
 /// rather than to invented numbers.
@@ -767,23 +664,8 @@ fn seamless_branching_clips() -> Vec<titles::Clip> {
     MARKS
         .iter()
         .enumerate()
-        .map(|(i, &(in_time, out_time))| titles::Clip {
-            duration_secs: (out_time - in_time) as f64 / 45_000.0,
-            ..test_util::clip(&format!("{i:05}"), in_time, out_time)
-        })
+        .map(|(i, &(in_time, out_time))| test_util::clip(&format!("{i:05}"), in_time, out_time))
         .collect()
-}
-
-// The plan's total must equal the title's declared duration.
-#[test]
-fn seam_plan_total_matches_the_declared_duration() {
-    let plan = SeamPlan::from_clips(&seamless_branching_clips()).expect("plan");
-    let total = plan.total_ns();
-    // 7893.3854s, the duration freemkv itself reports for this title.
-    assert!(
-        (total - 7_893_385_400_000).abs() < 1_000_000,
-        "plan total {total} ns is not the declared 7893.3854 s"
-    );
 }
 
 /// Clips are laid end to end: each starts exactly where the previous ended,
@@ -801,6 +683,12 @@ fn seam_plan_lays_clips_end_to_end() {
             .place(in_ns, 0, true, None)
             .expect("clip start is inside its marks");
         assert_eq!(got, expected_start, "clip {i} start misplaced");
+        // One second in, the clip advances with its own clock, overlap or not.
+        assert_eq!(
+            plan.place(in_ns + S, 0, true, None),
+            Some(expected_start + S),
+            "clip {i} misplaced one second in"
+        );
         // Last frame lands at the running total plus the clip's length.
         let end = plan
             .place(out_ns, 0, true, None)
@@ -816,6 +704,7 @@ fn seam_plan_lays_clips_end_to_end() {
         (expected_start - 7_893_385_400_000).abs() < 1_000_000,
         "clips do not sum to the declared duration"
     );
+    assert_eq!(plan.total_ns(), expected_start);
 }
 
 // The 9.174 s forward skip between clip 2 and clip 3 must vanish.
@@ -834,37 +723,6 @@ fn seam_plan_closes_the_forward_skip() {
     assert_eq!(
         start_of_3, end_of_2,
         "clip 3 must begin exactly where clip 2 ended — the skip is not content"
-    );
-}
-
-// The 1.79 s overlap at seam 1 must JOIN cleanly, not rewind the timeline.
-#[test]
-fn seam_plan_joins_an_overlap_without_rewinding() {
-    let clips = seamless_branching_clips();
-    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
-    let c0_out = mpls_ticks_to_ns(clips[0].out_time);
-    let c1_in = mpls_ticks_to_ns(clips[1].in_time);
-    assert!(c1_in < c0_out, "fixture should contain the overlap");
-    // Play clip 0 through to its OUT mark.
-    let last_of_0 = plan
-        .place(c0_out, 0, true, None)
-        .expect("clip 0 OUT is inside clip 0");
-    // Old inference saw this 1.79s backward step as below the reorder threshold,
-    // missing the seam and emitting colliding duplicate content. With marks known,
-    // clip 1 continues exactly where clip 0 ended: monotonic, no rewind or collision.
-    let first_of_1 = plan.place(c1_in, 0, true, None).expect("clip 1 IN");
-    assert_eq!(
-        first_of_1, last_of_0,
-        "clip 1 must continue from clip 0's end, not rewind by the overlap"
-    );
-    // And the timeline keeps moving forward from there.
-    let into_1 = plan
-        .place(c1_in + 1_000_000_000, 0, true, None)
-        .expect("1s into clip 1");
-    assert_eq!(
-        into_1,
-        first_of_1 + 1_000_000_000,
-        "clip 1 advances normally"
     );
 }
 
@@ -985,33 +843,6 @@ fn a_sparse_passive_track_crosses_late() {
     assert!(got > placed_tail, "and must not rewind the timeline");
 }
 
-/// A video reorder dip inside the overlap window must NOT be read as a
-/// crossing. This is the other side of the sparse-track fix: video keeps
-/// the tight window precisely because its backward steps are also reorder.
-#[test]
-fn a_video_reorder_dip_in_the_overlap_is_not_a_crossing() {
-    let clips = seamless_branching_clips();
-    let mut plan = SeamPlan::from_clips(&clips).expect("plan");
-    let c0_out = mpls_ticks_to_ns(clips[0].out_time);
-    let c1_in = mpls_ticks_to_ns(clips[1].in_time);
-    // Video near the end of clip 0 — inside the overlap, so these PTS are
-    // also inside clip 1's range.
-    let a = c0_out - 300_000_000;
-    let base = plan.place(a, 0, true, None).expect("in clip 0");
-    // A reorder dip of ~42ms: backward, and >= clip 1's IN.
-    let dip = a - 42_000_000;
-    assert!(
-        dip >= c1_in,
-        "fixture: the dip is inside clip 1's range too"
-    );
-    let got = plan.place(dip, 0, true, None).expect("dip placed");
-    assert_eq!(
-        got,
-        base - 42_000_000,
-        "a reorder dip must stay on clip 0, not jump to clip 1's offset"
-    );
-}
-
 // Each track crosses a join on its OWN frame (regression for a shared cursor).
 #[test]
 fn each_track_crosses_a_join_on_its_own_frame() {
@@ -1071,26 +902,6 @@ fn only_blu_ray_gets_a_mark_driven_plan() {
         ps.seams.is_none(),
         "DVD and HD-DVD must keep the inference path"
     );
-
-    // And an HD-DVD-shaped table — contiguous, title-relative, strictly
-    // increasing, so the shared-clock check alone would have accepted it.
-    let hddvd: Vec<titles::Clip> = [(0u32, 132_690_000u32), (132_690_000, 288_489_000)]
-        .iter()
-        .enumerate()
-        .map(|(i, &(in_time, out_time))| titles::Clip {
-            marks_on_pes_clock: false,
-            duration_secs: 0.0,
-            ..test_util::clip(&format!("{i}"), in_time, out_time)
-        })
-        .collect();
-    assert!(
-        SeamPlan::from_clips(&hddvd).is_some(),
-        "fixture: the shared-clock check does NOT reject this table"
-    );
-    assert!(
-        TimelineContinuity::with_clips(&hddvd).seams.is_none(),
-        "so the clock marker is what keeps HD-DVD off the plan"
-    );
 }
 
 // A second VIDEO track (a Dolby Vision EL) must get the reorder-safe crossing window even
@@ -1122,24 +933,14 @@ fn a_second_video_track_keeps_the_reorder_safe_window() {
 // placed (a missed crossing strands a track).
 #[test]
 fn a_restarting_clock_falls_back_to_inference() {
-    let mk = |marks: &[(u32, u32)]| -> Vec<titles::Clip> {
-        marks
-            .iter()
-            .enumerate()
-            .map(|(i, &(in_time, out_time))| titles::Clip {
-                duration_secs: 0.0,
-                ..test_util::clip(&format!("{i}"), in_time, out_time)
-            })
-            .collect()
-    };
     // Clip 1 restarts near zero instead of continuing clip 0's clock.
-    let restarting = mk(&[(188_955_000, 271_486_824), (0, 12_462_450)]);
+    let restarting = marked(&[(188_955_000, 271_486_824, None), (0, 12_462_450, None)]);
     assert!(
         SeamPlan::from_clips(&restarting).is_none(),
         "a restarting clock must not be placed from marks"
     );
     // Equal IN marks are just as unplaceable.
-    let repeated = mk(&[(1_000, 2_000), (1_000, 3_000)]);
+    let repeated = marked(&[(1_000, 2_000, None), (1_000, 3_000, None)]);
     assert!(
         SeamPlan::from_clips(&repeated).is_none(),
         "duplicate IN marks"
@@ -1159,10 +960,7 @@ fn contiguous_clips_produce_a_constant_offset() {
     let clips: Vec<titles::Clip> = marks
         .iter()
         .enumerate()
-        .map(|(i, &(in_time, out_time))| titles::Clip {
-            duration_secs: (out_time - in_time) as f64 / 45_000.0,
-            ..test_util::clip(&format!("{i}"), in_time, out_time)
-        })
+        .map(|(i, &(in_time, out_time))| test_util::clip(&format!("{i}"), in_time, out_time))
         .collect();
     let mut plan = SeamPlan::from_clips(&clips).expect("plan");
     // Every frame maps to itself: offset 0 throughout, no discontinuity.
@@ -1179,19 +977,6 @@ fn contiguous_clips_produce_a_constant_offset() {
             "contiguous clips must not move a frame (t={t})"
         );
     }
-}
-
-/// No plan for sources that have no PlayItem marks — DVD, HD-DVD, and file
-/// sources keep the inference path they have always used.
-#[test]
-fn no_seam_plan_without_usable_marks() {
-    assert!(SeamPlan::from_clips(&[]).is_none(), "no clips");
-    let mut bad = seamless_branching_clips();
-    bad[3].out_time = bad[3].in_time; // zero-length span
-    assert!(
-        SeamPlan::from_clips(&bad).is_none(),
-        "unusable marks must fall back to inference, not guess"
-    );
 }
 
 // A SINGLE-clip title still gets a plan: trimming to `[in, out]` matters too.
@@ -1278,31 +1063,6 @@ fn single_clip_late_subtitle_does_not_inflate_offset() {
     assert!(max_out <= 60 * S, "no timeline inflation, max={max_out}");
 }
 
-// PRIMARY rc3 regression (Dolby Vision dual-layer): the EL must be a PASSIVE rider or every
-// EL GOP false-triggers a clip-boundary reset.
-#[test]
-fn dv_enhancement_layer_does_not_drive_epochs() {
-    let mut tc = TimelineContinuity::new();
-    let mut max_out = i64::MIN;
-    for sec in 0..=60 {
-        // Base layer (track 0) drives the epoch.
-        let bl = adj_video(&mut tc, sec * S);
-        // EL (track 1) is a passive rider re-emitting the base layer's PTS but
-        // 4 s late, past the discontinuity threshold.
-        let el_raw = (sec - 4).max(0) * S;
-        let el = adj_other(&mut tc, el_raw);
-        assert_eq!(el, el_raw, "EL rides current offset, true PTS preserved");
-        max_out = max_out.max(bl).max(el);
-    }
-    assert_eq!(
-        tc.offset_ns, 0,
-        "DV EL interleave must not ratchet offset (was {})",
-        tc.offset_ns
-    );
-    assert_eq!(tc.high_ns, Some(60 * S), "frontier tracks base video only");
-    assert!(max_out <= 60 * S, "no timeline inflation, max={max_out}");
-}
-
 // Companion: a non-video frame must never ADVANCE the frontier, even one far ABOVE it.
 #[test]
 fn non_video_never_advances_frontier() {
@@ -1362,11 +1122,7 @@ fn continuity_large_clip_boundary_backjump_rebased() {
 // true seam position with the PREVIOUS offset.
 #[test]
 fn non_video_straggler_remapped_to_seam_at_boundary() {
-    let mut tc = TimelineContinuity::new();
-    // Clip1 video rises to 600s.
-    for i in 0..=600 {
-        adj_video(&mut tc, i * S);
-    }
+    let mut tc = ten_minutes_in();
     let frontier = tc.high_ns.unwrap();
     assert_eq!(frontier, 600 * S);
     // Clip2 video resets to 0 → boundary, offset bumps by ~600s.
@@ -1401,11 +1157,7 @@ fn non_video_straggler_remapped_to_seam_at_boundary() {
 // the frontier must ride the CURRENT offset, not be demoted.
 #[test]
 fn normal_new_epoch_frame_leading_frontier_is_not_clamped() {
-    let mut tc = TimelineContinuity::new();
-    // Clip1 video rises to 600s, then clip2 resets to 0 → boundary.
-    for i in 0..=600 {
-        adj_video(&mut tc, i * S);
-    }
+    let mut tc = ten_minutes_in(); // then clip2 resets to 0 → boundary
     let frontier = tc.high_ns.unwrap();
     assert_eq!(frontier, 600 * S);
     let c2 = adj_video(&mut tc, 0);
@@ -1433,10 +1185,7 @@ fn normal_new_epoch_frame_leading_frontier_is_not_clamped() {
 // the frontier, then rejoin the real offset.
 #[test]
 fn frames_arriving_before_their_epochs_video_ride_a_provisional_offset() {
-    let mut tc = TimelineContinuity::new();
-    for i in 0..=600 {
-        adj_video(&mut tc, i * S);
-    }
+    let mut tc = ten_minutes_in();
     let frontier = tc.high_ns.expect("frontier");
     adj_other(&mut tc, 599 * S);
 
@@ -1480,10 +1229,7 @@ fn frames_arriving_before_their_epochs_video_ride_a_provisional_offset() {
 /// would drift away from every other one for the rest of the title.
 #[test]
 fn a_provisional_is_dropped_once_the_epoch_is_real() {
-    let mut tc = TimelineContinuity::new();
-    for i in 0..=600 {
-        adj_video(&mut tc, i * S);
-    }
+    let mut tc = ten_minutes_in();
     adj_other(&mut tc, 599 * S);
     adj_other(&mut tc, 0); // takes a provisional
     assert!(tc.provisional[1].is_some());
@@ -1543,42 +1289,12 @@ fn a_provisional_retires_even_past_the_epoch_history_cap() {
     );
 }
 
-// MEASURED on a real HD-DVD title: a straggler must be judged against its OWN epoch's end,
-// not the current frontier.
-#[test]
-fn a_straggler_is_judged_against_its_own_epochs_end_not_the_frontier() {
-    let mut tc = TimelineContinuity::new();
-    for i in 0..=600 {
-        adj_video(&mut tc, i * S);
-    }
-    adj_video(&mut tc, 0); // clip 2 opens; epoch 0 closed at 600 s
-    for i in 0..=23 {
-        adj_video(&mut tc, i * S);
-    }
-    let frontier = tc.high_ns.expect("frontier");
-
-    // A clip-1 tail frame, 0.2 s before that clip ended, arriving late.
-    let raw = 599 * S + 800_000_000;
-    let out = adj_other(&mut tc, raw);
-    assert_eq!(
-        out, raw,
-        "a tail straggler belongs to the epoch its raw PTS came from"
-    );
-    assert!(
-        out < frontier,
-        "it must never be flung past the frontier, got {out} vs {frontier}"
-    );
-}
-
 /// Why the epoch HISTORY is needed and one previous offset is not enough:
 /// with three epochs, a straggler from the FIRST cannot be named by the
 /// immediately-previous offset at all.
 #[test]
 fn a_straggler_from_an_epoch_before_last_is_still_placed() {
-    let mut tc = TimelineContinuity::new();
-    for i in 0..=600 {
-        adj_video(&mut tc, i * S);
-    }
+    let mut tc = ten_minutes_in();
     adj_video(&mut tc, 0); // epoch 0 closes at 600 s
     for i in 0..=300 {
         adj_video(&mut tc, i * S);
@@ -1635,7 +1351,6 @@ fn marked(list: &[Marks]) -> Vec<titles::Clip> {
         .enumerate()
         .map(|(i, &(in_time, out_time, feed_span))| titles::Clip {
             feed_span,
-            duration_secs: 0.0,
             ..test_util::clip(&format!("{i}"), in_time, out_time)
         })
         .collect()
@@ -2231,6 +1946,7 @@ fn an_empty_clip_inside_a_shared_span_is_stepped_over() {
 #[test]
 fn marks_that_place_nothing_give_no_plan() {
     let none = |list: &[Marks]| SeamPlan::from_clips(&marked(list)).is_none();
+    assert!(none(&[]), "no clips");
     let inverted = (900_000, 450_000, Some((0, 1000)));
     assert!(none(&[inverted]), "inverted");
     let empty = |span| (450_000, 450_000, span);

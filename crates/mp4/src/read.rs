@@ -1377,9 +1377,8 @@ fn read_descriptor_len(b: &[u8], pos: &mut usize) -> usize {
     for _ in 0..4 {
         let Some(&byte) = b.get(*pos) else { break };
         *pos += 1;
-        // `|`↔`^` is equivalent here (same shape as `dolby.rs`'s `BitReader::read`):
-        // `len << 7` has zeros in its low 7 bits and `byte & 0x7F` is masked to
-        // exactly those bits, so the operands never share a set bit.
+        // `|`↔`^` is equivalent here: `len << 7` has zeros in its low 7 bits and `byte & 0x7F`
+        // is masked to exactly those bits, so the operands never share a set bit.
         len = (len << 7) | (byte & 0x7F) as usize;
         if byte & 0x80 == 0 {
             break;

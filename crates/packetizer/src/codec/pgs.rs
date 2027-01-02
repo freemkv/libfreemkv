@@ -60,9 +60,7 @@ pub fn display_set_is_forced(frame_data: &[u8]) -> Option<bool> {
 /// and EVERY display set carried the forced_on_flag — a dedicated forced track,
 /// as opposed to a full track that merely has occasional forced signs.
 ///
-/// This is the SINGLE classification used by both the MKV muxer (accumulating a
-/// track's frames during a rip) and the `info`-time forced probe (feeding the
-/// demuxed display sets), so both reach the identical verdict.
+/// The MKV muxer and the `info` forced probe share it, so both reach one verdict.
 #[derive(Debug, Clone, Default)]
 pub struct ForcedTracker {
     facts: ForcedFacts,
@@ -70,13 +68,7 @@ pub struct ForcedTracker {
     unforced: bool,
 }
 
-/// The disc-shaped facts about ONE subtitle track that a demotion decision
-/// rests on — how many display sets were seen, and how many of them carried the
-/// HDMV `forced_on_flag`.
-///
-/// Split out from [`ForcedTracker`] so the two places that can contradict a
-/// vendor label (the scan-time probe, which accumulates per-extent evidence,
-/// and the muxer, which holds a live tracker per track) feed the SAME rule.
+/// What a demotion decision about one subtitle track rests on; [`demotable`] takes it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct ForcedFacts {
     /// Display sets observed on this track.
@@ -85,44 +77,24 @@ pub struct ForcedFacts {
     pub forced_displays: u32,
 }
 
-/// A track must have shown at least this many display sets before "none of them
-/// was forced" is allowed to contradict a vendor forced label.
-///
-/// Absence is weak evidence on a handful of sets: a genuine forced-narrative
-/// track is SMALL (measured shape: tens of display sets for a whole feature), so
-/// a couple of unflagged sets is exactly what one looks like on a disc whose
-/// authoring never sets the flag.
+/// Display sets a track must show before "none was forced" may contradict a vendor label: a
+/// real forced track is small, and some discs never set the flag.
 pub const DEMOTE_MIN_DISPLAY_SETS: u32 = 8;
 
-/// ...and it must carry at least this fraction (1/N) of the display sets of the
-/// BUSIEST subtitle track on the disc.
-///
-/// This is the shape test that separates the two populations. Measured: a
-/// dedicated forced track carries a low-tens count of display sets for a whole
-/// feature, a full dialogue track carries one to two thousand — two orders of
-/// magnitude apart. A track sitting within a quarter of the busiest track's
-/// count is a full track, whatever its label says; a track at one percent of it
-/// is the forced-narrative track its label claims and must keep that label.
+/// ...and the fraction (1/N) of the busiest subtitle track's display sets it must carry. A
+/// forced track has tens of sets for a feature, a full dialogue track one to two thousand.
 pub const DEMOTE_MIN_DISPLAY_SHARE_DIVISOR: u32 = 4;
 
-/// Whether content evidence is strong enough to CONTRADICT a vendor label that says a track is
-/// forced — i.e. to demote 1 → 0. Promotion needs no such gate; demotion requires, in order:
-/// something observed at all; the flag IN USE (`disc_uses_forced_flag`, or on this very track);
-/// and the track's SHAPE ([`DEMOTE_MIN_DISPLAY_SETS`], [`DEMOTE_MIN_DISPLAY_SHARE_DIVISOR`])
-/// matching a full dialogue track rather than a forced-narrative one. `busiest_displays` is the
-/// largest `displays` over every subtitle track judged together.
+/// Whether content contradicts a vendor label that says a track is forced: the flag is in use
+/// (on the disc or this track) and the track is shaped like full dialogue
+/// ([`DEMOTE_MIN_DISPLAY_SETS`], [`DEMOTE_MIN_DISPLAY_SHARE_DIVISOR`]). `busiest_displays` is
+/// the largest `displays` over the subtitle tracks judged together.
 pub fn demotable(facts: ForcedFacts, disc_uses_forced_flag: bool, busiest_displays: u32) -> bool {
-    if facts.displays == 0 {
-        return false;
-    }
-    let flag_in_use = disc_uses_forced_flag || facts.forced_displays > 0;
-    if !flag_in_use || facts.displays < DEMOTE_MIN_DISPLAY_SETS {
-        return false;
-    }
-    // `displays >= busiest / DIVISOR`, multiplied out (u64: `displays` is a
-    // disc-derived count, so the product must not be able to wrap).
-    u64::from(facts.displays) * u64::from(DEMOTE_MIN_DISPLAY_SHARE_DIVISOR)
-        >= u64::from(busiest_displays)
+    // `displays >= busiest / DIVISOR`, multiplied out in u64 so disc-derived counts cannot wrap.
+    (disc_uses_forced_flag || facts.forced_displays > 0)
+        && facts.displays >= DEMOTE_MIN_DISPLAY_SETS
+        && u64::from(facts.displays) * u64::from(DEMOTE_MIN_DISPLAY_SHARE_DIVISOR)
+            >= u64::from(busiest_displays)
 }
 
 impl ForcedTracker {
@@ -175,6 +147,7 @@ impl ForcedTracker {
 /// Stateful parser that preserves PGS display and clear sets. A visible set it saw complete
 /// carries no duration: nothing has ended it yet. Only one whose own END never came gets one.
 /// Implements [`CodecParser`].
+#[derive(Default)]
 pub struct PgsParser {
     /// The display set being accumulated, with the facts of the PES that
     /// STARTED it. A set spans PES packets — it opens on a PCS and closes on its
@@ -182,42 +155,23 @@ pub struct PgsParser {
     /// the opening packet's, never the closing packet's. Same rule the other
     /// buffering parsers get from `PesBuf::front`.
     pending: Option<(PesFacts, Vec<u8>)>,
-    /// How many bytes of `pending`'s data [`Self::is_complete`] has already
-    /// walked and confirmed are complete segments (no END found among them).
-    /// Lets a pending set that accumulates many small appended PES
-    /// resume the segment walk where it left off instead of re-walking from
-    /// byte 0 on every PES — that rescan is O(n^2) in the number of appends
-    /// (L026). Reset whenever `pending` is assigned a fresh set.
+    /// Bytes of `pending` that [`Self::is_complete`] has walked as whole segments: it resumes
+    /// here, so many small appends are not O(n^2). Reset for each new set.
     scan_offset: usize,
     /// Discard segments until the next timed PCS starts a display set: after a gap, a PCS cut
     /// short or without a timestamp, and a set over the size cap.
     skip_to_pcs: bool,
     /// Display sets left out so far; reported at the end of the stream.
     dropped: u64,
-    /// Test-only: total iterations of the `is_complete` walk loop,
-    /// proving the walk stays O(n) in the number of appends rather than
-    /// O(n^2) (L026).
+    /// Test-only: iterations of the `is_complete` walk.
     #[cfg(test)]
     scan_steps: u64,
-}
-
-impl Default for PgsParser {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl PgsParser {
     /// Create a fresh PGS parser with no pending display set.
     pub fn new() -> Self {
-        Self {
-            pending: None,
-            scan_offset: 0,
-            skip_to_pcs: false,
-            dropped: 0,
-            #[cfg(test)]
-            scan_steps: 0,
-        }
+        Self::default()
     }
 
     // The set being built is broken: nothing is kept up to the next timed PCS.
@@ -242,20 +196,17 @@ impl PgsParser {
     }
 
     // Walk segment lengths for END (never search bitmap bytes for 0x80).
-    // Resumes from `scan_offset` rather than rescanning `data` from 0
-    // every call, which is O(n^2) over many small appends (L026).
+    // Resumes from `scan_offset`.
     fn is_complete(&mut self) -> bool {
         let Some((_, data)) = self.pending.as_ref() else {
             return false;
         };
         let mut offset = self.scan_offset.min(data.len());
         let mut found_end = false;
-        #[cfg(test)]
-        let mut steps = 0u64;
         while data.len() - offset >= 3 {
             #[cfg(test)]
             {
-                steps += 1;
+                self.scan_steps += 1;
             }
             let rest = &data[offset..];
             let size = 3 + usize::from(u16::from_be_bytes([rest[1], rest[2]]));
@@ -270,10 +221,6 @@ impl PgsParser {
             offset += size;
         }
         self.scan_offset = offset;
-        #[cfg(test)]
-        {
-            self.scan_steps += steps;
-        }
         found_end
     }
 
@@ -291,21 +238,15 @@ impl PgsParser {
     fn emit_pending(&mut self, end_pts_ns: Option<i64>) -> Option<AccessUnit> {
         let (facts, data) = self.pending.take()?;
         self.scan_offset = 0;
-        let start_pts = facts.presentation_ns().unwrap_or(0);
+        let start_pts = facts.pts_ns.unwrap_or(0);
         let computed = end_pts_ns
             .map(|end| end.saturating_sub(start_pts).max(0) as u64)
             .unwrap_or(DEFAULT_PGS_DURATION_NS);
-        // Clamp a pathologically large computed span to the cap itself, not
-        // the much shorter 5s DEFAULT dwell (L053): the fallback made a long
-        // sign or caption vanish early in players that honour BlockDuration.
+        // A clear is a state change, not a cue: 0 (the MKV writer rounds it up to one tick).
         let duration = if Self::is_clear(&data) {
-            // A clear is an instantaneous state change, not a visible cue.
-            // The MKV writer rounds this up to its minimum duration tick.
             0
-        } else if computed > MAX_PGS_DURATION_NS {
-            MAX_PGS_DURATION_NS
         } else {
-            computed
+            computed.min(MAX_PGS_DURATION_NS)
         };
         Some(AccessUnit {
             source: facts.source,

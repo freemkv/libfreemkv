@@ -14,7 +14,8 @@
 
 use crate::codec::h264::{self, SpsDtsInfo};
 use crate::codec::hevc;
-use crate::codec::startcode::{find_start_code, skip_start_code};
+use crate::codec::startcode::find_start_code;
+use crate::hevc::{prefix_len, prefixed_nals};
 use std::collections::VecDeque;
 use titles::Codec;
 
@@ -354,17 +355,16 @@ fn scan_h264(es: &[u8], nal_len: usize, sps: &mut Option<SpsDtsInfo>) -> Scan {
             }
         }
     }
-    let shape = match first {
-        Some((sl, idr)) if !second_picture => match sl.field {
-            Some(bottom) => Shape::Field {
+    let shape = first
+        .filter(|_| !second_picture)
+        .and_then(|(sl, idr)| {
+            sl.field.map(|bottom| Shape::Field {
                 bottom,
                 frame_num: Some(sl.frame_num),
                 idr,
-            },
-            None => Shape::Frame,
-        },
-        _ => Shape::Frame,
-    };
+            })
+        })
+        .unwrap_or(Shape::Frame);
     Scan { reorder, shape }
 }
 
@@ -396,80 +396,40 @@ fn vc1_param(bdu: &[u8]) -> Option<usize> {
 
 // NAL units of an IR frame: length-prefixed (`nal_len` octets) as the writer reads it; Annex B
 // only when it starts with a start code and the prefixes do not exactly tile the frame.
-fn nals(es: &[u8], nal_len: usize) -> Nals<'_> {
-    let prefixed = LengthPrefixed {
-        es,
-        nal_len,
-        pos: 0,
-    };
+fn nals(es: &[u8], nal_len: usize) -> Nals<'_, impl Iterator<Item = (usize, &[u8])>> {
     let start_code = es.starts_with(&[0, 0, 1]) || es.starts_with(&[0, 0, 0, 1]);
-    if start_code && !prefixed.tiles() {
+    if start_code && !tiles(es, nal_len) {
         Nals::AnnexB(AnnexB::new(es))
     } else {
-        Nals::Prefixed(prefixed)
+        Nals::Prefixed(prefixed_nals(es, nal_len))
     }
 }
 
-enum Nals<'a> {
+enum Nals<'a, P> {
     AnnexB(AnnexB<'a>),
-    Prefixed(LengthPrefixed<'a>),
+    Prefixed(P),
 }
 
-impl<'a> Iterator for Nals<'a> {
+impl<'a, P: Iterator<Item = (usize, &'a [u8])>> Iterator for Nals<'a, P> {
     type Item = &'a [u8];
     fn next(&mut self) -> Option<&'a [u8]> {
         match self {
             Nals::AnnexB(it) => it.next(),
-            Nals::Prefixed(it) => it.next(),
+            Nals::Prefixed(it) => it.next().map(|(_, nal)| nal),
         }
     }
 }
 
-struct LengthPrefixed<'a> {
-    es: &'a [u8],
-    nal_len: usize,
-    pos: usize,
-}
-
-impl LengthPrefixed<'_> {
-    fn size(&self) -> usize {
-        if (1..=4).contains(&self.nal_len) {
-            self.nal_len
-        } else {
-            4
-        }
+// Whether the length prefixes land exactly on the end of the frame.
+fn tiles(es: &[u8], size: usize) -> bool {
+    let mut pos = 0usize;
+    while pos < es.len() {
+        let Some(head) = es.get(pos..pos + size) else {
+            return false;
+        };
+        pos = pos.saturating_add(size).saturating_add(prefix_len(head));
     }
-
-    // Whether the length prefixes land exactly on the end of the frame.
-    fn tiles(&self) -> bool {
-        let size = self.size();
-        let mut pos = 0usize;
-        while pos < self.es.len() {
-            let Some(head) = self.es.get(pos..pos + size) else {
-                return false;
-            };
-            let len = head.iter().fold(0usize, |a, &b| (a << 8) | b as usize);
-            pos = pos.saturating_add(size).saturating_add(len);
-        }
-        pos == self.es.len()
-    }
-}
-
-impl<'a> Iterator for LengthPrefixed<'a> {
-    type Item = &'a [u8];
-    fn next(&mut self) -> Option<&'a [u8]> {
-        let size = self.size();
-        loop {
-            let head = self.es.get(self.pos..self.pos + size)?;
-            let len = head.iter().fold(0usize, |a, &b| (a << 8) | b as usize);
-            let start = self.pos + size;
-            let body = self.es.get(start..start.checked_add(len)?)?;
-            self.pos = start + len;
-            if !body.is_empty() {
-                return Some(body);
-            }
-        }
-    }
+    pos == es.len()
 }
 
 // Units between Annex B start codes (the byte after `00 00 01` first).
@@ -492,7 +452,7 @@ impl<'a> Iterator for AnnexB<'a> {
     fn next(&mut self) -> Option<&'a [u8]> {
         loop {
             let sc = self.pos?;
-            let start = skip_start_code(self.es, sc)?;
+            let start = sc + 3;
             let next = find_start_code(self.es, start);
             self.pos = next;
             let end = next.unwrap_or(self.es.len());

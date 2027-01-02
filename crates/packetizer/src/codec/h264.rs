@@ -17,6 +17,7 @@ use super::{
     AccessUnit, CodecParser, PARAM_REASSERT_HEADROOM, Packet, ParamSet, ReassertCredit,
     lead_with_param_sets, push_length_prefixed, push_u16_prefixed,
 };
+use crate::hevc::prefixed_nals;
 
 /// H.264 NAL unit types we care about.
 const NAL_SLICE_NON_IDR: u8 = 1;
@@ -110,12 +111,6 @@ thread_local! {
     static SPS_PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// Copy the leading bytes of an EBSP with emulation-prevention bytes removed.
-fn unescape_ebsp_prefix(ebsp: &[u8]) -> Vec<u8> {
-    const PREFIX_OCTETS: usize = 16;
-    unescape_ebsp(ebsp, PREFIX_OCTETS)
-}
-
 // Whether a parameter set can seed the avcC.
 fn sps_usable(n: &[u8]) -> bool {
     (4..=0xFFFF).contains(&n.len()) && parse_sps_dts_info(n).is_some()
@@ -200,22 +195,17 @@ impl CodecParser for H264Parser {
                     // the outcome.
                     let settled = first_pic_done || coding_type == Some(CodingType::B);
                     if is_slice && !settled {
-                        let header = unescape_ebsp_prefix(&nal[1..]);
+                        // 16 octets hold two ue(v) of any length.
+                        let header = unescape_ebsp(&nal[1..], 16);
                         let mut br = BitReader::new(&header);
                         match (br.read_ue(), br.read_ue()) {
                             (Some(0), _) if saw_vcl => first_pic_done = true,
                             (Some(_first_mb), Some(slice_type)) => {
                                 let ct = h264_slice_coding_type(slice_type);
                                 // The picture is a B if any slice is, else a P if any slice is.
-                                coding_type = match (coding_type, ct) {
-                                    (Some(CodingType::B), _) | (_, Some(CodingType::B)) => {
-                                        Some(CodingType::B)
-                                    }
-                                    (Some(CodingType::P), _) | (_, Some(CodingType::P)) => {
-                                        Some(CodingType::P)
-                                    }
-                                    (a, b) => a.or(b),
-                                };
+                                coding_type = [CodingType::B, CodingType::P, CodingType::I]
+                                    .into_iter()
+                                    .find(|&t| coding_type == Some(t) || ct == Some(t));
                                 if ct != Some(CodingType::I) {
                                     all_vcl_intra = false;
                                 }
@@ -318,25 +308,17 @@ impl CodecParser for H264Parser {
     }
 
     fn codec_private(&self) -> Option<Vec<u8>> {
-        // Build AVCDecoderConfigurationRecord from SPS + PPS
         let sps = self.sps.first.as_ref()?;
         let pps = self.pps.first.as_ref()?;
-
-        if sps.len() < 4 {
-            return None;
-        }
 
         // avcC encodes each NAL's length in a 16-bit field; a param set over
         // 65535 bytes would truncate the length while full bytes are appended,
         // mis-framing the record. Refuse rather than emit a corrupt avcC.
-        if sps.len() > 0xFFFF || pps.len() > 0xFFFF {
+        if !(4..=0xFFFF).contains(&sps.len()) || pps.len() > 0xFFFF {
             return None;
         }
 
-        // AVCDecoderConfigurationRecord (ISO 14496-15): fields built below are
-        // configurationVersion, profile/compatibility/level from SPS[1..4],
-        // lengthSizeMinusOne=3, then one SPS and one PPS, length-prefixed.
-
+        // AVCDecoderConfigurationRecord (ISO 14496-15).
         let mut record = vec![
             1,      // configurationVersion
             sps[1], // profile
@@ -536,10 +518,10 @@ pub(crate) fn parse_sps_dts_info(sps_nal: &[u8]) -> Option<SpsDtsInfo> {
     let frame_height_mbs = (2 - frame_mbs_only as u32).saturating_mul(height_map_units);
     let reorder = if let Some(n) = vui.max_num_reorder_frames {
         n
-    } else if constraint_set3 && INTRA_PROFILES.contains(&head.profile_idc) {
-        0
-    } else if pic_order_cnt_type == 2 {
+    } else if (constraint_set3 && INTRA_PROFILES.contains(&head.profile_idc))
         // POC type 2: output order is decode order.
+        || pic_order_cnt_type == 2
+    {
         0
     } else {
         max_dpb_frames(
@@ -579,15 +561,12 @@ struct Vui {
 
 // scaling_list(sizeOfScalingList) (H.264 §7.3.2.1.1.1): only delta_scale se(v) is coded.
 fn skip_scaling_list(r: &mut BitReader, size: usize) -> Option<()> {
-    let mut last_scale: i64 = 8;
-    let mut next_scale: i64 = 8;
+    let mut scale: i64 = 8;
     for _ in 0..size {
-        if next_scale != 0 {
-            let delta_scale = r.read_se()?;
-            next_scale = (last_scale + delta_scale + 256).rem_euclid(256);
-        }
-        if next_scale != 0 {
-            last_scale = next_scale;
+        scale = (scale + r.read_se()?).rem_euclid(256);
+        // nextScale 0: no further delta is coded.
+        if scale == 0 {
+            break;
         }
     }
     Some(())
@@ -669,12 +648,9 @@ fn max_dpb_frames(profile_idc: u32, set3: bool, level_idc: u32, w_mbs: u32, h_mb
         _ => return MAX_DPB_FRAMES,
     };
     let frame_mbs = w_mbs.saturating_mul(h_mbs);
-    if frame_mbs == 0 {
-        return MAX_DPB_FRAMES;
-    }
-    match max_dpb_mbs / frame_mbs {
-        0 => MAX_DPB_FRAMES,
-        n => n.min(MAX_DPB_FRAMES),
+    match max_dpb_mbs.checked_div(frame_mbs) {
+        None | Some(0) => MAX_DPB_FRAMES,
+        Some(n) => n.min(MAX_DPB_FRAMES),
     }
 }
 
@@ -724,19 +700,12 @@ fn read_slice_fields(r: &mut BitReader, sps: &SpsDtsInfo) -> Option<SliceFieldIn
 /// Whether a length-prefixed MVC dependent-view AU can be decoded from here: its first
 /// NAL type 20 is an anchor or IDR picture (H.264 H.7.3.1.1).
 pub fn mvc_anchor(data: &[u8]) -> bool {
-    let mut rest = data;
-    while let Some((len, tail)) = rest.split_first_chunk::<4>() {
-        let Some(nal) = tail.get(..u32::from_be_bytes(*len) as usize) else {
-            return false;
-        };
-        if let [h, b1, _, b3, ..] = *nal
-            && h & 0x1F == 20
-        {
-            return b1 & 0x80 == 0 && (b3 & 0x04 != 0 || b1 & 0x40 == 0);
+    prefixed_nals(data, 4).find_map(|(_, nal)| match *nal {
+        [h, b1, _, b3, ..] if h & 0x1F == 20 => {
+            Some(b1 & 0x80 == 0 && (b3 & 0x04 != 0 || b1 & 0x40 == 0))
         }
-        rest = &tail[nal.len()..];
-    }
-    false
+        _ => None,
+    }) == Some(true)
 }
 
 #[cfg(test)]

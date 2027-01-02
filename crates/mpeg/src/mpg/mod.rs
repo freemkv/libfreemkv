@@ -53,6 +53,8 @@ const MAX_BOUND: u16 = 8191;
 const PRIVATE_BOUND: u16 = MAX_BOUND;
 /// Video buffer when no `vbv_buffer_size` parses: the same 13-bit maximum.
 const VIDEO_BOUND_MAX: u64 = MAX_BOUND as u64 * 1024;
+/// The video's output stream: `create` routes the video first.
+const VIDEO_OUT: usize = 0;
 
 /// Anomalies an `mpg://` mux resolved and counted (design §2.3-§2.4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +108,6 @@ pub struct MpgSink<W: Write + Send> {
     // Per output track: a frame was written.
     kept: Vec<bool>,
     buffers: Vec<BufferSpec>,
-    video_out: usize,
     deriver: DtsDeriver,
     anchor: Option<i64>,
     armed: bool,
@@ -260,17 +261,16 @@ impl<W: Write + Send> MpgSink<W> {
                 _ => (false, AUDIO_BOUND),
             };
             // All of private_stream_1 shares one buffer.
-            let private = matches!(kind, OutKind::Private(_));
-            let buffer = private_buffer.filter(|_| private).unwrap_or(buffers.len());
+            let buffer = match kind {
+                OutKind::Private(_) => *private_buffer.get_or_insert(buffers.len()),
+                _ => buffers.len(),
+            };
             if buffer == buffers.len() {
                 buffers.push(BufferSpec {
                     stream_id,
                     scale_1024,
                     size,
                 });
-            }
-            if private {
-                private_buffer = Some(buffer);
             }
             route[i] = Some(outs.len());
             outs.push(Out {
@@ -292,7 +292,6 @@ impl<W: Write + Send> MpgSink<W> {
             .codec_privates
             .get(video_track)
             .and_then(|c| c.as_deref());
-        let video_out = route[video_track].ok_or(crate::Error::NoVideoTrack)?;
         let mut excluded = packetizer::UnstoredExtensions::new(title, "MPG");
         excluded.retain(|i| route[i].is_none());
         let mut timeline = packetizer::timeline::TimelineContinuity::with_clips(&title.clips);
@@ -300,17 +299,11 @@ impl<W: Write + Send> MpgSink<W> {
         timeline.forward_only = true;
         Ok(Self {
             title: title.clone(),
-            lpcm: (0..outs.len())
-                .map(|_| LpcmState {
-                    bits: 16,
-                    ..Default::default()
-                })
-                .collect(),
+            lpcm: (0..outs.len()).map(|_| LpcmState::default()).collect(),
             route,
             kept: vec![false; outs.len()],
             outs,
             buffers,
-            video_out,
             deriver: DtsDeriver::for_codec(codec, cp),
             anchor: None,
             armed: false,
@@ -392,7 +385,7 @@ impl<W: Write + Send> MpgSink<W> {
                 data,
                 ..RelAu::default()
             };
-            self.accept(self.video_out, au)?;
+            self.accept(VIDEO_OUT, au)?;
         }
         Ok(())
     }
@@ -523,7 +516,7 @@ impl<W: Write + Send> MpgSink<W> {
         };
         self.offset = Some(ORIGIN_TICKS - lowest);
         let first = self.first_pack_prefix();
-        let r0 = match &self.title.streams[self.outs[self.video_out].track] {
+        let r0 = match &self.title.streams[self.outs[VIDEO_OUT].track] {
             DiscStream::Video(v) if v.resolution.pixels().is_some_and(|(_, h)| h <= 576) => R0_SD,
             _ => R0_HD,
         };
@@ -565,17 +558,17 @@ impl<W: Write + Send> MpgSink<W> {
         };
         let first_au = |out: usize| self.window.iter().find(|(o, _)| *o == out).map(|(_, a)| a);
         // MS-7/MS-13: the video bound from vbv_buffer_size + 8 KiB (design §2.4 table).
-        let video_track = self.outs[self.video_out].track;
+        let video_track = self.outs[VIDEO_OUT].track;
         let cp = self
             .title
             .codec_privates
             .get(video_track)
             .and_then(|c| c.as_deref());
-        let vbv = first_au(self.video_out)
+        let vbv = first_au(VIDEO_OUT)
             .and_then(|a| vbv_bytes(&a.data))
             .or_else(|| cp.and_then(vbv_bytes));
         let bs = vbv.map_or(VIDEO_BOUND_MAX, |b| (b + 8192).min(VIDEO_BOUND_MAX));
-        let vb = self.outs[self.video_out].spec.buffer;
+        let vb = self.outs[VIDEO_OUT].spec.buffer;
         self.buffers[vb].size = bs.div_ceil(1024) as u16;
         let mut entries: Vec<PsmEntry> = Vec::new();
         let mut subs: Vec<SubStreamInfo> = Vec::new();
@@ -675,7 +668,7 @@ impl<W: Write + Send> MpgSink<W> {
             .filter(|(i, _)| !unseen_buffers.contains(i))
             .map(|(_, b)| *b)
             .collect();
-        let mut prefix = pack::system_header(audio_bound, 1, &bounds);
+        let mut prefix = pack::system_header(audio_bound, &bounds);
         let info = pack::fmkv_descriptors(&subs, palette.as_ref());
         // Design §2.2: the worst case is ~420 B, under the 1018-byte cap (MS-8); a map that
         // cannot fit drops the FMKV table rather than the stream map itself.
@@ -706,7 +699,7 @@ impl<W: Write + Send> FrameSink for MpgSink<W> {
         // that never reached a keyframe.
         let mut out = self.excluded.seen();
         if self.unkeyed > 0 && !self.armed {
-            out.push(self.outs[self.video_out].track);
+            out.push(self.outs[VIDEO_OUT].track);
         }
         // Every frame fell outside the clip marks.
         if self.ended.is_some() {
@@ -734,11 +727,11 @@ impl<W: Write + Send> MpgSink<W> {
             self.excluded.drop_frame(frame.track);
             return Ok(());
         };
-        // B1: an empty frame (a Matroska empty Block) carries no access unit.
+        // An empty frame (a Matroska empty Block) carries no access unit.
         if owned.as_deref().unwrap_or(&frame.data).is_empty() {
             return Ok(());
         }
-        let is_video = out == self.video_out;
+        let is_video = out == VIDEO_OUT;
         // Onto the continuous timeline first; `None` is material outside the clip marks.
         let video = is_video.then_some(frame.keyframe);
         let Some(pts_ns) = self.timeline.map_frame(frame, is_video, video) else {

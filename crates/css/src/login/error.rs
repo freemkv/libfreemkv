@@ -3,8 +3,10 @@
 use super::scsi::{ScsiError, is_dead_bus};
 use std::fmt;
 
+/// What the login gives back.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Why the login failed.
 #[derive(Debug, Clone)]
 pub enum Error {
     /// The CSS bus-authentication challenge-response failed.

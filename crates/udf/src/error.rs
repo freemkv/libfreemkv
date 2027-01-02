@@ -3,6 +3,7 @@
 use crate::{Fault, SectorRead};
 use std::fmt;
 
+/// The result of everything that can fail with an [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Why a file system, or a part of it, cannot be read.

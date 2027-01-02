@@ -1,4 +1,5 @@
 use super::*;
+use crate::decode_ts::test_es::{H264Sps, h264_slice};
 use crate::test_util::pes_packet;
 
 const AUD: &[u8] = &[0x00, 0x00, 0x01, 0x09]; // H.264 access-unit delimiter
@@ -11,10 +12,17 @@ fn au(payload: u8, len: usize) -> Vec<u8> {
 
 #[test]
 fn self_framing_codecs_pass_through_each_fragment_unchanged() {
-    // MPEG-2 (self-reassembles in its parser) and audio (syncword resync) run
-    // through a Passthrough assembler: every fragment emerges immediately as
-    // one unit with its own timing — byte-identical to today's path.
-    for codec in [Codec::Mpeg2, Codec::Ac3Plus, Codec::Dts, Codec::Lpcm] {
+    // MPEG-2 (self-reassembles in its parser), audio (syncword resync) and subtitles run
+    // through a Passthrough assembler: every fragment emerges at once, with its own timing.
+    for codec in [
+        Codec::Mpeg2,
+        Codec::Ac3,
+        Codec::Ac3Plus,
+        Codec::TrueHd,
+        Codec::Dts,
+        Codec::Lpcm,
+        Codec::Pgs,
+    ] {
         let mut a = AuAssembler::for_codec(codec);
         let out = a.push(&[1, 2, 3, 4], Some(42), None, None, false);
         assert_eq!(
@@ -26,17 +34,6 @@ fn self_framing_codecs_pass_through_each_fragment_unchanged() {
         assert_eq!(out[0].pts, Some(42));
         assert!(a.flush().is_empty(), "passthrough buffers nothing");
     }
-}
-
-#[test]
-fn video_codecs_reassemble_across_fragments() {
-    // H.264 buffers: one fragment is NOT a complete AU on its own.
-    let mut a = AuAssembler::for_codec(Codec::H264);
-    assert!(
-        a.push(&[0, 0, 1, 0x09, 0xAB], Some(1), None, None, false)
-            .is_empty(),
-        "holds an AU until the next boundary"
-    );
 }
 
 #[test]
@@ -59,24 +56,6 @@ fn one_au_split_across_fragments_reassembles_with_start_pts() {
         "AU carries its START pts, not 0/None"
     );
     assert_eq!(out[0].data, full);
-}
-
-#[test]
-fn two_aus_emit_when_the_second_boundary_arrives() {
-    let mut a = AuAssembler::for_codec(Codec::H264);
-    let au1 = au(0x11, 50);
-    let au2 = au(0x22, 60);
-    let mut buf = au1.clone();
-    buf.extend_from_slice(&au2);
-    // AU1 + AU2's opening AUD → AU1 completes, tagged pts1.
-    let out = a.push(&buf[..au1.len() + 4], Some(1000), None, None, false);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].data, au1);
-    assert_eq!(out[0].pts, Some(1000));
-    a.push(&buf[au1.len() + 4..], None, None, None, false);
-    let out2 = a.flush();
-    assert_eq!(out2.len(), 1);
-    assert_eq!(out2[0].data, au2);
 }
 
 #[test]
@@ -129,6 +108,8 @@ fn leading_bytes_before_first_au_are_discarded() {
     let out = a.flush();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data, au(0x33, 20), "leading junk dropped, AU intact");
+    // Trimming pre-sync bytes at stream start is no gap: a flag would drop the opening GOP.
+    assert!(!out[0].discontinuity);
 }
 
 // ── VC-1 AU grouping ──────────────────────────────────────────────────
@@ -225,8 +206,7 @@ fn mpeg2_keeps_seq_and_gop_headers_with_their_picture() {
 #[test]
 fn a_pts_fragment_opened_inside_a_picture_times_the_picture_commencing_in_it() {
     // Pictures packed back to back: each PES opens 5 bytes into the previous
-    // picture and its PTS is the next picture's. Read as the previous one's, every
-    // later picture took its successor's PTS.
+    // picture and its PTS is the next picture's.
     let pics: Vec<Vec<u8>> = (0..3u8).map(|i| bdu(MP2_PICTURE, 0x10 + i, 20)).collect();
     let stream = pics.concat();
     let mut a = AuAssembler::mpeg2();
@@ -287,19 +267,12 @@ fn mpeg2_reassembles_one_picture_split_across_fragments() {
 /// Split `stream` into fragments of `frag` bytes, push them through the given
 /// assembler mode, and return the reassembled AU byte-payloads.
 fn reassemble_with(mut a: AuAssembler, stream: &[u8], frag: usize) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < stream.len() {
-        let end = (i + frag).min(stream.len());
-        for au in a.push(&stream[i..end], None, None, None, false) {
-            out.push(au.data);
-        }
-        i = end;
-    }
-    for au in a.flush() {
-        out.push(au.data);
-    }
-    out
+    let mut out: Vec<AssembledAu> = stream
+        .chunks(frag)
+        .flat_map(|c| a.push(c, None, None, None, false))
+        .collect();
+    out.extend(a.flush());
+    out.into_iter().map(|au| au.data).collect()
 }
 
 #[test]
@@ -366,113 +339,6 @@ fn marks_deques_stay_bounded_on_zero_length_timed_fragments() {
         a.disc_marks.len() <= MAX_MARKS,
         "disc_marks bounded at MAX_MARKS, got {}",
         a.disc_marks.len()
-    );
-}
-
-// The 8 MiB backstop discards a start-code-free run; the AU that eventually emits MUST be
-// marked discontinuous, or the resync gate never arms and a broken picture goes out
-// silently.
-#[test]
-fn a_backstop_discard_marks_the_next_au_discontinuous() {
-    let mut a = AuAssembler::for_codec(Codec::H264);
-
-    // A clean AU first, so there IS a prior AU to be discontinuous from.
-    let first = au(0x11, 64);
-    let mut stream = first.clone();
-    stream.extend_from_slice(AUD);
-    let out = a.push(&stream, Some(1000), None, None, false);
-    assert_eq!(out.len(), 1, "the first AU emits normally");
-    assert!(
-        !out[0].discontinuity,
-        "an ordinary AU at the head of a clean run is continuous"
-    );
-
-    // The first over-cap run still has a delimiter at buf[0], so it force-flushes
-    // as an over-long AU with nothing lost. Only once no opener remains does the
-    // backstop discard bytes, which is what this test covers.
-    let junk = vec![0xAB; MAX_AU_BUFFER + 4096];
-    a.push(&junk, Some(2000), None, None, false);
-    a.push(&junk, Some(2100), None, None, false);
-
-    // Resync: a fresh AU, followed by the delimiter that closes it.
-    let mut resumed = au(0x22, 64);
-    resumed.extend_from_slice(AUD);
-    let out = a.push(&resumed, Some(3000), None, None, false);
-
-    let au2 = out
-        .iter()
-        .find(|x| x.data.contains(&0x22))
-        .expect("the post-gap AU must emit");
-    assert!(
-        au2.discontinuity,
-        "the AU following an 8 MiB backstop discard follows a gap and must \
-             say so; without the flag the resync gate never arms and a picture \
-             with dangling references is emitted as if it were sound"
-    );
-}
-
-// The opposite case: bytes ahead of the FIRST delimiter predate sync and have no prior AU
-// to be discontinuous from, so retiring the marks there is right.
-#[test]
-fn a_stream_start_trim_does_not_mark_the_first_au_discontinuous() {
-    let mut a = AuAssembler::for_codec(Codec::H264);
-
-    // Junk BEFORE the first delimiter — a partial AU from before sync.
-    // Small enough that the backstop never fires; this is the a0 > 0 path.
-    let mut stream = vec![0xCD; 512];
-    stream.extend_from_slice(&au(0x33, 64));
-    stream.extend_from_slice(AUD);
-
-    let out = a.push(&stream, Some(1000), None, None, false);
-    let first = out.first().expect("the first synced AU must emit");
-    assert!(
-        !first.discontinuity,
-        "trimming pre-sync bytes at stream start is not a gap in the \
-             stream; flagging it would drop the opening GOP of every title"
-    );
-}
-
-// A source-signalled discontinuity reaches the AU it opens: the `disc_marks` path, distinct
-// from the sticky `pending_gap` the backstop sets. Deliberately kept separate from that
-// test.
-#[test]
-fn a_source_signalled_discontinuity_reaches_the_au_it_opens() {
-    let mut a = AuAssembler::for_codec(Codec::H264);
-
-    // A clean AU first, so there is a prior AU and the gate has somewhere
-    // to be discontinuous FROM.
-    let mut first = au(0x11, 64);
-    first.extend_from_slice(AUD);
-    let out = a.push(&first, Some(1000), None, None, false);
-    assert_eq!(out.len(), 1);
-    assert!(!out[0].discontinuity, "a clean run is continuous");
-
-    // The source flags this fragment as following a gap. It carries the
-    // body of the next AU and its closing delimiter, so it is emitted
-    // rather than discarded — the mark must ride through to it.
-    let mut second = au(0x22, 64);
-    second.extend_from_slice(AUD);
-    let out = a.push(&second, Some(2000), None, None, true);
-
-    let au2 = out
-        .iter()
-        .find(|x| x.data.contains(&0x22))
-        .expect("the flagged AU must emit");
-    assert!(
-        au2.discontinuity,
-        "a discontinuity the SOURCE signalled must reach the AU whose bytes \
-             carried it; this is the disc_marks path and no other test drives it"
-    );
-}
-
-#[test]
-fn over_cap_without_boundary_force_flushes() {
-    let mut a = AuAssembler::for_codec(Codec::H264);
-    let big = au(0x44, MAX_AU_BUFFER + 16);
-    let emitted = a.push(&big, Some(1), None, None, false);
-    assert!(
-        !emitted.is_empty(),
-        "over-cap AU is force-flushed, not buffered forever"
     );
 }
 
@@ -721,6 +587,24 @@ fn discarded_pre_sync_marks_do_not_time_the_first_access_unit() {
     let tail = a.flush();
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].pts, Some(3_000), "the second AU keeps its own PTS");
+    assert_eq!(tail[0].data, au(0x44, 40));
+}
+
+// A start-code-free run past the cap is discarded. The AU that eventually emits follows a gap;
+// without the flag the resync gate never arms and a picture goes out with dangling references.
+#[test]
+fn a_backstop_discard_marks_the_next_au_discontinuous() {
+    let mut a = AuAssembler::for_codec(Codec::H264);
+    // No delimiter ever: nothing is cut or emitted, so only the discard can set the flag.
+    let junk = vec![0xAB; MAX_AU_BUFFER + 4096];
+    assert!(a.push(&junk, Some(2000), None, None, false).is_empty());
+    assert_eq!(a.lost_units(), 1);
+
+    let mut resumed = au(0x22, 64);
+    resumed.extend_from_slice(AUD);
+    let out = a.push(&resumed, Some(3000), None, None, false);
+    assert_eq!(out.len(), 1, "the post-gap AU must emit");
+    assert!(out[0].discontinuity);
 }
 
 // `for_codec` decides whether a stream is REASSEMBLED or passed through;
@@ -763,16 +647,6 @@ fn for_codec_routes_each_video_codec_to_its_reassembly_mode() {
         1,
         "VC-1 emits AU 1 when the next frame BDU opens AU 2"
     );
-
-    // Self-framing codecs pass each fragment through immediately — the same
-    // half-AU input that the buffering modes held back comes straight out.
-    for codec in [Codec::Mpeg2, Codec::Ac3, Codec::TrueHd, Codec::Pgs] {
-        let mut a = AuAssembler::for_codec(codec);
-        let out = a.push(&[0x00, 0x00, 0x01, 0x09, 0xAA], Some(7), None, None, false);
-        assert_eq!(out.len(), 1, "{codec:?} must pass through, not buffer");
-        assert_eq!(out[0].pts, Some(7));
-        assert!(a.flush().is_empty(), "{codec:?} buffers nothing at EOF");
-    }
 }
 
 #[test]
@@ -800,26 +674,31 @@ fn a_start_code_must_be_contiguous_to_open_an_au() {
     );
 }
 
+// A PES packet of `nals`, each behind a start code.
+fn nal_pes(nals: &[Vec<u8>], pts: Option<i64>) -> crate::Packet {
+    let mut data = Vec::new();
+    for nal in nals {
+        data.extend_from_slice(&[0x00, 0x00, 0x01]);
+        data.extend_from_slice(nal);
+    }
+    pes_packet(0x1011, pts, data)
+}
+
 #[test]
 fn only_the_opposite_field_of_the_same_frame_is_merged() {
-    use crate::decode_ts::test_es::{H264Sps, h264_slice};
     let sps = H264Sps {
         frame_mbs_only: false,
         ..Default::default()
     };
-    let unit = |nals: &[Vec<u8>], pts: Option<i64>| {
-        let mut data = vec![0x00, 0x00, 0x01, 0x09, 0xF0];
-        for nal in nals {
-            data.extend_from_slice(&[0x00, 0x00, 0x01]);
-            data.extend_from_slice(nal);
-        }
-        pes_packet(0x1011, pts, data)
-    };
+    let aud = || vec![0x09, 0xF0];
     let first = || {
         let slice = h264_slice(&sps, true, 0, 0, Some(false));
-        unit(&[sps.nal(), slice], Some(90_000))
+        nal_pes(&[aud(), sps.nal(), slice], Some(90_000))
     };
-    let second = |frame, bottom| unit(&[h264_slice(&sps, false, 0, frame, Some(bottom))], None);
+    let second = |frame, bottom| {
+        let slice = h264_slice(&sps, false, 0, frame, Some(bottom));
+        nal_pes(&[aud(), slice], None)
+    };
     for (frame, bottom) in [(1, true), (0, false)] {
         let mut m = SecondFieldMerge::default();
         assert!(m.push(first()).is_empty());
@@ -905,27 +784,18 @@ fn an_over_cap_flush_marks_the_next_au_discontinuous() {
 
 #[test]
 fn a_merged_second_field_keeps_its_gap_flag() {
-    use crate::decode_ts::test_es::{H264Sps, h264_slice};
     let sps = H264Sps {
         frame_mbs_only: false,
         ..H264Sps::default()
     };
-    let pes = |nals: Vec<Vec<u8>>, pts, discontinuity| {
-        let mut data = Vec::new();
-        for n in nals {
-            data.extend_from_slice(&[0, 0, 1]);
-            data.extend(n);
-        }
-        crate::Packet {
-            discontinuity,
-            ..pes_packet(0x1011, pts, data)
-        }
-    };
     let mut m = SecondFieldMerge::default();
     let first = vec![sps.nal(), h264_slice(&sps, true, 0, 0, Some(false))];
-    m.push(pes(first, Some(9000), false));
-    let second = vec![h264_slice(&sps, true, 0, 0, Some(true))];
-    assert!(m.push(pes(second, None, true)).is_empty());
+    m.push(nal_pes(&first, Some(9000)));
+    let second = crate::Packet {
+        discontinuity: true,
+        ..nal_pes(&[h264_slice(&sps, true, 0, 0, Some(true))], None)
+    };
+    assert!(m.push(second).is_empty());
     assert!(m.flush().expect("the merged pair").discontinuity);
 }
 

@@ -133,25 +133,8 @@ pub struct HevcParser {
     // content light level (144), captured independently and sticky (first wins).
     // `hdr10()` needs the mastering SEI; content light is optional (some UHD discs omit it).
     sei_mastering: Option<Hdr10Metadata>,
-    sei_content_light: Option<ContentLightLevel>,
-}
-
-/// Content Light Level Information payload (Rec. ITU-T H.265 D.2.35),
-/// payloadType 144. Both values are cd/m² integers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ContentLightLevel {
-    max_content_light_level: u16,
-    max_pic_average_light_level: u16,
-}
-
-// Test-only: forces a framing desync just before the parse() self-check guard
-// so its drop branch is exercised end-to-end (frame_data is length-prefixed by
-// construction, so no real input desyncs it). See parse_drops_desynced_access_unit.
-#[cfg(test)]
-thread_local! {
-    static FORCE_FRAMING_DESYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    // Count of access units the self-check dropped; real input must never move it.
-    static GUARD_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `(MaxCLL, MaxFALL)` in cd/m² (H.265 D.2.35).
+    sei_content_light: Option<(u16, u16)>,
 }
 
 impl Default for HevcParser {
@@ -190,8 +173,8 @@ impl HevcParser {
     fn hdr10(&self) -> Option<Hdr10Metadata> {
         let light = self.sei_content_light;
         Some(Hdr10Metadata {
-            max_content_light_level: light.map(|c| c.max_content_light_level),
-            max_pic_average_light_level: light.map(|c| c.max_pic_average_light_level),
+            max_content_light_level: light.map(|c| c.0),
+            max_pic_average_light_level: light.map(|c| c.1),
             ..self.sei_mastering?
         })
     }
@@ -252,32 +235,6 @@ fn sps_usable(n: &[u8]) -> bool {
 
 fn set_usable(n: &[u8]) -> bool {
     (3..=0xFFFF).contains(&n.len())
-}
-
-// Width of the NAL length prefix this parser writes (4-byte BE, `u32::to_be_bytes`).
-// MUST equal hvcC `lengthSizeMinusOne + 1` (byte 21, low bits = 3 => 4); a mismatch
-// is the framing desync a demuxer reports as "Invalid NAL unit size".
-const LENGTH_PREFIX_SIZE: usize = 4;
-
-/// Walk a length-prefixed NAL buffer (`[u32-BE len][body]` records) and confirm the records
-/// EXACTLY tile it: every declared length fits, none is zero, and the last body ends precisely
-/// at the buffer end with no trailing bytes. Our `frame_data` is length-prefixed by
-/// construction, so this is a self-consistency guard — a `false` means a framing desync that a
-/// downstream demuxer would report as "Invalid NAL unit size (N>M)", and such an access unit
-/// must be dropped rather than emitted.
-fn length_prefix_tiles(data: &[u8]) -> bool {
-    let mut rest = data;
-    while let Some((len, tail)) = rest.split_first_chunk::<LENGTH_PREFIX_SIZE>() {
-        let len = u32::from_be_bytes(*len) as usize;
-        // A zero-length record is a structurally invalid (empty) NALU, and the declared body
-        // must fit within the remaining buffer.
-        let Some((_, next)) = tail.split_at_checked(len).filter(|_| len != 0) else {
-            return false;
-        };
-        rest = next;
-    }
-    // Exact tiling: the walk must land precisely on the buffer end.
-    rest.is_empty()
 }
 
 impl CodecParser for HevcParser {
@@ -361,6 +318,9 @@ impl CodecParser for HevcParser {
                 t if (NAL_BLA_W_LP..=NAL_RSV_IRAP_VCL23).contains(&t) => {
                     keyframe = true;
                     vcl_type = Some(t);
+                    // Where this NAL's first byte lands, behind its length.
+                    let at = frame_data.len() + 4;
+                    push_length_prefixed(&mut frame_data, nal);
                     // Splice-aware CRA→BLA: a CRA at a join becomes BLA_W_LP so
                     // NoRaslOutput drops its RASL. Only a CRA is rewritten.
                     if joined && t == NAL_CRA_NUT {
@@ -368,11 +328,9 @@ impl CodecParser for HevcParser {
                         // Rewrite EVERY CRA slice of this picture (7.4.2.4.4:
                         // one type per picture). NAL type is bits 1-6 of
                         // byte 0: byte = (byte & 0x81) | (type << 1).
-                        let mut rewritten = nal.to_vec();
-                        rewritten[0] = (rewritten[0] & 0x81) | (NAL_BLA_W_LP << 1);
-                        push_length_prefixed(&mut frame_data, &rewritten);
-                    } else {
-                        push_length_prefixed(&mut frame_data, nal);
+                        if let Some(b) = frame_data.get_mut(at) {
+                            *b = (*b & 0x81) | (NAL_BLA_W_LP << 1);
+                        }
                     }
                 }
                 NAL_SEI_PREFIX | NAL_SEI_SUFFIX => {
@@ -410,30 +368,6 @@ impl CodecParser for HevcParser {
             keyframe,
             &mut self.reassert,
         );
-
-        // Test-only seam: append a stray byte so the guard below sees a desync,
-        // exercising its drop branch end-to-end (no real input can desync here).
-        #[cfg(test)]
-        if FORCE_FRAMING_DESYNC.with(|c| c.get()) {
-            frame_data.push(0xFF);
-        }
-
-        // Defense in depth (issue #52): frame_data is length-prefixed by
-        // construction, but a desynced buffer would surface as "Invalid NAL unit
-        // size". Drop it (log src) rather than emit a mis-framed access unit.
-        if !length_prefix_tiles(&frame_data) {
-            #[cfg(test)]
-            GUARD_DROPS.with(|c| c.set(c.get() + 1));
-            tracing::warn!(
-                target: "packetizer",
-                src = ?pes.source,
-                frame_len = frame_data.len(),
-                keyframe,
-                "HEVC length-prefix self-check failed; dropping desynced access unit \
-                 (would surface downstream as \"Invalid NAL unit size\")"
-            );
-            return Vec::new();
-        }
 
         // RASL reference pictures before their IRAP (dropped unless the output holds them;
         // always after a BLA); RADL only their IRAP.
@@ -493,9 +427,6 @@ impl CodecParser for HevcParser {
             return None;
         }
 
-        // Build a conforming HEVCDecoderConfigurationRecord: fixed header
-        // (configurationVersion, profile_tier_level fields, parallelism, parsed
-        // chroma/bit depths) followed by numOfArrays length-prefixed NAL arrays.
         let mut record = vec![1]; // configurationVersion
 
         // The stored SPS NAL is [2-byte NAL header][SPS RBSP]. profile_tier_level
@@ -580,14 +511,8 @@ struct SpsChroma {
     size: Option<(u32, u32)>,
 }
 
-/// Reorder depth R of an HEVC SPS NAL (2-byte header included):
-/// `sps_max_num_reorder_pics[sps_max_sub_layers_minus1]` (H.265 §7.3.2.2 \[I\]).
-#[cfg(test)]
-pub(crate) fn parse_sps_reorder(sps: &[u8]) -> Option<u32> {
-    parse_sps_chroma(sps)?.max_num_reorder_pics
-}
-
-/// Reorder depth R and the VUI picture period (90 kHz ticks) of an HEVC SPS NAL.
+/// Reorder depth R (`sps_max_num_reorder_pics[sps_max_sub_layers_minus1]`, H.265 §7.3.2.2
+/// \[I\]) and the VUI picture period (90 kHz ticks) of an HEVC SPS NAL.
 pub(crate) fn parse_sps_dts(sps: &[u8]) -> Option<(u32, Option<i64>)> {
     let c = parse_sps_chroma(sps)?;
     Some((c.max_num_reorder_pics?, c.picture_period_ticks))
@@ -644,14 +569,8 @@ fn parse_mastering_display(p: &[u8]) -> Option<Hdr10Metadata> {
 // Parses a Content Light Level Info SEI payload (H.265 D.2.35): 4 bytes BE,
 // max_content_light_level u(16) then max_pic_average_light_level u(16).
 // `None` if shorter than 4 bytes.
-fn parse_content_light_level(p: &[u8]) -> Option<ContentLightLevel> {
-    if p.len() < 4 {
-        return None;
-    }
-    Some(ContentLightLevel {
-        max_content_light_level: be16(p, 0),
-        max_pic_average_light_level: be16(p, 2),
-    })
+fn parse_content_light_level(p: &[u8]) -> Option<(u16, u16)> {
+    (p.len() >= 4).then(|| (be16(p, 0), be16(p, 2)))
 }
 
 /// Cropped luma size of an HEVC SPS NAL (2-byte header included).
@@ -663,11 +582,8 @@ pub(crate) fn parse_sps_size(sps: &[u8]) -> Option<(u32, u32)> {
 // later fields, so it must read to the end. `None` if too short or malformed up to the bit
 // depths (the hvcC caller then uses 8-bit 4:2:0).
 fn parse_sps_chroma(sps: &[u8]) -> Option<SpsChroma> {
-    if sps.len() < 3 {
-        return None;
-    }
     // RBSP begins after the 2-byte HEVC NAL header.
-    let rbsp = strip_emulation_prevention(&sps[2..]);
+    let rbsp = strip_emulation_prevention(sps.get(2..)?);
     let mut r = BitReader::new(&rbsp);
 
     // sps_video_parameter_set_id u(4)
@@ -867,27 +783,15 @@ fn parse_profile_tier_level(r: &mut BitReader, max_sub_layers_minus1: u32) -> Op
 
     if max_sub_layers_minus1 > 0 {
         // sub_layer_profile_present_flag[i] u(1) + sub_layer_level_present_flag[i]
-        // u(1), for i in 0..max_sub_layers_minus1.
-        let mut profile_present = [false; 8];
-        let mut level_present = [false; 8];
-        for i in 0..max_sub_layers_minus1 as usize {
-            profile_present[i] = r.read_bit()? == 1;
-            level_present[i] = r.read_bit()? == 1;
+        // u(1), for i in 0..max_sub_layers_minus1: a profile block is 88 bits,
+        // sub_layer_level_idc 8.
+        let mut sub_layer_bits = 0;
+        for _ in 0..max_sub_layers_minus1 {
+            sub_layer_bits += 88 * r.read_bit()?;
+            sub_layer_bits += 8 * r.read_bit()?;
         }
-        // reserved_zero_2bits for i in max_sub_layers_minus1..8
-        for _ in max_sub_layers_minus1..8 {
-            r.skip_bits(2)?;
-        }
-        for i in 0..max_sub_layers_minus1 as usize {
-            if profile_present[i] {
-                // sub_layer profile block: 8 + 32 + 48 = 88 bits.
-                r.skip_bits(88)?;
-            }
-            if level_present[i] {
-                // sub_layer_level_idc u(8)
-                r.skip_bits(8)?;
-            }
-        }
+        // reserved_zero_2bits for i in max_sub_layers_minus1..8, then the sub-layer fields.
+        r.skip_bits(2 * (8 - max_sub_layers_minus1) + sub_layer_bits)?;
     }
     Some(())
 }

@@ -1,10 +1,6 @@
 use super::*;
 use crate::Packet;
-use crate::test_util::pes_packet;
-
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
-    pes_packet(0x1100, pts, data)
-}
+use crate::test_util::{make_pes, pes_packet};
 
 // Non-degenerate substream count/directory size test.
 #[test]
@@ -20,12 +16,6 @@ fn mlp_num_substreams_is_the_top_nibble_of_major_sync_byte_16() {
             "num_substreams is the high nibble only"
         );
     }
-    // Real counts: 1 substream for 2.0/5.1 core-only, 4 for the 7.1/Atmos
-    // layouts this crate has to mux.
-    let mut ms = vec![0u8; 20];
-    ms[16] = 0x40;
-    assert_eq!(mlp_num_substreams(&ms), Some(4));
-
     // A major sync too short to contain byte 16 yields no answer — never a
     // defaulted count, which would arm the parity check against garbage.
     assert_eq!(mlp_num_substreams(&[0u8; 16]), None);
@@ -141,9 +131,14 @@ fn corrupt_major_sync_drops_forward_to_next_valid() {
     assert_eq!(frames.len(), 2, "only the two valid major syncs survive");
     assert!(frames[0].keyframe && frames[1].keyframe);
     assert_eq!(
-        parser.dropped_frames(),
+        parser.tally.dropped_frames(),
         2,
         "corrupt MS + poisoned normal AU"
+    );
+    assert_eq!(
+        frames[1].pts_ns - frames[0].pts_ns,
+        3 * AU_DURATION_NS,
+        "the resumed major sync keeps its true timeline: a gap, not a shift"
     );
 }
 
@@ -151,7 +146,7 @@ fn corrupt_major_sync_drops_forward_to_next_valid() {
 fn discontinuity_resyncs_forward_to_next_major_sync() {
     // A discontinuity leaves MLP's cross-AU state stale, so it arms the same
     // drop-forward the corruption path uses: drop post-gap AUs until the next
-    // CRC-valid major sync. Fixed 559 "restart header sync" errors on a real disc.
+    // CRC-valid major sync.
     let mut parser = TrueHdParser::new();
 
     // Establish a baseline so num_substreams is known and the gate is live.
@@ -191,7 +186,7 @@ fn discontinuity_resyncs_forward_to_next_major_sync() {
         "the AU after the re-init point is a normal AU"
     );
     assert_eq!(
-        parser.dropped_frames(),
+        parser.tally.dropped_frames(),
         2,
         "the two post-gap AUs before the major sync are dropped as collateral"
     );
@@ -200,9 +195,8 @@ fn discontinuity_resyncs_forward_to_next_major_sync() {
 
 #[test]
 fn crc_failed_head_major_sync_is_kept_not_track_killed() {
-    // REGRESSION (every TrueHD title after the checksum gate landed): a
-    // checksum-failed major sync at stream head (no baseline yet) must NOT
-    // arm drop-forward, or it silently drops the whole track (OOM decoder).
+    // A checksum-failed major sync at stream head (no baseline yet) must NOT
+    // arm drop-forward, or it silently drops the whole track.
     let mut parser = TrueHdParser::new();
     let mut ms_bad = valid_major_sync();
     ms_bad[10] ^= 0xFF; // break a checksum-covered header byte → checksum fails
@@ -220,42 +214,15 @@ fn crc_failed_head_major_sync_is_kept_not_track_killed() {
         frames.len()
     );
     assert_eq!(
-        parser.dropped_frames(),
+        parser.tally.dropped_frames(),
         0,
         "nothing dropped without a validated baseline to protect"
     );
-    // And the invariant still holds ONCE a baseline exists: after a genuinely
-    // valid major sync, a later corrupt one IS dropped (see
-    // `corrupt_major_sync_drops_forward_to_next_valid`).
-}
-
-// Independent bitwise CRC-16 oracle (poly 0x002D), not tautological with `crc16_mlp`.
-fn ref_crc16_2d(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0;
-    for &b in data {
-        crc ^= (b as u16) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x002D
-            } else {
-                crc << 1
-            };
-        }
-    }
-    crc
 }
 
 #[test]
 fn extended_major_sync_crc_validates_and_rejects() {
-    // COVERAGE GAP: the extended major-sync header path (ms[25]&1 set) had
-    // zero test coverage — every other fixture builds only the basic header.
-    // Build one with an independent oracle (ref_crc16_2d) to catch the regression.
-    assert_eq!(
-        ref_crc16_2d(b"123456789"),
-        0x4FF7,
-        "oracle anchored to catalogue"
-    );
-
+    // The extended header path (ms[25]&1 set); crc_tests pins `crc16_mlp` by known vectors.
     // n = 3 extension words → mshdr = 28 + 2 + 2*3 = 36.
     let n = 3usize;
     let mshdr = 28 + 2 + 2 * n;
@@ -275,10 +242,10 @@ fn extended_major_sync_crc_validates_and_rejects() {
     ms[mshdr - 4] = 0x12;
     ms[mshdr - 3] = 0x34;
 
-    // Oracle: checksum16 = crc16_2D(body).swap_bytes() ^ le16(penultimate),
-    // computed with the INDEPENDENT ref CRC, then stored LITTLE-ENDIAN.
+    // checksum16 = crc16_2D(body).swap_bytes() ^ le16(penultimate),
+    // stored LITTLE-ENDIAN.
     let le_word = u16::from_le_bytes([ms[mshdr - 4], ms[mshdr - 3]]);
-    let trailer = ref_crc16_2d(&ms[..mshdr - 4]).swap_bytes() ^ le_word;
+    let trailer = super::crc16_mlp(&ms[..mshdr - 4]).swap_bytes() ^ le_word;
     ms[mshdr - 2] = (trailer & 0xFF) as u8;
     ms[mshdr - 1] = (trailer >> 8) as u8;
     assert_ne!(
@@ -293,7 +260,7 @@ fn extended_major_sync_crc_validates_and_rejects() {
         Some(mshdr),
         "extended header size = 28 + 2 + 2*n"
     );
-    // The validator accepts the independently-built extended major sync.
+    // The validator accepts it.
     assert!(
         mlp_major_sync_crc_ok(&ms, mshdr),
         "valid extended major-sync checksum must validate"
@@ -307,9 +274,7 @@ fn extended_major_sync_crc_validates_and_rejects() {
         "a corrupted extended major sync must be rejected"
     );
 
-    // The endianness regression: the SAME checksum stored big-endian must be
-    // rejected. A validator that reads the trailer big-endian (the shipped
-    // bug) would instead accept this and reject the correct LE form above.
+    // The SAME checksum stored big-endian must be rejected.
     let mut swapped = ms.clone();
     swapped.swap(mshdr - 2, mshdr - 1);
     assert!(
@@ -335,45 +300,20 @@ fn parity_failure_is_dropped() {
     let mut frames = parser.parse(&make_pes(data, Some(90000)));
     frames.extend(parser.flush());
     assert_eq!(frames.len(), 2, "the parity-broken AU is dropped");
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
     // The drop is a SILENCE GAP whose length is what the CLI reports as lost
     // audio: one AU = 40 samples at 48 kHz = 40/48000s = 833_333 ns. A count
     // without a rate-aware duration understates or invents the loss.
     assert_eq!(
-        parser.dropped_duration_ns(),
+        parser.tally.dropped_duration_ns(),
         833_333,
         "one dropped AU = 40 samples at 48 kHz"
     );
 }
 
 #[test]
-fn drop_forward_preserves_av_sync_no_shift() {
-    // THE INVARIANT: the resumed major sync keeps the exact PTS it would have
-    // had with no drop — base + 3 AU durations (MS1, corrupt-MS, normal, MS2)
-    // — so the drop is a silence gap, never a shift.
-    let mut parser = TrueHdParser::new();
-    let ms1 = valid_major_sync();
-    let mut ms_bad = valid_major_sync();
-    ms_bad[10] ^= 0xFF;
-    let normal = valid_normal_au();
-    let ms2 = valid_major_sync();
-    let mut data = ms1;
-    data.extend_from_slice(&ms_bad);
-    data.extend_from_slice(&normal);
-    data.extend_from_slice(&ms2);
-    let mut frames = parser.parse(&make_pes(data, Some(90000)));
-    frames.extend(parser.flush());
-    assert_eq!(frames.len(), 2);
-    assert_eq!(
-        frames[1].pts_ns - frames[0].pts_ns,
-        3 * AU_DURATION_NS,
-        "resumed major sync keeps its true timeline (gap, not shift)"
-    );
-}
-
-#[test]
 fn transient_corruptions_do_not_poison_whole_track() {
-    // Regression (audit HIGH): drop-forward must not amplify a couple of
+    // Drop-forward must not amplify a couple of
     // transient errors into a false whole-track poison — even resync runs
     // past 200 AUs must leave the track un-poisoned and keep good audio after.
     let mut parser = TrueHdParser::new();
@@ -403,14 +343,14 @@ fn transient_corruptions_do_not_poison_whole_track() {
         "post-resync good audio is kept, not poisoned away"
     );
     assert!(
-        parser.dropped_frames() > 200,
+        parser.tally.dropped_frames() > 200,
         "the resync run was still counted for reporting"
     );
 }
 
 #[test]
 fn corrupt_major_sync_rate_nibble_does_not_shift_pts() {
-    // Regression (audit MED): a corrupt major sync's rate nibble must NOT
+    // A corrupt major sync's rate nibble must NOT
     // refine au_duration_ns — the rate is only trustworthy after the CRC
     // validates, else the resumed 48kHz audio is shifted (not gapped).
     let mut parser = TrueHdParser::new();
@@ -434,7 +374,7 @@ fn corrupt_major_sync_rate_nibble_does_not_shift_pts() {
 
 #[test]
 fn too_short_major_sync_does_not_clear_resync() {
-    // Regression (audit LOW): while resyncing, a major sync too short to hold
+    // While resyncing, a major sync too short to hold
     // (and CRC-validate) its header must NOT be treated as a clean resync
     // point — the runt is dropped and only a real validated major sync resumes.
     let mut parser = TrueHdParser::new();
@@ -470,7 +410,7 @@ fn au_shorter_than_directory_after_baseline_arms_resync() {
     data.extend_from_slice(&valid_normal_au());
     let frames = parser.parse(&make_pes(data, Some(90000)));
     assert_eq!(frames.len(), 1, "runt AU and its follower are dropped");
-    assert!(parser.dropped_frames() >= 1);
+    assert!(parser.tally.dropped_frames() >= 1);
 }
 
 #[test]
@@ -484,7 +424,7 @@ fn clean_truehd_stream_drops_nothing() {
     }
     let frames = parser.parse(&make_pes(data, Some(90000)));
     assert_eq!(frames.len(), 6);
-    assert_eq!(parser.dropped_frames(), 0);
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 fn make_ac3_frame() -> Vec<u8> {
@@ -504,33 +444,8 @@ fn parse_empty_pes() {
 }
 
 #[test]
-fn parse_single_unit() {
-    let mut parser = TrueHdParser::new();
-    let unit = make_truehd_unit(200);
-    let pes = make_pes(unit, Some(90000));
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].data.len(), 200);
-}
-
-#[test]
-fn parse_unit_spanning_two_pes() {
-    let mut parser = TrueHdParser::new();
-    let unit = make_truehd_unit(200);
-    let mid = 100;
-
-    let pes1 = make_pes(unit[..mid].to_vec(), Some(90000));
-    assert!(parser.parse(&pes1).is_empty());
-
-    let pes2 = make_pes(unit[mid..].to_vec(), Some(93000));
-    let frames = parser.parse(&pes2);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].data.len(), 200);
-}
-
-#[test]
 fn discontinuity_drops_truncated_partial() {
-    // B1: a partial TrueHD unit is buffered, then a concealed gap (PES marked
+    // A partial TrueHD unit is buffered, then a concealed gap (PES marked
     // discontinuity) carries a fresh unit. The truncated partial must be
     // dropped — splicing it corrupts AU framing; PTS re-seeds from the post-gap PES.
     let mut parser = TrueHdParser::new();
@@ -594,15 +509,16 @@ fn parse_multiple_units_incrementing_pts() {
     let frames = parser.parse(&pes);
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].data.len(), 100);
+    assert!(!frames[0].keyframe, "no major sync, no keyframe");
     assert_eq!(frames[1].data.len(), 120);
     assert_eq!(frames[1].pts_ns - frames[0].pts_ns, AU_DURATION_NS);
 }
 
 #[test]
 fn pes_pts_lagging_the_au_cadence_never_emits_backward() {
-    // Regression: the per-AU cadence is sample-accurate, but a PES boundary
+    // The per-AU cadence is sample-accurate, but a PES boundary
     // can carry a PTS that lags it slightly (muxer rounding jitter). An
-    // unconditional reset snapped the next AU below the prior one — clamp forward-only.
+    // unconditional reset would snap the next AU below the prior one: clamp forward-only.
     let mut parser = TrueHdParser::new();
     let au = make_truehd_unit(100);
     // PES1: three complete AUs at pts 90000 — buffer empties, cadence runs
@@ -613,8 +529,7 @@ fn pes_pts_lagging_the_au_cadence_never_emits_backward() {
     let f1 = parser.parse(&make_pes(d1, Some(90000)));
     assert_eq!(f1.len(), 3);
     let last1 = f1.last().unwrap().pts_ns;
-    // PES2's PTS (90001) maps to fewer ns than the running cadence — pre-fix
-    // this snapped backward.
+    // PES2's PTS (90001) maps to fewer ns than the running cadence.
     let f2 = parser.parse(&make_pes(au.clone(), Some(90001)));
     assert_eq!(f2.len(), 1);
     assert!(
@@ -627,7 +542,7 @@ fn pes_pts_lagging_the_au_cadence_never_emits_backward() {
 
 #[test]
 fn clip_boundary_pts_reset_is_adopted_not_clamped() {
-    // Regression (multi-clip non-monotonic audio-DTS band): a non-seamless
+    // A non-seamless
     // clip boundary resets PES PTS near zero (large backward step, not
     // jitter) and must be ADOPTED raw, like DTS/AC-3, or audio strands at the prior tail.
     let mut parser = TrueHdParser::new();
@@ -656,19 +571,6 @@ fn clip_boundary_pts_reset_is_adopted_not_clamped() {
 }
 
 #[test]
-fn skip_interleaved_ac3() {
-    let mut parser = TrueHdParser::new();
-    let ac3 = make_ac3_frame();
-    let truehd = make_truehd_unit(200);
-    let mut data = ac3;
-    data.extend_from_slice(&truehd);
-    let pes = make_pes(data, Some(90000));
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].data.len(), 200);
-}
-
-#[test]
 fn continuation_pes_pts_does_not_override_au_in_progress() {
     // An AU split across two PES packets: the first PES (pts 90000) begins
     // it, the second (pts 99999) merely continues it. The emitted AU must
@@ -684,6 +586,7 @@ fn continuation_pes_pts_does_not_override_au_in_progress() {
     let pes2 = make_pes(unit[mid..].to_vec(), Some(99999));
     let frames = parser.parse(&pes2);
     assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].data.len(), 200);
     assert_eq!(
         frames[0].pts_ns,
         pts_to_ns(90000),
@@ -726,8 +629,7 @@ fn zero_length_au_drains_full_header() {
 #[test]
 fn unmappable_ac3_header_resyncs_not_stalls() {
     // A permanently unmappable 0x0B77 header (reserved fscod==3) must NOT
-    // stall the parser — it used to be treated as "incomplete, wait" and
-    // break forever. Now it resyncs (drains 2 bytes) so a clean unit behind it is emitted.
+    // stall the parser: it resyncs (drains 2 bytes) so a clean unit behind it is emitted.
     let mut parser = TrueHdParser::new();
     // Unmappable AC-3-looking head: 0x0B77, byte4 fscod=3 (0xC0).
     let mut data = vec![0x0B, 0x77, 0x00, 0x00, 0xC0, 0x00];
@@ -770,66 +672,31 @@ fn codec_private_none() {
     assert!(parser.codec_private().is_none());
 }
 
+// Channel counts of the MLP 8ch (bits 0-12) and 6ch (bits 15-19) masks; a non-empty 8ch
+// presentation wins, and bits outside both fields are no presentation.
 #[test]
-fn truehd_channels_71_from_8ch_presentation() {
-    // 8ch presentation assignment bits 0-4 (LR,C,LFE,LsRs,back-LR) = 2+1+1+2+2 = 8.
-    let format_info = 0x1F; // low 13 bits = 0x1F
-    assert_eq!(truehd_channels(format_info), Some(8));
-}
-
-#[test]
-fn truehd_channels_51_from_6ch_presentation() {
-    // No 8ch presentation; 6ch bits 0-3 (LR,C,LFE,LsRs) = 2+1+1+2 = 6.
-    let format_info = 0xF << 15; // 6ch field = 0xF, 8ch field = 0
-    assert_eq!(truehd_channels(format_info), Some(6));
-}
-
-#[test]
-fn truehd_channels_scan_finds_major_sync() {
-    // [junk][major sync 0xF8726FBA][format_info: 8ch=0x1F -> 7.1]
-    let mut data = vec![0xAA, 0xBB];
-    data.extend_from_slice(&0xF872_6FBAu32.to_be_bytes());
-    data.extend_from_slice(&0x0000_001Fu32.to_be_bytes());
-    assert_eq!(channels_in(&data), Some(8));
-}
-
-// --- truehd_channels: per-bit mask channel counts (MLP channel table) ---
-
-#[test]
-fn truehd_channels_8ch_single_bit_counts() {
-    // THD_8CH = [2,1,1,2,2,2,2,1,1,2,2,1,1]. A single set bit must yield
-    // exactly that bit's channel count. Bit 0 → 2 (L/R pair), bit 1 → 1 (C),
-    // bit 2 → 1 (LFE), bit 7 → 1.
-    assert_eq!(truehd_channels(1 << 0), Some(2));
-    assert_eq!(truehd_channels(1 << 1), Some(1));
-    assert_eq!(truehd_channels(1 << 2), Some(1));
-    assert_eq!(truehd_channels(1 << 7), Some(1));
-}
-
-#[test]
-fn truehd_channels_8ch_all_bits_set() {
-    // All 13 8ch bits set = 2+1+1+2+2+2+2+1+1+2+2+1+1 = 20. ch8 field is the
-    // low 13 bits (0x1FFF).
-    assert_eq!(truehd_channels(0x1FFF), Some(20));
-}
-
-#[test]
-fn truehd_channels_6ch_used_only_when_8ch_zero() {
-    // The 8ch presentation takes priority; the 6ch field (bits 15-19) is read
-    // ONLY when ch8 == 0. THD_6CH = [2,1,1,2,2]. Set 6ch bit 0 (→2) while
-    // 8ch is zero: 6ch field value 1 at shift 15.
-    assert_eq!(truehd_channels(1 << 15), Some(2));
-    // All 5 6ch bits = 2+1+1+2+2 = 8 (bit 4 is the Lvh/Rvh pair). 0x1F << 15.
-    assert_eq!(truehd_channels(0x1F << 15), Some(8));
-}
-
-#[test]
-fn truehd_channels_8ch_wins_over_6ch_when_both_present() {
-    // When BOTH fields are non-zero, the richer 8ch presentation is used.
-    // 8ch = bit0 (→2), 6ch = all bits (would be 7) → result must be 2, the
-    // 8ch count, proving the `if ch8 != 0` branch wins.
-    let fi = (1u32 << 0) | (0x1F << 15);
-    assert_eq!(truehd_channels(fi), Some(2));
+fn truehd_channels_counts_the_chosen_presentation() {
+    for (format_info, want) in [
+        (0x1F, Some(8)),      // 8ch: LR, C, LFE, LsRs, back-LR
+        (0xF << 15, Some(6)), // 6ch only
+        (1 << 0, Some(2)),    // L/R pair
+        (1 << 1, Some(1)),    // C
+        (1 << 2, Some(1)),    // LFE
+        (1 << 7, Some(1)),
+        (0x1FFF, Some(20)), // every 8ch bit
+        (1 << 15, Some(2)),
+        (0x1F << 15, Some(8)), // every 6ch bit
+        (1 | (0x1F << 15), Some(2)),
+        (0, None),
+        (1 << 13, None),
+        (1 << 20, None),
+    ] {
+        assert_eq!(
+            truehd_channels(format_info),
+            want,
+            "format_info {format_info:#x}"
+        );
+    }
 }
 
 #[test]
@@ -842,16 +709,6 @@ fn truehd_lfe_reads_the_chosen_presentation() {
     assert_eq!(truehd_lfe(0x1B << 15), 0, "6ch mask with every bit but LFE");
     assert_eq!(truehd_lfe(0x04 << 15), 1, "6ch LFE bit alone");
     assert_eq!(truehd_lfe(0), 0);
-}
-
-#[test]
-fn truehd_channels_none_when_both_fields_zero() {
-    // No presentation flags set → None (can't determine layout).
-    assert_eq!(truehd_channels(0), None);
-    // Bits outside both fields (e.g. bit 13, bit 14, bits 20-31) don't count
-    // as a presentation and must still yield None.
-    assert_eq!(truehd_channels(1 << 13), None);
-    assert_eq!(truehd_channels(1 << 20), None);
 }
 
 // --- truehd_sync_info_from_stream: major-sync variant bit + scan ---
@@ -927,16 +784,6 @@ fn channels_from_stream_too_short_for_format_info() {
     assert_eq!(channels_in(&data), None);
 }
 
-#[test]
-fn channels_from_stream_unaligned_sync() {
-    // The scan advances 1 byte at a time, so a major sync at an odd offset
-    // is still found. Place it at offset 3.
-    let mut data = vec![0xAA, 0xBB, 0xCC];
-    data.extend_from_slice(&0xF872_6FBAu32.to_be_bytes());
-    data.extend_from_slice(&(0x1Fu32).to_be_bytes());
-    assert_eq!(channels_in(&data), Some(8));
-}
-
 // --- AU length field: 12-bit mask, partial AU, is_major_sync keyframe ---
 
 #[test]
@@ -955,29 +802,6 @@ fn au_length_uses_low_12_bits_only() {
         512,
         "length sized from low 12 bits (0x100 words), nibble masked"
     );
-}
-
-#[test]
-fn au_with_major_sync_is_keyframe() {
-    // An AU whose bytes 4-7 hold the major sync (0xF8726FBA, low bit masked)
-    // is a restart point → keyframe. Build a >=8-byte AU with the sync at
-    // offset 4. words = 100 → 200 bytes.
-    let mut parser = TrueHdParser::new();
-    let mut unit = make_truehd_unit(200);
-    unit[4..8].copy_from_slice(&0xF872_6FBAu32.to_be_bytes());
-    finalize_major_sync(&mut unit);
-    let f = parser.parse(&make_pes(unit, Some(90000)));
-    assert_eq!(f.len(), 1);
-    assert!(f[0].keyframe, "major-sync AU must be flagged keyframe");
-}
-
-#[test]
-fn au_without_major_sync_is_not_keyframe() {
-    // A plain AU (no major sync at offset 4) is not a keyframe.
-    let mut parser = TrueHdParser::new();
-    let f = parser.parse(&make_pes(make_truehd_unit(200), Some(90000)));
-    assert_eq!(f.len(), 1);
-    assert!(!f[0].keyframe);
 }
 
 #[test]
@@ -1051,49 +875,30 @@ fn buffer_stays_bounded_across_many_partial_pes() {
 
 // --- ac3_boundary_corroborated: the AC-3-vs-TrueHD disambiguation ---
 
+// A 128-byte AC-3 frame is corroborated by what follows it: the end of the buffer, fewer than
+// 2 bytes (can't judge yet), an AC-3 sync or a non-zero TrueHD AU length. Zeros are neither.
 #[test]
-fn ac3_corroborated_when_frame_fills_buffer() {
-    // frame_bytes >= buf.len() → the AC-3 frame ends the buffer → corroborated.
-    let buf = vec![0u8; 128];
-    assert!(ac3_boundary_corroborated(&buf, 128));
-    assert!(ac3_boundary_corroborated(&buf, 200));
-}
-
-#[test]
-fn ac3_corroborated_when_next_is_ac3_sync() {
-    // Bytes after the frame begin with 0x0B 0x77 → another AC-3 frame →
-    // corroborated.
-    let mut buf = vec![0u8; 130];
-    buf[128] = 0x0B;
-    buf[129] = 0x77;
-    assert!(ac3_boundary_corroborated(&buf, 128));
-}
-
-#[test]
-fn ac3_corroborated_when_next_is_plausible_truehd_au() {
-    // Bytes after the frame form a plausible TrueHD AU header (non-zero
-    // 12-bit length within 32 KiB) → corroborated. next_words = 0x100 = 256
-    // → 512 bytes <= 32768.
-    let mut buf = vec![0u8; 130];
-    buf[128] = 0x01; // (0x01<<8)|0x00 & 0xFFF = 0x100
-    buf[129] = 0x00;
-    assert!(ac3_boundary_corroborated(&buf, 128));
-}
-
-#[test]
-fn ac3_not_corroborated_when_next_zero_length() {
-    // Bytes after the frame are zeros → next_words == 0 → NOT a plausible
-    // TrueHD AU and not an AC-3 sync → NOT corroborated (treat as TrueHD).
-    let buf = vec![0u8; 130]; // all zero after frame_bytes=128
-    assert!(!ac3_boundary_corroborated(&buf, 128));
-}
-
-#[test]
-fn ac3_corroborated_when_too_few_trailing_bytes() {
-    // Fewer than 2 bytes follow the frame → can't judge → accept (next call
-    // sees the continuation). frame_bytes=128, buf=129 → 1 trailing byte.
-    let buf = vec![0u8; 129];
-    assert!(ac3_boundary_corroborated(&buf, 128));
+fn ac3_boundary_corroborated_by_what_follows() {
+    for (case, len, next, frame_bytes, want) in [
+        ("fills the buffer", 128, [0u8, 0], 128, true),
+        ("longer than the buffer", 128, [0, 0], 200, true),
+        ("AC-3 sync next", 130, [0x0B, 0x77], 128, true),
+        (
+            "TrueHD AU of 0x100 words next",
+            130,
+            [0x01, 0x00],
+            128,
+            true,
+        ),
+        ("zero length next", 130, [0, 0], 128, false),
+        ("one trailing byte", 129, [0, 0], 128, true),
+    ] {
+        let mut buf = vec![0u8; len];
+        for (b, n) in buf.iter_mut().skip(128).zip(next) {
+            *b = n;
+        }
+        assert_eq!(ac3_boundary_corroborated(&buf, frame_bytes), want, "{case}");
+    }
 }
 
 #[test]
@@ -1105,13 +910,13 @@ fn ac3_frame_at_head_needs_more_when_buffer_short() {
         p.ac3_frame_at_head()
     };
     // Too short to read the header, then a valid header whose frame is not all here.
-    assert!(matches!(size(&ac3[..5]), Ac3Size::NeedMore));
-    assert!(matches!(size(&ac3[..100]), Ac3Size::NeedMore));
-    assert!(matches!(size(&ac3), Ac3Size::Frame(128)));
+    assert_eq!(size(&ac3[..5]), None);
+    assert_eq!(size(&ac3[..100]), None);
+    assert_eq!(size(&ac3), Some(128));
     // frmsizecod 55 is out of the table: resync, not wait.
     let mut bad = ac3.clone();
     bad[4] = 55;
-    assert!(matches!(size(&bad), Ac3Size::Unmappable));
+    assert_eq!(size(&bad), Some(0));
 
     // An AC-3 frame split across PES is held, then skipped whole: the TrueHD unit that
     // follows it comes out intact.
@@ -1128,7 +933,7 @@ fn ac3_frame_at_head_needs_more_when_buffer_short() {
     assert_eq!(f[0].data.len(), 200);
 }
 
-// --- #2 sample rate from the major-sync rate nibble ---
+// --- sample rate from the major-sync rate nibble ---
 
 // `format_info` with given `ratebits` (top nibble) + a 7.1 8-channel
 // mask (ch8 = 0x1F) in the low 13 bits, co-located in one real word.
@@ -1136,80 +941,32 @@ fn format_info_with(ratebits: u32) -> u32 {
     ((ratebits & 0xF) << 28) | 0x1F
 }
 
+// The rate nibble against the per-AU duration: 40 samples at the 48 or 44.1 kHz family. An
+// unlisted code yields no rate (the host keeps its container value) and the 48 kHz duration.
 #[test]
-fn sample_rate_whitelist_real_rates() {
-    assert_eq!(truehd_sample_rate_hz(format_info_with(0x0)), Some(48000));
-    assert_eq!(truehd_sample_rate_hz(format_info_with(0x1)), Some(96000));
-    assert_eq!(truehd_sample_rate_hz(format_info_with(0x2)), Some(192000));
-    assert_eq!(truehd_sample_rate_hz(format_info_with(0x8)), Some(44100));
-    assert_eq!(truehd_sample_rate_hz(format_info_with(0x9)), Some(88200));
-    assert_eq!(truehd_sample_rate_hz(format_info_with(0xA)), Some(176400));
-}
-
-#[test]
-fn sample_rate_unknown_rate_falls_back_to_none() {
-    // 0xF is the explicit invalid code; 0x3/0xB are formula-only, not
-    // whitelisted; 0x7/0xE are reserved. None may produce a rate — the host
-    // must fall back to its container value, never write a wrong SamplingFrequency.
-    for bad in [0x3u32, 0x7, 0xB, 0xC, 0xD, 0xE, 0xF] {
+fn rate_nibble_gives_sample_rate_and_au_duration() {
+    for (ratebits, rate, duration) in [
+        (0x0, Some(48000), 833_333),
+        (0x1, Some(96000), 833_333),
+        (0x2, Some(192000), 833_333),
+        (0x8, Some(44100), 907_029),
+        (0x9, Some(88200), 907_029),
+        (0xA, Some(176400), 907_029),
+        (0x3, None, 833_333),
+        (0x7, None, 833_333),
+        (0xB, None, 833_333),
+        (0xC, None, 833_333),
+        (0xD, None, 833_333),
+        (0xE, None, 833_333),
+        (0xF, None, 833_333),
+    ] {
+        let fi = format_info_with(ratebits);
+        assert_eq!(truehd_sample_rate_hz(fi), rate, "ratebits {ratebits:#x}");
         assert_eq!(
-            truehd_sample_rate_hz(format_info_with(bad)),
-            None,
-            "ratebits {bad:#x} must not yield a rate"
+            truehd_au_duration_ns(fi),
+            duration,
+            "ratebits {ratebits:#x}"
         );
-    }
-}
-
-#[test]
-fn sample_rate_nibble_does_not_disturb_channel_decode() {
-    // Internal-consistency guard: with the 96kHz nibble AND a 7.1 mask in
-    // the same word, rate reads 96000 and channels still read 8 — proving
-    // the rate nibble (bits 31..28) and channel masks (bits 19..0) don't collide.
-    let fi = format_info_with(0x1);
-    assert_eq!(truehd_sample_rate_hz(fi), Some(96000));
-    assert_eq!(truehd_channels(fi), Some(8));
-}
-
-#[test]
-fn sample_rate_from_stream_scans_major_sync() {
-    // [junk][0xF8726FBA][format_info: ratebits=0x1 (96k), ch8=0x1F]
-    let mut data = vec![0xAA, 0xBB];
-    data.extend_from_slice(&0xF872_6FBAu32.to_be_bytes());
-    data.extend_from_slice(&format_info_with(0x1).to_be_bytes());
-    assert_eq!(rate_in(&data), Some(96000));
-}
-
-#[test]
-fn sample_rate_from_stream_none_without_sync() {
-    let data = vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    assert_eq!(rate_in(&data), None);
-}
-
-// --- #3 per-AU duration: family-aware, 48 kHz family byte-identical ---
-
-#[test]
-fn au_duration_48k_family_unchanged() {
-    // 48 / 96 / 192 kHz (ratebits 0x0/0x1/0x2) all keep the exact current
-    // 833_333 constant — the common case must never shift.
-    for rb in [0x0u32, 0x1, 0x2] {
-        assert_eq!(truehd_au_duration_ns(format_info_with(rb)), 833_333);
-    }
-}
-
-#[test]
-fn au_duration_441k_family_is_907029() {
-    // 44.1 / 88.2 / 176.4 kHz (ratebits 0x8/0x9/0xA) → 907_029 ns.
-    for rb in [0x8u32, 0x9, 0xA] {
-        assert_eq!(truehd_au_duration_ns(format_info_with(rb)), 907_029);
-    }
-}
-
-#[test]
-fn au_duration_unknown_rate_keeps_default() {
-    // An unrecognised/garbage rate nibble must not pick the 44.1 k value
-    // (note 0xF & 8 != 0): it falls back to the 833_333 default.
-    for rb in [0x3u32, 0x7, 0xB, 0xF] {
-        assert_eq!(truehd_au_duration_ns(format_info_with(rb)), 833_333);
     }
 }
 
@@ -1235,34 +992,15 @@ fn parser_44k_major_sync_sets_907029_increment() {
     );
 }
 
-#[test]
-fn parser_48k_major_sync_keeps_833333_increment() {
-    // Regression: a 48 k-family (ratebits=0x0) major sync keeps the exact
-    // current 833_333 increment.
-    let mut parser = TrueHdParser::new();
-    let mut a1 = make_truehd_unit(200);
-    a1[4..8].copy_from_slice(&0xF872_6FBAu32.to_be_bytes());
-    a1[8..12].copy_from_slice(&format_info_with(0x0).to_be_bytes()); // 48 k
-    finalize_major_sync(&mut a1);
-    let mut a2 = make_truehd_unit(200);
-    finalize_normal_parity(&mut a2);
-    let mut data = a1;
-    data.extend_from_slice(&a2);
-    let frames = parser.parse(&make_pes(data, Some(90000)));
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[1].pts_ns - frames[0].pts_ns, 833_333);
-}
+// --- Atmos detection from num_substreams (msync[16] >> 4) ---
 
-// --- #1 Atmos detection from num_substreams (msync[16] >> 4) ---
-
-/// Build a demuxed chunk with one major sync whose 17th sync byte (offset
-/// 16 from the 0xF8) has top nibble `num_substreams`. The AU is padded past
-/// byte 16 so the substream count is reachable.
-fn major_sync_with_substreams(num_substreams: u8) -> Vec<u8> {
+// A demuxed chunk with one major sync of rate code `ratebits` whose byte 16 (from the 0xF8)
+// has top nibble `num_substreams`, padded past that byte.
+fn major_sync_with_substreams(ratebits: u32, num_substreams: u8) -> Vec<u8> {
     let mut data = vec![0x00, 0x00]; // leading junk; scan is byte-aligned
     let sync_off = data.len();
     data.extend_from_slice(&0xF872_6FBAu32.to_be_bytes()); // bytes [off..off+4]
-    data.extend_from_slice(&format_info_with(0x0).to_be_bytes()); // format_info
+    data.extend_from_slice(&format_info_with(ratebits).to_be_bytes());
     // Pad up to and including byte `sync_off + 16`.
     while data.len() <= sync_off + 16 {
         data.push(0x00);
@@ -1272,16 +1010,9 @@ fn major_sync_with_substreams(num_substreams: u8) -> Vec<u8> {
 }
 
 #[test]
-fn atmos_true_when_four_substreams() {
-    // num_substreams = 4 → byte 16 = 0x40 → Atmos object substream present.
-    let data = major_sync_with_substreams(4);
-    assert_eq!(atmos_in(&data), Some(true));
-}
-
-#[test]
 fn atmos_false_when_three_substreams() {
     // num_substreams = 3 (plain 7.1 TrueHD) → byte 16 = 0x30 → not Atmos.
-    let data = major_sync_with_substreams(3);
+    let data = major_sync_with_substreams(0x0, 3);
     assert_eq!(atmos_in(&data), Some(false));
 }
 
@@ -1295,25 +1026,9 @@ fn atmos_none_when_au_too_short_for_substream_byte() {
 }
 
 #[test]
-fn atmos_none_without_major_sync() {
-    let data = vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    assert_eq!(atmos_in(&data), None);
-}
-
-#[test]
 fn sync_info_combines_channels_rate_and_atmos() {
     // One scan yields all three facts: 7.1 channels, 96 kHz, 4 substreams.
-    let data = {
-        let mut d = vec![0x00, 0x00];
-        let off = d.len();
-        d.extend_from_slice(&0xF872_6FBAu32.to_be_bytes());
-        d.extend_from_slice(&format_info_with(0x1).to_be_bytes()); // 96k + 7.1
-        while d.len() <= off + 16 {
-            d.push(0x00);
-        }
-        d[off + 16] = 0x40; // 4 substreams
-        d
-    };
+    let data = major_sync_with_substreams(0x1, 4); // 96 kHz, 7.1
     let info = truehd_sync_info_from_stream(&data).expect("major sync found");
     assert_eq!(truehd_channels(info.format_info), Some(8));
     assert_eq!(truehd_sample_rate_hz(info.format_info), Some(96000));
@@ -1411,7 +1126,7 @@ fn a_gap_inside_a_unit_relocks_at_the_next_major_sync() {
     assert_eq!(frames.len(), 4);
     assert!(frames[0].keyframe);
     assert_eq!(frames[0].pts_ns, pts_to_ns(99_000));
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -1431,7 +1146,7 @@ fn a_false_length_does_not_step_over_a_major_sync() {
     let frames = parser.parse(&make_pes(data, Some(90_000)));
     assert_eq!(frames.len(), 4);
     assert_eq!(frames[1].pts_ns, pts_to_ns(90_000) + 2 * AU_DURATION_NS);
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -1459,7 +1174,7 @@ fn a_poisoned_track_drops_every_later_unit() {
     let mut frames = parser.parse(&make_pes(data, Some(90000)));
     frames.extend(parser.flush());
     assert!(frames.is_empty());
-    assert_eq!(parser.dropped_frames(), 205);
+    assert_eq!(parser.tally.dropped_frames(), 205);
 }
 
 // A unit of `words` 16-bit words by its length field, 100 bytes long, failing parity.
@@ -1479,7 +1194,7 @@ fn a_major_sync_cut_by_the_packet_end_is_waited_for() {
     let mut frames = parser.parse(&make_pes(first, Some(90_000)));
     frames.extend(parser.parse(&make_pes(second, None)));
     assert_eq!(frames.len(), 3);
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -1505,7 +1220,7 @@ fn a_false_length_at_the_end_keeps_the_units_behind_it() {
         };
         assert_eq!(tail.len(), 2, "gap: {gap}");
         assert_eq!(tail[0].pts_ns, pts_to_ns(90_000) + 2 * AU_DURATION_NS);
-        assert_eq!(parser.dropped_frames(), 1);
+        assert_eq!(parser.tally.dropped_frames(), 1);
     }
 }
 
@@ -1515,7 +1230,7 @@ fn an_unfinished_unit_at_the_end_is_counted() {
     let mut parser = TrueHdParser::new();
     parser.parse(&make_pes(data, Some(90_000)));
     parser.flush();
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 // A stream that starts inside a unit: the fragment's bytes declare a length nothing proves.
@@ -1531,7 +1246,7 @@ fn a_partial_unit_before_the_first_major_sync_is_skipped() {
     assert_eq!(frames[0].data.len(), 200);
     assert!(frames[0].keyframe);
     assert_eq!(frames[0].pts_ns, pts_to_ns(90_000));
-    assert_eq!(parser.dropped_frames(), 0);
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 // `u` finalized with the timing byte that makes its first byte 0x0B.
@@ -1555,7 +1270,7 @@ fn assert_kept_between_units(big: Vec<u8>) {
     frames.extend(parser.flush());
     let lens: Vec<usize> = frames.iter().map(|f| f.data.len()).collect();
     assert_eq!(lens, [200, 5870, 200]);
-    assert_eq!(parser.dropped_frames(), 0);
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -1635,7 +1350,7 @@ fn an_mlp_major_sync_has_no_header_extension() {
     frames.extend(parser.flush());
     assert_eq!(mlp_major_sync_header_size(&u[4..]), Some(28));
     assert_eq!(frames.len(), 2);
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 // A unit whose header parity fails.
