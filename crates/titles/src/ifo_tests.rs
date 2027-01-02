@@ -1,4 +1,6 @@
 use super::*;
+use udf::Fault;
+use udf::fixture::FaultyDisc;
 
 /// Build a synthetic TT_SRPT at offset 0: a declared `u16` title count
 /// followed by `entries` 12-byte records of
@@ -463,7 +465,7 @@ fn every_audio_coding_mode_maps_to_an_audio_codec() {
         assert_eq!(attr.codec, want, "coding_mode {mode} must map to {want:?}");
         assert_eq!(
             attr.codec.kind(),
-            crate::disc::CodecKind::Audio,
+            crate::CodecKind::Audio,
             "coding_mode {mode} produced {:?}, whose kind is not Audio",
             attr.codec
         );
@@ -725,7 +727,7 @@ fn pgc_palette_chroma_order_is_cr_then_cb_matching_the_consumer() {
     );
     // Consumer lockstep, checked against colour meaning rather than itself:
     // a CLUT entry with high Cr (byte 2) and neutral Cb must render red.
-    let red = crate::mux::codec::dvdsub::ycbcr_to_rgb(&[0x00, 0x80, 0xF0, 0x80]);
+    let red = crate::dvd_streams::ycbcr_to_rgb(&[0x00, 0x80, 0xF0, 0x80]);
     assert!(
         red[0] > 0xE0 && red[2] < 0x90,
         "byte 2 must be read as Cr: {red:?}"
@@ -1612,7 +1614,7 @@ fn tt_srpt_chapter_count_read_from_entry_offset_2() {
 /// Build a VMG with a TT_SRPT at `tt_srpt_sector` declaring `entries`
 /// of `(num_chapters, vts_number, vts_title_num)`.
 fn vmg_with_tt_srpt(tt_srpt_sector: u32, entries: &[(u16, u8, u8)]) -> Vec<u8> {
-    let off = tt_srpt_sector as usize * crate::consts::SECTOR_BYTES;
+    let off = tt_srpt_sector as usize * udf::SECTOR_BYTES;
     let mut v = vec![0u8; off + 8 + entries.len() * 12 + 16];
     v[0..12].copy_from_slice(b"DVDVIDEO-VMG");
     v[0xC4..0xC8].copy_from_slice(&tt_srpt_sector.to_be_bytes());
@@ -1790,7 +1792,7 @@ fn txtdt_bad_offsets_and_lengths_are_bounded() {
 fn tt_srpt_groups_titles_by_their_title_set() {
     // Three titles: two in VTS 1, one in VTS 2 — the ordinary shape.
     let vmg = vmg_with_tt_srpt(1, &[(12, 1, 1), (5, 1, 2), (20, 2, 1)]);
-    let map = parse_tt_srpt(&vmg, crate::consts::SECTOR_BYTES)
+    let map = parse_tt_srpt(&vmg, udf::SECTOR_BYTES)
         .expect("parse")
         .titles;
     assert_eq!(map.len(), 2, "two title sets");
@@ -1807,7 +1809,7 @@ fn tt_srpt_groups_titles_by_their_title_set() {
 fn parse_tt_srpt_reads_at_the_byte_offset_it_is_given() {
     for sector in [1u32, 2, 5] {
         let vmg = vmg_with_tt_srpt(sector, &[(3, 1, 1)]);
-        let at_sector = parse_tt_srpt(&vmg, sector as usize * crate::consts::SECTOR_BYTES)
+        let at_sector = parse_tt_srpt(&vmg, sector as usize * udf::SECTOR_BYTES)
             .expect("reading at the sector offset works")
             .titles;
         assert_eq!(at_sector[&1], vec![(3, 1)], "sector {sector}");
@@ -1829,7 +1831,7 @@ fn parse_tt_srpt_reads_at_the_byte_offset_it_is_given() {
 #[test]
 fn tt_srpt_skips_entries_with_no_title_set() {
     let vmg = vmg_with_tt_srpt(1, &[(9, 0, 1), (4, 3, 1)]);
-    let map = parse_tt_srpt(&vmg, crate::consts::SECTOR_BYTES)
+    let map = parse_tt_srpt(&vmg, udf::SECTOR_BYTES)
         .expect("parse")
         .titles;
     assert_eq!(map.len(), 1, "the vts=0 entry is dropped");
@@ -1841,7 +1843,7 @@ fn tt_srpt_skips_entries_with_no_title_set() {
 #[test]
 fn tt_srpt_collapses_a_duplicate_title() {
     let vmg = vmg_with_tt_srpt(1, &[(7, 2, 1), (7, 2, 1), (8, 2, 2)]);
-    let map = parse_tt_srpt(&vmg, crate::consts::SECTOR_BYTES)
+    let map = parse_tt_srpt(&vmg, udf::SECTOR_BYTES)
         .expect("parse")
         .titles;
     assert_eq!(
@@ -1856,8 +1858,8 @@ fn tt_srpt_collapses_a_duplicate_title() {
 #[test]
 fn tt_srpt_truncated_keeps_the_entries_it_can_read() {
     let mut vmg = vmg_with_tt_srpt(1, &[(1, 1, 1), (2, 2, 1), (3, 3, 1)]);
-    vmg.truncate(crate::consts::SECTOR_BYTES + 8 + 12 + 6); // 1 whole entry + a fragment
-    let map = parse_tt_srpt(&vmg, crate::consts::SECTOR_BYTES)
+    vmg.truncate(udf::SECTOR_BYTES + 8 + 12 + 6); // 1 whole entry + a fragment
+    let map = parse_tt_srpt(&vmg, udf::SECTOR_BYTES)
         .expect("parse")
         .titles;
     assert_eq!(map.len(), 1, "the complete entry survives");
@@ -1877,7 +1879,7 @@ fn tt_srpt_clamps_an_absurd_declared_title_count() {
         .map(|i| (1u16, 1u8, (i % 250 + 1) as u8))
         .collect();
     let mut vmg = vmg_with_tt_srpt(1, &entries);
-    let off = crate::consts::SECTOR_BYTES;
+    let off = udf::SECTOR_BYTES;
     vmg[off..off + 2].copy_from_slice(&u16::MAX.to_be_bytes());
 
     let map = parse_tt_srpt(&vmg, off).expect("parse").titles;
@@ -1895,7 +1897,7 @@ fn tt_srpt_clamps_an_absurd_declared_title_count() {
 #[test]
 fn tt_srpt_skips_title_number_zero() {
     let vmg = vmg_with_tt_srpt(1, &[(9, 1, 0), (4, 1, 1)]);
-    let map = parse_tt_srpt(&vmg, crate::consts::SECTOR_BYTES)
+    let map = parse_tt_srpt(&vmg, udf::SECTOR_BYTES)
         .expect("parse")
         .titles;
     assert_eq!(map[&1], vec![(4, 1)], "the title-number-0 entry is dropped");
@@ -2076,7 +2078,7 @@ fn pgc_chapter_times_unknown_and_mixed_rates() {
 
 // ── VMG / VTS through a real UDF image ───────────────────────────────
 
-use crate::udf::fixture::{MemDisc, dir, file_with, mount};
+use udf::fixture::{MemDisc, dir, file_with, mount};
 
 // A VTS_XX_0.IFO: header at sector 0, PGCIT at sector 2, optional PTT_SRPT at sector 3.
 fn build_vts_ifo(audio: u16, subs: u16, pgcs: &[Vec<u8>], ptt: Option<&[u16]>) -> Vec<u8> {
@@ -2182,22 +2184,14 @@ fn parse_vts_prefers_a_bup_that_keeps_more_titles() {
 /// A stop during the BUP attempt is a stop, not a reason to report the IFO's error.
 #[test]
 fn parse_vts_propagates_a_halt_during_the_bup_attempt() {
-    struct HaltAt(MemDisc, u32);
-    impl SectorSource for HaltAt {
-        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
-            if lba == self.1 {
-                return Err(Error::Halted);
-            }
-            self.0.read_sectors(lba, n, buf, r)
-        }
-    }
     let (bad, good) = bup_fixture();
     let (mut disc, udf) = video_ts_disc(vec![("VTS_01_0.IFO", bad), ("VTS_01_0.BUP", good)]);
     let bup_lba = udf
         .file_start_lba(&mut disc, "/VIDEO_TS/VTS_01_0.BUP")
         .unwrap();
-    let r = parse_vts(&mut HaltAt(disc, bup_lba), &udf, 1, &[(1, 1)]);
-    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
+    let mut stopped = FaultyDisc::new(disc, &[bup_lba], Fault::Ended, 0);
+    let r = parse_vts(&mut stopped, &udf, 1, &[(1, 1)]);
+    assert!(matches!(r, Err(Error::Udf(udf::Error::Read(_)))), "{r:?}");
 }
 
 #[test]
@@ -2213,7 +2207,7 @@ fn parse_vts_rejects_bad_magic_and_short_files() {
     ]);
     for n in [1u8, 2] {
         let r = parse_vts(&mut disc, &udf, n, &[(5, 1)]);
-        assert!(matches!(r, Err(Error::IfoParse)), "vts {n}: {r:?}");
+        assert!(matches!(r, Err(Error::Ifo)), "vts {n}: {r:?}");
     }
 }
 
@@ -2254,7 +2248,7 @@ fn parse_vmg_with_reads_sector_pointer_and_skips_failed_title_sets() {
         ("huge", huge),
     ] {
         let r = parse_vmg_with(&mut disc, &udf, Some(&v));
-        assert!(matches!(r, Err(Error::IfoParse)), "{name}: {r:?}");
+        assert!(matches!(r, Err(Error::Ifo)), "{name}: {r:?}");
     }
 }
 
@@ -2277,22 +2271,22 @@ struct HaltingDisc {
     inner: MemDisc,
     halted: bool,
 }
-impl SectorSource for HaltingDisc {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
+impl SectorRead for HaltingDisc {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> std::io::Result<usize> {
         if self.halted {
-            return Err(Error::Halted);
+            return Err(std::io::Error::other("stopped"));
         }
-        self.inner.read_sectors(lba, count, buf, recovery)
+        self.inner.read_sectors(lba, buf, retry)
+    }
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity_sectors()
+    }
+    fn fault(&self, _: &std::io::Error) -> Fault {
+        Fault::Ended
     }
 }
 
-/// A halted drive is not a placeholder title set: Halted propagates instead of
+/// A halted drive is not a placeholder title set: its error propagates instead of
 /// silently truncating the scan.
 #[test]
 fn parse_vmg_with_propagates_halted() {
@@ -2304,7 +2298,10 @@ fn parse_vmg_with_propagates_halted() {
     };
     let vmg = vmg_at_sector(1, &[(5, 1, 1)]);
     let r = parse_vmg_with(&mut reader, &udf, Some(&vmg));
-    assert!(matches!(r, Err(Error::Halted)), "got {r:?}");
+    assert!(
+        matches!(r, Err(Error::Udf(udf::Error::Read(_)))),
+        "got {r:?}"
+    );
 }
 
 /// Round-3 tests LOW: a command table or cell command the IFO does not hold is never
@@ -2771,13 +2768,12 @@ fn command_table_must_fit_the_data() {
 /// scan's reads tell a dead bus from a sector that hangs the drive before this sees either.)
 #[test]
 fn parse_vts_returns_the_bus_error_when_the_bup_could_hold_more_titles() {
-    use crate::udf::fixture::{BUS_FAULTS, FaultyDisc, bad_sector};
     let (_, good) = bup_fixture();
     let mut damaged = good.clone();
     // Second PGC entry's offset: point it past the end of the table.
     damaged[2 * 2048 + 8 + 8 + 4..2 * 2048 + 8 + 8 + 8]
         .copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
-    let parse = |fault: fn() -> Error| {
+    let parse = |fault: Fault| {
         let (mut disc, udf) = video_ts_disc(vec![
             ("VTS_01_0.IFO", damaged.clone()),
             ("VTS_01_0.BUP", good.clone()),
@@ -2788,11 +2784,9 @@ fn parse_vts_returns_the_bus_error_when_the_bup_could_hold_more_titles() {
         let mut src = FaultyDisc::new(disc, &[bup_lba], fault, 0);
         parse_vts(&mut src, &udf, 1, &[(1, 1), (1, 2)]).map(|ts| ts.titles.len())
     };
-    for fault in BUS_FAULTS {
-        let r = parse(fault);
-        assert!(matches!(&r, Err(e) if e.code() == fault().code()), "{r:?}");
-    }
-    assert_eq!(parse(bad_sector).ok(), Some(1));
+    let r = parse(Fault::Ended);
+    assert!(matches!(r, Err(Error::Udf(udf::Error::Read(_)))), "{r:?}");
+    assert_eq!(parse(Fault::Sector).ok(), Some(1));
 }
 
 // An angle block's other pieces are the same play time, not more sectors to reach.
@@ -2974,7 +2968,7 @@ fn tt_srpt_reports_the_entries_it_drops() {
         let (_, events) = crate::testlog::capture(|| parse_tt_srpt(&data, 0).unwrap());
         events
             .into_iter()
-            .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::scan")
+            .filter(|e| e.level == tracing::Level::WARN && e.target == "titles")
             .collect::<Vec<_>>()
     };
     let lost = warns(&[(1, 1, 1), (1, 0, 2), (1, 1, 0)]);
@@ -3228,14 +3222,13 @@ fn title_reach_through_an_inverted_cell_is_unknown() {
 // The IFO's own fault is named when the BUP takes over.
 #[test]
 fn using_the_bup_says_why() {
-    use crate::udf::fixture::{FaultyDisc, bad_sector};
     let (_, good) = bup_fixture();
     let (mut disc, udf) =
         video_ts_disc(vec![("VTS_01_0.IFO", good.clone()), ("VTS_01_0.BUP", good)]);
     let ifo_lba = udf
         .file_start_lba(&mut disc, "/VIDEO_TS/VTS_01_0.IFO")
         .unwrap();
-    let mut src = FaultyDisc::new(disc, &[ifo_lba], bad_sector, 0);
+    let mut src = FaultyDisc::new(disc, &[ifo_lba], Fault::Sector, 0);
     let (ts, events) = crate::testlog::capture(|| {
         parse_vts(&mut src, &udf, 1, &[(1, 1), (1, 2)]).expect("BUP used")
     });
@@ -3244,9 +3237,8 @@ fn using_the_bup_says_why() {
         .iter()
         .find(|e| e.message().contains("using BUP"))
         .expect("said");
-    let code = bad_sector().code().to_string();
     assert!(
-        used.field("code").is_some_and(|c| c.contains(&code)),
+        used.field("error").is_some_and(|e| e.contains("Sector")),
         "{used:?}"
     );
 }
@@ -3254,7 +3246,6 @@ fn using_the_bup_says_why() {
 // A BUP that cannot stand in for a damaged IFO is said, with its own fault.
 #[test]
 fn a_bup_that_cannot_be_used_is_said() {
-    use crate::udf::fixture::{FaultyDisc, bad_sector};
     let (_, good) = bup_fixture();
     let mut damaged = good.clone();
     // Second PGC entry's offset: point it past the end of the table.
@@ -3264,16 +3255,15 @@ fn a_bup_that_cannot_be_used_is_said() {
     let bup_lba = udf
         .file_start_lba(&mut disc, "/VIDEO_TS/VTS_01_0.BUP")
         .unwrap();
-    let mut src = FaultyDisc::new(disc, &[bup_lba], bad_sector, 0);
+    let mut src = FaultyDisc::new(disc, &[bup_lba], Fault::Sector, 0);
     let (ts, events) = crate::testlog::capture(|| {
         parse_vts(&mut src, &udf, 1, &[(1, 1), (1, 2)]).expect("the IFO's titles")
     });
     assert_eq!(ts.titles.len(), 1);
-    let code = bad_sector().code().to_string();
     let said = events
         .iter()
         .filter(|e| e.message().contains("its BUP cannot be used"))
-        .filter(|e| e.field("code").is_some_and(|c| c.contains(&code)))
+        .filter(|e| e.field("error").is_some_and(|e| e.contains("Sector")))
         .count();
     assert_eq!(said, 1, "{events:?}");
 }

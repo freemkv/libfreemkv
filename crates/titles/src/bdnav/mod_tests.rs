@@ -1,6 +1,6 @@
 use super::mobj::tests::{build as build_mobj, cmd};
 use super::*;
-use crate::udf::fixture::{MemDisc, dir, file_with, mount, volume};
+use udf::fixture::{MemDisc, dir, file_with, mount, volume};
 
 // Encode one 12-byte `index.bdmv` playback object: `object_type` in the top
 // two bits of byte 0 (1 = HDMV, `id_ref` big-endian @6; 2 = BD-J). Mirrors
@@ -104,7 +104,7 @@ fn nav_disc(index_bytes: Vec<u8>, mobj_bytes: Vec<u8>) -> MemDisc {
 fn the_warning(events: &[crate::testlog::CapturedEvent]) -> &crate::testlog::CapturedEvent {
     let warns: Vec<_> = events
         .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::scan")
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "titles")
         .collect();
     assert_eq!(warns.len(), 1, "{events:?}");
     assert_eq!(warns[0].field("path"), Some("/BDMV/index.bdmv"));
@@ -113,22 +113,23 @@ fn the_warning(events: &[crate::testlog::CapturedEvent]) -> &crate::testlog::Cap
 
 #[test]
 fn a_lost_navigation_file_is_logged() {
-    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    use udf::Fault;
+    use udf::fixture::FaultyDisc;
     let mobj_bytes = build_mobj(&[&[cmd((1 << 5) | 2, 0x80, 0, 0, 11, 0)]]);
 
     // It does not parse.
     let mut disc = nav_disc(b"INDX".to_vec(), mobj_bytes.clone());
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
     let (got, events) = crate::testlog::capture(|| resolve_feature(&mut disc, &udf, |id| id == 11));
     assert_eq!(got, None);
     the_warning(&events);
 
     // It cannot be read.
     let mut disc = nav_disc(build_index(hdmv_obj(0)), mobj_bytes);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
     let lba = udf.file_start_lba(&mut disc, "/BDMV/index.bdmv").unwrap();
-    let mut disc = FaultyDisc::new(disc, &[lba], bad_sector, 0);
+    let mut disc = FaultyDisc::new(disc, &[lba], Fault::Sector, 0);
     let (got, events) = crate::testlog::capture(|| resolve_feature(&mut disc, &udf, |id| id == 11));
     assert_eq!(got, None);
-    assert!(the_warning(&events).field("code").is_some());
+    assert!(the_warning(&events).field("error").is_some());
 }

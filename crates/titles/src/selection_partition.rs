@@ -6,7 +6,7 @@
 //! title Unknown. This proves an authored program partition, NOT TV semantics;
 //! Unknown is a review hold for Episodes, never a fallback.
 
-use super::{ContentSegment, DiscTitle, EpisodeEvidence};
+use crate::{ContentSegment, DiscTitle, EpisodeEvidence};
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -58,7 +58,7 @@ impl<'a, T: Eq + Hash> Prefixes<'a, T> {
 /// The most a title can play, for the rules that no undescribed title outlasts the
 /// play-all or reads its sectors.
 #[derive(Clone, Debug)]
-pub(super) enum Reach {
+pub enum Reach {
     /// At most this long and this many sectors, reading its extents and `beyond`
     /// (half-open sector ranges).
     AtMost {
@@ -77,7 +77,7 @@ pub(super) enum Reach {
 /// `reach[i]` bounds title `i`; a title past its end plays its duration and extents.
 /// `end_slack` is how far apart (in segment units) two out-points of one piece may be and
 /// still be the same piece; 0 compares exactly.
-pub(super) fn annotate(
+pub fn annotate(
     titles: &mut [DiscTitle],
     producer: &str,
     complete: bool,
@@ -89,7 +89,7 @@ pub(super) fn annotate(
         .flatten()
     else {
         tracing::debug!(
-            target: "freemkv::scan",
+            target: "titles",
             producer,
             complete,
             "no unique play-all partition; episode selection needs review"
@@ -162,6 +162,19 @@ fn slack_ends<'a>(
 }
 
 // Lowest wrapper title id and per-title member ordinal.
+// Sorted, and joined where they overlap or touch.
+fn joined_ranges(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    v.sort_unstable();
+    v.dedup_by(|next, held| {
+        let joined = next.0 <= held.1;
+        if joined {
+            held.1 = held.1.max(next.1);
+        }
+        joined
+    });
+    v
+}
+
 fn partition(
     titles: &[DiscTitle],
     reach: &[Reach],
@@ -247,7 +260,7 @@ fn partition(
             read.extend(sector_ranges(title));
         }
     }
-    let merged = crate::keys::evidence::joined_ranges(read, true);
+    let merged = joined_ranges(read);
     let blocked = (titles.iter().enumerate())
         .zip(&group_of)
         .filter(|(_, group)| group.is_none())

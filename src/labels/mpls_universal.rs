@@ -51,7 +51,7 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
         let Some(data) = budget.read(reader, udf, entry) else {
             break;
         };
-        let Ok(playlist) = data.and_then(|d| crate::mpls::parse(&d)) else {
+        let Ok(playlist) = data.and_then(|d| Ok(crate::mpls::parse(&d)?)) else {
             continue;
         };
         add_playlist_labels(&playlist, &mut labels, &mut seen);
@@ -257,7 +257,7 @@ pub(super) fn playlist_slots(
     }
     let parsed = budget
         .read(reader, udf, entry)?
-        .and_then(|data| crate::mpls::parse(&data));
+        .and_then(|data| Ok(crate::mpls::parse(&data)?));
     match parsed {
         Ok(p) => Some(slots_of(StreamClips::of(&p).as_ref(), &p.streams)),
         Err(e) => {

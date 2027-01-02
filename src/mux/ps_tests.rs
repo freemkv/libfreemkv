@@ -965,21 +965,6 @@ fn private_stream_1_short_payload_does_not_underflow_skip() {
 // ── dvd_audio_pid / dvd_subtitle_pid range boundaries ─────────────────
 
 #[test]
-fn dvd_audio_pid_range_boundaries() {
-    // AC3/DTS audio sub-ids 0x80..=0x8F and LPCM 0xA0..=0xA7 map to
-    // 0xBD00|sub. Just-outside values must return None.
-    assert_eq!(dvd_audio_pid(0x80), Some(0xBD80));
-    assert_eq!(dvd_audio_pid(0x8F), Some(0xBD8F));
-    assert_eq!(dvd_audio_pid(0xA0), Some(0xBDA0));
-    assert_eq!(dvd_audio_pid(0xA7), Some(0xBDA7));
-    // Boundaries just outside the ranges.
-    assert_eq!(dvd_audio_pid(0x7F), None);
-    assert_eq!(dvd_audio_pid(0x90), None);
-    assert_eq!(dvd_audio_pid(0x9F), None);
-    assert_eq!(dvd_audio_pid(0xA8), None);
-}
-
-#[test]
 fn hddvd_ddplus_substream_maps_to_bd_pid() {
     // HD-DVD Dolby Digital Plus sub-ids 0xC0..=0xC7 map to 0xBD00|sub,
     // distinct per track and disjoint from the DVD audio space. A DVD never
@@ -1034,15 +1019,6 @@ fn hddvd_ddplus_pes_strips_4byte_subheader_to_syncword() {
         vec![0x0B, 0x77, 0xDE, 0xAD],
         "4-byte DD+ sub-header stripped; es_data starts at the syncword"
     );
-}
-
-#[test]
-fn dvd_subtitle_pid_range_boundaries() {
-    // VobSub subtitle sub-ids 0x20..=0x3F map to the identity PID.
-    assert_eq!(dvd_subtitle_pid(0x20), Some(0x20));
-    assert_eq!(dvd_subtitle_pid(0x3F), Some(0x3F));
-    assert_eq!(dvd_subtitle_pid(0x1F), None);
-    assert_eq!(dvd_subtitle_pid(0x40), None);
 }
 
 #[test]

@@ -11,13 +11,13 @@
 
 use super::vmcmd::{self, Compare, Instr};
 use crate::bytes::{be16_at, be32_at};
-use crate::consts::SECTOR_BYTES;
 use crate::ifo::{
     MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, TT_SRPT_ENTRY_LEN, TT_SRPT_HEADER_LEN, TT_SRPT_VTS_TTN,
     TT_SRPT_VTSN, VMG_MAGIC, VMG_MIN_LEN, VMG_TT_SRPT_PTR,
 };
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
+use udf::SECTOR_BYTES;
+use udf::SectorRead;
+use udf::UdfFs;
 
 // ── VMGI management-table byte offsets into VIDEO_TS.IFO (DVD-Video spec) ─────
 // The VMGI_MAT header carries these fixed offsets: per-disc values live at
@@ -400,7 +400,7 @@ pub fn resolve_from_vmg(vmg: &[u8]) -> Option<ResolvedTitle> {
 /// IFO cannot be read or the navigation does not deterministically reach a
 /// title.
 pub fn resolve_main_title(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     vmg_bytes: Option<&[u8]>,
 ) -> Option<ResolvedTitle> {
@@ -415,7 +415,7 @@ pub fn resolve_main_title(
     };
     let resolved = resolve_from_vmg(vmg)?;
     tracing::debug!(
-        target: "freemkv::dvdnav",
+        target: "titles",
         title = resolved.title,
         vtsn = resolved.vtsn,
         vts_ttn = resolved.vts_ttn,

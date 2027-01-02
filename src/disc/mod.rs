@@ -20,7 +20,6 @@ pub use batch::detect_max_batch_sectors;
 #[cfg(test)]
 use batch::{MAX_BATCH_SECTORS, sysfs_batch_probe_supported};
 mod bluray;
-pub(crate) use bluray::MPLS_TICKS_PER_SEC;
 mod dvd;
 pub(crate) use dvd::{is_nav_pack, nav_pack_lbn};
 pub(crate) mod dvd_audio_probe;
@@ -60,30 +59,12 @@ mod read_ahead;
 use read_ahead::{FileReadAhead, is_plain_file_name};
 mod scan_reads;
 pub(crate) use scan_reads::ScanReads;
-mod selection;
-mod selection_partition;
-pub(crate) use selection::DeclaredTrack;
-pub use selection::{ContentSegment, EpisodeEvidence, TitleSelectionEvidence};
 mod stream_scan;
 #[cfg(test)]
 use stream_scan::{
     FE_REREAD_PAUSE, FE_REREADS_PER_FILE, FE_REREADS_PER_SCAN, StreamScan, merged_extents,
 };
 use stream_scan::{FeRereads, bus_map};
-mod streams;
-pub use streams::{
-    AudioChannels, AudioStream, Codec, CodecKind, ColorSpace, FrameRate, HdrFormat,
-    MP2_EXTENSION_LABEL, MVC_DEPENDENT_LABEL, MeasuredCicp, Resolution, SampleRate, Stream,
-    SubtitleStream, VideoStream,
-};
-mod text_ids;
-pub(crate) use text_ids::xml_text;
-pub use text_ids::{ClipId, Lang};
-mod title;
-#[cfg(test)]
-use title::chapter_name;
-pub(crate) use title::numbered_chapters;
-pub use title::{Chapter, Clip, DiscTitle, Extent};
 mod truehd;
 pub(crate) use truehd::correct_truehd_stream;
 #[cfg(test)]
@@ -94,6 +75,18 @@ use crate::drive::Drive;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 use crate::udf;
+
+#[cfg(test)]
+use titles::chapter_name;
+pub(crate) use titles::mpls::MPLS_TICKS_PER_SEC;
+use titles::selection_partition;
+pub use titles::{
+    AudioChannels, AudioStream, BdRegion, Chapter, Clip, ClipId, Codec, CodecKind, ColorSpace,
+    ContentFormat, ContentSegment, DiscRegion, DiscTitle, EpisodeEvidence, Extent, FrameRate,
+    HdrFormat, Lang, MP2_EXTENSION_LABEL, MVC_DEPENDENT_LABEL, MeasuredCicp, Resolution,
+    SampleRate, Stream, SubtitleStream, TitleSelectionEvidence, VideoStream,
+};
+pub(crate) use titles::{DeclaredTrack, numbered_chapters, xml_text};
 
 // Re-export label classification enums alongside AudioStream / SubtitleStream
 // so the public surface keeps the structured metadata together. Callers map
@@ -160,33 +153,6 @@ pub struct Disc {
     pub content_format: ContentFormat,
 }
 
-/// Content format — determines how sectors are interpreted downstream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ContentFormat {
-    /// Blu-ray BD Transport Stream (192-byte packets)
-    BdTs,
-    /// MPEG-2 Program Stream: HD-DVD (`.evo`) and plain program-stream files. For AACS
-    /// content this selects the PS-aware encrypted-flag / structural checks.
-    MpegPs,
-    /// The program stream of a DVD-Video title (`.vob`), set only by the DVD scan: the same
-    /// container as [`Self::MpegPs`], plus what is DVD's alone (CSS, DVD navigation packs,
-    /// extents that are IFO cells). No other source gets the DVD-only stages.
-    DvdPs,
-}
-
-impl ContentFormat {
-    /// Whether the sectors hold an MPEG-2 program stream (DVD or not).
-    pub fn is_program_stream(self) -> bool {
-        matches!(self, Self::MpegPs | Self::DvdPs)
-    }
-
-    // HD DVD's AACS (`.evo`): keys numbered per pack by the CPI's TITLE_KEY_PTR and
-    // proven on decrypted packs (`[HD]` §4.3.2), not on BD's CPI-flagged units.
-    pub(crate) fn aacs_per_pack(self) -> bool {
-        self == Self::MpegPs
-    }
-}
-
 /// How a live disc's bus barrier was removed: by the drive's firmware unlocker
 /// at `init()`, the AACS host-certificate handshake, or CSS bus authentication.
 /// See [`Disc::bus_route`]; [`BusRoute::name`] is the registered unlocker's name.
@@ -230,33 +196,6 @@ pub enum DiscFormat {
     Dvd,
     /// Unknown
     Unknown,
-}
-
-/// Disc playback region.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DiscRegion {
-    /// Region-free: every UHD disc, and a DVD whose mask prohibits no region.
-    Free,
-    /// Blu-ray regions (A/B/C or combination). No scan yields it: a Blu-ray records no region,
-    /// so it is [`DiscRegion::Unknown`].
-    BluRay(Vec<BdRegion>),
-    /// DVD regions the disc plays in (1-8 or combination); empty when the disc's
-    /// region mask prohibits every region.
-    Dvd(Vec<u8>),
-    /// Not recorded anywhere a scan can read: a Blu-ray or HD DVD enforces region in
-    /// its own navigation program (BD checks player register PSR20), not a static field.
-    Unknown,
-}
-
-/// Blu-ray region codes.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum BdRegion {
-    /// Region A/1 -- Americas, East Asia (Japan, Korea, Southeast Asia)
-    A,
-    /// Region B/2 -- Europe, Africa, Australia, Middle East
-    B,
-    /// Region C/3 -- Central/South Asia, China, Russia
-    C,
 }
 
 // ─── Encryption ─────────────────────────────────────────────────────────────
@@ -686,7 +625,7 @@ impl Disc {
     // verdict, titles, labels, format. `aacs` is `None` for a disc with no AACS dir. `reader` is
     // a `ScanReads`, whose verdict the caller takes: some steps here go on past a failed read.
     fn finish(
-        reader: &mut dyn SectorSource,
+        mut reader: &mut dyn SectorSource,
         capacity: u32,
         udf_fs: udf::UdfFs,
         aacs: Option<(encrypt::AacsCapture, encrypt::BusOutcome)>,
@@ -776,7 +715,7 @@ impl Disc {
                 })
                 .map(|t| t.playlist_id)
                 .collect();
-            crate::bdnav::resolve_feature(reader, &udf_fs, |id| candidates.contains(&id))
+            crate::bdnav::resolve_feature(&mut reader, &udf_fs, |id| candidates.contains(&id))
         } else {
             // DVD: the First-Play nav pick resolved during `scan_dvd_titles`.
             // Restrict it to a video-bearing title, the same guard the BD path

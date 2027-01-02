@@ -1,7 +1,7 @@
 use super::*;
-use crate::disc::{Clip, ContentFormat, ContentSegment};
-use crate::test_util::parts;
-use crate::test_util::parts::extent;
+use crate::test_util as parts;
+use crate::test_util::extent;
+use crate::{Clip, ContentFormat, ContentSegment};
 
 const TICKS: u32 = 45_000;
 
@@ -19,7 +19,7 @@ fn title(id: u16, clips: &[(&str, u32, u32)]) -> DiscTitle {
         .collect();
     // As the Blu-ray scanner describes a playlist.
     DiscTitle {
-        selection_evidence: crate::disc::TitleSelectionEvidence {
+        selection_evidence: crate::TitleSelectionEvidence {
             segments: ContentSegment::from_clips(&clips),
             ..Default::default()
         },
@@ -404,7 +404,7 @@ fn dvd(id: u16, cells: &[(u32, u32)]) -> DiscTitle {
         .map(|&(first, last)| extent(first, last - first + 1))
         .collect();
     DiscTitle {
-        selection_evidence: crate::disc::TitleSelectionEvidence {
+        selection_evidence: crate::TitleSelectionEvidence {
             segments: ContentSegment::from_cell_extents(&extents),
             ..Default::default()
         },
@@ -476,7 +476,7 @@ fn dvd_title_without_segments_is_no_member() {
 fn reading(mut t: DiscTitle, ranges: &[(u32, u32)]) -> DiscTitle {
     t.extents = ranges
         .iter()
-        .map(|&(start_lba, sector_count)| crate::disc::Extent {
+        .map(|&(start_lba, sector_count)| crate::Extent {
             start_lba,
             sector_count,
         })

@@ -111,7 +111,7 @@ fn fixture(o: &Opts) -> Fx {
         streams.push(audio(0xBDA0, Codec::Lpcm, "spa", ""));
         streams.push(audio(0xBDA1, Codec::Lpcm, "ita", ""));
     }
-    let palette = crate::mux::codec::dvdsub::format_palette(&[[0, 0x80, 0x80, 0x80]; 16], 720, 576);
+    let palette = titles::dvd_streams::format_palette(&[[0, 0x80, 0x80, 0x80]; 16], 720, 576);
     for k in 0..o.spu_tracks {
         streams.push(DiscStream::Subtitle(SubtitleStream {
             pid: 0x20 + k as u16,
@@ -916,7 +916,7 @@ fn vbv_and_palette_parse() {
         vbv_bytes(&seq_header(720, 576, 3, 112, false)),
         Some(112 * 2048)
     );
-    let p = crate::mux::codec::dvdsub::format_palette(&[[0, 0x80, 0x80, 0x80]; 16], 720, 576);
+    let p = titles::dvd_streams::format_palette(&[[0, 0x80, 0x80, 0x80]; 16], 720, 576);
     assert!(idx_palette(&p).is_some());
     assert_eq!(idx_palette(b"palette: 000000"), None);
 }
@@ -2746,7 +2746,7 @@ fn a_second_palette_is_reported() {
     };
     assert_eq!(warned(&fixture(&two)), 0, "equal palettes");
     let mut fx = fixture(&two);
-    let other = crate::mux::codec::dvdsub::format_palette(&[[0, 0x40, 0x80, 0x80]; 16], 720, 576);
+    let other = titles::dvd_streams::format_palette(&[[0, 0x40, 0x80, 0x80]; 16], 720, 576);
     let second = fx
         .title
         .streams
@@ -2931,7 +2931,7 @@ fn a_run_of_early_timestamps_is_not_the_start() {
 
 #[test]
 fn a_stray_byte_does_not_lose_the_palette() {
-    let clean = crate::mux::codec::dvdsub::format_palette(&[[0, 0x80, 0x80, 0x80]; 16], 720, 576);
+    let clean = titles::dvd_streams::format_palette(&[[0, 0x80, 0x80, 0x80]; 16], 720, 576);
     let stray = [&b"# \xFF\n"[..], &clean[..]].concat();
     assert!(idx_palette(&stray).is_some());
     assert_eq!(idx_palette(&stray), idx_palette(&clean));

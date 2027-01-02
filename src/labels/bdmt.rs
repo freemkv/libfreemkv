@@ -11,6 +11,7 @@ use super::xml;
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 use std::collections::BTreeMap;
+use titles::text::display_text;
 
 // Upper bound on a single bdmt_<lang>.xml we will read. Size is attacker-controlled UDF
 // metadata; real files are a few KB.
@@ -254,23 +255,6 @@ fn decode_entities(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
-}
-
-/// Disc-authored text as shown and put in file names: a line break or tab becomes a space,
-/// other control characters (an escape sequence) are dropped.
-pub(crate) fn display_text(s: &str) -> String {
-    let mut out = String::new();
-    for piece in s.split(['\n', '\r', '\t', '\x0b', '\x0c']) {
-        let kept: String = piece.chars().filter(|c| !c.is_control()).collect();
-        let kept = kept.trim();
-        if !kept.is_empty() {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(kept);
-        }
-    }
     out
 }
 

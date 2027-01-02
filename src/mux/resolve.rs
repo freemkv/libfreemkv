@@ -631,6 +631,8 @@ pub(crate) fn build_demux_state(title: &DiscTitle, format: ContentFormat) -> Dem
                 (Some(ts), None)
             }
         }
+        // No demuxer: nothing comes out of a format this does not know.
+        _ => (None, None),
     };
     (parsers, pid_to_track, ts, ps)
 }

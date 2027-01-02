@@ -42,8 +42,8 @@ impl Error {
         }
     }
 
-    // Whether reading is over with this error.
-    pub(crate) fn ends(&self, reader: &dyn SectorRead) -> bool {
+    /// Whether reading is over with this error ([`Fault::Ended`]): a stop, or the source is gone.
+    pub fn ends(&self, reader: &dyn SectorRead) -> bool {
         self.fault(reader) == Some(Fault::Ended)
     }
 }

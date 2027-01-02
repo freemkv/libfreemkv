@@ -139,7 +139,7 @@ impl Lang {
 
 impl From<&str> for Lang {
     fn from(s: &str) -> Self {
-        let s = crate::labels::truncate_str(s, Self::CAPACITY);
+        let s = crate::text::truncate_str(s, Self::CAPACITY);
         let len = s.len();
         let mut bytes = [0u8; Self::CAPACITY];
         bytes[..len].copy_from_slice(s.as_bytes());
@@ -249,7 +249,8 @@ impl serde::Serialize for Lang {
 
 // The text of a disc's XML file: UTF-16 when it opens with that byte order mark, else UTF-8.
 // Bytes that decode to nothing become U+FFFD.
-pub(crate) fn xml_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+#[doc(hidden)]
+pub fn xml_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     fn utf16(body: &[u8], unit: fn([u8; 2]) -> u16) -> String {
         let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|&c| unit(c)).collect();
