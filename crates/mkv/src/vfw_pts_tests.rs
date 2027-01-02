@@ -158,7 +158,7 @@ fn unreadable_picture_types_are_reported_once_per_track() {
     );
     let warned: Vec<_> = events
         .iter()
-        .filter(|e| e.target == "mux" && e.level == tracing::Level::WARN)
+        .filter(|e| e.target == "mkv" && e.level == tracing::Level::WARN)
         .filter_map(|e| e.field("track"))
         .collect();
     assert_eq!(warned, ["0", "1"]);
