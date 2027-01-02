@@ -150,7 +150,10 @@ impl DiscKeys {
                     return Err(Error::Halted);
                 }
                 let mut aeds = Vec::new();
-                let extents = match fs.extents_abs_noting(reader, entry.meta_lba, &mut aeds) {
+                let extents = match fs
+                    .extents_abs_noting(reader, entry.meta_lba, &mut aeds)
+                    .map_err(Error::from)
+                {
                     Ok(extents) => extents,
                     Err(e) if fatal_read_of(reader, &e) => return Err(e),
                     // Its bytes sit in the File Entry itself: no sector to key.

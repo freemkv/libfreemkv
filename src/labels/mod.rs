@@ -1575,7 +1575,10 @@ impl ReadBudget {
         }
         // No more than the stated size is read: that is what was charged.
         let limit = whole.then_some(size as usize);
-        Some(udf.read_entry_limited(reader, entry, limit))
+        Some(
+            udf.read_entry_limited(reader, entry, limit)
+                .map_err(Into::into),
+        )
     }
 }
 

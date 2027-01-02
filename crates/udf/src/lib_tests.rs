@@ -1,7 +1,12 @@
 use super::*;
-use std::collections::HashMap;
+use crate::directory::read_directory;
+use crate::extents::IcbExtent;
+use crate::image::{MAX_DIR_BYTES, MAX_DIR_DEPTH, MAX_FILE_BYTES, MAX_TOTAL_DIR_ENTRIES};
+use crate::mount::{decode_metadata_file_extents, metadata_file_location, metadata_partition_map};
+use fixture::FaultyDisc;
+use std::collections::{HashMap, HashSet};
 
-/// In-memory SectorSource backed by an explicit absolute-LBA → sector map.
+/// In-memory SectorRead backed by an explicit absolute-LBA → sector map.
 /// Unmapped sectors read as zeroes.
 struct MapReader {
     sectors: HashMap<u32, [u8; 2048]>,
@@ -18,19 +23,20 @@ impl MapReader {
     }
 }
 
-impl SectorSource for MapReader {
+impl SectorRead for MapReader {
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+
     fn read_sectors(
         &mut self,
         lba: u32,
-        count: u16,
         buf: &mut [u8],
         _recovery: bool,
-    ) -> Result<usize> {
+    ) -> std::io::Result<usize> {
+        let count = (buf.len() / 2048) as u32;
         let need = count as usize * 2048;
-        if buf.len() < need {
-            return Err(Error::UdfBufferTooSmall);
-        }
-        for i in 0..count as u32 {
+        for i in 0..count {
             let off = i as usize * 2048;
             // `wrapping_add`: the near-`u32::MAX` overflow regressions below
             // hand this harness LBAs at the top of the space on purpose, and
@@ -229,7 +235,7 @@ fn icb_extents_refuses_a_descriptor_area_that_runs_past_the_entry() {
         let err = fs
             .read_icb_extents(&mut reader, 5)
             .expect_err("a descriptor area larger than the entry cannot be read");
-        assert!(matches!(err, Error::DiscRead { .. }), "tag {tag}: {err:?}");
+        assert!(matches!(err, Error::Damaged { .. }), "tag {tag}: {err:?}");
     }
 }
 
@@ -469,97 +475,6 @@ fn read_file_long_ad_returns_full_content_not_truncated() {
     assert!(data[4096..].iter().all(|&b| b == 0xCC));
 }
 
-#[test]
-fn read_aacs_inputs_reads_long_ad_files_in_full() {
-    // autorip reads /AACS/Unit_Key_RO.inf + MKB_RO.inf via Disc::read_aacs_inputs. On Long-AD
-    // discs (UHD/large Blu-ray) the pre-0.31.1 Short-AD-only reader truncated these at the
-    // first extent, breaking key derivation; assert the full multi-extent content returns.
-    let aacs = DirEntry {
-        name: "AACS".to_string(),
-        is_dir: true,
-        meta_lba: 0,
-        size: 0,
-        entries: vec![
-            file_entry("Unit_Key_RO.inf", 5, 4096), // Long-AD, 2 extents
-            file_entry("MKB_RO.inf", 7, 2048),
-        ],
-    };
-    let root = DirEntry {
-        name: String::new(),
-        is_dir: true,
-        meta_lba: 0,
-        size: 0,
-        entries: vec![aacs],
-    };
-    let mut reader = MapReader::new();
-    // Unit_Key_RO.inf: Long-AD ICB with two recorded extents.
-    reader.put(5, build_efe_long(4096, &[(0, 2048, 10), (0, 2048, 30)]));
-    reader.put(10, [0xAA; 2048]);
-    reader.put(30, [0xBB; 2048]);
-    // MKB_RO.inf: single Long-AD extent (content is opaque to this test).
-    reader.put(7, build_efe_long(2048, &[(0, 2048, 50)]));
-    reader.put(50, [0xCC; 2048]);
-
-    let fs = fs_with(0, 0, root);
-    let (inf, _mkb, _version) = crate::disc::Disc::read_aacs_inputs_from_reader(&mut reader, &fs)
-        .expect("read_aacs_inputs must succeed for a Long-AD disc");
-    assert_eq!(
-        inf.len(),
-        4096,
-        "Unit_Key_RO.inf (Long-AD, multi-extent) must read in full — the \
-             pre-0.31.1 Short-AD parser truncated it to the first 2048-byte extent"
-    );
-    assert!(inf[..2048].iter().all(|&b| b == 0xAA));
-    assert!(inf[2048..].iter().all(|&b| b == 0xBB));
-}
-
-#[test]
-fn read_aacs_inputs_falls_through_to_hddvd_any_dir() {
-    // HD DVD keeps AACS material under /ANY!/ (VTKF000.AACS + MKBROM.AACS),
-    // not /AACS/Unit_Key_RO.inf + MKB_RO.inf, so candidate lookup must fall
-    // through to /ANY!/ with no disc-type branch; the server classifies by magic.
-    let any = DirEntry {
-        name: "ANY!".to_string(),
-        is_dir: true,
-        meta_lba: 0,
-        size: 0,
-        entries: vec![
-            file_entry("VTKF000.AACS", 5, 2048),
-            file_entry("MKBROM.AACS", 7, 2048),
-        ],
-    };
-    let root = DirEntry {
-        name: String::new(),
-        is_dir: true,
-        meta_lba: 0,
-        size: 0,
-        entries: vec![any], // deliberately NO /AACS/ dir
-    };
-    let mut reader = MapReader::new();
-    // VTKF000.AACS: one extent whose content opens with the HD DVD magic.
-    let mut vtkf = [0u8; 2048];
-    vtkf[..12].copy_from_slice(b"DVD_HD_V_TKF");
-    reader.put(5, build_efe_long(2048, &[(0, 2048, 10)]));
-    reader.put(10, vtkf);
-    // MKBROM.AACS: one extent with a type-0x10 AACS-1.0 (HD DVD) version record.
-    let mut mkb = [0u8; 2048];
-    mkb[..12].copy_from_slice(&[
-        0x10, 0x00, 0x00, 0x0C, 0x00, 0x04, 0x10, 0x03, 0x00, 0x00, 0x00, 0x03,
-    ]);
-    reader.put(7, build_efe_long(2048, &[(0, 2048, 50)]));
-    reader.put(50, mkb);
-
-    let fs = fs_with(0, 0, root);
-    let (inf, _mkb, _version) = crate::disc::Disc::read_aacs_inputs_from_reader(&mut reader, &fs)
-        .expect("read_aacs_inputs must source the HD DVD /ANY!/ files");
-    assert_eq!(
-        &inf[..12],
-        b"DVD_HD_V_TKF",
-        "inf must be the HD DVD VTKF (its magic), sourced from /ANY!/ via the \
-             candidate fall-through — not /AACS/Unit_Key_RO.inf"
-    );
-}
-
 // merge_ranges takes HALF-OPEN (start, count) ranges: two touch exactly
 // when the next start equals the previous exclusive end. Merging across a
 // real gap wrongly folds a nav/UDF/padding sector into content.
@@ -589,17 +504,7 @@ fn merge_ranges_saturates_near_u32_max() {
     assert_eq!(merged[0], (u32::MAX - 1, 1));
 }
 
-#[test]
-fn buffered_reader_short_buf_errors_not_panics() {
-    let mut inner = MapReader::new();
-    inner.put(0, [0u8; 2048]);
-    let mut br = BufferedSectorReader::new(&mut inner, 8);
-    let mut tiny = [0u8; 100];
-    let err = br.read_sectors(0, 1, &mut tiny, true);
-    assert!(matches!(err, Err(Error::UdfBufferTooSmall)));
-}
-
-/// Minimal in-memory SectorSource that serves pre-loaded 2048-byte
+/// Minimal in-memory SectorRead that serves pre-loaded 2048-byte
 /// sectors by LBA. Unmapped LBAs read as zeros.
 struct MemReader {
     sectors: HashMap<u32, [u8; 2048]>,
@@ -616,15 +521,19 @@ impl MemReader {
     }
 }
 
-impl SectorSource for MemReader {
+impl SectorRead for MemReader {
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+
     fn read_sectors(
         &mut self,
         lba: u32,
-        count: u16,
         buf: &mut [u8],
         _recovery: bool,
-    ) -> Result<usize> {
-        for i in 0..count as u32 {
+    ) -> std::io::Result<usize> {
+        let count = (buf.len() / 2048) as u32;
+        for i in 0..count {
             let off = i as usize * 2048;
             let dst = &mut buf[off..off + 2048];
             match self.sectors.get(&(lba + i)) {
@@ -693,7 +602,7 @@ fn read_file_rejects_oversized_file_before_allocating() {
 
     let fs = fs_with_file(10, oversized as u64);
     let err = fs.read_file(&mut reader, "/F").unwrap_err();
-    assert!(matches!(err, Error::DiscRead { .. }));
+    assert!(matches!(err, Error::Damaged { .. }));
 }
 
 // Build a tag-266 ICB with multiple inline short ADs, each (data_len,
@@ -731,7 +640,7 @@ fn read_file_rejects_cumulative_extents_over_cap() {
     // cumulative extent total is what must trip the guard.
     let fs = fs_with_file(10, 2048);
     let err = fs.read_file(&mut reader, "/F").unwrap_err();
-    assert!(matches!(err, Error::DiscRead { .. }));
+    assert!(matches!(err, Error::Damaged { .. }));
 }
 
 #[test]
@@ -774,7 +683,7 @@ fn read_directory_rejects_oversized_dir_before_allocating() {
         true,
     )
     .unwrap_err();
-    assert!(matches!(err, Error::DiscRead { .. }));
+    assert!(matches!(err, Error::Damaged { .. }));
 }
 
 #[test]
@@ -912,10 +821,9 @@ fn icb_extents_embedded_data_is_refused_not_decoded_as_descriptors() {
         .read_icb_extents(&mut reader, 5)
         .expect_err("an embedded ICB has no extents to hand out");
     assert!(
-        matches!(err, Error::UdfEmbeddedData),
+        matches!(err, Error::EmbeddedData),
         "expected UdfEmbeddedData, got {err:?}"
     );
-    assert_eq!(err.code(), crate::error::E_UDF_EMBEDDED_DATA);
 }
 
 /// ...but a ZERO-LENGTH file may legally be encoded as embedded-with-
@@ -1029,7 +937,7 @@ fn file_extents_refuses_a_file_with_an_unrecorded_extent() {
     );
     let res = fs.file_extents(&mut reader, "/SP");
     assert!(
-        matches!(res, Err(Error::UdfUnrecordedExtent { .. })),
+        matches!(res, Err(Error::Unrecorded { .. })),
         "an unrecorded extent must never reach the title's extent list as \
              readable content; got {res:?}"
     );
@@ -1073,7 +981,7 @@ fn icb_extents_exhausted_continuation_budget_is_an_error_not_a_short_list() {
     // Bounded: must not hang or panic. And must not report success.
     match fs.read_icb_extents(&mut reader, 5) {
         Err(e) => assert!(
-            matches!(e, Error::UdfAdChainTooLong),
+            matches!(e, Error::TooManyDescriptors),
             "the hop budget must report itself with its own code: {e:?}"
         ),
         Ok(extents) => panic!(
@@ -1139,28 +1047,6 @@ fn parse_udf_name_8bit_compression_id_8() {
 // One damaged File Entry costs its entry the size, not the walk; a Stop or a hung drive ends it.
 #[test]
 fn a_damaged_file_entry_lists_its_file_with_size_zero() {
-    /// Serves every sector from an inner MemReader except one, which fails
-    /// the way a bad sector does.
-    struct FailingAt {
-        inner: MemReader,
-        fail_lba: u32,
-        fault: fn(u32) -> Error,
-    }
-    impl SectorSource for FailingAt {
-        fn read_sectors(
-            &mut self,
-            lba: u32,
-            count: u16,
-            buf: &mut [u8],
-            recovery: bool,
-        ) -> Result<usize> {
-            if lba == self.fail_lba {
-                return Err((self.fault)(lba));
-            }
-            self.inner.read_sectors(lba, count, buf, recovery)
-        }
-    }
-
     // One directory holding one file entry whose ICB lives at LBA 7.
     let mut dir = [0u8; 2048];
     let mut name_bytes = vec![8u8];
@@ -1193,12 +1079,8 @@ fn a_damaged_file_entry_lists_its_file_with_size_zero() {
     assert_eq!(ok.entries.len(), 1);
     assert_eq!(ok.entries[0].size, 123);
 
-    let walk = |fault: fn(u32) -> Error| {
-        let mut reader = FailingAt {
-            inner: MemReader::new(),
-            fail_lba: 7,
-            fault,
-        };
+    let walk = |fault: Fault| {
+        let mut reader = FaultyDisc::new(MemReader::new(), &[7], fault, 0);
         reader.inner.put(5, build_efe_icb(2048, 2048, 60));
         reader.inner.put(60, dir);
         reader.inner.put(7, build_efe_icb(123, 2048, 0));
@@ -1215,19 +1097,13 @@ fn a_damaged_file_entry_lists_its_file_with_size_zero() {
         )
     };
 
-    let root = walk(|lba| Error::DiscRead {
-        sector: u64::from(lba),
-        status: None,
-        sense: None,
-    })
-    .expect("one unreadable File Entry must not fail the walk");
+    let root = walk(Fault::NoAnswer).expect("one unreadable File Entry must not fail the walk");
     assert_eq!(root.entries.len(), 1);
     assert_eq!(root.entries[0].size, 0);
 
-    assert!(matches!(walk(|_| Error::Halted), Err(Error::Halted)));
-    let hung = walk(|_| crate::udf::fixture::timed_out());
+    let hung = walk(Fault::Ended);
     assert!(
-        hung.is_err_and(|e| e.is_scsi_transport_failure()),
+        matches!(hung, Err(Error::Read(_))),
         "a hung drive is no damaged entry"
     );
 }
@@ -1440,29 +1316,7 @@ fn read_file_refuses_embedded_data_that_runs_past_the_entry() {
     let err = fs
         .read_file(&mut reader, "/F")
         .expect_err("an embedded payload larger than the entry cannot be read");
-    assert!(matches!(err, Error::DiscRead { .. }), "got {err:?}");
-}
-
-#[test]
-fn read_sectors_batches_a_cold_single_sector_read_into_a_full_window() {
-    // One single-sector request should pull a `batch`-sector window so the
-    // neighbouring requests UDF parsing issues constantly cost nothing; a
-    // wrong window still returns correct bytes, so only the call count shows it.
-    let mut inner = CountReader::new();
-    {
-        let mut br = BufferedSectorReader::new(&mut inner, 4);
-        let mut buf = [0u8; 2048];
-        for lba in [500u32, 501, 502, 503] {
-            br.read_sectors(lba, 1, &mut buf, true)
-                .unwrap_or_else(|e| panic!("read of {lba}: {e:?}"));
-            assert_eq!(buf, CountReader::expected(lba), "sector {lba}");
-        }
-    }
-    assert_eq!(
-        inner.calls, 1,
-        "one batch command must serve all four sectors of the window"
-    );
-    assert_eq!(inner.sectors_read, 4);
+    assert!(matches!(err, Error::Damaged { .. }), "got {err:?}");
 }
 
 #[test]
@@ -1524,14 +1378,14 @@ fn short_embedded_file_only_satisfies_prefixes_present_in_the_payload() {
                 assert!(
                     matches!(
                         fs.read_file_prefix(&mut reader, "/F", limit),
-                        Err(Error::DiscRead { .. })
+                        Err(Error::Damaged { .. })
                     ),
                     "tag {tag}, attributes {l_ea}, prefix {limit} must reject missing bytes"
                 );
             }
             assert!(matches!(
                 fs.read_file(&mut reader, "/F"),
-                Err(Error::DiscRead { .. })
+                Err(Error::Damaged { .. })
             ));
         }
     }
@@ -1638,316 +1492,6 @@ fn read_inline_data_rejects_oversized_lea() {
         result.is_err(),
         "oversized L_EA must return Err, not Ok(Some(empty vec))"
     );
-}
-
-// A SectorSource whose content is derived from LBA and counts reads: the
-// content says which sector a caller got, the count says if cache served it.
-struct CountReader {
-    calls: usize,
-    sectors_read: usize,
-}
-
-impl CountReader {
-    fn new() -> Self {
-        Self {
-            calls: 0,
-            sectors_read: 0,
-        }
-    }
-    /// Sector `lba` is filled with a byte pattern unique to `lba`.
-    fn expected(lba: u32) -> [u8; 2048] {
-        let mut s = [0u8; 2048];
-        s[0..4].copy_from_slice(&lba.to_le_bytes());
-        s[2044..2048].copy_from_slice(&(!lba).to_le_bytes());
-        s
-    }
-}
-
-impl SectorSource for CountReader {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        let need = count as usize * 2048;
-        if buf.len() < need {
-            return Err(Error::UdfBufferTooSmall);
-        }
-        self.calls += 1;
-        self.sectors_read += count as usize;
-        for i in 0..count as u32 {
-            let off = i as usize * 2048;
-            buf[off..off + 2048].copy_from_slice(&Self::expected(lba.wrapping_add(i)));
-        }
-        Ok(need)
-    }
-}
-
-#[test]
-fn prefetch_serves_every_sector_of_the_window_from_the_cache() {
-    // `prefetch` turns thousands of single-sector metadata reads into a few
-    // batched commands, but only if the window is actually loaded, placed so
-    // each sector serves from its own offset, and consulted afterwards.
-    let mut inner = CountReader::new();
-    {
-        let mut br = BufferedSectorReader::new(&mut inner, 3);
-        br.prefetch(100, 8).unwrap(); // 8 sectors in batches of 3 → 3 commands
-        let mut buf = [0u8; 2048];
-        for lba in [100u32, 103, 107] {
-            br.read_sectors(lba, 1, &mut buf, true)
-                .unwrap_or_else(|e| panic!("cached read of {lba}: {e:?}"));
-            assert_eq!(
-                buf,
-                CountReader::expected(lba),
-                "sector {lba} came back as some other sector"
-            );
-        }
-    }
-    assert_eq!(
-        inner.calls, 3,
-        "the window is loaded in batch-sized commands and then answers reads without the drive"
-    );
-    assert_eq!(inner.sectors_read, 8);
-}
-
-#[test]
-fn prefetch_window_does_not_answer_for_the_sector_just_past_its_end() {
-    // The window covers `count` sectors from `start_lba`; the sector at
-    // start_lba + count belongs to whatever is next, and answering for it
-    // would hand back bytes from beyond the loaded data.
-    let mut inner = CountReader::new();
-    let mut br = BufferedSectorReader::new(&mut inner, 8);
-    br.prefetch(100, 8).unwrap();
-    let mut buf = [0u8; 2048];
-    br.read_sectors(108, 1, &mut buf, true)
-        .expect("the sector past the window is read from the drive");
-    assert_eq!(buf, CountReader::expected(108));
-}
-
-#[test]
-fn prefetch_ranges_serves_every_sector_of_every_range_from_the_permanent_cache() {
-    // `prefetch_ranges` seeds the per-sector cache from the scattered ranges
-    // `metadata_sector_ranges` produced; each sector must be keyed at its
-    // own LBA, or a wrong-base key answers unrelated later reads (e.g. AVDP/VDS).
-    let mut inner = CountReader::new();
-    {
-        let mut br = BufferedSectorReader::new(&mut inner, 2);
-        br.prefetch_ranges(&[(200, 5), (300, 2)]).unwrap();
-        let mut buf = [0u8; 2048];
-        for lba in [200u32, 202, 204, 300, 301] {
-            br.read_sectors(lba, 1, &mut buf, true)
-                .unwrap_or_else(|e| panic!("cached read of {lba}: {e:?}"));
-            assert_eq!(
-                buf,
-                CountReader::expected(lba),
-                "sector {lba} came back as some other sector"
-            );
-        }
-    }
-    // 5 sectors in batches of 2 → 3 commands; 2 sectors → 1 command. The
-    // five reads above add none.
-    assert_eq!(inner.calls, 4);
-    assert_eq!(inner.sectors_read, 7);
-}
-
-#[test]
-fn prefetch_ranges_keeps_runs_contiguous_disjoint_and_sorted() {
-    // Unsorted, overlapping and nested ranges: every sector is served at its own
-    // LBA, the runs end up sorted and disjoint, and gaps between runs miss.
-    let mut inner = CountReader::new();
-    let mut br = BufferedSectorReader::new(&mut inner, 4);
-    br.prefetch_ranges(&[(500, 3), (100, 10), (105, 10), (101, 2), (520, 1)])
-        .unwrap();
-    let starts: Vec<u32> = br.prefetched.iter().map(|r| r.start).collect();
-    assert_eq!(starts, [100, 500, 520]);
-    assert_eq!(br.prefetched[0].sectors(), 15);
-    for lba in (100..115).chain(500..503).chain(520..521) {
-        assert_eq!(
-            br.prefetched_sector(lba),
-            Some(&CountReader::expected(lba)[..])
-        );
-    }
-    for lba in [99u32, 115, 499, 503, 519, 521] {
-        assert!(
-            !br.is_prefetched(lba),
-            "sector {lba} is outside every range"
-        );
-    }
-}
-
-#[test]
-fn prefetch_ranges_keeps_the_sectors_before_a_failed_batch() {
-    // A failed batch ends its range: the sectors already read stay cached, the
-    // rest of that range is left to the sliding window, and later ranges load.
-    struct FailsAt(u32);
-    impl SectorSource for FailsAt {
-        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
-            if (lba..lba + count as u32).contains(&self.0) {
-                return Err(Error::UdfBufferTooSmall);
-            }
-            for i in 0..count as u32 {
-                let off = i as usize * 2048;
-                buf[off..off + 2048].copy_from_slice(&CountReader::expected(lba + i));
-            }
-            Ok(count as usize * 2048)
-        }
-    }
-    let mut inner = FailsAt(13);
-    let mut br = BufferedSectorReader::new(&mut inner, 2);
-    br.prefetch_ranges(&[(10, 8), (40, 2)]).unwrap();
-    for lba in [10u32, 11, 40, 41] {
-        assert!(br.is_prefetched(lba), "sector {lba} should be cached");
-    }
-    for lba in 12..18u32 {
-        assert!(!br.is_prefetched(lba), "sector {lba} was past the failure");
-    }
-}
-
-#[test]
-fn prefetch_ranges_reads_ranges_a_few_sectors_apart_in_one_command() {
-    // Clip info files laid back to back: only each one's first sector is wanted, and one
-    // command per file costs the drive far more than the sectors between them.
-    let mut inner = CountReader::new();
-    {
-        let mut br = BufferedSectorReader::new(&mut inner, 32);
-        let heads = [(700, 1), (703, 1), (705, 2), (711, 1)];
-        br.prefetch_ranges(&heads).unwrap();
-        for (start, count) in heads {
-            for lba in start..start + count {
-                assert_eq!(
-                    br.prefetched_sector(lba),
-                    Some(&CountReader::expected(lba)[..])
-                );
-            }
-        }
-    }
-    assert_eq!(inner.calls, 1);
-    assert_eq!(inner.sectors_read, 12);
-}
-
-#[test]
-fn prefetch_ranges_does_not_read_across_a_wide_gap() {
-    let mut inner = CountReader::new();
-    BufferedSectorReader::new(&mut inner, 64)
-        .prefetch_ranges(&[(700, 1), (717, 1)])
-        .unwrap();
-    assert_eq!((inner.calls, inner.sectors_read), (2, 2));
-}
-
-#[test]
-fn prefetch_ranges_keeps_the_near_ranges_after_a_failed_one() {
-    // Ranges close enough to share a command still fail alone.
-    struct FailsAt(u32);
-    impl SectorSource for FailsAt {
-        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
-            if (lba..lba + count as u32).contains(&self.0) {
-                return Err(Error::UdfBufferTooSmall);
-            }
-            buf[..count as usize * 2048].fill(7);
-            Ok(count as usize * 2048)
-        }
-    }
-    let mut inner = FailsAt(14);
-    let mut br = BufferedSectorReader::new(&mut inner, 2);
-    br.prefetch_ranges(&[(10, 2), (14, 2), (18, 2)]).unwrap();
-    for lba in [10u32, 11, 18, 19] {
-        assert!(br.is_prefetched(lba), "sector {lba} should be cached");
-    }
-    for lba in [14u32, 15] {
-        assert!(
-            !br.is_prefetched(lba),
-            "sector {lba} is in the failed range"
-        );
-    }
-}
-
-#[test]
-fn prefetch_ranges_keeps_the_healthy_ranges_of_a_failed_command() {
-    // One command covers three ranges. A bad sector between them costs none of them, and one
-    // inside a range costs that range alone.
-    struct FailsAt(u32);
-    impl SectorSource for FailsAt {
-        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
-            if (lba..lba + count as u32).contains(&self.0) {
-                return Err(Error::UdfBufferTooSmall);
-            }
-            for i in 0..count as u32 {
-                let off = i as usize * 2048;
-                buf[off..off + 2048].copy_from_slice(&CountReader::expected(lba + i));
-            }
-            Ok(count as usize * 2048)
-        }
-    }
-    for (bad, lost) in [(701u32, None), (704, None), (703, Some(703u32))] {
-        let mut inner = FailsAt(bad);
-        let mut br = BufferedSectorReader::new(&mut inner, 32);
-        br.prefetch_ranges(&[(700, 1), (703, 1), (706, 1), (900, 2)])
-            .unwrap();
-        for lba in [700u32, 703, 706, 900, 901] {
-            let want = (lost != Some(lba)).then(|| CountReader::expected(lba));
-            assert_eq!(
-                br.prefetched_sector(lba),
-                want.as_ref().map(|s| &s[..]),
-                "sector {lba} with {bad} unreadable"
-            );
-        }
-        assert!(!br.is_prefetched(bad), "the bad sector {bad} has no data");
-    }
-    // The command covers one range and the bad sector in the gap behind it.
-    let mut inner = FailsAt(702);
-    let mut br = BufferedSectorReader::new(&mut inner, 4);
-    br.prefetch_ranges(&[(700, 1), (707, 1)]).unwrap();
-    assert!(br.is_prefetched(700) && br.is_prefetched(707));
-}
-
-#[test]
-fn a_stop_while_a_failed_command_is_read_again_is_halted() {
-    struct FailsThenStops(Vec<u32>);
-    impl SectorSource for FailsThenStops {
-        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
-            self.0.push(lba);
-            if count > 1 {
-                return Err(Error::UdfBufferTooSmall);
-            }
-            if lba == 703 {
-                return Err(Error::Halted);
-            }
-            buf[..2048].fill(7);
-            Ok(2048)
-        }
-    }
-    let mut inner = FailsThenStops(Vec::new());
-    let r =
-        BufferedSectorReader::new(&mut inner, 32).prefetch_ranges(&[(700, 1), (703, 1), (706, 1)]);
-    assert!(matches!(r, Err(Error::Halted)), "{r:?}");
-    assert_eq!(inner.0, [700, 700, 703], "nothing is read after the Stop");
-}
-
-#[test]
-fn a_stop_ends_prefetch_ranges_with_halted_and_reads_no_later_range() {
-    struct StopsAt(u32, Vec<u32>);
-    impl SectorSource for StopsAt {
-        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
-            self.1.push(lba);
-            if (lba..lba + count as u32).contains(&self.0) {
-                return Err(Error::Halted);
-            }
-            buf[..count as usize * 2048].fill(7);
-            Ok(count as usize * 2048)
-        }
-    }
-    let mut inner = StopsAt(42, Vec::new());
-    {
-        let mut br = BufferedSectorReader::new(&mut inner, 2);
-        let r = br.prefetch_ranges(&[(10, 2), (40, 4), (100, 2)]);
-        assert!(matches!(r, Err(Error::Halted)), "{r:?}");
-        // What was read before the Stop stays.
-        assert!(br.is_prefetched(11) && br.is_prefetched(41));
-        assert!(!br.is_prefetched(42) && !br.is_prefetched(100));
-    }
-    assert_eq!(inner.1, [10, 40, 42]);
 }
 
 #[test]
@@ -2068,10 +1612,14 @@ fn metadata_sector_ranges_leave_out_the_files_wanted_refuses() {
         incomplete: Vec::new(),
     };
     struct Reads(MapReader, Vec<u32>);
-    impl SectorSource for Reads {
-        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+    impl SectorRead for Reads {
+        fn capacity_sectors(&self) -> u32 {
+            0
+        }
+
+        fn read_sectors(&mut self, lba: u32, buf: &mut [u8], r: bool) -> std::io::Result<usize> {
             self.1.push(lba);
-            self.0.read_sectors(lba, n, buf, r)
+            self.0.read_sectors(lba, buf, r)
         }
     }
     let mut reader = Reads(MapReader::new(), Vec::new());
@@ -2138,82 +1686,6 @@ fn metadata_sector_ranges_honour_a_head_byte_limit() {
     );
 }
 
-#[test]
-fn prefetch_huge_count_is_capped() {
-    // A disc-controlled sector count far exceeding the 8192-sector cap must
-    // not allocate more than 8192 * 2048 bytes in the sliding cache.
-    let mut inner = MapReader::new();
-    let mut br = BufferedSectorReader::new(&mut inner, 32);
-    // Pass a count that would allocate ~512 MiB if uncapped (262144 sectors).
-    br.prefetch(0, 262_144).unwrap();
-    // The cache must be no larger than the cap: 8192 sectors.
-    let held: u32 = br.prefetched.iter().map(|r| r.sectors()).sum();
-    assert!(held <= 8192, "prefetch cache exceeded cap: {held} sectors");
-}
-
-// prefetch's start_lba + offset must not overflow past u32::MAX for a disc-declared
-// partition near the top of LBA space.
-#[test]
-fn prefetch_near_u32_max_does_not_overflow() {
-    let mut inner = MapReader::new();
-    let mut br = BufferedSectorReader::new(&mut inner, 60);
-    // start + count = 0xFFFF_FFC0 + 200 > u32::MAX: the second batch
-    // iteration evaluates 0xFFFF_FFC0 + 60.
-    br.prefetch(0xFFFF_FFC0, 200).unwrap();
-    // Nothing read (MapReader serves no sector here), but crucially the
-    // walk must never form an LBA above u32::MAX.
-    assert!(
-        br.prefetched
-            .iter()
-            .all(|r| r.start.checked_add(r.sectors()).is_some()),
-        "cached runs must stay inside the u32 LBA space"
-    );
-}
-
-// prefetch_ranges's start + offset + i must not overflow for a disc-derived
-// range near u32::MAX, or it wrongly seeds the permanent cache at LBA 0.
-#[test]
-fn prefetch_ranges_near_u32_max_does_not_overflow() {
-    let mut inner = MapReader::new();
-    let mut br = BufferedSectorReader::new(&mut inner, 60);
-    br.prefetch_ranges(&[(0xFFFF_FFF0, 512)]).unwrap();
-    // Every key the permanent cache holds must be a real LBA, i.e. inside
-    // the declared range — never a wrapped low sector.
-    for run in &br.prefetched {
-        assert!(
-            run.start >= 0xFFFF_FFF0,
-            "prefetch_ranges wrapped a near-u32::MAX LBA to {}",
-            run.start
-        );
-    }
-    for lba in 0..600u32 {
-        assert!(!br.is_prefetched(lba), "low sector {lba} was seeded");
-    }
-    // Clamping must drop only unaddressable sectors — dropping addressable
-    // ones too silently defeats the bulk read this function exists for.
-    for lba in 0xFFFF_FFF0u32..=0xFFFF_FFFE {
-        assert!(
-            br.is_prefetched(lba),
-            "addressable sector {lba} was dropped from the prefetch"
-        );
-    }
-}
-
-// The sliding-cache hit test's cache_start + cache_sectors must not
-// overflow when cache_start is a disc-controlled LBA near u32::MAX.
-#[test]
-fn cache_hit_test_near_u32_max_does_not_overflow() {
-    let mut inner = MapReader::new();
-    let mut br = BufferedSectorReader::new(&mut inner, 60);
-    let mut buf = [0u8; 2048];
-    // First read seeds cache_start = 0xFFFF_FFF5, cache_sectors = 60.
-    br.read_sectors(0xFFFF_FFF5, 1, &mut buf, true)
-        .expect("seed read");
-    // Second read of the same LBA evaluates the hit test: 0xFFFF_FFF5 + 60.
-    br.read_sectors(0xFFFF_FFF5, 1, &mut buf, true)
-        .expect("cache hit test must not overflow");
-}
-
 // Build a 2048-byte dir sector of `count` minimal file FIDs (2-byte name,
 // 40-byte record, 51 fit per sector); icb_base + i gives each FID's ICB LBA.
 fn build_dir_sector_with_file_fids(count: usize, icb_base: u32) -> [u8; 2048] {
@@ -2264,8 +1736,8 @@ fn read_directory_budget_exceeded_returns_err() {
     )
     .unwrap_err();
     assert!(
-        matches!(err, Error::DiscRead { .. }),
-        "budget exceeded must return DiscRead"
+        matches!(err, Error::Damaged { .. }),
+        "budget exceeded must return Damaged"
     );
 }
 
@@ -2342,7 +1814,7 @@ fn read_directory_rejects_an_icb_whose_tag_is_not_a_file_entry() {
     )
     .expect_err("a non-File-Entry directory ICB must fail, not read as an empty directory");
     assert!(
-        matches!(err, Error::DiscRead { sector: 5, .. }),
+        matches!(err, Error::Damaged { lba: 5 }),
         "the error must name the ICB sector that carried the bad tag, got {err:?}"
     );
 
@@ -2730,30 +2202,6 @@ fn build_meta_vol(spec: &MetaVol) -> (fixture::MemDisc, u32) {
 fn a_read_fault_locating_the_metadata_file_is_not_reported_as_a_non_udf_disc() {
     use fixture::PART_START;
 
-    /// Wraps a built volume and fails every read of the two candidate LBAs.
-    struct FailsMetaCandidates {
-        inner: fixture::MemDisc,
-        deny: Vec<u32>,
-    }
-    impl SectorSource for FailsMetaCandidates {
-        fn read_sectors(
-            &mut self,
-            lba: u32,
-            count: u16,
-            buf: &mut [u8],
-            recovery: bool,
-        ) -> crate::error::Result<usize> {
-            if (0..count as u32).any(|i| self.deny.contains(&(lba + i))) {
-                return Err(Error::DiscRead {
-                    sector: lba as u64,
-                    status: None,
-                    sense: None,
-                });
-            }
-            self.inner.read_sectors(lba, count, buf, recovery)
-        }
-    }
-
     let spec = MetaVol {
         meta_file_loc: 9,
         meta_fe_at: 9,
@@ -2764,14 +2212,11 @@ fn a_read_fault_locating_the_metadata_file_is_not_reported_as_a_non_udf_disc() {
     // ONLY the recorded location faults; block 0 reads fine but holds Volume
     // Descriptor content, not a File Entry, so meta_tag is non-zero-not-266 — a
     // guard keyed on "nothing read" misses it. Denying both candidates wouldn't test this.
-    let mut reader = FailsMetaCandidates {
-        inner: disc,
-        deny: vec![PART_START + 9],
-    };
+    let mut reader = FaultyDisc::new(disc, &[PART_START + 9], Fault::NoAnswer, 0);
 
     match super::read_filesystem(&mut reader) {
-        Err(Error::DiscRead { .. }) => {}
-        Err(Error::UdfNotFilesystem) => panic!(
+        Err(Error::Read(_)) => {}
+        Err(Error::NotUdf) => panic!(
             "a transient read fault was reported as the deterministic verdict \
                  'not a UDF disc'; mux::resolve caches that for the whole disc"
         ),
@@ -2996,7 +2441,7 @@ fn read_filesystem_refuses_a_metadata_file_whose_descriptor_runs_off_the_file_en
 
     let err = super::read_filesystem(&mut disc)
         .expect_err("a short_ad that does not fit inside the File Entry cannot be read");
-    assert!(matches!(err, Error::DiscRead { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Damaged { .. }), "got {err:?}");
 }
 
 #[test]
@@ -3447,7 +2892,7 @@ fn read_directory_self_cycling_continuation_is_an_error() {
         true,
     )
     .expect_err("a cyclic AD chain is corruption, like read_icb_extents");
-    assert!(matches!(err, Error::UdfAdChainTooLong), "got {err:?}");
+    assert!(matches!(err, Error::TooManyDescriptors), "got {err:?}");
 }
 
 #[test]
@@ -3935,7 +3380,7 @@ fn read_directory_rejects_an_ad_running_past_the_icb_sector() {
         )
         .expect_err("an AD past the end of the ICB sector must fail");
         assert!(
-            matches!(err, Error::DiscRead { sector: 5, .. }),
+            matches!(err, Error::Damaged { lba: 5 }),
             "tag {tag}: the error must name the ICB sector, got {err:?}"
         );
     }
@@ -4077,7 +3522,7 @@ fn read_directory_rejects_a_length_whose_high_byte_alone_exceeds_the_cap() {
         )
         .expect_err("a 16 MiB directory length must be refused, not read as empty");
         assert!(
-            matches!(err, Error::DiscRead { .. }),
+            matches!(err, Error::Damaged { .. }),
             "tag {tag}: got {err:?}"
         );
     }
@@ -4142,66 +3587,6 @@ fn read_directory_reads_each_sector_of_a_multi_sector_directory_into_its_own_slo
     )
     .expect("a two-sector directory parses");
     assert_eq!(child_names(&parsed), vec!["FIRST.CLPI".to_string()]);
-}
-
-/// Serves `CountReader::expected` data, except reads touching LBA >= `bad`
-/// scribble 0xEE into the buffer and fail (a scratched region).
-struct FailingTailReader {
-    bad: u32,
-}
-
-impl SectorSource for FailingTailReader {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        let need = count as usize * 2048;
-        if buf.len() < need {
-            return Err(Error::UdfBufferTooSmall);
-        }
-        if lba.saturating_add(count as u32) > self.bad {
-            buf[..need].fill(0xEE);
-            return Err(Error::UdfBufferTooSmall);
-        }
-        for i in 0..count as u32 {
-            let off = i as usize * 2048;
-            buf[off..off + 2048].copy_from_slice(&CountReader::expected(lba + i));
-        }
-        Ok(need)
-    }
-}
-
-// A failed miss (batch AND single retry fail) must not leave the old window
-// marked valid over a shrunk/overwritten buffer: the next hit panicked slicing
-// past the 2048-byte cache, or served the failed read's bytes.
-#[test]
-fn buffered_reader_failed_miss_invalidates_the_window() {
-    let mut inner = FailingTailReader { bad: 100 };
-    let mut br = BufferedSectorReader::new(&mut inner, 8);
-    let mut buf = [0u8; 2048];
-    br.read_sectors(0, 1, &mut buf, true)
-        .expect("seed window 0..8");
-    assert!(br.read_sectors(100, 1, &mut buf, true).is_err());
-    br.read_sectors(5, 1, &mut buf, true)
-        .expect("sector 5 is readable");
-    assert_eq!(buf, CountReader::expected(5), "stale window served");
-}
-
-// Offset 0 of the old window stays in bounds after the shrink, so a failed
-// miss served the failed read's junk instead of panicking.
-#[test]
-fn buffered_reader_failed_miss_does_not_serve_its_junk_from_the_old_window() {
-    let mut inner = FailingTailReader { bad: 100 };
-    let mut br = BufferedSectorReader::new(&mut inner, 8);
-    let mut buf = [0u8; 2048];
-    br.read_sectors(0, 1, &mut buf, true)
-        .expect("seed window 0..8");
-    assert!(br.read_sectors(100, 1, &mut buf, true).is_err());
-    br.read_sectors(0, 1, &mut buf, true).expect("sector 0");
-    assert_eq!(buf, CountReader::expected(0), "failed read's bytes served");
 }
 
 // Build a sector holding one FID for `name` whose ICB is at `icb`.
@@ -4450,7 +3835,7 @@ fn read_filesystem_reads_the_fsd_where_the_lvd_records_it() {
     disc.put_bytes(meta_start + 2, &fsd);
     let mut lvd = vec![0u8; 2048];
     let mut one = [0u8; 2048];
-    disc.read_sectors(34, 1, &mut one, true).expect("lvd");
+    disc.read_sectors(34, &mut one, true).expect("lvd");
     lvd.copy_from_slice(&one);
     lvd[248..252].copy_from_slice(&2048u32.to_le_bytes());
     lvd[252..256].copy_from_slice(&2u32.to_le_bytes());
@@ -4544,8 +3929,8 @@ fn md_bounded(fe: &[u8; 2048]) -> Result<(Vec<(u32, u32)>, u32)> {
 
 fn assert_bad(r: Result<(Vec<(u32, u32)>, u32)>) {
     match r {
-        Err(Error::DiscRead { sector, .. }) => assert_eq!(sector, u64::from(MD_FE_LBA)),
-        other => panic!("expected DiscRead, got {other:?}"),
+        Err(Error::Damaged { lba }) => assert_eq!(lba, MD_FE_LBA),
+        other => panic!("expected Damaged, got {other:?}"),
     }
 }
 
@@ -4574,8 +3959,8 @@ fn metadata_extents_hold_only_recorded_ads() {
 fn metadata_extents_position_overflow_is_refused() {
     let fe = build_efe(0, &[(0, 2048, u32::MAX)]);
     match md_read(&fe) {
-        Err(Error::DiscRead { sector, .. }) => assert_eq!(sector, u64::from(MD_PART)),
-        other => panic!("expected DiscRead, got {other:?}"),
+        Err(Error::Damaged { lba }) => assert_eq!(lba, MD_PART),
+        other => panic!("expected Damaged, got {other:?}"),
     }
 }
 
@@ -4798,83 +4183,20 @@ fn file_index_matches_the_path_lookup() {
     assert!(FileIndex::of(None).get("00001.m2ts").is_none());
 }
 
-// 0 sectors means "a live drive" to key acquisition, so a read cache over an image must
-// state the image's size.
-#[test]
-fn the_buffered_reader_states_its_source_s_capacity() {
-    struct Image(u32);
-    impl SectorSource for Image {
-        fn capacity_sectors(&self) -> u32 {
-            self.0
-        }
-        fn read_sectors(&mut self, _: u32, n: u16, buf: &mut [u8], _: bool) -> Result<usize> {
-            let bytes = usize::from(n) * 2048;
-            buf[..bytes].fill(0);
-            Ok(bytes)
-        }
-    }
-    for sectors in [0, 12_345] {
-        let mut inner = Image(sectors);
-        let br = BufferedSectorReader::new(&mut inner, 8);
-        assert_eq!(br.capacity_sectors(), sectors);
-    }
-}
-
-#[test]
-fn prefetch_ranges_stops_at_the_cache_cap() {
-    // A crafted UDF can list extents of any size; the permanent cache must not follow them.
-    let mut inner = CountReader::new();
-    let cap = MAX_PREFETCH_SECTORS as u32;
-    {
-        let mut br = BufferedSectorReader::new(&mut inner, 1024);
-        br.prefetch_ranges(&[(0, cap + 100), (1_000_000, 4)])
-            .unwrap();
-        assert!(br.is_prefetched(cap - 1));
-        assert!(!br.is_prefetched(cap), "past the cap");
-        assert!(!br.is_prefetched(1_000_000), "nothing after a full cache");
-    }
-    assert_eq!(inner.sectors_read, cap as usize);
-}
-
-#[test]
-fn prefetch_ranges_stops_at_the_cache_cap_when_reading_ranges_alone() {
-    // A failed command over two ranges has each read alone; the cap holds there too.
-    struct BadSector(CountReader, u32);
-    impl SectorSource for BadSector {
-        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
-            if (lba..lba + u32::from(count)).contains(&self.1) {
-                return Err(Error::UdfBufferTooSmall);
-            }
-            self.0.read_sectors(lba, count, buf, r)
-        }
-    }
-    let cap = MAX_PREFETCH_SECTORS as u32;
-    // The bad sector lies in the gap between the two near ranges; 6 sectors of room are left.
-    let mut inner = BadSector(CountReader::new(), 1_000_002);
-    let mut br = BufferedSectorReader::new(&mut inner, 1024);
-    br.prefetch_ranges(&[(0, cap - 6), (1_000_000, 2), (1_000_004, 8), (2_000_000, 2)])
-        .unwrap();
-    let cached: u64 = br.prefetched.iter().map(|r| r.sectors() as u64).sum();
-    assert_eq!(cached, MAX_PREFETCH_SECTORS);
-    assert!(br.is_prefetched(1_000_007));
-    assert!(!br.is_prefetched(1_000_008), "past the cap");
-    assert!(!br.is_prefetched(2_000_000), "nothing after a full cache");
-}
-
 #[test]
 fn the_metadata_mirror_mounts_a_disc_with_a_bad_metadata_file_entry() {
-    use fixture::{FaultyDisc, PART_START, bad_sector};
+    use fixture::PART_START;
     let (mut disc, meta_start) = build_meta_vol(&conformant_meta_vol());
     // The map records the mirror's File Entry at offset 44.
     let mut lvd = [0u8; 2048];
-    disc.read_sectors(34, 1, &mut lvd, false).expect("lvd");
+    disc.read_sectors(34, &mut lvd, false).expect("lvd");
     lvd[446 + 44..446 + 48].copy_from_slice(&500u32.to_le_bytes());
     disc.put_bytes(34, &lvd);
     let mut fe = [0u8; 2048];
-    disc.read_sectors(PART_START + 9, 1, &mut fe, false)
+    disc.read_sectors(PART_START + 9, &mut fe, false)
         .expect("entry");
     disc.put_bytes(PART_START + 500, &fe);
-    let mut src = FaultyDisc::new(disc, &[PART_START + 9], bad_sector, 0);
+    let mut src = FaultyDisc::new(disc, &[PART_START + 9], Fault::Sector, 0);
     let fs = read_filesystem(&mut src).expect("mount through the mirror");
     assert_eq!(fs.metadata_start(), meta_start);
 }
@@ -4896,185 +4218,36 @@ fn a_metadata_file_recorded_as_a_standard_file_entry_mounts() {
 }
 
 #[test]
-fn prefetch_ranges_does_not_read_the_window_again() {
-    let mut inner = CountReader::new();
-    {
-        let mut br = BufferedSectorReader::new(&mut inner, 4);
-        br.prefetch(100, 8).unwrap();
-        br.prefetch_ranges(&[(96, 20)]).unwrap();
-        let mut buf = [0u8; 2048];
-        for lba in 96u32..116 {
-            br.read_sectors(lba, 1, &mut buf, true).unwrap();
-            assert_eq!(buf, CountReader::expected(lba), "sector {lba}");
-        }
-    }
-    assert_eq!(inner.sectors_read, 20);
-}
-
-#[test]
-fn a_stop_during_the_contiguous_prefetch_is_halted() {
-    struct HaltOver(CountReader, u32);
-    impl SectorSource for HaltOver {
-        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
-            if (lba..lba + u32::from(n)).contains(&self.1) {
-                return Err(Error::Halted);
-            }
-            self.0.read_sectors(lba, n, buf, r)
-        }
-    }
-    let mut inner = HaltOver(CountReader::new(), 103);
-    let mut br = BufferedSectorReader::new(&mut inner, 3);
-    assert!(matches!(br.prefetch(100, 8), Err(Error::Halted)));
-}
-
-#[test]
 fn a_stop_at_the_metadata_mirror_ends_the_mount() {
-    use fixture::{FaultyDisc, PART_START, bad_sector};
+    use fixture::PART_START;
     let (mut disc, _) = build_meta_vol(&conformant_meta_vol());
     let mut lvd = [0u8; 2048];
-    disc.read_sectors(34, 1, &mut lvd, false).expect("lvd");
+    disc.read_sectors(34, &mut lvd, false).expect("lvd");
     lvd[446 + 44..446 + 48].copy_from_slice(&500u32.to_le_bytes());
     disc.put_bytes(34, &lvd);
-    let stopped = FaultyDisc::new(disc, &[PART_START + 500], || Error::Halted, 0);
-    let mut src = FaultyDisc::new(stopped, &[PART_START + 9], bad_sector, 0);
+    let stopped = FaultyDisc::new(disc, &[PART_START + 500], Fault::Ended, 0);
+    let mut src = FaultyDisc::new(stopped, &[PART_START + 9], Fault::Sector, 0);
     let got = read_filesystem(&mut src).map(|_| ());
-    assert!(matches!(got, Err(Error::Halted)), "{got:?}");
+    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
+    assert_eq!(src.inner.reads.last(), Some(&(PART_START + 500)));
 }
 
 // A mirror that could not be read is a fault, not proof that the disc is not UDF.
 #[test]
 fn a_mirror_read_fault_is_not_a_verdict() {
-    use fixture::{FaultyDisc, PART_START, bad_sector};
+    use fixture::PART_START;
     let (mut disc, _) = build_meta_vol(&conformant_meta_vol());
     let mut lvd = [0u8; 2048];
-    disc.read_sectors(34, 1, &mut lvd, false).expect("lvd");
+    disc.read_sectors(34, &mut lvd, false).expect("lvd");
     lvd[446 + 44..446 + 48].copy_from_slice(&500u32.to_le_bytes());
     disc.put_bytes(34, &lvd);
     let mut fe = [0u8; 2048];
-    disc.read_sectors(PART_START + 9, 1, &mut fe, false)
+    disc.read_sectors(PART_START + 9, &mut fe, false)
         .expect("entry");
     disc.put_bytes(PART_START + 500, &fe);
     disc.put_bytes(PART_START + 9, &[0xEE; 2048]);
     disc.put_bytes(PART_START, &[0xEE; 2048]);
-    let mut src = FaultyDisc::new(disc, &[PART_START + 500], bad_sector, 0);
+    let mut src = FaultyDisc::new(disc, &[PART_START + 500], Fault::Sector, 0);
     let got = read_filesystem(&mut src).map(|_| ());
-    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
-}
-
-#[test]
-fn prefetch_ranges_stops_when_the_drive_stops_answering() {
-    use fixture::{AfterFault, FaultyDisc, MemDisc, timed_out};
-    let ranges: Vec<(u32, u32)> = (1..=10).map(|k| (100 * k, 1)).collect();
-    let mut src = FaultyDisc::new(MemDisc::new(), &[100], timed_out, 0).after(AfterFault::Dead);
-    BufferedSectorReader::new(&mut src, 32)
-        .prefetch_ranges(&ranges)
-        .expect("read-ahead is optional");
-    assert!(src.reads.len() <= 3, "{:?}", src.reads);
-}
-
-#[test]
-fn one_hanging_sector_does_not_end_the_prefetch() {
-    use fixture::{FaultyDisc, MemDisc, timed_out};
-    let mut src = FaultyDisc::new(MemDisc::new(), &[103], timed_out, 0);
-    let mut br = BufferedSectorReader::new(&mut src, 32);
-    br.prefetch_ranges(&[(103, 1), (106, 1), (200, 1), (300, 1)])
-        .expect("read-ahead is optional");
-    for lba in [106, 200, 300] {
-        assert!(br.is_prefetched(lba), "{lba}");
-    }
-}
-
-#[test]
-fn a_failed_batch_is_not_sent_again_for_the_sectors_before_the_bad_one() {
-    use fixture::{FaultyDisc, MemDisc, bad_sector};
-    let mut src = FaultyDisc::new(MemDisc::new(), &[40], bad_sector, 0);
-    let mut br = BufferedSectorReader::new(&mut src, 60);
-    let mut sector = [0u8; 2048];
-    for lba in 0..40 {
-        br.read_sectors(lba, 1, &mut sector, true)
-            .unwrap_or_else(|e| panic!("{lba}: {e:?}"));
-    }
-    let sent = br.inner_mut().reads.len();
-    assert!(sent <= 42, "{sent}");
-    assert!(br.read_sectors(40, 1, &mut sector, true).is_err());
-    br.read_sectors(41, 1, &mut sector, true)
-        .expect("past the bad sector");
-}
-
-#[test]
-fn a_stop_in_a_batch_is_not_followed_by_another_read() {
-    use fixture::{FaultyDisc, MemDisc};
-    let mut src = FaultyDisc::new(MemDisc::new(), &[0], || Error::Halted, 0);
-    let mut sector = [0u8; 2048];
-    let got = BufferedSectorReader::new(&mut src, 60).read_sectors(0, 1, &mut sector, true);
-    assert!(matches!(got, Err(Error::Halted)), "{got:?}");
-    assert_eq!(src.reads, [0]);
-}
-
-#[test]
-fn an_answer_between_bus_faults_starts_their_count_again() {
-    use fixture::{FaultyDisc, MemDisc, timed_out};
-    let mut src = FaultyDisc::new(MemDisc::new(), &[100, 300, 500], timed_out, 0);
-    let mut br = BufferedSectorReader::new(&mut src, 32);
-    br.prefetch_ranges(&[(100, 1), (200, 1), (300, 1), (400, 1), (500, 1), (600, 1)])
-        .expect("read-ahead is optional");
-    for lba in [200, 400, 600] {
-        assert!(br.is_prefetched(lba), "{lba}");
-    }
-}
-
-#[test]
-fn an_empty_answer_for_a_single_sector_is_asked_once_more() {
-    struct EmptyFirst(u32);
-    impl SectorSource for EmptyFirst {
-        fn read_sectors(
-            &mut self,
-            _lba: u32,
-            _count: u16,
-            buf: &mut [u8],
-            _recovery: bool,
-        ) -> Result<usize> {
-            self.0 += 1;
-            Ok(if self.0 == 1 { 0 } else { buf.len() })
-        }
-    }
-    let mut src = EmptyFirst(0);
-    let mut sector = [0u8; 2048];
-    BufferedSectorReader::new(&mut src, 1)
-        .read_sectors(0, 1, &mut sector, true)
-        .expect("second answer");
-    assert_eq!(src.0, 2);
-}
-
-// Counts how often each sector is read.
-struct PerSector {
-    disc: fixture::MemDisc,
-    reads: std::collections::HashMap<u32, u32>,
-}
-
-impl SectorSource for PerSector {
-    fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
-        for at in lba..lba + u32::from(n) {
-            *self.reads.entry(at).or_default() += 1;
-        }
-        self.disc.read_sectors(lba, n, buf, r)
-    }
-}
-
-#[test]
-fn the_metadata_partition_is_read_once() {
-    let (disc, meta_start) = build_meta_vol(&conformant_meta_vol());
-    let mut src = PerSector {
-        disc,
-        reads: Default::default(),
-    };
-    let mut buffered = BufferedSectorReader::new(&mut src, 32);
-    read_filesystem_buffered(&mut buffered, 0).expect("mount");
-    let partition = meta_start..meta_start + 8192;
-    let mut seen = 0;
-    for (at, n) in src.reads.iter().filter(|(at, _)| partition.contains(*at)) {
-        seen += 1;
-        assert_eq!(*n, 1, "sector {at}");
-    }
-    assert!(seen > 0);
+    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
 }

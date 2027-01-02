@@ -679,7 +679,10 @@ fn fuller_bup_table(
     udf: &UdfFs,
     ifo: &TtSrpt,
 ) -> Result<Option<(TtSrpt, Vec<u8>, usize)>> {
-    let data = match udf.read_file(reader, "/VIDEO_TS/VIDEO_TS.BUP") {
+    let data = match udf
+        .read_file(reader, "/VIDEO_TS/VIDEO_TS.BUP")
+        .map_err(Error::from)
+    {
         Ok(data) => data,
         Err(e) if fatal_read_of(reader, &e) => return Err(e),
         Err(e) => {
@@ -1023,7 +1026,7 @@ fn parse_vts_file(
     // are relative to (offset 0xC0/`vtsm_vobs` is the *menu* VOBS, not the movie).
     // It's relative to this IFO file, so rebase by the IFO's on-disc LBA (UDF FS).
     let vtstt_vobs = be_u32(&vts_data, VTSTT_VOBS_OFFSET)?;
-    let vob_start_sector = match udf.file_start_lba(reader, path) {
+    let vob_start_sector = match udf.file_start_lba(reader, path).map_err(Error::from) {
         Ok(ifo_lba) => ifo_lba.saturating_add(vtstt_vobs),
         Err(e) if src == ifo_path || fatal_read_of(reader, &e) => return Err(e),
         // The IFO's place on the disc is lost with it: the title VOBS starts at its first VOB.

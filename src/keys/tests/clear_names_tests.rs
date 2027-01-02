@@ -1,6 +1,7 @@
 //! The public whole-disc reader applies one decrypted-name policy even without AACS keys.
 
 use super::*;
+use crate::whole_disc::rename_tests::OverSectorSource;
 
 fn clear_fixture(collision: bool) -> Fx {
     let mut files = vec![stream(1, 2, None)];
@@ -18,11 +19,9 @@ fn clear_whole_disc_names_sector_view_preserves_payload() {
     let fx = clear_fixture(false);
     let mut original = fx.img.source();
     let fs = crate::udf::read_filesystem(&mut original).unwrap();
-    let metadata = fs
-        .read_file(&mut original, "/AACS/Unit_Key_RO.inf")
-        .unwrap();
+    let metadata = fs.contents(&mut original, "/AACS/Unit_Key_RO.inf").unwrap();
     let payload = fs
-        .read_file(&mut original, "/BDMV/STREAM/00001.m2ts")
+        .contents(&mut original, "/BDMV/STREAM/00001.m2ts")
         .unwrap();
     let mut reader = KeyRing::none()
         .whole_disc_reader(&fx.disc, fx.img.source(), None)
@@ -39,13 +38,13 @@ fn clear_whole_disc_names_sector_view_preserves_payload() {
     assert_eq!(names, ["Unit_Key_RO.inf"]);
     assert_eq!(
         renamed
-            .read_file(&mut reader, "/SCAA/Unit_Key_RO.inf")
+            .contents(&mut reader, "/SCAA/Unit_Key_RO.inf")
             .unwrap(),
         metadata
     );
     assert_eq!(
         renamed
-            .read_file(&mut reader, "/BDMV/STREAM/00001.m2ts")
+            .contents(&mut reader, "/BDMV/STREAM/00001.m2ts")
             .unwrap(),
         payload
     );
@@ -56,11 +55,9 @@ fn clear_whole_disc_names_extraction_preserves_payload() {
     let fx = clear_fixture(false);
     let mut original = fx.img.source();
     let fs = crate::udf::read_filesystem(&mut original).unwrap();
-    let metadata = fs
-        .read_file(&mut original, "/AACS/Unit_Key_RO.inf")
-        .unwrap();
+    let metadata = fs.contents(&mut original, "/AACS/Unit_Key_RO.inf").unwrap();
     let payload = fs
-        .read_file(&mut original, "/BDMV/STREAM/00001.m2ts")
+        .contents(&mut original, "/BDMV/STREAM/00001.m2ts")
         .unwrap();
 
     let dest = tempfile::tempdir().unwrap();

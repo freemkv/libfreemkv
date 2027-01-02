@@ -251,7 +251,9 @@ pub(crate) fn content_files_noting(
     let mut aed_sectors = 0u32;
     for (_, path, _, entry) in found {
         let mut aeds = Vec::new();
-        let read = fs.entry_extents_noting(reader, entry, &path, &mut aeds);
+        let read = fs
+            .entry_extents_noting(reader, entry, &path, &mut aeds)
+            .map_err(Error::from);
         if let Err(e) = &read
             && fatal(e)
         {
@@ -739,3 +741,10 @@ impl<S: SectorSource> SectorSource for UnitAligned<S> {
 #[cfg(test)]
 #[path = "whole_disc_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod content_files_tests;
+#[cfg(test)]
+mod rename_mirror_tests;
+#[cfg(test)]
+pub(crate) mod rename_tests;

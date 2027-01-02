@@ -123,7 +123,10 @@ impl<'a> ClipMemo<'a> {
                 continue;
             };
             let path = format!("/BDMV/STREAM/{sub}{name}");
-            match udf_fs.entry_extents(reader, entry, &path) {
+            match udf_fs
+                .entry_extents(reader, entry, &path)
+                .map_err(Error::from)
+            {
                 // A file with no data is no candidate while another may have some.
                 Ok(exts) if !exts.iter().any(|&(lba, n)| lba > 0 && n > 0) => {
                     empty.get_or_insert(exts.into());
@@ -199,7 +202,7 @@ impl Disc {
                         continue;
                     };
                     room = left;
-                    let mpls_data = match udf_fs.read_entry(reader, file) {
+                    let mpls_data = match udf_fs.read_entry(reader, file).map_err(Error::from) {
                         Ok(data) => data,
                         // Not this playlist's fault: a title dropped for it would leave a
                         // shorter list that looks complete.
@@ -387,6 +390,7 @@ impl Disc {
                             &format!("/BDMV/CLIPINF/{id}.clpi"),
                             clpi::HEADER_BYTES,
                         )
+                        .map_err(Error::from)
                         .and_then(|head| clpi::packet_count(&head))
                     {
                         Ok(n) => {
@@ -700,7 +704,10 @@ impl Disc {
                 for entry in xml_files.into_iter().take(MAX_META_FILES.min(tries)) {
                     tries -= 1;
                     let path = format!("{}/{}", dl_path, entry.name);
-                    let data = match udf_fs.read_file_prefix(reader, &path, MAX_META_BYTES) {
+                    let data = match udf_fs
+                        .read_file_prefix(reader, &path, MAX_META_BYTES)
+                        .map_err(Error::from)
+                    {
                         Ok(data) => data,
                         // The scan's reads keep a Stop or a dead bus and end with it.
                         Err(e) if fatal_read_of(reader, &e) => return None,

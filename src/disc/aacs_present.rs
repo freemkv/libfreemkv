@@ -73,7 +73,8 @@ pub(super) fn aacs_hidden_content(
     files.sort_by_key(|e| std::cmp::Reverse(e.size));
     for file in files.into_iter().take(HIDDEN_AACS_FILES) {
         let extents = udf_fs.extents_abs_at(reader, file.meta_lba);
-        let Some(extents) = crate::keys::evidence::survivable(extents, reader)? else {
+        let Some(extents) = crate::keys::evidence::survivable(extents.map_err(Into::into), reader)?
+        else {
             continue;
         };
         // The longest recorded run, cut to the file's 3-sector unit grid for a BD.

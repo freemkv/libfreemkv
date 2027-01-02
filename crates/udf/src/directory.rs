@@ -2,27 +2,26 @@
 
 use super::extents::{FileEntry, MetaMap};
 use super::names::parse_udf_name;
-use super::{DirEntry, MAX_DIR_BYTES, read_sector, rename};
+use super::{DirEntry, read_sector, rename};
 use crate::bytes::{le16, le32};
-use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
-use crate::sector::SectorSource;
+use crate::image::MAX_DIR_BYTES;
+use crate::{Fault, SECTOR_BYTES, SectorRead};
 use std::collections::HashSet;
 
 /// Maximum directory nesting depth followed when building the tree.
 /// Bounds recursion on a corrupt/looping disc; real BD-ROM and DVD trees
 /// are far shallower (BDMV/BACKUP/BDJO is the deepest standard path at 3).
-pub(crate) const MAX_DIR_DEPTH: u32 = 8;
+pub const MAX_DIR_DEPTH: u32 = 8;
 
-// Global cap on directory entries (FIDs) visited across the tree walk. Real
-// discs have at most a few thousand; 100_000 makes a deep/cyclic attack tree
-// terminate in microseconds instead of an astronomical number of visits.
-pub(crate) const MAX_TOTAL_DIR_ENTRIES: usize = 100_000;
+/// Global cap on directory entries (FIDs) visited across the tree walk. Real
+/// discs have at most a few thousand; 100_000 makes a deep/cyclic attack tree
+/// terminate in microseconds instead of an astronomical number of visits.
+pub const MAX_TOTAL_DIR_ENTRIES: usize = 100_000;
 
-// Tree-wide cap on directory sectors read, FID data and allocation-descriptor blocks alike
-// (32 MiB); `sectors_read` below only bounds one directory, and distinct subdirectory ICBs
-// can each declare a full-size extent.
-pub(crate) const MAX_TOTAL_DIR_SECTORS: u32 = 16_384;
+/// Tree-wide cap on directory sectors read, FID data and allocation-descriptor blocks alike
+/// (32 MiB): distinct subdirectory ICBs can each declare a full-size extent.
+pub const MAX_TOTAL_DIR_SECTORS: u32 = 16_384;
 
 // Charges `n` sectors to a walk's cap on directory and descriptor sectors.
 pub(super) fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) -> Result<()> {
@@ -35,26 +34,13 @@ pub(super) fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) 
 
 // What one damaged File Entry or folder costs the walk: about 60 end it, as a dying drive's would,
 // or 8 the drive gave no answer for, each of which may be a 60 s timeout. A folder whose File
-// Entry read but is none costs nothing.
-fn damage_cost(e: &Error) -> u32 {
-    match e {
-        Error::DiscRead {
-            status: None,
-            sense: None,
-            ..
-        } => 2048,
-        _ => 256,
+// Entry read but is none costs nothing. `None` where `e` is not damage to one sector.
+fn damage_cost(e: &Error, reader: &dyn SectorRead) -> Option<u32> {
+    match e.fault(reader)? {
+        Fault::NoAnswer => Some(2048),
+        Fault::Sector => Some(256),
+        Fault::Source | Fault::Ended => None,
     }
-}
-
-// Whether `e` is damage to one sector, which costs one entry of a folder. A Stop, a dead bus, a
-// gone source, a failed call on an image file and a drive that is not ready are not.
-fn is_damage(e: &Error) -> bool {
-    matches!(e, Error::DiscRead { .. })
-        && !e.is_scsi_transport_failure()
-        && !e
-            .scsi_sense()
-            .is_some_and(|s| s.is_not_ready() || s.is_unit_attention())
 }
 
 // Whether the list lost a sector: a rescue leaves it blank. Entries pack without gaps, so a blank
@@ -80,7 +66,7 @@ fn list_lost_a_sector(fids: &[u8], end: usize, at_zero: bool, proven: Option<usi
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_directory(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     dir_sectors: &mut u32,
     meta: &MetaMap,
     meta_lba: u32,
@@ -104,7 +90,7 @@ pub(super) fn walk_directory(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_directory(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     dir_sectors: &mut u32,
     meta: &MetaMap,
     meta_lba: u32,
@@ -183,7 +169,7 @@ fn icb_key(meta: &MetaMap, icb_lba: u32) -> u64 {
 
 // The directory-tree walk (up to MAX_DIR_DEPTH) and what it has spent of its tree-wide caps.
 pub(super) struct Walk<'a> {
-    reader: &'a mut dyn SectorSource,
+    reader: &'a mut dyn SectorRead,
     meta: &'a MetaMap,
     read_leaf_sizes: bool,
     // FIDs visited, and sectors read.
@@ -197,7 +183,7 @@ pub(super) struct Walk<'a> {
 
 impl<'a> Walk<'a> {
     pub(super) fn new(
-        reader: &'a mut dyn SectorSource,
+        reader: &'a mut dyn SectorRead,
         meta: &'a MetaMap,
         read_leaf_sizes: bool,
     ) -> Self {
@@ -221,9 +207,11 @@ impl<'a> Walk<'a> {
 
     // Whether `e` is damage that costs the walk one entry, within its caps; charges what it costs.
     fn absorbs(&mut self, e: &Error) -> bool {
-        is_damage(e)
-            && self.budget <= MAX_TOTAL_DIR_ENTRIES
-            && charge_dir_sectors(&mut self.dir_sectors, damage_cost(e), self.meta).is_ok()
+        let Some(cost) = damage_cost(e, self.reader) else {
+            return false;
+        };
+        self.budget <= MAX_TOTAL_DIR_ENTRIES
+            && charge_dir_sectors(&mut self.dir_sectors, cost, self.meta).is_ok()
     }
 
     fn directory(&mut self, meta_lba: u32, name: &str, depth: u32) -> Result<DirEntry> {
@@ -236,7 +224,7 @@ impl<'a> Walk<'a> {
         // (`damage_cost`).
         let broken = || match depth {
             0 => Error::unread(icb_abs),
-            _ => Error::UdfAdChainTooLong,
+            _ => Error::TooManyDescriptors,
         };
 
         // Only tag 261/266 can be a dir's ICB; any other tag must fail: the caller lists the
@@ -290,7 +278,7 @@ impl<'a> Walk<'a> {
                 dir_data.truncate(base + extent.len as usize);
             }
             if chain.overran {
-                tracing::warn!(target: "freemkv::udf", icb_abs, "directory's extent list overruns its sector; its files may be missing");
+                tracing::warn!(target: "udf", icb_abs, "directory's extent list overruns its sector; its files may be missing");
                 self.incomplete.push(meta_lba);
             }
             dir_data
@@ -302,7 +290,7 @@ impl<'a> Walk<'a> {
         let info = entry.info_length();
         let declared = fid_list_len(&entry, dir_end);
         if info > dir_end as u64 {
-            tracing::warn!(target: "freemkv::udf", icb_abs, info, held = dir_end, "directory's extents hold less than its information length; its files may be missing");
+            tracing::warn!(target: "udf", icb_abs, info, held = dir_end, "directory's extents hold less than its information length; its files may be missing");
             self.incomplete.push(meta_lba);
         }
         let mut entries = Vec::new();
@@ -328,7 +316,7 @@ impl<'a> Walk<'a> {
                 _ => Some("bad FID tag"),
             };
             if let Some(what) = corrupt {
-                tracing::warn!(target: "freemkv::udf", fid_tag = fid.tag, icb_abs, "corrupt directory: {what}");
+                tracing::warn!(target: "udf", fid_tag = fid.tag, icb_abs, "corrupt directory: {what}");
                 self.incomplete.push(meta_lba);
                 // A subdirectory lists empty; the root keeps what parsed before the damage.
                 if depth > 0 {
@@ -363,7 +351,7 @@ impl<'a> Walk<'a> {
             };
             let unread = match &size {
                 Err(e) if self.absorbs(e) => {
-                    tracing::warn!(target: "freemkv::udf", ?name, icb_lba, code = e.code(), "File Entry unreadable; size unknown, listed as 0");
+                    tracing::warn!(target: "udf", ?name, icb_lba, error = %e, "File Entry unreadable; size unknown, listed as 0");
                     true
                 }
                 _ => false,
@@ -377,7 +365,7 @@ impl<'a> Walk<'a> {
             };
             if is_dir && (unread || depth >= MAX_DIR_DEPTH) {
                 if !unread {
-                    tracing::warn!(target: "freemkv::udf", icb_lba, "folder nested too deep: its files are not listed");
+                    tracing::warn!(target: "udf", icb_lba, "folder nested too deep: its files are not listed");
                 }
                 self.incomplete.push(icb_lba);
             } else if is_dir && !self.visited.insert(icb_key(self.meta, icb_lba)) {
@@ -391,8 +379,8 @@ impl<'a> Walk<'a> {
                     Ok(subdir) => child = subdir,
                     // Lose only this folder, as Linux/libudfread do. The tree-wide caps
                     // still end the walk.
-                    Err(e) if matches!(e, Error::UdfAdChainTooLong) || self.absorbs(&e) => {
-                        tracing::warn!(target: "freemkv::udf", code = e.code(), icb_lba, "subdirectory listed empty");
+                    Err(e) if matches!(e, Error::TooManyDescriptors) || self.absorbs(&e) => {
+                        tracing::warn!(target: "udf", error = %e, icb_lba, "subdirectory listed empty");
                         self.incomplete.push(icb_lba);
                     }
                     Err(e) => return Err(e),
@@ -415,12 +403,12 @@ impl<'a> Walk<'a> {
             && pos + Fid::HEADER > dir_end
             && dir_data[pos..declared].starts_with(&Fid::TAG.to_le_bytes());
         if cut || nameless > 0 || repeated > 0 {
-            tracing::warn!(target: "freemkv::udf", icb_abs, cut, nameless, repeated, "directory names files that cannot be listed; they are missing from every copy");
+            tracing::warn!(target: "udf", icb_abs, cut, nameless, repeated, "directory names files that cannot be listed; they are missing from every copy");
             self.incomplete.push(meta_lba);
         }
 
         if list_lost_a_sector(&dir_data[..declared], pos, at_zero, proven) {
-            tracing::warn!(target: "freemkv::udf", icb_abs, pos, "directory list breaks off in a blank sector; files after it are missing from every copy");
+            tracing::warn!(target: "udf", icb_abs, pos, "directory list breaks off in a blank sector; files after it are missing from every copy");
             self.incomplete.push(meta_lba);
         }
 
@@ -435,12 +423,12 @@ impl<'a> Walk<'a> {
 }
 
 /// Read file size (info_length) from a File Entry (261) or Extended File Entry (266) ICB.
-fn read_file_size(reader: &mut dyn SectorSource, meta: &MetaMap, meta_lba: u32) -> Result<u64> {
+fn read_file_size(reader: &mut dyn SectorRead, meta: &MetaMap, meta_lba: u32) -> Result<u64> {
     let entry = FileEntry::read(reader, meta.to_abs(meta_lba)?)?;
     if entry.is_entry() {
         return Ok(entry.info_length());
     }
     // The entry stays listed; its real size is unknown, and every read of it fails.
-    tracing::warn!(target: "freemkv::udf", tag = entry.tag(), sector = entry.abs, "File Entry unreadable (bad tag); size unknown, listed as 0");
+    tracing::warn!(target: "udf", tag = entry.tag(), sector = entry.abs, "File Entry unreadable (bad tag); size unknown, listed as 0");
     Ok(0)
 }

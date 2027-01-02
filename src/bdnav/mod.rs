@@ -53,7 +53,7 @@ fn nav_file<T>(
     path: &str,
     parse: impl Fn(&[u8]) -> Option<T>,
 ) -> Option<T> {
-    match udf.read_file(reader, path) {
+    match udf.read_file(reader, path).map_err(Error::from) {
         Ok(data) => {
             let parsed = parse(&data);
             if parsed.is_none() {

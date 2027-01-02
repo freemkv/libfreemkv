@@ -28,15 +28,15 @@ fn decode_cs0(data: &[u8]) -> String {
         .to_string()
 }
 
-// Parse a UDF filename (an OSTA CS0 string).
-pub(crate) fn parse_udf_name(data: &[u8]) -> String {
+/// Parse a UDF filename (an OSTA CS0 string).
+pub fn parse_udf_name(data: &[u8]) -> String {
     decode_cs0(data)
 }
 
 /// Parse a UDF d-string (fixed-length field with length byte at the end).
 /// Used for Volume Identifier and other UDF descriptor strings.
 /// The first byte of content is a compression ID: 8 = Latin-1, 16 = UTF-16BE.
-pub(crate) fn parse_dstring(data: &[u8]) -> String {
+pub fn parse_dstring(data: &[u8]) -> String {
     let Some(&len) = data.last() else {
         return String::new();
     };

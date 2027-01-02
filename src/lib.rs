@@ -53,6 +53,8 @@ pub(crate) const MUX_APP: &str = concat!("freemkv ", env!("FREEMKV_VERSION"), en
 // Transport-only surface (`--features scsi`, `default-features = false`): `error`
 // = SCSI error variants, `scsi` = passthrough. Rip tree (heavy deps) gated below.
 pub mod error;
+#[cfg(feature = "rip")]
+mod error_from;
 // `halt` is std-only; ungated so the `loom` job (`--features scsi`) can model it.
 pub mod halt;
 pub mod scsi;
@@ -243,6 +245,8 @@ pub use mux::{SchemeInfo, SinkKind, SourceKind, UrlTarget};
 // `ScsiTransport` is the platform trait Drive uses, exposed for out-of-tree
 // backends. `DecryptingSectorSource` wraps any `SectorSource` to decrypt (AACS/CSS).
 #[cfg(feature = "rip")]
+pub use crate::udf::{UdfFs, read_filesystem};
+#[cfg(feature = "rip")]
 pub use mux::select::{PidFilter, StreamSelection};
 #[cfg(feature = "rip")]
 pub use mux::{MuxOptions, MuxOutcome, ScannedTitle, Source, mux_url, mux_with_keys, open_source};
@@ -252,5 +256,3 @@ pub use scsi::{
 };
 #[cfg(feature = "rip")]
 pub use sector::{DecryptingSectorSource, FileSectorSource, SectorSource};
-#[cfg(feature = "rip")]
-pub use udf::{UdfFs, read_filesystem};

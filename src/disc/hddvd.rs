@@ -114,7 +114,13 @@ fn sample_evo(
     sampled: bool,
     largest: bool,
 ) -> Result<SampleHeld> {
-    let Some(exts) = survivable(udf_fs.entry_extents(reader, evo, &evo.name), reader)? else {
+    let Some(exts) = survivable(
+        udf_fs
+            .entry_extents(reader, evo, &evo.name)
+            .map_err(Into::into),
+        reader,
+    )?
+    else {
         return Ok(SampleHeld::Unlocated);
     };
     let total: u64 = exts.iter().map(|e| u64::from(e.1)).sum();
@@ -173,7 +179,7 @@ fn unlisted_packs(
         }
         // An EVO that cannot be located owns nothing: its packs are looked for too.
         let extents = udf_fs.entry_extents(reader, evo, &evo.name);
-        let Some(extents) = survivable(extents, reader)? else {
+        let Some(extents) = survivable(extents.map_err(Into::into), reader)? else {
             continue;
         };
         let room = MAX_HDDVD_EXTENTS - owned.len();
@@ -250,7 +256,12 @@ pub(crate) fn hddvd_content_scrambled(
     // do not show that the disc is clear. One whose size reads now is sampled as any other.
     let mut late = Vec::new();
     for &evo in evos.iter().filter(|e| e.size == 0) {
-        match survivable(udf_fs.file_size_at(reader, evo.meta_lba), reader)? {
+        match survivable(
+            udf_fs
+                .file_size_at(reader, evo.meta_lba)
+                .map_err(Into::into),
+            reader,
+        )? {
             Some(0) => {}
             Some(size) => late.push((size, evo)),
             None => {
@@ -1270,7 +1281,10 @@ impl Disc {
         // error, not an absent file — log it rather than silently falling back.
         let order: Vec<String> = match vti_name {
             None => Vec::new(),
-            Some(n) => match udf_fs.read_file(reader, &format!("/HVDVD_TS/{n}")) {
+            Some(n) => match udf_fs
+                .read_file(reader, &format!("/HVDVD_TS/{n}"))
+                .map_err(crate::error::Error::from)
+            {
                 Ok(bytes) => {
                     let order = parse_vti_clip_order(&bytes);
                     if order.is_empty() {
@@ -1306,7 +1320,10 @@ impl Disc {
             if halt.is_some_and(|h| h.is_cancelled()) {
                 return Err(crate::error::Error::Halted);
             }
-            let (code, what) = match udf_fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) {
+            let (code, what) = match udf_fs
+                .file_extents(reader, &format!("/HVDVD_TS/{name}"))
+                .map_err(crate::error::Error::from)
+            {
                 // `Ok` with NO usable extent (empty/filtered AD list) is unusable
                 // too: else a zero-byte `FEATURE_2.EVO` beside a healthy part one
                 // silently composed a whole-runtime title missing half the movie.

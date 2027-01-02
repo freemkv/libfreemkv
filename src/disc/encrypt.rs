@@ -139,7 +139,7 @@ pub(super) fn index_is_uhd(
     reader: &mut dyn SectorSource,
 ) -> Result<Option<bool>> {
     let index = udf_fs.read_file_prefix(reader, "/BDMV/index.bdmv", 8);
-    let Some(index) = survivable(index, reader)? else {
+    let Some(index) = survivable(index.map_err(Into::into), reader)? else {
         return Ok(None);
     };
     let version = index.get(..8).and_then(|v| v.strip_prefix(b"INDX"));
@@ -154,7 +154,7 @@ fn disc_is_uhd(udf_fs: &udf::UdfFs, reader: &mut dyn SectorSource) -> Result<boo
         return Ok(true);
     }
     let paths = crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::Mkb);
-    let mkb = crate::aacs::read_first(&paths, |p| udf_fs.read_file_prefix(reader, p, 64));
+    let mkb = crate::aacs::read_first(&paths, |p| Ok(udf_fs.read_file_prefix(reader, p, 64)?));
     Ok(survivable(mkb, reader)?
         .and_then(|mkb| mkb_type(&mkb))
         .map(|t| t.generation())
@@ -237,7 +237,7 @@ pub(super) fn capture(
     use crate::aacs;
     let live = from != CaptureFrom::Image;
     let read = aacs::read_first(&aacs::role_paths(udf_fs, aacs::AacsRole::UnitKey), |p| {
-        udf_fs.read_file(reader, p)
+        Ok(udf_fs.read_file(reader, p)?)
     });
     let uk_ro = match (read, from) {
         (Err(e), _) if fatal_read_of(reader, &e) => return Err(e),
@@ -255,7 +255,7 @@ pub(super) fn capture(
     let mut cert_unreadable = false;
     let cc_raw = match aacs::read_first(
         &aacs::role_paths(udf_fs, aacs::AacsRole::ContentCert),
-        |p| udf_fs.read_file(reader, p),
+        |p| Ok(udf_fs.read_file(reader, p)?),
     ) {
         // Every copy is blank (`read_first` warned): an unreadable certificate, not one that
         // may hide bus encryption.
