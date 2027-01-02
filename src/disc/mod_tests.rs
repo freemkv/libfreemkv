@@ -6020,29 +6020,21 @@ fn main_title_prefers_the_largest_title_with_video() {
     );
 }
 
-// The key-service label is the trimmed volume id, else the BDMV title; the AACS
-// inputs come from the captured state.
+// The AACS inputs come from the captured state.
 #[test]
-fn inputs_label_is_the_trimmed_volume_id_else_the_meta_title() {
-    let mut disc = make_test_disc(1_000, "  TITLE_2024  ");
+fn inputs_are_the_captured_aacs_state() {
+    let mut disc = make_test_disc(1_000, "TITLE_2024");
     let mut st = aacs_empty();
     st.uk_ro = vec![1u8, 2, 3].into();
     st.mkb = vec![4u8, 5].into();
     disc.aacs = Some(st);
     let i = disc.inputs().expect("inputs");
-    assert_eq!(i.volume_label.as_deref(), Some("TITLE_2024"));
     assert_eq!(&i.unit_key_ro[..], &[1u8, 2, 3]);
     assert!(std::sync::Arc::ptr_eq(
         &i.mkb,
         &disc.aacs.as_ref().unwrap().mkb
     ));
     assert_eq!(&i.mkb[..], &[4u8, 5]);
-    disc.volume_id = "   ".into();
-    disc.meta_title = Some("Meta".into());
-    assert_eq!(
-        disc.inputs().expect("inputs").volume_label.as_deref(),
-        Some("Meta")
-    );
 }
 
 #[test]

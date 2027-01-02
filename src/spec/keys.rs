@@ -310,11 +310,11 @@ pub const KS_26_FMTS_ANCHOR_EVIDENCE: SpecQuote = SpecQuote {
     id: "KS-26",
     kind: QuoteKind::Evidence,
     source: EVIDENCE,
-    section: "FMTS anchor contract (key decode server)",
-    locator: "key service FMTS anchor handler",
+    section: "FMTS anchor contract (key service protocol)",
+    locator: "freemkv-keysources PROTOCOL.md, POST /v1/keys",
     url: "",
-    text: "the decode server returns the whole set only for an index-1 anchor, and 422 for the \
-           wrong phase",
+    text: "the samples of a segment request come from segments of index 1, and the answer has the \
+           key of every index or is a 404",
 };
 
 pub const KS_27_HDDVD_EVIDENCE: SpecQuote = SpecQuote {
