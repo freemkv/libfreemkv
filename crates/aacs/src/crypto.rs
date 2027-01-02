@@ -139,7 +139,7 @@ pub(crate) fn cbc_decrypt_blocks<C: BlockCipherDecrypt<BlockSize = U16>>(
     // backend pipelines them), then XOR each with its preceding ciphertext.
     const BATCH: usize = 32;
     let len = data.len() / 16 * 16;
-    let mut prev = AACS_IV;
+    let mut prev = u128::from_ne_bytes(AACS_IV);
     let mut blocks = [aes::Block::default(); BATCH];
     for chunk in data[..len].chunks_mut(16 * BATCH) {
         let n = chunk.len() / 16;
@@ -148,24 +148,11 @@ pub(crate) fn cbc_decrypt_blocks<C: BlockCipherDecrypt<BlockSize = U16>>(
         cipher
             .decrypt_blocks_b2b(ciphertext, &mut blocks[..n])
             .expect("one output block per ciphertext block");
-        // The next batch chains off this batch's last CIPHERTEXT block.
-        let mut last = [0u8; 16];
-        last.copy_from_slice(&chunk[(n - 1) * 16..]);
-        // Walk backwards so each block's preceding ciphertext is still intact.
-        for i in (1..n).rev() {
-            let (before, here) = chunk.split_at_mut(i * 16);
-            let iv = &before[(i - 1) * 16..];
-            for (d, (x, v)) in here[..16].iter_mut().zip(blocks[i].iter().zip(iv)) {
-                *d = x ^ v;
-            }
+        for (here, block) in chunk.as_chunks_mut::<16>().0.iter_mut().zip(&blocks) {
+            let ciphertext = u128::from_ne_bytes(*here);
+            *here = (u128::from_ne_bytes((*block).into()) ^ prev).to_ne_bytes();
+            prev = ciphertext;
         }
-        for (d, (x, v)) in chunk[..16]
-            .iter_mut()
-            .zip(blocks[0].iter().zip(prev.iter()))
-        {
-            *d = x ^ v;
-        }
-        prev = last;
     }
 }
 
