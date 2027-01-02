@@ -1,10 +1,10 @@
 use super::*;
 use crate::disc::{Codec, ColorSpace, ContentFormat, FrameRate, Resolution, VideoStream};
-use crate::mux::codec::PictureInfo;
-use crate::mux::codec::coding::{CodingType, Mpeg2Coding};
 use crate::mux::videomap::Medium;
-use crate::packetizer::SourcePos;
 use crate::test_util::parts::{pes_frame, video_stream};
+use packetizer::SourcePos;
+use packetizer::codec::PictureInfo;
+use packetizer::codec::coding::{CodingType, Mpeg2Coding};
 use std::fs::File;
 
 fn fvi_at(path: &std::path::Path, title: &DiscTitle, source: SourceInfo) -> io::Result<FviSink> {

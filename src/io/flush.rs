@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use super::bounded::{BoundedError, bounded_syscall_stall};
 use crate::error::Error;
 use crate::halt::{Halt, Liveness, StallTimer};
-use crate::packetizer::LostUnits;
+use packetizer::LostUnits;
 
 /// T12's window on a network folder, which can hang for good: this long with no flush
 /// progress is `SyncTimeout` (E9056).

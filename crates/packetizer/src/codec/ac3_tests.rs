@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_util::parts::pes_packet;
+use crate::test_util::pes_packet;
 
 fn make_ac3_frame(fscod: u8, frmsizecod: u8) -> Vec<u8> {
     let size = AC3_FRAME_SIZES[frmsizecod as usize][fscod as usize] * 2;
@@ -1317,7 +1317,7 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
     let frame = make_ac3_frame(0, 4);
 
     let mut p1 = Packet {
-        source: Some(crate::packetizer::SourcePos::at_byte(1_000)),
+        source: Some(crate::SourcePos::at_byte(1_000)),
         ..pes_packet(0x1100, Some(90_000), frame[..frame.len() / 2].to_vec())
     };
     p1.data.truncate(frame.len() / 2);
@@ -1326,7 +1326,7 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
     let mut rest = frame[frame.len() / 2..].to_vec();
     rest.extend_from_slice(&make_ac3_frame(0, 4));
     let p2 = Packet {
-        source: Some(crate::packetizer::SourcePos::at_byte(9_000)),
+        source: Some(crate::SourcePos::at_byte(9_000)),
         ..pes_packet(0x1100, Some(180_000), rest)
     };
     let frames = parser.parse(&p2);
@@ -1798,7 +1798,7 @@ fn a_dependent_with_a_damaged_type_still_takes_its_unit() {
 // Work bound: a held unit fed one byte at a time must not copy every mark for every byte.
 #[test]
 fn mark_work_of_a_held_unit_is_linear() {
-    use crate::mux::codec::pesbuf::MARK_WORK;
+    use crate::codec::pesbuf::MARK_WORK;
     let dep = make_eac3_frame(1, 0, 4090);
     let packets = 1 + dep.len();
     let mut parser = Ac3Parser::new();

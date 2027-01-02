@@ -1,6 +1,6 @@
 use super::*;
-use crate::packetizer::Packet;
-use crate::test_util::parts::pes_packet;
+use crate::Packet;
+use crate::test_util::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1200, pts, data)
@@ -323,7 +323,7 @@ fn an_emitted_frame_carries_the_packets_source_offset() {
         vec![0x00, 0x0A, 0x00, 0x08, 0x01, 0xFF, 0x02, 0x03, 0x04, 0x05],
         Some(90_000),
     );
-    pes.source = Some(crate::packetizer::SourcePos::at_byte(7_777));
+    pes.source = Some(crate::SourcePos::at_byte(7_777));
     let frames = parser.parse(&pes);
     assert!(!frames.is_empty(), "the segment is emitted");
     assert_eq!(frames[0].source.map(|s| s.byte), Some(7_777));
@@ -349,7 +349,7 @@ fn a_unit_longer_than_it_declares_is_reported() {
     });
     let warns = events
         .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "mux")
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "packetizer")
         .count();
     assert_eq!(warns, 1);
 }
@@ -365,7 +365,7 @@ fn truncated_units_warn_once_and_are_counted() {
     });
     let warns: Vec<_> = events
         .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "mux")
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "packetizer")
         .collect();
     assert_eq!(warns.len(), 2, "{warns:?}");
     assert_eq!(warns[1].field("units"), Some("50"));

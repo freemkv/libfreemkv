@@ -15,10 +15,10 @@ use crate::disc::{
     MeasuredCicp, Resolution, SampleRate, Stream as DiscStream, VideoStream,
 };
 use crate::labels::LabelPurpose;
-use crate::mux::codec::ac3::ACMOD_CHANNELS;
-use crate::mux::codec::dolby::chan_loc_channels;
-use crate::mux::codec::dts_core::dts_hd_codec;
-use crate::packetizer::{Frame, FrameSource};
+use packetizer::codec::ac3::ACMOD_CHANNELS;
+use packetizer::codec::dolby::chan_loc_channels;
+use packetizer::codec::dts_core::dts_hd_codec;
+use packetizer::{Frame, FrameSource};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Display;
@@ -735,9 +735,9 @@ impl Shared {
         // A coded size the resolution does not stand for is carried to a remux.
         if let DiscStream::Video(v) = &stream {
             let (w, h) = (u32::from(width), u32::from(height));
-            let coded = (w, crate::mux::picture::picture_lines(w, h));
+            let coded = (w, packetizer::picture::picture_lines(w, h));
             if width != 0 && height != 0 && v.resolution.pixels() != Some(coded) {
-                let shown = (w, crate::mux::picture::shown_lines(w, h, v.display_aspect));
+                let shown = (w, packetizer::picture::shown_lines(w, h, v.display_aspect));
                 (self.title.selection_evidence.declared).push(DeclaredTrack {
                     pid: v.pid,
                     pixels: Some(shown),

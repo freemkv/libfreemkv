@@ -6,7 +6,7 @@ use crate::consts::BD_SOURCE_PACKET_BYTES as PKT;
 use crate::error::{E_CSS_KEY_MISSING, E_MP4_INVALID, E_NO_DISC_KEY, E_NO_STREAMS, error_code};
 use crate::keys::KeyRing;
 use crate::mux::resolve::{InputOptions, input};
-use crate::packetizer::Frame;
+use packetizer::Frame;
 
 // A synthetic test key, not key material from any disc.
 const KEY: [u8; 16] = [0x5A; 16];

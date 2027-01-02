@@ -11,14 +11,14 @@ mod fixups;
 mod state;
 mod track;
 
-use super::decode_ts::DtsDeriver;
 use super::ebml;
+use packetizer::decode_ts::DtsDeriver;
 // Clip-boundary timeline-continuity corrector — shared verbatim with the
 // `demux://` sink.
-use super::timeline::TimelineContinuity;
+use packetizer::timeline::TimelineContinuity;
 // Named here so the `super::` paths in the child modules resolve.
-use super::{codec, timeline};
 use crate::disc::{Chapter, Codec};
+use packetizer::{codec, timeline};
 // Production code reaches resolutions only through `VideoStream::resolution`;
 // the fixtures below name the variants directly.
 #[cfg(test)]
@@ -119,7 +119,7 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Cross-clip timeline-continuity corrector (clip-boundary PTS rebasing).
     continuity: TimelineContinuity,
     /// The run's counters, told what damaged timestamps cost at finish.
-    lost: Option<crate::packetizer::LostUnits>,
+    lost: Option<packetizer::LostUnits>,
     cues: Vec<CuePoint>,
     /// Cues were dropped to bound memory; said once.
     cues_thinned: bool,
@@ -199,7 +199,7 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// track). At `finish()` the reserved byte is promoted to 1 for such tracks —
     /// so forced subs are flagged even on discs without vendor label metadata.
     /// A vendor forced flag is cleared only under the cross-track guard in
-    /// `finish()` (see `super::codec::pgs::demotable`).
+    /// `finish()` (see `packetizer::codec::pgs::demotable`).
     pgs_forced_fixups: TrackMap<PgsForcedFixup>,
     /// Deferred `FlagInterlaced` correction. A video track's scan type is written
     /// up-front from the FIRST coded picture, but MPEG-2 `progressive_frame` is a
@@ -287,7 +287,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     pub(crate) fn new_with_timing(
         writer: W,
         tracks: &[MkvTrack],
-        timings: &[crate::packetizer::TrackTiming],
+        timings: &[packetizer::TrackTiming],
         title: Option<&str>,
         duration_secs: f64,
         chapters: &[Chapter],
@@ -302,7 +302,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     fn new_with_app(
         mut writer: W,
         tracks: &[MkvTrack],
-        timings: &[crate::packetizer::TrackTiming],
+        timings: &[packetizer::TrackTiming],
         title: Option<&str>,
         duration_secs: f64,
         chapters: &[Chapter],
@@ -448,7 +448,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     PgsForcedFixup {
                         value_offset,
                         initial_forced: track.is_forced,
-                        tracker: super::codec::pgs::ForcedTracker::new(),
+                        tracker: packetizer::codec::pgs::ForcedTracker::new(),
                     },
                 );
             } else if track.is_forced {
@@ -863,7 +863,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.continuity = TimelineContinuity::with_clips(clips);
     }
 
-    pub(crate) fn set_lost(&mut self, lost: crate::packetizer::LostUnits) {
+    pub(crate) fn set_lost(&mut self, lost: packetizer::LostUnits) {
         self.lost = Some(lost);
     }
 
@@ -907,9 +907,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
         duration_ns: Option<u64>,
         block_additional: Option<&[u8]>,
         src_byte: Option<u64>,
-        scan: Option<super::codec::FieldOrder>,
+        scan: Option<packetizer::codec::FieldOrder>,
     ) -> io::Result<()> {
-        use super::codec::{FieldOrder, PictureInfo, coding::CodingType, coding::Mpeg2Coding};
+        use packetizer::codec::{FieldOrder, PictureInfo, coding::CodingType, coding::Mpeg2Coding};
         // A P frame picture carrying `scan`.
         let coding = scan.map(|o| {
             PictureInfo::mpeg2(
@@ -952,7 +952,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         duration_ns: Option<u64>,
         block_additional: Option<&[u8]>,
         src_byte: Option<u64>,
-        coding: Option<super::codec::PictureInfo>,
+        coding: Option<packetizer::codec::PictureInfo>,
         discard_padding_ns: i64,
     ) -> io::Result<()> {
         // This picture's measured scan type, tallied for the FlagInterlaced majority.
@@ -995,7 +995,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             track_idx,
             is_video,
             src_byte,
-            is_video.then_some(super::timeline::SeamPic { keyframe, coding }),
+            is_video.then_some(packetizer::timeline::SeamPic { keyframe, coding }),
         ) else {
             return Ok(());
         };
@@ -1018,7 +1018,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         if let Some(scan) = scan
             && let Some(fixup) = self.flag_interlaced_fixups.get_mut(&track_idx)
         {
-            use super::codec::FieldOrder;
+            use packetizer::codec::FieldOrder;
             match scan {
                 FieldOrder::Progressive => fixup.progressive_pics += 1,
                 FieldOrder::Tff => {
@@ -1049,7 +1049,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // A VfW-compatibility track is stamped with DTS: its deriver takes every kept
         // frame in decode order, on the continuous timeline (so a clip join is one clock).
         if let Some(d) = self.vfw_dts.get_mut(track_idx).and_then(Option::as_mut) {
-            let ticks = |ns| super::codec::ns_to_ticks(ns) + VFW_DTS_BIAS_90K;
+            let ticks = |ns| packetizer::codec::ns_to_ticks(ns) + VFW_DTS_BIAS_90K;
             let jumps = self.jumps.get_mut(track_idx);
             let jumped = jumps.and_then(|(pts, _)| pts.push(pts_ns, NS_PER_SEC));
             if let Some(limit) = damaged.or(jumped) {

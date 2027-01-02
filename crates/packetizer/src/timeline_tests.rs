@@ -1,7 +1,7 @@
 use super::*;
-use crate::mux::codec::coding::CodingType;
-use crate::test_util::parts;
-use crate::test_util::parts::pes_packet;
+use crate::codec::coding::CodingType;
+use crate::test_util;
+use crate::test_util::pes_packet;
 
 const S: i64 = 1_000_000_000; // 1 second in ns
 
@@ -172,7 +172,7 @@ fn output_never_rewinds_and_a_bad_frame_never_strands() {
 
 // The output offset `from_clips` computes for a clip: the sum of every
 // earlier clip's playable duration, minus its own IN.
-fn plan_offset_for(clips: &[crate::disc::Clip], want: &crate::disc::Clip) -> i64 {
+fn plan_offset_for(clips: &[titles::Clip], want: &titles::Clip) -> i64 {
     let mut cum = 0i64;
     for c in clips {
         let in_ns = mpls_ticks_to_ns(c.in_time);
@@ -185,7 +185,7 @@ fn plan_offset_for(clips: &[crate::disc::Clip], want: &crate::disc::Clip) -> i64
     cum
 }
 
-fn clips_with_spans() -> Vec<crate::disc::Clip> {
+fn clips_with_spans() -> Vec<titles::Clip> {
     let mut clips = seamless_branching_clips();
     // Each clip's stream occupies a contiguous run of the feed. Sizes are
     // arbitrary but ordered and contiguous, which is what the plan checks.
@@ -253,7 +253,7 @@ fn material_outside_its_own_clips_marks_is_dropped_and_counted() {
 }
 
 // A distrusted plan places a frame with a byte offset as a fresh plan places it without one.
-fn places_by_marks(plan: &mut SeamPlan, clips: &[crate::disc::Clip]) {
+fn places_by_marks(plan: &mut SeamPlan, clips: &[titles::Clip]) {
     let mut fresh = SeamPlan::from_clips(clips).expect("plan");
     assert_eq!(
         plan.place(7_900_000_000_000, 0, true, Some(6_500_000)),
@@ -297,10 +297,10 @@ fn a_broken_span_map_is_not_trusted() {
 fn a_clip_split_across_two_play_items_keeps_both_halves() {
     // One file, one span. Two PlayItems: [0s,10s) then [10s,20s).
     const SPAN: (u64, u64) = (0, 4_000_000);
-    let mk = |in_t: u32, out_t: u32| crate::disc::Clip {
+    let mk = |in_t: u32, out_t: u32| titles::Clip {
         feed_span: Some(SPAN),
         duration_secs: 10.0,
-        ..parts::clip("00001", in_t, out_t)
+        ..test_util::clip("00001", in_t, out_t)
     };
     // 45 kHz ticks: 10 s = 450_000, 20 s = 900_000.
     let clips = vec![mk(0, 450_000), mk(450_000, 900_000)];
@@ -325,7 +325,7 @@ fn a_clip_split_across_two_play_items_keeps_both_halves() {
 
 /// A coded-type-only picture: the keyframe I, else a P.
 fn pic(keyframe: bool) -> SeamPic {
-    use crate::mux::codec::PictureInfo;
+    use crate::codec::PictureInfo;
     let ct = if keyframe {
         CodingType::I
     } else {
@@ -343,7 +343,7 @@ fn pic(keyframe: bool) -> SeamPic {
 #[test]
 fn the_in_mark_never_keeps_a_picture_whose_reference_it_dropped() {
     const F: i64 = 41_708_333; // one 23.976 fps frame (ns)
-    let clips = vec![crate::disc::Clip {
+    let clips = vec![titles::Clip {
         marks_on_pes_clock: true,
         feed_span: Some((0, 1_000_000)),
         clip_id: "00001".into(),
@@ -370,9 +370,9 @@ fn the_in_mark_never_keeps_a_picture_whose_reference_it_dropped() {
 /// One clip, IN = 1 s, OUT = 10 s, and a placer of `(display ns, keyframe, coding type)`
 /// pictures in decode order returning which were kept.
 fn place_run(pics: &[(i64, bool, CodingType)]) -> (Vec<bool>, u64) {
-    let clips = vec![crate::disc::Clip {
+    let clips = vec![titles::Clip {
         feed_span: Some((0, 1_000_000)),
-        ..parts::clip("00001", 45_000, 450_000)
+        ..test_util::clip("00001", 45_000, 450_000)
     }];
     let mut plan = SeamPlan::from_clips(&clips).expect("one clip");
     let kept = pics
@@ -381,7 +381,7 @@ fn place_run(pics: &[(i64, bool, CodingType)]) -> (Vec<bool>, u64) {
         .map(|(i, &(ns, keyframe, ct))| {
             let p = SeamPic {
                 keyframe,
-                coding: Some(crate::mux::codec::PictureInfo::coding_type_only(ct)),
+                coding: Some(crate::codec::PictureInfo::coding_type_only(ct)),
             };
             plan.place_picture(ns, 0, true, Some(i as u64), p).is_some()
         })
@@ -583,11 +583,11 @@ fn a_nine_hundred_clip_title_resolves_every_frame_correctly() {
     const N: u32 = 900;
     const CLIP_TICKS: u32 = 10 * 45_000; // 10s each
     const CLIP_BYTES: u64 = 5_000_000;
-    let clips: Vec<crate::disc::Clip> = (0..N)
-        .map(|i| crate::disc::Clip {
+    let clips: Vec<titles::Clip> = (0..N)
+        .map(|i| titles::Clip {
             duration_secs: 10.0,
             feed_span: Some((i as u64 * CLIP_BYTES, (i as u64 + 1) * CLIP_BYTES)),
-            ..parts::clip(&format!("{i:05}"), i * CLIP_TICKS, (i + 1) * CLIP_TICKS)
+            ..test_util::clip(&format!("{i:05}"), i * CLIP_TICKS, (i + 1) * CLIP_TICKS)
         })
         .collect();
     let mut plan = SeamPlan::from_clips(&clips).expect("plan");
@@ -634,8 +634,8 @@ fn one_clip_file_behind_every_play_item_is_not_distinguishable_by_byte() {
     const N: u32 = 8;
     const SPAN: (u64, u64) = (0, 40_000_000_000);
     const SEG: u32 = 600 * 45_000; // 10 min per sub-range
-    let clips: Vec<crate::disc::Clip> = (0..N)
-        .map(|i| crate::disc::Clip {
+    let clips: Vec<titles::Clip> = (0..N)
+        .map(|i| titles::Clip {
             marks_on_pes_clock: true,
             clip_id: "00001".into(), // the SAME file every time
             in_time: i * SEG,
@@ -683,11 +683,11 @@ fn marks_that_do_not_advance_are_placed_by_provenance() {
     const N: u32 = 4;
     const SEG: u32 = 600 * 45_000;
     const CLIP_BYTES: u64 = 4_000_000_000;
-    let clips: Vec<crate::disc::Clip> = (0..N)
-        .map(|i| crate::disc::Clip {
+    let clips: Vec<titles::Clip> = (0..N)
+        .map(|i| titles::Clip {
             duration_secs: 600.0,
             feed_span: Some((i as u64 * CLIP_BYTES, (i as u64 + 1) * CLIP_BYTES)),
-            ..parts::clip(&format!("{i:05}"), 0, SEG)
+            ..test_util::clip(&format!("{i:05}"), 0, SEG)
         })
         .collect();
     let mut plan =
@@ -719,10 +719,10 @@ fn marks_that_do_not_advance_are_placed_by_provenance() {
 fn marks_that_do_not_advance_are_still_refused_without_spans() {
     const N: u32 = 4;
     const SEG: u32 = 600 * 45_000;
-    let clips: Vec<crate::disc::Clip> = (0..N)
-        .map(|i| crate::disc::Clip {
+    let clips: Vec<titles::Clip> = (0..N)
+        .map(|i| titles::Clip {
             duration_secs: 600.0,
-            ..parts::clip(&format!("{i:05}"), 0, SEG)
+            ..test_util::clip(&format!("{i:05}"), 0, SEG)
         })
         .collect();
     assert!(SeamPlan::from_clips(&clips).is_none());
@@ -734,10 +734,10 @@ fn marks_that_do_not_advance_are_still_refused_without_spans() {
 fn a_restarting_clock_table_without_spans_is_still_refused() {
     const N: u32 = 6;
     const CLIP_TICKS: u32 = 600 * 45_000;
-    let clips: Vec<crate::disc::Clip> = (0..N)
-        .map(|i| crate::disc::Clip {
+    let clips: Vec<titles::Clip> = (0..N)
+        .map(|i| titles::Clip {
             duration_secs: 600.0,
-            ..parts::clip(&format!("{i:05}"), 0, CLIP_TICKS)
+            ..test_util::clip(&format!("{i:05}"), 0, CLIP_TICKS)
         })
         .collect();
     assert!(
@@ -749,7 +749,7 @@ fn a_restarting_clock_table_without_spans_is_still_refused() {
 /// Build a real seamless-branching clip table (`00801.mpls`, 11 PlayItems, marks
 /// read off the disc) so the arithmetic is pinned to measured ground truth
 /// rather than to invented numbers.
-fn seamless_branching_clips() -> Vec<crate::disc::Clip> {
+fn seamless_branching_clips() -> Vec<titles::Clip> {
     // (in_time, out_time) in 45kHz ticks, verbatim from the disc.
     const MARKS: [(u32, u32); 11] = [
         (188955000, 271486824),
@@ -767,9 +767,9 @@ fn seamless_branching_clips() -> Vec<crate::disc::Clip> {
     MARKS
         .iter()
         .enumerate()
-        .map(|(i, &(in_time, out_time))| crate::disc::Clip {
+        .map(|(i, &(in_time, out_time))| titles::Clip {
             duration_secs: (out_time - in_time) as f64 / 45_000.0,
-            ..parts::clip(&format!("{i:05}"), in_time, out_time)
+            ..test_util::clip(&format!("{i:05}"), in_time, out_time)
         })
         .collect()
 }
@@ -1060,8 +1060,8 @@ fn only_blu_ray_gets_a_mark_driven_plan() {
     assert!(bd.seams.is_some(), "Blu-ray marks are PES-clock positions");
 
     // The same table with its marks on another clock (DVD, HD-DVD).
-    let off_clock: Vec<crate::disc::Clip> = (clips.iter().cloned())
-        .map(|c| crate::disc::Clip {
+    let off_clock: Vec<titles::Clip> = (clips.iter().cloned())
+        .map(|c| titles::Clip {
             marks_on_pes_clock: false,
             ..c
         })
@@ -1074,13 +1074,13 @@ fn only_blu_ray_gets_a_mark_driven_plan() {
 
     // And an HD-DVD-shaped table — contiguous, title-relative, strictly
     // increasing, so the shared-clock check alone would have accepted it.
-    let hddvd: Vec<crate::disc::Clip> = [(0u32, 132_690_000u32), (132_690_000, 288_489_000)]
+    let hddvd: Vec<titles::Clip> = [(0u32, 132_690_000u32), (132_690_000, 288_489_000)]
         .iter()
         .enumerate()
-        .map(|(i, &(in_time, out_time))| crate::disc::Clip {
+        .map(|(i, &(in_time, out_time))| titles::Clip {
             marks_on_pes_clock: false,
             duration_secs: 0.0,
-            ..parts::clip(&format!("{i}"), in_time, out_time)
+            ..test_util::clip(&format!("{i}"), in_time, out_time)
         })
         .collect();
     assert!(
@@ -1122,13 +1122,13 @@ fn a_second_video_track_keeps_the_reorder_safe_window() {
 // placed (a missed crossing strands a track).
 #[test]
 fn a_restarting_clock_falls_back_to_inference() {
-    let mk = |marks: &[(u32, u32)]| -> Vec<crate::disc::Clip> {
+    let mk = |marks: &[(u32, u32)]| -> Vec<titles::Clip> {
         marks
             .iter()
             .enumerate()
-            .map(|(i, &(in_time, out_time))| crate::disc::Clip {
+            .map(|(i, &(in_time, out_time))| titles::Clip {
                 duration_secs: 0.0,
-                ..parts::clip(&format!("{i}"), in_time, out_time)
+                ..test_util::clip(&format!("{i}"), in_time, out_time)
             })
             .collect()
     };
@@ -1156,12 +1156,12 @@ fn a_restarting_clock_falls_back_to_inference() {
 fn contiguous_clips_produce_a_constant_offset() {
     // 0..2948.6667s, 2948.6667..6410.8667s, chained exactly.
     let marks = [(0u32, 132_690_000u32), (132_690_000, 288_489_000)];
-    let clips: Vec<crate::disc::Clip> = marks
+    let clips: Vec<titles::Clip> = marks
         .iter()
         .enumerate()
-        .map(|(i, &(in_time, out_time))| crate::disc::Clip {
+        .map(|(i, &(in_time, out_time))| titles::Clip {
             duration_secs: (out_time - in_time) as f64 / 45_000.0,
-            ..parts::clip(&format!("{i}"), in_time, out_time)
+            ..test_util::clip(&format!("{i}"), in_time, out_time)
         })
         .collect();
     let mut plan = SeamPlan::from_clips(&clips).expect("plan");
@@ -1630,13 +1630,13 @@ fn extreme_video_pts_does_not_overflow_the_epoch_bump() {
 // `(in, out, feed span)`, marks in 45 kHz ticks.
 type Marks = (u32, u32, Option<(u64, u64)>);
 
-fn marked(list: &[Marks]) -> Vec<crate::disc::Clip> {
+fn marked(list: &[Marks]) -> Vec<titles::Clip> {
     list.iter()
         .enumerate()
-        .map(|(i, &(in_time, out_time, feed_span))| crate::disc::Clip {
+        .map(|(i, &(in_time, out_time, feed_span))| titles::Clip {
             feed_span,
             duration_secs: 0.0,
-            ..parts::clip(&format!("{i}"), in_time, out_time)
+            ..test_util::clip(&format!("{i}"), in_time, out_time)
         })
         .collect()
 }
@@ -1773,9 +1773,9 @@ fn a_repeat_with_other_marks_is_not_trusted() {
 #[test]
 fn a_trimmed_picture_of_unknown_coding_may_be_referenced() {
     const F: i64 = 41_708_333;
-    let clips = vec![crate::disc::Clip {
+    let clips = vec![titles::Clip {
         feed_span: Some((0, 1_000_000)),
-        ..parts::clip("00001", 45_000, 450_000)
+        ..test_util::clip("00001", 45_000, 450_000)
     }];
     let mut plan = SeamPlan::from_clips(&clips).expect("one clip");
     let unknown = SeamPic {
@@ -1922,8 +1922,8 @@ fn b_pictures_across_the_pts_wrap_keep_their_place() {
 // The parser knows a closed GOP's leading pictures need nothing before it.
 #[test]
 fn a_closed_gop_after_a_trimmed_reference_keeps_its_leading_pictures() {
-    use crate::mux::codec::CodecParser;
-    use crate::mux::codec::mpeg2::Mpeg2Parser;
+    use crate::codec::CodecParser;
+    use crate::codec::mpeg2::Mpeg2Parser;
 
     let clips = marked(&[
         (0, 450_000, Some((0, 1000))),
@@ -1993,12 +1993,10 @@ fn a_picture_on_an_out_mark_of_any_tick_is_kept() {
     for k in 0..9u32 {
         let clips = marked(&[(45_000, 450_000 + k, Some((0, 1_000_000)))]);
         let mut plan = SeamPlan::from_clips(&clips).expect("one clip");
-        let end = crate::mux::codec::pts_to_ns(2 * (450_000 + i64::from(k)));
+        let end = crate::codec::pts_to_ns(2 * (450_000 + i64::from(k)));
         let b = SeamPic {
             keyframe: false,
-            coding: Some(crate::mux::codec::PictureInfo::coding_type_only(
-                CodingType::B,
-            )),
+            coding: Some(crate::codec::PictureInfo::coding_type_only(CodingType::B)),
         };
         for (raw, p) in [(end - 3 * F, pic(true)), (end, pic(false)), (end - F, b)] {
             assert!(

@@ -87,7 +87,7 @@ fn vc1_picture(frame_rbsp: &[u8], seq_header: Option<&[u8]>) -> Option<Vc1Pic> {
 
 /// The first sequence header BDU (`00 00 01 0F` up to the next start code) in `es`: a
 /// codec private's BITMAPINFOHEADER extra data, or an access unit.
-pub(crate) fn seq_header_in(es: &[u8]) -> Option<&[u8]> {
+pub fn seq_header_in(es: &[u8]) -> Option<&[u8]> {
     let pos = find_code(es, 0, SC_SEQUENCE_HEADER)?;
     Some(header_unit(es, pos))
 }
@@ -101,7 +101,7 @@ fn header_unit(es: &[u8], pos: usize) -> &[u8] {
 /// and a field pair without a B field; `Some(false)` for B and BI, which nothing
 /// references (SMPTE 421M §7.1.1.4). A sequence header inside `au` replaces
 /// `seq_header` first. `None` without a picture or an advanced-profile sequence header.
-pub(crate) fn au_is_reference(au: &[u8], seq_header: &mut Option<Vec<u8>>) -> Option<bool> {
+pub fn au_is_reference(au: &[u8], seq_header: &mut Option<Vec<u8>>) -> Option<bool> {
     let is_reference = |payload: &[u8], seq_header: Option<&[u8]>| {
         vc1_picture(payload, seq_header).map(|pic| matches!(pic, Vc1Pic::Intra | Vc1Pic::Predicted))
     };
@@ -417,7 +417,7 @@ pub(crate) fn parse_vc1_resolution(sh: &[u8]) -> Option<(u32, u32)> {
 
 // WMV3 is VC-1 Simple/Main profile: no start codes and no sequence header (SMPTE 421M), so only
 // a container that carries the BITMAPINFOHEADER can hold it. A private with a header is not it.
-pub(crate) fn vfw_is_wmv3(codec_private: Option<&[u8]>) -> bool {
+pub fn vfw_is_wmv3(codec_private: Option<&[u8]>) -> bool {
     codec_private.is_some_and(|cp| {
         cp.get(16..20)
             .is_some_and(|f| f.eq_ignore_ascii_case(b"WMV3"))

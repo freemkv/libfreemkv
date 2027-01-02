@@ -315,7 +315,7 @@ pub fn input(
     url: &str,
     opts: &InputOptions,
     ctx: &crate::ctx::Ctx,
-) -> io::Result<Box<dyn crate::packetizer::FrameSource>> {
+) -> io::Result<Box<dyn packetizer::FrameSource>> {
     let source = super::source::open_source(url, crate::disc::ScanOptions::default(), ctx)?;
     let mux = super::driver::MuxOptions {
         raw: opts.raw,
@@ -336,7 +336,7 @@ pub(crate) fn open_stream_url(
     url: &str,
     opts: &InputOptions,
     ctx: &crate::ctx::Ctx,
-) -> io::Result<Box<dyn crate::packetizer::FrameSource>> {
+) -> io::Result<Box<dyn packetizer::FrameSource>> {
     // A container or stream holds one title: it is opened whatever the index says.
     if let Some(index @ 1..) = opts.title_index {
         tracing::warn!(target: "mux", index, "this input has one title; opening it instead of the one asked for");
@@ -374,7 +374,7 @@ fn open_container(
     url: &str,
     opts: &InputOptions,
     ctx: &crate::ctx::Ctx,
-) -> io::Result<Box<dyn crate::packetizer::FrameSource>> {
+) -> io::Result<Box<dyn packetizer::FrameSource>> {
     let parsed = parse_url(url);
     match parsed {
         StreamUrl::M2ts { ref path } => {
@@ -559,7 +559,7 @@ pub fn output(
     url: &str,
     title: &crate::disc::DiscTitle,
     source: Option<&super::videomap::SourceInfo>,
-) -> io::Result<Box<dyn crate::packetizer::FrameSink>> {
+) -> io::Result<Box<dyn packetizer::FrameSink>> {
     let parsed = parse_url(url);
     Ok(super::pes_output::PesOutput::of(&parsed)?
         .open(title, source, None)?
@@ -576,7 +576,7 @@ pub(crate) struct OutputFlush<'a> {
 // Demuxer-side state derived from a `DiscTitle`: codec parser table (by PID),
 // PID-to-track index map, and initial `TsDemuxer`/`PsDemuxer` (per format).
 pub(crate) type DemuxState = (
-    Vec<(u16, Box<dyn super::codec::CodecParser>)>,
+    Vec<(u16, Box<dyn packetizer::codec::CodecParser>)>,
     Vec<(u16, usize)>,
     Option<super::ts::TsDemuxer>,
     Option<super::ps::PsDemuxer>,
@@ -602,15 +602,15 @@ pub(crate) fn build_demux_state(title: &DiscTitle, format: ContentFormat) -> Dem
         // dependent access unit for a BlockAdditional.
         let parser = match s {
             crate::disc::Stream::Video(v) if v.is_mvc_dependent() => {
-                super::codec::parser_for_mvc_dependent(codec, is_ps)
+                packetizer::codec::parser_for_mvc_dependent(codec, is_ps)
             }
             crate::disc::Stream::Audio(a) if a.is_mp2_extension() => {
-                super::codec::parser_for_mp2_extension()
+                packetizer::codec::parser_for_mp2_extension()
             }
             crate::disc::Stream::Audio(a) if is_ps && codec == crate::disc::Codec::Lpcm => {
-                Box::new(super::codec::lpcm::LpcmParser::for_dvd_track(a))
+                Box::new(packetizer::codec::lpcm::LpcmParser::for_dvd_track(a))
             }
-            _ => super::codec::parser_for_codec(codec, None, is_ps),
+            _ => packetizer::codec::parser_for_codec(codec, None, is_ps),
         };
         parsers.push((pid, parser));
     }

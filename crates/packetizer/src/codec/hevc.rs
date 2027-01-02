@@ -425,7 +425,7 @@ impl CodecParser for HevcParser {
             #[cfg(test)]
             GUARD_DROPS.with(|c| c.set(c.get() + 1));
             tracing::warn!(
-                target: "mux",
+                target: "packetizer",
                 src = ?pes.source,
                 frame_len = frame_data.len(),
                 keyframe,
@@ -516,7 +516,7 @@ impl CodecParser for HevcParser {
         // content). Fall back to it only if the SPS can't be parsed.
         let chroma = parse_sps_chroma(sps).unwrap_or_else(|| {
             tracing::warn!(
-                target: "mux",
+                target: "packetizer",
                 "HEVC SPS unparseable; hvcC declares 8-bit 4:2:0"
             );
             SpsChroma {

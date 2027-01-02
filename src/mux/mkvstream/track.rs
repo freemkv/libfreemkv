@@ -186,7 +186,7 @@ pub(super) fn parse_track(
     /// would only skew laced-frame spacing, so treat it as absent.
     const MAX_DEFAULT_DURATION_NS: u64 = 60 * 1_000_000_000;
     let mut default_dur: Option<u64> = None;
-    let mut timing = crate::packetizer::TrackTiming::default();
+    let mut timing = packetizer::TrackTiming::default();
     // RFC 9559 5.1.4.1.19: Language defaults to "eng".
     let (mut codec_id, mut lang, mut name) = (String::new(), String::from("eng"), String::new());
     let mut bcp47: Option<Option<String>> = None;
@@ -510,7 +510,7 @@ pub(super) struct TrackRow {
     /// Used to space the frames of a LACED Block, whose second and later frames
     /// carry an "underdetermined" timestamp per RFC 9559 §10.3.5.
     pub(super) default_duration_ns: Option<u64>,
-    pub(super) timing: crate::packetizer::TrackTiming,
+    pub(super) timing: packetizer::TrackTiming,
     /// PCM whose samples are rewritten to 24-bit big-endian on read.
     pub(super) pcm: Option<PcmIn>,
     /// PCM whose depth is still to be inferred from its blocks.

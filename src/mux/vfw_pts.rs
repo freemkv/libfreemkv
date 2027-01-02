@@ -11,8 +11,8 @@
 //! anchor waits for the next one; frames of every track leave in read order, so a
 //! frame read after a waiting anchor waits with it.
 
-use crate::mux::codec::vc1;
-use crate::packetizer::Frame;
+use packetizer::Frame;
+use packetizer::codec::vc1;
 use std::collections::VecDeque;
 
 // Frames held behind one waiting anchor before it is placed from the frame period: high

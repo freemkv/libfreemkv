@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_util::parts::pes_packet;
+use crate::test_util::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
@@ -638,7 +638,7 @@ fn flush_adds_no_phantom_frame_after_the_last_real_packet() {
 fn an_emitted_frame_carries_the_packets_source_offset() {
     let mut p = MpegAudioParser::new();
     let mut pes = make_pes(mp3_frame(), Some(90_000));
-    pes.source = Some(crate::packetizer::SourcePos::at_byte(7_777));
+    pes.source = Some(crate::SourcePos::at_byte(7_777));
     let f = p.parse(&pes);
     assert!(!f.is_empty(), "the frame is emitted");
     assert_eq!(f[0].source.map(|s| s.byte), Some(7_777));

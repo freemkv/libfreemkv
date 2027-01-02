@@ -86,7 +86,7 @@ const HDR10_LUMINANCE_UNIT: f64 = 0.0001;
 // only when measured from bitstream SEI.
 pub(super) fn write_hdr10<W: Write + Seek>(
     w: &mut W,
-    h: &crate::mux::codec::Hdr10Metadata,
+    h: &packetizer::codec::Hdr10Metadata,
 ) -> io::Result<()> {
     let chroma = |v: u16| -> f64 { v as f64 * HDR10_CHROMATICITY_UNIT };
     let lum = |v: u32| -> f64 { v as f64 * HDR10_LUMINANCE_UNIT };

@@ -105,9 +105,9 @@ impl DvdSubParser {
             let have = data.len();
             let declared = size.unwrap_or(0);
             if self.mismatched == 0 {
-                tracing::warn!(target: "mux", have, declared, "dvdsub: a subpicture unit does not have its declared size; it is left out if it ends before its control sequence");
+                tracing::warn!(target: "packetizer", have, declared, "dvdsub: a subpicture unit does not have its declared size; it is left out if it ends before its control sequence");
             } else {
-                tracing::debug!(target: "mux", have, declared, "dvdsub: a subpicture unit does not have its declared size; it is left out if it ends before its control sequence");
+                tracing::debug!(target: "packetizer", have, declared, "dvdsub: a subpicture unit does not have its declared size; it is left out if it ends before its control sequence");
             }
             self.mismatched += 1;
         }
@@ -137,7 +137,7 @@ impl DvdSubParser {
     fn note_malformed(&mut self) {
         self.lost += 1;
         if !std::mem::replace(&mut self.malformed_warned, true) {
-            tracing::warn!(target: "mux", "dvdsub: a subpicture unit with a malformed size is left out");
+            tracing::warn!(target: "packetizer", "dvdsub: a subpicture unit with a malformed size is left out");
         }
     }
 }
@@ -165,7 +165,7 @@ impl CodecParser for DvdSubParser {
             None => {
                 // A gap truncated the open SPU; its continuation cannot be spliced.
                 if pes.discontinuity && self.pending.take().is_some() {
-                    tracing::debug!(target: "mux", "dvdsub: a subpicture unit cut by a gap or join is left out");
+                    tracing::debug!(target: "packetizer", "dvdsub: a subpicture unit cut by a gap or join is left out");
                 }
                 if self.pending.is_some() {
                     // Continuation: append, bounded by the unit's cap.
@@ -234,7 +234,7 @@ impl CodecParser for DvdSubParser {
         // by the end of the title is left out and is no loss.
         let last = self.take_if_complete(true);
         if self.mismatched > 1 {
-            tracing::warn!(target: "mux", units = self.mismatched, "dvdsub: subpicture units did not have their declared size");
+            tracing::warn!(target: "packetizer", units = self.mismatched, "dvdsub: subpicture units did not have their declared size");
         }
         last.into_iter().collect()
     }

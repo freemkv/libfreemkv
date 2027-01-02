@@ -1,6 +1,6 @@
 use super::*;
-use crate::packetizer::Packet;
-use crate::test_util::parts::pes_packet;
+use crate::Packet;
+use crate::test_util::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1011, pts, data)
@@ -119,7 +119,7 @@ fn a_gap_resync_onto_an_open_gop_emits_no_leading_b_pictures() {
     pes.push(lost);
     pes.push(pic_au(0x01, 0x9C, 8));
     pes.extend(open_gop(10));
-    let mut gate = crate::mux::resync::ResyncGate::new();
+    let mut gate = crate::resync::ResyncGate::new();
     let f: Vec<AccessUnit> = pes
         .iter()
         .flat_map(|x| p.parse(x))
@@ -146,7 +146,7 @@ fn a_gap_leaves_its_loss_to_the_gate() {
     ];
     let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(frame_nos(&f), [7, 9, 8]);
-    let mut gate = crate::mux::resync::ResyncGate::new();
+    let mut gate = crate::resync::ResyncGate::new();
     for x in &f {
         gate.admit(true, x.discontinuity, x.keyframe);
     }
@@ -616,7 +616,7 @@ fn mvc_passthrough_keeps_param_sets_inband() {
 fn parser_for_mvc_dependent_h264_is_passthrough() {
     // The dependent-view stream must get a passthrough parser: a PPS in a
     // non-keyframe AU is kept in-band, not stripped like the base parser.
-    let mut p = crate::mux::codec::parser_for_mvc_dependent(crate::disc::Codec::H264, false);
+    let mut p = crate::codec::parser_for_mvc_dependent(titles::Codec::H264, false);
     let mut d = Vec::new();
     d.extend_from_slice(&h264_nal(0x68, &[0xCE, 0x01])); // PPS (8)
     d.extend_from_slice(&h264_nal(0x74, &[0x11, 0x22])); // slice-ext (20)
@@ -665,7 +665,7 @@ fn h264_populates_measured_coding_type_and_source() {
     use super::super::coding::CodingType;
     // Slice-header body = first_mb_in_slice=0 ('1') then slice_type ue(v):
     // 0x88='1 0001000'->I (7); 0x98='1 00110..'->P (5); 0x9C='1 00111..'->B (6).
-    let src = crate::packetizer::SourcePos::at_byte(8192);
+    let src = crate::SourcePos::at_byte(8192);
     let parse = |nal_type: u8, body: u8| {
         let mut p = primed();
         let mut pe = make_pes(h264_nal(nal_type, &[body]), Some(0));
@@ -2137,7 +2137,7 @@ fn poc_slice(hdr: u8, slice_type: u32, lsb: u32) -> Vec<u8> {
 
 // A B-pyramid GOP `I P Bref B B` with order counts `p, 4, 2, 6` after the I.
 fn pyramid_gop(p_lsb: u32, pts: i64) -> Vec<Packet> {
-    use crate::mux::decode_ts::test_es::H264Sps;
+    use crate::decode_ts::test_es::H264Sps;
     let mut first = vec![0, 0, 1];
     first.extend(H264Sps::default().nal());
     first.extend(poc_slice(0x65, 7, 0));
@@ -2316,7 +2316,7 @@ fn field_pes(
     bottom: bool,
     pts: i64,
 ) -> Packet {
-    use crate::mux::decode_ts::test_es::H264Sps;
+    use crate::decode_ts::test_es::H264Sps;
     let mut d = Vec::new();
     if sps {
         d.extend([0, 0, 1]);
@@ -2398,7 +2398,7 @@ fn a_lost_b_field_does_not_pair_with_the_next_i_field() {
 
 #[test]
 fn a_level_too_low_for_the_picture_infers_the_largest_dpb() {
-    use crate::mux::decode_ts::test_es::H264Sps;
+    use crate::decode_ts::test_es::H264Sps;
     // 120x68 = 8160 macroblocks against level 3.0's MaxDpbMbs of 8100.
     let sps = H264Sps {
         level_idc: 30,
@@ -2445,7 +2445,7 @@ fn paff_pes(
     pts: i64,
     dts: i64,
 ) -> Packet {
-    use crate::mux::decode_ts::test_es::H264Sps;
+    use crate::decode_ts::test_es::H264Sps;
     let mut d = Vec::new();
     if sps {
         d.extend([0, 0, 1]);

@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_util::parts::pes_packet;
+use crate::test_util::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
@@ -352,7 +352,7 @@ fn short_sync_header_waits_for_continuation() {
 fn a_frame_carries_its_packets_source() {
     let mut parser = AdtsParser::new();
     let mut p = make_pes(adts_frame(64), Some(90_000));
-    p.source = Some(crate::packetizer::SourcePos::at_byte(4_242));
+    p.source = Some(crate::SourcePos::at_byte(4_242));
     let frames = parser.parse(&p);
     assert!(!frames.is_empty(), "a valid ADTS frame is emitted");
     assert_eq!(frames[0].source.map(|s| s.byte), Some(4_242));
@@ -2313,7 +2313,7 @@ fn discontinuity_drops_partial_frame_and_reanchors() {
     p.parse(&make_pes(data[..10].to_vec(), Some(0)));
     let mut fresh = make_pes(data.clone(), Some(180000));
     fresh.discontinuity = true;
-    fresh.source = Some(crate::packetizer::SourcePos::at_byte(4096));
+    fresh.source = Some(crate::SourcePos::at_byte(4096));
     let mut frames = p.parse(&fresh);
     frames.extend(p.flush()); // after a gap the first frame chains (the PES may start in a fragment): EOS confirms it
     assert_eq!(frames.len(), 1);
@@ -2458,7 +2458,7 @@ fn warnings(frame: &[u8], times: i64) -> Vec<String> {
     });
     events
         .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "mux")
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "packetizer")
         .map(|e| e.message().to_string())
         .collect()
 }

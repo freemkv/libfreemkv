@@ -12,9 +12,9 @@ use crate::disc::{
     VideoStream,
 };
 use crate::mux::resolve::build_iso_pipeline;
-use crate::packetizer::FrameSource;
 use crate::test_util::parts::extent;
 use crate::{Medium, SectorSource, SourceInfo, output};
+use packetizer::FrameSource;
 use std::path::PathBuf;
 
 /// DVD video PES stream_id (0xE0).
@@ -317,7 +317,7 @@ fn fvi_sink_indexes_real_mpeg2_pipeline_output() {
 // `type:"?"`/`src:null` just because `PictureInfo` is MPEG-2-specific.
 #[test]
 fn fvi_sink_indexes_non_mpeg2_frames_codec_agnostically() {
-    use crate::packetizer::{Frame, SourcePos};
+    use packetizer::{Frame, SourcePos};
 
     let dir = tempdir();
     let path = dir.join("nocoding.fvi");

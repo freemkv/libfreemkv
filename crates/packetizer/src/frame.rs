@@ -1,6 +1,7 @@
 //! The packet a parser takes, the frame that comes out, and where frames come from and go.
 
-use crate::mux::codec::{AccessUnit, PictureInfo};
+use crate::Error;
+use crate::codec::{AccessUnit, PictureInfo};
 
 /// A reassembled PES packet with timestamp info.
 #[derive(Debug, Clone)]
@@ -82,14 +83,14 @@ pub struct Frame {
     /// Codec-agnostic per-picture coding info (field order / type / pulldown),
     /// set by the video parser; `None` for audio/subtitle frames, codecs that
     /// do not yet fill it, and the deserialize hop. The muxer reads it through
-    /// the `crate::mux::codec::PictureInfo` accessors to stamp `FieldOrder` /
+    /// the `crate::codec::PictureInfo` accessors to stamp `FieldOrder` /
     /// `DefaultDuration` — never re-deriving from the bitstream.
     pub coding: Option<PictureInfo>,
 }
 
 impl Frame {
     /// The access unit `unit` of track `track`.
-    pub(crate) fn from_unit(track: usize, unit: AccessUnit) -> Self {
+    pub fn from_unit(track: usize, unit: AccessUnit) -> Self {
         Self {
             discard_padding_ns: 0,
             track,
@@ -113,8 +114,8 @@ pub struct TrackTiming {
 }
 
 /// Where PES frames come from (pipeline design §2.2): an opened input's title (its
-/// [`DiscTitle`](crate::disc::DiscTitle) track table) and its frames. Built by
-/// [`crate::input`] / [`crate::open_source`] for every input scheme.
+/// [`DiscTitle`](titles::DiscTitle) track table) and its frames. Built by
+/// `libfreemkv::input` and `libfreemkv::open_source` for every input scheme.
 ///
 /// `Send` so a source can move to the mux's producer thread.
 pub trait FrameSource: Send {
@@ -128,7 +129,7 @@ pub trait FrameSource: Send {
     }
 
     /// The title being read: its tracks, codec setup, chapters. Stable across reads.
-    fn info(&self) -> &crate::disc::DiscTitle;
+    fn info(&self) -> &titles::DiscTitle;
 
     /// Container timing metadata, indexed in the same order as `info().streams`.
     fn track_timing(&self, _track: usize) -> TrackTiming {
@@ -175,7 +176,7 @@ pub trait FrameSource: Send {
 }
 
 /// Where PES frames go (pipeline design §2.2): a container or wire writer, opened by
-/// [`crate::output`] for every output scheme with the title it writes.
+/// `libfreemkv::output` for every output scheme with the title it writes.
 ///
 /// `Send` so a sink can move to the mux's write consumer thread.
 pub trait FrameSink: Send {
@@ -220,7 +221,7 @@ pub trait FrameSink: Send {
     /// AAC or Opus it cannot frame, video that never reached a keyframe (`m2ts://`, `mpg://`),
     /// a sound or video track whose every frame was left out (`mkv://`, `mpg://`, `demux://`),
     /// and an MPEG-2 multichannel extension track whose packets arrived (every sink with no
-    /// mapping for it). Tracks the plan already left out are in [`crate::fit_report`], not here.
+    /// mapping for it). Tracks the plan already left out are in `libfreemkv::fit_report`, not here.
     fn undelivered_streams(&self) -> Vec<usize> {
         Vec::new()
     }
@@ -234,9 +235,7 @@ pub fn finish_once<S>(
     run: fn(&mut S) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     if let Some(ok) = *ended(sink) {
-        return ok
-            .then_some(())
-            .ok_or_else(|| crate::error::Error::StreamClosed.into());
+        return ok.then_some(()).ok_or_else(|| Error::Closed.into());
     }
     *ended(sink) = Some(true);
     let r = run(sink);

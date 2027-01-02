@@ -44,7 +44,7 @@ pub struct MkvTrack {
     /// uses), NOT at construction — the SEI is only known once the elementary
     /// stream is parsed. When `Some`, the serializer emits MasteringMetadata +
     /// MaxCLL/MaxFALL inside Colour; when `None` they are omitted entirely.
-    pub hdr10: Option<crate::mux::codec::Hdr10Metadata>,
+    pub hdr10: Option<packetizer::codec::Hdr10Metadata>,
     /// Blu-ray 3D (MVC): the dependent (right-eye) view's `(subset_sps, pps)`
     /// NAL units, from which the serializer builds the `mvcC`
     /// MVCDecoderConfigurationRecord (ISO/IEC 14496-15 §7.6.2) for the track's
@@ -95,8 +95,8 @@ pub(crate) fn is_mappable(s: &crate::disc::Stream) -> bool {
 }
 
 // The pre-mux plan's reason `mkv://` leaves stream `s` out: no Matroska CodecID.
-pub(crate) fn fit_refusal(s: &crate::disc::Stream) -> Option<crate::packetizer::SkipReason> {
-    use crate::packetizer::SkipReason;
+pub(crate) fn fit_refusal(s: &crate::disc::Stream) -> Option<packetizer::SkipReason> {
+    use packetizer::SkipReason;
     (!is_mappable(s)).then_some(match s {
         crate::disc::Stream::Video(_) => SkipReason::UnmappableVideo,
         crate::disc::Stream::Audio(_) => SkipReason::UnmappableAudio,

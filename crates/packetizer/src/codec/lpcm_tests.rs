@@ -1,6 +1,6 @@
 use super::*;
-use crate::packetizer::Packet;
-use crate::test_util::parts::{audio_stream, pes_packet};
+use crate::Packet;
+use crate::test_util::{audio_stream, pes_packet};
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
@@ -512,7 +512,7 @@ fn bd_16bit_repack_round_trips_at_16_bit() {
 fn an_emitted_frame_carries_the_packets_source_offset() {
     let mut p = LpcmParser::new();
     let mut pes = make_pes(bd(3, 1, &[0xDE, 0xAD, 0xBE, 0xEF]), Some(90_000));
-    pes.source = Some(crate::packetizer::SourcePos::at_byte(7_777));
+    pes.source = Some(crate::SourcePos::at_byte(7_777));
     let f = p.parse(&pes);
     assert!(!f.is_empty(), "the frame is emitted");
     assert_eq!(f[0].source.map(|s| s.byte), Some(7_777));
@@ -811,20 +811,19 @@ fn one_damaged_dvd_header_keeps_the_block_phase() {
 }
 
 // A DVD title whose tables declare one stereo 48 kHz LPCM track, and that track's parser.
-fn dvd_title_and_parser() -> (crate::disc::DiscTitle, Box<dyn CodecParser>) {
-    use crate::disc::{Codec, Stream};
-    let mut title = crate::disc::DiscTitle::empty();
+fn dvd_title_and_parser() -> (titles::DiscTitle, Box<dyn CodecParser>) {
+    use titles::{Codec, Stream};
+    let mut title = titles::DiscTitle::empty();
     title
         .streams
         .push(Stream::Audio(audio_stream(0xBDA0, Codec::Lpcm)));
-    let (mut parsers, ..) =
-        crate::mux::resolve::build_demux_state(&title, crate::disc::ContentFormat::DvdPs);
-    (title, parsers.remove(0).1)
+    let parser = LpcmParser::for_dvd_track(&audio_stream(0xBDA0, Codec::Lpcm));
+    (title, Box::new(parser))
 }
 
 #[test]
 fn a_wrong_ifo_layout_is_corrected_from_the_packets() {
-    use crate::disc::{AudioChannels, Stream};
+    use titles::{AudioChannels, Stream};
     let (mut title, mut p) = dvd_title_and_parser();
     let mut out = p.parse(&make_pes(dvd(0x00, &[1, 2]), Some(0)));
     out.extend(p.parse(&make_pes(dvd(0x00, &[3, 4]), None)));
@@ -911,10 +910,10 @@ fn a_lone_dvd_packet_of_another_layout_comes_out_at_the_end() {
 // A DVD parser whose tables say mono, so a stereo header (0x81) contradicts them.
 fn parser_declared_mono() -> LpcmParser {
     let (mut title, _) = dvd_title_and_parser();
-    let crate::disc::Stream::Audio(a) = &mut title.streams[0] else {
+    let titles::Stream::Audio(a) = &mut title.streams[0] else {
         panic!("the track is audio");
     };
-    a.channels = crate::disc::AudioChannels::Mono;
+    a.channels = titles::AudioChannels::Mono;
     LpcmParser::for_dvd_track(a)
 }
 

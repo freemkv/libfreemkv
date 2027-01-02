@@ -9,12 +9,12 @@
 //! can't carry are **excluded, never silently dropped** — [`fit_report`] says why.
 
 use crate::disc::{Codec, DiscTitle, Stream as DiscStream};
-use crate::mux::hevc::{KeyLoss, cut_tail, nal_length_size};
-use crate::mux::timeline::{
+use packetizer::hevc::{KeyLoss, cut_tail, nal_length_size};
+use packetizer::timeline::{
     DISCONTINUITY_BACKSTEP_NS, FORWARD_JUMP_NS, JUMP_PICTURES, JUMP_RETURN_NS,
 };
-use crate::packetizer::{FitReport, SkipReason};
-use crate::packetizer::{Frame, FrameSink};
+use packetizer::{FitReport, SkipReason};
+use packetizer::{Frame, FrameSink};
 use std::io::{self, Seek, SeekFrom, Write};
 
 mod audio;
@@ -255,10 +255,10 @@ pub struct Mp4Sink<W: Write + Seek> {
     /// extension tracks whose packets arrived (the plan never lists those).
     dropped: Vec<(usize, SkipReason)>,
     /// MPEG-2 multichannel extension tracks (no MP4 mapping), reported once packets arrive.
-    excluded: crate::packetizer::UnstoredExtensions,
+    excluded: packetizer::UnstoredExtensions,
     /// Clip-join PTS correction, shared with the MKV muxer and the demux sink: a
     /// multi-clip playlist's source PTS resets or jumps at each join.
-    timeline: crate::mux::timeline::TimelineContinuity,
+    timeline: packetizer::timeline::TimelineContinuity,
     /// The video stream that drives the timeline's epochs.
     ref_video: Option<usize>,
     /// Frames the timeline placed (the denominator for its drop count).
@@ -270,7 +270,7 @@ pub struct Mp4Sink<W: Write + Seek> {
     // Damaged video access units, and those left out behind a lost keyframe.
     damaged_units: u64,
     /// The run's counters, told what damaged timestamps cost at finish.
-    lost: Option<crate::packetizer::LostUnits>,
+    lost: Option<packetizer::LostUnits>,
 }
 
 impl<W: Write + Seek> Mp4Sink<W> {
@@ -325,12 +325,12 @@ impl<W: Write + Seek> Mp4Sink<W> {
                     // The coded size replaces the bucket's where it can be read and the shape
                     // is known: a stated aspect, or the bucket's own shape (the same ratio, or
                     // squeezed in width only).
-                    let coded = crate::mux::picture::coded_picture_size(v.codec, &cp)
+                    let coded = packetizer::picture::coded_picture_size(v.codec, &cp)
                         .filter(|&(w, h)| (1..=0xFFFF).contains(&w) && (1..=0xFFFF).contains(&h));
-                    let lines = |(w, h)| (w, crate::mux::picture::picture_lines(w, h));
+                    let lines = |(w, h)| (w, packetizer::picture::picture_lines(w, h));
                     let ((w, h), aspect) = match (coded, v.display_aspect) {
                         (Some((cw, ch)), Some(a)) => {
-                            let shown = crate::mux::picture::shown_lines(cw, ch, Some(a));
+                            let shown = packetizer::picture::shown_lines(cw, ch, Some(a));
                             ((cw, shown), Some(a))
                         }
                         (Some(size), None) => {
@@ -399,8 +399,8 @@ impl<W: Write + Seek> Mp4Sink<W> {
             reserve,
             ended: None,
             plan: report,
-            excluded: crate::packetizer::UnstoredExtensions::new(title, "MP4"),
-            timeline: crate::mux::timeline::TimelineContinuity::with_clips(&title.clips),
+            excluded: packetizer::UnstoredExtensions::new(title, "MP4"),
+            timeline: packetizer::timeline::TimelineContinuity::with_clips(&title.clips),
             ref_video,
             frames_mapped: 0,
             dropped_pre_key: 0,
@@ -458,7 +458,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
         bx(b"moov", &moov)
     }
 
-    pub(crate) fn set_lost(&mut self, lost: crate::packetizer::LostUnits) {
+    pub(crate) fn set_lost(&mut self, lost: packetizer::LostUnits) {
         self.lost = Some(lost);
     }
 
@@ -639,7 +639,8 @@ impl<W: Write + Seek + Send> FrameSink for Mp4Sink<W> {
 
     fn finish(&mut self) -> io::Result<()> {
         // Not re-run on retry: the drops would be recorded twice.
-        crate::packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
+        packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
+            .map_err(crate::error_from::of_output)
     }
 
     // The streams finish() had to drop — see final_report() for reasons. Folded into

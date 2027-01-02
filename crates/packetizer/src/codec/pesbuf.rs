@@ -7,7 +7,7 @@
 
 use super::Packet;
 use super::pts_to_ns;
-use crate::packetizer::SourcePos;
+use crate::SourcePos;
 
 // What a PES contributes to the bytes it carried, returned as a unit so a caller cannot mix
 // fields from different packets. The time is in nanoseconds, already converted.

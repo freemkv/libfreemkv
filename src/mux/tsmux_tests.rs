@@ -1158,8 +1158,8 @@ fn video_presented_before_the_seeding_audio_keeps_its_offset() {
 // S0a goldens (design §7 "m2ts goldens", MPG3-1, MPG4-3)
 // ════════════════════════════════════════════════════════════════════
 
-use crate::mux::codec::pts_to_ns;
-use crate::mux::decode_ts::test_es::{self as es, H264Sps};
+use packetizer::codec::pts_to_ns;
+use packetizer::decode_ts::test_es::{self as es, H264Sps};
 
 /// FNV-1a 64: a stable digest for recorded golden output.
 fn fnv(bytes: &[u8]) -> u64 {

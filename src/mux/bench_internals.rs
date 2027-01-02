@@ -7,12 +7,11 @@ use std::io::{self, Seek, Write};
 
 use super::codec::{CodecParser, parser_for_codec};
 use super::mkv::{MkvMuxer, MkvTrack};
-use super::ts::TsDemuxer;
+use super::ts::{PesPacket, TsDemuxer};
 use crate::disc::{
     AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose, Resolution,
     SampleRate, Stream, VideoStream,
 };
-use crate::packetizer::Packet;
 
 /// BD-TS demuxer: counts what each feed completes instead of handing the packets out.
 pub struct TsDemux(TsDemuxer);
@@ -35,14 +34,14 @@ impl TsDemux {
     }
 }
 
-fn count(pes: Vec<Packet>) -> (usize, usize) {
+fn count(pes: Vec<PesPacket>) -> (usize, usize) {
     (pes.len(), pes.iter().map(|p| p.data.len()).sum())
 }
 
 /// The production codec parser for `codec` (BD flavour).
 pub struct Parser {
     inner: Box<dyn CodecParser>,
-    out: Vec<super::codec::AccessUnit>,
+    out: Vec<super::codec::Frame>,
 }
 
 impl Parser {
@@ -56,7 +55,7 @@ impl Parser {
 
     /// Parse one PES. Returns `(frames, frame bytes)` emitted by it.
     pub fn parse(&mut self, pts: Option<i64>, data: Vec<u8>) -> (usize, usize) {
-        let pes = Packet {
+        let pes = PesPacket {
             pid: 0x1100,
             pts,
             dts: None,

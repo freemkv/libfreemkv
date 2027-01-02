@@ -20,7 +20,7 @@ use super::dropgate::DropTally;
 use super::mpegaudio::FREE_SEARCHED;
 use super::pesbuf::{PesBuf, PesFacts};
 use super::{AccessUnit, Packet};
-use crate::mux::timeline::DISCONTINUITY_BACKSTEP_NS;
+use crate::timeline::DISCONTINUITY_BACKSTEP_NS;
 
 // Most bytes held after a lock while waiting for the next timestamp (see place_lock).
 const MAX_HOLD: usize = 64 * 1024;
@@ -202,7 +202,7 @@ impl AudioFrames {
             match self.first_confirmed_header(data) {
                 // A stream joined mid-frame: drop the fragment before a confirmed header.
                 Some(at) => {
-                    tracing::debug!(target: "mux", bytes = at, "skipped a leading partial audio frame");
+                    tracing::debug!(target: "packetizer", bytes = at, "skipped a leading partial audio frame");
                     data = &data[at..];
                 }
                 // Nothing here proves a header: the first frame must chain. Raw AAC passes as it is.
@@ -225,7 +225,7 @@ impl AudioFrames {
             }];
         }
         if !self.framed && self.raw_packets > 0 {
-            tracing::warn!(target: "mux", packets = self.raw_packets, "audio packets before the first frame header were stored as they came; they may not decode");
+            tracing::warn!(target: "packetizer", packets = self.raw_packets, "audio packets before the first frame header were stored as they came; they may not decode");
         }
         self.framed = true;
         // Audio PES packets are small. Refuse pathological accumulation before
@@ -619,7 +619,7 @@ impl AudioFrames {
 
     fn warn_jump(&mut self, p: i64) {
         if !std::mem::replace(&mut self.jump_warned, true) {
-            tracing::warn!(target: "mux", pts_ns = p, "audio timestamp jump beyond the lost bytes; treated as a discontinuity");
+            tracing::warn!(target: "packetizer", pts_ns = p, "audio timestamp jump beyond the lost bytes; treated as a discontinuity");
         }
     }
 
@@ -806,7 +806,7 @@ impl AudioFrames {
         }
         if key == (self.sync.fixed)(&head) && self.next_pts <= last {
             if !std::mem::replace(&mut self.backstop_logged, true) {
-                tracing::debug!(target: "mux", pts_ns = self.next_pts, last_ns = last, "audio PTS would not advance; continuing from the last frame");
+                tracing::debug!(target: "packetizer", pts_ns = self.next_pts, last_ns = last, "audio PTS would not advance; continuing from the last frame");
             }
             self.next_pts = last.saturating_add(d as i64);
         }

@@ -8,7 +8,7 @@
 use super::startcode::BitReader;
 use super::{AccessUnit, CodecParser, Packet};
 
-const DTS_CORE_SYNC: [u8; 4] = [0x7F, 0xFE, 0x80, 0x01];
+pub(crate) const DTS_CORE_SYNC: [u8; 4] = [0x7F, 0xFE, 0x80, 0x01];
 // DTS-HD extension syncword.
 pub(crate) const DTS_HD_EXT_SYNC: [u8; 4] = [0x64, 0x58, 0x20, 0x25];
 
@@ -138,7 +138,7 @@ impl DtsParser {
         au: Vec<u8>,
         au_pts: i64,
         dur_ns: i64,
-        src: Option<crate::packetizer::SourcePos>,
+        src: Option<crate::SourcePos>,
         fault: Option<DropReason>,
         out: &mut Vec<AccessUnit>,
     ) {
@@ -365,7 +365,7 @@ impl DtsParser {
 
     fn note_core_only(&mut self, pts_ns: i64) {
         if self.core_only == 0 {
-            tracing::warn!(target: "mux", pts_ns, "dts: damaged extension data; keeping only the lossy core of this access unit");
+            tracing::warn!(target: "packetizer", pts_ns, "dts: damaged extension data; keeping only the lossy core of this access unit");
         }
         self.core_only += 1;
     }
@@ -543,7 +543,7 @@ impl DtsParser {
 
     /// Source offset for that same unit — from the SAME packet as its PTS,
     /// which is the property the shared buffer exists to guarantee.
-    fn front_source(&self) -> Option<crate::packetizer::SourcePos> {
+    fn front_source(&self) -> Option<crate::SourcePos> {
         self.acc.front().source
     }
 }
@@ -714,7 +714,7 @@ impl CodecParser for DtsParser {
             self.unframed += evicted;
             let units = self.core_only_bytes().map_or(1, |n| (evicted / n).max(1));
             self.evicted += units as u64;
-            tracing::warn!(target: "mux", bytes = evicted, "dts: the buffer limit was reached; the oldest bytes were discarded");
+            tracing::warn!(target: "packetizer", bytes = evicted, "dts: the buffer limit was reached; the oldest bytes were discarded");
             // The packet's own front went: its time names a lost unit, as in `skip_lost`.
             if evicted > held
                 && pts_ns != self.last_front_pts
@@ -864,10 +864,10 @@ impl CodecParser for DtsParser {
             self.tally
                 .record_collateral_drop(pts, 0, self.unframed, "no-frame");
         } else if self.unframed > MAX_AU_BYTES {
-            tracing::warn!(target: "mux", bytes = self.unframed, "dts: data outside any access unit was discarded");
+            tracing::warn!(target: "packetizer", bytes = self.unframed, "dts: data outside any access unit was discarded");
         }
         if self.core_only > 0 {
-            tracing::warn!(target: "mux", "dts: {} access unit(s) kept as lossy core only: extension data damaged", self.core_only);
+            tracing::warn!(target: "packetizer", "dts: {} access unit(s) kept as lossy core only: extension data damaged", self.core_only);
         }
         // Aggregate drop report at end-of-stream (warn-level, always visible).
         self.tally.log_summary();
@@ -924,7 +924,7 @@ impl DtsParser {
         }
         if out.len() >= most && !self.acc.is_empty() {
             let bytes = self.acc.len();
-            tracing::warn!(target: "mux", bytes, "dts: too many access units at once; the rest is discarded");
+            tracing::warn!(target: "packetizer", bytes, "dts: too many access units at once; the rest is discarded");
             let pts = self.front_pts();
             self.tally
                 .record_collateral_drop(pts, 0, bytes, "unit-limit");
@@ -1065,7 +1065,7 @@ enum NextCore {
 }
 
 // Byte length shared by both 32-bit DTS syncwords (core and EXSS).
-const SYNCWORD_BYTES: usize = DTS_CORE_SYNC.len();
+pub(crate) const SYNCWORD_BYTES: usize = DTS_CORE_SYNC.len();
 
 // EXSS header field bit widths (ETSI TS 102 114). `bHeaderSizeType` selects short form
 // (`nuExtSSHeaderSize` 8b, `nuExtSSFsize` 16b) or long (12/20b).
@@ -1374,12 +1374,12 @@ fn core_header_drop_reason(au: &[u8]) -> Option<DropReason> {
 pub(crate) const DTS_AMODE_CHANNELS: [u8; DTS_AMODE_COUNT as usize] =
     [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8];
 // Core EXT_AUDIO_ID of the XCh extension: one discrete rear-centre channel (DTS-ES 6.1).
-const DTS_EXT_AUDIO_XCH: u32 = 0;
+pub(crate) const DTS_EXT_AUDIO_XCH: u32 = 0;
 
 // Channel count of one access unit, for Matroska Channels: the first EXSS asset's
 // `nuTotalNumChs` when present (DTS-HD 7.1 carries a 5.1 core), else the core header.
 // `None` when neither can be read. See also `lacks_channel_total`.
-pub(crate) fn au_channels(au: &[u8]) -> Option<u8> {
+pub fn au_channels(au: &[u8]) -> Option<u8> {
     if au.starts_with(&DTS_HD_EXT_SYNC) {
         return exss_total_channels(au);
     }
@@ -1399,7 +1399,7 @@ fn exss_behind_core(au: &[u8]) -> Option<&[u8]> {
 
 /// Whether `au` has an extension substream behind its core whose channel total cannot be
 /// read: `au_channels` then gives the core's count, which may not be the stream's.
-pub(crate) fn lacks_channel_total(au: &[u8]) -> bool {
+pub fn lacks_channel_total(au: &[u8]) -> bool {
     au.starts_with(&DTS_CORE_SYNC)
         && exss_behind_core(au).is_some_and(|ext| exss_total_channels(ext).is_none())
 }
@@ -1470,4 +1470,4 @@ fn exss_total_channels(buf: &[u8]) -> Option<u8> {
 
 #[cfg(test)]
 #[path = "dts_tests.rs"]
-pub(crate) mod tests;
+mod tests;

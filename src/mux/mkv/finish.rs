@@ -2,7 +2,7 @@
 
 use super::fixups::{ChannelSource, Layout, patch};
 use super::{MkvMuxer, TIMESTAMP_SCALE_NS, ebml};
-use crate::mux::decode_ts::DtsCounters;
+use packetizer::decode_ts::DtsCounters;
 use std::io::{self, Seek, Write};
 
 // Bytes of one Seek entry the SeekHead reserves: a fixed-width SeekID and SeekPosition.
@@ -116,7 +116,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
             );
         }
         self.continuity
-            .check_drops(self.continuity.dropped_total(), self.frame_count)?;
+            .check_drops(self.continuity.dropped_total(), self.frame_count)
+            .map_err(crate::error_from::of_output)?;
         // The source declared no duration up-front (DURATION was reserved as a
         // placeholder). Derive the real runtime from the muxed timeline so the
         // Segment declares it — and so the BPS tags below can be computed.
@@ -131,7 +132,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
         // Correct FlagForced for PGS tracks from what the mux saw (in-place rewrite).
         // PROMOTE (0->1) a track whose displays all carry `forced_on_flag`. DEMOTE
-        // (1->0) a vendor-labelled track that contradicts it, per [`super::codec::pgs::demotable`].
+        // (1->0) a vendor-labelled track that contradicts it, per [`packetizer::codec::pgs::demotable`].
         let shown = || self.pgs_forced_fixups.values().map(|f| f.tracker.facts());
         let disc_uses_forced_flag = shown().any(|facts| facts.forced_displays > 0);
         let busiest = shown().map(|facts| facts.displays).max().unwrap_or(0);
@@ -143,7 +144,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     patches.push((f.value_offset, vec![1]));
                 }
             } else if f.initial_forced
-                && super::codec::pgs::demotable(facts, disc_uses_forced_flag, busiest)
+                && packetizer::codec::pgs::demotable(facts, disc_uses_forced_flag, busiest)
             {
                 tracing::info!(
                     target: "mux",

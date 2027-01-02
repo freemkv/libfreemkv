@@ -12,9 +12,9 @@ pub(crate) use titles::dvd_streams::{
     dvd_audio_pid, dvd_mpeg_audio_extension_pid, dvd_mpeg_audio_pid, dvd_subtitle_pid,
 };
 
-use super::codec::startcode::find_start_code;
 use crate::bytes::{be16_at, be32_at};
 use memchr::memmem::Finder;
+use packetizer::codec::startcode::find_start_code;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
@@ -61,7 +61,7 @@ pub struct PsPacket {
     /// Source position of this PES's start code, stamped at the demux seam
     /// from the producer's known stream offset. `None` when the demuxer was fed
     /// without a base offset.
-    pub source: Option<crate::packetizer::SourcePos>,
+    pub source: Option<packetizer::SourcePos>,
 }
 
 /// Canonical DVD video PID. DVD-Video carries a single MPEG-2 video elementary stream; both
@@ -474,7 +474,7 @@ impl PsPacket {
 pub struct PsDemuxer {
     buffer: Vec<u8>,
     /// Absolute source byte offset of `buffer[0]` — the running base that turns
-    /// an in-buffer unit position into a [`crate::packetizer::SourcePos`]. Advanced as
+    /// an in-buffer unit position into a [`packetizer::SourcePos`]. Advanced as
     /// the buffer drains. `has_base` gates stamping so non-provenance callers
     /// stay byte-identical.
     buffer_base: u64,
@@ -544,7 +544,7 @@ impl PsDemuxer {
 
     /// Like [`feed`](Self::feed) but records the absolute source byte offset of
     /// `data[0]`, so every PES this call completes is stamped with a
-    /// [`crate::packetizer::SourcePos`]. The provenance-stamping entry point; the
+    /// [`packetizer::SourcePos`]. The provenance-stamping entry point; the
     /// highway calls this with each batch's known source offset.
     pub fn feed_at(&mut self, base_offset: u64, data: &[u8]) -> Vec<PsPacket> {
         if !self.has_base {
@@ -764,9 +764,8 @@ impl PsDemuxer {
                             self.note_hidden(id, end - sc);
                         }
                         if self.has_base {
-                            pkt.source = Some(crate::packetizer::SourcePos::at_byte(
-                                self.buffer_base + sc as u64,
-                            ));
+                            pkt.source =
+                                Some(packetizer::SourcePos::at_byte(self.buffer_base + sc as u64));
                         }
                         packets.push(pkt);
                     } else if id != crate::consts::pes_stream_id::PADDING_STREAM {

@@ -408,7 +408,7 @@ fn read_sps_head(r: &mut BitReader) -> Option<SpsHead> {
     Some(head)
 }
 
-/// SPS fields the sink-side DTS deriver ([`crate::mux::decode_ts`]) needs: the
+/// SPS fields the sink-side DTS deriver ([`crate::decode_ts`]) needs: the
 /// reorder depth R, the slice-header layout, and the VUI field period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SpsDtsInfo {
@@ -723,7 +723,7 @@ fn read_slice_fields(r: &mut BitReader, sps: &SpsDtsInfo) -> Option<SliceFieldIn
 
 /// Whether a length-prefixed MVC dependent-view AU can be decoded from here: its first
 /// NAL type 20 is an anchor or IDR picture (H.264 H.7.3.1.1).
-pub(crate) fn mvc_anchor(data: &[u8]) -> bool {
+pub fn mvc_anchor(data: &[u8]) -> bool {
     let mut rest = data;
     while let Some((len, tail)) = rest.split_first_chunk::<4>() {
         let Some(nal) = tail.get(..u32::from_be_bytes(*len) as usize) else {

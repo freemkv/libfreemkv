@@ -9,7 +9,7 @@ use std::io;
 
 impl MkvStream {
     // The run's counters, for the losses the muxer reports at finish.
-    pub(crate) fn set_lost(&mut self, lost: crate::packetizer::LostUnits) {
+    pub(crate) fn set_lost(&mut self, lost: packetizer::LostUnits) {
         if let Mode::Write(WriteMode::Pending(p)) = &mut self.mode {
             p.lost = Some(lost);
         }
@@ -20,7 +20,7 @@ impl MkvStream {
     // write the header and replay buffered frames. No-op if not pending.
     pub(super) fn activate(
         &mut self,
-        coding: Option<crate::mux::codec::PictureInfo>,
+        coding: Option<packetizer::codec::PictureInfo>,
         video_picture_seen: bool,
     ) -> io::Result<()> {
         let result = self.build_muxer(coding, video_picture_seen);
@@ -32,7 +32,7 @@ impl MkvStream {
 
     fn build_muxer(
         &mut self,
-        coding: Option<crate::mux::codec::PictureInfo>,
+        coding: Option<packetizer::codec::PictureInfo>,
         video_picture_seen: bool,
     ) -> io::Result<()> {
         let mut pending = match std::mem::replace(&mut self.mode, Mode::Write(WriteMode::Building))
@@ -137,10 +137,7 @@ impl MkvStream {
 
     // `FrameSink::write` / `write_owned`: an owned frame is moved through the MVC merge and
     // the pre-activation buffer; a borrowed one is cloned only where it must be kept.
-    pub(super) fn write_frame(
-        &mut self,
-        frame: Cow<'_, crate::packetizer::Frame>,
-    ) -> io::Result<()> {
+    pub(super) fn write_frame(&mut self, frame: Cow<'_, packetizer::Frame>) -> io::Result<()> {
         if matches!(self.mode, Mode::Read(_)) {
             return Err(crate::error::Error::StreamReadOnly.into());
         }
@@ -189,7 +186,7 @@ impl MkvStream {
     pub(super) fn emit(
         &mut self,
         track: usize,
-        frame: Cow<'_, crate::packetizer::Frame>,
+        frame: Cow<'_, packetizer::Frame>,
         additional: Option<Cow<'_, [u8]>>,
     ) -> io::Result<()> {
         if let Some(arrived) = self.arrived.get_mut(track) {
@@ -235,7 +232,7 @@ impl MkvStream {
                 // Only marks on the PES clock place the origin (see `TimelineContinuity::with_clips`).
                 let in_ns = (self.disc_title.clips.first())
                     .filter(|c| c.marks_on_pes_clock)
-                    .map(|c| super::super::timeline::mpls_ticks_to_ns(c.in_time));
+                    .map(|c| packetizer::timeline::mpls_ticks_to_ns(c.in_time));
                 let coding = frame.coding;
                 if let Mode::Write(WriteMode::Pending(p)) = &mut self.mode {
                     p.set_origin(frame.pts, in_ns);

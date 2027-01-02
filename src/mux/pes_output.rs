@@ -18,7 +18,7 @@ use super::videomap::SourceInfo;
 use super::{M2tsStream, MkvStream};
 use crate::disc::DiscTitle;
 use crate::error::Error;
-use crate::packetizer::{FitReport, FrameSink};
+use packetizer::{FitReport, FrameSink};
 use std::io;
 use std::path::{Path, PathBuf};
 

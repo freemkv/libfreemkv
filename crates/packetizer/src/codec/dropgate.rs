@@ -151,7 +151,7 @@ impl DropTally {
         }
         self.dropped_dur_ns += dur_ns.max(0) as u64;
         tracing::debug!(
-            target: "mux",
+            target: "packetizer",
             "{}: dropped undecodable AU #{} pts_ns={} dur_ns={} bytes={} reason={}",
             self.codec,
             self.dropped,
@@ -175,7 +175,7 @@ impl DropTally {
         if total >= TRACK_VERDICT_MIN_AUS && self.verified_dropped * 2 > total {
             self.poisoned = true;
             tracing::warn!(
-                target: "mux",
+                target: "packetizer",
                 "{}: track too damaged to mux — {}/{} AUs individually undecodable (>50%); dropping the whole track",
                 self.codec,
                 self.verified_dropped,
@@ -190,7 +190,7 @@ impl DropTally {
     pub(crate) fn log_summary(&self) {
         if self.dropped > 0 {
             tracing::warn!(
-                target: "mux",
+                target: "packetizer",
                 "{}: dropped {} undecodable AU(s) totaling {} ns of audio ({} kept)",
                 self.codec,
                 self.dropped,

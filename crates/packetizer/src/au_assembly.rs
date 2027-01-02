@@ -8,15 +8,15 @@
 //! [`Mode::Vc1`]) and MPEG-2 ([`Mode::Mpeg2`], via [`AuAssembler::mpeg2`]).
 //! Self-framing codecs use [`Mode::Passthrough`] for a uniform code path.
 
-use crate::disc::Codec;
-use crate::mux::codec::startcode;
-use crate::packetizer::SourcePos;
+use crate::SourcePos;
+use crate::codec::startcode;
 use std::collections::VecDeque;
+use titles::Codec;
 
 /// Safety cap on a single in-progress access unit. A real coded picture is far
 /// below this; a stream that never yields a second AU boundary is force-flushed
 /// at the cap rather than buffering without bound on hostile/corrupt input.
-pub(crate) const MAX_AU_BUFFER: usize = 8 * 1024 * 1024;
+pub const MAX_AU_BUFFER: usize = 8 * 1024 * 1024;
 
 // Cap on buffered timing/discontinuity marks: zero-length/start-code-free
 // timed fragments grow no buffer bytes, so they never trip the
@@ -29,7 +29,7 @@ const MAX_AUS_PER_PUSH: usize = 65_536;
 
 /// One AU-complete unit drained from the buffer: its elementary-stream bytes plus
 /// the timing/source/discontinuity of the fragment that opened the AU.
-pub(crate) struct AssembledAu {
+pub struct AssembledAu {
     pub data: Vec<u8>,
     pub pts: Option<i64>,
     pub dts: Option<i64>,
@@ -41,18 +41,18 @@ pub(crate) struct AssembledAu {
 /// field pair into two assembled AUs, the second without a PES PTS. It is merged back into
 /// its first field (same `frame_num`, opposite parity), so the parser sees the IR frame.
 #[derive(Default)]
-pub(crate) struct SecondFieldMerge {
-    sps: Option<crate::mux::codec::h264::SpsDtsInfo>,
+pub struct SecondFieldMerge {
+    sps: Option<crate::codec::h264::SpsDtsInfo>,
     /// The last AU, held until the next shows whether it is its second field, and its
     /// first slice's field info (`None` once paired or when not a field picture).
-    held: Option<(crate::packetizer::Packet, Option<(u32, bool)>)>,
+    held: Option<(crate::Packet, Option<(u32, bool)>)>,
 }
 
 impl SecondFieldMerge {
     // `(frame_num, bottom_field_flag)` of the AU's first slice when it codes a field;
     // an SPS in the AU is taken first.
     fn field_of(&mut self, data: &[u8]) -> Option<(u32, bool)> {
-        use crate::mux::codec::h264::{parse_slice_field_info, parse_sps_dts_info};
+        use crate::codec::h264::{parse_slice_field_info, parse_sps_dts_info};
         let mut at = startcode::find_start_code(data, 0);
         while let Some(p) = at {
             let start = p + 3;
@@ -72,7 +72,7 @@ impl SecondFieldMerge {
     }
 
     /// Feed one assembled AU; returns the AUs now complete, in order.
-    pub(crate) fn push(&mut self, au: crate::packetizer::Packet) -> Vec<crate::packetizer::Packet> {
+    pub fn push(&mut self, au: crate::Packet) -> Vec<crate::Packet> {
         let field = self.field_of(&au.data);
         if au.pts.is_none()
             && let (Some((frame, bottom)), Some((held, held_field))) = (field, self.held.as_mut())
@@ -91,7 +91,7 @@ impl SecondFieldMerge {
     }
 
     /// The AU still held at the end of the stream.
-    pub(crate) fn flush(&mut self) -> Option<crate::packetizer::Packet> {
+    pub fn flush(&mut self) -> Option<crate::Packet> {
         self.held.take().map(|(au, _)| au)
     }
 }
@@ -146,7 +146,7 @@ struct Mark {
 
 /// Reassembles PES fragments into AU-complete units. One per stream; stateful
 /// across `push` calls.
-pub(crate) struct AuAssembler {
+pub struct AuAssembler {
     mode: Mode,
     /// Buffered elementary-stream bytes not yet emitted as a complete AU.
     buf: Vec<u8>,
@@ -202,7 +202,7 @@ pub(crate) struct AuAssembler {
 impl AuAssembler {
     // An assembler for `codec`. H.264/HEVC/VC-1 get a reassembling `Mode`; MPEG-2
     // (self-reassembles) and audio/subtitle codecs (self-framing) get `Mode::Passthrough`.
-    pub(crate) fn for_codec(codec: Codec) -> Self {
+    pub fn for_codec(codec: Codec) -> Self {
         let mode = match codec {
             Codec::H264 => Mode::StartCode(0x09), // access_unit_delimiter NAL (type 9)
             Codec::Hevc => Mode::StartCode(0x46), // AUD NAL (type 35 → (35 << 1) = 0x46)
@@ -218,7 +218,7 @@ impl AuAssembler {
     }
 
     // An assembler that reassembles MPEG-2 access units, owned directly by the MPEG-2 parser.
-    pub(crate) fn mpeg2() -> Self {
+    pub fn mpeg2() -> Self {
         Self::with_mode(Mode::Mpeg2, 128 * 1024)
     }
 
@@ -246,12 +246,12 @@ impl AuAssembler {
     }
 
     // Each fragment is a unit: nothing is buffered.
-    pub(crate) fn is_passthrough(&self) -> bool {
+    pub fn is_passthrough(&self) -> bool {
         matches!(self.mode, Mode::Passthrough)
     }
 
     /// Feed one PES fragment (borrowed); return every AU that is now complete.
-    pub(crate) fn push(
+    pub fn push(
         &mut self,
         data: &[u8],
         pts: Option<i64>,
@@ -303,7 +303,7 @@ impl AuAssembler {
     }
 
     /// Emit the trailing in-progress AU at end of stream (no following boundary).
-    pub(crate) fn flush(&mut self) -> Vec<AssembledAu> {
+    pub fn flush(&mut self) -> Vec<AssembledAu> {
         if matches!(self.mode, Mode::Passthrough) {
             return Vec::new();
         }
@@ -346,7 +346,7 @@ impl AuAssembler {
                     self.note_over_cap(drop, "bytes without an access unit start were discarded");
                 } else if force && self.buf[self.head..].iter().any(|&b| b != 0) {
                     // Zeros alone are stuffing.
-                    tracing::warn!(target: "mux", bytes = len, "the stream ended without an access unit start; its bytes were discarded");
+                    tracing::warn!(target: "packetizer", bytes = len, "the stream ended without an access unit start; its bytes were discarded");
                     self.lost += 1;
                     self.head += len;
                     self.base += len as u64;
@@ -460,7 +460,7 @@ impl AuAssembler {
     }
 
     /// Times this assembler discarded data or cut an access unit short.
-    pub(crate) fn lost_units(&self) -> u64 {
+    pub fn lost_units(&self) -> u64 {
         self.lost
     }
 
@@ -468,9 +468,9 @@ impl AuAssembler {
     fn note_over_cap(&mut self, bytes: usize, what: &'static str) {
         self.lost += 1;
         if self.lost == 1 {
-            tracing::warn!(target: "mux", bytes, "access unit assembly hit a limit: {what}");
+            tracing::warn!(target: "packetizer", bytes, "access unit assembly hit a limit: {what}");
         } else {
-            tracing::debug!(target: "mux", bytes, "access unit assembly hit a limit: {what}");
+            tracing::debug!(target: "packetizer", bytes, "access unit assembly hit a limit: {what}");
         }
     }
 

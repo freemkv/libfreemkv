@@ -11,7 +11,7 @@ use super::coding::{CodingType, Mpeg2Coding, PictureInfo};
 use super::decodable::{DropCount, WRAP_NS};
 use super::startcode::{find_code, find_start_code};
 use super::{AccessUnit, CodecParser, pts_to_ns};
-use crate::packetizer::Packet;
+use crate::Packet;
 
 /// Sequence header start code suffix.
 const SEQ_HEADER_CODE: u8 = 0xB3;
@@ -62,7 +62,7 @@ pub struct Mpeg2Parser {
     /// Reassembles PES fragments into complete access units (one coded picture with its
     /// leading sequence and GOP headers), carrying each one's timing, source and gap flag.
     /// Only MPEG-2 does this in its parser: `PipelinedPesStream` owns the other codecs'.
-    au_asm: crate::mux::au_assembly::AuAssembler,
+    au_asm: crate::au_assembly::AuAssembler,
     /// Full-frame presentation interval (ns) at the sequence-header display rate
     /// (`1/frame_rate`). The field period is half this. Per-frame durations are
     /// `nb_fields × field_period`, so 2:3-telecined frames alternate 2- and
@@ -163,7 +163,7 @@ impl Mpeg2Parser {
     pub fn new() -> Self {
         Self {
             seq_header: None,
-            au_asm: crate::mux::au_assembly::AuAssembler::mpeg2(),
+            au_asm: crate::au_assembly::AuAssembler::mpeg2(),
             frame_duration_ns: 0,
             progressive_sequence: false,
             gop_buf: Vec::new(),
@@ -189,7 +189,7 @@ impl Mpeg2Parser {
     }
 
     // Decode + buffer one reassembled AU into the current GOP.
-    fn process_au(&mut self, au: crate::mux::au_assembly::AssembledAu, out: &mut Vec<AccessUnit>) {
+    fn process_au(&mut self, au: crate::au_assembly::AssembledAu, out: &mut Vec<AccessUnit>) {
         let data = au.data;
         // An access unit must contain a coded picture; a fragment that assembled
         // without one (only headers, or truncated at EOF) yields nothing.
@@ -262,7 +262,7 @@ impl Mpeg2Parser {
                 closed: false,
                 broken_link: lost_start,
             });
-            tracing::debug!(target: "mux", tr, lost_start, "MPEG-2: a GOP without its header");
+            tracing::debug!(target: "packetizer", tr, lost_start, "MPEG-2: a GOP without its header");
         }
         self.last_tr = tr;
         // Decode the picture coding extension ONCE here and fold every per-picture
@@ -414,7 +414,7 @@ impl Mpeg2Parser {
             let keep = self.decodable(false);
             let first = self.gop_buf.iter().find_map(|bp| bp.explicit_pts);
             if self.last_unrated_pts.is_none() {
-                tracing::warn!(target: "mux", "MPEG-2: no usable frame rate; pictures without a timestamp repeat the last one");
+                tracing::warn!(target: "packetizer", "MPEG-2: no usable frame rate; pictures without a timestamp repeat the last one");
             }
             for (bp, keep) in std::mem::take(&mut self.gop_buf).into_iter().zip(keep) {
                 let pts = bp
@@ -500,9 +500,9 @@ impl Mpeg2Parser {
     fn release_untimed_at_zero(&mut self, out: &mut Vec<AccessUnit>) {
         if !self.untimed.is_empty() {
             if !std::mem::replace(&mut self.untimed_warned, true) {
-                tracing::warn!(target: "mux", "MPEG-2: pictures without any timestamp are placed from time 0");
+                tracing::warn!(target: "packetizer", "MPEG-2: pictures without any timestamp are placed from time 0");
             } else {
-                tracing::debug!(target: "mux", "MPEG-2: pictures without any timestamp are placed from time 0");
+                tracing::debug!(target: "packetizer", "MPEG-2: pictures without any timestamp are placed from time 0");
             }
             self.release_untimed(0, out);
         }
@@ -651,7 +651,7 @@ fn extract_seq_header(au: &[u8]) -> Option<Vec<u8>> {
         } else {
             b3 + MAX_SEQ_HEADER_BYTES
         };
-        tracing::debug!(target: "mux", bytes = end - b3, "MPEG-2: an oversized sequence header is cut for the track header");
+        tracing::debug!(target: "packetizer", bytes = end - b3, "MPEG-2: an oversized sequence header is cut for the track header");
     }
     Some(au[b3..end].to_vec())
 }

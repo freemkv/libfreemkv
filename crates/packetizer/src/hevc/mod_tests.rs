@@ -324,7 +324,7 @@ fn append_into_caller_buffer_preserves_existing() {
 /// read it, so every conversion assumed a 4-octet prefix.
 #[test]
 fn nal_length_size_is_read_from_the_configuration_record() {
-    use crate::disc::Codec;
+    use titles::Codec;
     // avcC: byte 4 = 0xFF → lengthSizeMinusOne 3 → 4-octet prefixes.
     let mut avcc = vec![0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1];
     assert_eq!(nal_length_size(Codec::H264, Some(&avcc)), 4);

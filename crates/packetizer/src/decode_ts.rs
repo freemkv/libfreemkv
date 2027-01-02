@@ -12,14 +12,14 @@
 //! holds its output meanwhile), and one order guard keeps written DTS strictly increasing.
 //! Every anomaly is counted in [`DtsCounters`].
 
-use crate::disc::Codec;
-use crate::mux::codec::h264::{self, SpsDtsInfo};
-use crate::mux::codec::hevc;
-use crate::mux::codec::startcode::{find_start_code, skip_start_code};
+use crate::codec::h264::{self, SpsDtsInfo};
+use crate::codec::hevc;
+use crate::codec::startcode::{find_start_code, skip_start_code};
 use std::collections::VecDeque;
+use titles::Codec;
 
 // Kept at this path for the MKV writer.
-pub(crate) use crate::mux::picture::settled_picture;
+pub(crate) use crate::picture::settled_picture;
 
 /// Largest reorder depth honoured: H.264 MaxDpbFrames is at most 16. A larger parsed
 /// value (corrupt SPS) clamps here.
@@ -39,7 +39,7 @@ const FALLBACK_FIELD_TICKS: i64 = 1_877;
 
 /// Anomalies the deriver resolved rather than writing a bad DTS (design §2.3).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DtsCounters {
+pub struct DtsCounters {
     /// AUs where the ≤ PTS cap bound, the order guard fired, or a DTS below 0 was
     /// clamped (`dts_order_violations`). Counted once per AU.
     pub order_violations: u64,
@@ -55,7 +55,7 @@ impl std::ops::AddAssign for DtsCounters {
 }
 
 /// Online DTS derivation for one video track (design §2.3 `DtsDeriver`).
-pub(crate) struct DtsDeriver {
+pub struct DtsDeriver {
     scanner: Scanner,
     core: Core,
     /// Frame period adopted from another track (an MVC dependent view follows its base).
@@ -65,8 +65,8 @@ pub(crate) struct DtsDeriver {
 impl DtsDeriver {
     /// Deriver for a track of `codec`. A parameter set in `codec_private` (avcC, hvcC,
     /// an MPEG-2 sequence header, a VC-1 BITMAPINFOHEADER) counts as the first parse.
-    pub(crate) fn for_codec(codec: Codec, codec_private: Option<&[u8]>) -> Self {
-        let nal_len = crate::mux::hevc::nal_length_size(codec, codec_private);
+    pub fn for_codec(codec: Codec, codec_private: Option<&[u8]>) -> Self {
+        let nal_len = crate::hevc::nal_length_size(codec, codec_private);
         let scanner = match codec {
             Codec::Mpeg2 | Codec::Mpeg1 => Scanner::Mpeg2 { frame_ticks: None },
             Codec::H264 => Scanner::H264 { nal_len, sps: None },
@@ -89,19 +89,19 @@ impl DtsDeriver {
     }
 
     /// A deriver that parses nothing and only [`adopt`](Self::adopt)s parameters.
-    pub(crate) fn follower() -> Self {
+    pub fn follower() -> Self {
         Self::for_codec(Codec::Unknown(0), None)
     }
 
     /// Reorder depth R and stated frame period (90 kHz ticks) so far.
-    pub(crate) fn params(&self) -> (usize, Option<i64>) {
+    pub fn params(&self) -> (usize, Option<i64>) {
         (self.core.r, self.frame_ticks())
     }
 
     /// Follow another track's parameters: an MVC dependent view, whose own NAL units
     /// carry no SPS, takes its base view's R and frame period; its PTS sequence is the
     /// base's, so the same rule yields the same DTS.
-    pub(crate) fn adopt(&mut self, (r, frame_ticks): (usize, Option<i64>)) {
+    pub fn adopt(&mut self, (r, frame_ticks): (usize, Option<i64>)) {
         self.adopted_frame_ticks = frame_ticks.or(self.adopted_frame_ticks);
         if r > self.core.r || (r > 0 && !self.core.have_params) {
             self.core.on_params(r);
@@ -117,7 +117,7 @@ impl DtsDeriver {
 
     /// Feed one IR frame in decode order. `pts_ticks` is exactly the PTS the sink's
     /// PES header will carry (design §2.3 tick-domain rule 3).
-    pub(crate) fn push(&mut self, pts_ticks: i64, es: &[u8]) {
+    pub fn push(&mut self, pts_ticks: i64, es: &[u8]) {
         let scan = self.scanner.scan(es);
         if let Some(r) = scan.reorder {
             self.core.on_params(r);
@@ -128,13 +128,13 @@ impl DtsDeriver {
 
     /// True while a start-up (or R-upgrade re-start) window waits for its unit R: the
     /// sink must hold every track's output until this clears.
-    pub(crate) fn pending(&self) -> bool {
+    pub fn pending(&self) -> bool {
         self.core.window.is_some()
     }
 
     /// DTS for the oldest pushed frame not yet taken, once resolved: `Some(None)` writes
     /// PTS only, `Some(Some(dts))` writes both. `None` while it is still in a window.
-    pub(crate) fn pop(&mut self) -> Option<Option<i64>> {
+    pub fn pop(&mut self) -> Option<Option<i64>> {
         let out = self.core.queue.front()?.out?;
         self.core.queue.pop_front();
         Some(out)
@@ -142,7 +142,7 @@ impl DtsDeriver {
 
     /// The sink's hold cap was reached: resolve the open window over the units held
     /// (the EOF formula), counted in `hold_overflow`.
-    pub(crate) fn release_cap(&mut self) {
+    pub fn release_cap(&mut self) {
         if self.core.window.is_some() {
             self.core.counters.hold_overflow += 1;
             self.core.resolve_window(false);
@@ -151,18 +151,18 @@ impl DtsDeriver {
 
     /// The units with a PTS above `limit` carried damaged timestamps: they no longer order
     /// the units to come, and the next DTS only has to pass `limit`.
-    pub(crate) fn forget_above(&mut self, limit: i64) {
+    pub fn forget_above(&mut self, limit: i64) {
         self.core.top.retain(|&pts| pts <= limit);
         self.core.dts_last = self.core.dts_last.map(|d| d.min(limit));
     }
 
     /// End of input: resolve an open window over the units available.
-    pub(crate) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         self.core.resolve_window(false);
     }
 
     /// Anomalies so far.
-    pub(crate) fn counters(&self) -> DtsCounters {
+    pub fn counters(&self) -> DtsCounters {
         self.core.counters
     }
 }
@@ -213,7 +213,7 @@ impl Scanner {
         match self {
             Scanner::Mpeg2 { frame_ticks } => scan_mpeg2(cp, frame_ticks).reorder,
             Scanner::H264 { sps, .. } => {
-                let annex_b = crate::mux::hevc::avcc_to_annex_b(cp)?;
+                let annex_b = crate::hevc::avcc_to_annex_b(cp)?;
                 let mut r = None;
                 for nal in AnnexB::new(&annex_b) {
                     r = h264_param(nal, sps).or(r);
@@ -221,7 +221,7 @@ impl Scanner {
                 r
             }
             Scanner::Hevc { frame_ticks, .. } => {
-                let annex_b = crate::mux::hevc::hvcc_to_annex_b(cp)?;
+                let annex_b = crate::hevc::hvcc_to_annex_b(cp)?;
                 let (r, t) = AnnexB::new(&annex_b).filter_map(hevc_param).last()?;
                 *frame_ticks = t.or(*frame_ticks);
                 Some(r)
@@ -290,7 +290,7 @@ fn scan_mpeg2(es: &[u8], frame_ticks: &mut Option<i64>) -> Scan {
             0xB3 => {
                 reorder = Some(1);
                 if let Some(&b) = es.get(sc + 7) {
-                    let (num, den) = crate::mux::codec::mpeg2::FRAME_RATES
+                    let (num, den) = crate::codec::mpeg2::FRAME_RATES
                         .get((b & 0x0F) as usize)
                         .map_or((0, 1), |&(n, d)| (i64::from(n), i64::from(d)));
                     if num > 0 {
@@ -482,7 +482,7 @@ pub(super) struct AnnexB<'a> {
 }
 
 impl<'a> AnnexB<'a> {
-    pub(super) fn new(es: &'a [u8]) -> Self {
+    pub fn new(es: &'a [u8]) -> Self {
         Self {
             es,
             pos: find_start_code(es, 0),
@@ -781,8 +781,8 @@ fn min_gap(sorted: &[i64]) -> i64 {
         .unwrap_or(FALLBACK_FRAME_TICKS)
 }
 
-#[cfg(test)]
-pub(crate) mod test_es;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_es;
 
 #[cfg(test)]
 mod tests;

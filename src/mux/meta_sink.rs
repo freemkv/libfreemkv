@@ -8,7 +8,7 @@
 
 use crate::disc::{Chapter, ContentFormat, DiscTitle, TitleProfile};
 use crate::mux::pes_output::TextFile;
-use crate::packetizer::{Frame, FrameSink};
+use packetizer::{Frame, FrameSink};
 use std::io::{self, Write};
 use std::path::Path;
 

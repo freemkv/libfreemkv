@@ -1,5 +1,5 @@
 use super::*;
-use crate::packetizer::FrameSource as _;
+use packetizer::FrameSource as _;
 use std::io::Cursor;
 
 const DISPLAY_UNIT: u32 = 0x54B2;
@@ -622,7 +622,7 @@ fn a_cropped_square_pixel_frame_declares_no_display_aspect() {
     assert_eq!(video_with(&video, &[]).display_aspect, None);
 }
 
-fn drain_all(s: &mut MkvStream) -> Vec<crate::packetizer::Frame> {
+fn drain_all(s: &mut MkvStream) -> Vec<packetizer::Frame> {
     let mut out = Vec::new();
     while let Some(f) = s.read().expect("no read error") {
         out.push(f);
@@ -1483,7 +1483,7 @@ fn a_bad_lace_past_its_cluster_is_an_error() {
 
 #[test]
 fn dts_hd_without_our_name_is_recognised() {
-    use crate::mux::codec::dts::tests::dts_au;
+    use packetizer::test_util::dts::dts_au;
     let core_and_exss = dts_au(9, 1, false, Some(8));
     let lossless = [core_and_exss.clone(), vec![0x41, 0xA2, 0x95, 0x47]].concat();
     for (au, want) in [
@@ -1632,7 +1632,7 @@ fn ac3_clusters(clusters: &[Vec<u8>]) -> MkvStream {
     ))
 }
 
-fn pts_ms(frames: &[crate::packetizer::Frame]) -> Vec<i64> {
+fn pts_ms(frames: &[packetizer::Frame]) -> Vec<i64> {
     frames.iter().map(|f| f.pts / 1_000_000).collect()
 }
 

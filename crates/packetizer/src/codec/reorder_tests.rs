@@ -1,5 +1,5 @@
 use super::*;
-use crate::mux::codec::coding::PictureInfo;
+use crate::codec::coding::PictureInfo;
 
 fn frame(ctype: CodingType, keyframe: bool) -> AccessUnit {
     AccessUnit {

@@ -24,7 +24,7 @@ const MAX_PGS_PENDING_BYTES: usize = 4 * 1024 * 1024;
 // Fallback on-screen dwell (5 s) for a display set whose real end is unknown (EOS
 // trailing set, no-PTS/truncated arms): a None duration on a DefaultDuration-less
 // subtitle track leaves ffmpeg "Timestamps are unset in a packet" (issue #52).
-pub(crate) const DEFAULT_PGS_DURATION_NS: u64 = 5_000_000_000;
+pub const DEFAULT_PGS_DURATION_NS: u64 = 5_000_000_000;
 // Cap on a COMPUTED span (clear_pts - display_pts): a missing intermediate PCS can
 // inflate one set to minutes. A longer span is cut to this cap, not to the fallback
 // dwell, so a long cue stays up; set well above any real dwell.
@@ -228,7 +228,7 @@ impl PgsParser {
 
     fn note_drop(&mut self, why: &'static str) {
         self.dropped += 1;
-        tracing::debug!(target: "mux", why, "PGS: display set left out");
+        tracing::debug!(target: "packetizer", why, "PGS: display set left out");
     }
 
     // Forget the pending set; whether there was one.
@@ -357,7 +357,7 @@ impl CodecParser for PgsParser {
             self.skip_to_pcs = false;
             out.extend(self.emit_pending(pts));
             if pes.data.len() > MAX_PGS_PENDING_BYTES {
-                tracing::warn!(target: "mux", bytes = pes.data.len(), "PGS: display set over its size cap; it is left out");
+                tracing::warn!(target: "packetizer", bytes = pes.data.len(), "PGS: display set over its size cap; it is left out");
                 self.skip_set("over its size cap");
                 return;
             }
@@ -378,7 +378,7 @@ impl CodecParser for PgsParser {
                 if buf.len() + pes.data.len() > MAX_PGS_PENDING_BYTES {
                     // Splicing later segments over the hole would pass a broken set off as
                     // whole.
-                    tracing::warn!(target: "mux", bytes = buf.len(), "PGS: display set over its size cap; it is left out");
+                    tracing::warn!(target: "packetizer", bytes = buf.len(), "PGS: display set over its size cap; it is left out");
                     self.discard();
                     self.skip_set("over its size cap");
                     return;
@@ -411,7 +411,7 @@ impl CodecParser for PgsParser {
     fn flush(&mut self) -> Vec<AccessUnit> {
         let dropped = self.dropped;
         if dropped > 0 {
-            tracing::warn!(target: "mux", dropped, "PGS: subtitle display sets left out: cut by lost data, over the size cap, cut short, or without a timestamp");
+            tracing::warn!(target: "packetizer", dropped, "PGS: subtitle display sets left out: cut by lost data, over the size cap, cut short, or without a timestamp");
         }
         // A set whose END never came is only emitted when the next PCS arrives; at
         // EOS there is no follower, so without this it would be silently dropped.

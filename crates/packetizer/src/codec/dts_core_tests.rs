@@ -1,5 +1,5 @@
-use super::super::dts::tests::dts_au;
 use super::*;
+use crate::test_util::dts::dts_au;
 
 #[test]
 fn dts_high_amode_channel_counts_are_declared() {
@@ -184,7 +184,7 @@ fn dts_lff_is_masked_out_of_its_neighbours_not_xored() {
 // DTS-ES: the XCh extension adds a rear centre to the core.
 #[test]
 fn a_dts_es_rear_centre_is_declared() {
-    use crate::mux::codec::dts::tests::dts_au;
+    use crate::test_util::dts::dts_au;
     let es = parse_dts(&dts_au(9, 1, true, None)).expect("parsed");
     assert_eq!((es.channels, es.channel_layout & 0x0010), (7, 0x0010));
     let core = parse_dts(&dts_au(9, 1, false, None)).expect("parsed");

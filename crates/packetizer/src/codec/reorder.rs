@@ -4,7 +4,7 @@
 //! H.264/HEVC/VC-1 non-anchor frames collapse to the same block timestamp and a decoder reports
 //! non-monotonic DTS.
 //!
-//! [`SparsePtsReorder`](crate::mux::codec::reorder::SparsePtsReorder)
+//! [`SparsePtsReorder`](crate::codec::reorder::SparsePtsReorder)
 //! reconstructs a display-order PTS per frame from picture type (I/P/B) and
 //! sparse anchor PTS, applied only to program-stream sources.
 

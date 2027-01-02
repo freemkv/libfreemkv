@@ -1,8 +1,8 @@
 use super::*;
 use crate::disc::{Codec, ContentFormat, DiscTitle, FrameRate, Stream as DiscStream, VideoStream};
-use crate::packetizer::{Frame, FrameSink as _};
 use crate::test_util::parts;
 use crate::test_util::parts::{audio_stream, pes_frame, subtitle_stream, video_stream};
+use packetizer::{Frame, FrameSink as _};
 
 const VIDEO_PID: u16 = 0x1011;
 
@@ -196,7 +196,7 @@ fn lpcm_round_trips_through_m2ts_write_and_read() {
     // the BD LPCM header, pad channel and BD channel order so our own m2ts://
     // reader (LpcmParser::new) recovers identical PCM.
     use crate::disc::{AudioChannels, AudioStream};
-    use crate::mux::codec::CodecParser;
+    use packetizer::codec::CodecParser;
     const AUDIO_PID: u16 = 0x1100;
     for (channels, samples) in [
         (AudioChannels::Mono, 240),
@@ -243,7 +243,7 @@ fn lpcm_round_trips_through_m2ts_write_and_read() {
             pts.windows(2).all(|w| w[0] < w[1]),
             "{channels:?} x{samples}: PES PTS strictly increasing, got {pts:?}"
         );
-        let mut parser = crate::mux::codec::lpcm::LpcmParser::new();
+        let mut parser = packetizer::codec::lpcm::LpcmParser::new();
         let got: Vec<u8> = pes
             .iter()
             .flat_map(|p| parser.parse(p))
@@ -443,7 +443,7 @@ fn frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> Frame {
 // where `Frame::coding` does not survive.
 #[test]
 fn mpeg2_field_pairs_get_dts_from_es_bytes_after_a_network_hop() {
-    use crate::mux::decode_ts::test_es as es;
+    use packetizer::decode_ts::test_es as es;
     let mut title = make_title();
     if let DiscStream::Video(v) = &mut title.streams[0] {
         v.codec = Codec::Mpeg2;
@@ -497,7 +497,7 @@ fn mpeg2_field_pairs_get_dts_from_es_bytes_after_a_network_hop() {
 // timeline, so the second clip follows the first and its reordered AUs keep their DTS.
 #[test]
 fn a_clip_join_pts_reset_continues_the_timeline_and_its_dts() {
-    use crate::mux::decode_ts::test_es as es;
+    use packetizer::decode_ts::test_es as es;
     let sps = es::sps_with_reorder(2);
     let mut title = make_title();
     if let DiscStream::Video(v) = &mut title.streams[0] {
@@ -544,7 +544,7 @@ fn a_clip_join_pts_reset_continues_the_timeline_and_its_dts() {
 
 // Design §2.3: the MVC dependent view copies its base AU's DTS.
 fn mvc_dependent_dts(dependent_first: bool) {
-    use crate::mux::decode_ts::test_es as es;
+    use packetizer::decode_ts::test_es as es;
     let sps = es::sps_with_reorder(2);
     let mut title = make_title();
     let DiscStream::Video(base) = title.streams[0].clone() else {
@@ -992,7 +992,7 @@ fn mux_frames(title: &DiscTitle, frames: &[Frame], owned: bool) -> Vec<u8> {
 // reordered H.264 (the hold fires) with AC-3 alongside is byte-identical to `write`.
 #[test]
 fn write_owned_is_byte_identical_to_write() {
-    use crate::mux::decode_ts::test_es as es;
+    use packetizer::decode_ts::test_es as es;
     let sps = es::sps_with_reorder(2);
     let mut title = make_title();
     if let DiscStream::Video(v) = &mut title.streams[0] {
@@ -1019,7 +1019,7 @@ fn write_owned_is_byte_identical_to_write() {
 // A trimmed dependent picture has no keyframe to restart at: its next anchor does.
 #[test]
 fn a_trimmed_dependent_view_resumes_at_its_next_anchor() {
-    use crate::mux::decode_ts::test_es as es;
+    use packetizer::decode_ts::test_es as es;
     let sps = es::sps_with_reorder(0);
     let mut title = make_title();
     let DiscStream::Video(base) = title.streams[0].clone() else {
@@ -1165,11 +1165,7 @@ fn write_owned_matches_write_for_repacked_audio() {
 #[test]
 fn wmv3_video_is_left_out_and_reported() {
     for (fourcc, refusal, carried) in [
-        (
-            b"WMV3",
-            Some(crate::packetizer::SkipReason::UnmappableVideo),
-            1,
-        ),
+        (b"WMV3", Some(packetizer::SkipReason::UnmappableVideo), 1),
         (b"WVC1", None, 2),
     ] {
         let mut cp = vec![0u8; 40];
@@ -1262,7 +1258,7 @@ fn aac_units_left_out_are_handed_to_the_run_once() {
     title.codec_privates.push(Some(vec![0x11, 0x90]));
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
-    let lost = crate::packetizer::LostUnits::default();
+    let lost = packetizer::LostUnits::default();
     stream.set_lost(lost.clone());
     stream
         .write(&frame(0, 0, true, fake_idr_pes_data()))
@@ -1297,7 +1293,7 @@ fn write_clip(stream: &mut M2tsStream, start: u64, damaged: bool) {
         let hour = i64::from(damaged && i == 126) * 3_600_000_000_000;
         let pts = i as i64 * 40_000_000 + hour;
         let mut f = frame(0, pts, i % 12 == 0, fake_idr_pes_data());
-        f.source = Some(crate::packetizer::SourcePos::at_byte(start + i * 100));
+        f.source = Some(packetizer::SourcePos::at_byte(start + i * 100));
         stream.write(&f).unwrap();
     }
 }
@@ -1305,7 +1301,7 @@ fn write_clip(stream: &mut M2tsStream, start: u64, damaged: bool) {
 fn lost_by(n: u64) -> u64 {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let mut stream = M2tsStream::create(SharedSink(shared), &title_of_clips(n)).unwrap();
-    let lost = crate::packetizer::LostUnits::default();
+    let lost = packetizer::LostUnits::default();
     stream.set_lost(lost.clone());
     for clip in 0..n {
         write_clip(&mut stream, clip * (1_000_000 / n), clip == n - 1);
@@ -1334,7 +1330,7 @@ fn damaged_video_units_are_handed_to_the_run_once() {
     let title = make_title();
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
-    let lost = crate::packetizer::LostUnits::default();
+    let lost = packetizer::LostUnits::default();
     stream.set_lost(lost.clone());
     // 1-byte NAL lengths: one whole NAL and one cut, then none whole.
     let frames = [

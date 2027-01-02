@@ -1,6 +1,6 @@
 //! What a container cannot hold of a title, and why.
 
-use crate::disc::{DiscTitle, Stream};
+use titles::{DiscTitle, Stream};
 
 /// Why a stream is left out of a mux, for the never-silent note.
 ///
@@ -84,7 +84,7 @@ impl UnstoredExtensions {
         if !t.2 {
             t.2 = true;
             tracing::warn!(
-                target: "mux",
+                target: "packetizer",
                 track,
                 "MPEG-2 multichannel extension {:#04x} has no {} mapping; left out (the stereo \
                  base is kept; an ISO copy keeps the surround)",

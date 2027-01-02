@@ -213,7 +213,7 @@ enum Mode {
     Write {
         writer: BufWriter<TcpStream>,
         header_written: bool,
-        timings: Vec<crate::packetizer::TrackTiming>,
+        timings: Vec<packetizer::TrackTiming>,
         padded: bool,
         // Set once `finish` sent the clean end; until then the socket's close is a reset.
         ended: bool,
@@ -370,7 +370,7 @@ fn ensure_header_written(
     writer: &mut BufWriter<TcpStream>,
     header_written: &mut bool,
     disc_title: &DiscTitle,
-    timings: &[crate::packetizer::TrackTiming],
+    timings: &[packetizer::TrackTiming],
     padded: &mut bool,
 ) -> io::Result<()> {
     if !*header_written {
@@ -382,8 +382,8 @@ fn ensure_header_written(
     Ok(())
 }
 
-impl crate::packetizer::FrameSource for NetworkStream {
-    fn read(&mut self) -> io::Result<Option<crate::packetizer::Frame>> {
+impl packetizer::FrameSource for NetworkStream {
+    fn read(&mut self) -> io::Result<Option<packetizer::Frame>> {
         match &mut self.mode {
             Mode::Read { reader, meta } => crate::pes::deserialize_ext(reader, meta.frame_padding)
                 .map_err(|e| reader.get_ref().get_ref().halted_or(e)),
@@ -395,7 +395,7 @@ impl crate::packetizer::FrameSource for NetworkStream {
         &self.disc_title
     }
 
-    fn track_timing(&self, track: usize) -> crate::packetizer::TrackTiming {
+    fn track_timing(&self, track: usize) -> packetizer::TrackTiming {
         match &self.mode {
             Mode::Read { meta, .. } => meta.timing(track),
             Mode::Write { .. } => Default::default(),
@@ -408,8 +408,8 @@ impl crate::packetizer::FrameSource for NetworkStream {
     }
 }
 
-impl crate::packetizer::FrameSink for NetworkStream {
-    fn write(&mut self, frame: &crate::packetizer::Frame) -> io::Result<()> {
+impl packetizer::FrameSink for NetworkStream {
+    fn write(&mut self, frame: &packetizer::Frame) -> io::Result<()> {
         match &mut self.mode {
             Mode::Write {
                 writer,
@@ -462,7 +462,7 @@ impl crate::packetizer::FrameSink for NetworkStream {
     fn set_track_timing(
         &mut self,
         track: usize,
-        timing: crate::packetizer::TrackTiming,
+        timing: packetizer::TrackTiming,
     ) -> io::Result<()> {
         match &mut self.mode {
             Mode::Write {
@@ -479,9 +479,9 @@ impl crate::packetizer::FrameSink for NetworkStream {
 
 // Record `timing` for stream `track` of a `tracks`-stream title.
 pub(crate) fn set_timing(
-    timings: &mut Vec<crate::packetizer::TrackTiming>,
+    timings: &mut Vec<packetizer::TrackTiming>,
     track: usize,
-    timing: crate::packetizer::TrackTiming,
+    timing: packetizer::TrackTiming,
     tracks: usize,
 ) -> io::Result<()> {
     if track >= tracks {

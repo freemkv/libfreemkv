@@ -1,19 +1,19 @@
 //! Content-based forced-subtitle detection for Blu-ray/UHD PGS tracks.
 //!
 //! Gives `freemkv info` the muxer's own verdict up front, by reading the title's PGS streams
-//! through the shared [`crate::mux::codec::pgs::ForcedTracker`] classifier. A track is forced
+//! through the shared [`packetizer::codec::pgs::ForcedTracker`] classifier. A track is forced
 //! iff EVERY display set seen carries `forced_on_flag` (over a sample, at least
 //! [`PROMOTE_MIN_DISPLAY_SETS`] of them); a vendor flag is cleared only behind
-//! [`crate::mux::codec::pgs::demotable`]. The read budget ([`PROBE_BUDGET_SECTORS`]) is SPREAD
+//! [`packetizer::codec::pgs::demotable`]. The read budget ([`PROBE_BUDGET_SECTORS`]) is SPREAD
 //! over each extent as sample windows ([`plan_windows`]). [`StopReason`] narrows what a
 //! truncated read may assert.
 
 use crate::disc::{Codec, DiscTitle, Stream};
 use crate::error::Error;
-use crate::mux::codec::CodecParser;
-use crate::mux::codec::pgs::{DEMOTE_MIN_DISPLAY_SETS, ForcedTracker, PgsParser};
 use crate::mux::ts::TsDemuxer;
 use crate::sector::SectorSource;
+use packetizer::codec::CodecParser;
+use packetizer::codec::pgs::{DEMOTE_MIN_DISPLAY_SETS, ForcedTracker, PgsParser};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -141,7 +141,7 @@ pub(crate) struct TrackEvidence {
     non_forced: bool,
     /// At least one of them WAS forced. Monotone like the other two, and the
     /// fact the demotion guard rests on: it proves the authoring house sets
-    /// `forced_on_flag` at all (see [`crate::mux::codec::pgs::demotable`]).
+    /// `forced_on_flag` at all (see [`packetizer::codec::pgs::demotable`]).
     forced_seen: bool,
     /// How many display sets were seen. Saturating, so a pathological stream
     /// pins the count instead of wrapping it.
@@ -191,8 +191,8 @@ impl TrackEvidence {
         }
     }
 
-    fn facts(&self) -> crate::mux::codec::pgs::ForcedFacts {
-        crate::mux::codec::pgs::ForcedFacts {
+    fn facts(&self) -> packetizer::codec::pgs::ForcedFacts {
+        packetizer::codec::pgs::ForcedFacts {
             displays: self.displays,
             // Only the "did any set carry the flag" bit is kept per extent, so
             // the count is reconstructed at its weakest true value: enough to
@@ -529,7 +529,7 @@ impl StopReason {
 
 // Parse demuxed packets into display sets, each shown to its track's tracker.
 fn observe(
-    packets: Vec<crate::packetizer::Packet>,
+    packets: Vec<packetizer::Packet>,
     parsers: &mut HashMap<u16, PgsParser>,
     trackers: &mut HashMap<u16, ForcedTracker>,
 ) {
@@ -665,7 +665,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
             // keep reading only while the evidence a demotion needs (see `demotable`) is
             // still incomplete.
             labelled(pid)
-                && !crate::mux::codec::pgs::demotable(e.facts(), disc_uses_forced_flag, busiest)
+                && !packetizer::codec::pgs::demotable(e.facts(), disc_uses_forced_flag, busiest)
         })
     };
 
@@ -968,7 +968,7 @@ fn verdicts(evidence: &HashMap<u16, TrackEvidence>, conclusive: bool) -> HashMap
         .filter(|(_, e)| {
             if e.non_forced {
                 // Clearing a label: the demotion guard.
-                return crate::mux::codec::pgs::demotable(
+                return packetizer::codec::pgs::demotable(
                     e.facts(),
                     disc_uses_forced_flag,
                     busiest,

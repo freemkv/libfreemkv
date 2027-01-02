@@ -4,13 +4,13 @@
 
 /// MSB-first bit writer.
 #[derive(Default)]
-pub(crate) struct BitWriter {
+pub struct BitWriter {
     bytes: Vec<u8>,
     bits: u32,
 }
 
 impl BitWriter {
-    pub(crate) fn u(&mut self, n: u32, v: u64) -> &mut Self {
+    pub fn u(&mut self, n: u32, v: u64) -> &mut Self {
         for i in (0..n).rev() {
             if self.bits.is_multiple_of(8) {
                 self.bytes.push(0);
@@ -22,29 +22,29 @@ impl BitWriter {
         }
         self
     }
-    pub(crate) fn flag(&mut self, b: bool) -> &mut Self {
+    pub fn flag(&mut self, b: bool) -> &mut Self {
         self.u(1, b as u64)
     }
     /// ue(v): `code_num + 1` in binary, preceded by (bit length − 1) zeros.
-    pub(crate) fn ue(&mut self, v: u32) -> &mut Self {
+    pub fn ue(&mut self, v: u32) -> &mut Self {
         let x = v as u64 + 1;
         let len = 64 - x.leading_zeros();
         self.u(len - 1, 0).u(len, x)
     }
     /// se(v): k > 0 → 2k − 1, k ≤ 0 → −2k.
-    pub(crate) fn se(&mut self, v: i32) -> &mut Self {
+    pub fn se(&mut self, v: i32) -> &mut Self {
         let code = if v > 0 { 2 * v - 1 } else { -2 * v };
         self.ue(code as u32)
     }
     /// rbsp_trailing_bits(): a stop bit then zero alignment.
-    pub(crate) fn trailing(&mut self) -> Vec<u8> {
+    pub fn trailing(&mut self) -> Vec<u8> {
         self.u(1, 1);
         std::mem::take(&mut self.bytes)
     }
 }
 
 /// Insert emulation-prevention bytes: `00 00` followed by a byte ≤ 3 gets a `03`.
-pub(crate) fn add_epb(rbsp: &[u8]) -> Vec<u8> {
+pub fn add_epb(rbsp: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rbsp.len() + 8);
     let mut zeros = 0;
     for &b in rbsp {
@@ -59,7 +59,7 @@ pub(crate) fn add_epb(rbsp: &[u8]) -> Vec<u8> {
 }
 
 /// Length-prefix (4 octets) and concatenate NAL units: the IR form of H.264/HEVC.
-pub(crate) fn length_prefixed(nals: &[Vec<u8>]) -> Vec<u8> {
+pub fn length_prefixed(nals: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     for n in nals {
         out.extend_from_slice(&(n.len() as u32).to_be_bytes());
@@ -70,7 +70,7 @@ pub(crate) fn length_prefixed(nals: &[Vec<u8>]) -> Vec<u8> {
 
 /// H.264 SPS options (defaults: High 4.0 1920×1080 progressive, POC type 0, no VUI).
 #[derive(Clone)]
-pub(crate) struct H264Sps {
+pub struct H264Sps {
     pub profile_idc: u8,
     pub constraint_flags: u8,
     pub level_idc: u8,
@@ -84,7 +84,7 @@ pub(crate) struct H264Sps {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct H264Vui {
+pub struct H264Vui {
     /// (num_units_in_tick, time_scale)
     pub timing: Option<(u32, u32)>,
     pub nal_hrd: bool,
@@ -110,7 +110,7 @@ impl Default for H264Sps {
     }
 }
 
-fn hrd(w: &mut BitWriter) {
+pub fn hrd(w: &mut BitWriter) {
     w.ue(0).u(4, 3).u(4, 5); // cpb_cnt_minus1, bit_rate_scale, cpb_size_scale
     w.ue(2999).ue(9999).flag(false); // bit_rate_value_minus1, cpb_size_value_minus1, cbr
     w.u(5, 23).u(5, 23).u(5, 23).u(5, 24);
@@ -118,7 +118,7 @@ fn hrd(w: &mut BitWriter) {
 
 impl H264Sps {
     /// The SPS NAL (header `0x67`), emulation-prevented.
-    pub(crate) fn nal(&self) -> Vec<u8> {
+    pub fn nal(&self) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.u(8, self.profile_idc as u64)
             .u(8, self.constraint_flags as u64)
@@ -195,7 +195,7 @@ impl H264Sps {
 
 /// An H.264 coded slice NAL: IDR (type 5) or non-IDR (type 1), with `field` =
 /// `Some(bottom_field_flag)` for a field picture of an SPS without frame_mbs_only.
-pub(crate) fn h264_slice(
+pub fn h264_slice(
     sps: &H264Sps,
     idr: bool,
     first_mb: u32,
@@ -220,7 +220,7 @@ pub(crate) fn h264_slice(
 /// An HEVC SPS NAL (type 33). `ordering`: the (max_dec_pic_buffering_minus1,
 /// max_num_reorder_pics, max_latency_increase_plus1) per coded sub-layer;
 /// `ordering.len() == 1` codes `sps_sub_layer_ordering_info_present_flag = 0`.
-pub(crate) fn hevc_sps(max_sub_layers_minus1: u32, ordering: &[(u32, u32, u32)]) -> Vec<u8> {
+pub fn hevc_sps(max_sub_layers_minus1: u32, ordering: &[(u32, u32, u32)]) -> Vec<u8> {
     let mut w = BitWriter::default();
     w.u(4, 0).u(3, max_sub_layers_minus1 as u64).flag(true);
     w.u(8, 0x01)
@@ -254,7 +254,7 @@ pub(crate) fn hevc_sps(max_sub_layers_minus1: u32, ordering: &[(u32, u32, u32)])
 /// An HEVC SPS (R = `reorder`) coded through to `vui_timing_info` (H.265 §7.3.2.2, E.2.1):
 /// optional scaling_list_data, PCM, two short-term RPS (the second inter-predicted), one
 /// long-term picture, then VUI timing `(num_units_in_tick, time_scale)`.
-pub(crate) fn hevc_sps_vui(reorder: u32, timing: Option<(u32, u32)>, scaling: bool) -> Vec<u8> {
+pub fn hevc_sps_vui(reorder: u32, timing: Option<(u32, u32)>, scaling: bool) -> Vec<u8> {
     let mut w = BitWriter::default();
     w.u(4, 0).u(3, 0).flag(true);
     w.u(8, 0x01)
@@ -322,12 +322,12 @@ pub(crate) fn hevc_sps_vui(reorder: u32, timing: Option<(u32, u32)>, scaling: bo
 }
 
 /// An HEVC coded slice NAL of `nal_type` (the deriver reads only the type).
-pub(crate) fn hevc_slice(nal_type: u8) -> Vec<u8> {
+pub fn hevc_slice(nal_type: u8) -> Vec<u8> {
     vec![nal_type << 1, 0x01, 0xAF, 0x12, 0x34]
 }
 
 /// MPEG-2 sequence header + sequence_extension (`low_delay`), frame_rate_code `frc`.
-pub(crate) fn mpeg2_seq(frc: u8, low_delay: bool) -> Vec<u8> {
+pub fn mpeg2_seq(frc: u8, low_delay: bool) -> Vec<u8> {
     let mut v = vec![
         0,
         0,
@@ -358,7 +358,7 @@ pub(crate) fn mpeg2_seq(frc: u8, low_delay: bool) -> Vec<u8> {
 }
 
 /// The sequence header alone (MPEG-1 style: no sequence_extension).
-pub(crate) fn mpeg1_seq(frc: u8) -> Vec<u8> {
+pub fn mpeg1_seq(frc: u8) -> Vec<u8> {
     vec![
         0,
         0,
@@ -377,7 +377,7 @@ pub(crate) fn mpeg1_seq(frc: u8) -> Vec<u8> {
 
 /// MPEG-2 picture header (coding type 1 I, 2 P, 3 B) + picture_coding_extension with
 /// `structure` 1 top field, 2 bottom field, 3 frame; then one slice.
-pub(crate) fn mpeg2_pic(coding: u8, structure: u8) -> Vec<u8> {
+pub fn mpeg2_pic(coding: u8, structure: u8) -> Vec<u8> {
     let mut v = vec![0, 0, 1, 0x00, 0x00, coding << 3, 0xFF, 0xF8];
     v.extend_from_slice(&[0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF0 | structure, 0x80, 0x80]);
     v.extend_from_slice(&[0, 0, 1, 0x01, 0x12, 0x34, 0x56]);
@@ -385,7 +385,7 @@ pub(crate) fn mpeg2_pic(coding: u8, structure: u8) -> Vec<u8> {
 }
 
 /// An avcC record (4-octet NAL prefixes) holding `sps` and a stand-in PPS.
-pub(crate) fn avcc(sps: &[u8]) -> Vec<u8> {
+pub fn avcc(sps: &[u8]) -> Vec<u8> {
     let pps = [0x68u8, 0xCE, 0x3C, 0x80];
     let mut v = vec![1, sps[1], sps[2], sps[3], 0xFF, 0xE1];
     v.extend_from_slice(&(sps.len() as u16).to_be_bytes());
@@ -397,7 +397,7 @@ pub(crate) fn avcc(sps: &[u8]) -> Vec<u8> {
 }
 
 /// An H.264 SPS whose VUI states `max_num_reorder_frames = reorder`.
-pub(crate) fn sps_with_reorder(reorder: u32) -> H264Sps {
+pub fn sps_with_reorder(reorder: u32) -> H264Sps {
     H264Sps {
         vui: Some(H264Vui {
             restriction: Some((reorder, reorder + 1)),

@@ -14,16 +14,16 @@ pub mod adts;
 mod audio_frames;
 /// Codec-agnostic per-picture coding carrier (`PictureInfo` + accessors).
 pub mod coding;
-pub(crate) mod crc;
+pub mod crc;
 /// Which pictures decode from the pictures the output holds (start, join, gap).
 pub(crate) mod decodable;
 /// What a whole Dolby Digital (Plus) access unit says of itself.
-pub(crate) mod dolby;
+pub mod dolby;
 pub(crate) mod dropgate;
 /// DTS / DTS-HD elementary-stream parser.
 pub mod dts;
 /// What the core header of a DTS access unit says of itself.
-pub(crate) mod dts_core;
+pub mod dts_core;
 /// DVD bitmap subtitle (VobSub) parser.
 pub mod dvdsub;
 
@@ -37,7 +37,7 @@ pub mod lpcm;
 /// MPEG-2 Video elementary-stream parser.
 pub mod mpeg2;
 
-pub(crate) mod mp2_channels;
+pub mod mp2_channels;
 pub mod mpegaudio;
 /// HDMV PGS (Presentation Graphics Stream) subtitle parser.
 pub mod pgs;
@@ -49,7 +49,7 @@ pub(crate) mod pesbuf;
 /// Display-order PTS reconstruction for sparse-PTS program-stream video.
 pub(crate) mod reorder;
 /// Shared MPEG/Annex-B start-code scanning helpers.
-pub(crate) mod startcode;
+pub mod startcode;
 /// Dolby TrueHD / Atmos elementary-stream parser.
 pub mod truehd;
 /// VC-1 (SMPTE 421M) elementary-stream parser.
@@ -57,8 +57,8 @@ pub mod vc1;
 
 pub use coding::{FieldOrder, Hdr10Metadata, PictureInfo};
 
-use crate::disc::Codec;
-use crate::packetizer::Packet;
+use crate::Packet;
+use titles::Codec;
 
 /// A single frame ready for MKV muxing.
 #[derive(Default)]
@@ -70,7 +70,7 @@ pub struct AccessUnit {
     /// This frame is the FIRST coded picture after a concealed/lost gap: its data begins after
     /// packets the demuxer never received (a continuity break, a blanked damaged unit, or a
     /// join). Inter-coded video frames carrying this flag
-    /// reference data that is gone, so the consumer's `ResyncGate` arms here and drops forward
+    /// reference data that is gone, so a [`ResyncGate`](crate::resync::ResyncGate) arms here and drops forward
     /// to the next keyframe. Default `false`; only ever set on the degraded/conceal path.
     pub discontinuity: bool,
     /// Frame data (elementary stream bytes).
@@ -85,15 +85,15 @@ pub struct AccessUnit {
     /// Codec-agnostic per-picture coding info, set by the video parsers that
     /// decode it (MPEG-2 fully; H.264/HEVC/VC-1 coding-type only); `None` for
     /// audio/subtitle frames. Carried additively through the highway and
-    /// forwarded onto [`crate::packetizer::Frame::coding`] so the muxer can read
+    /// forwarded onto [`crate::Frame::coding`] so the muxer can read
     /// field order / pulldown off the frame instead of assuming it. Default
     /// `None` keeps non-video frames paying nothing.
     pub coding: Option<PictureInfo>,
     /// Source position of this frame's first byte, carried from the demux seam
     /// (where each PES is stamped) through the parser. `None` for synthetic
     /// sources / parsers that don't track it. Forwarded onto
-    /// [`crate::packetizer::Frame::source`].
-    pub source: Option<crate::packetizer::SourcePos>,
+    /// [`crate::Frame::source`].
+    pub source: Option<crate::SourcePos>,
 }
 
 /// Largest parameter set repeated in front of every keyframe. Real ones are under 1 KiB;
@@ -117,14 +117,14 @@ pub(crate) struct ReassertCredit {
 }
 
 impl ReassertCredit {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             left: MAX_REASSERT_CREDIT,
             warned: false,
         }
     }
 
-    pub(crate) fn refill(&mut self, bytes: usize) {
+    pub fn refill(&mut self, bytes: usize) {
         self.left = self.left.saturating_add(bytes).min(MAX_REASSERT_CREDIT);
     }
 
@@ -142,7 +142,7 @@ impl ReassertCredit {
     fn take(&mut self, bytes: usize) -> bool {
         let left = self.left.checked_sub(bytes);
         if left.is_none() && !std::mem::replace(&mut self.warned, true) {
-            tracing::warn!(target: "mux", bytes, "keyframes smaller than their parameter sets: the sets are not repeated at each one");
+            tracing::warn!(target: "packetizer", bytes, "keyframes smaller than their parameter sets: the sets are not repeated at each one");
         }
         self.left = left.unwrap_or(self.left);
         left.is_some()
@@ -153,9 +153,9 @@ impl ReassertCredit {
 /// after that, so a hostile stream cannot flood the log.
 pub(crate) fn warn_oversized_param_set(codec: &'static str, bytes: usize, warned: &mut bool) {
     if std::mem::replace(warned, true) {
-        tracing::debug!(target: "mux", codec, bytes, "oversized parameter set: not repeated at keyframes");
+        tracing::debug!(target: "packetizer", codec, bytes, "oversized parameter set: not repeated at keyframes");
     } else {
-        tracing::warn!(target: "mux", codec, bytes, "oversized parameter set: not repeated at keyframes");
+        tracing::warn!(target: "packetizer", codec, bytes, "oversized parameter set: not repeated at keyframes");
     }
 }
 
@@ -176,7 +176,7 @@ impl ParamSet {
     /// Take in `nal`; true when it must go in-band, as the decoder does not have it. Decided
     /// against the ACTIVE body, not the codecPrivate one, so a switch back to the first-seen body
     /// is still told to the decoder.
-    pub(crate) fn handle(
+    pub fn handle(
         &mut self,
         codec: &'static str,
         nal: &[u8],
@@ -276,7 +276,7 @@ pub(crate) fn lead_with_param_sets<const N: usize>(
 /// the start of the title. 0 only before any timestamp was seen.
 pub(crate) fn pts_or_last(explicit: Option<i64>, last: &mut Option<i64>) -> i64 {
     if explicit.is_none() && last.is_some() {
-        tracing::debug!(target: "mux", "a frame without a timestamp repeats the last one");
+        tracing::debug!(target: "packetizer", "a frame without a timestamp repeats the last one");
     }
     let pts = explicit.or(*last);
     *last = pts;
@@ -293,7 +293,7 @@ pub fn pts_to_ns(pts: i64) -> i64 {
 /// Convert nanoseconds to 90 kHz ticks, rounding to nearest (half up, also below 0):
 /// the one ns → tick helper of the mux sinks (design §2.3, J16/J20). It inverts
 /// [`pts_to_ns`] exactly, and does not saturate: only `ticks − origin` does.
-pub(crate) fn ns_to_ticks(ns: i64) -> i64 {
+pub fn ns_to_ticks(ns: i64) -> i64 {
     // |ns − p·100 000/9| ≤ 0.5 for a pts_to_ns value, a tick error ≤ 4.5·10⁻⁵ < 0.5.
     ns.saturating_mul(9)
         .saturating_add(50_000)
@@ -444,9 +444,8 @@ pub fn parser_for_codec(
         // would explode Cues density); warn that framing is approximate.
         Codec::Av1 => {
             tracing::warn!(
-                target: "mux",
-                "no dedicated parser for video codec {:?}; using non-keyframe passthrough (frame boundaries/keyframes not detected)",
-                codec
+                target: "packetizer",
+                "no dedicated parser for video codec {codec:?}; using non-keyframe passthrough (frame boundaries/keyframes not detected)"
             );
             Box::new(PassthroughParser::new(false))
         }
@@ -459,10 +458,10 @@ pub fn parser_for_codec(
 }
 
 /// Parser for a DVD MPEG-2 multichannel extension track
-/// ([`crate::disc::AudioStream::is_mp2_extension`]): one frame per PES, whole. Its payload is
+/// ([`titles::AudioStream::is_mp2_extension`]): one frame per PES, whole. Its payload is
 /// ISO/IEC 13818-3 `ext_frame()`s ("ext_syncword - A 12 bit string '0111 1111 1111'",
 /// §2.5.2.10), not Layer II frames, so the Layer II parser would split it at false syncs.
-pub(crate) fn parser_for_mp2_extension() -> Box<dyn CodecParser> {
+pub fn parser_for_mp2_extension() -> Box<dyn CodecParser> {
     Box::new(PassthroughParser::new(true))
 }
 

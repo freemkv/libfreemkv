@@ -5,9 +5,9 @@ use super::validate_network_addr;
 use super::{build_demux_state, build_iso_pipeline, input, output};
 use crate::decrypt::DecryptKeys;
 use crate::disc::{ContentFormat, DiscTitle};
-use crate::packetizer::FrameSource as _;
 use crate::sector::SectorSource;
 use crate::test_util::parts::{audio_stream, extent, subtitle_stream, video_stream};
+use packetizer::FrameSource as _;
 use std::path::PathBuf;
 
 // parse_url must never panic on ANY input (the front door for caller URLs). Feeds

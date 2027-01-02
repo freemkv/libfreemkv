@@ -15,7 +15,7 @@
 use super::super::adts::{AdtsParser, adts_frame_len};
 use super::super::mpegaudio::{MpegAudioParser, mpa_frame_len};
 use super::super::{AccessUnit, CodecParser, Packet, pts_to_ns};
-use crate::test_util::parts::pes_packet;
+use crate::test_util::pes_packet;
 
 struct Rng(u64);
 impl Rng {

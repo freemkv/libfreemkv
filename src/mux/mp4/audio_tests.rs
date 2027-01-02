@@ -1,7 +1,7 @@
 use super::*;
-use crate::mux::codec::dolby::parse_dolby;
-use crate::mux::codec::dolby::tests::{ac3_frame_5_1, ac3_frame_distinct, eac3_frame_distinct};
-use crate::mux::codec::dts_core::dts_channel_layout;
+use packetizer::codec::dolby::parse_dolby;
+use packetizer::codec::dts_core::dts_channel_layout;
+use packetizer::test_util::dolby::{ac3_frame_5_1, ac3_frame_distinct, eac3_frame_distinct};
 
 #[test]
 fn aac_config_maps_channel_configurations() {
@@ -633,7 +633,7 @@ fn a_dependent_substream_is_declared_in_dec3() {
 #[test]
 fn an_ac3_core_with_a_dependent_is_ec3() {
     let mut au = ac3_frame_5_1();
-    let size = crate::mux::codec::ac3::ac3_frame_size(&au);
+    let size = packetizer::codec::ac3::ac3_frame_size(&au);
     au.resize(size, 0);
     au.extend(dependent_frame_lrs_rrs());
     let (fourcc, channels, _) = ddplus_entry(&au);

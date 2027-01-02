@@ -1,7 +1,8 @@
 use super::*;
-use crate::mux::codec::pts_to_ns;
-use crate::packetizer::Packet;
-use crate::test_util::parts::pes_packet;
+use crate::Packet;
+use crate::codec::pts_to_ns;
+use crate::test_util::dts::*;
+use crate::test_util::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
@@ -38,26 +39,6 @@ fn continuation_base_prefers_a_known_projection_over_zero() {
     assert_eq!(parser.continuation_base_ns(), 0);
 }
 
-fn make_dts_core(size: usize) -> Vec<u8> {
-    let fsize = size - 1;
-    let mut data = vec![0u8; size];
-    data[0..4].copy_from_slice(&DTS_CORE_SYNC);
-    // byte4: FTYPE(1) SHORT(5) CPF(0) NBLKS-high(0). FTYPE=1 (NORMAL frame);
-    // SHORT=31 makes deficit_samples=32=DTS_PCMBLOCK_SAMPLES, required by the
-    // decodability gate for a normal frame. (0x80 | (31 << 2) = 0xFC.)
-    data[4] = 0x80 | (31u8 << 2);
-    // NBLKS = 15 → (15+1)*32 = 512 samples/frame (the DVD/UHD DTS-core norm).
-    // NBLKS is byte4 bit0 + byte5 bits7-2; here byte4 bit0 = 0, byte5 = 15<<2.
-    data[5] = (15u8 << 2) | ((fsize >> 12) & 0x03) as u8;
-    data[6] = ((fsize >> 4) & 0xFF) as u8;
-    data[7] = (data[7] & 0x0F) | (((fsize & 0x0F) << 4) as u8);
-    // SFREQ = 13 → 48 kHz (byte8 bits5-2). Only when the header byte exists.
-    if size > 8 {
-        data[8] = 13u8 << 2;
-    }
-    data
-}
-
 // 512 samples @ 48 kHz, rounded to nearest ns — the duration make_dts_core
 // frames advance by. (512 * 1e9 + 24000) / 48000 = 10_666_667 ns.
 const DTS_CORE_DUR_NS: i64 = (512 * 1_000_000_000 + 48_000 / 2) / 48_000;
@@ -89,10 +70,10 @@ fn drain_front_collapses_offset_zero_markers_instead_of_leaking() {
         parser.acc.append_unattributed(&[0u8; 5]);
         parser
             .acc
-            .mark_here(crate::mux::codec::pesbuf::PesFacts::default().with_pts_ns(i));
+            .mark_here(crate::codec::pesbuf::PesFacts::default().with_pts_ns(i));
         parser
             .acc
-            .mark_here(crate::mux::codec::pesbuf::PesFacts::default().with_pts_ns(i));
+            .mark_here(crate::codec::pesbuf::PesFacts::default().with_pts_ns(i));
         parser.drain_front(5);
     }
     assert!(
@@ -1844,7 +1825,7 @@ fn an_access_unit_carries_the_source_of_the_packet_its_core_arrived_in() {
 
     // The core starts here, at byte 1000 of the feed.
     let mut p1 = make_pes(core[..256].to_vec(), Some(90_000));
-    p1.source = Some(crate::packetizer::SourcePos::at_byte(1_000));
+    p1.source = Some(crate::SourcePos::at_byte(1_000));
     assert!(parser.parse(&p1).is_empty(), "partial core held");
 
     // The rest arrives later, at byte 9_000, together with the next core
@@ -1852,7 +1833,7 @@ fn an_access_unit_carries_the_source_of_the_packet_its_core_arrived_in() {
     let mut rest = core[256..].to_vec();
     rest.extend_from_slice(&make_dts_core(512));
     let mut p2 = make_pes(rest, Some(180_000));
-    p2.source = Some(crate::packetizer::SourcePos::at_byte(9_000));
+    p2.source = Some(crate::SourcePos::at_byte(9_000));
     let frames = parser.parse(&p2);
 
     assert!(!frames.is_empty(), "the completed unit is emitted");
@@ -1876,115 +1857,13 @@ fn a_self_contained_access_unit_carries_its_own_packets_source() {
     let mut data = make_dts_core(512);
     data.extend_from_slice(&make_dts_core(512));
     let mut p = make_pes(data, Some(90_000));
-    p.source = Some(crate::packetizer::SourcePos::at_byte(4_242));
+    p.source = Some(crate::SourcePos::at_byte(4_242));
     let frames = parser.parse(&p);
     assert!(!frames.is_empty());
     assert_eq!(frames[0].source.map(|s| s.byte), Some(4_242));
 }
 
 // --- au_channels: Matroska Channels from the bitstream ---
-
-// MSB-first bit writer for building headers field by field.
-#[derive(Default)]
-struct Bits {
-    data: Vec<u8>,
-    bit: usize,
-}
-
-impl Bits {
-    fn put(&mut self, width: u32, value: u32) -> &mut Self {
-        for i in (0..width).rev() {
-            if self.bit.is_multiple_of(8) {
-                self.data.push(0);
-            }
-            if (value >> i) & 1 == 1 {
-                *self.data.last_mut().unwrap() |= 0x80 >> (self.bit % 8);
-            }
-            self.bit += 1;
-        }
-        self
-    }
-}
-
-// Overwrite `width` bits of `data` starting at bit `at` (MSB-first).
-fn set_bits(data: &mut [u8], at: usize, width: u32, value: u32) {
-    for i in 0..width as usize {
-        let mask = 0x80u8 >> ((at + i) % 8);
-        if (value >> (width as usize - 1 - i)) & 1 == 1 {
-            data[(at + i) / 8] |= mask;
-        } else {
-            data[(at + i) / 8] &= !mask;
-        }
-    }
-}
-
-// An EXSS (index `index`) whose first asset declares `total` channels, with every optional
-// field the walk skips: timecode, two presentations, mixing metadata, asset type, language
-// and info text. Size fields are not read by the walk and stay 0.
-fn exss_with_total(index: u32, total: u32) -> Vec<u8> {
-    exss_header(index, false, total)
-}
-
-// As `exss_with_total`, with a long (`wide`: 12-bit header size, 20-bit sizes) header.
-fn exss_header(index: u32, wide: bool, total: u32) -> Vec<u8> {
-    let fbits = if wide { 20 } else { 16 };
-    let mut b = Bits::default();
-    b.put(32, u32::from_be_bytes(DTS_HD_EXT_SYNC))
-        .put(8, 0) // user defined
-        .put(2, index) // nExtSSIndex
-        .put(1, u32::from(wide))
-        .put(if wide { 12 } else { 8 }, 0)
-        .put(fbits, 0)
-        .put(1, 1) // static fields present
-        .put(2, 2) // reference clock: 48 kHz
-        .put(3, 0) // 512 samples
-        .put(1, 1) // timecode present
-        .put(32, 0) // timecode
-        .put(4, 0)
-        .put(3, 1) // two presentations
-        .put(3, 1) // two assets
-        .put(index + 1, 1) // presentation 0: EXSS 0 active
-        .put(index + 1, (1 << (index + 1)) - 1); // presentation 1: every EXSS active
-    for _ in 0..(1 + index + 1) {
-        b.put(8, 1); // nuActiveAssetMask per active EXSS
-    }
-    b.put(1, 1) // mixing metadata
-        .put(2, 0)
-        .put(2, 1) // 8-bit speaker masks
-        .put(2, 1) // two mix configurations
-        .put(8, 0x0F)
-        .put(8, 0xFF)
-        .put(fbits, 0) // nuAssetFsize, asset 0
-        .put(fbits, 0) // nuAssetFsize, asset 1
-        .put(9, 0) // descriptor size
-        .put(3, 0) // asset index
-        .put(1, 1) // asset type
-        .put(4, 0)
-        .put(1, 1) // language "eng"
-        .put(24, 0x656E67)
-        .put(1, 1) // two bytes of info text
-        .put(10, 1)
-        .put(16, 0)
-        .put(5, 23) // 24-bit
-        .put(4, 13) // max sample rate code
-        .put(8, total - 1);
-    b.data
-}
-
-/// A DTS access unit: a 96-byte core frame with the given `AMODE`, `LFF` and XCh flag,
-/// followed by an EXSS declaring `exss_total` channels when given.
-pub(crate) fn dts_au(amode: u32, lff: u32, xch: bool, exss_total: Option<u32>) -> Vec<u8> {
-    let mut au = make_dts_core(96);
-    let header = SYNCWORD_BYTES * 8;
-    set_bits(&mut au, header + 28, 6, amode);
-    set_bits(&mut au, header + 48, 3, DTS_EXT_AUDIO_XCH);
-    set_bits(&mut au, header + 51, 1, u32::from(xch));
-    set_bits(&mut au, header + 53, 2, lff);
-    if let Some(total) = exss_total {
-        au.extend(exss_with_total(0, total));
-    }
-    au
-}
 
 // An access unit from real headers (public DTS-HD test streams): the core header zero-padded to
 // its declared size, then the start of the extension substream (empty when there is none).
@@ -2250,7 +2129,7 @@ fn a_stripped_extension_is_reported() {
         });
         events.iter().any(|e| {
             e.level == tracing::Level::WARN
-                && e.target == "mux"
+                && e.target == "packetizer"
                 && e.message().contains("lossy core")
         })
     };

@@ -1,7 +1,7 @@
 //! What the core header of a DTS access unit says of itself, as a container describes it.
 
 use super::dts::{DTS_AMODE_CHANNELS, DTS_HD_EXT_SYNC};
-use crate::disc::Codec;
+use titles::Codec;
 
 /// DTS core `SFREQ` (4-bit) → sample rate (Hz); 0 marks an invalid code
 /// (0, 4, 5, 9, 10). Codes 14 and 15 map to 96 kHz / 192 kHz.
@@ -19,7 +19,7 @@ const DTS_XLL_SYNC: [u8; 4] = [0x41, 0xA2, 0x95, 0x47];
 
 /// Which DTS-HD variant an access unit is: lossless with an XLL component, else high
 /// resolution when an extension follows a core. `None` when neither shows.
-pub(crate) fn dts_hd_codec(au: &[u8]) -> Option<Codec> {
+pub fn dts_hd_codec(au: &[u8]) -> Option<Codec> {
     let core = parse_dts(au);
     let body = match &core {
         Some(c) => au.get(c.core_size as usize..)?,
@@ -34,7 +34,7 @@ pub(crate) fn dts_hd_codec(au: &[u8]) -> Option<Codec> {
 }
 
 /// Decoded DTS core parameters needed for the `ddts` box.
-pub(crate) struct DtsConfig {
+pub struct DtsConfig {
     pub sample_rate: u32,
     pub channels: u16,
     pub amode: u8,
@@ -49,7 +49,7 @@ pub(crate) struct DtsConfig {
 
 /// Parse the DTS core header (ETSI TS 102 114 §5.3.1), starting at the
 /// 0x7FFE8001 big-endian core sync. Returns `None` if too short / no sync.
-pub(crate) fn parse_dts(frame: &[u8]) -> Option<DtsConfig> {
+pub fn parse_dts(frame: &[u8]) -> Option<DtsConfig> {
     let start = (0..frame.len().saturating_sub(3)).find(|&i| {
         frame[i] == 0x7F && frame[i + 1] == 0xFE && frame[i + 2] == 0x80 && frame[i + 3] == 0x01
     })?;
@@ -127,7 +127,7 @@ const DTS_AMODE_LAYOUT: [u16; 16] = [
 
 /// `ddts` ChannelLayout (16-bit speaker mask) for a core `AMODE`, plus LFE.
 // `amode` must be 0..=15; parse_dts rejects the reserved 16..=63 first.
-pub(crate) fn dts_channel_layout(amode: usize, lfe: bool) -> u16 {
+pub fn dts_channel_layout(amode: usize, lfe: bool) -> u16 {
     let mut m = DTS_AMODE_LAYOUT[amode];
     if lfe {
         m |= 0x0008;
@@ -137,7 +137,7 @@ pub(crate) fn dts_channel_layout(amode: usize, lfe: bool) -> u16 {
 
 // EXT_AUDIO_ID 2 (X96) with EXT_AUDIO set, bits 80-83: the core decodes at twice its rate
 // (ETSI TS 102 114 V1.6.1 Table 5-11).
-pub(crate) fn has_x96(frame: &[u8]) -> bool {
+pub fn has_x96(frame: &[u8]) -> bool {
     (frame.windows(4).position(|w| w == [0x7F, 0xFE, 0x80, 0x01]))
         .and_then(|at| frame.get(at + 10))
         .is_some_and(|b| b & 0xF0 == 0x50)
@@ -145,4 +145,4 @@ pub(crate) fn has_x96(frame: &[u8]) -> bool {
 
 #[cfg(test)]
 #[path = "dts_core_tests.rs"]
-pub(crate) mod tests;
+mod tests;

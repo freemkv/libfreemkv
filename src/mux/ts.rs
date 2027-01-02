@@ -9,7 +9,10 @@
 use crate::consts::BD_SOURCE_PACKET_BYTES;
 
 use crate::consts::TS_PACKET_BYTES;
-use crate::packetizer::{Packet, SourcePos};
+// Its name in `bench_internals.rs`.
+#[cfg(feature = "bench-internals")]
+pub(crate) use packetizer::Packet as PesPacket;
+use packetizer::{Packet, SourcePos};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -434,7 +437,7 @@ impl TsDemuxer {
 
     /// Like [`feed`](Self::feed) but records the absolute source byte offset of
     /// `data[0]` first, so every PES this batch completes is stamped with a
-    /// [`crate::packetizer::SourcePos`]. The single provenance-stamping entry point;
+    /// [`packetizer::SourcePos`]. The single provenance-stamping entry point;
     /// the highway calls this with each batch's known source offset.
     pub fn feed_at(&mut self, base_offset: u64, data: &[u8]) -> Vec<Packet> {
         self.feed_base = base_offset;

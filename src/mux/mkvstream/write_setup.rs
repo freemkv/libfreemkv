@@ -12,7 +12,7 @@ use std::io;
 pub(super) struct PendingMux {
     pub(super) writer: Box<dyn WriteSeek + Send>,
     pub(super) tracks: Vec<MkvTrack>,
-    pub(super) timings: Vec<crate::packetizer::TrackTiming>,
+    pub(super) timings: Vec<packetizer::TrackTiming>,
     /// Index of the primary (first) video track, if any — the track whose
     /// `FieldOrder` is set from the first coded picture's measured coding.
     pub(super) video_track: Option<usize>,
@@ -21,7 +21,7 @@ pub(super) struct PendingMux {
     /// Frames received before activation, replayed in order once built. Each
     /// carries an optional MVC dependent-view `BlockAdditional` (present only
     /// for a 3D base-view frame that was already paired before activation).
-    pub(super) buffered: Vec<(crate::packetizer::Frame, Option<Vec<u8>>)>,
+    pub(super) buffered: Vec<(packetizer::Frame, Option<Vec<u8>>)>,
     /// Running payload total of `buffered`, so the cap can bound bytes and not
     /// only frame count. Maintained on push; `buffered` is drained exactly once,
     /// at activation, after which neither field is consulted again.
@@ -31,7 +31,7 @@ pub(super) struct PendingMux {
     /// Frames dropped for lying before the Blu-ray clip IN.
     pub(super) dropped_pre_origin: u64,
     /// Passed on to the muxer once it is built.
-    pub(super) lost: Option<crate::packetizer::LostUnits>,
+    pub(super) lost: Option<packetizer::LostUnits>,
 }
 
 // 64 kbit/s: less than any real gap of the clock takes in the file.
@@ -41,7 +41,7 @@ impl PendingMux {
     // Leave out a first run of sound that one missing or damaged timestamp put far ahead of all
     // else. Only when its track goes on with the others and the bytes between hold no real gap.
     fn drop_stray_run(&mut self, idr_pts: i64) {
-        use super::super::codec::ns_to_ticks;
+        use packetizer::codec::ns_to_ticks;
         let mut ends: Vec<(i64, usize)> = (self.buffered.iter())
             .map(|(f, _)| (ns_to_ticks(f.pts), f.track))
             .chain(std::iter::once((ns_to_ticks(idr_pts), usize::MAX)))
@@ -56,8 +56,7 @@ impl PendingMux {
         if !self.tracks.get(track).is_some_and(sound) {
             return;
         }
-        let is_stray =
-            |f: &crate::packetizer::Frame| f.track == track && ns_to_ticks(f.pts) <= last;
+        let is_stray = |f: &packetizer::Frame| f.track == track && ns_to_ticks(f.pts) <= last;
         let Some(at) = self.buffered.iter().rposition(|(f, _)| is_stray(f)) else {
             return;
         };
@@ -113,7 +112,7 @@ pub(super) const MVC_PAIR_WINDOW: usize = 32;
 /// A base-view frame (track already remapped to the muxer's base track index)
 /// awaiting — or already carrying — its dependent-view `BlockAdditional`.
 pub(super) struct PendingBase {
-    pub(super) frame: crate::packetizer::Frame,
+    pub(super) frame: packetizer::Frame,
     pub(super) additional: Option<Vec<u8>>,
 }
 
@@ -174,8 +173,8 @@ impl MvcMerge {
     // dependent produces no frame of its own (folds into `BlockAdditional`).
     pub(super) fn ingest(
         &mut self,
-        mut frame: crate::packetizer::Frame,
-    ) -> Vec<(crate::packetizer::Frame, Option<Vec<u8>>)> {
+        mut frame: packetizer::Frame,
+    ) -> Vec<(packetizer::Frame, Option<Vec<u8>>)> {
         let mut out = Vec::new();
         if frame.track == self.dep_stream_idx {
             self.deps_seen += 1;
@@ -219,7 +218,7 @@ impl MvcMerge {
 
     /// Emit base frames from the FIFO front once each has its dependent attached,
     /// or flush the oldest unpaired base as a plain Block when the window is full.
-    fn drain_ready(&mut self, out: &mut Vec<(crate::packetizer::Frame, Option<Vec<u8>>)>) {
+    fn drain_ready(&mut self, out: &mut Vec<(packetizer::Frame, Option<Vec<u8>>)>) {
         loop {
             let front_ready = self
                 .pending_base
@@ -244,7 +243,7 @@ impl MvcMerge {
     }
 
     /// Flush every remaining buffered base frame (unpaired → plain Block) at EOF.
-    pub(super) fn flush(&mut self) -> Vec<(crate::packetizer::Frame, Option<Vec<u8>>)> {
+    pub(super) fn flush(&mut self) -> Vec<(packetizer::Frame, Option<Vec<u8>>)> {
         let mut out = Vec::new();
         for pb in self.pending_base.drain(..) {
             if pb.additional.is_some() {
@@ -266,7 +265,7 @@ impl MvcMerge {
 pub(super) fn emit_to_muxer(
     m: &mut MkvMuxer<Box<dyn WriteSeek + Send>>,
     track: usize,
-    frame: &crate::packetizer::Frame,
+    frame: &packetizer::Frame,
     additional: Option<&[u8]>,
 ) -> io::Result<()> {
     m.write_frame_at_with_padding(
@@ -321,7 +320,7 @@ pub(super) fn extract_mvc_params(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 // parser's value, never a guess.
 pub(super) fn apply_coding_to_track(
     track: &mut MkvTrack,
-    coding: Option<crate::mux::codec::PictureInfo>,
+    coding: Option<packetizer::codec::PictureInfo>,
     video_picture_seen: bool,
 ) {
     // HDR10 static metadata measured from the bitstream (HEVC SEI), applied for any
@@ -333,7 +332,7 @@ pub(super) fn apply_coding_to_track(
     if !track.interlaced {
         return;
     }
-    use crate::mux::codec::FieldOrder;
+    use packetizer::codec::FieldOrder;
     match coding.and_then(|c| c.field_order()) {
         Some(FieldOrder::Tff) => track.field_order = ebml::FIELD_ORDER_TFF,
         Some(FieldOrder::Bff) => track.field_order = ebml::FIELD_ORDER_BFF,
@@ -399,7 +398,7 @@ pub(super) fn apply_coded_size(
     {
         return;
     }
-    let Some((size, shape)) = super::super::decode_ts::settled_picture(v, codec_private) else {
+    let Some((size, shape)) = packetizer::picture::settled_picture(v, codec_private) else {
         return;
     };
     set_picture(track, size, shape);

@@ -37,7 +37,7 @@ fn scanned_mp2_mkv_channels(b0: u8, b1: u8, frame: &[u8]) -> u8 {
     let mut m = MkvMuxer::new(&mut out, &tracks, None, 0.0, &[]).unwrap();
     m.write_frame(0, 0, true, &[1, 2], None, None).unwrap();
     // A count above nch commits after RUN_FRAMES CRC-valid frames in a row.
-    for _ in 0..crate::mux::codec::mp2_channels::RUN_FRAMES {
+    for _ in 0..packetizer::codec::mp2_channels::RUN_FRAMES {
         m.write_frame(1, 0, false, frame, None, None).unwrap();
     }
     m.finish().unwrap();
@@ -58,7 +58,7 @@ fn scanned_mp2_mkv_channels(b0: u8, b1: u8, frame: &[u8]) -> u8 {
 /// base has an extension stream, so the track holds the stereo base only.
 #[test]
 fn scan_to_mkv_mp2_mode3_with_extension_stream_is_stereo() {
-    use crate::mux::codec::mp2_channels::tests::{MC_3_2_LFE, Mc, STEREO_256, Spec, write};
+    use packetizer::test_util::mp2::{MC_3_2_LFE, Mc, STEREO_256, Spec, write};
     let f = write(Spec {
         mc: Some(Mc {
             ext: true,
@@ -75,7 +75,7 @@ fn scan_to_mkv_mp2_mode3_with_extension_stream_is_stereo() {
 /// This is per spec; do not change without a spec citation proving otherwise.
 #[test]
 fn scan_to_mkv_mp2_mode3_without_extension_stream_keeps_5_1() {
-    use crate::mux::codec::mp2_channels::tests::{MC_3_2_LFE, STEREO_256, Spec, write};
+    use packetizer::test_util::mp2::{MC_3_2_LFE, STEREO_256, Spec, write};
     let f = write(Spec {
         mc: Some(MC_3_2_LFE),
         ..STEREO_256

@@ -500,11 +500,11 @@ fn duration_and_title_round_trip() {
 #[test]
 fn timing_round_trips_and_selects_the_header_version() {
     let t = video_title(HdrFormat::Sdr, ColorSpace::Bt709);
-    let timing = crate::packetizer::TrackTiming {
+    let timing = packetizer::TrackTiming {
         codec_delay_ns: 1,
         seek_preroll_ns: 2,
     };
-    let defaults = vec![crate::packetizer::TrackTiming::default(); 2];
+    let defaults = vec![packetizer::TrackTiming::default(); 2];
     for (timings, version) in [(vec![], 1u8), (vec![timing], 2), (defaults, 1)] {
         let mut buf = Vec::new();
         write_header(&mut buf, &M2tsMeta::from_title(&t).with_timings(&timings)).unwrap();
@@ -557,21 +557,21 @@ fn pid_frame_rate_hdr_and_sample_rate_round_trip() {
 #[test]
 fn timing_keeps_its_track_index_past_default_tracks() {
     let t = video_title(HdrFormat::Sdr, ColorSpace::Bt709);
-    let timing = crate::packetizer::TrackTiming {
+    let timing = packetizer::TrackTiming {
         codec_delay_ns: 6_500_000,
         seek_preroll_ns: 80_000_000,
     };
     let timings = [
-        crate::packetizer::TrackTiming::default(),
-        crate::packetizer::TrackTiming::default(),
+        packetizer::TrackTiming::default(),
+        packetizer::TrackTiming::default(),
         timing,
     ];
     let mut buf = Vec::new();
     write_header(&mut buf, &M2tsMeta::from_title(&t).with_timings(&timings)).unwrap();
     let back = read_header(&mut io::Cursor::new(&buf)).unwrap().unwrap();
     assert_eq!(back.timing(2), timing);
-    assert_eq!(back.timing(0), crate::packetizer::TrackTiming::default());
-    assert_eq!(back.timing(1), crate::packetizer::TrackTiming::default());
+    assert_eq!(back.timing(0), packetizer::TrackTiming::default());
+    assert_eq!(back.timing(1), packetizer::TrackTiming::default());
 }
 
 #[test]

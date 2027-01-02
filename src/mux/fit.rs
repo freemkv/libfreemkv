@@ -5,14 +5,14 @@
 //! The plan is a PREDICTION made before any frame moves. Exclusions that only the
 //! mux can see (a DVD MPEG-2 multichannel extension track whose packets arrive, an
 //! mp4 track with no sample) are reported post-mux through
-//! [`FrameSink::undelivered_streams`](crate::packetizer::FrameSink::undelivered_streams) and
+//! [`FrameSink::undelivered_streams`](packetizer::FrameSink::undelivered_streams) and
 //! [`Mp4Sink::final_report`](super::mp4::Mp4Sink::final_report), never here: a
 //! declared-only extension track is never planned out (J23).
 
 use super::demux_sink::TrackKind;
 use super::resolve::StreamUrl;
 use crate::disc::{DiscTitle, Stream};
-use crate::packetizer::{FitReport, SkipReason};
+use packetizer::{FitReport, SkipReason};
 
 /// The pre-mux fit plan of `title` for `dest`. Every stream is either included or
 /// skipped with a reason, except a declared-only MPEG-2 extension track, which is

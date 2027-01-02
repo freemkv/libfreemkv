@@ -3,7 +3,7 @@
 //! [`PictureInfo`] is the single per-frame carrier of coding signals that the
 //! muxer (and any downstream index/diagnostic) reads WITHOUT branching on the
 //! codec. Each codec's parser decodes its own bitstream once and folds the raw
-//! signals into a [`CodingDetail`](crate::mux::codec::coding::CodingDetail) variant; consumers call ONLY the
+//! signals into a [`CodingDetail`](crate::codec::coding::CodingDetail) variant; consumers call ONLY the
 //! codec-agnostic accessors ([`coding_type`](PictureInfo::coding_type),
 //! [`field_order`](PictureInfo::field_order), [`nb_fields`](PictureInfo::nb_fields),
 //! [`progressive`](PictureInfo::progressive)); adding a codec adds a `CodingDetail` arm.
@@ -160,7 +160,7 @@ impl PictureInfo {
     }
 
     /// Whether this keyframe's leading pictures decode without anything before it.
-    pub(crate) fn closed_gop(&self) -> bool {
+    pub fn closed_gop(&self) -> bool {
         self.closed_gop
     }
 

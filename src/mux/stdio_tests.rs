@@ -1,6 +1,6 @@
 use super::*;
-use crate::packetizer::{FrameSink as _, FrameSource as _};
 use crate::test_util::parts::{pes_frame, video_stream};
+use packetizer::{FrameSink as _, FrameSource as _};
 
 // The pub type keeps the auto traits it had when it held Stdin/Stdout.
 #[test]
@@ -91,7 +91,7 @@ fn input_default_title_is_empty() {
     assert_eq!(s.codec_private(0), None);
 }
 
-fn frame(data: &[u8]) -> crate::packetizer::Frame {
+fn frame(data: &[u8]) -> packetizer::Frame {
     pes_frame(0, 7, true, data.to_vec())
 }
 
@@ -121,7 +121,7 @@ impl Write for Shared {
 fn header_round_trips_and_gates_readiness() {
     let out = Shared::default();
     let mut w = StdioStream::from_writer(&title_with_codec_privates(), Box::new(out.clone()));
-    let timing = crate::packetizer::TrackTiming {
+    let timing = packetizer::TrackTiming {
         codec_delay_ns: 5,
         seek_preroll_ns: 9,
     };
@@ -162,7 +162,7 @@ fn frame_padding_follows_the_header_version() {
         let out = Shared::default();
         let mut w = StdioStream::from_writer(&title_with_codec_privates(), Box::new(out.clone()));
         if timed {
-            let timing = crate::packetizer::TrackTiming {
+            let timing = packetizer::TrackTiming {
                 codec_delay_ns: 5,
                 seek_preroll_ns: 9,
             };

@@ -1,7 +1,7 @@
 use super::*;
-use crate::mux::codec::pts_to_ns;
-use crate::packetizer::Packet;
-use crate::test_util::parts::pes_packet;
+use crate::Packet;
+use crate::codec::pts_to_ns;
+use crate::test_util::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1011, pts, data)
@@ -622,7 +622,7 @@ fn hevc_populates_measured_coding_type_and_source() {
         v.push(body);
         v
     };
-    let src = crate::packetizer::SourcePos::at_byte(16384);
+    let src = crate::SourcePos::at_byte(16384);
     let run = |slice_body: u8| {
         let mut p = primed();
         let mut data = nal(NAL_PPS, 0xC0); // active PPS first (sets num_extra)
@@ -1290,7 +1290,7 @@ fn a_gap_resync_onto_a_cra_does_not_hand_its_rasl_to_the_decoder() {
         make_pes(nal_bytes(9, &[0xE0]), Some(2 * 3750)),
         make_pes(nal_bytes(8, &[0xE0]), Some(3 * 3750)),
     ];
-    let mut gate = crate::mux::resync::ResyncGate::new();
+    let mut gate = crate::resync::ResyncGate::new();
     let frames: Vec<AccessUnit> = pes
         .iter()
         .flat_map(|x| p.parse(x))
@@ -1917,13 +1917,11 @@ fn dv_rpu_nal_preserved() {
 
     assert!(
         nal_types.contains(&19),
-        "frame data must contain IDR NAL (type 19), got: {:?}",
-        nal_types
+        "frame data must contain IDR NAL (type 19), got: {nal_types:?}"
     );
     assert!(
         nal_types.contains(&62),
-        "frame data must contain Dolby Vision RPU NAL (type 62), got: {:?}",
-        nal_types
+        "frame data must contain Dolby Vision RPU NAL (type 62), got: {nal_types:?}"
     );
     // Self-contained keyframe: VPS/SPS/PPS re-assert ahead of the IDR, giving
     // VPS,SPS,PPS,IDR,RPU. The RPU (type 62) is preserved (never stripped) —
@@ -1931,8 +1929,7 @@ fn dv_rpu_nal_preserved() {
     assert_eq!(
         nal_types,
         vec![32, 33, 34, 19, 62],
-        "keyframe carries re-asserted param sets + IDR + preserved RPU, got: {:?}",
-        nal_types
+        "keyframe carries re-asserted param sets + IDR + preserved RPU, got: {nal_types:?}"
     );
 
     // Verify RPU payload is intact
@@ -2229,7 +2226,7 @@ fn parse_drops_desynced_access_unit() {
         .filter(|e| e.message().contains("self-check failed"))
         .map(|e| e.target.as_str())
         .collect();
-    assert_eq!(targets, ["mux"]);
+    assert_eq!(targets, ["packetizer"]);
 }
 
 // The hook above is the only way to fire the guard: over arbitrary Annex-B input

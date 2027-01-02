@@ -1,6 +1,6 @@
 use super::*;
-use crate::packetizer::Packet;
-use crate::test_util::parts::pes_packet;
+use crate::Packet;
+use crate::test_util::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1011, pts, data)
@@ -15,7 +15,7 @@ fn vc1_populates_measured_coding_type_and_source() {
     // Frame: 00 00 01 0D then the PTYPE VLC as the first RBSP bits:
     //   0xC0 = '110' → I; 0x00 = '0' → P; 0x80 = '10' → B.
     let frame = |ptype: u8| vec![0x00, 0x00, 0x01, SC_FRAME, ptype];
-    let src = crate::packetizer::SourcePos::at_byte(2048);
+    let src = crate::SourcePos::at_byte(2048);
     let mut p = Vc1Parser::new();
 
     // I-frame carrying the seq header → keyframe, sets the active seq header.
@@ -281,7 +281,7 @@ fn a_gap_resync_onto_an_open_entry_point_emits_no_leading_b_pictures() {
     let mut aus = entry_gop(false, true);
     aus.extend(entry_gop(false, false));
     let mut p = Vc1Parser::new();
-    let mut gate = crate::mux::resync::ResyncGate::new();
+    let mut gate = crate::resync::ResyncGate::new();
     let types: Vec<CodingType> = aus
         .into_iter()
         .enumerate()

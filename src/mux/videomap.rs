@@ -3,9 +3,9 @@
 //! It knows no output format: `fvi_sink` serializes it.
 
 use crate::disc::{ColorSpace, DiscTitle, Resolution, Stream as DiscStream, VideoStream};
-use crate::mux::codec::PictureInfo;
-use crate::mux::codec::coding::{CodingType, FieldOrder};
-use crate::packetizer::SourcePos;
+use packetizer::SourcePos;
+use packetizer::codec::PictureInfo;
+use packetizer::codec::coding::{CodingType, FieldOrder};
 
 // ── Format constants  ───────────────────────────────.
 
@@ -195,7 +195,7 @@ impl MapHeader {
                 let (width, height) = (title.codec_privates.get(i))
                     .and_then(|c| c.as_deref())
                     .and_then(|cp| {
-                        use crate::mux::picture::{coded_picture_size, settled_picture};
+                        use packetizer::picture::{coded_picture_size, settled_picture};
                         coded_picture_size(v.codec, cp)
                             .or_else(|| settled_picture(v, cp).map(|(size, _)| size))
                     })
@@ -250,7 +250,7 @@ fn display_aspect_ratio(v: &VideoStream, w: u32, h: u32) -> (u32, u32) {
     }
 }
 
-/// One per-picture index record, distilled from a video [`Frame`](crate::packetizer::Frame).
+/// One per-picture index record, distilled from a video [`Frame`](packetizer::Frame).
 ///
 /// `coding` is the codec-agnostic per-picture truth ([`PictureInfo`], set by
 /// EVERY video parser that decodes coding — MPEG-2 fully, H.264/HEVC/VC-1 as

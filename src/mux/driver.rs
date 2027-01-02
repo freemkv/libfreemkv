@@ -16,10 +16,10 @@ use crate::event::Event;
 use crate::halt::{Halt, WAIT_SLICE};
 use crate::io::FlushProgress;
 use crate::io::pipeline::{Flow, Pipeline, Sink, WRITE_PIPELINE_DEPTH};
-use crate::packetizer::{Frame, FrameSink, FrameSource};
 use crate::pes::CountingStream;
 use crate::sector::{FileSectorSource, SectorSource};
 use crate::session::DiscSession;
+use packetizer::{Frame, FrameSink, FrameSource};
 
 use super::pes_output::PesOutput;
 use super::resolve::{InputOptions, StreamUrl, build_iso_pipeline, parse_url};
@@ -606,7 +606,7 @@ struct LateLpcm {
 impl LateLpcm {
     // False drops the frame: its layout is not the one the track header declares.
     fn admit(&mut self, stream: &dyn FrameSource, title: &DiscTitle, frame: &mut Frame) -> bool {
-        use super::codec::lpcm;
+        use packetizer::codec::lpcm;
         let track = frame.track;
         if let Some(pos) = self.waiting.iter().position(|&t| t == track)
             && let Some(cp) = stream.codec_private(track)
@@ -803,7 +803,7 @@ fn drive_mux_with(
     out_title.codec_privates = (0..info.streams.len())
         .map(|i| stream.codec_private(i))
         .collect();
-    crate::mux::codec::lpcm::correct_title_layout(&mut out_title);
+    packetizer::codec::lpcm::correct_title_layout(&mut out_title);
     // The tracks this output carries; `null://` and `fvi://` keep no track at all.
     let carried: Vec<usize> = match &dest {
         Ok(PesOutput::Null | PesOutput::Fvi(_)) | Err(_) => Vec::new(),
@@ -1267,7 +1267,7 @@ fn complete_truehd(
             }
             buf.extend_from_slice(&f.data);
             let has_sync =
-                memchr::memmem::find(&f.data, &super::codec::truehd::MAJOR_SYNC).is_some();
+                memchr::memmem::find(&f.data, &packetizer::codec::truehd::MAJOR_SYNC).is_some();
             if let (true, Track::Audio(a)) = (has_sync, &mut streams[f.track])
                 && crate::disc::correct_truehd_stream(a, buf)
             {

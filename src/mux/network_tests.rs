@@ -163,7 +163,6 @@ fn sample_title() -> DiscTitle {
 
 #[test]
 fn network_pes_roundtrip() {
-    use crate::packetizer;
     use std::sync::mpsc;
 
     // Listener thread reports its actual bound address over a channel before
@@ -204,7 +203,7 @@ fn network_pes_roundtrip() {
 // Accept one sender and read to the end: the frame count and the terminal read
 // (Ok(None) = a clean end, Err = a failed sender). It signals once the header is
 // read; a reset before that fails the accept (macOS: EINVAL on a reset socket).
-type ReadEnd = (usize, io::Result<Option<crate::packetizer::Frame>>);
+type ReadEnd = (usize, io::Result<Option<packetizer::Frame>>);
 type Reader = (
     std::net::SocketAddr,
     std::thread::JoinHandle<ReadEnd>,
@@ -221,7 +220,7 @@ fn spawn_ending_reader() -> Reader {
         let mut ns = ns.unwrap();
         let mut n = 0;
         loop {
-            match crate::packetizer::FrameSource::read(&mut ns) {
+            match packetizer::FrameSource::read(&mut ns) {
                 Ok(Some(_)) => n += 1,
                 end => return (n, end),
             }
@@ -240,7 +239,7 @@ fn flush_to_accepted(writer: &mut NetworkStream, accepted: &std::sync::mpsc::Rec
         .expect("the receiver accepted");
 }
 
-fn one_frame() -> crate::packetizer::Frame {
+fn one_frame() -> packetizer::Frame {
     pes_frame(0, 0, true, vec![0x47; 192])
 }
 
@@ -248,7 +247,7 @@ fn one_frame() -> crate::packetizer::Frame {
 // reach the receiver as an error, never as the clean end of a short title.
 #[test]
 fn a_sender_that_fails_mid_title_is_an_error_at_the_receiver() {
-    use crate::packetizer::FrameSink as _;
+    use packetizer::FrameSink as _;
     for incomplete in [false, true] {
         let (addr, handle, accepted) = spawn_ending_reader();
         let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
@@ -280,7 +279,7 @@ fn a_sender_that_fails_mid_title_is_an_error_at_the_receiver() {
 // receiver waiting on the close) still sees the abort mark.
 #[test]
 fn finish_incomplete_resets_the_connection_at_once() {
-    use crate::packetizer::FrameSink as _;
+    use packetizer::FrameSink as _;
     let (addr, handle, accepted) = spawn_ending_reader();
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
@@ -320,8 +319,8 @@ fn finish_incomplete_resets_the_connection_at_once() {
 // index; one set after the header is on the wire is refused, not silently dropped.
 #[test]
 fn track_timing_is_range_and_header_checked() {
-    use crate::packetizer::FrameSink as _;
-    let timing = crate::packetizer::TrackTiming {
+    use packetizer::FrameSink as _;
+    let timing = packetizer::TrackTiming {
         codec_delay_ns: 1,
         seek_preroll_ns: 2,
     };
@@ -365,7 +364,6 @@ fn a_connection_cut_mid_frame_is_an_error_at_the_receiver() {
 
 #[test]
 fn network_zero_frame_finish_still_sends_header() {
-    use crate::packetizer;
     use std::sync::mpsc;
 
     // A title that produces no PES frames must still send the FMKV header
@@ -413,9 +411,8 @@ fn network_no_port_errors() {
 /// yields all frames read after the FMKV header).
 fn spawn_reader() -> (
     std::net::SocketAddr,
-    std::thread::JoinHandle<(DiscTitle, Vec<crate::packetizer::Frame>)>,
+    std::thread::JoinHandle<(DiscTitle, Vec<packetizer::Frame>)>,
 ) {
-    use crate::packetizer;
     // Bind BEFORE spawning so the port is live when connect() runs — no
     // channel handshake needed (the listener already owns the socket).
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -437,7 +434,6 @@ fn spawn_reader() -> (
 /// a caller silently lose frames written into a receive-only socket.)
 #[test]
 fn write_on_read_side_is_read_only_error() {
-    use crate::packetizer;
     let (addr, handle) = spawn_reader();
 
     // Sender connects, sends header (zero frames), finishes — so the
@@ -476,7 +472,6 @@ fn write_on_read_side_is_read_only_error() {
 /// legitimately empty stream.
 #[test]
 fn read_on_write_side_is_write_only_error() {
-    use crate::packetizer;
     let (addr, handle) = spawn_reader();
     let dt = sample_title();
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
@@ -494,7 +489,6 @@ fn read_on_write_side_is_write_only_error() {
 // pes::deserialize and corrupt frame N.
 #[test]
 fn header_written_once_then_all_frames_roundtrip() {
-    use crate::packetizer;
     let (addr, handle) = spawn_reader();
     let dt = sample_title();
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
@@ -531,7 +525,6 @@ fn header_written_once_then_all_frames_roundtrip() {
 // that accept_from() must reconstruct.
 #[test]
 fn receiver_title_comes_from_sender_header() {
-    use crate::packetizer;
     let (addr, handle) = spawn_reader();
     let mut dt = sample_title();
     dt.playlist = "SenderControlled".into();
@@ -602,7 +595,6 @@ fn a_halt_interrupts_a_pending_accept() {
 // ... and a receiver blocked on a sender that stalled mid-stream.
 #[test]
 fn a_halt_interrupts_a_stalled_read() {
-    use crate::packetizer;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let halt = crate::halt::Halt::new();
@@ -708,7 +700,7 @@ fn a_halt_aware_receiver_sets_no_read_timeout() {
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
-    crate::packetizer::FrameSink::finish(&mut writer).unwrap();
+    packetizer::FrameSink::finish(&mut writer).unwrap();
     assert_eq!(handle.join().unwrap(), None);
 }
 
@@ -779,7 +771,6 @@ fn a_slow_sender_across_many_poll_ticks_arrives_byte_identical() {
 // data-idle limit: a sender silent for a while is still read afterwards.
 #[test]
 fn a_halt_aware_receiver_uses_keepalive_not_an_idle_limit() {
-    use crate::packetizer;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
@@ -822,7 +813,6 @@ fn a_halt_aware_receiver_uses_keepalive_not_an_idle_limit() {
 // must be exposed on the receive side, or the MKV writer drops them.
 #[test]
 fn the_receiver_exposes_the_header_codec_privates() {
-    use crate::packetizer;
     let mut title = sample_title();
     title.codec_privates = vec![Some(vec![1, 2, 3]), Some(b"OpusHead".to_vec())];
     let (addr, handle) = spawn_codec_private_reader();
@@ -838,7 +828,7 @@ fn spawn_codec_private_reader() -> (
     std::net::SocketAddr,
     std::thread::JoinHandle<Vec<Option<Vec<u8>>>>,
 ) {
-    use crate::packetizer::FrameSource as _;
+    use packetizer::FrameSource as _;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
@@ -852,7 +842,7 @@ fn spawn_codec_private_reader() -> (
 // survive the PES wire hop.
 #[test]
 fn opus_track_timing_and_padding_survive_network_to_mkv() {
-    use crate::packetizer::{self, FrameSink as _, FrameSource as _};
+    use packetizer::{FrameSink as _, FrameSource as _};
     let mut title = sample_title();
     title.streams.truncate(1);
     title.streams[0] = Stream::Audio(audio_stream(0x1100, Codec::Opus));
@@ -902,7 +892,7 @@ fn opus_track_timing_and_padding_survive_network_to_mkv() {
 // frames a receiver reads back (public `connect` refuses loopback, so this seam).
 #[test]
 fn parity_network_fmkv_wire() {
-    use crate::packetizer::{FrameSink as _, FrameSource as _};
+    use packetizer::{FrameSink as _, FrameSource as _};
     use std::io::Read as _;
     let clip = crate::test_util::synthetic_bd_clip(6);
     let dir = tempfile::tempdir().unwrap();
@@ -1054,22 +1044,22 @@ fn a_stop_ends_a_blocked_name_lookup() {
 // A sender that is killed runs no drop of ours: the socket's close must still be a reset.
 #[test]
 fn a_sender_that_dies_mid_title_is_an_error_at_the_receiver() {
-    use crate::packetizer::FrameSink as _;
+    use packetizer::FrameSink as _;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (read_tx, read_one) = std::sync::mpsc::channel();
     let receiver = std::thread::spawn(move || {
         let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
-        let first = crate::packetizer::FrameSource::read(&mut ns);
+        let first = packetizer::FrameSource::read(&mut ns);
         assert!(matches!(first, Ok(Some(_))), "got {first:?}");
         read_tx.send(()).unwrap();
-        crate::packetizer::FrameSource::read(&mut ns)
+        packetizer::FrameSource::read(&mut ns)
     });
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
     writer
-        .write(&crate::packetizer::Frame {
+        .write(&packetizer::Frame {
             data: vec![0x47; 300 * 1024],
             ..one_frame()
         })
@@ -1097,7 +1087,7 @@ fn a_sender_that_dies_mid_title_is_an_error_at_the_receiver() {
 // A finished sender delivers what the kernel still holds.
 #[test]
 fn a_finished_sender_delivers_a_large_tail() {
-    use crate::packetizer::FrameSink as _;
+    use packetizer::FrameSink as _;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let receiver = std::thread::spawn(move || {
@@ -1105,7 +1095,7 @@ fn a_finished_sender_delivers_a_large_tail() {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let mut n = 0;
         loop {
-            match crate::packetizer::FrameSource::read(&mut ns) {
+            match packetizer::FrameSource::read(&mut ns) {
                 Ok(Some(_)) => n += 1,
                 end => return (n, end),
             }
@@ -1114,7 +1104,7 @@ fn a_finished_sender_delivers_a_large_tail() {
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
-    let frame = crate::packetizer::Frame {
+    let frame = packetizer::Frame {
         data: vec![0x47; 300 * 1024],
         ..one_frame()
     };

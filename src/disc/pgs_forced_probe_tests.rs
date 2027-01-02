@@ -193,7 +193,7 @@ impl SectorSource for TsReader {
     }
 }
 
-// PGS PCS layout (matches mux::codec::pgs): a display-set frame begins with a
+// PGS PCS layout (matches packetizer::codec::pgs): a display-set frame begins with a
 // PCS (segment type 0x16); byte 13 is number_of_composition_objects; byte 17
 // is the first object's flags, whose 0x40 bit is forced_on_flag.
 const PCS_SEG: u8 = 0x16;

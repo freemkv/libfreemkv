@@ -2,19 +2,19 @@
 //! are picture rather than macroblock padding, and the size and display shape a writer declares.
 
 use super::decode_ts::AnnexB;
-use crate::disc::{Codec, VideoStream};
-use crate::mux::codec::{h264, hevc, vc1};
+use crate::codec::{h264, hevc, vc1};
+use titles::{Codec, VideoStream};
 
 /// Cropped luma size from the first SPS of an avcC/hvcC record.
-pub(crate) fn coded_picture_size(codec: Codec, record: &[u8]) -> Option<(u32, u32)> {
+pub fn coded_picture_size(codec: Codec, record: &[u8]) -> Option<(u32, u32)> {
     match codec {
         Codec::H264 => {
-            let es = crate::mux::hevc::avcc_to_annex_b(record)?;
+            let es = crate::hevc::avcc_to_annex_b(record)?;
             let sps = AnnexB::new(&es).find(|n| n.first().is_some_and(|b| b & 0x1F == 7))?;
             h264::parse_sps_dts_info(sps)?.size
         }
         Codec::Hevc => {
-            let es = crate::mux::hevc::hvcc_to_annex_b(record)?;
+            let es = crate::hevc::hvcc_to_annex_b(record)?;
             let sps =
                 AnnexB::new(&es).find(|n| n.first().is_some_and(|b| (b >> 1) & 0x3F == 33))?;
             hevc::parse_sps_size(sps)
@@ -24,7 +24,7 @@ pub(crate) fn coded_picture_size(codec: Codec, record: &[u8]) -> Option<(u32, u3
 }
 
 /// The lines of a picture stored in whole macroblocks: 1088 for 1080, 2176 for 2160.
-pub(crate) fn picture_lines(w: u32, h: u32) -> u32 {
+pub fn picture_lines(w: u32, h: u32) -> u32 {
     match (w, h) {
         (1440 | 1920, 1088) => 1080,
         (3840, 2176) => 2160,
@@ -34,7 +34,7 @@ pub(crate) fn picture_lines(w: u32, h: u32) -> u32 {
 
 /// `picture_lines`, unless the stated `aspect` has square pixels over every coded line: then
 /// none of them is padding.
-pub(crate) fn shown_lines(w: u32, h: u32, aspect: Option<(u32, u32)>) -> u32 {
+pub fn shown_lines(w: u32, h: u32, aspect: Option<(u32, u32)>) -> u32 {
     match aspect.filter(|&(n, d)| n > 0 && d > 0) {
         Some((n, d)) if u64::from(n) * u64::from(h) == u64::from(d) * u64::from(w) => h,
         _ => picture_lines(w, h),
@@ -43,7 +43,7 @@ pub(crate) fn shown_lines(w: u32, h: u32, aspect: Option<(u32, u32)>) -> u32 {
 
 /// The coded size and display shape of a video track where both are known: a stated aspect,
 /// or a coded size that keeps the nominal shape. `None`: the writer keeps its own rule.
-pub(crate) fn settled_picture(v: &VideoStream, private: &[u8]) -> Option<((u32, u32), (u32, u32))> {
+pub fn settled_picture(v: &VideoStream, private: &[u8]) -> Option<((u32, u32), (u32, u32))> {
     let nominal = v.resolution.pixels()?;
     let (w, h) = match v.codec {
         Codec::Mpeg2 => mpeg2_hd_size(private)?,

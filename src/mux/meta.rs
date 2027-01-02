@@ -249,11 +249,11 @@ impl M2tsMeta {
 
     /// Attach per-track decoder timing; any non-default timing switches the
     /// stream to header v2 so DiscardPadding travels with each frame.
-    pub fn with_timings(mut self, timings: &[crate::packetizer::TrackTiming]) -> Self {
+    pub fn with_timings(mut self, timings: &[packetizer::TrackTiming]) -> Self {
         self.timings = timings
             .iter()
             .enumerate()
-            .filter(|(_, t)| **t != crate::packetizer::TrackTiming::default())
+            .filter(|(_, t)| **t != packetizer::TrackTiming::default())
             .map(|(track, t)| MetaTiming {
                 track,
                 codec_delay_ns: t.codec_delay_ns,
@@ -265,11 +265,11 @@ impl M2tsMeta {
     }
 
     /// Decoder timing of stream `track` (default when the header has none).
-    pub fn timing(&self, track: usize) -> crate::packetizer::TrackTiming {
+    pub fn timing(&self, track: usize) -> packetizer::TrackTiming {
         self.timings
             .iter()
             .find(|t| t.track == track)
-            .map(|t| crate::packetizer::TrackTiming {
+            .map(|t| packetizer::TrackTiming {
                 codec_delay_ns: t.codec_delay_ns,
                 seek_preroll_ns: t.seek_preroll_ns,
             })

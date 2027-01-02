@@ -59,7 +59,7 @@ pub fn skip_start_code(data: &[u8], pos: usize) -> Option<usize> {
 
 // MSB-first bit reader. Does NOT remove `00 00 03` escapes: callers de-escape first (HEVC SPS),
 // read only leading fields no escape reaches, or read a format without escapes (DTS).
-pub(crate) struct BitReader<'a> {
+pub struct BitReader<'a> {
     data: &'a [u8],
     bit: usize,
 }

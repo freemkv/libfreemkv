@@ -18,7 +18,7 @@ struct EndSpy {
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
-impl crate::packetizer::FrameSource for EndSpy {
+impl packetizer::FrameSource for EndSpy {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Ok(None)
     }
@@ -28,7 +28,7 @@ impl crate::packetizer::FrameSource for EndSpy {
     }
 }
 
-impl crate::packetizer::FrameSink for EndSpy {
+impl packetizer::FrameSink for EndSpy {
     fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         self.writes += 1;
         if self.fail_at.is_some_and(|n| self.writes >= n) {
@@ -226,7 +226,7 @@ impl FakeStream {
     }
 }
 
-impl crate::packetizer::FrameSource for FakeStream {
+impl packetizer::FrameSource for FakeStream {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         if let Some((halt, after)) = &self.cancel_halt
             && self.reads >= *after
@@ -270,7 +270,7 @@ impl crate::packetizer::FrameSource for FakeStream {
     }
 }
 
-impl crate::packetizer::FrameSink for FakeStream {
+impl packetizer::FrameSink for FakeStream {
     fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
@@ -1212,7 +1212,7 @@ impl LateAacStream {
     }
 }
 
-impl crate::packetizer::FrameSource for LateAacStream {
+impl packetizer::FrameSource for LateAacStream {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         let f = self.frames.pop_front();
         self.aac_seen |= f.as_ref().is_some_and(|f| f.track == 1);
@@ -1231,7 +1231,7 @@ impl crate::packetizer::FrameSource for LateAacStream {
     }
 }
 
-impl crate::packetizer::FrameSink for LateAacStream {
+impl packetizer::FrameSink for LateAacStream {
     fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
@@ -1367,7 +1367,7 @@ struct UndeliveringSink {
     info: DiscTitle,
 }
 
-impl crate::packetizer::FrameSource for UndeliveringSink {
+impl packetizer::FrameSource for UndeliveringSink {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Ok(None)
     }
@@ -1377,7 +1377,7 @@ impl crate::packetizer::FrameSource for UndeliveringSink {
     }
 }
 
-impl crate::packetizer::FrameSink for UndeliveringSink {
+impl packetizer::FrameSink for UndeliveringSink {
     fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
@@ -1419,7 +1419,7 @@ impl LpcmSource {
         }
     }
 }
-impl crate::packetizer::FrameSource for LpcmSource {
+impl packetizer::FrameSource for LpcmSource {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         if self.frames == 0 {
             return Ok(None);
@@ -1437,7 +1437,7 @@ impl crate::packetizer::FrameSource for LpcmSource {
     }
 }
 
-impl crate::packetizer::FrameSink for LpcmSource {
+impl packetizer::FrameSink for LpcmSource {
     fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
@@ -1509,13 +1509,13 @@ fn drive_mux_corrects_lpcm_channels_from_the_parser_layout() {
 /// parsed, gated by the real `HeaderGate` (as PipelinedPesStream is).
 struct GatedLpcm {
     info: DiscTitle,
-    parser: crate::mux::codec::lpcm::LpcmParser,
+    parser: packetizer::codec::lpcm::LpcmParser,
     gate: crate::mux::header_gate::HeaderGate,
     pes: std::collections::VecDeque<Vec<u8>>,
 }
 impl GatedLpcm {
     fn new(with_video: bool) -> Self {
-        use crate::mux::codec::CodecParser as _;
+        use packetizer::codec::CodecParser as _;
         let src = LpcmSource::new(
             crate::disc::AudioChannels::Surround51,
             crate::disc::SampleRate::S48,
@@ -1529,7 +1529,7 @@ impl GatedLpcm {
         // 7.1 (assignment 11) @ 96 kHz, 24-bit: 480 samples = 5 ms.
         let mut pes = vec![0x00, 0x00, 0xB4, 0xC0];
         pes.extend(vec![0u8; 480 * 8 * 3]);
-        let parser = crate::mux::codec::lpcm::LpcmParser::new();
+        let parser = packetizer::codec::lpcm::LpcmParser::new();
         assert!(parser.codec_private().is_none());
         GatedLpcm {
             info,
@@ -1542,9 +1542,9 @@ impl GatedLpcm {
         self.info.streams.len() - 1
     }
 }
-impl crate::packetizer::FrameSource for GatedLpcm {
+impl packetizer::FrameSource for GatedLpcm {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
-        use crate::mux::codec::CodecParser as _;
+        use packetizer::codec::CodecParser as _;
         let Some(data) = self.pes.pop_front() else {
             self.gate.expire();
             return Ok(None);
@@ -1561,7 +1561,7 @@ impl crate::packetizer::FrameSource for GatedLpcm {
     }
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
-        use crate::mux::codec::CodecParser as _;
+        use packetizer::codec::CodecParser as _;
         if track == self.lpcm_track() {
             self.parser.codec_private()
         } else {
@@ -1574,7 +1574,7 @@ impl crate::packetizer::FrameSource for GatedLpcm {
     }
 }
 
-impl crate::packetizer::FrameSink for GatedLpcm {
+impl packetizer::FrameSink for GatedLpcm {
     fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
@@ -2015,7 +2015,7 @@ fn track_timing_propagates_from_source_to_mkv_output() {
         ..DiscTitle::empty()
     };
     title.codec_privates = vec![Some(vec![0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1])];
-    let timing = crate::packetizer::TrackTiming {
+    let timing = packetizer::TrackTiming {
         codec_delay_ns: 6_500_000,
         seek_preroll_ns: 80_000_000,
     };
@@ -2738,7 +2738,7 @@ fn a_wedged_sink_at_stop_forces_an_incomplete_outcome() {
         info: DiscTitle,
         halt: Halt,
     }
-    impl crate::packetizer::FrameSource for WedgedFinish {
+    impl packetizer::FrameSource for WedgedFinish {
         fn read(&mut self) -> std::io::Result<Option<Frame>> {
             Ok(None)
         }
@@ -2748,7 +2748,7 @@ fn a_wedged_sink_at_stop_forces_an_incomplete_outcome() {
         }
     }
 
-    impl crate::packetizer::FrameSink for WedgedFinish {
+    impl packetizer::FrameSink for WedgedFinish {
         fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
             self.halt.cancel();
             std::thread::sleep(Duration::from_secs(9));
@@ -2919,7 +2919,7 @@ fn default_options_read_an_image_and_a_live_reader() {
 #[test]
 fn the_last_bytes_written_is_the_final_count() {
     struct SlowSink;
-    impl crate::packetizer::FrameSink for SlowSink {
+    impl packetizer::FrameSink for SlowSink {
         fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_millis(20));
             Ok(())
@@ -2973,9 +2973,9 @@ impl LateLpcmStream {
     }
 }
 
-impl crate::packetizer::FrameSource for LateLpcmStream {
+impl packetizer::FrameSource for LateLpcmStream {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
-        crate::packetizer::FrameSource::read(&mut self.inner)
+        packetizer::FrameSource::read(&mut self.inner)
     }
 
     fn info(&self) -> &DiscTitle {
@@ -2984,7 +2984,7 @@ impl crate::packetizer::FrameSource for LateLpcmStream {
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
         match track {
-            0 => crate::packetizer::FrameSource::codec_private(&self.inner, 0),
+            0 => packetizer::FrameSource::codec_private(&self.inner, 0),
             _ => self.inner.aac_seen.then(|| self.cp.clone()),
         }
     }
@@ -3019,7 +3019,7 @@ fn a_late_lpcm_layout_mismatch_is_left_out_and_reported() {
     let dir = tempfile::tempdir().expect("tempdir");
     let url = format!("mkv://{}", dir.path().join("late.mkv").display());
     // 0xB1: 7.1 at 48 kHz, on a track declared stereo.
-    let src = LateLpcmStream::new(crate::mux::codec::lpcm::tagged_layout(0xB1, 16));
+    let src = LateLpcmStream::new(packetizer::codec::lpcm::tagged_layout(0xB1, 16));
     let out = drive_mux(Box::new(src), &url, &Ctx::default(), None, None).expect("muxes");
     assert!(out.completed);
     assert_eq!(out.undelivered_streams, vec![1]);
@@ -3100,7 +3100,7 @@ fn a_late_16_bit_lpcm_track_is_demuxed_unchanged() {
 // A source whose drive is gone at the first read.
 struct LostSource(FakeStream);
 
-impl crate::packetizer::FrameSource for LostSource {
+impl packetizer::FrameSource for LostSource {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Err(crate::error::Error::SourceTerminated.into())
     }
@@ -3263,7 +3263,7 @@ fn keyless_mux_file_list_read_obeys_a_stop_and_survives_damage() {
 // A source that panics once `FakeStream` has returned this many frames.
 struct PanicsAt(FakeStream, usize);
 
-impl crate::packetizer::FrameSource for PanicsAt {
+impl packetizer::FrameSource for PanicsAt {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         if self.0.reads >= self.1 {
             panic!("source");
@@ -3319,7 +3319,7 @@ fn a_panic_in_the_source_ends_the_output_incomplete() {
 // A source that holds its frames in bursts of eleven, as a demuxed batch leaves them.
 struct Bursts(FakeStream);
 
-impl crate::packetizer::FrameSource for Bursts {
+impl packetizer::FrameSource for Bursts {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         self.0.read()
     }
@@ -3344,7 +3344,7 @@ impl crate::packetizer::FrameSource for Bursts {
 // The timestamps written, in order.
 struct PtsLog(Arc<std::sync::Mutex<Vec<i64>>>);
 
-impl crate::packetizer::FrameSink for PtsLog {
+impl packetizer::FrameSink for PtsLog {
     fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
         self.0.lock().unwrap().push(frame.pts);
         Ok(())
@@ -3388,7 +3388,7 @@ struct LateVideoStream {
 
 // The SPS of the secondary video.
 fn late_video_sps() -> Vec<u8> {
-    crate::mux::decode_ts::test_es::H264Sps::default().nal()
+    packetizer::decode_ts::test_es::H264Sps::default().nal()
 }
 
 impl LateVideoStream {
@@ -3420,7 +3420,7 @@ impl LateVideoStream {
     }
 }
 
-impl crate::packetizer::FrameSource for LateVideoStream {
+impl packetizer::FrameSource for LateVideoStream {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         let f = self.frames.pop_front();
         self.late_seen |= f.as_ref().is_some_and(|f| f.track == 1);
@@ -3432,7 +3432,7 @@ impl crate::packetizer::FrameSource for LateVideoStream {
     }
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
-        use crate::mux::decode_ts::test_es::{H264Sps, avcc};
+        use packetizer::decode_ts::test_es::{H264Sps, avcc};
         match track {
             0 => {
                 let main = H264Sps {
@@ -3491,9 +3491,9 @@ fn a_late_config_the_sink_refuses_is_reported() {
 // `LateAacStream` whose audio changed its in-band config partway through.
 struct ChangingStream(LateAacStream);
 
-impl crate::packetizer::FrameSource for ChangingStream {
+impl packetizer::FrameSource for ChangingStream {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
-        crate::packetizer::FrameSource::read(&mut self.0)
+        packetizer::FrameSource::read(&mut self.0)
     }
 
     fn info(&self) -> &DiscTitle {
@@ -3501,7 +3501,7 @@ impl crate::packetizer::FrameSource for ChangingStream {
     }
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
-        crate::packetizer::FrameSource::codec_private(&self.0, track)
+        packetizer::FrameSource::codec_private(&self.0, track)
     }
 
     fn config_changes(&self) -> Vec<(usize, u64)> {
@@ -3544,7 +3544,7 @@ struct IndexSink {
     w: crate::io::WritebackFile,
 }
 
-impl crate::packetizer::FrameSink for IndexSink {
+impl packetizer::FrameSink for IndexSink {
     fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
@@ -3591,7 +3591,7 @@ fn a_stop_that_refuses_the_last_writes_is_reported() {
 #[test]
 fn a_late_lpcm_mismatch_is_no_loss_where_lpcm_is_not_carried() {
     // 0xB1: 7.1 at 48 kHz, on a track declared stereo.
-    let src = LateLpcmStream::new(crate::mux::codec::lpcm::tagged_layout(0xB1, 16));
+    let src = LateLpcmStream::new(packetizer::codec::lpcm::tagged_layout(0xB1, 16));
     let out = drive_mux(Box::new(src), "null://", &Ctx::default(), None, None).expect("muxes");
     assert!(out.completed);
     assert_eq!(out.undelivered_streams, Vec::<usize>::new());
@@ -3602,7 +3602,7 @@ struct GatedSink {
     gate: Option<std::sync::mpsc::Receiver<()>>,
 }
 
-impl crate::packetizer::FrameSink for GatedSink {
+impl packetizer::FrameSink for GatedSink {
     fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         if let Some(gate) = self.gate.take() {
             let _ = gate.recv();
@@ -3714,24 +3714,24 @@ struct DelayedStream {
     delay_ns: u64,
 }
 
-impl crate::packetizer::FrameSource for DelayedStream {
+impl packetizer::FrameSource for DelayedStream {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
-        crate::packetizer::FrameSource::read(&mut self.inner)
+        packetizer::FrameSource::read(&mut self.inner)
     }
 
     fn info(&self) -> &DiscTitle {
         &self.inner.info
     }
 
-    fn track_timing(&self, track: usize) -> crate::packetizer::TrackTiming {
-        crate::packetizer::TrackTiming {
+    fn track_timing(&self, track: usize) -> packetizer::TrackTiming {
+        packetizer::TrackTiming {
             codec_delay_ns: if track == 1 { self.delay_ns } else { 0 },
             seek_preroll_ns: 0,
         }
     }
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
-        crate::packetizer::FrameSource::codec_private(&self.inner, track)
+        packetizer::FrameSource::codec_private(&self.inner, track)
     }
 }
 
@@ -3742,7 +3742,7 @@ struct Recorder {
     seen: SeenTimes,
 }
 
-impl crate::packetizer::FrameSink for Recorder {
+impl packetizer::FrameSink for Recorder {
     fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
         self.seen.lock().unwrap().push((frame.track, frame.pts));
         Ok(())

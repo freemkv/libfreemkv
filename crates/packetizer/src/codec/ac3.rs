@@ -257,9 +257,9 @@ impl Ac3Parser {
             }
         } else if au.drop_reason.is_none() {
             if self.core_only == 0 {
-                tracing::warn!(target: "mux", pts_ns = au.pts_ns, "ac3: an access unit lost its extension substreams");
+                tracing::warn!(target: "packetizer", pts_ns = au.pts_ns, "ac3: an access unit lost its extension substreams");
             } else {
-                tracing::debug!(target: "mux", pts_ns = au.pts_ns, "ac3: an access unit lost its extension substreams");
+                tracing::debug!(target: "packetizer", pts_ns = au.pts_ns, "ac3: an access unit lost its extension substreams");
             }
             self.core_only += 1;
         }
@@ -331,7 +331,7 @@ impl Ac3Parser {
                     .take()
                     .map_or((pos, frame_pts_ns), |au| (au.start, au.pts_ns));
                 let bytes = data.len() - from;
-                tracing::warn!(target: "mux", bytes, "ac3: too many access units in one packet; the rest of it is discarded");
+                tracing::warn!(target: "packetizer", bytes, "ac3: too many access units in one packet; the rest of it is discarded");
                 self.tally
                     .record_collateral_drop(pts, 0, bytes, "unit-limit");
                 self.behind_gap = true;
@@ -492,7 +492,7 @@ impl Ac3Parser {
                     // Neither decodable alone nor timeable, so skip it with no PTS advance.
                     _ => {
                         tracing::debug!(
-                            target: "mux",
+                            target: "packetizer",
                             "ac3: substream with no open access unit (frame set joined mid-set); skipped"
                         );
                         // Right behind the last unit it belonged to that one: not a lost unit.
@@ -787,7 +787,7 @@ impl CodecParser for Ac3Parser {
         self.acc.push(pes);
         let evicted = carry_len + pes.data.len() - self.acc.len();
         if evicted > 0 {
-            tracing::warn!(target: "mux", bytes = evicted, "ac3: a packet larger than the buffer; its first bytes are lost");
+            tracing::warn!(target: "packetizer", bytes = evicted, "ac3: a packet larger than the buffer; its first bytes are lost");
             self.skipped += evicted;
         }
         let own = pes.pts.map(|p| PtsAnchor {
@@ -805,9 +805,8 @@ impl CodecParser for Ac3Parser {
             // No frame could be parsed out of a buffer this large: this is not valid AC-3
             // here. Drop it and resync on the next PES rather than grow without bound.
             tracing::debug!(
-                target: "mux",
-                "ac3: carry-over buffer exceeded {} bytes without a frame; dropping and resyncing",
-                MAX_AC3_BUF
+                target: "packetizer",
+                "ac3: carry-over buffer exceeded {MAX_AC3_BUF} bytes without a frame; dropping and resyncing"
             );
             if let Some(h) = self.held.take() {
                 self.tally.record_collateral_drop(
@@ -835,7 +834,7 @@ impl CodecParser for Ac3Parser {
     fn flush(&mut self) -> Vec<AccessUnit> {
         let out = self.drain_tail();
         if self.core_only > 0 {
-            tracing::warn!(target: "mux", "ac3: {} access unit(s) kept without their extension substreams: the data was damaged", self.core_only);
+            tracing::warn!(target: "packetizer", "ac3: {} access unit(s) kept without their extension substreams: the data was damaged", self.core_only);
         }
         // Aggregate drop report at end-of-stream (warn-level, always visible).
         self.tally.log_summary();
@@ -901,11 +900,11 @@ fn frame_duration_ns(data: &[u8], bsid: u8) -> u64 {
 
 // Base channel count per AC-3 `acmod` (A/52 Table 5.8), BEFORE the LFE; add 1 when `lfeon` is
 // set.
-pub(crate) const ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
+pub const ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
 
 // Decode the channel count of an (E-)AC-3 frame from its bitstream `acmod` + `lfeon` (A/52
 // §5.3.2 BSI) — the AUTHORITATIVE count over the unreliable DVD IFO nibble.
-pub(crate) fn acmod_channels(data: &[u8]) -> Option<u8> {
+pub fn acmod_channels(data: &[u8]) -> Option<u8> {
     // Need at least bytes 0..=6 to read acmod (byte 6) and its trailing
     // optional fields + lfeon (which never spills past byte 7 for any acmod).
     if data.len() < 8 {
@@ -939,7 +938,7 @@ pub(crate) fn acmod_channels(data: &[u8]) -> Option<u8> {
 }
 
 /// Find AC3/E-AC-3 syncword (0x0B77) in data.
-pub(crate) fn find_ac3_sync(data: &[u8]) -> Option<usize> {
+pub fn find_ac3_sync(data: &[u8]) -> Option<usize> {
     (0..data.len().saturating_sub(1)).find(|&i| data[i] == 0x0B && data[i + 1] == 0x77)
 }
 
@@ -964,7 +963,7 @@ pub(crate) fn eac3_frame_size(data: &[u8]) -> usize {
 // Calculate AC-3 frame size in bytes from fscod and frmsizecod (0 if
 // unmappable). pub(crate) so the TrueHD parser can reuse it rather than
 // duplicating the size table when skipping interleaved AC-3 frames.
-pub(crate) fn ac3_frame_size(data: &[u8]) -> usize {
+pub fn ac3_frame_size(data: &[u8]) -> usize {
     if data.len() < 5 {
         return 0;
     }

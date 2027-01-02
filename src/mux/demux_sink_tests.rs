@@ -173,7 +173,7 @@ fn no_video_reference_omits_delay_tag() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ── Annex-B reframing: covered in `crate::mux::hevc`; here we only assert
+// ── Annex-B reframing: covered in `packetizer::hevc`; here we only assert
 // sink-level wiring — param-set prepend and that a zero-length NAL mid-frame
 // no longer truncates the rest of the AU.
 
@@ -709,7 +709,7 @@ fn ns_to_90k_conversion() {
 // ≤ 0 → 0 clamp and saturates at u32::MAX.
 #[test]
 fn sup_ticks_round_trip_disc_ticks_exactly() {
-    use crate::mux::codec::pts_to_ns;
+    use packetizer::codec::pts_to_ns;
     for p in (1..20_000i64).chain([u32::MAX as i64 - 9, u32::MAX as i64]) {
         assert_eq!(
             ns_to_90k(pts_to_ns(p)) as i64,
@@ -814,7 +814,7 @@ fn chapter_names_are_xml_escaped_so_a_disc_cannot_inject_markup() {
     assert!(plain.contains("<ChapterString>Opening Credits</ChapterString>"));
 }
 
-// ── Timeline continuity: the corrector itself is tested in `crate::mux::timeline`.
+// ── Timeline continuity: the corrector itself is tested in `packetizer::timeline`.
 // Here we only confirm the sink drives it with the right `drives_epoch`: track 0
 // is the epoch driver, every other track rides the same offset.
 
@@ -1728,7 +1728,7 @@ fn subtitle_times_without_a_video_track_are_kept() {
 
 // The `.sup` clock value of a timeline time.
 fn ns_to_90k(ns: i64) -> u32 {
-    sup_clock(crate::mux::codec::ns_to_ticks(ns))
+    sup_clock(packetizer::codec::ns_to_ticks(ns))
 }
 
 // Storage whose chunk flush takes this long.

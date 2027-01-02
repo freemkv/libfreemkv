@@ -1,12 +1,12 @@
 use super::*;
-use crate::test_util::parts::pes_packet;
+use crate::test_util::pes_packet;
 
 // Design §4 step 1: "MPEG-1 video is `Codec::Mpeg1`, which is routed to `Mpeg2Parser`
 // (the 11172-2 syntax is the 13818-2 syntax without extension start codes)"; the parser
 // must accept a sequence header with no sequence_extension and frame each picture.
 #[test]
 fn mpeg1_video_is_framed_by_the_mpeg2_parser() {
-    use crate::mux::decode_ts::test_es::{mpeg1_seq, mpeg2_pic};
+    use crate::decode_ts::test_es::{mpeg1_seq, mpeg2_pic};
     let mut es = mpeg1_seq(3);
     es.extend(mpeg2_pic(1, 3));
     es.extend(mpeg2_pic(2, 3));

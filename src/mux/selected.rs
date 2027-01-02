@@ -4,7 +4,7 @@
 //! title pruned before its demux is built. Video is always kept.
 
 use crate::disc::DiscTitle;
-use crate::packetizer::{Frame, FrameSource, TrackTiming};
+use packetizer::{Frame, FrameSource, TrackTiming};
 
 pub(crate) struct SelectedSource {
     inner: Box<dyn FrameSource>,

@@ -14,7 +14,7 @@ use super::{AccessUnit, CodecParser, Packet};
 /// BD LPCM header: payload_size(2), channel_assignment|rate, bits|start_flag.
 const BD_LPCM_HEADER_SIZE: usize = 4;
 /// DVD LPCM sample rates (Hz) by the header's 2-bit code.
-pub(crate) const DVD_RATES: [u32; 4] = [48_000, 96_000, 44_100, 32_000];
+pub const DVD_RATES: [u32; 4] = [48_000, 96_000, 44_100, 32_000];
 /// DVD LPCM audio header: emphasis|frame#, quant|rate|channels-1, dynamic range.
 const DVD_LPCM_HEADER_SIZE: usize = 3;
 /// A DVD PTS names an audio frame up to 1/600 s into the packet; a larger step is lost audio.
@@ -292,7 +292,7 @@ impl LpcmParser {
     }
 
     /// DVD-PS parser for track `a`, checked against the layout the disc's tables declare.
-    pub(crate) fn for_dvd_track(a: &crate::disc::AudioStream) -> Self {
+    pub fn for_dvd_track(a: &titles::AudioStream) -> Self {
         let mut p = Self::new_dvd();
         p.declared = Some((usize::from(a.channels.count()), a.sample_rate.hz() as u32));
         p
@@ -343,7 +343,7 @@ impl LpcmParser {
             return;
         };
         let (channels, rate) = format.channels_rate();
-        tracing::warn!(target: "mux", pid = pes.pid, channels, rate, "lpcm: the disc's tables give another layout than the audio; the audio's own is used");
+        tracing::warn!(target: "packetizer", pid = pes.pid, channels, rate, "lpcm: the disc's tables give another layout than the audio; the audio's own is used");
         self.layout = Some((channels, rate));
         self.dvd_layout = Some(pes.data[1]);
     }
@@ -415,7 +415,7 @@ impl CodecParser for LpcmParser {
         // Reserved header codes: drop the packet, as ffmpeg does (INVALIDDATA).
         let Some(format) = parsed else {
             if self.tally.dropped_frames() == 0 {
-                tracing::warn!(target: "mux", "lpcm: reserved/unsupported header; dropping packets");
+                tracing::warn!(target: "packetizer", "lpcm: reserved/unsupported header; dropping packets");
             }
             let pts = own.unwrap_or(0);
             self.tally
@@ -469,7 +469,7 @@ impl CodecParser for LpcmParser {
         let depth = usize::from(*self.depth.get_or_insert(ob as u8 * 8)) / 8;
         let layout_changed = layout != (channels, rate);
         if (layout_changed || depth != ob) && !std::mem::replace(&mut self.format_warned, true) {
-            tracing::warn!(target: "mux", pid = pes.pid, channels, rate, bits = ob * 8, "LPCM format changed mid-stream; the track keeps the first: another depth is converted; another channel count or rate is dropped");
+            tracing::warn!(target: "packetizer", pid = pes.pid, channels, rate, bits = ob * 8, "LPCM format changed mid-stream; the track keeps the first: another depth is converted; another channel count or rate is dropped");
         }
         // Channel count or rate only: another depth is converted, not counted.
         self.changes += u64::from(layout_changed);
@@ -509,7 +509,7 @@ impl CodecParser for LpcmParser {
             && (p - lead_ns - predicted).abs() > PTS_SLACK_NS
             && !std::mem::replace(&mut self.phase_warned, true)
         {
-            tracing::warn!(target: "mux", pts_ns = p, "lpcm: audio lost in the middle of a sample block; the samples after it may be misaligned");
+            tracing::warn!(target: "packetizer", pts_ns = p, "lpcm: audio lost in the middle of a sample block; the samples after it may be misaligned");
         }
         self.anchor_ns = own.map_or(predicted, |p| p.saturating_sub(lead_ns));
         self.samples_since_anchor = 0;
@@ -532,7 +532,7 @@ impl CodecParser for LpcmParser {
         // zero (16-bit audio to begin with): reported once.
         if ob > depth && !self.cut_warned && data.as_chunks::<3>().0.iter().any(|s| s[2] != 0) {
             self.cut_warned = true;
-            tracing::warn!(target: "mux", pid = pes.pid, "LPCM: 24-bit audio on a track that began as 16-bit loses its low byte");
+            tracing::warn!(target: "packetizer", pid = pes.pid, "LPCM: 24-bit audio on a track that began as 16-bit loses its low byte");
         }
         let data = repack(data, ob, depth);
         if data.is_empty() {
@@ -589,12 +589,12 @@ const LAYOUT_TAG: &[u8; 4] = b"BDLP";
 const DVD_TAG: &[u8; 4] = b"DVLP";
 
 /// Tagged codec_private for BD layout byte `b` at output `depth` (16 or 24).
-pub(crate) fn tagged_layout(b: u8, depth: u8) -> Vec<u8> {
+pub fn tagged_layout(b: u8, depth: u8) -> Vec<u8> {
     [LAYOUT_TAG.as_slice(), &[b, depth]].concat()
 }
 
 /// The BD layout byte (channel_assignment|rate) from a tagged LPCM codec_private.
-pub(crate) fn layout_byte(cp: &[u8]) -> Option<u8> {
+pub fn layout_byte(cp: &[u8]) -> Option<u8> {
     match cp.strip_prefix(LAYOUT_TAG.as_slice()) {
         Some(&[b, _]) => Some(b),
         _ => None,
@@ -603,7 +603,7 @@ pub(crate) fn layout_byte(cp: &[u8]) -> Option<u8> {
 
 /// Output sample depth (16 or 24) a track's codec_private declares; 24 when it
 /// declares none (e.g. PCM read from Matroska, which is always widened to 24-bit).
-pub(crate) fn output_depth(cp: Option<&[u8]>) -> u8 {
+pub fn output_depth(cp: Option<&[u8]>) -> u8 {
     let d = cp.and_then(|c| match c.strip_prefix(LAYOUT_TAG.as_slice()) {
         Some(&[_, d]) => Some(d),
         _ => match c.strip_prefix(DVD_TAG.as_slice()) {
@@ -628,11 +628,11 @@ fn stated_layout(cp: &[u8]) -> Option<Option<(usize, u32)>> {
 
 /// Correct each LPCM track's channels/rate (and a default label) from the layout its parser
 /// states: playlists label every multi-channel LPCM "5.1".
-pub(crate) fn correct_title_layout(title: &mut crate::disc::DiscTitle) {
-    use crate::disc::{AudioChannels, SampleRate, Stream};
+pub fn correct_title_layout(title: &mut titles::DiscTitle) {
+    use titles::{AudioChannels, SampleRate, Stream};
     for (i, s) in title.streams.iter_mut().enumerate() {
         let Stream::Audio(a) = s else { continue };
-        if a.codec != crate::disc::Codec::Lpcm {
+        if a.codec != titles::Codec::Lpcm {
             continue;
         }
         let Some(Some((count, hz))) = title
@@ -657,7 +657,7 @@ pub(crate) fn correct_title_layout(title: &mut crate::disc::DiscTitle) {
 }
 
 /// 16-bit PCM samples as 24-bit ones (low byte 0).
-pub(crate) fn widen_16(pcm: &[u8]) -> Vec<u8> {
+pub fn widen_16(pcm: &[u8]) -> Vec<u8> {
     pcm.as_chunks::<2>()
         .0
         .iter()
@@ -667,7 +667,7 @@ pub(crate) fn widen_16(pcm: &[u8]) -> Vec<u8> {
 
 /// Whether the layout in codec_private `cp` is the one `a` declares. A codec_private with
 /// no layout, and an unknown label, are no mismatch.
-pub(crate) fn matches_track(cp: &[u8], a: &crate::disc::AudioStream) -> bool {
+pub fn matches_track(cp: &[u8], a: &titles::AudioStream) -> bool {
     let Some(stated) = stated_layout(cp) else {
         return true;
     };
@@ -681,12 +681,7 @@ pub(crate) fn matches_track(cp: &[u8], a: &crate::disc::AudioStream) -> bool {
 /// BD LPCM header bytes 2-3 for re-muxing parser output at `depth` to M2TS, or `None`
 /// when BD LPCM can't carry it. Reuses the source layout byte (the parser's
 /// codec_private) when it agrees; else the ffmpeg pcm-blurayenc.c default for the count.
-pub(crate) fn bd_header(
-    channels: u8,
-    rate_hz: u32,
-    source: Option<u8>,
-    depth: u8,
-) -> Option<[u8; 2]> {
+pub fn bd_header(channels: u8, rate_hz: u32, source: Option<u8>, depth: u8) -> Option<[u8; 2]> {
     let bits = if depth == 16 { 1 << 6 } else { 3 << 6 };
     let fits = |&b: &u8| {
         bd_layout(b >> 4).map(|(c, _)| c) == Some(usize::from(channels))
@@ -701,7 +696,7 @@ pub(crate) fn bd_header(
 /// Re-pack WAVE-order PCM (depth from `header`) as BD LPCM PES payloads (header + BD order + pad
 /// channel) of 5 ms each (rate/200 samples), as BD authoring does. Returns
 /// `(ns offset of the payload, payload)`; a trailing partial frame is dropped.
-pub(crate) fn bd_payloads(pcm: &[u8], header: [u8; 2]) -> Vec<(i64, Vec<u8>)> {
+pub fn bd_payloads(pcm: &[u8], header: [u8; 2]) -> Vec<(i64, Vec<u8>)> {
     let (Some((channels, map)), Some(rate)) =
         (bd_layout(header[0] >> 4), bd_rate(header[0] & 0x0F))
     else {
@@ -738,7 +733,7 @@ pub(crate) fn bd_payloads(pcm: &[u8], header: [u8; 2]) -> Vec<(i64, Vec<u8>)> {
 /// The smallest DVD LPCM quantization (16, 20 or 24 bits) that holds every sample of the
 /// 24-bit IR PCM `ir` exactly: the IR keeps no source depth, and a 16-bit source's IR has
 /// every low byte zero.
-pub(crate) fn dvd_bits_needed(ir: &[u8]) -> u8 {
+pub fn dvd_bits_needed(ir: &[u8]) -> u8 {
     let low = ir.as_chunks::<3>().0.iter().fold(0u8, |acc, s| acc | s[2]);
     match low {
         0 => 16,
@@ -748,12 +743,12 @@ pub(crate) fn dvd_bits_needed(ir: &[u8]) -> u8 {
 }
 
 /// Sample frames in one DVD LPCM packing unit (a 20/24-bit block, or one 16-bit frame).
-pub(crate) fn dvd_unit_frames(channels: usize, bits: u8) -> usize {
+pub fn dvd_unit_frames(channels: usize, bits: u8) -> usize {
     if bits == 16 { 1 } else { dvd_block(channels).2 }
 }
 
 /// Bytes of one such unit: 2 a sample, plus its low bits (a byte at 24-bit, a nibble at 20).
-pub(crate) fn dvd_unit_bytes(channels: usize, bits: u8) -> usize {
+pub fn dvd_unit_bytes(channels: usize, bits: u8) -> usize {
     let samples = dvd_unit_frames(channels, bits) * channels;
     samples * 2
         + match bits {
@@ -764,7 +759,7 @@ pub(crate) fn dvd_unit_bytes(channels: usize, bits: u8) -> usize {
 }
 
 /// DVD LPCM bytes for 24-bit IR PCM `ir` (a whole number of units) at `bits`.
-pub(crate) fn dvd_pack(ir: &[u8], channels: usize, bits: u8, out: &mut Vec<u8>) {
+pub fn dvd_pack(ir: &[u8], channels: usize, bits: u8, out: &mut Vec<u8>) {
     let samples = ir.as_chunks::<3>().0;
     if bits == 16 {
         for s in samples {
@@ -794,7 +789,7 @@ pub(crate) fn dvd_pack(ir: &[u8], channels: usize, bits: u8, out: &mut Vec<u8>) 
 
 /// The 3-byte DVD LPCM audio header (frame number, quantization|rate|channels−1,
 /// dynamic range), or `None` for a rate/channel count it cannot state.
-pub(crate) fn dvd_header(channels: usize, rate: u32, bits: u8) -> Option<[u8; 3]> {
+pub fn dvd_header(channels: usize, rate: u32, bits: u8) -> Option<[u8; 3]> {
     let rate_code = match rate {
         48_000 => 0,
         96_000 => 1,

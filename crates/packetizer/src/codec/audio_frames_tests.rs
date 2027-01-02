@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_util::parts::pes_packet;
+use crate::test_util::pes_packet;
 
 // L044: once poisoned, later drops are collateral; they must not add to the verified count.
 #[test]
@@ -64,10 +64,10 @@ fn a_veto_does_not_outlive_its_buffer() {
 // Work bound: a buffer dense in long false headers must not be searched once per header.
 #[test]
 fn twin_search_work_is_bounded() {
-    use crate::mux::codec::CodecParser;
+    use crate::codec::CodecParser;
     let data = [0xFF, 0xF1, 0x50, 0x80, 0xFF, 0xFF, 0xFC].repeat(9000);
     let len = data.len();
-    let mut parser = crate::mux::codec::adts::AdtsParser::new();
+    let mut parser = crate::codec::adts::AdtsParser::new();
     TWIN_BYTES.with(|c| c.set(0));
     parser.parse(&pes_packet(0x1100, Some(0), data));
     let searched = TWIN_BYTES.with(|c| c.get());
@@ -100,9 +100,9 @@ fn packet(data: Vec<u8>, pts: Option<i64>) -> Packet {
 // Work bound: a lock waiting for a timestamp is not searched again for each small packet.
 #[test]
 fn a_lock_waiting_for_a_timestamp_is_not_searched_again() {
-    use crate::mux::codec::CodecParser;
-    use crate::mux::codec::pesbuf::MARK_WORK;
-    use crate::mux::codec::pts_to_ns;
+    use crate::codec::CodecParser;
+    use crate::codec::pesbuf::MARK_WORK;
+    use crate::codec::pts_to_ns;
     // 1024 samples at 48 kHz in 90 kHz ticks.
     const SLOT: i64 = 1920;
     let good = adts(400, 3);
@@ -112,7 +112,7 @@ fn a_lock_waiting_for_a_timestamp_is_not_searched_again() {
     let fed = first.len() + trickle.len() + good.len();
     let packets = 2 + trickle.len();
 
-    let mut parser = crate::mux::codec::adts::AdtsParser::new();
+    let mut parser = crate::codec::adts::AdtsParser::new();
     MARK_WORK.with(|c| c.set(0));
     TWIN_BYTES.with(|c| c.set(0));
     let mut f = parser.parse(&packet(first, Some(0)));
@@ -140,12 +140,12 @@ fn a_lock_waiting_for_a_timestamp_is_not_searched_again() {
 // Work bound: headers that are placed and then refused must not each walk the held bytes.
 #[test]
 fn lock_placement_work_is_bounded() {
-    use crate::mux::codec::CodecParser;
+    use crate::codec::CodecParser;
     let good = adts(400, 4);
     // A CRC and several raw data blocks: sized, but refused.
     let refused = [0xFF, 0xF0, 0x50, 0x80, 0x01, 0x3F, 0xFD, 0, 0].repeat(3000);
     let fed = 3 * good.len() + refused.len();
-    let mut parser = crate::mux::codec::adts::AdtsParser::new();
+    let mut parser = crate::codec::adts::AdtsParser::new();
     WALKED.with(|c| c.set(0));
     parser.parse(&packet(good.repeat(2), Some(0)));
     parser.parse(&packet(refused, None));
@@ -191,7 +191,7 @@ fn lost_slots_are_claimed_once() {
 // Work bound: sizing a free-format header is a search of its own, and is charged as one.
 #[test]
 fn twin_search_charges_free_format_headers() {
-    use crate::mux::codec::CodecParser;
+    use crate::codec::CodecParser;
     let mut data = Vec::new();
     // One free-format header in 43 units. The same kind comes back after 18 * 43 * 6 = 4644 bytes,
     // past the longest frame, so each search runs its full length.
@@ -206,7 +206,7 @@ fn twin_search_charges_free_format_headers() {
         data.extend_from_slice(&[0xFF, 0xE0 | version << 3 | 0b10 << 1 | bare, rate << 2]);
     }
     let len = data.len();
-    let mut parser = crate::mux::codec::mpegaudio::MpegAudioParser::new();
+    let mut parser = crate::codec::mpegaudio::MpegAudioParser::new();
     let mut pes = packet(data, Some(0));
     pes.discontinuity = true;
     TWIN_BYTES.with(|c| c.set(0));

@@ -16,26 +16,26 @@ use std::io::{self, Write};
 /// LPCM cannot carry its layout/rate and `create` leaves the track out. Shared with the
 /// pre-mux plan ([`fit_refusal`]) so the two cannot disagree.
 pub(crate) fn lpcm_bd_header(a: &crate::disc::AudioStream, cp: Option<&[u8]>) -> Option<[u8; 2]> {
-    let src = cp.and_then(super::codec::lpcm::layout_byte);
-    let depth = super::codec::lpcm::output_depth(cp);
-    super::codec::lpcm::bd_header(a.channels.count(), a.sample_rate.hz() as u32, src, depth)
+    let src = cp.and_then(packetizer::codec::lpcm::layout_byte);
+    let depth = packetizer::codec::lpcm::output_depth(cp);
+    packetizer::codec::lpcm::bd_header(a.channels.count(), a.sample_rate.hz() as u32, src, depth)
 }
 
 /// The ADTS header an `m2ts://` sink re-frames an AAC track with, or `None` when its
 /// AudioSpecificConfig is missing or not signallable in ADTS and `create` leaves it out.
 pub(crate) fn aac_adts_template(cp: Option<&[u8]>) -> Option<[u8; 7]> {
-    cp.and_then(super::codec::adts::adts_template)
+    cp.and_then(packetizer::codec::adts::adts_template)
 }
 
 // The pre-mux plan's reason `m2ts://` leaves stream `i` of `title` out: an AAC or LPCM track
 // `create` cannot re-frame, or VC-1 with no start codes (the same predicates it applies).
-pub(crate) fn fit_refusal(title: &DiscTitle, i: usize) -> Option<crate::packetizer::SkipReason> {
+pub(crate) fn fit_refusal(title: &DiscTitle, i: usize) -> Option<packetizer::SkipReason> {
     let cp = title.codec_privates.get(i).and_then(|c| c.as_deref());
     match title.streams.get(i)? {
         DiscStream::Video(v)
-            if v.codec == crate::disc::Codec::Vc1 && super::codec::vc1::vfw_is_wmv3(cp) =>
+            if v.codec == crate::disc::Codec::Vc1 && packetizer::codec::vc1::vfw_is_wmv3(cp) =>
         {
-            Some(crate::packetizer::SkipReason::UnmappableVideo)
+            Some(packetizer::SkipReason::UnmappableVideo)
         }
         DiscStream::Audio(a) => {
             let carried = match a.codec {
@@ -43,7 +43,7 @@ pub(crate) fn fit_refusal(title: &DiscTitle, i: usize) -> Option<crate::packetiz
                 crate::disc::Codec::Lpcm => lpcm_bd_header(a, cp).is_some(),
                 _ => true,
             };
-            (!carried).then_some(crate::packetizer::SkipReason::UnmappableAudio)
+            (!carried).then_some(packetizer::SkipReason::UnmappableAudio)
         }
         _ => None,
     }
@@ -126,10 +126,10 @@ pub struct M2tsStream {
     /// Per input track: output track index (None = dropped at create) and its re-framing.
     route: Vec<Option<(usize, Repack)>>,
     /// MPEG-2 multichannel extension tracks: no PMT descriptor binds them to their base.
-    excluded: crate::packetizer::UnstoredExtensions,
+    excluded: packetizer::UnstoredExtensions,
     /// Clip-join PTS correction shared with the other sinks: a multi-clip playlist's
     /// source PTS resets or jumps at each join, and one TS carries one timeline.
-    timeline: super::timeline::TimelineContinuity,
+    timeline: packetizer::timeline::TimelineContinuity,
     /// The input track (base-view video) that drives the timeline's epochs.
     ref_video: Option<usize>,
     /// Frames the timeline placed (the denominator for its drop count).
@@ -138,7 +138,7 @@ pub struct M2tsStream {
     too_long: Vec<u64>,
     written: Vec<bool>,
     // The mux's counters, told at finish what was left out.
-    lost: Option<crate::packetizer::LostUnits>,
+    lost: Option<packetizer::LostUnits>,
 }
 
 impl M2tsStream {
@@ -168,7 +168,7 @@ impl M2tsStream {
         out.streams.clear();
         out.codec_privates.clear();
         let mut route = Vec::with_capacity(title.streams.len());
-        let excluded = crate::packetizer::UnstoredExtensions::new(title, "M2TS");
+        let excluded = packetizer::UnstoredExtensions::new(title, "M2TS");
         // Keep each carriable source PID (first use wins); the rest are remapped below and
         // the header records the PID actually written.
         let mut used = vec![false; 0x2000];
@@ -216,13 +216,13 @@ impl M2tsStream {
                         continue;
                     };
                     // Advertise the layout actually packed, not a rejected source byte.
-                    let depth = super::codec::lpcm::output_depth(cp.as_deref());
-                    cp = Some(super::codec::lpcm::tagged_layout(h[0], depth));
+                    let depth = packetizer::codec::lpcm::output_depth(cp.as_deref());
+                    cp = Some(packetizer::codec::lpcm::tagged_layout(h[0], depth));
                     Repack::Lpcm(h)
                 }
                 DiscStream::Video(v)
                     if v.codec == crate::disc::Codec::Vc1
-                        && super::codec::vc1::vfw_is_wmv3(cp.as_deref()) =>
+                        && packetizer::codec::vc1::vfw_is_wmv3(cp.as_deref()) =>
                 {
                     tracing::warn!(
                         target: "mux",
@@ -298,7 +298,7 @@ impl M2tsStream {
             muxer,
             route,
             excluded,
-            timeline: super::timeline::TimelineContinuity::with_clips(&title.clips),
+            timeline: packetizer::timeline::TimelineContinuity::with_clips(&title.clips),
             ref_video,
             frames_mapped: 0,
             too_long: vec![0; title.streams.len()],
@@ -307,17 +307,17 @@ impl M2tsStream {
         })
     }
 
-    pub(crate) fn set_lost(&mut self, lost: crate::packetizer::LostUnits) {
+    pub(crate) fn set_lost(&mut self, lost: packetizer::LostUnits) {
         self.lost = Some(lost);
     }
 }
 
-impl crate::packetizer::FrameSink for M2tsStream {
-    fn write(&mut self, frame: &crate::packetizer::Frame) -> io::Result<()> {
+impl packetizer::FrameSink for M2tsStream {
+    fn write(&mut self, frame: &packetizer::Frame) -> io::Result<()> {
         self.write_frame(frame, None)
     }
 
-    fn write_owned(&mut self, mut frame: crate::packetizer::Frame) -> io::Result<()> {
+    fn write_owned(&mut self, mut frame: packetizer::Frame) -> io::Result<()> {
         let data = std::mem::take(&mut frame.data);
         self.write_frame(&frame, Some(data))
     }
@@ -362,11 +362,7 @@ impl crate::packetizer::FrameSink for M2tsStream {
 impl M2tsStream {
     // One frame; `owned` is its payload when the caller gave it up (then `frame.data` is
     // empty and unread), so a frame the muxer's start-up hold keeps is moved, not copied.
-    fn write_frame(
-        &mut self,
-        frame: &crate::packetizer::Frame,
-        owned: Option<Vec<u8>>,
-    ) -> io::Result<()> {
+    fn write_frame(&mut self, frame: &packetizer::Frame, owned: Option<Vec<u8>>) -> io::Result<()> {
         let data: &[u8] = owned.as_deref().unwrap_or(&frame.data);
         if self.excluded.drop_frame(frame.track) {
             return Ok(());
@@ -378,7 +374,8 @@ impl M2tsStream {
             let stream = self.disc_title.streams.get(frame.track);
             let video = match stream {
                 Some(DiscStream::Video(v)) => {
-                    let anchor = || v.is_mvc_dependent() && super::codec::h264::mvc_anchor(data);
+                    let anchor =
+                        || v.is_mvc_dependent() && packetizer::codec::h264::mvc_anchor(data);
                     Some(frame.keyframe || anchor())
                 }
                 _ => None,
@@ -399,7 +396,7 @@ impl M2tsStream {
             Some(None) => Ok(()),
             // Parser output is plain PCM (16 or 24-bit); BD-TS needs the BD LPCM framing back.
             Some(Some((track, Repack::Lpcm(header)))) => {
-                for (offset_ns, payload) in super::codec::lpcm::bd_payloads(data, header) {
+                for (offset_ns, payload) in packetizer::codec::lpcm::bd_payloads(data, header) {
                     self.muxer.write_frame_owned(
                         track,
                         pts.saturating_add(offset_ns),
@@ -410,8 +407,8 @@ impl M2tsStream {
                 Ok(())
             }
             Some(Some((track, Repack::Adts(header)))) => {
-                let blocks = super::codec::adts::raw_data_blocks(header, frame.duration_ns);
-                let Some(adts) = super::codec::adts::adts_frame(header, data, blocks) else {
+                let blocks = packetizer::codec::adts::raw_data_blocks(header, frame.duration_ns);
+                let Some(adts) = packetizer::codec::adts::adts_frame(header, data, blocks) else {
                     self.too_long[frame.track] += 1;
                     return Ok(());
                 };
@@ -437,7 +434,8 @@ impl M2tsStream {
     fn finish_inner(&mut self) -> io::Result<()> {
         self.timeline.report_damaged(None, self.lost.as_ref());
         self.timeline
-            .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
+            .check_drops(self.timeline.dropped_total(), self.frames_mapped)
+            .map_err(crate::error_from::of_output)?;
         // The muxer's start-up hold is written here, so its counts are whole only after it.
         let done = self.muxer.finish();
         for (track, &units) in self.too_long.iter().enumerate().filter(|&(_, &n)| n > 0) {

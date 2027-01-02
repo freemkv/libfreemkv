@@ -1,7 +1,7 @@
 use super::*;
-use crate::mux::au_assembly::MAX_AU_BUFFER;
-use crate::packetizer::Packet;
-use crate::test_util::parts::pes_packet;
+use crate::Packet;
+use crate::au_assembly::MAX_AU_BUFFER;
+use crate::test_util::pes_packet;
 
 /// Build a picture coding extension (`00 00 01 B5`, ext-id 1000) carrying the
 /// given pulldown flags, for parser tests.
@@ -16,7 +16,7 @@ fn pic_coding_ext(tff: u8, rff: u8, progressive_frame: u8, frame_picture: bool) 
 
 #[test]
 fn field_picture_order_follows_picture_structure() {
-    use crate::mux::codec::coding::FieldOrder;
+    use crate::codec::coding::FieldOrder;
     let mk = |e2: u8| {
         let mut ext = pic_coding_ext(0, 0, 0, false);
         ext[6] = e2;
@@ -39,7 +39,7 @@ fn field_picture_order_follows_picture_structure() {
 
 #[test]
 fn field_pair_second_field_inherits_first_order() {
-    use crate::mux::codec::coding::FieldOrder;
+    use crate::codec::coding::FieldOrder;
     let mut p = Mpeg2Parser::new();
     let mut frames = Vec::new();
     let mut first = true;
@@ -64,7 +64,7 @@ fn field_pair_second_field_inherits_first_order() {
 
 #[test]
 fn a_second_top_field_starts_a_new_pair_instead_of_partnering_the_first() {
-    use crate::mux::codec::coding::FieldOrder;
+    use crate::codec::coding::FieldOrder;
     let mut p = Mpeg2Parser::new();
     let mut frames = Vec::new();
     // top, top, bottom: the bottom field pairs with the SECOND top field.
@@ -113,7 +113,7 @@ fn a_pts_jump_in_a_later_gop_relocks_the_timeline_origin() {
 
 #[test]
 fn gop_header_resets_stale_lone_field() {
-    use crate::mux::codec::coding::FieldOrder;
+    use crate::codec::coding::FieldOrder;
     let mut p = Mpeg2Parser::new();
     let mut frames = Vec::new();
     let feed = |p: &mut Mpeg2Parser, prefix: Vec<u8>, ct: u8, e2: u8| {
@@ -140,12 +140,12 @@ fn gop_header_resets_stale_lone_field() {
 
 #[test]
 fn parser_populates_full_pictureinfo_and_source() {
-    use crate::mux::codec::coding::FieldOrder;
+    use crate::codec::coding::FieldOrder;
     // Drive the REAL parser over I/P/B pictures exercising every PictureInfo
     // facet, each in its OWN PES with its OWN source stamp (realistic DVD
     // shape), asserting byte-exact provenance rides every frame.
     let mk_pes = |data: Vec<u8>, byte: u64| Packet {
-        source: Some(crate::packetizer::SourcePos::at_byte(byte)),
+        source: Some(crate::SourcePos::at_byte(byte)),
         ..pes_packet(0x1011, None, data)
     };
     let mut p = Mpeg2Parser::new();
@@ -497,7 +497,7 @@ fn a_gap_resync_onto_an_open_gop_emits_no_leading_b_pictures() {
     let mut pes = gop_ibbp(seq_gop(true, false), Some(90_000));
     pes[3].discontinuity = true;
     pes.extend(gop_ibbp(gop_flags(false, false), None));
-    let mut gate = crate::mux::resync::ResyncGate::new();
+    let mut gate = crate::resync::ResyncGate::new();
     let out: Vec<AccessUnit> = run(pes)
         .into_iter()
         .filter(|f| gate.admit(true, f.discontinuity, f.keyframe))
@@ -1482,7 +1482,7 @@ fn a_gop_that_lost_its_headers_and_i_picture_does_not_mix_with_the_one_before() 
     assert_eq!(pts_ms(&f)[15..], [2280, 2400, 2320, 2360]);
     let lost: Vec<_> = events
         .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "mux")
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "packetizer")
         .filter_map(|e| e.field("lost"))
         .collect();
     assert_eq!(lost, ["16"], "14 survivors and two leading Bs");
@@ -1530,7 +1530,7 @@ fn b_pictures_before_an_i_resumed_on_inside_a_gop_are_dropped() {
         ];
         pes.extend(rest.map(|(ct, tr)| pic_pes(Vec::new(), ct, tr, None)));
         pes[3].discontinuity = true;
-        let mut gate = crate::mux::resync::ResyncGate::new();
+        let mut gate = crate::resync::ResyncGate::new();
         let types: Vec<_> = run(pes)
             .into_iter()
             .filter(|f| gate.admit(true, f.discontinuity, f.keyframe))

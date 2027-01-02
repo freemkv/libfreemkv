@@ -86,7 +86,7 @@ fn adts_frame_ns(d: &[u8]) -> Option<u64> {
 /// units an AudioSpecificConfig describes (14496-3 §1.6.2.1); `None` when ADTS cannot signal
 /// it: no 2-bit profile, an explicit rate, an in-band PCE layout or 960-sample frames
 /// (GASpecificConfig frameLengthFlag). SBR/PS signal the core.
-pub(crate) fn adts_template(asc: &[u8]) -> Option<[u8; ADTS_HEADER_BYTES]> {
+pub fn adts_template(asc: &[u8]) -> Option<[u8; ADTS_HEADER_BYTES]> {
     let (b0, b1) = (*asc.first()?, *asc.get(1)?);
     let rate = ((b0 & 7) << 1) | (b1 >> 7);
     let channels = (b1 >> 3) & 0x0F;
@@ -116,7 +116,7 @@ pub(crate) fn adts_template(asc: &[u8]) -> Option<[u8; ADTS_HEADER_BYTES]> {
 /// raw_data_block()s in an access unit lasting `duration_ns` at `template`'s rate: an
 /// ADTS source frame keeps all of its 1..=4 blocks. 1 unless the duration is a whole number
 /// of 1024-sample blocks, to a sample or, when cut down, to the 0.1 ms tick of our MKV files.
-pub(crate) fn raw_data_blocks(template: [u8; ADTS_HEADER_BYTES], duration_ns: Option<u64>) -> u8 {
+pub fn raw_data_blocks(template: [u8; ADTS_HEADER_BYTES], duration_ns: Option<u64>) -> u8 {
     let rate = u64::from(ADTS_SAMPLE_RATE_VALID[usize::from((template[2] >> 2) & 15)]);
     let Some(scaled) = duration_ns.and_then(|d| d.checked_mul(rate)) else {
         return 1;
@@ -137,11 +137,7 @@ pub(crate) fn raw_data_blocks(template: [u8; ADTS_HEADER_BYTES], duration_ns: Op
 
 /// `raw` (`blocks` raw_data_block()s) as one ADTS frame under `template`; `None` past the
 /// 13-bit frame_length.
-pub(crate) fn adts_frame(
-    template: [u8; ADTS_HEADER_BYTES],
-    raw: &[u8],
-    blocks: u8,
-) -> Option<Vec<u8>> {
+pub fn adts_frame(template: [u8; ADTS_HEADER_BYTES], raw: &[u8], blocks: u8) -> Option<Vec<u8>> {
     let len = ADTS_HEADER_BYTES + raw.len();
     if len >= 1 << 13 || !(1..=4).contains(&blocks) {
         return None;
@@ -224,13 +220,13 @@ fn adts_header(
     // Without one the blocks' bounds are not coded: the frame goes out whole.
     if blocks > 0 && skip == 9 {
         if config.is_none() && !std::mem::replace(&mut warned[0], true) {
-            tracing::warn!(target: "mux", pid, "AAC frames with a CRC and several raw data blocks are not supported; they are dropped");
+            tracing::warn!(target: "packetizer", pid, "AAC frames with a CRC and several raw data blocks are not supported; they are dropped");
         }
         return None;
     }
     let bytes = adts_frame_len(data)?;
     if blocks > 0 && data.len() >= bytes && !std::mem::replace(&mut warned[1], true) {
-        tracing::warn!(target: "mux", pid, "AAC frames hold several raw data blocks; each frame is stored whole, as one access unit");
+        tracing::warn!(target: "packetizer", pid, "AAC frames hold several raw data blocks; each frame is stored whole, as one access unit");
     }
     // The ASC replaces the ADTS header (payload carries no header/CRC).
     // CodecPrivate is fixed per track: a later config change keeps the
@@ -255,7 +251,7 @@ fn adts_header(
                     || (first.len() > 2 && pce.as_ref().is_some_and(|p| first[2..] != p[..]))) =>
         {
             if *changes == 0 {
-                tracing::warn!(target: "mux", pid, "AAC config changed mid-stream; keeping the first");
+                tracing::warn!(target: "packetizer", pid, "AAC config changed mid-stream; keeping the first");
             }
             *changes += 1;
         }
@@ -358,7 +354,7 @@ impl CodecParser for AdtsParser {
         if let Some([_, b]) = self.config.as_deref()
             && (b >> 3) & 15 == 0
         {
-            tracing::warn!(target: "mux", pid = self.pid, "AAC channel layout (program_config_element) was not found; the track does not say its channels");
+            tracing::warn!(target: "packetizer", pid = self.pid, "AAC channel layout (program_config_element) was not found; the track does not say its channels");
         }
         out
     }

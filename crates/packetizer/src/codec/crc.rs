@@ -58,13 +58,13 @@ fn crc16_with(t: &[[u16; 256]; 8], data: &[u8]) -> u16 {
 // CRC-16/ANSI (CRC-16/BUYPASS): poly 0x8005, init 0, MSB-first, no
 // reflection, no final XOR. Used by AC-3/E-AC-3 frame-CRC (ETSI TS 102 366)
 // and FLAC frame footer; MPEG-audio/AAC-ADTS don't verify their optional CRC.
-pub(crate) fn crc16_ansi(data: &[u8]) -> u16 {
+pub fn crc16_ansi(data: &[u8]) -> u16 {
     crc16_with(&CRC16_ANSI, data)
 }
 
 // CRC-16, poly 0x002D, init 0, MSB-first — MLP/TrueHD major-sync checksum. Emits bytes in
 // reversed order vs a standard little-endian CRC readout.
-pub(crate) fn crc16_mlp(data: &[u8]) -> u16 {
+pub fn crc16_mlp(data: &[u8]) -> u16 {
     crc16_with(&CRC16_MLP, data)
 }
 

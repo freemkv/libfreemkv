@@ -401,7 +401,7 @@ fn mk(stream_id: u8, sub: Option<u8>) -> PsPacket {
 fn video(at: u64, pts: u64) -> PsPacket {
     let mut p = mk(0xE0, None);
     p.pts = Some(pts);
-    p.source = Some(crate::packetizer::SourcePos::at_byte(at));
+    p.source = Some(packetizer::SourcePos::at_byte(at));
     p
 }
 
@@ -418,7 +418,7 @@ fn nav_pack(at: u64, cell: (u16, u8), start: u32, end: u32) -> [PsPacket; 2] {
     dsi.data[25..27].copy_from_slice(&cell.0.to_be_bytes());
     dsi.data[28] = cell.1;
     for p in [&mut pci, &mut dsi] {
-        p.source = Some(crate::packetizer::SourcePos::at_byte(at));
+        p.source = Some(packetizer::SourcePos::at_byte(at));
     }
     [pci, dsi]
 }

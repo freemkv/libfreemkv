@@ -1,6 +1,6 @@
 //! `fvi://` sink — freemkv's own native video-index output.
 //!
-//! A [`crate::packetizer::FrameSink`] that emits one machine-readable
+//! A [`packetizer::FrameSink`] that emits one machine-readable
 //! *video-index* record per coded picture of the title's primary video
 //! track, instead of muxing frames into a container.
 //!
@@ -13,7 +13,7 @@ use crate::mux::videomap::{
     FVI_FORMAT, FVI_GENERATOR, FVI_SECTOR_SIZE, FVI_TIMESCALE, FVI_VERSION, MapHeader,
     PictureRecord, SourceInfo, field_order_label, is_random_access, type_label,
 };
-use crate::packetizer::{Frame, FrameSink};
+use packetizer::{Frame, FrameSink};
 use std::io::{self, BufWriter, Write};
 
 /// Write the FVI header row into `w`.

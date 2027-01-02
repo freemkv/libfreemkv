@@ -8,8 +8,8 @@
 
 use crate::bytes::{le32, le64};
 
-use crate::packetizer::{Frame, FrameSink};
-pub use crate::packetizer::{
+use packetizer::{Frame, FrameSink};
+pub use packetizer::{
     Frame as PesFrame, FrameSink as PesSink, FrameSource as PesSource, SourcePos, TrackTiming,
 };
 

@@ -11,11 +11,11 @@
 
 use super::boxes::bx;
 use crate::disc::Codec;
-use crate::mux::codec::dolby::{
+use packetizer::codec::dolby::{
     DEC3_DATA_RATE_BITS, DEC3_MAX_DATA_RATE_KBPS, DolbyConfig, EAC3_MIN_BSID, eac3_rate_blocks,
     parse_frame_set,
 };
-use crate::mux::codec::dts_core::{DtsConfig, has_x96, parse_dts};
+use packetizer::codec::dts_core::{DtsConfig, has_x96, parse_dts};
 
 /// The `dac3` config box (ETSI TS 102 366 Annex F.4): 24 bits —
 /// fscod(2) bsid(5) bsmod(3) acmod(3) lfeon(1) bit_rate_code(5) reserved(5).

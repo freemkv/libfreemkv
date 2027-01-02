@@ -14,10 +14,10 @@ use super::crc::crc16_mlp;
 use super::dropgate::DropTally;
 use super::{AccessUnit, CodecParser, Packet, pts_to_ns};
 use crate::bytes::{be16, be32, le16};
-use crate::mux::timeline::DISCONTINUITY_BACKSTEP_NS;
+use crate::timeline::DISCONTINUITY_BACKSTEP_NS;
 
 /// The TrueHD major sync as it sits in the stream.
-pub(crate) const MAJOR_SYNC: [u8; 4] = 0xF872_6FBAu32.to_be_bytes();
+pub const MAJOR_SYNC: [u8; 4] = 0xF872_6FBAu32.to_be_bytes();
 
 // The sync of an interleaved AC-3 frame.
 const AC3_SYNC: [u8; 2] = [0x0B, 0x77];
@@ -253,7 +253,7 @@ impl TrueHdParser {
             }
             if frames.len() >= most {
                 let bytes = self.acc.len();
-                tracing::warn!(target: "mux", bytes, "truehd: too many access units in one packet; the rest of it is discarded");
+                tracing::warn!(target: "packetizer", bytes, "truehd: too many access units in one packet; the rest of it is discarded");
                 self.acc.clear();
                 self.cut_run(bytes, DropReason::UnitLimit);
                 break;
@@ -386,7 +386,7 @@ impl TrueHdParser {
             if self.num_substreams.is_none() && !self.resync_pending && !self.tally.is_poisoned() {
                 match self.major_sync_inside(unit_bytes) {
                     SyncInside::At(i) => {
-                        tracing::debug!(target: "mux", bytes = i, "truehd: skipped a partial access unit before the first major sync");
+                        tracing::debug!(target: "packetizer", bytes = i, "truehd: skipped a partial access unit before the first major sync");
                         self.resync_from = self.next_pts_ns;
                         self.misframed = true;
                         self.acc.drain(i);
@@ -703,7 +703,7 @@ impl CodecParser for TrueHdParser {
 
         let evicted = self.acc.push(&pes);
         if evicted > 0 {
-            tracing::warn!(target: "mux", bytes = evicted, "truehd: the buffer limit was reached; the oldest bytes were discarded");
+            tracing::warn!(target: "packetizer", bytes = evicted, "truehd: the buffer limit was reached; the oldest bytes were discarded");
             self.cut_run(evicted, DropReason::BufferLimit);
         }
 

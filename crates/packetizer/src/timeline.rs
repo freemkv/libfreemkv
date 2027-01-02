@@ -8,7 +8,7 @@
 
 // A backward PTS step larger than this is a clip-boundary discontinuity (source PES PTS reset),
 // NOT B-frame reorder (HEVC/H.264 tops out ~16 frames, <1s @24fps).
-pub(crate) const DISCONTINUITY_BACKSTEP_NS: i64 = 3_000_000_000;
+pub const DISCONTINUITY_BACKSTEP_NS: i64 = 3_000_000_000;
 /// Sub-frame gap inserted after a rebased discontinuity so the first frame of
 /// the new clip lands strictly after the previous timeline high (1 ms).
 pub(crate) const DISCONTINUITY_GAP_NS: i64 = 1_000_000;
@@ -16,9 +16,9 @@ pub(crate) const DISCONTINUITY_GAP_NS: i64 = 1_000_000;
 // A video step that comes back to where it began within JUMP_PICTURES pictures was damage. Over
 // FORWARD_JUMP_NS ahead (after JUMP_MIN_RUN steady pictures) a return within JUMP_RETURN_NS
 // proves it; any shorter or backward step needs a witness.
-pub(crate) const FORWARD_JUMP_NS: i64 = 10_000_000_000;
-pub(crate) const JUMP_RETURN_NS: i64 = 1_000_000_000;
-pub(crate) const JUMP_PICTURES: u32 = 32;
+pub const FORWARD_JUMP_NS: i64 = 10_000_000_000;
+pub const JUMP_RETURN_NS: i64 = 1_000_000_000;
+pub const JUMP_PICTURES: u32 = 32;
 const JUMP_MIN_RUN: u32 = 8;
 // The longest a picture lasts in moving video: how far a damaged run can carry the clock.
 const SLOWEST_PICTURE_NS: i64 = 100_000_000;
@@ -33,14 +33,14 @@ pub(crate) const CLIP_START_TOLERANCE_NS: i64 = 250_000_000;
 
 /// MPLS 45 kHz tick → nanoseconds. PlayItem `in_time`/`out_time` are 45 kHz
 /// (`disc::Clip`, and `titles::mpls` divides by 45000.0 for the same reason).
-pub(crate) fn mpls_ticks_to_ns(ticks: u32) -> i64 {
+pub fn mpls_ticks_to_ns(ticks: u32) -> i64 {
     // Rounded as the PES PTS is, so a picture exactly on a mark compares equal to it.
-    crate::mux::codec::pts_to_ns(i64::from(ticks) * 2)
+    crate::codec::pts_to_ns(i64::from(ticks) * 2)
 }
 
 /// Showings of a clip that repeat content an earlier one took: the feed holds each clip once,
 /// so they are gaps in the output.
-pub(crate) fn lost_showings(clips: &[crate::disc::Clip]) -> u64 {
+pub fn lost_showings(clips: &[titles::Clip]) -> u64 {
     let mut marks: Vec<(&str, u32, u32)> = (clips.iter().filter(|c| c.marks_on_pes_clock))
         .map(|c| (&*c.clip_id, c.in_time, c.out_time))
         .collect();
@@ -59,15 +59,15 @@ pub(crate) fn lost_showings(clips: &[crate::disc::Clip]) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SeamClip {
     /// Clip IN mark in the shared source clock (ns).
-    pub(crate) in_ns: i64,
+    pub in_ns: i64,
     /// Clip OUT mark in the shared source clock (ns).
-    pub(crate) out_ns: i64,
+    pub out_ns: i64,
     /// Added to a raw PTS inside this clip to place it on the output timeline.
     /// Equals (sum of every earlier clip's playable duration) − `in_ns`.
-    pub(crate) offset_ns: i64,
+    pub offset_ns: i64,
     // Byte range this clip occupies in the title's feed, when known. A byte offset resolves an
     // overlap that timestamps alone cannot.
-    pub(crate) feed_span: Option<(u64, u64)>,
+    pub feed_span: Option<(u64, u64)>,
 }
 
 impl SeamClip {
@@ -80,7 +80,7 @@ impl SeamClip {
 
 // The playlist's own answer to "where does each clip belong on the timeline": a
 // seamless-branching title's PlayItems can overlap or skip in the shared clock.
-pub(crate) struct SeamPlan {
+pub struct SeamPlan {
     // Whether the per-clip feed spans tile the feed contiguously from 0, so a byte offset can
     // be trusted to identify a clip. If not, provenance is disabled.
     spans_trusted: bool,
@@ -134,9 +134,9 @@ struct TrackPos {
 
 /// A video picture as the seam plan sees it: enough to keep its trims decodable.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct SeamPic {
-    pub(crate) keyframe: bool,
-    pub(crate) coding: Option<crate::mux::codec::PictureInfo>,
+pub struct SeamPic {
+    pub keyframe: bool,
+    pub coding: Option<crate::codec::PictureInfo>,
 }
 
 /// Whether a video track's kept pictures still have their references after a trim. A mark
@@ -199,7 +199,7 @@ impl TrimRefs {
 impl SeamPlan {
     // Build a plan, or `None` when there's nothing to place (no clips, or unusable marks). A
     // single clip still gets a plan, to trim to `[in, out]`.
-    pub(crate) fn from_clips(clips: &[crate::disc::Clip]) -> Option<Self> {
+    pub fn from_clips(clips: &[titles::Clip]) -> Option<Self> {
         if clips.is_empty() {
             return None;
         }
@@ -243,14 +243,14 @@ impl SeamPlan {
         if !spans_trusted {
             by_byte.clear();
             tracing::debug!(
-                target: "freemkv::mux",
+                target: "packetizer",
                 "clip feed spans do not tile the title's feed; placing by marks instead"
             );
         }
         let repeats = lost_showings(clips);
         if repeats > 0 {
             tracing::warn!(
-                target: "freemkv::mux",
+                target: "packetizer",
                 repeats,
                 "a clip shown again later in the playlist is read once; its later showings are gaps"
             );
@@ -266,7 +266,7 @@ impl SeamPlan {
             let empty = out_ns == in_ns && spans_trusted;
             if out_ns <= in_ns && !empty {
                 tracing::warn!(
-                    target: "freemkv::mux",
+                    target: "packetizer",
                     in_ns, out_ns,
                     "no seam plan: a clip's marks are empty or inverted"
                 );
@@ -280,7 +280,7 @@ impl SeamPlan {
                 && in_ns <= prev.in_ns
             {
                 tracing::info!(
-                    target: "freemkv::mux",
+                    target: "packetizer",
                     "no seam plan: the clips' marks do not advance and the feed \
                      spans cannot be trusted, so nothing can place them"
                 );
@@ -314,7 +314,7 @@ impl SeamPlan {
         }
 
         tracing::info!(
-            target: "freemkv::mux",
+            target: "packetizer",
             clips = out.len(),
             distinct_spans,
             spans_trusted,
@@ -458,20 +458,20 @@ impl SeamPlan {
 
     /// How many frames this track has had dropped for falling outside every
     /// clip's marks.
-    pub(crate) fn dropped_for(&self, track: usize) -> u64 {
+    pub fn dropped_for(&self, track: usize) -> u64 {
         self.dropped.get(track).copied().unwrap_or(0)
     }
 
     /// Frames dropped across every track.
-    pub(crate) fn dropped_total(&self) -> u64 {
+    pub fn dropped_total(&self) -> u64 {
         self.dropped.iter().fold(0u64, |a, b| a.saturating_add(*b))
     }
 
     /// Total playable duration (ns) — the sum of every clip's `out − in`. This
     /// is the length the title actually is, and what the output timeline must
     /// end at.
-    #[cfg(test)]
-    pub(crate) fn total_ns(&self) -> i64 {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn total_ns(&self) -> i64 {
         self.clips
             .iter()
             .map(|c| c.out_ns - c.in_ns)
@@ -606,7 +606,7 @@ impl SeamPlan {
             // the first per track is logged, as a clue to a volume-gate failure.
             if placed.is_none() && self.count_drop(track) {
                 tracing::info!(
-                    target: "freemkv::mux",
+                    target: "packetizer",
                     track,
                     clip = found,
                     byte = b,
@@ -624,7 +624,7 @@ impl SeamPlan {
         // track if the marks don't advance. Log once per track, not silently.
         if src_byte.is_none() && pos.last_raw_ns.is_none() {
             tracing::info!(
-                target: "freemkv::mux",
+                target: "packetizer",
                 track,
                 "track has no source offset under a seam plan; placing it from \
                  timestamps, which is only reliable while the marks advance"
@@ -701,7 +701,7 @@ impl SeamPlan {
         // noise on a normal title. The total is available to callers.
         if placed.is_none() && self.count_drop(track) {
             tracing::debug!(
-                target: "freemkv::mux",
+                target: "packetizer",
                 track,
                 clip,
                 raw_ns,
@@ -747,17 +747,17 @@ fn unwrap_near(mapped: i64, high: i64, near: i64) -> i64 {
 // Global timeline corrector: holds a SeamPlan when usable, else falls back to PTS-jump
 // inference. The main video drives epoch decisions; without video the first sound track does.
 #[derive(Default)]
-pub(crate) struct TimelineContinuity {
+pub struct TimelineContinuity {
     /// Offset (ns) added to raw PTS for the CURRENT epoch.
-    pub(crate) offset_ns: i64,
+    pub offset_ns: i64,
     /// Highest adjusted VIDEO PTS (ns) accepted onto the timeline so far — the
     /// running frontier. `None` until the first video frame. Only video advances
     /// it; non-video tracks never touch it.
-    pub(crate) high_ns: Option<i64>,
+    pub high_ns: Option<i64>,
     /// The playlist's clip placement, when the source has one. Present = the
     /// marks are known and are used verbatim; absent = fall back to inferring
     /// seams from PTS jumps, which is all any non-BD source has ever had.
-    pub(crate) seams: Option<SeamPlan>,
+    pub seams: Option<SeamPlan>,
     // Every epoch already left behind, oldest first, as (offset, frontier when it closed) — a
     // single previous offset can't name a straggler's epoch.
     epoch_offsets: Vec<(i64, i64)>,
@@ -788,7 +788,7 @@ pub(crate) struct TimelineContinuity {
     // The deepest reorder dip below the frontier in this epoch.
     dip_ns: i64,
     // Set by a sink whose clock cannot move back: a forward jump is never taken back.
-    pub(crate) forward_only: bool,
+    pub forward_only: bool,
     // Without video: the sound track that drives the epochs, the first one heard.
     sound: Option<usize>,
 }
@@ -798,13 +798,13 @@ pub(crate) struct TimelineContinuity {
 const MAX_EPOCHS: usize = 64;
 
 impl TimelineContinuity {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Whether `track` drives the epochs: the main video, or without one the first sound
     /// track that has a frame.
-    pub(crate) fn drives(&mut self, track: usize, video: Option<usize>, is_sound: bool) -> bool {
+    pub fn drives(&mut self, track: usize, video: Option<usize>, is_sound: bool) -> bool {
         if video.is_some() {
             return video == Some(track);
         }
@@ -816,7 +816,7 @@ impl TimelineContinuity {
 
     // Corrector driven by a title's PlayItem marks where they exist, else `Self::new`'s
     // inference.
-    pub(crate) fn with_clips(clips: &[crate::disc::Clip]) -> Self {
+    pub fn with_clips(clips: &[titles::Clip]) -> Self {
         // Only marks on the PES clock plan seams: marks on another clock (HD DVD XPL times)
         // would drop content the PTS wasn't measured against, so those keep inference.
         let seams = if clips.iter().all(|c| c.marks_on_pes_clock) {
@@ -832,7 +832,7 @@ impl TimelineContinuity {
 
     // Total frames dropped for falling outside the playlist's clip marks. Zero without a seam
     // plan.
-    pub(crate) fn dropped_total(&self) -> u64 {
+    pub fn dropped_total(&self) -> u64 {
         self.seams.as_ref().map_or(0, |p| p.dropped_total())
     }
 
@@ -843,7 +843,7 @@ impl TimelineContinuity {
     /// drop count it gates on must cover the SAME set: a video track dropped at a
     /// clip join during an `audio://` export is not evidence the audio files came
     /// up short. Zero without a seam plan.
-    pub(crate) fn dropped_for(&self, tracks: &[usize]) -> u64 {
+    pub fn dropped_for(&self, tracks: &[usize]) -> u64 {
         self.seams.as_ref().map_or(0, |p| {
             tracks
                 .iter()
@@ -855,18 +855,18 @@ impl TimelineContinuity {
     /// the same tracks. Dropping more than was kept is normal when the marks select a small part
     /// of a clip's file; it fails only where the kept frames do not span what the marks select,
     /// as then the marks are not on the frames' clock.
-    pub(crate) fn check_drops(&self, dropped: u64, written: u64) -> std::io::Result<()> {
+    pub fn check_drops(&self, dropped: u64, written: u64) -> std::io::Result<()> {
         if dropped == 0 {
             return Ok(());
         }
         if written == 0 {
-            return Err(crate::error::Error::SinkWroteNothing.into());
+            return Err(Error::NothingWritten.into());
         }
         if dropped > written && !self.seams.as_ref().is_some_and(SeamPlan::marks_fit) {
-            return Err(crate::error::Error::SeamPlanDroppedMost { dropped, written }.into());
+            return Err(Error::MostDropped { dropped, written }.into());
         }
         tracing::info!(
-            target: "mux",
+            target: "packetizer",
             dropped,
             frames_written = written,
             "frames outside the playlist's clip marks were dropped"
@@ -877,7 +877,7 @@ impl TimelineContinuity {
     /// `check_drops` for a sink that writes only `tracks`, `steady` being those that are not
     /// sparse subtitles. Marks that fit the title are right: a written track with little or
     /// nothing inside them is short, not misplaced, and that is said.
-    pub(crate) fn check_drops_of(
+    pub fn check_drops_of(
         &self,
         tracks: &[usize],
         steady: &[usize],
@@ -889,7 +889,7 @@ impl TimelineContinuity {
             && (written == 0 || (!steady.is_empty() && !p.covers_half(steady.iter().copied())))
         {
             tracing::warn!(
-                target: "mux",
+                target: "packetizer",
                 dropped,
                 frames_written = written,
                 "most frames of the exported tracks lie outside the playlist's clip marks and \
@@ -902,11 +902,7 @@ impl TimelineContinuity {
 
     /// Report the pictures of `tracks` (all when `None`) lost to damaged timestamps, to the log
     /// and to the run's loss count. Taken: a second call adds nothing.
-    pub(crate) fn report_damaged(
-        &mut self,
-        tracks: Option<&[usize]>,
-        lost: Option<&crate::packetizer::LostUnits>,
-    ) {
+    pub fn report_damaged(&mut self, tracks: Option<&[usize]>, lost: Option<&crate::LostUnits>) {
         let Some(plan) = &mut self.seams else { return };
         let mut damaged = 0u64;
         for (t, pos) in plan.cursors.iter_mut().enumerate() {
@@ -918,7 +914,7 @@ impl TimelineContinuity {
             return;
         }
         tracing::warn!(
-            target: "mux",
+            target: "packetizer",
             damaged,
             "pictures with a damaged timestamp were dropped, with the pictures that predict \
              from them"
@@ -930,8 +926,8 @@ impl TimelineContinuity {
 
     // Map a raw PES PTS onto the output timeline, or `None` to drop the frame (only ever
     // happens under a SeamPlan). Sinks call `map_picture`.
-    #[cfg(test)]
-    pub(crate) fn map(
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn map(
         &mut self,
         raw_pts_ns: i64,
         drives_epoch: bool,
@@ -947,9 +943,9 @@ impl TimelineContinuity {
 
     /// [`Self::map_picture`] for a frame as a sink gets it. `video` is `None` for any other
     /// track, else whether the picture is an entry point.
-    pub(crate) fn map_frame(
+    pub fn map_frame(
         &mut self,
-        frame: &crate::packetizer::Frame,
+        frame: &crate::Frame,
         drives_epoch: bool,
         video: Option<bool>,
     ) -> Option<i64> {
@@ -971,7 +967,7 @@ impl TimelineContinuity {
 
     // `map`, and for a video picture (`pic`) a seam plan also drops it when it predicts
     // from a picture the marks dropped.
-    pub(crate) fn map_picture(
+    pub fn map_picture(
         &mut self,
         raw_pts_ns: i64,
         drives_epoch: bool,
@@ -1180,7 +1176,7 @@ impl TimelineContinuity {
     }
 
     // The output timestamp above which emitted video proved damaged, once.
-    pub(crate) fn take_damaged_above(&mut self) -> Option<i64> {
+    pub fn take_damaged_above(&mut self) -> Option<i64> {
         self.damaged_above.take()
     }
 
@@ -1201,7 +1197,7 @@ impl TimelineContinuity {
 
     // Map a raw PES PTS (ns) onto the continuous timeline. `drives_epoch` is true only for the
     // primary video track.
-    pub(crate) fn adjust(&mut self, raw_pts_ns: i64, drives_epoch: bool, track: usize) -> i64 {
+    pub fn adjust(&mut self, raw_pts_ns: i64, drives_epoch: bool, track: usize) -> i64 {
         // Passive track: ride the current epoch's offset. Never advance the
         // frontier and never open an epoch — these tracks each run on their own
         // (sparse/laggy/independent) timeline and would false-trigger the ratchet.
@@ -1266,7 +1262,7 @@ impl TimelineContinuity {
         if !self.warned_gap && far {
             self.warned_gap = true;
             tracing::warn!(
-                target: "mux",
+                target: "packetizer",
                 from_ns = high,
                 to_ns = adj,
                 "timestamps jump forward more than 10 s; kept as a gap"

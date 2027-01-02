@@ -1,7 +1,7 @@
 //! Shared `headers_ready` rule for the PES read streams.
 
 use crate::disc::{Codec, DiscTitle, Stream};
-use crate::packetizer::Frame;
+use packetizer::Frame;
 
 // Source time an AAC (ASC) or BD LPCM (layout byte) track may take to deliver its
 // first frame, the only source of that config, before headers finalise without it.

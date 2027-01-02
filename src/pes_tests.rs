@@ -29,7 +29,7 @@ impl MockStream {
     }
 }
 
-impl crate::packetizer::FrameSource for MockStream {
+impl packetizer::FrameSource for MockStream {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Ok(self.read_queue.next())
     }
@@ -39,7 +39,7 @@ impl crate::packetizer::FrameSource for MockStream {
     }
 }
 
-impl crate::packetizer::FrameSink for MockStream {
+impl packetizer::FrameSink for MockStream {
     fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
         self.written.push(frame.clone());
         Ok(())
@@ -143,7 +143,7 @@ struct FailingWriteStream {
     title: DiscTitle,
 }
 
-impl crate::packetizer::FrameSource for FailingWriteStream {
+impl packetizer::FrameSource for FailingWriteStream {
     fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Ok(None)
     }
@@ -153,7 +153,7 @@ impl crate::packetizer::FrameSource for FailingWriteStream {
     }
 }
 
-impl crate::packetizer::FrameSink for FailingWriteStream {
+impl packetizer::FrameSink for FailingWriteStream {
     fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
     }

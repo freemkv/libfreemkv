@@ -581,7 +581,7 @@ impl<W: Write> Mux<W> {
                 rate,
             } => {
                 let bits = s.queue.front().map_or(16, |q| q.au.lpcm_bits);
-                let lpcm = crate::mux::codec::lpcm::dvd_header(channels, rate, bits)
+                let lpcm = packetizer::codec::lpcm::dvd_header(channels, rate, bits)
                     .unwrap_or([0x0C, 0, 0x80]);
                 out.push(sub_id);
                 out.push(frames);
@@ -930,7 +930,7 @@ impl<W: Write> Mux<W> {
 /// ES bytes of one DVD LPCM packing unit at `bits`; 1 for every other payload.
 fn lpcm_unit(payload: Payload, bits: u8) -> usize {
     match payload {
-        Payload::Lpcm { channels, .. } => crate::mux::codec::lpcm::dvd_unit_bytes(channels, bits),
+        Payload::Lpcm { channels, .. } => packetizer::codec::lpcm::dvd_unit_bytes(channels, bits),
         _ => 1,
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::packetizer::Packet;
+use crate::Packet;
 
 /// A PCS display-set block with one composition object; `forced` sets the
 /// forced_on_flag (0x40) in its flags byte at offset 17.
@@ -694,7 +694,7 @@ fn a_lone_segment_emitted_directly_still_carries_provenance() {
     let mut parser = PgsParser::new();
     // A non-PCS segment (type 0x15 = ODS) with a PTS and no pending set.
     let mut p = make_pes(vec![0x15, 0x00, 0x00, 0x00, 0x04, 1, 2, 3, 4], Some(90_000));
-    p.source = Some(crate::packetizer::SourcePos::at_byte(7_777));
+    p.source = Some(crate::SourcePos::at_byte(7_777));
     let frames = parser.parse(&p);
     assert!(
         !frames.is_empty(),

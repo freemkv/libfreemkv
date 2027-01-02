@@ -6,11 +6,11 @@ use super::ac3::{ACMOD_CHANNELS, EAC3_REDUCED_RATES, ac3_frame_size, eac3_frame_
 /// AC-3 / E-AC-3 sample rates indexed by `fscod` (byte-4 bits 7-6).
 const FSCOD_RATES: [u32; 3] = [48_000, 44_100, 32_000];
 // Lowest `bsid` that is Annex-E (E-AC-3); 8 is AC-3, 9/10 are Annex D.
-pub(crate) const EAC3_MIN_BSID: u8 = 11;
+pub const EAC3_MIN_BSID: u8 = 11;
 /// Width of the `dec3` `data_rate` field in bits (ETSI TS 102 366 Annex F.6.1).
-pub(crate) const DEC3_DATA_RATE_BITS: u32 = 13;
+pub const DEC3_DATA_RATE_BITS: u32 = 13;
 /// Largest data rate the 13-bit `dec3` `data_rate` field can express, in kbit/s.
-pub(crate) const DEC3_MAX_DATA_RATE_KBPS: u16 = (1 << DEC3_DATA_RATE_BITS) - 1;
+pub const DEC3_MAX_DATA_RATE_KBPS: u16 = (1 << DEC3_DATA_RATE_BITS) - 1;
 
 /// A big-endian MSB-first bit reader over a byte slice.
 struct BitReader<'a> {
@@ -46,7 +46,7 @@ impl<'a> BitReader<'a> {
 
 /// Decoded (E-)AC-3 stream parameters needed for the `dac3`/`dec3` config box
 /// and the audio sample entry.
-pub(crate) struct DolbyConfig {
+pub struct DolbyConfig {
     pub fscod: u8,
     pub bsid: u8,
     pub bsmod: u8,
@@ -72,7 +72,7 @@ impl DolbyConfig {
 
 /// Parse the first (E-)AC-3 frame starting at the 0x0B77 syncword. Returns
 /// `None` if the frame is too short or the syncword is absent.
-pub(crate) fn parse_dolby(frame: &[u8]) -> Option<DolbyConfig> {
+pub fn parse_dolby(frame: &[u8]) -> Option<DolbyConfig> {
     let start =
         (0..frame.len().saturating_sub(1)).find(|&i| frame[i] == 0x0B && frame[i + 1] == 0x77)?;
     let f = &frame[start..];
@@ -166,7 +166,7 @@ fn parse_eac3(f: &[u8]) -> Option<DolbyConfig> {
 }
 
 // (sample rate, audio blocks) of an E-AC-3 syncframe of at least 5 bytes.
-pub(crate) fn eac3_rate_blocks(f: &[u8]) -> Option<(u32, u32)> {
+pub fn eac3_rate_blocks(f: &[u8]) -> Option<(u32, u32)> {
     let fscod = (f[4] >> 6) & 0x03;
     // `fscod2` shares these bits with `numblkscod` when fscod == 3.
     let code = usize::from((f[4] >> 4) & 0x03);
@@ -275,19 +275,19 @@ fn eac3_bsmod(f: &[u8]) -> u8 {
 }
 
 /// Channels a `dec3` `chan_loc` adds: each pair bit 2, each single and LFE2 1.
-pub(crate) fn chan_loc_channels(loc: u16) -> u16 {
+pub fn chan_loc_channels(loc: u16) -> u16 {
     // LSB first: Lc/Rc, Lrs/Rrs, Cs, Ts, Lsd/Rsd, Lw/Rw, Lvh/Rvh, Cvh, LFE2.
     const PAIRS: u16 = 0b0_0111_0011;
     (loc & PAIRS).count_ones() as u16 * 2 + (loc & !PAIRS & 0x1FF).count_ones() as u16
 }
 
 /// Channels of a whole AC-3 or E-AC-3 access unit, dependent substreams included.
-pub(crate) fn dolby_channels(au: &[u8]) -> Option<u8> {
+pub fn dolby_channels(au: &[u8]) -> Option<u8> {
     parse_frame_set(au).and_then(|c| u8::try_from(c.channels).ok())
 }
 
 // Describe a whole access unit: the first syncframe plus the dependent substreams after it.
-pub(crate) fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
+pub fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
     let mut c = parse_dolby(frame)?;
     let start = frame.windows(2).position(|w| w == [0x0B, 0x77])?;
     let first = &frame[start..];
@@ -320,4 +320,4 @@ pub(crate) fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
 
 #[cfg(test)]
 #[path = "dolby_tests.rs"]
-pub(crate) mod tests;
+mod tests;

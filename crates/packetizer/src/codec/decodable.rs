@@ -77,9 +77,9 @@ impl DropCount {
     pub(crate) fn report(&self, codec: &'static str) {
         let (kept, dropped, lost) = (self.kept, self.dropped, self.lost);
         if lost > 0 || (kept == 0 && dropped > 0) {
-            tracing::warn!(target: "mux", codec, kept, dropped, lost, "video pictures left out: the pictures they are predicted from are missing");
+            tracing::warn!(target: "packetizer", codec, kept, dropped, lost, "video pictures left out: the pictures they are predicted from are missing");
         } else if dropped > 0 {
-            tracing::debug!(target: "mux", codec, kept, dropped, "leading pictures left out at a stream start or join");
+            tracing::debug!(target: "packetizer", codec, kept, dropped, "leading pictures left out at a stream start or join");
         }
     }
 }
@@ -123,7 +123,7 @@ pub(crate) struct Decodable {
 }
 
 // 2^33 90 kHz ticks in ns: the PTS wrap.
-pub(super) const WRAP_NS: i64 = crate::mux::timeline::PTS_WRAP_NS;
+pub(super) const WRAP_NS: i64 = crate::timeline::PTS_WRAP_NS;
 
 impl Decodable {
     pub(crate) fn new(strict: bool) -> Self {

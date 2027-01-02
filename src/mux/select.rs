@@ -7,7 +7,7 @@
 
 use crate::disc::{DiscTitle, Stream};
 use crate::error::{Error, Result};
-use crate::packetizer::mp2_base_pid;
+use packetizer::mp2_base_pid;
 
 /// Which PIDs to keep for one stream class (audio or subtitle). Video is always
 /// kept, so it has no filter.

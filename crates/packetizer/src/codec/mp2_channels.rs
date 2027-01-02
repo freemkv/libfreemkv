@@ -29,7 +29,7 @@ pub(crate) const MAX_FRAMES: u32 = 32;
 
 /// Why a frame's multichannel count could not be trusted; the base count stands in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Fallback {
+pub enum Fallback {
     /// ID '0' (13818-3 lower sampling frequencies) uses its Table B.1, not handled here.
     LowSamplingFrequency,
     /// Layer I/III place mc data differently (13818-3 §2.5.1.2, §2.5.1.4).
@@ -50,7 +50,7 @@ pub(crate) enum Fallback {
 
 /// The header fields the channel count depends on (11172-3 §2.4.2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Header {
+pub struct Header {
     id: u8,
     layer: u8,
     protection_bit: u8,
@@ -68,7 +68,7 @@ pub(crate) const MODE_JOINT_STEREO: u8 = 0b01;
 
 impl Header {
     /// Parses the 32-bit header, or `None` when it is not a valid MPEG audio header.
-    pub(crate) fn parse(frame: &[u8]) -> Option<Header> {
+    pub fn parse(frame: &[u8]) -> Option<Header> {
         let h = u32::from_be_bytes(frame.get(..4)?.try_into().ok()?);
         if h >> 20 != 0xFFF {
             return None; // §2.4.2.3: "syncword - the bit string '1111 1111 1111'."
@@ -120,7 +120,7 @@ impl Header {
 
     /// 13818-3 symbols: "nch Number of channels; equal to 1 for single_channel mode, 2 in
     /// other modes."
-    pub(crate) fn nch(&self) -> u8 {
+    pub fn nch(&self) -> u8 {
         if self.mode == MODE_SINGLE_CHANNEL {
             1
         } else {
@@ -130,7 +130,7 @@ impl Header {
 
     // 11172-3 §2.4.3.1 (Layer II): "N = 144 * bitrate / sampling_frequency" slots of one byte,
     // plus one when the padding bit is set.
-    pub(crate) fn frame_bytes(&self) -> Option<usize> {
+    pub fn frame_bytes(&self) -> Option<usize> {
         let kbps = self.bitrate_kbps? as usize;
         Some(144_000 * kbps / self.sampling_hz as usize + usize::from(self.padding))
     }
@@ -709,13 +709,13 @@ pub(crate) fn main_programme_channels(nch: u8, mc: &McHeader) -> u8 {
 /// ancillary data still matches 1 time in 2^16, so (freemkv policy) three matches in a row:
 /// ~2^-48 per run start, ~2^-43 over the [`MAX_FRAMES`] look. A count equal to `nch`
 /// over-claims nothing and commits on one frame.
-pub(crate) const RUN_FRAMES: u32 = 3;
+pub const RUN_FRAMES: u32 = 3;
 
 /// Settles a track's channel count from its stored frames: a verified count above `nch`
 /// after [`RUN_FRAMES`] matching frames in a row, one equal to `nch` at once; failing that,
 /// the base count once [`MAX_FRAMES`] frames (and any run under way) or the track end.
 #[derive(Debug, Default)]
-pub(crate) struct ChannelTracker {
+pub struct ChannelTracker {
     frames: u32,
     base: Option<u8>,
     settled: bool,
@@ -729,7 +729,7 @@ impl ChannelTracker {
     /// Feeds one stored frame; `Some(channels)` the one time a count is settled. After
     /// [`MAX_FRAMES`] frames it stops looking once no run is under way, settling on the base
     /// count if any frame had one.
-    pub(crate) fn observe(&mut self, frame: &[u8]) -> Option<u8> {
+    pub fn observe(&mut self, frame: &[u8]) -> Option<u8> {
         if self.settled {
             return None;
         }
@@ -781,7 +781,7 @@ impl ChannelTracker {
     }
 
     /// Settles on the base count when the track ended before [`MAX_FRAMES`] frames.
-    pub(crate) fn finish(&mut self) -> Option<u8> {
+    pub fn finish(&mut self) -> Option<u8> {
         if self.settled {
             return None;
         }
@@ -790,16 +790,16 @@ impl ChannelTracker {
     }
 
     /// A verified `mc_header` said "'1' extension bit stream present" (§2.5.2.13).
-    pub(crate) fn extension_signalled(&self) -> bool {
+    pub fn extension_signalled(&self) -> bool {
         self.extension
     }
 
     /// Frames examined and the last reason a frame gave no verified multichannel count.
-    pub(crate) fn evidence(&self) -> (u32, Option<Fallback>) {
+    pub fn evidence(&self) -> (u32, Option<Fallback>) {
         (self.frames, self.last)
     }
 }
 
 #[cfg(test)]
 #[path = "mp2_channels_tests.rs"]
-pub(crate) mod tests;
+mod tests;

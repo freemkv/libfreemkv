@@ -2,24 +2,24 @@
 //! stream file (per-codec ES, PGS `.sup`, VobSub `.idx`/`.sub`, LPCM raw PCM),
 //! plus a chapters file and per-audio-track delay metadata.
 //!
-//! This is a write-only [`crate::packetizer::FrameSink`] that routes each frame's payload to the file for
+//! This is a write-only [`packetizer::FrameSink`] that routes each frame's payload to the file for
 //! `frame.track`, post-processing where the codec's internal `AccessUnit` form differs from the
 //! on-disk ES form (HEVC/H.264 Annex-B, PGS `.sup`, VobSub `.idx`).
 
 use crate::disc::{Chapter, Codec, DiscTitle, Stream as DiscStream};
 use crate::io::WritebackFile;
-use crate::mux::codec::adts::{adts_frame, adts_template, raw_data_blocks};
-use crate::mux::codec::pgs::DEFAULT_PGS_DURATION_NS;
-use crate::mux::hevc::{
-    KeyLoss, append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets,
-    cut_tail, hvcc_to_annex_b, nal_length_size,
-};
 use crate::mux::mpg::pack::{
     MIN_PADDING_PES, PACK_BYTES, PACK_HEADER_BYTES, PRIVATE_STREAM_1, PesFields, pack_header,
     padding_pes, pes_header, stuff_pes_header,
 };
-use crate::mux::timeline::TimelineContinuity;
-use crate::packetizer::{Frame, FrameSink};
+use packetizer::codec::adts::{adts_frame, adts_template, raw_data_blocks};
+use packetizer::codec::pgs::DEFAULT_PGS_DURATION_NS;
+use packetizer::hevc::{
+    KeyLoss, append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets,
+    cut_tail, hvcc_to_annex_b, nal_length_size,
+};
+use packetizer::timeline::TimelineContinuity;
+use packetizer::{Frame, FrameSink};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -402,7 +402,7 @@ impl EsWriter for AnnexBWriter {
 
     fn write_frame(&mut self, w: &mut dyn Write, f: &Frame, pts: i64) -> io::Result<usize> {
         // No whole NAL: left out, and after a lost keyframe so is what predicts from it. The
-        // converter (`crate::mux::hevc`) skips zero-length NALs and a truncated trailing NAL.
+        // converter (`packetizer::hevc`) skips zero-length NALs and a truncated trailing NAL.
         let n = self.length_size;
         if !self.key_loss.admit(self.codec, &f.data, n, f.keyframe, pts) {
             self.cut += 1;
@@ -471,7 +471,7 @@ impl EsWriter for AnnexBWriter {
 
 // Extract the parameter-set NALs from an hvcC (HEVC) or avcC (H.264) record
 // as a single Annex-B blob; empty Vec if unparsable. Delegates to the
-// canonical hvcC/avcC -> Annex-B converters in `crate::mux::hevc`.
+// canonical hvcC/avcC -> Annex-B converters in `packetizer::hevc`.
 fn annexb_param_sets(codec: Codec, record: &[u8]) -> Vec<u8> {
     let converted = match codec {
         Codec::Hevc => hvcc_to_annex_b(record),
@@ -538,7 +538,7 @@ fn sup_clock(ticks: i64) -> u32 {
 // The header words of a set while the track is written: its absolute 90 kHz time as 64 bits,
 // low half in PTS, high half in DTS. `rebase_sup` turns them into the real clock at finish.
 fn sup_stamp(pts_ns: i64) -> (u32, u32) {
-    let ticks = crate::mux::codec::ns_to_ticks(pts_ns);
+    let ticks = packetizer::codec::ns_to_ticks(pts_ns);
     (ticks as u32, (ticks >> 32) as u32)
 }
 
@@ -546,7 +546,7 @@ fn sup_stamp(pts_ns: i64) -> (u32, u32) {
 /// before it shows at 0. The file is rewritten front to back, so memory stays constant.
 fn rebase_sup(path: &Path, out: &mut (impl Write + Seek), zero_ns: i64) -> io::Result<()> {
     const HEAD: usize = SUP_HEADER_LEN + PGS_SEG_HEADER_LEN;
-    let zero = crate::mux::codec::ns_to_ticks(zero_ns);
+    let zero = packetizer::codec::ns_to_ticks(zero_ns);
     let mut r = io::BufReader::with_capacity(64 << 10, File::open(path)?);
     let mut left = r.get_ref().metadata()?.len();
     let mut seg = Vec::new();
@@ -817,7 +817,7 @@ impl EsWriter for VobSubWriter {
             return Ok(0);
         }
         self.entries.push((pts_ns, self.pos));
-        let pts = crate::mux::codec::ns_to_ticks(pts_ns.max(0)) as u64;
+        let pts = packetizer::codec::ns_to_ticks(pts_ns.max(0)) as u64;
         let mut rest = f.data.as_slice();
         let mut first = true;
         while !rest.is_empty() {
@@ -881,7 +881,7 @@ impl EsWriter for VobSubWriter {
         out: &mut BufWriter<WritebackFile>,
         zero_ns: i64,
     ) -> io::Result<()> {
-        let zero = crate::mux::codec::ns_to_ticks(zero_ns);
+        let zero = packetizer::codec::ns_to_ticks(zero_ns);
         if zero == 0 || self.entries.is_empty() {
             return Ok(());
         }
@@ -890,7 +890,7 @@ impl EsWriter for VobSubWriter {
         out.seek(SeekFrom::Start(0))?;
         for (i, &(pts_ns, at)) in self.entries.iter().enumerate() {
             let end = self.entries.get(i + 1).map_or(self.pos, |e| e.1);
-            let ticks = crate::mux::codec::ns_to_ticks(pts_ns).saturating_sub(zero);
+            let ticks = packetizer::codec::ns_to_ticks(pts_ns).saturating_sub(zero);
             let pts = ticks.max(0) as u64;
             let scr = pack_header(pts * 300, DVD_MUX_RATE, 0);
             let fields = PesFields {
@@ -943,7 +943,7 @@ fn es_writer_for(
         (Codec::Aac, _) => Box::new(AdtsWriter::new(codec_private)),
         (Codec::Opus, _) => raw("Ogg container"),
         (Codec::Av1, _) => raw("AV1 temporal delimiters"),
-        (Codec::Vc1, _) if super::codec::vc1::vfw_is_wmv3(codec_private) => {
+        (Codec::Vc1, _) if packetizer::codec::vc1::vfw_is_wmv3(codec_private) => {
             raw("VC-1 start codes and a sequence header")
         }
         (Codec::Flac, _) => match codec_private.filter(|c| c.starts_with(b"fLaC")) {
@@ -1129,7 +1129,7 @@ pub struct DemuxSink {
     /// are not counted, matching `timeline.dropped_for(persisted_tracks)` in `finish()`.
     frames_mapped: u64,
     /// MPEG-2 multichannel extension tracks (no ES file form), reported once packets arrive.
-    excluded: crate::packetizer::UnstoredExtensions,
+    excluded: packetizer::UnstoredExtensions,
     /// The mux's flush counters, told each track's bytes at finish.
     flush: Option<crate::io::FlushProgress>,
     /// What the sidecar files share with the mux.
@@ -1181,7 +1181,7 @@ impl DemuxSink {
         let mut tracks: Vec<Option<TrackOut>> = title.streams.iter().map(|_| None).collect();
         let mut ref_video_track = None;
         let mut video_tracks: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let excluded = crate::packetizer::UnstoredExtensions::new(title, "elementary-stream file");
+        let excluded = packetizer::UnstoredExtensions::new(title, "elementary-stream file");
 
         for (idx, stream) in title.streams.iter().enumerate() {
             let selection = opts.selection.as_ref();
@@ -1563,7 +1563,8 @@ impl FrameSink for DemuxSink {
         let dependent = matches!(self.title.streams.get(frame.track), Some(DiscStream::Video(v)) if v.is_mvc_dependent());
         // See `MkvMuxer::write_frame`: `None` is material outside the
         // playlist's clip marks and is dropped rather than emitted.
-        let entry = frame.keyframe || (dependent && super::codec::h264::mvc_anchor(&frame.data));
+        let entry =
+            frame.keyframe || (dependent && packetizer::codec::h264::mvc_anchor(&frame.data));
         let video = is_video.then_some(entry);
         let Some(pts) = self.timeline.map_frame(frame, drives, video) else {
             return Ok(());
@@ -1594,7 +1595,8 @@ impl FrameSink for DemuxSink {
 
     fn finish(&mut self) -> io::Result<()> {
         // Not re-run on retry: DELAY files would be renamed twice.
-        crate::packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
+        packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
+            .map_err(crate::error_from::of_output)
     }
 }
 

@@ -5,8 +5,8 @@ use std::io;
 /// Null stream — accepts PES writes, discards data. For benchmarking rip speed.
 pub struct NullStream;
 
-impl crate::packetizer::FrameSink for NullStream {
-    fn write(&mut self, _: &crate::packetizer::Frame) -> io::Result<()> {
+impl packetizer::FrameSink for NullStream {
+    fn write(&mut self, _: &packetizer::Frame) -> io::Result<()> {
         Ok(())
     }
 

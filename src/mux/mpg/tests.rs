@@ -8,11 +8,11 @@ use crate::disc::{
     AudioChannels, AudioStream, ColorSpace, FrameRate, LabelQualifier, Resolution, SubtitleStream,
     VideoStream,
 };
-use crate::mux::codec::CodecParser;
-use crate::mux::decode_ts::test_es;
 use crate::test_util::parts::{
     audio_stream, clip, pes_frame, pes_packet, subtitle_stream, video_stream,
 };
+use packetizer::codec::CodecParser;
+use packetizer::decode_ts::test_es;
 use std::collections::BTreeMap;
 
 const MS: i64 = 1_000_000;
@@ -218,7 +218,7 @@ fn fixture(o: &Opts) -> Fx {
         // A decodable AC-3 syncframe: 48 kHz, frmsizecod 30 (448 kbit/s, 1792 B), bsid 8, CRC.
         let mut f = vec![0x0B, 0x77, 0, 0, 0x1E, 0x40];
         f.resize(1_792, 0x66);
-        let c = crate::mux::codec::crc::crc16_ansi(&f[2..1_790]);
+        let c = packetizer::codec::crc::crc16_ansi(&f[2..1_790]);
         f[1_790..].copy_from_slice(&c.to_be_bytes());
         let t = a0 + k * 32 * MS;
         add(&mut ev, t, 3, t, true, f, Some(((0xBD, Some(0x80)), 0)));
@@ -479,7 +479,7 @@ fn es_bytes_and_pts_round_trip_exactly() {
     }
     // LPCM: the DVD re-pack decodes back to the IR exactly (G8).
     for (track, sub) in [(5usize, 0xA0u8), (6, 0xA1)] {
-        let mut parser = crate::mux::codec::lpcm::LpcmParser::new_dvd();
+        let mut parser = packetizer::codec::lpcm::LpcmParser::new_dvd();
         let mut ir = Vec::new();
         for x in r.parsed.pes.iter().filter(|x| x.key == (0xBD, Some(sub))) {
             let mut data = x.sub_hdr[4..7].to_vec();
@@ -1244,7 +1244,7 @@ fn read_all(path: &std::path::Path) -> std::io::Result<(DiscTitle, Vec<Frame>)> 
 
 // 24-bit IR of a 16-bit source reads back at its native 16-bit depth.
 fn native_depth(ir: Vec<u8>) -> Vec<u8> {
-    if crate::mux::codec::lpcm::dvd_bits_needed(&ir) != 16 {
+    if packetizer::codec::lpcm::dvd_bits_needed(&ir) != 16 {
         return ir;
     }
     ir.as_chunks::<3>()
@@ -1976,7 +1976,7 @@ fn the_map_pairs_an_extension_by_its_embedded_layer_index() {
 // its main programme's channel count, not the 2 of its MPEG-1 header.
 #[test]
 fn mpeg_audio_channels_come_from_the_mc_header() {
-    use crate::mux::codec::mp2_channels::tests::{MC_3_2_LFE, STEREO_256, Spec, write};
+    use packetizer::test_util::mp2::{MC_3_2_LFE, STEREO_256, Spec, write};
     let f = write(Spec {
         mc: Some(MC_3_2_LFE),
         ..STEREO_256
@@ -2405,7 +2405,7 @@ fn a_partial_lpcm_unit_at_eof_is_padded_not_lost() {
         .filter(|f| f.track == 6)
         .map(|f| f.data.len())
         .sum();
-    let mut parser = crate::mux::codec::lpcm::LpcmParser::new_dvd();
+    let mut parser = packetizer::codec::lpcm::LpcmParser::new_dvd();
     let mut got = 0;
     for x in r.parsed.pes.iter().filter(|x| x.key == (0xBD, Some(0xA1))) {
         let mut data = x.sub_hdr[4..7].to_vec();
@@ -2700,7 +2700,7 @@ fn video_that_never_reached_a_keyframe_is_undelivered() {
 
 #[test]
 fn a_mapped_aac_stream_is_left_out_with_a_warning() {
-    use crate::mux::codec::mp2_channels::tests::{STEREO_256, write};
+    use packetizer::test_util::mp2::{STEREO_256, write};
     let entry = |stream_type, stream_id| pack::PsmEntry {
         stream_type,
         stream_id,
