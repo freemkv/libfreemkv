@@ -47,12 +47,10 @@ exported aacs "$include"/libaacs/{aacs,filesystem}.h
 
 "$ours/compat-discs" "$work/discs"
 cd "$work/discs"
-# genisoimage numbers a volume by the clock, anew for the second copy of its descriptors. With a
-# clock that stands still both are the same, as on a disc.
-echo "long clock(void) { return 0; }" | cc -shared -fPIC -o "$work/clock.so" -x c -
+# genisoimage gives the two copies of the volume descriptors different volume set identifiers.
 for disc in dvd bd; do
-    LD_PRELOAD="$work/clock.so" genisoimage -quiet -udf -allow-limited-size -input-charset utf-8 \
-        -V "Disc $disc" -o "$disc.iso" "$disc"
+    genisoimage -quiet -udf -allow-limited-size -input-charset utf-8 -V "Disc $disc" \
+        -o "$disc.iso" "$disc"
 done
 
 # ---- The programs ----
@@ -69,10 +67,25 @@ run() { # LIBRARIES OUT PROGRAM ARGUMENTS...
     }
 }
 
+# Every range of bytes in which two files differ. What differs less than 64 bytes apart is one range.
+differences() { # FILE FILE
+    { cmp -l "$1" "$2" 2>&1 || true; } | awk '
+        function range() { if (last) print "  bytes " first " to " last; last = 0 }
+        $1 !~ /^[0-9]+$/ { print "  " $0; next }
+        !last || $1 > last + 64 { range(); first = $1 }
+        { last = $1 }
+        END { range() }'
+}
+identical() { # FILE FILE MESSAGE
+    local found
+    found=$(differences "$1" "$2")
+    [ -z "$found" ] || fail "$3"$'\n'"$found"
+}
+
 # Compares the run `name.$2` with the one that used their library.
 same() { # NAME WHICH
     diff "$work/$1.theirs.txt" "$work/$1.$2.txt" || fail "$1 prints something else ($2)"
-    cmp "$work/$1.theirs.data" "$work/$1.$2.data" || fail "$1 reads something else ($2)"
+    identical "$work/$1.theirs.data" "$work/$1.$2.data" "$1 reads something else ($2)"
 }
 
 # Each program with their library, the same program with ours in its place, and the program built
@@ -82,7 +95,10 @@ compare() { # NAME SOURCE LIBRARY ARGUMENTS...  (OUT stands for the file to writ
     shift 3
     local flags=(-std=gnu11 -O1 -Wall -Wextra -Werror "$here/$source.c")
     cc -isystem "$include" "${flags[@]}" -o "$work/$source.theirs" -L"$theirs/lib" \
-        -Wl,-rpath-link,"$theirs/lib" -l"$library"
+        -Wl,-rpath-link,"$theirs/lib" -l"$library" || {
+        fail "$source.c does not build with their library"
+        return 0
+    }
     for which in theirs swapped; do
         local libraries=$work/lib
         [ $which = theirs ] && libraries=$theirs/lib
@@ -92,18 +108,22 @@ compare() { # NAME SOURCE LIBRARY ARGUMENTS...  (OUT stands for the file to writ
     same "$name" swapped
     if [ "$source" = "$library" ]; then
         cc -I"$here/../$library/include" "${flags[@]}" -o "$work/$source.ours" \
-            -L"$work/lib" -l"$library"
+            -L"$work/lib" -l"$library" || {
+            fail "$source.c does not build with our library"
+            return 0
+        }
         run "$work/lib" "$work/$name.ours" "$work/$source.ours" "${@/#OUT/$work/$name.ours.data}"
         same "$name" ours
     fi
-    echo "$name: $(stat -c %s "$work/$name.swapped.data") bytes"
+    echo "$name: $(wc -c < "$work/$name.swapped.data") bytes"
 }
 
 # What was read must also be right, not only the same.
 right() { # NAME FILES...
     local name=$1
     shift
-    cat "$@" | cmp - "$work/$name.swapped.data" || fail "$name reads something wrong"
+    cat "$@" > "$work/$name.right"
+    identical "$work/$name.right" "$work/$name.swapped.data" "$name reads something wrong"
 }
 
 compare dvdcss dvdcss dvdcss css.img OUT
