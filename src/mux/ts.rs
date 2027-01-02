@@ -102,7 +102,10 @@ struct PesAssembler {
     /// PUSI bit and payload of that packet: a same-CC packet is a duplicate (h222 2.4.3.3)
     /// only if it repeats them; otherwise it is new data after a gap (e.g. a clip join).
     last_pusi: bool,
-    last_payload: LastPayload,
+    /// Where that payload lies while its feed buffer is live (offset, length): no copy per packet.
+    last_in_feed: Option<(usize, usize)>,
+    /// The payload itself once that buffer is gone; empty before the first packet.
+    last_payload: Vec<u8>,
     /// Absolute source byte offset of the in-progress PES's first byte (the
     /// PUSI packet that began it), or `None` when no source base is threaded.
     /// Stamped at PES start, emitted on the completed packet — provenance is
@@ -157,7 +160,8 @@ impl PesAssembler {
             spliced: false,
             last_cc: None,
             last_pusi: false,
-            last_payload: LastPayload::None,
+            last_in_feed: None,
+            last_payload: Vec::new(),
             pes_source: None,
             pending_discontinuity: false,
         }
@@ -316,6 +320,19 @@ impl PesAssembler {
         self.active && self.hole == 0 && !self.spliced && self.buffer.len() < self.declared_len
     }
 
+    // Whether `payload` is the last packet's once more.
+    fn repeats(&self, feed: &[u8], payload: &[u8]) -> bool {
+        match self.last_in_feed {
+            Some((off, len)) => feed[off..off + len] == *payload,
+            None => self.last_payload == payload,
+        }
+    }
+
+    fn own_payload(&mut self, payload: &[u8]) {
+        self.last_payload.clear();
+        self.last_payload.extend_from_slice(payload);
+    }
+
     /// Flush remaining data as a PES packet. `short`: it is cut by the end of a file.
     fn flush(&mut self, short: bool) -> Option<PesPacket> {
         self.head.clear();
@@ -348,43 +365,6 @@ impl PesAssembler {
             })
         } else {
             None
-        }
-    }
-}
-
-/// The previous payload-bearing packet's payload on one PID, kept for duplicate detection.
-/// While its feed buffer is live it is only a reference into that buffer (no per-packet
-/// copy); `TsDemuxer::own_last_payloads` copies it out once, when the feed call ends.
-#[derive(Clone, Copy)]
-enum LastPayload {
-    None,
-    /// `len` bytes at `off` in the current feed buffer.
-    InFeed {
-        off: usize,
-        len: u8,
-    },
-    /// Copied out of a feed that has ended, or from the stack-built boundary packet.
-    Owned {
-        buf: [u8; 184],
-        len: u8,
-    },
-}
-
-impl LastPayload {
-    fn owned(payload: &[u8]) -> Self {
-        let mut buf = [0u8; 184];
-        buf[..payload.len()].copy_from_slice(payload);
-        Self::Owned {
-            buf,
-            len: payload.len() as u8,
-        }
-    }
-
-    fn matches(&self, feed: &[u8], payload: &[u8]) -> bool {
-        match *self {
-            Self::None => false,
-            Self::InFeed { off, len } => feed[off..off + len as usize] == *payload,
-            Self::Owned { ref buf, len } => buf[..len as usize] == *payload,
         }
     }
 }
@@ -566,8 +546,8 @@ impl TsDemuxer {
     // 184-byte copy per tracked PID per feed, instead of one per packet).
     fn own_last_payloads(&mut self, data: &[u8]) {
         for asm in &mut self.assemblers {
-            if let LastPayload::InFeed { off, len } = asm.last_payload {
-                asm.last_payload = LastPayload::owned(&data[off..off + len as usize]);
+            if let Some((off, len)) = asm.last_in_feed.take() {
+                asm.own_payload(&data[off..off + len]);
             }
         }
     }
@@ -701,7 +681,7 @@ impl TsDemuxer {
         // A duplicate repeats the previous packet (same CC and payload; the adaptation field,
         // e.g. PCR, may differ): nothing new. A same-CC packet with other data is a gap.
         let same_cc = asm.last_cc == Some(cc);
-        if same_cc && asm.last_pusi == pusi && asm.last_payload.matches(feed, payload) {
+        if same_cc && asm.last_pusi == pusi && asm.repeats(feed, payload) {
             return;
         }
         // Stuffing with no optional field means the PES had no more bytes to send. A field of
@@ -718,13 +698,10 @@ impl TsDemuxer {
         let gap = same_cc || cc_is_gap(asm.last_cc, cc) || in_step;
         asm.last_cc = Some(cc);
         asm.last_pusi = pusi;
-        asm.last_payload = match at {
-            Some(off) => LastPayload::InFeed {
-                off: off + 4 + payload_start,
-                len: payload.len() as u8,
-            },
-            None => LastPayload::owned(payload),
-        };
+        asm.last_in_feed = at.map(|off| (off + 4 + payload_start, payload.len()));
+        if at.is_none() {
+            asm.own_payload(payload);
+        }
 
         if pusi {
             // Flush the previous PES first — a gap on this PUSI packet belongs to the PES
