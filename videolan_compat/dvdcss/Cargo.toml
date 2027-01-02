@@ -1,0 +1,24 @@
+[package]
+name = "freemkv-compat-dvdcss"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "The C functions of libdvdcss on top of the crate css"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "dvdcss"
+crate-type = ["cdylib", "staticlib"]
+# Its documentation is the C header.
+doc = false
+doctest = false
+
+[dependencies]
+css = { workspace = true }
+udf = { workspace = true }
+
+[dev-dependencies]
+css = { workspace = true, features = ["test-util"] }
+tempfile = "3"

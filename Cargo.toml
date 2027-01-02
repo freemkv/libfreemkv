@@ -15,7 +15,7 @@ exclude = ["CLAUDE.md"]
 publish = false
 
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "videolan_compat/dvdcss", "videolan_compat/udfread", "videolan_compat/aacs", "videolan_compat/tests"]
 exclude = ["fuzz"]
 
 # Package names carry a prefix; everything else uses the library names.
