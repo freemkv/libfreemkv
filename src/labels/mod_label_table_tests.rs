@@ -246,16 +246,6 @@ fn mpls_bytes(clip: &[u8; 5], pid: u16) -> Vec<u8> {
     buf
 }
 
-fn dir(name: &str, icb: u32, files: Vec<FileSpec>, subdirs: Vec<DirSpec>) -> DirSpec {
-    DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    }
-}
-
 fn open(root: DirSpec) -> (MemDisc, UdfFs) {
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);

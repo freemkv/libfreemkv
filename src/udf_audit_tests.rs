@@ -1,6 +1,6 @@
 use super::fixture::{
-    AfterFault, DirSpec, FaultyDisc, MemDisc, PART_START, build_udf_skeleton, file_with, lay_dir,
-    timed_out,
+    AfterFault, DirSpec, FaultyDisc, MemDisc, PART_START, build_udf_skeleton, dir, file_with,
+    lay_dir, mount, timed_out, volume,
 };
 use super::*;
 use std::collections::HashMap;
@@ -236,18 +236,7 @@ impl SectorSource for FaultAt {
 
 #[test]
 fn single_partition_disc_with_an_unreadable_lvd_still_mounts() {
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    fixture::lay_dir(
-        &mut disc,
-        &fixture::DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: Vec::new(),
-        },
-    );
+    let disc = fixture::volume(&dir("", 10, vec![], vec![]));
     let fs = read_filesystem(&mut FaultAt(disc, 33)).expect("must still mount");
     assert_eq!(fs.partition_start, PART_START);
 }
@@ -683,24 +672,14 @@ fn damaged_stream_disc(n: u32) -> MemDisc {
 
 // `/BDMV/STREAM` holding files of these `names`, in order.
 fn stream_disc(names: &[String]) -> MemDisc {
-    use fixture::{DirSpec, lay_dir};
+    use fixture::{dir, volume};
     let files = (0u32..)
         .zip(names)
         .map(|(i, name)| fixture::file(name, 100 + i, 1000 + i, 2048, true))
         .collect();
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.into(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let stream = dir("STREAM", 30, files, Vec::new());
     let bdmv = dir("BDMV", 20, Vec::new(), vec![stream]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &dir("", 10, Vec::new(), vec![bdmv]));
-    disc
+    volume(&dir("", 10, Vec::new(), vec![bdmv]))
 }
 
 fn break_off_events(disc: &mut MemDisc) -> usize {
@@ -743,19 +722,7 @@ fn anchor(at: u32, main: Option<u32>, reserve: Option<u32>) -> [u8; 2048] {
 }
 
 fn empty_root_disc() -> MemDisc {
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    fixture::lay_dir(
-        &mut disc,
-        &fixture::DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: Vec::new(),
-        },
-    );
-    disc
+    fixture::volume(&dir("", 10, vec![], vec![]))
 }
 
 #[test]
@@ -1061,19 +1028,11 @@ fn content_files_cap_shared_descriptor_chains() {
 
 #[test]
 fn non_stream_ranges_go_on_past_a_folder_the_mount_lists_empty() {
-    use fixture::{DirSpec, lay_dir};
-    let dir = |name: &str, icb, subdirs| DirSpec {
-        name: name.into(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files: Vec::new(),
-        subdirs,
-    };
+    use fixture::volume;
+    let dir = |name: &str, icb, subdirs| crate::udf::fixture::dir(name, icb, vec![], subdirs);
     let jar = dir("JAR", 40, Vec::new());
     let bdmv = dir("BDMV", 20, vec![jar]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &dir("", 10, vec![bdmv]));
+    let mut disc = volume(&dir("", 10, vec![bdmv]));
     // A continuation block that is blank, not a descriptor.
     let mut icb = fixture::build_file_icb(2048, 900, false);
     icb[216..220].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
@@ -1289,25 +1248,10 @@ fn a_failed_anchor_read_of_a_drive_ends_the_mount() {
 
 #[test]
 fn the_metadata_ranges_of_a_plain_partition_mount_on_their_own() {
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
     let ifo = file_with("VIDEO_TS.IFO", 30, 500, vec![7u8; 2048], false);
-    let video_ts = DirSpec {
-        name: "VIDEO_TS".into(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: vec![ifo],
-        subdirs: vec![],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![video_ts],
-    };
-    lay_dir(&mut disc, &root);
-    let fs = read_filesystem(&mut disc).expect("fs");
+    let video_ts = dir("VIDEO_TS", 20, vec![ifo], vec![]);
+    let root = dir("", 10, vec![], vec![video_ts]);
+    let (mut disc, fs) = mount(&root);
     let ranges = fs.metadata_sector_ranges(&mut disc).expect("ranges");
     let mut scoped = disc.scoped(&ranges);
     let copy = read_filesystem(&mut scoped).expect("the ranges mount");
@@ -1317,24 +1261,10 @@ fn the_metadata_ranges_of_a_plain_partition_mount_on_their_own() {
 
 #[test]
 fn the_ranges_hold_a_file_s_continuation_blocks() {
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
     let ifo = file_with("VIDEO_TS.IFO", 30, 500, vec![7u8; 2048], false);
-    let video_ts = DirSpec {
-        name: "VIDEO_TS".into(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: vec![ifo],
-        subdirs: vec![],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![video_ts],
-    };
-    lay_dir(&mut disc, &root);
+    let video_ts = dir("VIDEO_TS", 20, vec![ifo], vec![]);
+    let root = dir("", 10, vec![], vec![video_ts]);
+    let mut disc = volume(&root);
     // The file's descriptors continue in a block of their own.
     let mut icb = [0u8; 2048];
     disc.read_sectors(PART_START + 30, 1, &mut icb, false)
@@ -1652,19 +1582,10 @@ fn a_lost_block_of_folder_entries_costs_those_folders_only() {
 // The size of a file whose File Entry failed once at the mount is asked again for the ranges.
 #[test]
 fn the_ranges_hold_a_file_whose_size_came_late() {
-    use fixture::bad_sector;
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    let dir = |name: &str, icb_lba: u32, files, subdirs| DirSpec {
-        name: name.into(),
-        icb_lba,
-        dir_data_lba: icb_lba + 1,
-        files,
-        subdirs,
-    };
+    use fixture::{bad_sector, dir, volume};
     let ifo = file_with("VIDEO_TS.IFO", 30, 500, vec![7u8; 2048], false);
     let video_ts = dir("VIDEO_TS", 20, vec![ifo], Vec::new());
-    lay_dir(&mut disc, &dir("", 10, Vec::new(), vec![video_ts]));
+    let disc = volume(&dir("", 10, Vec::new(), vec![video_ts]));
     let mut src =
         FaultyDisc::new(disc, &[PART_START + 30], bad_sector, 0).after(AfterFault::Clears);
     let fs = read_filesystem(&mut src).expect("mount");

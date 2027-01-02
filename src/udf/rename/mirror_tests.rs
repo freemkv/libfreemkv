@@ -1,5 +1,5 @@
 use super::*;
-use crate::udf::fixture::{self, DirSpec, MemDisc, PART_START};
+use crate::udf::fixture::{self, MemDisc, PART_START, dir, dir_at};
 use std::collections::BTreeSet;
 
 const MAIN: u32 = PART_START + 512;
@@ -96,24 +96,18 @@ fn sector(reader: &mut dyn SectorSource, lba: u32) -> [u8; SECTOR_BYTES] {
 }
 
 fn fixture(duplicate: bool) -> Disc {
-    let mut disc = MemDisc::new();
-    fixture::build_udf_skeleton(&mut disc, 2);
-    fixture::lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 2,
-            dir_data_lba: 3,
-            files: vec![],
-            subdirs: vec![DirSpec {
-                name: "AACS".into(),
-                icb_lba: 4,
-                dir_data_lba: 32,
-                files: vec![fixture::file("Unit_Key_RO.inf", 5, 100, 7, false)],
-                subdirs: vec![],
-            }],
-        },
-    );
+    let mut disc = fixture::volume(&dir(
+        "",
+        2,
+        vec![],
+        vec![dir_at(
+            "AACS",
+            4,
+            32,
+            vec![fixture::file("Unit_Key_RO.inf", 5, 100, 7, false)],
+            vec![],
+        )],
+    ));
     disc.put_bytes(PART_START + 100, b"payload");
     for logical in 0..64 {
         let mut data = sector(&mut disc, PART_START + logical);

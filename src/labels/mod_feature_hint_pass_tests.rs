@@ -20,13 +20,12 @@ fn build_jar(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
 
 // /BDMV/PLAYLIST holding 00800.mpls: a menu-walk hint must name a real playlist.
 fn playlist_dir() -> DirSpec {
-    DirSpec {
-        name: "PLAYLIST".to_string(),
-        icb_lba: 40,
-        dir_data_lba: 41,
-        files: vec![file_with("00800.mpls", 42, 4100, vec![0u8; 16], true)],
-        subdirs: vec![],
-    }
+    dir(
+        "PLAYLIST",
+        40,
+        vec![file_with("00800.mpls", 42, 4100, vec![0u8; 16], true)],
+        vec![],
+    )
 }
 
 /// A jar-only disc — no loose manifest, no vendor labels, no parser matches —
@@ -44,31 +43,15 @@ fn apply_returns_hint_for_a_jar_only_disc_with_no_labels() {
         ("com/studio/Menu.class", Vec::new()), // an entry, not a parseable class
         ("00000/playlists.xml", xml.to_vec()),
     ]);
-    let jar_dir = DirSpec {
-        name: "JAR".to_string(),
-        icb_lba: 30,
-        dir_data_lba: 31,
-        files: vec![file_with("00000.jar", 32, 4000, jar, true)],
-        subdirs: vec![],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![jar_dir, playlist_dir()],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let jar_dir = dir(
+        "JAR",
+        30,
+        vec![file_with("00000.jar", 32, 4000, jar, true)],
+        vec![],
+    );
+    let bdmv = dir("BDMV", 20, vec![], vec![jar_dir, playlist_dir()]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
 
     // No titles to label; the hint pass must still fire.
     let mut titles: Vec<DiscTitle> = Vec::new();
@@ -87,31 +70,15 @@ fn resolve_feature_hint_returns_winner_hint_over_menu_walk() {
             <playlist name="Feature" id="00800" aud="eng,fra,spa" duration="7000" />
         </playlists>"#;
     let jar = build_jar(&[("00000/playlists.xml", xml.to_vec())]);
-    let jar_dir = DirSpec {
-        name: "JAR".to_string(),
-        icb_lba: 30,
-        dir_data_lba: 31,
-        files: vec![file_with("00000.jar", 32, 4000, jar, true)],
-        subdirs: vec![],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![jar_dir, playlist_dir()],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let jar_dir = dir(
+        "JAR",
+        30,
+        vec![file_with("00000.jar", 32, 4000, jar, true)],
+        vec![],
+    );
+    let bdmv = dir("BDMV", 20, vec![], vec![jar_dir, playlist_dir()]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
 
     // Sanity: the menu-walk (Tier 1) on this disc resolves to 00800.
     let tier2 = bdj_feature::resolve(&mut disc, &udf, &[]);
@@ -134,38 +101,16 @@ fn resolve_feature_hint_returns_winner_hint_over_menu_walk() {
 #[test]
 fn a_manifest_without_languages_still_names_the_feature() {
     let hint_of = |name: &str, xml: &str| {
-        let sub = DirSpec {
-            name: "00000".to_string(),
-            icb_lba: 32,
-            dir_data_lba: 33,
-            files: vec![file_with(name, 34, 4000, xml.as_bytes().to_vec(), true)],
-            subdirs: vec![],
-        };
-        let jar_dir = DirSpec {
-            name: "JAR".to_string(),
-            icb_lba: 30,
-            dir_data_lba: 31,
-            files: Vec::new(),
-            subdirs: vec![sub],
-        };
-        let bdmv = DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![jar_dir, playlist_dir()],
-        };
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![bdmv],
-        };
-        let mut disc = MemDisc::new();
-        build_udf_skeleton(&mut disc, 10);
-        lay_dir(&mut disc, &root);
-        let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+        let sub = dir(
+            "00000",
+            32,
+            vec![file_with(name, 34, 4000, xml.as_bytes().to_vec(), true)],
+            vec![],
+        );
+        let jar_dir = dir("JAR", 30, vec![], vec![sub]);
+        let bdmv = dir("BDMV", 20, vec![], vec![jar_dir, playlist_dir()]);
+        let root = dir("", 10, vec![], vec![bdmv]);
+        let (mut disc, udf) = mount(&root);
         apply(&mut disc, &udf, &mut Vec::new()).and_then(|h| h.playlist_id)
     };
     let paramount = r#"<playlist name="Feature" id="00800" duration="7000"/>"#;

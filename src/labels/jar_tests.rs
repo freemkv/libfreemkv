@@ -365,7 +365,7 @@ impl SectorSource for Counting<'_> {
 // entry data is never read.
 #[test]
 fn framework_detect_reads_only_the_central_directory() {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    use crate::udf::fixture::{dir, file_with, mount};
     use std::io::Write as _;
     let mut buf = Vec::new();
     {
@@ -384,13 +384,6 @@ fn framework_detect_reads_only_the_central_directory() {
         }
         w.finish().expect("finish");
     }
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let jar_dir = dir(
         "JAR",
         30,
@@ -398,10 +391,7 @@ fn framework_detect_reads_only_the_central_directory() {
         vec![],
     );
     let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (mut disc, udf) = mount(&root);
     let detects: [fn(&mut dyn SectorSource, &UdfFs) -> bool; 3] = [
         super::super::deluxe::detect,
         super::super::dbp::detect,
@@ -421,7 +411,7 @@ fn framework_detect_reads_only_the_central_directory() {
 // A jar with bytes prepended still detects in place: the EOCD gives the archive offset.
 #[test]
 fn framework_detect_reads_only_the_central_directory_of_a_jar_with_prepended_bytes() {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    use crate::udf::fixture::{dir, file_with, mount};
     use std::io::Write as _;
     let mut zipped = Vec::new();
     {
@@ -436,13 +426,6 @@ fn framework_detect_reads_only_the_central_directory_of_a_jar_with_prepended_byt
     }
     let mut buf = vec![0xA5u8; 1000];
     buf.extend_from_slice(&zipped);
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let jar_dir = dir(
         "JAR",
         30,
@@ -450,10 +433,7 @@ fn framework_detect_reads_only_the_central_directory_of_a_jar_with_prepended_byt
         vec![],
     );
     let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (mut disc, udf) = mount(&root);
     let mut counting = Counting(&mut disc, 0);
     assert!(super::super::dbp::detect(&mut counting, &udf));
     assert!(
@@ -467,7 +447,7 @@ fn framework_detect_reads_only_the_central_directory_of_a_jar_with_prepended_byt
 // the file's ZIP64 sizes) but the zip reader opens still detects, as via `for_each_jar`.
 #[test]
 fn framework_detect_falls_back_when_in_place_open_fails() {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    use crate::udf::fixture::{dir, file_with, mount};
     use std::io::Write as _;
     let mut buf = Vec::new();
     {
@@ -501,13 +481,6 @@ fn framework_detect_falls_back_when_in_place_open_fails() {
     buf[eocd + 12..eocd + 20].fill(0xFF);
     buf.splice(eocd..eocd, z64);
     assert!(ZipArchive::new(Cursor::new(buf.clone())).is_ok());
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let jar_dir = dir(
         "JAR",
         30,
@@ -515,10 +488,7 @@ fn framework_detect_falls_back_when_in_place_open_fails() {
         vec![],
     );
     let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (mut disc, udf) = mount(&root);
     assert!(super::super::dbp::detect(&mut disc, &udf));
 }
 
@@ -551,7 +521,7 @@ fn try_each_class_bounds_total_inflation() {
 // whole-jar visit and a detect read nothing more; outside the cache each visit reads.
 #[test]
 fn jar_cache_reads_each_jar_once_per_scan() {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    use crate::udf::fixture::{MemDisc, dir, file_with, mount};
     use std::io::Write as _;
     let mut buf = Vec::new();
     {
@@ -564,13 +534,6 @@ fn jar_cache_reads_each_jar_once_per_scan() {
         w.write_all(MINIMAL_CLASS).expect("write");
         w.finish().expect("finish");
     }
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let jar_dir = dir(
         "JAR",
         30,
@@ -578,10 +541,7 @@ fn jar_cache_reads_each_jar_once_per_scan() {
         vec![],
     );
     let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (mut disc, udf) = mount(&root);
     let visit = |disc: &mut MemDisc| {
         let mut counting = Counting(disc, 0);
         let names = for_each_jar(&mut counting, &udf, |_, j| {
@@ -871,15 +831,8 @@ fn an_entry_that_inflates_to_nothing_is_still_charged() {
 
 #[test]
 fn a_jar_past_the_cache_cap_is_read_each_time() {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    use crate::udf::fixture::{MemDisc, dir, file_with, mount};
     let jar = build_stored_zip("com/dbp/B.class", MINIMAL_CLASS, MINIMAL_CLASS.len() as u32);
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let jar_dir = dir(
         "JAR",
         30,
@@ -887,10 +840,7 @@ fn a_jar_past_the_cache_cap_is_read_each_time() {
         vec![],
     );
     let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (mut disc, udf) = mount(&root);
     let visit = |disc: &mut MemDisc| {
         let mut counting = Counting(disc, 0);
         let names = for_each_jar(&mut counting, &udf, |_, j| {
@@ -911,14 +861,7 @@ fn a_jar_past_the_cache_cap_is_read_each_time() {
 
 // A disc holding `jar` as `/BDMV/JAR/00000.jar`.
 fn disc_with_jar(jar: Vec<u8>) -> (crate::udf::fixture::MemDisc, UdfFs) {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
+    use crate::udf::fixture::{dir, file_with, mount};
     let jar_dir = dir(
         "JAR",
         30,
@@ -926,11 +869,7 @@ fn disc_with_jar(jar: Vec<u8>) -> (crate::udf::fixture::MemDisc, UdfFs) {
         vec![],
     );
     let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
-    (disc, udf)
+    mount(&root)
 }
 
 // A stored zip of `entries`.
@@ -1225,14 +1164,7 @@ fn a_jar_that_does_not_open_is_tried_once_per_scan() {
 // Eight jars that each cost the whole per-open cap: the scan stops opening them.
 #[test]
 fn opening_jars_is_bounded_per_scan() {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
+    use crate::udf::fixture::{dir, file_with, mount};
     let jar = jar_of_failing_records(2500, 800);
     let files = (0..8u32)
         .map(|n| {
@@ -1242,10 +1174,7 @@ fn opening_jars_is_bounded_per_scan() {
         .collect();
     let jar_dir = dir("JAR", 30, files, vec![]);
     let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (mut disc, udf) = mount(&root);
     let (hit, events) = crate::testlog::capture(|| {
         with_jar_cache(|| any_jar_has_prefix(&mut disc, &udf, DBP_PREFIX))
     });

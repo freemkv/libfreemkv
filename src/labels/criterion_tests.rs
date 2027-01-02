@@ -131,7 +131,7 @@ fn map_fully_drives_numbers_when_complete() {
 
 // Lay /BDMV/JAR/00000/<files> onto an in-memory disc and open its filesystem.
 fn jar_disc(files: &[(&str, &str)]) -> (crate::udf::fixture::MemDisc, UdfFs) {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    use crate::udf::fixture::{dir_at, file_with, mount};
     let specs = files
         .iter()
         .enumerate()
@@ -140,22 +140,12 @@ fn jar_disc(files: &[(&str, &str)]) -> (crate::udf::fixture::MemDisc, UdfFs) {
             file_with(name, 100 + n, 2000 + n * 4, body.as_bytes().to_vec(), true)
         })
         .collect();
-    let dir = |name: &str, icb, data, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: data,
-        files,
-        subdirs,
-    };
+    let dir = |name: &str, icb, data, files, subdirs| dir_at(name, icb, data, files, subdirs);
     let sub = dir("00000", 54, 55, specs, vec![]);
     let jar = dir("JAR", 52, 53, vec![], vec![sub]);
     let bdmv = dir("BDMV", 12, 13, vec![], vec![jar]);
     let root = dir("", 10, 11, vec![], vec![bdmv]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
-    (disc, udf)
+    mount(&root)
 }
 
 // Dropping the playbackconfig read (or passing an empty map) would number the

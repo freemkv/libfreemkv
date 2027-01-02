@@ -10,8 +10,6 @@ use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 #[cfg(test)]
-use std::collections::HashSet;
-
 mod buffered;
 mod directory;
 mod extents;
@@ -21,19 +19,15 @@ mod names;
 mod ranges;
 mod rename;
 #[cfg(test)]
-use buffered::MAX_PREFETCH_SECTORS;
 pub(crate) use buffered::{BufferedSectorReader, MAX_FAILED_REPEATS};
 pub(crate) use directory::{MAX_DIR_DEPTH, MAX_TOTAL_DIR_ENTRIES, MAX_TOTAL_DIR_SECTORS};
 #[cfg(test)]
-use directory::{read_directory, walk_directory};
 pub(crate) use extents::AbsExtent;
 #[cfg(test)]
-use extents::IcbExtent;
 use extents::MetaMap;
 pub(crate) use mount::ANCHOR_LBA;
-use mount::{MetadataMirror, decode_metadata_file_extents, mount, open_volume};
+use mount::{MetadataMirror, mount, open_volume};
 #[cfg(test)]
-use mount::{metadata_file_location, metadata_partition_map};
 pub(crate) use names::{parse_dstring, parse_udf_name};
 pub(crate) use ranges::merge_ranges;
 pub(crate) use rename::{NamePlan, NameRule, SectorBytePatch, tag_checksum};

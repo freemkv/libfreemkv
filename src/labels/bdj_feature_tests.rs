@@ -1,5 +1,5 @@
 use super::*;
-use crate::udf::fixture::{DirSpec, FileSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+use crate::udf::fixture::{FileSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
 use std::io::{Cursor, Write as _};
 
 // ── scan_locator_ids ────────────────────────────────────────────────────
@@ -264,54 +264,18 @@ fn build_disc_with(
             .collect::<Vec<FileSpec>>()
     };
 
-    let playlist_dir = DirSpec {
-        name: "PLAYLIST".to_string(),
-        icb_lba: 50,
-        dir_data_lba: 51,
-        files: mk(playlists, &mut next),
-        subdirs: vec![],
-    };
+    let playlist_dir = dir("PLAYLIST", 50, mk(playlists, &mut next), vec![]);
     let mut folders = Vec::new();
     if !loose.is_empty() {
-        folders.push(DirSpec {
-            name: "00000".to_string(),
-            icb_lba: 56,
-            dir_data_lba: 57,
-            files: mk(loose, &mut next),
-            subdirs: vec![],
-        });
+        folders.push(dir("00000", 56, mk(loose, &mut next), vec![]));
     }
-    let jar_dir = DirSpec {
-        name: "JAR".to_string(),
-        icb_lba: 52,
-        dir_data_lba: 53,
-        files: mk(jars, &mut next),
-        subdirs: folders,
-    };
+    let jar_dir = dir("JAR", 52, mk(jars, &mut next), folders);
     let mut subdirs = vec![playlist_dir, jar_dir];
     if !bdjos.is_empty() {
-        subdirs.push(DirSpec {
-            name: "BDJO".to_string(),
-            icb_lba: 54,
-            dir_data_lba: 55,
-            files: mk(bdjos, &mut next),
-            subdirs: vec![],
-        });
+        subdirs.push(dir("BDJO", 54, mk(bdjos, &mut next), vec![]));
     }
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 12,
-        dir_data_lba: 13,
-        files: vec![],
-        subdirs,
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![],
-        subdirs: vec![bdmv],
-    };
+    let bdmv = dir("BDMV", 12, vec![], subdirs);
+    let root = dir("", 10, vec![], vec![bdmv]);
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);

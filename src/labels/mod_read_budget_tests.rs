@@ -1,7 +1,7 @@
 use super::*;
 use crate::udf::fixture::{
-    DirSpec, FaultyDisc, FileSpec, MemDisc, PART_START, bad_sector, build_file_icb,
-    build_udf_skeleton, file, file_with, lay_dir,
+    FaultyDisc, FileSpec, MemDisc, PART_START, bad_sector, build_file_icb, dir, dir_at, file,
+    file_with, mount, volume,
 };
 
 const DATA: u32 = 10_000;
@@ -9,13 +9,7 @@ const DATA: u32 = 10_000;
 pub(super) const MAX_SECTORS: usize = 512 * 512;
 
 fn disc_of(folder: &str, files: Vec<FileSpec>) -> (FaultyDisc<MemDisc>, UdfFs) {
-    let dir = |name: &str, icb, data, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: data,
-        files,
-        subdirs,
-    };
+    let dir = |name: &str, icb, data, files, subdirs| dir_at(name, icb, data, files, subdirs);
     let (parent, leaf) = folder.rsplit_once('/').unwrap_or(("", folder));
     let mut node = dir(leaf, 30, 5000, files, vec![]);
     if !parent.is_empty() {
@@ -23,10 +17,7 @@ fn disc_of(folder: &str, files: Vec<FileSpec>) -> (FaultyDisc<MemDisc>, UdfFs) {
     }
     let bdmv = dir("BDMV", 12, 13, vec![], vec![node]);
     let root = dir("", 10, 11, vec![], vec![bdmv]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (disc, udf) = mount(&root);
     (FaultyDisc::new(disc, &[], bad_sector, 0), udf)
 }
 
@@ -125,13 +116,6 @@ fn a_file_of_absurd_size_does_not_end_the_pass() {
 // Twelve folders under `/BDMV/JAR` name one manifest that states 64 MiB and holds a sector less.
 #[test]
 fn a_menu_manifest_that_never_reads_costs_a_bounded_amount() {
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let copies = (0..12u32)
         .map(|n| {
             let manifest = file("playlists.xml", 40, DATA, 64 << 20, true);
@@ -140,9 +124,7 @@ fn a_menu_manifest_that_never_reads_costs_a_bounded_amount() {
         .collect();
     let bdmv = dir("BDMV", 12, vec![], vec![dir("JAR", 30, vec![], copies)]);
     let root = dir("", 10, vec![], vec![bdmv]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+    let mut disc = volume(&root);
     let mut icb = build_file_icb(64 << 20, DATA, true);
     icb[216..220].copy_from_slice(&((64u32 << 20) - 2048).to_le_bytes());
     disc.put_bytes(PART_START + 40, &icb);

@@ -1682,7 +1682,7 @@ fn the_short_tail_of_a_slipped_file_is_not_blanked() {
 
 #[test]
 fn packs_of_a_hidden_vob_no_key_opens_are_blanked_and_counted() {
-    use crate::udf::fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    use crate::udf::fixture::{PART_START, dir_at, file, volume};
     let files = (1..=45)
         .map(|n| {
             file(
@@ -1694,18 +1694,7 @@ fn packs_of_a_hidden_vob_no_key_opens_are_blanked_and_counted() {
             )
         })
         .collect();
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 20,
-            files,
-            subdirs: vec![],
-        },
-    );
+    let mut disc = volume(&dir_at("", 10, 20, files, vec![]));
     // The list's second sector is lost: the VOBs it names get no group.
     disc.put_bytes(PART_START + 21, &[0; 2048]);
     let at = PART_START + 50_000;
@@ -2207,7 +2196,7 @@ fn unjudged_packs_alone_pass_and_are_reported_once() {
 
 #[test]
 fn a_plain_pack_with_stray_bits_in_a_hidden_vob_is_kept() {
-    use crate::udf::fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    use crate::udf::fixture::{PART_START, dir_at, file, volume};
     let files = (1..=45)
         .map(|n| {
             file(
@@ -2219,18 +2208,7 @@ fn a_plain_pack_with_stray_bits_in_a_hidden_vob_is_kept() {
             )
         })
         .collect();
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 20,
-            files,
-            subdirs: vec![],
-        },
-    );
+    let mut disc = volume(&dir_at("", 10, 20, files, vec![]));
     // The list's second sector is lost: the VOBs it names get no group.
     disc.put_bytes(PART_START + 21, &[0; 2048]);
     let at = PART_START + 50_000;

@@ -11,6 +11,7 @@ use crate::sector::DecryptingSectorSource;
 use crate::sector::read_stage::{
     MAX_FAILED_UNIT_READS, READ_RETRIES, read_batch, read_batch_narrowed, whole_unit_batch,
 };
+use crate::udf::fixture::{dir, dir_at};
 use std::collections::HashMap;
 
 // ── Self-contained in-memory UDF fixture toolkit ──────────────────
@@ -394,60 +395,53 @@ fn bdmv_extract_preserves_protection_metadata() {
     let clpi = b"CLPI-CLIPINF".to_vec();
     let aacs_inf = b"AACS-KEY-FILE".to_vec();
 
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![
-            DirSpec {
-                name: "BDMV".to_string(),
-                icb_lba: 20,
-                dir_data_lba: 21,
-                files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![
+            dir(
+                "BDMV",
+                20,
+                vec![
                     file("index.bdmv", 30, 31, index.clone(), false),
                     file("MovieObject.bdmv", 32, 33, movieobj.clone(), false),
                 ],
-                subdirs: vec![
-                    DirSpec {
-                        name: "STREAM".to_string(),
-                        icb_lba: 40,
-                        dir_data_lba: 41,
-                        files: vec![file("00001.m2ts", 42, 5000, m2ts.clone(), true)],
-                        subdirs: vec![],
-                    },
-                    DirSpec {
-                        name: "PLAYLIST".to_string(),
-                        icb_lba: 44,
-                        dir_data_lba: 45,
-                        files: vec![file("00000.mpls", 46, 47, mpls.clone(), false)],
-                        subdirs: vec![],
-                    },
-                    DirSpec {
-                        name: "CLIPINF".to_string(),
-                        icb_lba: 48,
-                        dir_data_lba: 49,
-                        files: vec![file("00001.clpi", 50, 51, clpi.clone(), false)],
-                        subdirs: vec![],
-                    },
+                vec![
+                    dir(
+                        "STREAM",
+                        40,
+                        vec![file("00001.m2ts", 42, 5000, m2ts.clone(), true)],
+                        vec![],
+                    ),
+                    dir(
+                        "PLAYLIST",
+                        44,
+                        vec![file("00000.mpls", 46, 47, mpls.clone(), false)],
+                        vec![],
+                    ),
+                    dir(
+                        "CLIPINF",
+                        48,
+                        vec![file("00001.clpi", 50, 51, clpi.clone(), false)],
+                        vec![],
+                    ),
                 ],
-            },
-            DirSpec {
-                name: "CERTIFICATE".to_string(),
-                icb_lba: 70,
-                dir_data_lba: 71,
-                files: vec![file("id.bdmv", 72, 73, b"BDJ-DISC-ID".to_vec(), false)],
-                subdirs: vec![],
-            },
-            DirSpec {
-                name: "AACS".to_string(),
-                icb_lba: 60,
-                dir_data_lba: 61,
-                files: vec![file("Unit_Key_RO.inf", 62, 63, aacs_inf.clone(), false)],
-                subdirs: vec![],
-            },
+            ),
+            dir(
+                "CERTIFICATE",
+                70,
+                vec![file("id.bdmv", 72, 73, b"BDJ-DISC-ID".to_vec(), false)],
+                vec![],
+            ),
+            dir(
+                "AACS",
+                60,
+                vec![file("Unit_Key_RO.inf", 62, 63, aacs_inf.clone(), false)],
+                vec![],
+            ),
         ],
-    };
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("bdmv");
     let res = clear_disc()
@@ -486,31 +480,28 @@ fn bdmv_extract_preserves_protection_metadata() {
 #[test]
 fn hddvd_extract_preserves_the_aacs_dir() {
     let evo = vec![0x5Au8; 3 * 2048];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![
-            DirSpec {
-                name: "HVDVD_TS".to_string(),
-                icb_lba: 20,
-                dir_data_lba: 21,
-                files: vec![file("MAIN.EVO", 30, 5000, evo.clone(), false)],
-                subdirs: vec![],
-            },
-            DirSpec {
-                name: "AAC!".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![
+            dir(
+                "HVDVD_TS",
+                20,
+                vec![file("MAIN.EVO", 30, 5000, evo.clone(), false)],
+                vec![],
+            ),
+            dir(
+                "AAC!",
+                22,
+                vec![
                     file("MKBROM.AACS", 32, 33, vec![1; 64], false),
                     file("VTKF000.AACS", 34, 35, vec![2; 64], false),
                 ],
-                subdirs: vec![],
-            },
+                vec![],
+            ),
         ],
-    };
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("hddvd");
     let mut d = clear_disc();
@@ -535,23 +526,21 @@ fn video_ts_extracts_vobs_and_ifo() {
     let ifo = b"VIDEO_TS.IFO".to_vec();
     let vob = vec![0x5Au8; 2 * 2048];
     let bup = b"VIDEO_TS.BUP".to_vec();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            20,
+            vec![
                 file("VIDEO_TS.IFO", 30, 31, ifo.clone(), false),
                 file("VTS_01_1.VOB", 32, 5000, vob.clone(), false),
                 file("VIDEO_TS.BUP", 34, 35, bup.clone(), false),
             ],
-            subdirs: vec![],
-        }],
-    };
+            vec![],
+        )],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("videots");
     let mut d = clear_disc();
@@ -596,19 +585,17 @@ fn css_title_vob_is_descrambled() {
     let mut scrambled = plain.clone();
     lfsr::scramble_sector(&title_key, &mut scrambled);
 
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![file("VTS_01_1.VOB", 30, 5000, scrambled, false)],
-            subdirs: vec![],
-        }],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            20,
+            vec![file("VTS_01_1.VOB", 30, 5000, scrambled, false)],
+            vec![],
+        )],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("css");
     // A CSS disc with a (provenance-unknown) cracked key; the producer
@@ -656,19 +643,17 @@ fn a_live_dvd_with_no_scanned_css_key_still_descrambles() {
     plain[0x54..0x59].copy_from_slice(&seed);
     let mut scrambled = plain.clone();
     lfsr::scramble_sector(&title_key, &mut scrambled);
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![file("VTS_01_1.VOB", 30, 5000, scrambled, false)],
-            subdirs: vec![],
-        }],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            20,
+            vec![file("VTS_01_1.VOB", 30, 5000, scrambled, false)],
+            vec![],
+        )],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("css_live");
     let mut d = clear_disc();
@@ -693,25 +678,22 @@ fn a_live_dvd_with_no_scanned_css_key_still_descrambles() {
 #[test]
 fn bad_sector_holes_file_and_accounts_loss() {
     let good = vec![0x77u8; 4 * 2048];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: vec![file("00001.m2ts", 24, 5000, good.clone(), true)],
-                subdirs: vec![],
-            }],
-        }],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "BDMV",
+            20,
+            vec![],
+            vec![dir(
+                "STREAM",
+                22,
+                vec![file("00001.m2ts", 24, 5000, good.clone(), true)],
+                vec![],
+            )],
+        )],
+    );
     let mut disc = build_disc(root);
     // Mark the whole 4-sector extent bad so a batch read fails. Abs LBAs
     // are PART_START + data_lba (5000) .. +3.
@@ -746,25 +728,22 @@ fn bad_sector_holes_file_and_accounts_loss() {
 #[test]
 fn undecryptable_unit_holes_file_and_accounts_loss() {
     let good = vec![0x55u8; 4 * 2048];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: vec![file("00001.m2ts", 24, 5000, good.clone(), true)],
-                subdirs: vec![],
-            }],
-        }],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "BDMV",
+            20,
+            vec![],
+            vec![dir(
+                "STREAM",
+                22,
+                vec![file("00001.m2ts", 24, 5000, good.clone(), true)],
+                vec![],
+            )],
+        )],
+    );
     let mut disc = build_disc(root);
     // The whole extent fails to decrypt (no/wrong key) rather than to read.
     for i in 0..4u32 {
@@ -847,16 +826,15 @@ fn sanitize_replaces_every_reserved_character() {
 fn name_collision_is_error() {
     // Two files in the same dir whose names both reduce to "movie" after
     // the trailing-dot/space strip ("movie" and "movie.").
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![
             file("movie", 30, 31, b"a".to_vec(), false),
             file("movie.", 32, 33, b"b".to_vec(), false),
         ],
-        subdirs: vec![],
-    };
+        vec![],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("collision");
     let err = clear_disc()
@@ -875,16 +853,15 @@ fn name_collision_is_error() {
 // must abort on the former and not the latter — outcome tracks the real volume.
 #[test]
 fn names_differing_only_by_case_collide_only_on_a_case_insensitive_host() {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![
             file("Movie", 30, 31, b"a".to_vec(), false),
             file("movie", 32, 33, b"b".to_vec(), false),
         ],
-        subdirs: vec![],
-    };
+        vec![],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("case_collision");
     // Create the dir before probing so the probe reflects the REAL volume:
@@ -915,16 +892,15 @@ fn names_differing_only_by_case_collide_only_on_a_case_insensitive_host() {
 // FINAL path (disc carries both `X` and `X.partial`).
 #[test]
 fn a_files_partial_path_colliding_with_another_files_final_name_is_an_error() {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![
             file("X", 30, 31, b"aaaa".to_vec(), false),
             file("X.partial", 32, 33, b"bbbb".to_vec(), false),
         ],
-        subdirs: vec![],
-    };
+        vec![],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("partial_collision");
     let err = clear_disc()
@@ -944,13 +920,12 @@ fn a_files_partial_path_colliding_with_another_files_final_name_is_an_error() {
 /// A non-empty target dir is refused without `--force`, and accepted with.
 #[test]
 fn non_empty_target_requires_force() {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![file("a.bin", 30, 31, b"hello".to_vec(), false)],
-        subdirs: vec![],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![file("a.bin", 30, 31, b"hello".to_vec(), false)],
+        vec![],
+    );
     let out = TmpDir::new("nonempty");
     std::fs::create_dir_all(out.path()).unwrap();
     std::fs::write(out.path().join("preexisting.txt"), b"x").unwrap();
@@ -967,13 +942,12 @@ fn non_empty_target_requires_force() {
     assert!(matches!(err, Error::DirNotEmpty));
 
     // With --force it proceeds.
-    let mut disc2 = build_disc(DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![file("a.bin", 30, 31, b"hello".to_vec(), false)],
-        subdirs: vec![],
-    });
+    let mut disc2 = build_disc(dir(
+        "",
+        10,
+        vec![file("a.bin", 30, 31, b"hello".to_vec(), false)],
+        vec![],
+    ));
     let opts = ExtractOptions {
         force: true,
         ..Default::default()
@@ -1201,13 +1175,12 @@ fn inline_file_extracts() {
 // actual free space on whatever machine runs the test.
 #[test]
 fn insufficient_space_errors_on_absurdly_large_required() {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![file("huge.bin", 30, 31, Vec::new(), false)],
-        subdirs: vec![],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![file("huge.bin", 30, 31, Vec::new(), false)],
+        vec![],
+    );
     let mut disc = build_disc(root);
     // Overwrite the declared size (info_length) with an absurd value; the
     // extent length stays 0 so no real content is ever read (the space
@@ -1270,22 +1243,20 @@ fn css_two_vts_groups_do_not_cross_contaminate_keys() {
     let (file_1, expect_1) = front(&key_1, 1, scrambled_1, &plain_1);
     let (file_2, expect_2) = front(&key_2, 2, scrambled_2, &plain_2);
 
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            20,
+            vec![
                 file("VTS_01_1.VOB", 30, 5000, file_1, false),
                 file("VTS_02_1.VOB", 32, 6000, file_2, false),
             ],
-            subdirs: vec![],
-        }],
-    };
+            vec![],
+        )],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("css_two_vts");
     let mut d = clear_disc();
@@ -1369,22 +1340,20 @@ fn a_scrambled_vts_that_cannot_be_cracked_fails_instead_of_borrowing_a_key() {
     // Ciphertext with no periodic run before 0x80, so no key can be recovered.
     let uncrackable = crate::css::checkable_sectors(&[0x13, 0x9D, 0x51, 0x6A, 0x2C], 4, 1).0;
 
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            20,
+            vec![
                 file("VTS_01_1.VOB", 30, 5000, scrambled_1, false),
                 file("VTS_02_1.VOB", 32, 6000, uncrackable, false),
             ],
-            subdirs: vec![],
-        }],
-    };
+            vec![],
+        )],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("css_uncrackable_vts");
     let mut d = clear_disc();
@@ -1653,25 +1622,22 @@ fn stop_on_first_pass() -> crate::ctx::Ctx {
 #[test]
 fn stop_from_the_progress_events_halts_run_mid_file() {
     let good = vec![0x66u8; 4 * 2048];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: vec![file("00001.m2ts", 24, 5000, good, true)],
-                subdirs: vec![],
-            }],
-        }],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "BDMV",
+            20,
+            vec![],
+            vec![dir(
+                "STREAM",
+                22,
+                vec![file("00001.m2ts", 24, 5000, good, true)],
+                vec![],
+            )],
+        )],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("progress_stop");
     let res = clear_disc()
@@ -1706,28 +1672,25 @@ impl SectorSource for UnmappedAt {
 }
 
 fn two_clip_disc_with_first_unmapped() -> UnmappedAt {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "BDMV",
+            20,
+            vec![],
+            vec![dir(
+                "STREAM",
+                22,
+                vec![
                     file("00001.m2ts", 24, 5000, vec![0x11; 3 * 2048], true),
                     file("00002.m2ts", 25, 6000, vec![0x22; 3 * 2048], true),
                 ],
-                subdirs: vec![],
-            }],
-        }],
-    };
+                vec![],
+            )],
+        )],
+    );
     let lost = crate::sector::bus_removal::UnmappedStreamFile::new(
         "/BDMV/STREAM/00001.m2ts".into(),
         24,
@@ -1868,28 +1831,25 @@ fn a_hole_reaches_the_loss_stats_and_the_progress_split() {
             }
         },
     ));
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "BDMV",
+            20,
+            vec![],
+            vec![dir(
+                "STREAM",
+                22,
+                vec![
                     file("00001.m2ts", 24, 5000, vec![0x11; 3 * 2048], true),
                     file("00002.m2ts", 25, 6000, vec![0x22; 6 * 2048], true),
                 ],
-                subdirs: vec![],
-            }],
-        }],
-    };
+                vec![],
+            )],
+        )],
+    );
     let mut disc = build_disc(root);
     for i in 0..3u32 {
         disc.bad.insert(PART_START + 5000 + i); // the first clip's whole extent
@@ -1913,25 +1873,22 @@ fn a_blanked_aacs_unit_is_counted_unreadable() {
     let mut damaged = vec![0x55u8; crate::aacs::content::ALIGNED_UNIT_LEN];
     damaged[0] |= 0xC0; // flagged encrypted, but no key opens it
     content.extend_from_slice(&damaged);
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: vec![file("00001.m2ts", 24, DATA, content, true)],
-                subdirs: vec![],
-            }],
-        }],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "BDMV",
+            20,
+            vec![],
+            vec![dir(
+                "STREAM",
+                22,
+                vec![file("00001.m2ts", 24, DATA, content, true)],
+                vec![],
+            )],
+        )],
+    );
     let mut disc = build_disc(root);
     let d = aacs_disc();
     let a = PART_START + DATA;
@@ -2128,16 +2085,15 @@ fn case_probe_matches_independent_oracle() {
 // The case fold itself, pinned for BOTH volume kinds regardless of the host.
 #[test]
 fn plan_tree_folds_case_only_when_told_the_volume_is_insensitive() {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![
             file("Movie", 30, 31, b"a".to_vec(), false),
             file("movie", 32, 33, b"b".to_vec(), false),
         ],
-        subdirs: vec![],
-    };
+        vec![],
+    );
     let mut disc = build_disc(root);
     let fs = udf::read_filesystem(&mut disc).unwrap();
     let plan = |disc: &mut MemDisc, ci: bool| {
@@ -2191,16 +2147,15 @@ fn case_probe_retries_a_failed_marker_removal() {
 #[test]
 fn drive_halt_mid_read_halts_run_instead_of_finalizing_a_hole() {
     let good = vec![0x5Au8; 4 * 2048];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![
             file("a.m2ts", 24, 5000, good.clone(), false),
             file("b.m2ts", 26, 6000, good, false),
         ],
-        subdirs: vec![],
-    };
+        vec![],
+    );
     let mut disc = build_disc(root);
     for i in 0..4u32 {
         disc.halted.insert(PART_START + 5000 + i);
@@ -2353,19 +2308,17 @@ fn halt_during_vts_crack_halts_the_run() {
     for (i, b) in sect.iter_mut().enumerate().skip(0x59) {
         *b = (i as u8).wrapping_mul(37).wrapping_add(11);
     }
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![file("VTS_01_1.VOB", 30, 5000, sect.repeat(70), false)],
-            subdirs: vec![],
-        }],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            20,
+            vec![file("VTS_01_1.VOB", 30, 5000, sect.repeat(70), false)],
+            vec![],
+        )],
+    );
     let halt = crate::halt::Halt::new();
     let mut src = CancelOnRead(build_disc(root), &halt, PART_START + 5000);
     let out = TmpDir::new("css_crack_halt");
@@ -2448,19 +2401,17 @@ fn drive_halt_during_vts_crack_is_a_halt_not_css_key_missing() {
     for (i, b) in sect.iter_mut().enumerate().skip(0x59) {
         *b = (i as u8).wrapping_mul(37).wrapping_add(11);
     }
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![file("VTS_01_1.VOB", 30, 5000, sect, false)],
-            subdirs: vec![],
-        }],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            20,
+            vec![file("VTS_01_1.VOB", 30, 5000, sect, false)],
+            vec![],
+        )],
+    );
     let mut src = HaltFrom(build_disc(root), PART_START + 5000);
     let out = TmpDir::new("css_crack_drive_halt");
     let mut d = clear_disc();
@@ -2789,16 +2740,15 @@ fn sanitize_substitutes_illegal_chars() {
 // Two entries with the SAME name in one directory must collide, not overwrite.
 #[test]
 fn duplicate_identical_names_collide() {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![
             file("movie", 30, 31, b"a".to_vec(), false),
             file("movie", 32, 33, b"b".to_vec(), false),
         ],
-        subdirs: vec![],
-    };
+        vec![],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("dup_names");
     let err = clear_disc()
@@ -3137,19 +3087,7 @@ fn a_damaged_fresh_folder_keeps_the_earlier_one() {
 
 // A live DVD whose one VOB set is `files` (name, data LBA, contents).
 fn live_dvd(files: Vec<FileSpec>) -> (MemDisc, Disc) {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
+    let root = dir("", 10, vec![], vec![dir("VIDEO_TS", 20, files, vec![])]);
     let mut d = clear_disc();
     d.format = crate::disc::DiscFormat::Dvd;
     d.content_format = crate::disc::ContentFormat::MpegPs;
@@ -3358,16 +3296,15 @@ fn planning_reads_a_file_entry_once() {
 // Six names on one File Entry of 200 extents: the planned tree holds at most 1024.
 #[test]
 fn a_tree_of_shared_fragmented_files_is_planned_within_a_bound() {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: ["A", "B", "C", "D", "E", "F"]
+    let root = dir(
+        "",
+        10,
+        ["A", "B", "C", "D", "E", "F"]
             .iter()
             .map(|n| file(n, 30, 31, b"a".to_vec(), false))
             .collect(),
-        subdirs: vec![],
-    };
+        vec![],
+    );
     let mut disc = build_disc(root);
     let mut icb = [0u8; 2048];
     icb[0..2].copy_from_slice(&266u16.to_le_bytes());
@@ -3600,26 +3537,19 @@ fn a_damaged_folder_makes_the_copy_incomplete() {
 
 #[test]
 fn a_folder_nested_too_deep_makes_the_copy_incomplete() {
-    let mut dir = DirSpec {
-        name: "d".to_string(),
-        icb_lba: 28,
-        dir_data_lba: 29,
-        files: vec![file("lost.bin", 60, 5000, vec![1; 2048], true)],
-        subdirs: vec![],
-    };
+    let mut dir = crate::udf::fixture::dir(
+        "d",
+        28,
+        vec![file("lost.bin", 60, 5000, vec![1; 2048], true)],
+        vec![],
+    );
     // Eight levels below the root are listed; this is the ninth.
     for level in (0..9u32).rev() {
         // The root's one child is BDMV.
         if level == 0 {
             dir.name = "BDMV".to_string();
         }
-        dir = DirSpec {
-            name: "d".to_string(),
-            icb_lba: 10 + level * 2,
-            dir_data_lba: 11 + level * 2,
-            files: Vec::new(),
-            subdirs: vec![dir],
-        };
+        dir = dir_at("d", 10 + level * 2, 11 + level * 2, vec![], vec![dir]);
     }
     let mut disc = build_disc(dir);
     let out = TmpDir::new("too_deep");
@@ -4046,13 +3976,7 @@ fn a_gone_image_disk_ends_an_extract_of_small_files() {
             file(&format!("f{i}"), 30 + i, 1000 + i * 1000, contents, false)
         })
         .collect();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files,
-        subdirs: vec![],
-    };
+    let root = dir("", 10, files, vec![]);
     let mut disc = GoneDisk(build_disc(root));
     let out = TmpDir::new("gone_disk");
     let got = clear_disc().extract_tree(
@@ -4130,28 +4054,25 @@ fn a_stream_file_the_key_scan_could_not_place_is_lost_not_copied_encrypted() {
         })
         .collect();
     let sealed = encrypt_aacs_unit(&[7; 16], 1);
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "BDMV",
+            20,
+            vec![],
+            vec![dir(
+                "STREAM",
+                22,
+                vec![
                     file("00001.m2ts", 24, 5003, sealed, true),
                     file("00002.m2ts", 25, 6000, clear.clone(), true),
                 ],
-                subdirs: vec![],
-            }],
-        }],
-    };
+                vec![],
+            )],
+        )],
+    );
     let mut disc = build_disc(root);
     disc.put(PART_START + 24, build_hole_then_data_icb(3, 5000, 5003));
     let mut d = clear_disc();
@@ -4172,25 +4093,22 @@ fn a_stream_file_the_key_scan_could_not_place_is_lost_not_copied_encrypted() {
 // The run's loss counters stop at the file's end, as the file result does.
 #[test]
 fn loss_past_a_files_end_is_in_no_total() {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: vec![file("00001.m2ts", 24, 5000, vec![1; 5000], true)],
-                subdirs: vec![],
-            }],
-        }],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "BDMV",
+            20,
+            vec![],
+            vec![dir(
+                "STREAM",
+                22,
+                vec![file("00001.m2ts", 24, 5000, vec![1; 5000], true)],
+                vec![],
+            )],
+        )],
+    );
     let mut disc = build_disc(root);
     for i in 0..3u32 {
         disc.bad.insert(PART_START + 5000 + i);
@@ -4239,13 +4157,12 @@ fn a_file_entry_blank_twice_loses_that_file_only() {
 // A file that really holds no data stays a complete, empty file.
 #[test]
 fn an_empty_file_is_copied_empty_and_complete() {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![file("empty.bin", 24, 5000, Vec::new(), false)],
-        subdirs: vec![],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![file("empty.bin", 24, 5000, Vec::new(), false)],
+        vec![],
+    );
     let mut disc = build_disc(root);
     let out = TmpDir::new("empty_file");
     let res = clear_disc()

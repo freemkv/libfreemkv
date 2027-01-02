@@ -290,13 +290,6 @@ fn same_pid_in_two_clips_is_compared_per_clip() {
     use crate::consts::coding_type as c;
     use crate::udf::fixture::*;
     let build_clpi = super::super::clpi_orphan_tests::build_clpi;
-    let dir = |name: &str, icb: u32, files| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs: vec![],
-    };
     let clipinf = dir(
         "CLIPINF",
         24,
@@ -316,30 +309,22 @@ fn same_pid_in_two_clips_is_compared_per_clip() {
                 false,
             ),
         ],
+        vec![],
     );
     let mpls = build_mpls(b"00001", 0x1100, c::TRUEHD, b"eng");
     let playlist = dir(
         "PLAYLIST",
         30,
         vec![file_with("00800.mpls", 32, 8200, mpls, false)],
+        vec![],
     );
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![clipinf, playlist],
-        }],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir("BDMV", 20, vec![], vec![clipinf, playlist])],
+    );
+    let (mut disc, udf) = mount(&root);
 
     let a = audit(&mut disc, &udf);
     assert_eq!(a.class_counts(), (0, 0, 1, 0), "{:?}", a.rows);
@@ -352,13 +337,6 @@ fn mpls_streams_are_keyed_by_the_first_play_item_clip_only() {
     use crate::consts::coding_type as c;
     use crate::udf::fixture::*;
     let build_clpi = super::super::clpi_orphan_tests::build_clpi;
-    let dir = |name: &str, icb: u32, files| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs: vec![],
-    };
     let clpi = || build_clpi(&[(0x1100, c::TRUEHD, "eng")]);
     let clipinf = dir(
         "CLIPINF",
@@ -367,30 +345,22 @@ fn mpls_streams_are_keyed_by_the_first_play_item_clip_only() {
             file_with("00001.clpi", 26, 8000, clpi(), false),
             file_with("00002.clpi", 27, 8100, clpi(), false),
         ],
+        vec![],
     );
     let mpls = build_mpls_items(&[b"00001", b"00002"], 0x1100, c::TRUEHD, b"eng");
     let playlist = dir(
         "PLAYLIST",
         30,
         vec![file_with("00800.mpls", 32, 8200, mpls, false)],
+        vec![],
     );
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![clipinf, playlist],
-        }],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir("BDMV", 20, vec![], vec![clipinf, playlist])],
+    );
+    let (mut disc, udf) = mount(&root);
     let a = audit(&mut disc, &udf);
     assert_eq!(a.class_counts(), (0, 0, 1, 0), "{:?}", a.rows);
     assert_eq!(a.rows[0].clip, "00001");
@@ -401,13 +371,6 @@ fn audit_orphan_tree(second: Vec<u8>) -> ClpiVsMplsAudit {
     use crate::consts::coding_type as c;
     use crate::udf::fixture::*;
     let build_clpi = super::super::clpi_orphan_tests::build_clpi;
-    let dir = |name: &str, icb: u32, files| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs: vec![],
-    };
     let one = build_clpi(&[(0x1100, c::TRUEHD, "eng"), (0x1200, c::PG, "eng")]);
     let two = build_clpi(&[(0x1100, c::AC3, "fra")]);
     let clipinf = dir(
@@ -417,6 +380,7 @@ fn audit_orphan_tree(second: Vec<u8>) -> ClpiVsMplsAudit {
             file_with("00001.clpi", 26, 8000, one, false),
             file_with("00002.clpi", 27, 8100, two, false),
         ],
+        vec![],
     );
     let a = build_mpls_stn(&[b"00001"], Some((0x1100, c::TRUEHD, b"eng")));
     let playlist = dir(
@@ -426,24 +390,15 @@ fn audit_orphan_tree(second: Vec<u8>) -> ClpiVsMplsAudit {
             file_with("00800.mpls", 32, 8200, a, false),
             file_with("00801.mpls", 33, 8300, second, false),
         ],
+        vec![],
     );
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![clipinf, playlist],
-        }],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir("BDMV", 20, vec![], vec![clipinf, playlist])],
+    );
+    let (mut disc, udf) = mount(&root);
     audit(&mut disc, &udf)
 }
 
@@ -463,40 +418,25 @@ fn covered_clip_orphan_is_clpi_only_and_streamless_stn_covers_nothing() {
 // Audit one clip `00001` (CLPI `clpi`) against one playlist (`mpls`).
 fn audit_one(clpi: Vec<u8>, mpls: Vec<u8>) -> ClpiVsMplsAudit {
     use crate::udf::fixture::*;
-    let dir = |name: &str, icb: u32, files| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs: vec![],
-    };
     let clipinf = dir(
         "CLIPINF",
         24,
         vec![file_with("00001.clpi", 26, 8000, clpi, false)],
+        vec![],
     );
     let playlist = dir(
         "PLAYLIST",
         30,
         vec![file_with("00800.mpls", 32, 8200, mpls, false)],
+        vec![],
     );
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![clipinf, playlist],
-        }],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir("BDMV", 20, vec![], vec![clipinf, playlist])],
+    );
+    let (mut disc, udf) = mount(&root);
     audit(&mut disc, &udf)
 }
 
@@ -536,13 +476,6 @@ fn a_unioned_stream_is_audited_against_the_clip_that_carries_it() {
     use super::super::clpi_orphan_tests::{build_clpi, build_mpls_items};
     use crate::consts::coding_type as c;
     use crate::udf::fixture::*;
-    let dir = |name: &str, icb: u32, files| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs: vec![],
-    };
     let bumper = build_clpi(&[(0x1100, c::AC3, "eng"), (0x1105, c::AC3, "fra")]);
     let feature = build_clpi(&[(0x1100, c::TRUEHD, "eng")]);
     let clipinf = dir(
@@ -552,6 +485,7 @@ fn a_unioned_stream_is_audited_against_the_clip_that_carries_it() {
             file_with("00001.clpi", 26, 8000, bumper, false),
             file_with("00002.clpi", 27, 8100, feature, false),
         ],
+        vec![],
     );
     let mpls = build_mpls_items(&[
         (
@@ -565,24 +499,15 @@ fn a_unioned_stream_is_audited_against_the_clip_that_carries_it() {
         "PLAYLIST",
         30,
         vec![file_with("00800.mpls", 32, 8200, mpls, false)],
+        vec![],
     );
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![clipinf, playlist],
-        }],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir("BDMV", 20, vec![], vec![clipinf, playlist])],
+    );
+    let (mut disc, udf) = mount(&root);
     let a = audit(&mut disc, &udf);
     let rows: Vec<_> = a
         .rows
@@ -632,13 +557,7 @@ fn audit_disc(
     playlists: &[(&str, Vec<u8>)],
 ) -> (crate::udf::fixture::MemDisc, UdfFs) {
     use crate::udf::fixture::*;
-    let dir = |name: &str, icb: u32, files| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs: vec![],
-    };
+    let dir = |name: &str, icb: u32, files| fixture::dir(name, icb, files, vec![]);
     let files = |of: &[(&str, Vec<u8>)], icb: u32, data: u32| {
         (0u32..)
             .zip(of)
@@ -647,19 +566,12 @@ fn audit_disc(
     };
     let clipinf = dir("CLIPINF", 24, files(clips, 26, 8000));
     let playlist = dir("PLAYLIST", 30, files(playlists, 32, 8500));
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![clipinf, playlist],
-        }],
-    };
+    let root = fixture::dir(
+        "",
+        10,
+        vec![],
+        vec![fixture::dir("BDMV", 20, vec![], vec![clipinf, playlist])],
+    );
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);

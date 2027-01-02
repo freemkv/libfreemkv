@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_util::parts;
 use crate::test_util::parts::{audio_stream, extent, subtitle_stream, video_stream};
+use crate::udf::fixture::{dir, mount};
 
 fn mp2_track(pid: u16, label: &str) -> AudioStream {
     AudioStream {
@@ -147,25 +148,21 @@ fn scan_image_scrambled_css_dvd_is_cracked_and_marked_encrypted() {
     // vob_start = 1000, single cell sector [10, 10] -> 1-sector extent.
     let vts = dvd_vts_bytes(1000, 10, 10);
 
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".into(),
-            icb_lba: 50,
-            dir_data_lba: 51,
-            files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            50,
+            vec![
                 file_with("VIDEO_TS.IFO", 60, 5000, vmg, true),
                 file_with("VTS_01_0.IFO", 62, 6000, vts, true),
             ],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+            vec![],
+        )],
+    );
+    let mut disc = volume(&root);
     // IFO absolute LBA = PART_START(2000) + data_lba(6000) = 8000; extent
     // absolute LBA = 8000 + vob_start(1000) + first_sector(10) = 9010.
     disc.put_bytes(9010, &crackable);
@@ -188,25 +185,21 @@ fn scan_image_scrambled_css_dvd_is_cracked_and_marked_encrypted() {
 // are stray bits.
 fn dvd_image_with(sector: &[u8]) -> crate::udf::fixture::MemDisc {
     use crate::udf::fixture::*;
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".into(),
-            icb_lba: 50,
-            dir_data_lba: 51,
-            files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            50,
+            vec![
                 file_with("VIDEO_TS.IFO", 60, 5000, dvd_vmg_bytes(), true),
                 file_with("VTS_01_0.IFO", 62, 6000, dvd_vts_bytes(1000, 10, 13), true),
             ],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+            vec![],
+        )],
+    );
+    let mut disc = volume(&root);
     disc.put_bytes(9010, &sector.repeat(4));
     disc
 }
@@ -334,26 +327,21 @@ impl SectorSource for StopInVob<'_> {
 // A DVD-Video tree holding a VMG and `vts`; the VOB begins at LBA 9000.
 fn css_dvd_disc(vts: Vec<u8>) -> crate::udf::fixture::MemDisc {
     use crate::udf::fixture::*;
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".into(),
-            icb_lba: 50,
-            dir_data_lba: 51,
-            files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            50,
+            vec![
                 file_with("VIDEO_TS.IFO", 60, 5000, dvd_vmg_bytes(), true),
                 file_with("VTS_01_0.IFO", 62, 6000, vts, true),
             ],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    disc
+            vec![],
+        )],
+    );
+    volume(&root)
 }
 
 // An operator Stop during scan_image's CSS crack must end the scan as Halted —
@@ -394,25 +382,21 @@ fn scan_image_unreadable_crack_extent_reports_the_read_error() {
         }
     }
     let vts = dvd_vts_bytes(1000, 10, 200);
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".into(),
-            icb_lba: 50,
-            dir_data_lba: 51,
-            files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            50,
+            vec![
                 file_with("VIDEO_TS.IFO", 60, 5000, dvd_vmg_bytes(), true),
                 file_with("VTS_01_0.IFO", 62, 6000, vts, true),
             ],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+            vec![],
+        )],
+    );
+    let mut disc = volume(&root);
     let mut src = Truncated(&mut disc);
     let scanned = Disc::scan_image(&mut src, 500_000, &ScanOptions::default())
         .expect("an unreadable crack extent must not make the image unlistable");
@@ -460,22 +444,18 @@ fn scan_image_hddvd_never_enters_css_crack() {
     let title_key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
     let crackable = crackable_css_sector(&title_key).to_vec();
 
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![file_with("FEATURE.EVO", 30, 9000, crackable, true)],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "HVDVD_TS",
+            20,
+            vec![file_with("FEATURE.EVO", 30, 9000, crackable, true)],
+            vec![],
+        )],
+    );
+    let mut disc = volume(&root);
 
     let disc_scan = Disc::scan_image(&mut disc, 500_000, &ScanOptions::default())
         .expect("scan_image must succeed on this synthetic HD-DVD image");
@@ -588,19 +568,12 @@ fn hddvd_two_clip_disc(
         file("MAIN.EVO", 100, 5_000, main_bytes as u64, true),
         file("OTHER.EVO", 101, 50_000, other_bytes as u64, true),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
+    let root = fixture::dir(
+        "",
+        10,
+        vec![],
+        vec![fixture::dir("HVDVD_TS", 20, files, vec![])],
+    );
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);
@@ -669,23 +642,8 @@ fn scan_with_cancelled_halt_stops_the_hddvd_title_scan() {
 #[test]
 fn scan_with_passes_the_halt_flag_to_the_bluray_enumerator() {
     use crate::udf::fixture::*;
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".into(),
-            icb_lba: 12,
-            dir_data_lba: 13,
-            files: Vec::new(),
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir("", 10, vec![], vec![dir("BDMV", 12, vec![], vec![])]);
+    let (mut disc, udf) = mount(&root);
 
     // Sanity: the same disc scans clean when nothing is cancelled, so a
     // pass below cannot be some unrelated failure wearing Halted.
@@ -717,26 +675,21 @@ fn scan_with_passes_the_halt_flag_to_the_bluray_enumerator() {
 #[test]
 fn scan_with_passes_the_halt_flag_to_the_dvd_enumerator() {
     use crate::udf::fixture::*;
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".into(),
-            icb_lba: 50,
-            dir_data_lba: 51,
-            files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "VIDEO_TS",
+            50,
+            vec![
                 file_with("VIDEO_TS.IFO", 60, 5000, dvd_vmg_bytes(), true),
                 file_with("VTS_01_0.IFO", 62, 6000, dvd_vts_bytes(1000, 10, 10), true),
             ],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+            vec![],
+        )],
+    );
+    let (mut disc, udf) = mount(&root);
     assert!(
         Disc::scan_fs(&mut disc, 500_000, &ScanOptions::default(), udf).is_ok(),
         "fixture must scan successfully when not cancelled"
@@ -1208,38 +1161,27 @@ fn detect_format_from_mkb_generation() {
         (0x4814_1003u32, DiscFormat::Uhd),
         (0x0004_1003u32, DiscFormat::BluRay),
     ] {
-        let mut disc = MemDisc::new();
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![
-                DirSpec {
-                    name: "BDMV".into(),
-                    icb_lba: 12,
-                    dir_data_lba: 13,
-                    files: Vec::new(),
-                    subdirs: vec![],
-                },
-                DirSpec {
-                    name: "AACS".into(),
-                    icb_lba: 14,
-                    dir_data_lba: 15,
-                    files: vec![file_with(
+        let root = dir(
+            "",
+            10,
+            vec![],
+            vec![
+                dir("BDMV", 12, vec![], vec![]),
+                dir(
+                    "AACS",
+                    14,
+                    vec![file_with(
                         "MKB_RO.inf",
                         16,
                         5000,
                         mkb_type_record(raw),
                         true,
                     )],
-                    subdirs: vec![],
-                },
+                    vec![],
+                ),
             ],
-        };
-        build_udf_skeleton(&mut disc, 10);
-        lay_dir(&mut disc, &root);
-        let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+        );
+        let (mut disc, udf) = mount(&root);
         assert_eq!(
             Disc::detect_disc_format(&mut disc, &udf, &[]).expect("format"),
             expected,
@@ -1252,23 +1194,8 @@ fn detect_format_from_mkb_generation() {
 #[test]
 fn detect_format_hddvd_from_tree() {
     use crate::udf::fixture::*;
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, vec![], vec![])]);
+    let (mut disc, udf) = mount(&root);
     assert_eq!(
         Disc::detect_disc_format(&mut disc, &udf, &[]).expect("format"),
         DiscFormat::HdDvd
@@ -1298,23 +1225,18 @@ fn read_mkb_content_grows_prefix_past_16mib_when_records_run_longer() {
     mkb.extend_from_slice(&[0, 0, 0, 0]); // explicit end-of-records marker
     assert_eq!(mkb.len(), TOTAL + 4);
 
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "AACS".into(),
-            icb_lba: 12,
-            dir_data_lba: 13,
-            files: vec![file_with("MKB_RO.inf", 14, 1000, mkb, true)],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "AACS",
+            12,
+            vec![file_with("MKB_RO.inf", 14, 1000, mkb, true)],
+            vec![],
+        )],
+    );
+    let (mut disc, udf) = mount(&root);
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1339,24 +1261,18 @@ fn read_mkb_content_grows_prefix_past_16mib_when_records_run_longer() {
 fn mkb_disc(mut mkb: Vec<u8>, file_len: usize) -> (crate::udf::fixture::MemDisc, udf::UdfFs) {
     use crate::udf::fixture::*;
     mkb.resize(file_len, 0);
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "AACS".into(),
-            icb_lba: 12,
-            dir_data_lba: 13,
-            files: vec![file_with("MKB_RO.inf", 14, 1000, mkb, true)],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
-    (disc, udf)
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "AACS",
+            12,
+            vec![file_with("MKB_RO.inf", 14, 1000, mkb, true)],
+            vec![],
+        )],
+    );
+    mount(&root)
 }
 
 // An MKB record stream: `lens` records (header included) of filler, then the end marker.
@@ -1466,39 +1382,18 @@ fn identify_with_aacs_dirs(has_aacs: bool, has_bdmv_aacs: bool) -> DiscId {
     use crate::udf::fixture::*;
     let mut subdirs = Vec::new();
     if has_aacs {
-        subdirs.push(DirSpec {
-            name: "AACS".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: Vec::new(),
-        });
+        subdirs.push(dir("AACS", 20, vec![], vec![]));
     }
     if has_bdmv_aacs {
-        subdirs.push(DirSpec {
-            name: "BDMV".into(),
-            icb_lba: 30,
-            dir_data_lba: 31,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "AACS".into(),
-                icb_lba: 32,
-                dir_data_lba: 33,
-                files: Vec::new(),
-                subdirs: Vec::new(),
-            }],
-        });
+        subdirs.push(dir(
+            "BDMV",
+            30,
+            vec![],
+            vec![dir("AACS", 32, vec![], vec![])],
+        ));
     }
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs,
-    };
-    let mut mem = MemDisc::new();
-    build_udf_skeleton(&mut mem, 10);
-    lay_dir(&mut mem, &root);
+    let root = dir("", 10, vec![], subdirs);
+    let mem = volume(&root);
     let mut drive = crate::drive::Drive::from_transport(Box::new(MemDiscDrive {
         mem,
         last_lba: 99_999,
@@ -2724,31 +2619,23 @@ fn structure_image(
     clipinf: Vec<udf::fixture::FileSpec>,
     bdjo: Vec<udf::fixture::FileSpec>,
 ) -> udf::fixture::MemDisc {
-    use udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, lay_dir};
-    let sub = |name: &str, icb: u32, files| DirSpec {
-        name: name.into(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs: vec![],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![],
-        subdirs: vec![DirSpec {
-            name: "BDMV".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: bdmv,
-            subdirs: vec![
+    use udf::fixture::{MemDisc, build_udf_skeleton, lay_dir};
+    let sub = |name: &str, icb: u32, files| fixture::dir(name, icb, files, vec![]);
+    let root = fixture::dir(
+        "",
+        10,
+        vec![],
+        vec![fixture::dir(
+            "BDMV",
+            20,
+            bdmv,
+            vec![
                 sub("PLAYLIST", 30, playlist),
                 sub("CLIPINF", 40, clipinf),
                 sub("BDJO", 50, bdjo),
             ],
-        }],
-    };
+        )],
+    );
     let mut disc = MemDisc::new();
     lay_dir(&mut disc, &root);
     build_udf_skeleton(&mut disc, 10);
@@ -4511,13 +4398,7 @@ fn mkb_less_bdmv_disc_is_promoted_to_uhd_by_resolution_and_clamped_up_otherwise(
         dir_data_lba: 11,
         files: Vec::new(),
         // BDMV only — no /AACS, so there is no MKB Type record to read.
-        subdirs: vec![DirSpec {
-            name: "BDMV".into(),
-            icb_lba: 12,
-            dir_data_lba: 13,
-            files: Vec::new(),
-            subdirs: vec![],
-        }],
+        subdirs: vec![dir("BDMV", 12, vec![], vec![])],
     };
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);
@@ -4568,41 +4449,31 @@ fn bus_fixture_with(
     let aacs_files = cert
         .map(|c| vec![file_with("Content000.cer", 44, 600, c, true)])
         .unwrap_or_default();
-    let stream = DirSpec {
-        name: "STREAM".into(),
-        icb_lba: 30,
-        dir_data_lba: 31,
-        files: vec![file("00001.m2ts", 40, 1_000, 3 * 2048, true), m2],
-        subdirs: vec![DirSpec {
-            name: "SSIF".into(),
-            icb_lba: 32,
-            dir_data_lba: 33,
-            files: vec![file("00003.ssif", 42, 3_000, 3 * 2048, true)],
-            subdirs: vec![],
-        }],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![
-            DirSpec {
-                name: "BDMV".into(),
-                icb_lba: 20,
-                dir_data_lba: 21,
-                files: vec![file("index.bdmv", 43, 500, 2048, true)],
-                subdirs: vec![stream],
-            },
-            DirSpec {
-                name: "AACS".into(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: aacs_files,
-                subdirs: vec![],
-            },
+    let stream = fixture::dir(
+        "STREAM",
+        30,
+        vec![file("00001.m2ts", 40, 1_000, 3 * 2048, true), m2],
+        vec![fixture::dir(
+            "SSIF",
+            32,
+            vec![file("00003.ssif", 42, 3_000, 3 * 2048, true)],
+            vec![],
+        )],
+    );
+    let root = fixture::dir(
+        "",
+        10,
+        vec![],
+        vec![
+            fixture::dir(
+                "BDMV",
+                20,
+                vec![file("index.bdmv", 43, 500, 2048, true)],
+                vec![stream],
+            ),
+            fixture::dir("AACS", 22, aacs_files, vec![]),
         ],
-    };
+    );
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);
@@ -5867,23 +5738,18 @@ fn read_mkb_content_releases_the_padding_capacity() {
     mkb.resize(0x1000, 0xAA);
     mkb.extend_from_slice(&[0, 0, 0, 0]);
     mkb.resize(17 * 1024 * 1024, 0);
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "AACS".into(),
-            icb_lba: 12,
-            dir_data_lba: 13,
-            files: vec![file_with("MKB_RO.inf", 14, 1000, mkb, true)],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "AACS",
+            12,
+            vec![file_with("MKB_RO.inf", 14, 1000, mkb, true)],
+            vec![],
+        )],
+    );
+    let (mut disc, udf) = mount(&root);
     let got = Disc::read_mkb_content(&mut disc, &udf).expect("mkb");
     assert_eq!(got.len(), 0x1000);
     assert!(got.capacity() < 1024 * 1024, "capacity {}", got.capacity());
@@ -5934,44 +5800,32 @@ fn scan_image_stopped_during_forced_probe_is_halted() {
 #[test]
 fn detect_disc_format_falls_back_to_the_duplicate_mkb() {
     use crate::udf::fixture::*;
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![
-            DirSpec {
-                name: "BDMV".into(),
-                icb_lba: 12,
-                dir_data_lba: 13,
-                files: Vec::new(),
-                subdirs: vec![],
-            },
-            DirSpec {
-                name: "AACS".into(),
-                icb_lba: 14,
-                dir_data_lba: 15,
-                files: Vec::new(),
-                subdirs: vec![DirSpec {
-                    name: "DUPLICATE".into(),
-                    icb_lba: 17,
-                    dir_data_lba: 18,
-                    files: vec![file_with(
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![
+            dir("BDMV", 12, vec![], vec![]),
+            dir(
+                "AACS",
+                14,
+                vec![],
+                vec![dir(
+                    "DUPLICATE",
+                    17,
+                    vec![file_with(
                         "MKB_RO.inf",
                         16,
                         5000,
                         mkb_type_record(0x4814_1003),
                         true,
                     )],
-                    subdirs: vec![],
-                }],
-            },
+                    vec![],
+                )],
+            ),
         ],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    );
+    let (mut disc, udf) = mount(&root);
     assert_eq!(
         Disc::detect_disc_format(&mut disc, &udf, &[]).expect("format"),
         DiscFormat::Uhd
@@ -6174,7 +6028,6 @@ fn staged_real_iso_rescans_to_the_same_titles() {
 fn clear_dvd_aliases_scan_and_prepare_whole_disc() {
     use crate::udf::fixture::*;
 
-    let mut image = MemDisc::new();
     let aliases = (0..512)
         .map(|i| {
             file(
@@ -6186,34 +6039,25 @@ fn clear_dvd_aliases_scan_and_prepare_whole_disc() {
             )
         })
         .collect();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: vec![],
-        subdirs: vec![
-            DirSpec {
-                name: "VIDEO_TS".into(),
-                icb_lba: 50,
-                dir_data_lba: 51,
-                files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![
+            dir(
+                "VIDEO_TS",
+                50,
+                vec![
                     file_with("VIDEO_TS.IFO", 60, 5000, dvd_vmg_bytes(), false),
                     file_with("VTS_01_0.IFO", 62, 6000, dvd_vts_bytes(1000, 10, 10), false),
                     file("VTS_01_1.VOB", 64, 7010, 2048, false),
                 ],
-                subdirs: vec![],
-            },
-            DirSpec {
-                name: "ALIASES".into(),
-                icb_lba: 70,
-                dir_data_lba: 200,
-                files: aliases,
-                subdirs: vec![],
-            },
+                vec![],
+            ),
+            dir_at("ALIASES", 70, 200, aliases, vec![]),
         ],
-    };
-    build_udf_skeleton(&mut image, 10);
-    lay_dir(&mut image, &root);
+    );
+    let mut image = volume(&root);
     let disc = Disc::scan_image(&mut image, 50_000, &ScanOptions::default()).unwrap();
     assert_eq!(disc.format, DiscFormat::Dvd);
     assert_eq!(disc.titles.len(), 1);
@@ -6441,24 +6285,13 @@ fn locate_ranges_places_a_range_that_runs_into_the_title() {
 // A STREAM directory holding `files`, each `(name, ICB)`.
 fn stream_disc(files: &[(&str, u32)]) -> (crate::udf::fixture::MemDisc, udf::UdfFs) {
     use crate::udf::fixture::*;
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.into(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let files = files
         .iter()
         .map(|&(name, icb)| file(name, icb, 1_000, 2048, true))
         .collect();
     let stream = dir("STREAM", 30, files, Vec::new());
     let bdmv = dir("BDMV", 20, Vec::new(), vec![stream]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &dir("", 10, Vec::new(), vec![bdmv]));
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
-    (disc, udf)
+    mount(&dir("", 10, Vec::new(), vec![bdmv]))
 }
 
 #[test]
@@ -6759,21 +6592,9 @@ fn chain_icb(size: u64) -> [u8; 2048] {
 
 // A mounted `/BDMV/STREAM` holding `files`.
 fn stream_folder(files: Vec<udf::fixture::FileSpec>) -> (udf::fixture::MemDisc, udf::UdfFs) {
-    use udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, lay_dir};
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.into(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let stream = dir("STREAM", 30, files, Vec::new());
     let bdmv = dir("BDMV", 20, Vec::new(), vec![stream]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &dir("", 10, Vec::new(), vec![bdmv]));
-    let fs = udf::read_filesystem(&mut disc).expect("mount");
-    (disc, fs)
+    mount(&dir("", 10, Vec::new(), vec![bdmv]))
 }
 
 #[test]
@@ -7090,28 +6911,19 @@ fn scrambled_packs_in_a_lost_sample_do_not_refuse_the_image() {
 #[test]
 fn a_later_extent_is_sampled_on_the_files_unit_grid() {
     use crate::test_util::{BdFile, encrypted_bd_image, unit_key_ro};
-    use crate::udf::fixture::{DirSpec, MemDisc, PART_START};
-    use crate::udf::fixture::{build_udf_skeleton, file_ads, lay_dir};
+    use crate::udf::fixture::file_ads;
+    use crate::udf::fixture::{PART_START, dir, volume};
     let uk_ro = unit_key_ro(crate::aacs::mkb::AacsVersion::V10, &[[0xEE; 16]], &[1]);
     let files = [BdFile::new("BDMV/STREAM/00001.m2ts", 282, Some([7; 16]))];
     let img = encrypted_bd_image(&files, &uk_ro);
     let at = img.files[0].0 as usize * 2048;
     let wire = &img.image[at..at + 282 * 2048];
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let ads = [(5000, 100 * 2048), (7000, 182 * 2048)];
     let clip = file_ads("00001.m2ts", 46, &ads, true);
     let stream = dir("STREAM", 14, vec![clip], vec![]);
     let bdmv = dir("BDMV", 12, vec![], vec![stream]);
     let root = dir("", 10, vec![], vec![bdmv]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+    let mut disc = volume(&root);
     disc.put_bytes(PART_START + 5000, &wire[..100 * 2048]);
     disc.put_bytes(PART_START + 7000, &wire[100 * 2048..]);
     let fs = crate::udf::read_filesystem(&mut disc).expect("fs");

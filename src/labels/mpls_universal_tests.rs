@@ -106,29 +106,18 @@ fn parse_dedups_across_playlists_and_skips_a_bad_one() {
         file_with("00801.mpls", 33, 8300, b"not an mpls".to_vec(), false),
         file_with("00802.mpls", 34, 8400, mpls_bytes(b"00001", 0x1100), false),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "PLAYLIST".to_string(),
-                icb_lba: 30,
-                dir_data_lba: 31,
-                files,
-                subdirs: vec![],
-            }],
-        }],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "BDMV",
+            20,
+            vec![],
+            vec![dir("PLAYLIST", 30, files, vec![])],
+        )],
+    );
+    let (mut disc, udf) = mount(&root);
     let got = parse(&mut disc, &udf).expect("labels");
     assert_eq!(got.labels.len(), 1);
 }
@@ -627,29 +616,18 @@ fn parse_reuses_the_scans_stashed_playlists() {
         file_with("00801.mpls", 33, 8300, b"not an mpls".to_vec(), false),
         file_with("00802.mpls", 34, 8400, mpls_bytes(b"00002", 0x1101), false),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![DirSpec {
-                name: "PLAYLIST".to_string(),
-                icb_lba: 30,
-                dir_data_lba: 31,
-                files,
-                subdirs: vec![],
-            }],
-        }],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "BDMV",
+            20,
+            vec![],
+            vec![dir("PLAYLIST", 30, files, vec![])],
+        )],
+    );
+    let (mut disc, udf) = mount(&root);
     let fresh = format!("{:?}", parse(&mut disc, &udf).expect("labels").labels);
     let parsed = |clip: &[u8; 5], pid| crate::mpls::parse(&mpls_bytes(clip, pid)).expect("mpls");
     {

@@ -146,23 +146,17 @@ fn build_entry_ads(
 // starts, not where the hole's space lives.
 #[test]
 fn file_start_lba_skips_a_leading_unrecorded_extent() {
-    use fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, lay_dir};
+    use fixture::{PART_START, dir, volume};
 
     const HOLE_LBA: u32 = 900;
     const DATA_LBA: u32 = 40;
 
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: vec![fixture::file("VIDEO_TS.IFO", 12, DATA_LBA, 2048, false)],
-            subdirs: Vec::new(),
-        },
-    );
+    let mut disc = volume(&dir(
+        "",
+        10,
+        vec![fixture::file("VIDEO_TS.IFO", 12, DATA_LBA, 2048, false)],
+        vec![],
+    ));
 
     // Rewrite the file's ICB: a type-1 hole FIRST, then the real data.
     let icb = build_entry_ads(266, 0, 16, &[(1, 2048, HOLE_LBA), (0, 2048, DATA_LBA)], &[]);
@@ -2413,23 +2407,17 @@ fn read_filesystem_follows_the_avdp_main_vds_extent_pointer() {
     // ECMA-167 3/10.2.1: the AVDP DEFINES the Main VDS via its extent_ad
     // (length at [16:20], location at [20:24]) — not fixed at sector 32.
     // A conformant volume recording its VDS elsewhere must still mount.
-    use fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    use fixture::{PART_START, dir, file, volume};
 
     // Where this volume really keeps its Volume Descriptor Sequence.
     const VDS_LBA: u32 = 300;
 
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: vec![file("INDEX.BDMV", 12, 13, 2048, false)],
-            subdirs: Vec::new(),
-        },
-    );
+    let mut disc = volume(&dir(
+        "",
+        10,
+        vec![file("INDEX.BDMV", 12, 13, 2048, false)],
+        vec![],
+    ));
 
     // Re-point the anchor at the real sequence and MOVE the descriptors
     // there, leaving 32..64 blank (as a conformant volume that never used
@@ -2466,20 +2454,14 @@ fn read_filesystem_follows_the_avdp_main_vds_extent_pointer() {
 // still mount, by sweeping the customary location — shape alone can't prove content.
 #[test]
 fn a_shape_valid_vds_pointer_that_holds_no_sequence_falls_back_to_the_customary_location() {
-    use fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    use fixture::{PART_START, dir, file, volume};
 
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: vec![file("INDEX.BDMV", 12, 13, 2048, false)],
-            subdirs: Vec::new(),
-        },
-    );
+    let mut disc = volume(&dir(
+        "",
+        10,
+        vec![file("INDEX.BDMV", 12, 13, 2048, false)],
+        vec![],
+    ));
 
     // Point the anchor at LBA 500 with a well-formed extent_ad but nothing written
     // there, so the sweep reads zeroed sectors (tag 0, no Partition Descriptor).
@@ -2502,20 +2484,14 @@ fn a_shape_valid_vds_pointer_that_holds_no_sequence_falls_back_to_the_customary_
 // de-duplicating them on start LBA alone would throw the wider sweep away.
 #[test]
 fn a_recorded_vds_narrower_than_the_customary_window_still_gets_the_wider_sweep() {
-    use fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    use fixture::{PART_START, dir, file, volume};
 
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: vec![file("INDEX.BDMV", 12, 13, 2048, false)],
-            subdirs: Vec::new(),
-        },
-    );
+    let mut disc = volume(&dir(
+        "",
+        10,
+        vec![file("INDEX.BDMV", 12, 13, 2048, false)],
+        vec![],
+    ));
 
     // Move the sequence from 32/33/34 to 50/51, past the declared 16-sector window.
     // 32..48 is left zeroed (tag 0, no descriptor), crucially with no tag-8
@@ -3071,20 +3047,14 @@ fn read_filesystem_stops_the_volume_descriptor_sweep_at_the_terminating_descript
     // ECMA-167 3/8.4.2: a Terminating Descriptor ends the VDS. Sectors past it are
     // not part of it — often a stale copy left by a rewritten volume — so reading on
     // lets a stale Partition Descriptor overwrite the live one and offset every LBA.
-    use fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    use fixture::{PART_START, dir, file, volume};
 
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: vec![file("INDEX.BDMV", 12, 13, 2048, false)],
-            subdirs: Vec::new(),
-        },
-    );
+    let mut disc = volume(&dir(
+        "",
+        10,
+        vec![file("INDEX.BDMV", 12, 13, 2048, false)],
+        vec![],
+    ));
 
     // Stale Partition Descriptor recorded after the Terminating
     // Descriptor the skeleton puts at sector 34.
@@ -3108,20 +3078,14 @@ fn read_filesystem_ignores_an_anchor_whose_main_vds_extent_starts_at_block_zero(
     // ECMA-167 3/10.2.1: block 0 is the reserved area, never a Volume Descriptor
     // Sequence, so an anchor pointing there yields no Partition Descriptor and the
     // disc looks unmountable — the customary window is the right fallback.
-    use fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    use fixture::{PART_START, dir, file, volume};
 
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: vec![file("INDEX.BDMV", 12, 13, 2048, false)],
-            subdirs: Vec::new(),
-        },
-    );
+    let mut disc = volume(&dir(
+        "",
+        10,
+        vec![file("INDEX.BDMV", 12, 13, 2048, false)],
+        vec![],
+    ));
 
     let mut avdp = vec![0u8; 2048];
     avdp[0..2].copy_from_slice(&2u16.to_le_bytes());

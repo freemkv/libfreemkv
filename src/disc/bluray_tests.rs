@@ -235,19 +235,7 @@ fn parse_playlist_rejects_non_mpls() {
 fn make_min_fs(disc: &mut MemDisc) -> udf::UdfFs {
     // Empty BDMV/PLAYLIST so directory navigation in parse_playlist's
     // clip lookups still works even when no clip files exist.
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 12,
-            dir_data_lba: 13,
-            files: Vec::new(),
-            subdirs: vec![],
-        }],
-    };
+    let root = dir("", 10, vec![], vec![dir("BDMV", 12, vec![], vec![])]);
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
     udf::read_filesystem(disc).expect("fs")
@@ -301,35 +289,16 @@ fn make_bdmv_fs_ext(
         ));
         icb += 1;
     }
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![
-            DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: stream_files,
-                subdirs: vec![],
-            },
-            DirSpec {
-                name: "CLIPINF".to_string(),
-                icb_lba: 24,
-                dir_data_lba: 25,
-                files: clipinf_files,
-                subdirs: vec![],
-            },
+    let bdmv = fixture::dir(
+        "BDMV",
+        20,
+        vec![],
+        vec![
+            fixture::dir("STREAM", 22, stream_files, vec![]),
+            fixture::dir("CLIPINF", 24, clipinf_files, vec![]),
         ],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
+    );
+    let root = fixture::dir("", 10, vec![], vec![bdmv]);
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
     udf::read_filesystem(disc).expect("fs")
@@ -364,41 +333,21 @@ fn make_bdmv_fs_ssif(
         ));
         icb += 1;
     }
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 40,
-        dir_data_lba: 41,
-        files: Vec::new(),
-        subdirs: vec![
-            DirSpec {
-                name: "STREAM".to_string(),
-                icb_lba: 42,
-                dir_data_lba: 43,
-                files: Vec::new(),
-                subdirs: vec![DirSpec {
-                    name: "SSIF".to_string(),
-                    icb_lba: 44,
-                    dir_data_lba: 45,
-                    files: ssif_files,
-                    subdirs: vec![],
-                }],
-            },
-            DirSpec {
-                name: "CLIPINF".to_string(),
-                icb_lba: 46,
-                dir_data_lba: 47,
-                files: clipinf_files,
-                subdirs: vec![],
-            },
+    let bdmv = fixture::dir(
+        "BDMV",
+        40,
+        vec![],
+        vec![
+            fixture::dir(
+                "STREAM",
+                42,
+                vec![],
+                vec![fixture::dir("SSIF", 44, ssif_files, vec![])],
+            ),
+            fixture::dir("CLIPINF", 46, clipinf_files, vec![]),
         ],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
+    );
+    let root = fixture::dir("", 10, vec![], vec![bdmv]);
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
     udf::read_filesystem(disc).expect("fs")
@@ -608,47 +557,12 @@ fn parse_playlist_distinct_clips_accumulate_in_order() {
 // with none of its bytes, and must log the read's OWN error code.
 #[test]
 fn parse_playlist_missing_clpi_yields_no_title() {
-    let mut disc = MemDisc::new();
-    // STREAM has the m2ts but CLIPINF is empty for this clip.
-    let udf = make_bdmv_fs(&mut disc, &[]); // no clips wired
-    // Re-lay a STREAM-only tree: put an m2ts but no clpi.
-    let udf = {
-        let _ = udf;
-        let bdmv = DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![
-                DirSpec {
-                    name: "STREAM".to_string(),
-                    icb_lba: 22,
-                    dir_data_lba: 23,
-                    files: vec![file("00009.m2ts", 100, 5000, 1000 * 2048, true)],
-                    subdirs: vec![],
-                },
-                DirSpec {
-                    name: "CLIPINF".to_string(),
-                    icb_lba: 24,
-                    dir_data_lba: 25,
-                    files: Vec::new(), // no .clpi
-                    subdirs: vec![],
-                },
-            ],
-        };
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![bdmv],
-        };
-        let mut d2 = MemDisc::new();
-        build_udf_skeleton(&mut d2, 10);
-        lay_dir(&mut d2, &root);
-        disc = d2;
-        udf::read_filesystem(&mut disc).expect("fs")
-    };
+    // STREAM has the m2ts but CLIPINF has no .clpi for it.
+    let stream = vec![file("00009.m2ts", 100, 5000, 1000 * 2048, true)];
+    let stream = dir("STREAM", 22, stream, vec![]);
+    let clipinf = dir("CLIPINF", 24, vec![], vec![]);
+    let bdmv = dir("BDMV", 20, vec![], vec![stream, clipinf]);
+    let (mut disc, udf) = mount(&dir("", 10, vec![], vec![bdmv]));
     let mpls = build_mpls(
         &[PiSpec {
             clip_id: *b"00009",
@@ -687,53 +601,40 @@ fn parse_playlist_missing_clpi_yields_no_title() {
 // not yield a title: neither reading nor dropping it is truthful.
 #[test]
 fn parse_playlist_unrecorded_extent_yields_no_title() {
-    let mut disc = MemDisc::new();
     // The m2ts ICB is rewritten below to carry TWO short ADs: a
     // zero-length one (0 sectors) followed by a real 4096-byte one.
-    let udf = {
-        let bdmv = DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![
-                DirSpec {
-                    name: "STREAM".to_string(),
-                    icb_lba: 22,
-                    dir_data_lba: 23,
-                    files: vec![file("00001.m2ts", 100, 5000, 4096, false)],
-                    subdirs: vec![],
-                },
-                DirSpec {
-                    name: "CLIPINF".to_string(),
-                    icb_lba: 24,
-                    dir_data_lba: 25,
-                    files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
-                    subdirs: vec![],
-                },
-            ],
-        };
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![bdmv],
-        };
-        build_udf_skeleton(&mut disc, 10);
-        lay_dir(&mut disc, &root);
-        // Rewrite the .m2ts ICB with a two-descriptor short-AD list: AD0 is
-        // a type-1 (allocated, not recorded) zero-length descriptor at LBA
-        // 4999 that survives `read_icb_extents`; AD1 is the real content.
-        let mut icb = build_file_icb(4096, 5000, false);
-        icb[212..216].copy_from_slice(&16u32.to_le_bytes()); // l_ad: two short ADs
-        icb[216..220].copy_from_slice(&0x4000_0800u32.to_le_bytes()); // type 1, 2048 bytes
-        icb[220..224].copy_from_slice(&4999u32.to_le_bytes());
-        icb[224..228].copy_from_slice(&4096u32.to_le_bytes()); // type 0, 4096 bytes
-        icb[228..232].copy_from_slice(&5000u32.to_le_bytes());
-        disc.put_bytes(PART_START + 100, &icb);
-        udf::read_filesystem(&mut disc).expect("fs")
-    };
+    let bdmv = dir(
+        "BDMV",
+        20,
+        vec![],
+        vec![
+            dir(
+                "STREAM",
+                22,
+                vec![file("00001.m2ts", 100, 5000, 4096, false)],
+                vec![],
+            ),
+            dir(
+                "CLIPINF",
+                24,
+                vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
+                vec![],
+            ),
+        ],
+    );
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let mut disc = volume(&root);
+    // Rewrite the .m2ts ICB with a two-descriptor short-AD list: AD0 is
+    // a type-1 (allocated, not recorded) zero-length descriptor at LBA
+    // 4999 that survives `read_icb_extents`; AD1 is the real content.
+    let mut icb = build_file_icb(4096, 5000, false);
+    icb[212..216].copy_from_slice(&16u32.to_le_bytes()); // l_ad: two short ADs
+    icb[216..220].copy_from_slice(&0x4000_0800u32.to_le_bytes()); // type 1, 2048 bytes
+    icb[220..224].copy_from_slice(&4999u32.to_le_bytes());
+    icb[224..228].copy_from_slice(&4096u32.to_le_bytes()); // type 0, 4096 bytes
+    icb[228..232].copy_from_slice(&5000u32.to_le_bytes());
+    disc.put_bytes(PART_START + 100, &icb);
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
     // The fixture must really carry the unrecorded descriptor, or the
     // behaviour under test is never reached: the hole's byte-space position,
     // then the real content.
@@ -774,47 +675,34 @@ fn parse_playlist_unrecorded_extent_yields_no_title() {
 // DiscRead on the.m2ts ICB must drop the title too, not fall through to "absent".
 #[test]
 fn parse_playlist_unreadable_clip_icb_yields_no_title() {
-    let mut disc = MemDisc::new();
-    let udf = {
-        let bdmv = DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![
-                DirSpec {
-                    name: "STREAM".to_string(),
-                    icb_lba: 22,
-                    dir_data_lba: 23,
-                    files: vec![file("00001.m2ts", 100, 5000, 4096, false)],
-                    subdirs: vec![],
-                },
-                DirSpec {
-                    name: "CLIPINF".to_string(),
-                    icb_lba: 24,
-                    dir_data_lba: 25,
-                    files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
-                    subdirs: vec![],
-                },
-            ],
-        };
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![bdmv],
-        };
-        build_udf_skeleton(&mut disc, 10);
-        lay_dir(&mut disc, &root);
-        // Corrupt ONLY the descriptor tag, leaving a structurally valid ICB
-        // behind it: an unreadable/garbled sector, deliberately NOT an
-        // unrecorded extent — the point is the error class the old code ignored.
-        let mut icb = build_file_icb(4096, 5000, false);
-        icb[0..2].copy_from_slice(&999u16.to_le_bytes());
-        disc.put_bytes(PART_START + 100, &icb);
-        udf::read_filesystem(&mut disc).expect("fs")
-    };
+    let bdmv = dir(
+        "BDMV",
+        20,
+        vec![],
+        vec![
+            dir(
+                "STREAM",
+                22,
+                vec![file("00001.m2ts", 100, 5000, 4096, false)],
+                vec![],
+            ),
+            dir(
+                "CLIPINF",
+                24,
+                vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
+                vec![],
+            ),
+        ],
+    );
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let mut disc = volume(&root);
+    // Corrupt ONLY the descriptor tag, leaving a structurally valid ICB
+    // behind it: an unreadable/garbled sector, deliberately NOT an
+    // unrecorded extent — the point is the error class the old code ignored.
+    let mut icb = build_file_icb(4096, 5000, false);
+    icb[0..2].copy_from_slice(&999u16.to_le_bytes());
+    disc.put_bytes(PART_START + 100, &icb);
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
     // The fixture must really produce a non-unrecorded error, or the
     // behaviour under test is never reached.
     assert!(
@@ -1439,39 +1327,17 @@ fn scan_bluray_titles_polls_halt_after_the_last_playlist() {
 /// whether raw or written as a character reference.
 #[test]
 fn read_meta_title_drops_control_characters() {
-    let mut disc = MemDisc::new();
     let xml = b"<x><di:name>A&#27;[2JB\x07C</di:name></x>".to_vec();
-    let dl = DirSpec {
-        name: "DL".to_string(),
-        icb_lba: 30,
-        dir_data_lba: 31,
-        files: vec![file_with("bdmt_eng.xml", 104, 50000, xml, false)],
-        subdirs: vec![],
-    };
-    let meta = DirSpec {
-        name: "META".to_string(),
-        icb_lba: 28,
-        dir_data_lba: 29,
-        files: Vec::new(),
-        subdirs: vec![dl],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![meta],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let dl = dir(
+        "DL",
+        30,
+        vec![file_with("bdmt_eng.xml", 104, 50000, xml, false)],
+        vec![],
+    );
+    let meta = dir("META", 28, vec![], vec![dl]);
+    let bdmv = dir("BDMV", 20, vec![], vec![meta]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
     assert_eq!(
         Disc::read_meta_title(&mut disc, &udf),
         Some("A[2JBC".to_string())
@@ -1758,7 +1624,6 @@ fn parse_playlist_id_falls_back_to_zero_when_suffix_is_not_mpls() {
 /// playlists that parse to a >= 30s title. A short one is dropped.
 #[test]
 fn scan_bluray_titles_keeps_long_drops_short() {
-    let mut disc = MemDisc::new();
     // Build full tree with PLAYLIST holding two .mpls + STREAM/CLIPINF.
     let long_mpls = build_mpls(
         &[PiSpec {
@@ -1781,47 +1646,30 @@ fn scan_bluray_titles_keeps_long_drops_short() {
         &[],
     );
     // m2ts (Long-AD) + clpi for clip 00001.
-    let stream = DirSpec {
-        name: "STREAM".to_string(),
-        icb_lba: 22,
-        dir_data_lba: 23,
-        files: vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
-        subdirs: vec![],
-    };
-    let clipinf = DirSpec {
-        name: "CLIPINF".to_string(),
-        icb_lba: 24,
-        dir_data_lba: 25,
-        files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
-        subdirs: vec![],
-    };
-    let playlist = DirSpec {
-        name: "PLAYLIST".to_string(),
-        icb_lba: 26,
-        dir_data_lba: 27,
-        files: vec![
+    let stream = dir(
+        "STREAM",
+        22,
+        vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
+        vec![],
+    );
+    let clipinf = dir(
+        "CLIPINF",
+        24,
+        vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
+        vec![],
+    );
+    let playlist = dir(
+        "PLAYLIST",
+        26,
+        vec![
             file_with("00800.mpls", 104, 30000, long_mpls, false),
             file_with("00801.mpls", 110, 40000, short_mpls, false),
         ],
-        subdirs: vec![],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![stream, clipinf, playlist],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
+        vec![],
+    );
+    let bdmv = dir("BDMV", 20, vec![], vec![stream, clipinf, playlist]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
 
     let titles = Disc::scan_bluray_titles(&mut disc, &udf, None).expect("scan");
     assert_eq!(titles.len(), 1, "only the 2h playlist should survive");
@@ -1832,7 +1680,6 @@ fn scan_bluray_titles_keeps_long_drops_short() {
 // parses as a valid MPLS: extension gating, not content sniffing.
 #[test]
 fn scan_bluray_titles_skips_non_mpls_extension_file() {
-    let mut disc = MemDisc::new();
     let mpls = build_mpls(
         &[PiSpec {
             clip_id: *b"00001",
@@ -1843,30 +1690,15 @@ fn scan_bluray_titles_skips_non_mpls_extension_file() {
         &[],
         &[],
     );
-    let playlist = DirSpec {
-        name: "PLAYLIST".to_string(),
-        icb_lba: 26,
-        dir_data_lba: 27,
-        files: vec![file_with("00800.dat", 104, 30000, mpls, false)],
-        subdirs: vec![],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![playlist],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let playlist = dir(
+        "PLAYLIST",
+        26,
+        vec![file_with("00800.dat", 104, 30000, mpls, false)],
+        vec![],
+    );
+    let bdmv = dir("BDMV", 20, vec![], vec![playlist]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
 
     let titles = Disc::scan_bluray_titles(&mut disc, &udf, None).expect("scan");
     assert!(
@@ -1929,44 +1761,29 @@ fn two_playlist_bd_fs_with_clpi(disc: &mut MemDisc, clpi: Vec<u8>) -> udf::UdfFs
             &[],
         )
     };
-    let stream = DirSpec {
-        name: "STREAM".to_string(),
-        icb_lba: 22,
-        dir_data_lba: 23,
-        files: vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
-        subdirs: vec![],
-    };
-    let clipinf = DirSpec {
-        name: "CLIPINF".to_string(),
-        icb_lba: 24,
-        dir_data_lba: 25,
-        files: vec![file_with("00001.clpi", 102, 8000, clpi, false)],
-        subdirs: vec![],
-    };
-    let playlist = DirSpec {
-        name: "PLAYLIST".to_string(),
-        icb_lba: 26,
-        dir_data_lba: 27,
-        files: vec![
+    let stream = dir(
+        "STREAM",
+        22,
+        vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
+        vec![],
+    );
+    let clipinf = dir(
+        "CLIPINF",
+        24,
+        vec![file_with("00001.clpi", 102, 8000, clpi, false)],
+        vec![],
+    );
+    let playlist = dir(
+        "PLAYLIST",
+        26,
+        vec![
             file_with("00800.mpls", 104, 30000, long_mpls(), false),
             file_with("00801.mpls", 110, 40000, long_mpls(), false),
         ],
-        subdirs: vec![],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![stream, clipinf, playlist],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
+        vec![],
+    );
+    let bdmv = dir("BDMV", 20, vec![], vec![stream, clipinf, playlist]);
+    let root = dir("", 10, vec![], vec![bdmv]);
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
     udf::read_filesystem(disc).expect("fs")
@@ -2072,39 +1889,17 @@ fn halted_extent_resolve_is_not_a_title_missing_its_clip() {
 /// prefers the English file (bluray.rs `eng.or_else(first)`).
 #[test]
 fn read_meta_title_extracts_english_di_name() {
-    let mut disc = MemDisc::new();
     let xml = b"<x><di:name>My Movie</di:name></x>".to_vec();
-    let dl = DirSpec {
-        name: "DL".to_string(),
-        icb_lba: 30,
-        dir_data_lba: 31,
-        files: vec![file_with("bdmt_eng.xml", 104, 50000, xml, false)],
-        subdirs: vec![],
-    };
-    let meta = DirSpec {
-        name: "META".to_string(),
-        icb_lba: 28,
-        dir_data_lba: 29,
-        files: Vec::new(),
-        subdirs: vec![dl],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![meta],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let dl = dir(
+        "DL",
+        30,
+        vec![file_with("bdmt_eng.xml", 104, 50000, xml, false)],
+        vec![],
+    );
+    let meta = dir("META", 28, vec![], vec![dl]);
+    let bdmv = dir("BDMV", 20, vec![], vec![meta]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
     assert_eq!(
         Disc::read_meta_title(&mut disc, &udf),
         Some("My Movie".to_string())
@@ -2114,39 +1909,17 @@ fn read_meta_title_extracts_english_di_name() {
 /// Entities in <di:name> are decoded.
 #[test]
 fn read_meta_title_decodes_xml_entities() {
-    let mut disc = MemDisc::new();
     let xml = b"<x><di:name>Tom &amp; Jerry</di:name></x>".to_vec();
-    let dl = DirSpec {
-        name: "DL".to_string(),
-        icb_lba: 30,
-        dir_data_lba: 31,
-        files: vec![file_with("bdmt_eng.xml", 104, 50000, xml, false)],
-        subdirs: vec![],
-    };
-    let meta = DirSpec {
-        name: "META".to_string(),
-        icb_lba: 28,
-        dir_data_lba: 29,
-        files: Vec::new(),
-        subdirs: vec![dl],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![meta],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let dl = dir(
+        "DL",
+        30,
+        vec![file_with("bdmt_eng.xml", 104, 50000, xml, false)],
+        vec![],
+    );
+    let meta = dir("META", 28, vec![], vec![dl]);
+    let bdmv = dir("BDMV", 20, vec![], vec![meta]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
     assert_eq!(
         Disc::read_meta_title(&mut disc, &udf),
         Some("Tom & Jerry".to_string())
@@ -2158,44 +1931,22 @@ fn read_meta_title_decodes_xml_entities() {
 #[test]
 fn read_meta_title_rejects_placeholder_and_empty() {
     for body in ["<di:name>Blu-ray</di:name>", "<di:name>   </di:name>"] {
-        let mut disc = MemDisc::new();
-        let dl = DirSpec {
-            name: "DL".to_string(),
-            icb_lba: 30,
-            dir_data_lba: 31,
-            files: vec![file_with(
+        let dl = dir(
+            "DL",
+            30,
+            vec![file_with(
                 "bdmt_eng.xml",
                 104,
                 50000,
                 body.as_bytes().to_vec(),
                 false,
             )],
-            subdirs: vec![],
-        };
-        let meta = DirSpec {
-            name: "META".to_string(),
-            icb_lba: 28,
-            dir_data_lba: 29,
-            files: Vec::new(),
-            subdirs: vec![dl],
-        };
-        let bdmv = DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![meta],
-        };
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![bdmv],
-        };
-        build_udf_skeleton(&mut disc, 10);
-        lay_dir(&mut disc, &root);
-        let udf = udf::read_filesystem(&mut disc).expect("fs");
+            vec![],
+        );
+        let meta = dir("META", 28, vec![], vec![dl]);
+        let bdmv = dir("BDMV", 20, vec![], vec![meta]);
+        let root = dir("", 10, vec![], vec![bdmv]);
+        let (mut disc, udf) = mount(&root);
         assert_eq!(
             Disc::read_meta_title(&mut disc, &udf),
             None,
@@ -2208,39 +1959,17 @@ fn read_meta_title_rejects_placeholder_and_empty() {
 // gating, not content sniffing, decides eligibility.
 #[test]
 fn read_meta_title_ignores_non_xml_file_regardless_of_content() {
-    let mut disc = MemDisc::new();
     let bogus = b"<x><di:name>Should Not Be Used</di:name></x>".to_vec();
-    let dl = DirSpec {
-        name: "DL".to_string(),
-        icb_lba: 30,
-        dir_data_lba: 31,
-        files: vec![file_with("bdmt_eng.txt", 104, 50000, bogus, false)],
-        subdirs: vec![],
-    };
-    let meta = DirSpec {
-        name: "META".to_string(),
-        icb_lba: 28,
-        dir_data_lba: 29,
-        files: Vec::new(),
-        subdirs: vec![dl],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![meta],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let dl = dir(
+        "DL",
+        30,
+        vec![file_with("bdmt_eng.txt", 104, 50000, bogus, false)],
+        vec![],
+    );
+    let meta = dir("META", 28, vec![], vec![dl]);
+    let bdmv = dir("BDMV", 20, vec![], vec![meta]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
     assert_eq!(
         Disc::read_meta_title(&mut disc, &udf),
         None,
@@ -2261,41 +1990,22 @@ fn read_meta_title_no_meta_dir_is_none() {
 #[test]
 fn parse_playlist_missing_stream_yields_no_title() {
     // CLIPINF has the .clpi but STREAM has no stream file.
-    let mut disc = MemDisc::new();
-    let udf = {
-        let bdmv = DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![
-                DirSpec {
-                    name: "STREAM".to_string(),
-                    icb_lba: 22,
-                    dir_data_lba: 23,
-                    files: Vec::new(),
-                    subdirs: vec![],
-                },
-                DirSpec {
-                    name: "CLIPINF".to_string(),
-                    icb_lba: 24,
-                    dir_data_lba: 25,
-                    files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
-                    subdirs: vec![],
-                },
-            ],
-        };
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![bdmv],
-        };
-        build_udf_skeleton(&mut disc, 10);
-        lay_dir(&mut disc, &root);
-        udf::read_filesystem(&mut disc).expect("fs")
-    };
+    let bdmv = dir(
+        "BDMV",
+        20,
+        vec![],
+        vec![
+            dir("STREAM", 22, vec![], vec![]),
+            dir(
+                "CLIPINF",
+                24,
+                vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
+                vec![],
+            ),
+        ],
+    );
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
     let mpls = build_mpls(
         &[PiSpec {
             clip_id: *b"00001",
@@ -2587,13 +2297,7 @@ fn parse_playlist_multi_extent_clip_feed_span_covers_sum() {
         file_with("00001.clpi", 102, 6000, build_clpi(4000), false),
         file_with("00002.clpi", 103, 6100, build_clpi(2000), false),
     ];
-    let mk = |name: &str, icb, dd, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: dd,
-        files,
-        subdirs,
-    };
+    let mk = |name: &str, icb, dd, files, subdirs| dir_at(name, icb, dd, files, subdirs);
     let root = mk(
         "",
         10,
@@ -2674,7 +2378,6 @@ fn parse_playlist_chapter_names_are_dense_ordinals_after_filter() {
 #[test]
 fn read_meta_title_prefers_english_then_falls_back_to_first() {
     let title_of = |names: &[&str]| {
-        let mut disc = MemDisc::new();
         let files = names
             .iter()
             .enumerate()
@@ -2683,37 +2386,11 @@ fn read_meta_title_prefers_english_then_falls_back_to_first() {
                 file_with(n, 104 + i as u32, 50000 + i as u32 * 10, xml, false)
             })
             .collect();
-        let dl = DirSpec {
-            name: "DL".to_string(),
-            icb_lba: 30,
-            dir_data_lba: 31,
-            files,
-            subdirs: vec![],
-        };
-        let meta = DirSpec {
-            name: "META".to_string(),
-            icb_lba: 28,
-            dir_data_lba: 29,
-            files: Vec::new(),
-            subdirs: vec![dl],
-        };
-        let bdmv = DirSpec {
-            name: "BDMV".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![meta],
-        };
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![bdmv],
-        };
-        build_udf_skeleton(&mut disc, 10);
-        lay_dir(&mut disc, &root);
-        let udf = udf::read_filesystem(&mut disc).expect("fs");
+        let dl = dir("DL", 30, files, vec![]);
+        let meta = dir("META", 28, vec![], vec![dl]);
+        let bdmv = dir("BDMV", 20, vec![], vec![meta]);
+        let root = dir("", 10, vec![], vec![bdmv]);
+        let (mut disc, udf) = mount(&root);
         Disc::read_meta_title(&mut disc, &udf)
     };
     assert_eq!(
@@ -2781,13 +2458,6 @@ fn episodes_bd_fs(disc: &mut MemDisc, playlists: &[(&str, Vec<u8>)]) -> udf::Udf
             file_with(name, 120 + i, 30000 + 100 * i, bytes.clone(), false)
         })
         .collect();
-    let dir = |name: &str, icb_lba, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba,
-        dir_data_lba: icb_lba + 1,
-        files,
-        subdirs,
-    };
     let bdmv = dir(
         "BDMV",
         20,
@@ -3246,13 +2916,6 @@ fn labelled_two_clip_disc() -> MemDisc {
         ),
     ];
     let xml = br#"<playlists><playlist name="Feature" id="00800" aud="eng,eng" aud_com1_idx="1"/></playlists>"#;
-    let dir = |name: &str, icb_lba, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba,
-        dir_data_lba: icb_lba + 1,
-        files,
-        subdirs,
-    };
     let clips = 1..=3u32;
     let streams = clips.clone().map(|n| {
         file(
@@ -3295,10 +2958,7 @@ fn labelled_two_clip_disc() -> MemDisc {
             dir("JAR", 30, vec![], vec![jar]),
         ],
     );
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &dir("", 10, vec![], vec![bdmv]));
-    disc
+    volume(&dir("", 10, vec![], vec![bdmv]))
 }
 
 // A whole scan binds the authoring tool's labels by the clip that carries each stream, on
@@ -3628,13 +3288,6 @@ fn meta_fs_bytes(disc: &mut MemDisc, files: &[(&str, Vec<u8>)]) -> udf::UdfFs {
             )
         })
         .collect();
-    let dir = |name: &str, icb_lba: u32, files: Vec<FileSpec>, subdirs: Vec<DirSpec>| DirSpec {
-        name: name.to_string(),
-        icb_lba,
-        dir_data_lba: icb_lba + 1,
-        files,
-        subdirs,
-    };
     let dl = dir("DL", 30, files, vec![]);
     let meta = dir("META", 28, Vec::new(), vec![dl]);
     let bdmv = dir("BDMV", 20, Vec::new(), vec![meta]);
@@ -3671,7 +3324,6 @@ fn read_meta_title_falls_back_past_an_unusable_english_file() {
 
 // A healthy `00001.m2ts` beside a `00001.ssif` whose descriptor does not parse.
 fn ssif_fallback_fs() -> (MemDisc, udf::UdfFs) {
-    let mut disc = MemDisc::new();
     let bdmv = DirSpec {
         name: "BDMV".to_string(),
         icb_lba: 20,
@@ -3684,32 +3336,23 @@ fn ssif_fallback_fs() -> (MemDisc, udf::UdfFs) {
                 dir_data_lba: 23,
                 // The base view is healthy and resolves normally.
                 files: vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
-                subdirs: vec![DirSpec {
-                    name: "SSIF".to_string(),
-                    icb_lba: 26,
-                    dir_data_lba: 27,
-                    files: vec![file("00001.ssif", 104, 6000, 4096, false)],
-                    subdirs: vec![],
-                }],
+                subdirs: vec![dir(
+                    "SSIF",
+                    26,
+                    vec![file("00001.ssif", 104, 6000, 4096, false)],
+                    vec![],
+                )],
             },
-            DirSpec {
-                name: "CLIPINF".to_string(),
-                icb_lba: 24,
-                dir_data_lba: 25,
-                files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
-                subdirs: vec![],
-            },
+            dir(
+                "CLIPINF",
+                24,
+                vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
+                vec![],
+            ),
         ],
     };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let mut disc = volume(&root);
     // Corrupt ONLY the SSIF's descriptor tag: structurally valid ICB
     // behind a tag the parser rejects, i.e. what a garbled sector looks
     // like. Not an absence — the directory entry is still there.
@@ -3846,38 +3489,33 @@ fn a_stop_ends_an_image_scan_at_the_next_read() {
 #[test]
 fn the_disc_title_search_is_bounded_over_all_folders() {
     let folders: Vec<DirSpec> = (0..4u32)
-        .map(|i| DirSpec {
-            name: format!("D{i}"),
-            icb_lba: 200 + 40 * i,
-            dir_data_lba: 201 + 40 * i,
-            files: (0..32u32)
-                .map(|k| {
-                    file_with(
-                        &format!("{k}.xml"),
-                        202 + 40 * i + k,
-                        50000 + 32 * i + k,
-                        b"<x/>".to_vec(),
-                        false,
-                    )
-                })
-                .collect(),
-            subdirs: vec![],
+        .map(|i| {
+            dir_at(
+                &format!("D{i}"),
+                200 + 40 * i,
+                201 + 40 * i,
+                (0..32u32)
+                    .map(|k| {
+                        file_with(
+                            &format!("{k}.xml"),
+                            202 + 40 * i + k,
+                            50000 + 32 * i + k,
+                            b"<x/>".to_vec(),
+                            false,
+                        )
+                    })
+                    .collect(),
+                vec![],
+            )
         })
         .collect();
-    let dir = |name: &str, icb_lba: u32, subdirs: Vec<DirSpec>| DirSpec {
-        name: name.to_string(),
-        icb_lba,
-        dir_data_lba: icb_lba + 1,
-        files: Vec::new(),
-        subdirs,
+    let dir = |name: &str, icb_lba: u32, subdirs: Vec<DirSpec>| {
+        crate::udf::fixture::dir(name, icb_lba, vec![], subdirs)
     };
     let meta = dir("META", 28, folders);
     let bdmv = dir("BDMV", 20, vec![meta]);
     let root = dir("", 10, vec![bdmv]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let (disc, udf) = mount(&root);
 
     let mut src = FaultyDisc::new(disc, &[], bad_sector, 0);
     assert_eq!(Disc::read_meta_title(&mut src, &udf), None);
@@ -3892,41 +3530,26 @@ fn the_disc_title_search_is_bounded_over_all_folders() {
 
 // An empty `00001.ssif` beside a 1000-sector `00001.m2ts` (ICB at 100).
 fn empty_ssif_bd_fs(disc: &mut MemDisc) -> udf::UdfFs {
-    let ssif = DirSpec {
-        name: "SSIF".to_string(),
-        icb_lba: 26,
-        dir_data_lba: 27,
-        files: vec![file("00001.ssif", 104, 6000, 0, false)],
-        subdirs: vec![],
-    };
-    let stream = DirSpec {
-        name: "STREAM".to_string(),
-        icb_lba: 22,
-        dir_data_lba: 23,
-        files: vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
-        subdirs: vec![ssif],
-    };
-    let clipinf = DirSpec {
-        name: "CLIPINF".to_string(),
-        icb_lba: 24,
-        dir_data_lba: 25,
-        files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
-        subdirs: vec![],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![stream, clipinf],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
+    let ssif = dir(
+        "SSIF",
+        26,
+        vec![file("00001.ssif", 104, 6000, 0, false)],
+        vec![],
+    );
+    let stream = dir(
+        "STREAM",
+        22,
+        vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
+        vec![ssif],
+    );
+    let clipinf = dir(
+        "CLIPINF",
+        24,
+        vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
+        vec![],
+    );
+    let bdmv = dir("BDMV", 20, vec![], vec![stream, clipinf]);
+    let root = dir("", 10, vec![], vec![bdmv]);
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
     udf::read_filesystem(disc).expect("fs")
@@ -3983,7 +3606,6 @@ impl SectorSource for ReadsWithin {
 
 #[test]
 fn the_playlists_of_one_scan_are_read_up_to_a_limit() {
-    let mut disc = MemDisc::new();
     let mut data = build_mpls(
         &[PiSpec {
             clip_id: *b"00001",
@@ -3995,50 +3617,33 @@ fn the_playlists_of_one_scan_are_read_up_to_a_limit() {
         &[],
     );
     data.resize(1536 * 1024, 0);
-    let stream = DirSpec {
-        name: "STREAM".to_string(),
-        icb_lba: 22,
-        dir_data_lba: 23,
-        files: vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
-        subdirs: vec![],
-    };
-    let clipinf = DirSpec {
-        name: "CLIPINF".to_string(),
-        icb_lba: 24,
-        dir_data_lba: 25,
-        files: vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
-        subdirs: vec![],
-    };
+    let stream = dir(
+        "STREAM",
+        22,
+        vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
+        vec![],
+    );
+    let clipinf = dir(
+        "CLIPINF",
+        24,
+        vec![file_with("00001.clpi", 102, 8000, build_clpi(4000), false)],
+        vec![],
+    );
     // Six names over one 1.5 MiB file.
-    let playlist = DirSpec {
-        name: "PLAYLIST".to_string(),
-        icb_lba: 26,
-        dir_data_lba: 27,
-        files: (801..=806)
+    let playlist = dir(
+        "PLAYLIST",
+        26,
+        (801..=806)
             .map(|i| {
                 let name = format!("00{i}.mpls");
                 file_with(&name, 104, 30000, data.clone(), false)
             })
             .collect(),
-        subdirs: vec![],
-    };
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 20,
-        dir_data_lba: 21,
-        files: Vec::new(),
-        subdirs: vec![stream, clipinf, playlist],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = udf::read_filesystem(&mut disc).expect("fs");
+        vec![],
+    );
+    let bdmv = dir("BDMV", 20, vec![], vec![stream, clipinf, playlist]);
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (disc, udf) = mount(&root);
     let mut src = ReadsWithin {
         disc,
         from: PART_START + 30000,

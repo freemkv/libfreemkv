@@ -2076,7 +2076,7 @@ fn pgc_chapter_times_unknown_and_mixed_rates() {
 
 // ── VMG / VTS through a real UDF image ───────────────────────────────
 
-use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+use crate::udf::fixture::{MemDisc, dir, file_with, mount};
 
 // A VTS_XX_0.IFO: header at sector 0, PGCIT at sector 2, optional PTT_SRPT at sector 3.
 fn build_vts_ifo(audio: u16, subs: u16, pgcs: &[Vec<u8>], ptt: Option<&[u16]>) -> Vec<u8> {
@@ -2102,24 +2102,8 @@ fn video_ts_disc(files: Vec<(&str, Vec<u8>)>) -> (MemDisc, UdfFs) {
         .enumerate()
         .map(|(i, (n, c))| file_with(n, 30 + i as u32, 5000 + 100 * i as u32, c, false))
         .collect();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
-    (disc, udf)
+    let root = dir("", 10, vec![], vec![dir("VIDEO_TS", 20, files, vec![])]);
+    mount(&root)
 }
 
 fn one_pgc() -> Vec<Vec<u8>> {
