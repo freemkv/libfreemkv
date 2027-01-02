@@ -54,8 +54,7 @@ fn se_video_hevc_flags(pid: u16, dynamic_range: u8, color_space: u8, flags: Opti
     out
 }
 
-// CLPI builder. `clpi::parse` reads "HDMV" magic, prog_info_start@12,
-// cpi_start@16, source_packet_count@56. Zeroing prog_info/cpi disables them.
+// CLPI builder. `clpi::packet_count` reads the "HDMV" magic and source_packet_count@56.
 
 // ---------------------------------------------------------------
 // Tests: parse_playlist

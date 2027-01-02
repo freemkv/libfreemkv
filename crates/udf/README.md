@@ -22,8 +22,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`Image` takes anything that reads and seeks. For another source, such as a drive, implement
-`SectorRead`: one method reads sectors, one states the size, and `fault` says what a failed read
+`Image` takes anything that reads and seeks. Two readers do more. `FileSectorSource` reads a large image
+file ahead and keeps it from filling the memory of the system. `DirImage` makes an image of a folder
+with the files of a disc, so that a program needs only one way to read.
+
+For another source, such as a drive, implement `SectorRead`: one method reads sectors, one states the size, and `fault` says what a failed read
 means, so that one bad sector does not end a walk and a lost drive does. The crate does not read
 drives itself, keeps no cache and decrypts nothing: a file of a protected disc comes as it is stored.
 

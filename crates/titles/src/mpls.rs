@@ -614,7 +614,7 @@ fn parse_stream_entry(item: &[u8], pos: usize, stream_type: u8) -> Option<(Strea
 }
 
 // Decode a 3-byte BD-ROM ISO 639-2 language field; NUL/blank/non-letter bytes become empty.
-pub(crate) fn decode_bd_lang(raw: &[u8]) -> String {
+fn decode_bd_lang(raw: &[u8]) -> String {
     let mut words = raw
         .split(|&b| b == 0 || b.is_ascii_whitespace())
         .filter(|w| !w.is_empty());

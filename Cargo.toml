@@ -39,7 +39,7 @@ codegen-units = 1
 #           none of the ripping dependency tree.
 # `rip`   — the full ripping tree (drive lifecycle, disc/UDF/MPLS/CLPI parsing,
 #           AACS/CSS decrypt, PES/mux pipeline, freemkv-unlock seam). All
-#           heavy deps (aacs, css, titles, udf, serde, zip, flate2, crossbeam, memchr,
+#           heavy deps (aacs, css, titles, udf, serde, flate2, crossbeam, memchr,
 #           sha2, base64, socket2, rustix, freemkv-unlock, serde_json) live here.
 # `default = ["rip", "scsi"]` preserves today's full build byte-for-byte;
 # consumers wanting transport only use `default-features = false, features =
@@ -58,7 +58,6 @@ rip = [
     "dep:serde_json",
     "dep:sha2",
     "dep:freemkv-unlock",
-    "dep:zip",
     "dep:flate2",
     "dep:base64",
     "dep:crossbeam-channel",
@@ -92,9 +91,8 @@ sha2 = { version = "0.11", optional = true }
 # Resolved by the git-tag [patch.crates-io] below (re-pinned by
 # release-orchestrate.yml); local dev patches it to ../freemkv-unlock.
 freemkv-unlock = { version = "1.8", optional = true }
-zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 # zlib for Matroska ContentCompression (mkvmerge compresses S_VOBSUB by default); the
-# same backend `zip` already pulls in.
+# backend `zip` in `titles` pulls in too.
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"], optional = true }
 base64 = { version = "0.23", optional = true }
 # Safe TCP keepalive setup for `network://` receive (dead-peer detection);

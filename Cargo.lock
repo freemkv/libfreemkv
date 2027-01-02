@@ -345,6 +345,8 @@ dependencies = [
 name = "freemkv-css"
 version = "0.1.0"
 dependencies = [
+ "freemkv-udf",
+ "tempfile",
  "tracing",
 ]
 
@@ -362,15 +364,19 @@ version = "0.1.0"
 dependencies = [
  "freemkv-menus",
  "freemkv-udf",
+ "memchr",
  "roxmltree",
  "serde",
  "tracing",
+ "zip",
 ]
 
 [[package]]
 name = "freemkv-udf"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "tempfile",
  "tracing",
 ]
 
@@ -525,7 +531,6 @@ dependencies = [
  "socket2",
  "tempfile",
  "tracing",
- "zip",
 ]
 
 [[package]]

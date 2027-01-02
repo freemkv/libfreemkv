@@ -98,8 +98,6 @@ pub mod keys;
 #[cfg(feature = "rip")]
 pub mod keysource;
 #[cfg(feature = "rip")]
-pub mod labels;
-#[cfg(feature = "rip")]
 pub mod mux;
 #[cfg(feature = "rip")]
 pub mod pes;
@@ -125,7 +123,11 @@ pub(crate) mod unlock_bridge;
 pub mod whole_disc;
 
 #[cfg(feature = "rip")]
-pub(crate) use titles::{clpi, ifo, mpls};
+pub(crate) use titles::clpi;
+#[cfg(all(test, feature = "rip"))]
+pub(crate) use titles::ifo;
+#[cfg(feature = "rip")]
+pub use titles::labels;
 
 // ─── Drive lifecycle ────────────────────────────────────────────────────────
 // `Drive::open(path)` → `wait_ready()` → `init()` → `Disc::scan()`. `Drive` owns

@@ -154,3 +154,65 @@ pub fn two_playlist_bd_fs_with_clpi(disc: &mut MemDisc, clpi: Vec<u8>) -> udf::U
     lay_dir(disc, &root);
     udf::read_filesystem(disc).expect("fs")
 }
+
+/// One PlayItem: its clip, its length in seconds, and the primary audio streams
+/// `(pid, coding_type, language)` its own STN table lists.
+pub type StnItem<'a> = (&'a [u8; 5], u32, &'a [(u16, u8, &'a str)]);
+
+/// Build an MPLS whose PlayItems each carry their own STN table.
+pub fn build_mpls_items(items: &[StnItem<'_>]) -> Vec<u8> {
+    let mut pl = vec![0u8; 6];
+    pl.extend_from_slice(&(items.len() as u16).to_be_bytes());
+    pl.extend_from_slice(&[0u8; 2]);
+    for (clip, secs, audio) in items {
+        let mut item = clip.to_vec();
+        item.extend_from_slice(b"M2TS");
+        item.extend_from_slice(&[0u8; 3]);
+        item.extend_from_slice(&0u32.to_be_bytes());
+        item.extend_from_slice(&(secs * 45_000).to_be_bytes());
+        item.extend_from_slice(&[0u8; 12]); // UO mask, misc, still
+        let mut stn = [0u8; 16];
+        stn[5] = audio.len() as u8;
+        item.extend_from_slice(&stn);
+        for (pid, coding, lang) in *audio {
+            item.extend_from_slice(&[3, 0x01]);
+            item.extend_from_slice(&pid.to_be_bytes());
+            item.extend_from_slice(&[5, *coding, 0x61]);
+            item.extend_from_slice(lang.as_bytes());
+        }
+        pl.extend_from_slice(&(item.len() as u16).to_be_bytes());
+        pl.extend_from_slice(&item);
+    }
+    let pl_len = (pl.len() - 4) as u32;
+    pl[0..4].copy_from_slice(&pl_len.to_be_bytes());
+    let mut buf = b"MPLS0200".to_vec();
+    buf.extend_from_slice(&40u32.to_be_bytes());
+    buf.extend_from_slice(&[0u8; 28]);
+    buf.extend_from_slice(&pl);
+    buf
+}
+
+/// A disc with `jar` as `/BDMV/JAR/00000.jar`, its data at `PART_START + 4000`.
+pub fn disc_with_jar(jar: Vec<u8>) -> (MemDisc, udf::UdfFs) {
+    let jar_dir = dir(
+        "JAR",
+        30,
+        vec![file_with("00000.jar", 32, 4000, jar, true)],
+        vec![],
+    );
+    let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
+    mount(&root)
+}
+
+/// A stored zip of `entries`.
+pub fn stored_zip_of(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, body) in entries {
+        w.start_file(name.as_str(), opts).expect("start_file");
+        w.write_all(body).expect("write");
+    }
+    w.finish().expect("finish").into_inner()
+}

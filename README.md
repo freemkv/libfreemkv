@@ -150,7 +150,7 @@ re-exports what it used to offer itself:
 | Crate | Purpose |
 |---|---|
 | [`aacs`](crates/aacs) | Parse AACS files, derive keys and decrypt Blu-ray, UHD and HD DVD content in memory |
-| [`css`](crates/css) | Recognise, crack and descramble CSS sectors in memory |
+| [`css`](crates/css) | Find the title keys of a DVD and descramble it |
 | [`menus`](crates/menus) | Find out what a disc plays first, from its own navigation |
 | [`titles`](crates/titles) | Finds a disc's titles and its main film: the title model, and the parsers of IFO, MPLS, CLPI and XPL |
 | [`udf`](crates/udf) | Read the UDF file system of a disc or an image: the tree, files, and where they lie |

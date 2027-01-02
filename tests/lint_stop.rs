@@ -575,27 +575,27 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
         1,
     ),
     (
-        "src/labels/class_reader.rs",
+        "crates/titles/src/labels/class_reader.rs",
         r#"expect(dead_code,reason="everyJVMS4.4tagisdecoded;labelparsersreadonlysomepayloads")"#,
         1,
     ),
     (
-        "src/labels/class_reader.rs",
+        "crates/titles/src/labels/class_reader.rs",
         r#"expect(dead_code,reason="walkedinfullperJVMS4.1;labelparsersreadthepoolandmethods")"#,
         1,
     ),
     (
-        "src/labels/class_reader.rs",
+        "crates/titles/src/labels/class_reader.rs",
         r#"expect(dead_code,reason="walkedinfullperJVMS4.5/4.6;oftheattributesonly`Code`iskept")"#,
         1,
     ),
     (
-        "src/labels/class_reader.rs",
+        "crates/titles/src/labels/class_reader.rs",
         r#"expect(dead_code,reason="parsedperJVMS4.7.3;thedecodertracksonlythestack")"#,
         1,
     ),
     (
-        "src/labels/class_reader.rs",
+        "crates/titles/src/labels/class_reader.rs",
         r#"expect(dead_code,reason="payloadsarefaultdetailforDebug;callersmatchthevariant")"#,
         1,
     ),

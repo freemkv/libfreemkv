@@ -99,6 +99,7 @@ pub(crate) fn fault(source: &dyn SectorSource, error: &io::Error) -> Fault {
             sense: None,
             ..
         } => Fault::NoAnswer,
+        Error::DiscRead { sense: Some(s), .. } if s.is_css_locked() => Fault::Locked,
         Error::DiscRead { .. } => Fault::Sector,
         _ => Fault::Source,
     }

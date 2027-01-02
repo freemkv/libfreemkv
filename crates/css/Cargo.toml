@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Recognise, crack and descramble CSS, the encryption of DVD-Video"
+description = "Find the title keys of a DVD-Video disc and descramble CSS"
 repository = "https://github.com/freemkv/libfreemkv"
 publish = false
 
@@ -17,3 +17,8 @@ test-util = []
 
 [dependencies]
 tracing = "0.1"
+udf = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+udf = { workspace = true, features = ["test-util"] }

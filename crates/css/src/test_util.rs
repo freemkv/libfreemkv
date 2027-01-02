@@ -8,6 +8,8 @@ thread_local! {
     pub static RECRACK_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Key searches run on this thread.
     pub static CRIB_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Runs of [`crate::crack_key_scan`] on this thread.
+    pub static CRACK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Test fixture: the DVD-Video pack layout every real VOB sector has (13818-1 pack header, no
@@ -104,4 +106,39 @@ pub fn crackable_sector(title_key: &[u8; 5], seed: &[u8; 5], period: usize) -> V
     plaintext[SEED_OFFSET..SEED_OFFSET + 5].copy_from_slice(seed);
     lfsr::scramble_sector(title_key, &mut plaintext);
     plaintext
+}
+
+/// One scrambled pack under `key` and its plaintext, with a crib that cracks, or with none and
+/// nothing a key can be checked on, so that only a key kept from before opens it.
+pub fn sector(key: &[u8; 5], crib: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut plain = vec![0; 2048];
+    dvd_pack_header(&mut plain, 0xE0);
+    plain[0x54..0x59].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55]);
+    for (i, byte) in plain.iter_mut().enumerate().skip(0x59) {
+        *byte = if crib { (i % 4) as u8 } else { (i % 251) as u8 };
+    }
+    let mut wire = plain.clone();
+    lfsr::scramble_sector(key, &mut wire);
+    assert!(scrambled_at(&wire).is_some());
+    assert_eq!(keyless::attack_crib(&wire).is_some(), crib);
+    if crib {
+        assert_eq!(keyless::crack_title_key(&wire), Some(*key));
+    }
+    (wire, plain)
+}
+
+/// A title VOB under `key`: one crib pack (so it cracks) then checkable packs.
+pub fn title_vob(key: &[u8; 5], seed: u32) -> (Vec<u8>, Vec<u8>) {
+    let (w, p) = sector(key, true);
+    let (cw, cp) = checkable_sectors(key, 6, seed);
+    ([w, cw].concat(), [p, cp].concat())
+}
+
+/// Four clear packs with stray scramble bits.
+pub fn stray_packs() -> Vec<u8> {
+    let (_, mut plain) = checkable_sectors(&[0x42, 0x13, 0x37, 0xBE, 0xEF], 4, 1);
+    for pack in plain.chunks_mut(2048) {
+        pack[0x14] |= 0x10;
+    }
+    plain
 }

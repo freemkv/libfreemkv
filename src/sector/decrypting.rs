@@ -17,6 +17,9 @@ use std::sync::Arc;
 use super::SectorSource;
 use super::deferred::{Blanked, UNIT_SECTORS};
 
+// Runs of sectors, each a first sector and a count.
+type Spans = Vec<(u32, u32)>;
+
 /// Decorator: read from `inner`, then run the configured
 /// AACS / CSS decrypt over the bytes that landed in `buf`.
 ///
@@ -66,7 +69,7 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// loose file no key is searched for: clear packs with stray bits pass, else it is refused.
     watch_css: bool,
     /// The title's extents, for a scan from a scrambled pack its clear sample did not reach.
-    css_rest: Option<(Vec<crate::disc::Extent>, u16, crate::Halt)>,
+    css_rest: Option<(Spans, u16, crate::Halt)>,
     /// The rest of the title is scanned for packs nothing could judge while no more of its
     /// sectors than this are left: past those the last scan may have tried.
     css_scan_below: u64,
@@ -106,7 +109,7 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     // HD DVD: the buffer for reads beside a read, kept so a read that does not continue the
     // last one allocates nothing.
     hd_tmp: Vec<u8>,
-    css_titles: Option<crate::css::disc::DiscKeys>,
+    css_titles: Option<crate::css::DiscKeys>,
 }
 
 // HD DVD: how far back a read that starts mid-EVOBU looks for the NV_PCK leading it. An EVOBU
@@ -332,7 +335,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         halt: &crate::Halt,
     ) {
         self.watch_css = true;
-        self.css_rest = Some((extents.to_vec(), batch, halt.clone()));
+        self.css_rest = Some((crate::css::spans(extents), batch, halt.clone()));
     }
 
     /// Report each blanked unit to `ctx` too: an `UnitBlanked` event and its loss counter.
@@ -357,7 +360,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                 Err(crate::error::Error::UdfNotFilesystem) => return Ok(self),
                 Err(e) => return Err(e),
             };
-            let mut titles = crate::css::disc::DiscKeys::new(&fs, &mut self.inner, halt)?;
+            let mut titles = crate::css::disc_keys(&fs, &mut self.inner, halt)?;
             titles.end_at(disc.capacity_sectors);
             let content = titles.content_ranges();
             if !content.is_empty() {
@@ -565,11 +568,17 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
         let content_ref = content.as_deref();
         if let Some(css) = self.css_titles.as_mut() {
             let (inner, halt) = (&mut self.inner, self.css_halt.as_ref());
-            let mut scan = |rest: &[crate::disc::Extent]| {
-                let batch = crate::css::disc::CRACK_BATCH_SECTORS;
+            let mut scan = |rest: &[(u32, u32)]| {
+                let batch = crate::css::CRACK_BATCH_SECTORS;
                 crate::css::crack_rest(&mut *inner, rest, batch, halt)
             };
-            css.decrypt_scanning(lba, &mut buf[..n], &mut self.keys, &mut scan)?;
+            let title_key = match &mut self.keys {
+                DecryptKeys::Css { title_key } => Some(title_key),
+                DecryptKeys::None => None,
+                // A DVD has no AACS keys: `with_disc_css` was called on another disc's reader.
+                DecryptKeys::Aacs { .. } => return Err(crate::error::Error::DecryptFailed),
+            };
+            css.decrypt_scanning(lba, &mut buf[..n], title_key, &mut scan)?;
             let sealed = css.take_unopened();
             if sealed > 0 {
                 self.count_blanked(lba, sealed);
@@ -921,7 +930,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
             use crate::css::verify::{Verdict, opens_most};
             let marks = crate::css::verify::Marks::of(buf);
             let raw = marks.verdict();
-            let Some((extents, batch, halt)) = self.css_rest.clone() else {
+            let Some((spans, batch, halt)) = self.css_rest.clone() else {
                 // A loose file: clear packs with stray bits pass, anything else is refused.
                 if raw == Verdict::Pass {
                     return Ok(());
@@ -936,8 +945,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
                     .filter(|k| raw != Verdict::Pass && opens_most(k, buf));
                 crate::css::crack_buffer(buf).flatten().or(ahead)
             };
-            let rest = crate::css::extents_from(&extents, lba.saturating_add(i as u32));
-            let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();
+            let rest = crate::css::spans_from(&spans, lba.saturating_add(i as u32));
+            let left: u64 = rest.iter().map(|&(_, count)| u64::from(count)).sum();
             let wait = match raw {
                 Verdict::Fail => self.css_cut_below,
                 _ => self.css_scan_below,

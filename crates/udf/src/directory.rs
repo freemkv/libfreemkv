@@ -38,7 +38,7 @@ pub(super) fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) 
 fn damage_cost(e: &Error, reader: &dyn SectorRead) -> Option<u32> {
     match e.fault(reader)? {
         Fault::NoAnswer => Some(2048),
-        Fault::Sector => Some(256),
+        Fault::Sector | Fault::Locked => Some(256),
         Fault::Source | Fault::Ended => None,
     }
 }

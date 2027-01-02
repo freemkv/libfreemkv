@@ -1,13 +1,9 @@
 //! The crate `udf` over a [`SectorSource`], with the errors of this crate.
 
 pub use ::udf::UdfFs;
-pub(crate) use ::udf::image::{
-    MAX_DIR_BYTES, MAX_DIR_DEPTH, MAX_FILE_BYTES, MAX_TOTAL_DIR_ENTRIES, MAX_TOTAL_DIR_SECTORS,
-    NameRule, SectorBytePatch, descriptor_crc16, tag_checksum,
-};
+pub(crate) use ::udf::image::{MAX_TOTAL_DIR_SECTORS, NameRule, SectorBytePatch};
 pub(crate) use ::udf::{
-    ANCHOR_LBA, AbsExtent, DirEntry, FileIndex, MAX_STREAM_EXTENTS, MAX_WALK_RANGES, WHOLE_FILE,
-    merge_ranges, parse_dstring, parse_udf_name,
+    ANCHOR_LBA, AbsExtent, DirEntry, MAX_STREAM_EXTENTS, WHOLE_FILE, merge_ranges,
 };
 
 pub(crate) use crate::sector::buffered::{BufferedSectorReader, MAX_FAILED_REPEATS};

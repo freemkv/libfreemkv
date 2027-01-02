@@ -118,6 +118,23 @@ fn small_reads_share_one_sector_and_a_large_one_is_one_request() {
 }
 
 #[test]
+fn the_end_of_a_file_comes_in_one_request_when_there_is_room_for_its_last_sector() {
+    let (disc, data) = disc();
+    let mut src = FaultyDisc::new(disc, &[], Fault::Sector, 0);
+    let fs = read_filesystem(&mut src).expect("mount");
+    let from = src.reads.len();
+    let mut file = fs.open(&mut src, "/F").expect("open");
+    file.seek(SeekFrom::Start(8192)).expect("seek");
+    let mut buf = [0; 3 * 2048];
+    assert_eq!(file.read(&mut buf).expect("read"), 3000);
+    assert_eq!(buf[..3000], data[8192..]);
+    assert_eq!(file.read(&mut buf).expect("end"), 0);
+    let run = PART_START + 700;
+    let asked = src.reads[from..].iter().filter(|&&l| l >= run);
+    assert_eq!(asked.collect::<Vec<_>>(), [&run]);
+}
+
+#[test]
 fn a_failed_read_is_passed_on_and_what_was_held_is_not_served_for_it() {
     let (disc, data) = disc();
     let mut src = FaultyDisc::new(disc, &[PART_START + 501], Fault::Sector, 0);

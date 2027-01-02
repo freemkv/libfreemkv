@@ -13,6 +13,25 @@ fn an_error_of_udf_keeps_the_code_it_always_had() {
         (U::Unrecorded { path: path() }, E_UDF_UNRECORDED_EXTENT),
         (U::NameCollision { path: path() }, E_DIR_NAME_COLLISION),
         (U::Damaged { lba: 7 }, E_DISC_READ),
+        (U::IsoTooLarge { path: path() }, E_ISO_TOO_LARGE),
+        (
+            U::ImageEndsBeforeRead {
+                lba: 7,
+                have: 1,
+                want: 2,
+            },
+            E_IMAGE_ENDS_BEFORE_READ,
+        ),
+        (U::DirImageUnsupportedTree, E_DIR_IMAGE_UNSUPPORTED_TREE),
+        (U::DirImageSsifUnsupported, E_DIR_IMAGE_SSIF_UNSUPPORTED),
+        (U::DirImagePlacement { path: path() }, E_DIR_IMAGE_PLACEMENT),
+        (U::DirImageFanout { path: path() }, E_DIR_IMAGE_FANOUT),
+        (U::DirImageTooLarge, E_DIR_IMAGE_TOO_LARGE),
+        (U::DirNameTooLong { path: path() }, E_DIR_NAME_TOO_LONG),
+        (
+            U::DirImageFileChanged { path: path() },
+            E_DIR_IMAGE_FILE_CHANGED,
+        ),
         (U::Read(Error::Halted.into()), E_HALTED),
         (U::Read(std::io::Error::other("bus")), E_IO_ERROR),
     ] {
@@ -45,6 +64,22 @@ fn an_error_of_titles_keeps_the_code_it_always_had() {
         (T::Clpi, E_CLPI_PARSE),
         (T::Udf(udf::Error::NotUdf), E_UDF_NOT_FILESYSTEM),
         (T::Udf(stopped), E_HALTED),
+    ] {
+        let text = format!("{error:?}");
+        assert_eq!(Error::from(error).code(), code, "{text}");
+    }
+}
+
+#[test]
+fn an_error_of_css_keeps_the_code_it_always_had() {
+    use ::css::Error as C;
+    let read = |e: Error| C::Udf(udf::Error::Read(e.into()));
+    for (error, code) in [
+        (C::NoKey, E_WHOLE_DISC_KEY_MISSING),
+        (C::Stopped, E_HALTED),
+        (C::Udf(udf::Error::Damaged { lba: 7 }), E_DISC_READ),
+        (read(Error::Halted), E_HALTED),
+        (read(Error::SourceTerminated), E_SOURCE_TERMINATED),
     ] {
         let text = format!("{error:?}");
         assert_eq!(Error::from(error).code(), code, "{text}");

@@ -328,7 +328,7 @@ impl UdfFs {
                     // not the sector's fault and two readable copies that disagree are not.
                     let lost = match read_complete_sector(reader, mirror_lba, &mut copy) {
                         Err(e) => match e.fault(reader) {
-                            Some(Fault::Sector | Fault::NoAnswer) => true,
+                            Some(Fault::Sector | Fault::NoAnswer | Fault::Locked) => true,
                             _ => return Err(e),
                         },
                         Ok(()) => copy.iter().all(|&b| b == 0) && main.iter().any(|&b| b != 0),

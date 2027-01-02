@@ -1,0 +1,624 @@
+use super::*;
+use crate::test_util::{crackable_sector, dvd_pack_header};
+use crate::{descramble_sector, lfsr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use udf::fixture::{FaultyDisc, MemDisc, failed, meant};
+
+// The key a scan that nothing stops gives, if any.
+fn crack_key(
+    reader: &mut dyn SectorRead,
+    extents: &[(u32, u32)],
+    batch_sectors: u16,
+) -> Option<CssState> {
+    match crack_key_outcome(reader, extents, batch_sectors, None) {
+        CrackOutcome::Cracked(state) => Some(state),
+        _ => None,
+    }
+}
+
+// How a whole crack scan ends.
+fn crack_key_outcome(
+    reader: &mut dyn SectorRead,
+    extents: &[(u32, u32)],
+    batch_sectors: u16,
+    stop: Option<&dyn Fn() -> bool>,
+) -> CrackOutcome {
+    crack_key_scan(reader, extents, batch_sectors, stop, MAX_TRIES).outcome
+}
+
+/// `CssState` is reachable via the public `Disc.css` field, so a `{:?}` on a
+/// `Disc` must not print the raw CSS title key. Sentinel byte 213 (0xD5);
+/// `crack_span` is non-secret and none of its values are 213.
+#[test]
+fn css_state_debug_is_redacted() {
+    let s = CssState {
+        title_key: [0xD5; 5],
+        crack_span: Some((10, 20)),
+    };
+    let dbg = format!("{s:?}");
+    assert!(
+        !dbg.contains("213"),
+        "CssState Debug leaked the title key: {dbg}"
+    );
+    assert!(
+        dbg.contains("redacted"),
+        "CssState Debug missing marker: {dbg}"
+    );
+}
+
+// ── crack_key scanning over a mock source ────────────────────────
+
+/// Records every (lba, count) read; returns a caller-supplied flag byte at
+/// 0x14 so we can drive scrambled/clear sectors, or an injected error.
+struct MockSource {
+    reads: std::cell::RefCell<Vec<u32>>,
+    flag_byte: u8,
+    fail_all: bool,
+    /// Every read fails with CSS-locked sense `05/6F/03` (drive refusing
+    /// scrambled reads because the bus-auth gate isn't open).
+    lock_all: bool,
+    /// LBA ranges whose reads fail CSS-locked (a gate that opens elsewhere).
+    locked: Vec<std::ops::Range<u32>>,
+    /// When set, the sector at `crackable.0` is served as a full
+    /// crackable scrambled sector instead of the uniform `flag_byte`
+    /// fill, so the scan can reach `CrackOutcome::Cracked`.
+    crackable: Option<(u32, Vec<u8>)>,
+    /// Sectors actually filled per batch — models the SHORT READ a
+    /// `recovery: true` source may return. `Some(0)` must not spin
+    /// the scan.
+    short_read: Option<usize>,
+}
+
+impl MockSource {
+    fn new(flag_byte: u8) -> Self {
+        Self {
+            reads: std::cell::RefCell::new(Vec::new()),
+            flag_byte,
+            fail_all: false,
+            lock_all: false,
+            locked: Vec::new(),
+            crackable: None,
+            short_read: None,
+        }
+    }
+}
+
+impl SectorRead for MockSource {
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+
+    fn fault(&self, error: &io::Error) -> Fault {
+        meant(error)
+    }
+
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], _retry: bool) -> io::Result<usize> {
+        self.reads.borrow_mut().push(lba);
+        if self.lock_all || self.locked.iter().any(|r| r.contains(&lba)) {
+            return Err(failed(Fault::Locked));
+        }
+        if self.fail_all {
+            return Err(failed(Fault::Sector));
+        }
+        // A short read fills, and reports, fewer sectors than asked.
+        let filled = match self.short_read {
+            Some(k) => k.min(buf.len() / 2048),
+            None => buf.len() / 2048,
+        };
+        let n = filled * 2048;
+        let end = n.min(buf.len());
+        for b in buf[..end].iter_mut() {
+            *b = 0;
+        }
+        // Fill each sector in the batch with the uniform flag byte, EXCEPT a
+        // designated crackable LBA which gets the full synthetic sector.
+        for s in 0..filled as u32 {
+            let sect_lba = lba + s;
+            let base = s as usize * 2048;
+            if base + 2048 > end {
+                break;
+            }
+            match &self.crackable {
+                Some((clba, sector)) if *clba == sect_lba => {
+                    buf[base..base + 2048].copy_from_slice(sector);
+                }
+                _ => {
+                    buf[base + 0x14] = self.flag_byte;
+                    dvd_pack_header(&mut buf[base..base + 2048], 0xE0);
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
+// ── Short reads: the branch nothing exercised ──────────
+// `recovery = true` means a source may return Ok with fewer bytes
+// than asked; no source here did, so `usable`/`advance`/`.max(1)` were dead.
+
+/// A short batch is RE-READ from where it stopped, not skipped. Skipping
+/// would quietly shrink the crack's coverage on exactly the damaged media
+/// where a key is hardest to find.
+#[test]
+fn a_short_read_resumes_from_where_it_stopped() {
+    let mut src = MockSource::new(0x00);
+    src.short_read = Some(1);
+    let ext = [(100, 4)];
+    let _ = crack_key_outcome(&mut src, &ext, 4, None);
+    let reads = src.reads.borrow().clone();
+    assert_eq!(
+        reads,
+        vec![100, 101, 102, 103],
+        "a source that filled one sector per batch must be asked for the \
+             next one, not advanced a whole batch past it"
+    );
+}
+
+/// A source that reads NOTHING must terminate. Without `.max(1)` the
+/// cursor never moves and the budget cannot end the loop — the scan
+/// would spin forever on hostile input.
+#[test]
+fn a_source_that_returns_zero_sectors_terminates() {
+    let mut src = MockSource::new(0x00);
+    src.short_read = Some(0);
+    let ext = [(0, 8)];
+    let outcome = crack_key_outcome(&mut src, &ext, 4, None);
+    assert!(
+        outcome.is_scrambled_uncracked(),
+        "nothing was read → no verdict, fail closed (never Unencrypted)"
+    );
+    assert!(
+        src.reads.borrow().len() <= 8,
+        "the cursor must advance even on an empty read; got {} reads over \
+             an 8-sector extent",
+        src.reads.borrow().len()
+    );
+}
+
+// The 50_000-sector budget must hold even when a source always returns Ok(0): `tried` is
+// charged in the `usable == 0` arm so a short-answering source can't turn off the
+// anti-grind bound.
+#[test]
+fn a_source_that_returns_zero_sectors_still_obeys_the_scan_budget() {
+    const MAX_TRIES: usize = 50_000;
+    let mut src = MockSource::new(0x00);
+    src.short_read = Some(0);
+    // Deliberately LARGER than the budget: if the budget is what stops the
+    // scan, the extent's own length is never reached.
+    let ext = [(0, 60_000)];
+    let _ = crack_key_outcome(&mut src, &ext, 4, None);
+    let reads = src.reads.borrow().len();
+    assert!(
+        reads <= MAX_TRIES,
+        "an Ok(0)-returning source must be stopped by the {MAX_TRIES}-sector \
+             budget, not by the disc-declared extent length; got {reads} reads"
+    );
+}
+
+// crack_key caps total scanned sectors at 50_000 even over a far larger
+// extent, counting every scanned (clear or not) sector toward the budget.
+#[test]
+fn crack_key_caps_total_tries_at_50000() {
+    let mut src = MockSource::new(0x00); // clear sectors, never a hit
+    let extents = [(0, 200_000)];
+    let res = crack_key(&mut src, &extents, 1);
+    assert!(res.is_none(), "clear sectors yield no key");
+    assert_eq!(
+        src.reads.borrow().len(),
+        50_000,
+        "scan must stop at the 50_000-sector budget"
+    );
+}
+
+// ── CrackOutcome: scrambled-but-uncracked vs genuinely unencrypted (Fix 6) ─
+
+/// A scan over CLEAR sectors (scramble flag never set) returns
+/// `Unencrypted` — the content is genuinely plaintext, so proceeding
+/// without a key is correct.
+#[test]
+fn crack_outcome_clear_sectors_is_unencrypted() {
+    let mut src = MockSource::new(0x00); // never scrambled
+    let extents = [(0, 100)];
+    let outcome = crack_key_outcome(&mut src, &extents, 1, None);
+    assert!(
+        matches!(outcome, CrackOutcome::Unencrypted),
+        "no scrambled sector seen → Unencrypted, got {outcome:?}"
+    );
+    // The Option wrapper collapses Unencrypted → None.
+    assert!(crack_key(&mut MockSource::new(0x00), &extents, 1).is_none());
+}
+
+// Fix 6 regression: a scan that SEES scrambled sectors but recovers no
+// key must return ScrambledUncracked (a hard failure), not Unencrypted
+// — the old code muxed scrambled MPEG as plaintext garbage.
+#[test]
+fn crack_outcome_scrambled_uncracked_is_hard_failure() {
+    let mut src = MockSource::new(0x30); // scrambled flag set, no crackable crib
+    let extents = [(0, 100)];
+    let outcome = crack_key_outcome(&mut src, &extents, 1, None);
+    assert!(
+        outcome.is_scrambled_uncracked(),
+        "scrambled sectors seen but no key → ScrambledUncracked, got {outcome:?}"
+    );
+    // The legacy Option wrapper still collapses this to None (the callers
+    // that need the distinction now use crack_key_outcome instead).
+    assert!(crack_key(&mut MockSource::new(0x30), &extents, 1).is_none());
+}
+
+// Every read FAILS: nothing was inspected, so there is no verdict. Must fail
+// closed, never Unencrypted (that muxes scrambled VOBs as clear).
+#[test]
+fn crack_outcome_all_reads_fail_is_not_unencrypted() {
+    let mut src = MockSource::new(0x30);
+    src.fail_all = true; // no sector is ever inspected
+    let extents = [(0, 10)];
+    let outcome = crack_key_outcome(&mut src, &extents, 1, None);
+    assert!(
+        matches!(&outcome, CrackOutcome::Unreadable(e) if meant(e) == Fault::Sector),
+        "nothing inspected → fail closed with the first read error, got {outcome:?}"
+    );
+}
+
+// Fix C: on the INITIAL scan, a drive that refuses every read with
+// CSS-locked sense is encrypted-but-locked → ScrambledUncracked, NOT
+// Unencrypted (the rc4.3 bug: wrongly declared unencrypted → garbage).
+#[test]
+fn crack_outcome_css_locked_initial_is_scrambled_uncracked() {
+    let mut src = MockSource::new(0x30);
+    src.lock_all = true; // every read → 05/6F/03
+    let extents = [(0, 100)];
+    let outcome = crack_key_outcome(&mut src, &extents, 1, None);
+    assert!(
+        outcome.is_scrambled_uncracked(),
+        "every read 6F/03 on the initial scan → ScrambledUncracked, got {outcome:?}"
+    );
+}
+
+// crack_key (the Option wrapper) collapses ScrambledUncracked and Unencrypted alike to
+// None; callers needing to tell them apart must use crack_key_outcome.
+#[test]
+fn crack_key_all_locked_collapses_to_none() {
+    let mut src = MockSource::new(0x30);
+    src.lock_all = true;
+    let extents = [(0, 100)];
+    assert!(crack_key(&mut src, &extents, 1).is_none());
+}
+
+/// Fix F: a fully CSS-locked scan early-bails near `CSS_LOCKED_BAIL`
+/// consecutive locked reads instead of grinding the whole 50_000-sector
+/// budget (the rc5 "stuck Scanning…" hang on a wedged bridge).
+#[test]
+fn crack_css_locked_scan_early_bails() {
+    let mut src = MockSource::new(0x30);
+    src.lock_all = true;
+    let extents = [(0, 10_000)];
+    let _ = crack_key_outcome(&mut src, &extents, 1, None);
+    let n = src.reads.borrow().len();
+    assert_eq!(
+        n, CSS_LOCKED_BAIL as usize,
+        "locked scan bails at exactly {CSS_LOCKED_BAIL} reads, not 10000; read {n}"
+    );
+}
+
+// A locked run shorter than the bail, then an open gate, must reach the sector.
+#[test]
+fn a_short_locked_run_before_an_open_gate_still_cracks() {
+    let key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
+    let last = CSS_LOCKED_BAIL - 1;
+    let mut src = MockSource::new(0x00);
+    src.locked.push(0..last);
+    src.crackable = Some((last, crackable_sector(&key, &[1, 2, 3, 4, 5], 8)));
+    let extents = [(0, 10_000)];
+    let outcome = crack_key_outcome(&mut src, &extents, 1, None);
+    assert!(
+        matches!(outcome, CrackOutcome::Cracked(_)),
+        "got {outcome:?}"
+    );
+}
+
+// A readable batch resets the locked run: two sub-bail runs split by one open read never bail.
+#[test]
+fn a_readable_batch_resets_the_locked_run() {
+    let key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
+    let run = CSS_LOCKED_BAIL - 1;
+    let mut src = MockSource::new(0x00);
+    src.locked = vec![0..run, run + 1..2 * run + 1];
+    src.crackable = Some((2 * run + 1, crackable_sector(&key, &[1, 2, 3, 4, 5], 8)));
+    let extents = [(0, 10_000)];
+    let outcome = crack_key_outcome(&mut src, &extents, 1, None);
+    assert!(
+        matches!(outcome, CrackOutcome::Cracked(_)),
+        "got {outcome:?}"
+    );
+}
+
+// The budget spans ALL extents, not per-extent: two extents summing past
+// the cap must still stop at 50_000 total reads.
+#[test]
+fn crack_key_budget_is_shared_across_extents() {
+    let mut src = MockSource::new(0x00);
+    let extents = [(0, 40_000), (100_000, 40_000)];
+    let res = crack_key(&mut src, &extents, 1);
+    assert!(res.is_none());
+    assert_eq!(
+        src.reads.borrow().len(),
+        50_000,
+        "the 50_000 budget is shared across all extents"
+    );
+}
+
+// crack_key scans sequentially from each extent's start_lba: reads must
+// begin at start_lba, start_lba+1, ...
+#[test]
+fn crack_key_scans_from_extent_start_lba() {
+    let mut src = MockSource::new(0x00);
+    let extents = [(5_000, 4)];
+    let _ = crack_key(&mut src, &extents, 1);
+    let reads = src.reads.borrow();
+    assert_eq!(
+        &reads[..],
+        &[5_000, 5_001, 5_002, 5_003],
+        "sequential scan from start_lba"
+    );
+}
+
+// A read error on a sector does NOT abort the scan: crack_key keeps
+// scanning subsequent sectors, and every sector in a small failing
+// extent is attempted.
+#[test]
+fn crack_key_continues_past_read_errors() {
+    let mut src = MockSource::new(0x30);
+    src.fail_all = true;
+    let extents = [(0, 10)];
+    let res = crack_key(&mut src, &extents, 1);
+    assert!(res.is_none());
+    assert_eq!(
+        src.reads.borrow().len(),
+        10,
+        "read errors must not abort the scan"
+    );
+}
+
+// Empty extents (no sectors) -> crack_key reads nothing and returns None;
+// a zero-sector extent must not read its start_lba.
+#[test]
+fn crack_key_empty_extent_reads_nothing() {
+    let mut src = MockSource::new(0x30);
+    let extents = [(42, 0)];
+    let res = crack_key(&mut src, &extents, 1);
+    assert!(res.is_none());
+    assert_eq!(
+        src.reads.borrow().len(),
+        0,
+        "zero-sector extent reads nothing"
+    );
+}
+
+// No extents at all -> immediate None, zero reads.
+#[test]
+fn crack_key_no_extents_is_none() {
+    let mut src = MockSource::new(0x30);
+    let res = crack_key(&mut src, &[], 1);
+    assert!(res.is_none());
+    assert_eq!(src.reads.borrow().len(), 0);
+}
+
+// ── Scan-level Cracked branch + per-VTS re-crack success (audit §2 / §5 #8) ─
+
+// SCAN-LEVEL CRACKED: exercises the Cracked branch and crack_span recording end-to-end,
+// previously untested.
+#[test]
+fn crack_outcome_reaches_cracked_with_span() {
+    let title_key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
+    let seed = [0x11, 0x22, 0x33, 0x44, 0x55];
+    let crackable = crackable_sector(&title_key, &seed, 8);
+    // The crackable sector sits a few sectors into the extent.
+    let mut src = MockSource::new(0x00); // surrounding sectors: clear
+    src.crackable = Some((1003, crackable.clone()));
+    let extents = [(1000, 50)];
+    let outcome = crack_key_outcome(&mut src, &extents, 4, None);
+    let state = match outcome {
+        CrackOutcome::Cracked(s) => s,
+        other => panic!("expected Cracked, got {other:?}"),
+    };
+    // The recovered key descrambles the crackable sector body.
+    let mut test = crackable.clone();
+    descramble_sector(&state.title_key, &mut test);
+    let mut plain = crackable;
+    lfsr::descramble_sector(&title_key, &mut plain);
+    assert_eq!(
+        &test[0x80..],
+        &plain[0x80..],
+        "recovered key must round-trip the scrambled sector body"
+    );
+    // crack_span = half-open [start, start+count) of the scanned extent.
+    assert_eq!(
+        state.crack_span,
+        Some((1000, 1050)),
+        "crack_span must record the extent LBA span for per-VTS routing"
+    );
+}
+
+// `is_scrambled_uncracked` must be FALSE for Cracked/Unencrypted too, not just TRUE for
+// ScrambledUncracked, else clear/cracked discs alike get routed to a hard error.
+#[test]
+fn is_scrambled_uncracked_is_true_for_that_case_and_false_for_the_other_two() {
+    let extents = [(1000, 50)];
+
+    // Cracked: a real crackable sector in an otherwise clear scan.
+    let title_key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
+    let seed = [0x11, 0x22, 0x33, 0x44, 0x55];
+    let mut cracked_src = MockSource::new(0x00);
+    cracked_src.crackable = Some((1003, crackable_sector(&title_key, &seed, 8)));
+    let cracked = crack_key_outcome(&mut cracked_src, &extents, 4, None);
+    assert!(
+        matches!(cracked, CrackOutcome::Cracked(_)),
+        "fixture malformed — expected a real crack, got {cracked:?}"
+    );
+    assert!(
+        !cracked.is_scrambled_uncracked(),
+        "a disc whose key WAS recovered is not scrambled-uncracked; saying \
+             so aborts a rip that had its key in hand"
+    );
+
+    // Unencrypted: scramble flag never set across the scan.
+    let mut clear_src = MockSource::new(0x00);
+    let clear = crack_key_outcome(&mut clear_src, &extents, 4, None);
+    assert!(
+        matches!(clear, CrackOutcome::Unencrypted),
+        "fixture malformed — expected Unencrypted, got {clear:?}"
+    );
+    assert!(
+        !clear.is_scrambled_uncracked(),
+        "a genuinely plaintext disc is not scrambled-uncracked; saying so \
+             turns every unencrypted DVD into a hard CSS key error"
+    );
+
+    // ScrambledUncracked: scrambled sectors seen, no crackable crib.
+    let mut locked_src = MockSource::new(0x30);
+    let locked = crack_key_outcome(&mut locked_src, &extents, 4, None);
+    assert!(
+        matches!(locked, CrackOutcome::ScrambledUncracked),
+        "fixture malformed — expected ScrambledUncracked, got {locked:?}"
+    );
+    assert!(
+        locked.is_scrambled_uncracked(),
+        "scrambled sectors seen and no key recovered IS the hard-failure case"
+    );
+}
+
+// CSS_ERROR WIRING: an all-locked synthetic ISO across MULTIPLE extents must produce
+// ScrambledUncracked, the signal disc/mod.rs converts into css_error = CssKeyMissing.
+#[test]
+fn all_locked_synthetic_iso_yields_css_key_missing_signal() {
+    let mut src = MockSource::new(0x30);
+    src.lock_all = true; // every read → 05/6F/03 across the whole "ISO"
+    let extents = [(0, 30), (5_000, 30)];
+    let outcome = crack_key_outcome(&mut src, &extents, 16, None);
+    assert!(
+        outcome.is_scrambled_uncracked(),
+        "all-locked ISO → ScrambledUncracked (the css_error=CssKeyMissing \
+             signal), got {outcome:?}"
+    );
+    // The legacy Option wrapper still collapses it to None — callers that
+    // surface the hard error must use crack_key_outcome, which this proves.
+    let mut src2 = MockSource::new(0x30);
+    src2.lock_all = true;
+    assert!(crack_key(&mut src2, &extents, 16).is_none());
+}
+
+// PER-VTS RE-CRACK SUCCESS: a re-crack over a DIFFERENT VTS's extents finds that VTS's own
+// key, proving it is genuinely re-derived, not reused.
+#[test]
+fn recrack_succeeds_on_other_vts_extents() {
+    let title_key = [0xFE, 0xDC, 0xBA, 0x98, 0x76];
+    let seed = [0x00, 0xFF, 0x80, 0x7F, 0x01];
+    let crackable = crackable_sector(&title_key, &seed, 5);
+    let mut src = MockSource::new(0x00);
+    // The second VTS lives at a disjoint LBA range; its crackable sector is
+    // the first one in the extent.
+    src.crackable = Some((9000, crackable));
+    let other_vts = [(9000, 20)];
+    let state = crack_key(&mut src, &other_vts, 4).expect("re-crack must recover a key");
+    assert_eq!(
+        state.crack_span,
+        Some((9000, 9020)),
+        "re-crack span must reflect the OTHER VTS extents, not a reused span"
+    );
+}
+
+// Reader whose every read fails with a NON-CSS-locked error.
+struct AlwaysFails;
+impl SectorRead for AlwaysFails {
+    fn read_sectors(&mut self, _lba: u32, _buf: &mut [u8], _retry: bool) -> io::Result<usize> {
+        Err(failed(Fault::NoAnswer))
+    }
+
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+}
+
+// Cancelled mid-scan after only CLEAR sectors: the scan is truncated and must
+// not hand a public caller an Unencrypted verdict.
+#[test]
+fn a_halted_scan_is_not_unencrypted() {
+    struct ClearThenStop<'a>(&'a AtomicBool);
+    impl SectorRead for ClearThenStop<'_> {
+        fn read_sectors(&mut self, _lba: u32, buf: &mut [u8], _retry: bool) -> io::Result<usize> {
+            buf.fill(0);
+            self.0.store(true, Ordering::Release); // operator Stop lands during the scan
+            Ok(buf.len())
+        }
+
+        fn capacity_sectors(&self) -> u32 {
+            0
+        }
+    }
+    let stop = AtomicBool::new(false);
+    let ext = [(100, 64)];
+    let out = crack_key_outcome(
+        &mut ClearThenStop(&stop),
+        &ext,
+        16,
+        Some(&|| stop.load(Ordering::Acquire)),
+    );
+    assert!(matches!(out, CrackOutcome::Halted), "got {out:?}");
+}
+
+// A crafted extent near u32::MAX must not overflow `start_lba + i`.
+#[test]
+fn crack_scan_does_not_overflow_an_extent_near_u32_max() {
+    let ext = [(u32::MAX - 1, 8)];
+    let _ = crack_key_outcome(&mut AlwaysFails, &ext, 1, None);
+}
+
+// A first batch with no scrambled PES, then a scrambled region that will not read: the
+// unreadable sectors outnumber the inspected ones, so the scan must not call it clear.
+#[test]
+fn a_clear_head_then_unreadable_tail_is_not_unencrypted() {
+    let tail: Vec<u32> = (2..200).collect();
+    let mut src = FaultyDisc::new(MemDisc::new(), &tail, Fault::NoAnswer, 0);
+    let out = crack_key_outcome(&mut src, &[(0, 200)], 2, None);
+    assert!(matches!(out, CrackOutcome::Unreadable(_)), "got {out:?}");
+}
+
+// A read after which no other can succeed ends the scan there, with its error: it is neither
+// ground through the sector budget nor taken for a clear or dirty disc.
+#[test]
+fn a_read_that_ends_all_reading_ends_the_scan() {
+    for (at, reads) in [(0, 1), (32, 3)] {
+        let mut src = FaultyDisc::new(MemDisc::new(), &[at], Fault::Ended, 0);
+        let out = crack_key_outcome(&mut src, &[(0, 10_000)], 16, None);
+        assert!(
+            matches!(&out, CrackOutcome::Unreadable(e) if meant(e) == Fault::Ended),
+            "{out:?}"
+        );
+        assert_eq!(src.reads.len(), reads, "{out:?}");
+    }
+}
+
+#[test]
+fn spans_before_keeps_the_last_sectors_in_file_order() {
+    let before = |lba, max| spans_before(&[(0, 100), (500, 100)], lba, max);
+    assert_eq!(before(510, 30), [(80, 20), (500, 10)]);
+    assert_eq!(before(510, 5), [(505, 5)]);
+    assert!(before(0, 30).is_empty());
+    assert!(before(300, 30).is_empty());
+}
+
+#[test]
+fn a_scan_that_finds_a_key_still_says_what_it_missed() {
+    let mut src = MockSource::new(0);
+    src.locked = std::iter::once(0..1).collect();
+    let sector = crackable_sector(
+        &[0x11, 0x22, 0x33, 0x44, 0x55],
+        &[0x00, 0xFF, 0x80, 0x7F, 0x01],
+        5,
+    );
+    src.crackable = Some((1, sector));
+    let extents = [(0, 4)];
+    let got = crack_rest(&mut src, &extents, 1, None).unwrap();
+    assert!(got.key.is_some());
+    assert!(got.missed, "the locked sector was never inspected");
+}

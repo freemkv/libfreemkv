@@ -2,9 +2,11 @@
 
 mod bytes;
 mod directory;
+mod dirimage;
 mod error;
 mod extents;
 mod file;
+mod file_sector_source;
 mod files;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fixture;
@@ -14,19 +16,24 @@ mod ranges;
 mod read;
 mod rename;
 
+pub use dirimage::DirImage;
+#[doc(hidden)]
+pub use dirimage::is_nav_pack;
 pub use error::{Error, Result};
 pub use extents::AbsExtent;
 pub use file::File;
+pub use file_sector_source::FileSectorSource;
 #[doc(hidden)]
 pub use mount::{ANCHOR_LBA, open_volume};
 #[doc(hidden)]
-pub use names::{parse_dstring, parse_udf_name};
+pub use names::parse_udf_name;
 #[doc(hidden)]
 pub use ranges::merge_ranges;
 pub use read::{Fault, Image, SectorRead};
 
 use extents::MetaMap;
 use mount::{MetadataMirror, mount};
+use names::parse_dstring;
 use read::read_sector;
 
 /// For programs that write or patch images.
