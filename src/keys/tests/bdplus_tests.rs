@@ -3,8 +3,22 @@
 use super::*;
 use crate::keys::bdplus;
 use crate::keysource::DiscFile;
+use std::io::Read as _;
 
-type Handed = Arc<Mutex<Vec<std::result::Result<Vec<DiscFile>, u16>>>>;
+/// What a source was handed: names and bytes, or the code of an error.
+type Files = std::result::Result<Vec<(String, Vec<u8>)>, u16>;
+type Handed = Arc<Mutex<Vec<Files>>>;
+
+fn read_all(files: Result<Vec<DiscFile>>) -> Files {
+    let mut all = Vec::new();
+    for mut file in files.map_err(|e| e.code())? {
+        let mut data = Vec::new();
+        file.data.read_to_end(&mut data).map_err(|_| 0u16)?;
+        assert_eq!(file.bytes, data.len() as u64, "{}", file.name);
+        all.push((file.name, data));
+    }
+    Ok(all)
+}
 
 /// A key service with no key for the disc, which asks for the BD+ files if `asks`.
 struct Service {
@@ -19,7 +33,7 @@ impl Service {
             halt.cancel();
         }
         if self.asks {
-            let files = ctx.bdplus_files().map_err(|e| e.code());
+            let files = read_all(ctx.bdplus_files());
             self.handed.lock().unwrap().push(files);
         }
         Ok(Vec::new())
@@ -41,10 +55,7 @@ fn lookup(
     reader: &mut dyn SectorSource,
     asks: bool,
     stop: bool,
-) -> (
-    Result<KeyResolution>,
-    Vec<std::result::Result<Vec<DiscFile>, u16>>,
-) {
+) -> (Result<KeyResolution>, Vec<Files>) {
     let handed = Handed::default();
     let halt = Halt::new();
     let (seen, h) = (handed.clone(), stop.then(|| halt.clone()));
@@ -85,17 +96,42 @@ fn bytes_of(fx: &Fx, i: usize) -> Vec<u8> {
     fx.img.image[start as usize * 2048..][..sectors as usize * 2048].to_vec()
 }
 
+// From a disc that is read at once, and from an image file.
 #[test]
 fn a_source_gets_every_svm_file_unchanged_and_nothing_of_the_backup() {
     let fx = bdplus_disc();
-    let (got, handed) = lookup(&fx, &mut fx.source(), true, false);
-    assert!(got.is_err(), "the service has no key");
-    assert!(!handed.is_empty());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &fx.img.image).unwrap();
+    let mut image = crate::FileSectorSource::open(file.path()).unwrap();
+    assert!(image.reopen().is_some() && fx.source().reopen().is_none());
     let want = vec![
         ("00000.svm".to_string(), bytes_of(&fx, 2)),
         ("00001.svm".to_string(), bytes_of(&fx, 1)),
     ];
-    assert!(handed.iter().all(|files| *files == Ok(want.clone())));
+    for disc in [&mut image as &mut dyn SectorSource, &mut fx.source()] {
+        let (got, handed) = lookup(&fx, disc, true, false);
+        assert!(got.is_err(), "the service has no key");
+        assert!(!handed.is_empty());
+        assert!(handed.iter().all(|files| *files == Ok(want.clone())));
+    }
+}
+
+// The files outlive the lookup, on another thread, and only then are they read.
+#[test]
+fn the_files_of_an_image_are_read_when_their_bytes_are() {
+    let fx = bdplus_disc();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &fx.img.image).unwrap();
+    let files = {
+        let mut image = crate::FileSectorSource::open(file.path()).unwrap();
+        bdplus::files(&mut image, fx.disc.capacity_sectors)
+    };
+    let mut changed = fx.img.image.clone();
+    let (start, sectors) = fx.file(1);
+    changed[start as usize * 2048..][..sectors as usize * 2048].fill(0x77);
+    std::fs::write(file.path(), &changed).unwrap();
+    let read = std::thread::spawn(move || read_all(files)).join().unwrap();
+    assert_eq!(read.unwrap()[1].1, vec![0x77; sectors as usize * 2048]);
 }
 
 #[test]
@@ -132,12 +168,12 @@ fn a_request_for_segment_keys_can_ask_for_them_too() {
     let mut handed = Vec::new();
     let capacity = fx.disc.capacity_sectors;
     let _ = crate::keys::fmts::anchor(&mut fx.source(), &layout, None, &mut |reader, _| {
-        handed.push(bdplus::files(reader, capacity).unwrap());
+        handed.push(read_all(bdplus::files(reader, capacity)));
         Ok(None)
     });
     assert!(!handed.is_empty());
     let want = vec![("00000.svm".to_string(), bytes_of(&fx, 3))];
-    assert!(handed.iter().all(|files| *files == want));
+    assert!(handed.iter().all(|files| *files == Ok(want.clone())));
 }
 
 #[test]
@@ -184,10 +220,14 @@ fn a_folder_hands_over_its_files_too() {
     write("BDSVM/BACKUP/00000.svm", b"backup");
     let mut disc = crate::DirImage::open(dir.path()).unwrap();
     let capacity = disc.capacity_sectors();
-    let want: Vec<DiscFile> = vec![
+    let want: Vec<(String, Vec<u8>)> = vec![
         ("00000.svm".into(), vec![0x5A; 5_000]),
         ("00001.SVM".into(), b"short".to_vec()),
         ("00002.svm".into(), Vec::new()),
     ];
-    assert_eq!(bdplus::files(&mut disc, capacity).unwrap(), want);
+    assert_eq!(read_all(bdplus::files(&mut disc, capacity)), Ok(want));
+    // A file that is gone when it is read is an error too.
+    let files = bdplus::files(&mut disc, capacity);
+    std::fs::remove_file(dir.path().join("BDSVM/00000.svm")).unwrap();
+    assert!(read_all(files).is_err());
 }

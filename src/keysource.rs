@@ -119,8 +119,15 @@ impl std::fmt::Debug for DiscInputs {
     }
 }
 
-/// A file of the disc: its name and its bytes.
-pub type DiscFile = (String, Vec<u8>);
+/// A file of the disc.
+pub struct DiscFile {
+    /// Its name, without the folder.
+    pub name: String,
+    /// Its size.
+    pub bytes: u64,
+    /// Its bytes: all of them, or an error.
+    pub data: Box<dyn std::io::Read + Send>,
+}
 
 /// A lazy view of a disc's AACS material, handed to [`KeySource::get_unit_keys`] so a
 /// source can drive the derivation chain without holding the disc reader.
@@ -158,8 +165,12 @@ pub trait ResolveCtx {
     }
     /// Every file `*.svm` of the disc's `BDSVM` folder (BD+), name and bytes as they are on the
     /// disc; not those of `BDSVM/BACKUP`. Empty when the disc has none, or for a ctx without
-    /// a disc. Each call reads them from the disc, so call it only for a service that asks for
-    /// them. An error when one cannot be read: never a part of them.
+    /// a disc.
+    ///
+    /// Call it only for a service that asks for them, and once: they can be 256 MiB. From a
+    /// live drive each call reads all of them into memory, and is an error when one cannot be
+    /// read. Those of an image or a folder are read one by one as their `data` is, which may
+    /// be later and on another thread.
     fn bdplus_files(&self) -> Result<Vec<DiscFile>, Error> {
         Ok(Vec::new())
     }

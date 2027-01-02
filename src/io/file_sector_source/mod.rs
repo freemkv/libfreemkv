@@ -160,6 +160,23 @@ impl SectorSource for FileSectorSource {
         self.capacity
     }
 
+    // Reads are positioned, so the two do not disturb each other.
+    fn reopen(&self) -> Option<Box<dyn SectorSource>> {
+        // A device node may be a live drive.
+        if !self.file.metadata().is_ok_and(|m| m.is_file()) {
+            return None;
+        }
+        Some(Box::new(Self {
+            file: self.file.try_clone().ok()?,
+            capacity: self.capacity,
+            drop_window: (0, 0),
+            drop_chunk_bytes: self.drop_chunk_bytes,
+            padded_len: self.padded_len,
+            #[cfg(target_os = "macos")]
+            prefetch_window: macos::PrefetchWindow::default(),
+        }))
+    }
+
     fn read_sectors(
         &mut self,
         lba: u32,
