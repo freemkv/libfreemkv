@@ -27,9 +27,10 @@
 //! ```
 
 use super::mpls_universal::normalize_language;
-use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, xml};
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
+use super::{
+    LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, element_hint, xml,
+};
+use udf::{SectorRead, UdfFs};
 
 /// Detect a Fox disc.
 ///
@@ -40,14 +41,14 @@ use crate::udf::UdfFs;
 /// discs ship no loose `dcx.xml`). This attributes the disc to Fox even
 /// though [`parse`] cannot decode that bytecode form yet — see the Phase 2
 /// note at the bottom of this file.
-pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
+pub fn detect(reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     if super::jar_file_exists(udf, "dcx.xml") {
         return true;
     }
     super::jar::any_jar_has_prefix(reader, udf, super::jar::FOX_PREFIX)
 }
 
-pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let data = super::read_jar_file(reader, udf, "dcx.xml")?;
     let text = String::from_utf8_lossy(&data);
 
@@ -68,13 +69,9 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
 }
 
 /// The feature playlist hint for a `dcx.xml` doc: the selected feature's
-/// authoring id (see [`super::authored_hint`]).
+/// authoring id.
 pub(crate) fn feature_hint(text: &str) -> Option<super::FeaturePlaylistHint> {
     element_hint(select_feature_playlist(text)?)
-}
-
-fn element_hint(feature: &str) -> Option<super::FeaturePlaylistHint> {
-    super::authored_hint(&xml::attr(feature, "id")?)
 }
 
 // Build stream labels from a `dcx.xml` doc (test/harness entry). Scoped to the

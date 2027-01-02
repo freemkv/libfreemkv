@@ -8,16 +8,15 @@
 //! Language-only hint; runs at [`Confidence::Low`](super::Confidence::Low).
 
 use super::{ParseResult, StreamLabel, StreamLabelType, vocab};
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
+use udf::{SectorRead, UdfFs};
 
-pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
+pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     super::jar_inventory(udf)
         .iter()
         .any(|f| filename_lang(f).is_some())
 }
 
-pub fn parse(_reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+pub fn parse(_reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let names = super::jar_inventory(udf);
     let labels = labels_from_filenames(&names);
     if labels.is_empty() {

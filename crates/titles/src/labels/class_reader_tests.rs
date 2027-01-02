@@ -42,7 +42,7 @@ fn slice_boundary_is_inclusive_of_the_final_byte() {
 fn rejects_non_class_bytes() {
     match ClassFile::parse(b"\x00\x01\x02\x03DEAD") {
         Err(Error::BadMagic(_)) | Err(Error::UnexpectedEof { .. }) => {}
-        Err(other) => panic!("expected magic/eof error, got {:?}", other),
+        Err(other) => panic!("expected magic/eof error, got {other:?}"),
         Ok(_) => panic!("expected error, got Ok"),
     }
 }
@@ -290,7 +290,7 @@ fn parse_rejects_wrong_magic() {
     let buf = vec![0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0];
     match ClassFile::parse(&buf) {
         Err(Error::BadMagic(0xDEADBEEF)) => {}
-        Err(other) => panic!("expected BadMagic, got {:?}", other),
+        Err(other) => panic!("expected BadMagic, got {other:?}"),
         Ok(_) => panic!("expected BadMagic error, got Ok"),
     }
 }
@@ -703,7 +703,7 @@ fn constant_pool_long_entry_occupies_two_slots_via_real_parse() {
     assert_eq!(cf.constant_pool.utf8(2), None);
     match cf.constant_pool.get(1) {
         Some(CpInfo::Long(v)) => assert_eq!(*v, 0x1122_3344_5566_7788u64 as i64),
-        other => panic!("expected Long at index 1, got {:?}", other),
+        other => panic!("expected Long at index 1, got {other:?}"),
     }
 }
 

@@ -664,8 +664,7 @@ pub(crate) fn one_item_mpls(clip_id: &[u8; 5]) -> Vec<u8> {
     buf
 }
 
-/// A CLPI with only the fields `clpi::parse` needs: magic, zeroed section
-/// starts, and the source packet count at 56.
+/// A CLPI with only the fields `clpi::packet_count` needs: magic and the source packet count at 56.
 pub(crate) fn minimal_clpi(source_packets: u32) -> Vec<u8> {
     let mut d = vec![0u8; 60];
     d[0..4].copy_from_slice(b"HDMV");

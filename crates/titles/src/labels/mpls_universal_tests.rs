@@ -99,7 +99,7 @@ fn mpls_bytes(clip: &[u8; 5], pid: u16) -> Vec<u8> {
 // between them is skipped, not fatal.
 #[test]
 fn parse_dedups_across_playlists_and_skips_a_bad_one() {
-    use crate::udf::fixture::*;
+    use udf::fixture::*;
     let files = vec![
         file_with("00800.mpls", 32, 8200, mpls_bytes(b"00001", 0x1100), false),
         file_with("00801.mpls", 33, 8300, b"not an mpls".to_vec(), false),
@@ -207,7 +207,7 @@ fn mpls_pg_streams_become_subtitle_labels() {
     assert_eq!(labels[2].language, "fra");
 }
 
-// titles::bluray drops coding_type==0 (STN padding) from the stream list that stream_number
+// `bluray` drops coding_type==0 (STN padding) from the stream list that stream_number
 // binds against, so it must not be counted here.
 #[test]
 fn padding_stn_entry_does_not_consume_a_label_slot() {
@@ -229,7 +229,7 @@ fn padding_stn_entry_does_not_consume_a_label_slot() {
     );
 }
 
-// A PG coding_type in an audio STN slot is a real, documented shape; titles::bluray
+// A PG coding_type in an audio STN slot is a real, documented shape; `bluray`
 // classifies it Subtitle, so this module must match.
 #[test]
 fn pg_coding_type_in_an_audio_slot_counts_as_a_subtitle() {
@@ -381,9 +381,7 @@ fn coding_type_to_codec_hint_table() {
         assert_eq!(
             codec_name(*ct),
             *expected,
-            "coding_type 0x{:02X} should map to {}",
-            ct,
-            expected
+            "coding_type 0x{ct:02X} should map to {expected}"
         );
     }
     // Unknown bytes return empty.
@@ -609,7 +607,7 @@ fn normalize_language_lowercases_and_trims() {
 // tables give the same labels, and a kept table is used.
 #[test]
 fn parse_reuses_the_playlists_the_scan_kept() {
-    use crate::udf::fixture::*;
+    use udf::fixture::*;
     let files = vec![
         file_with("00800.mpls", 32, 8200, mpls_bytes(b"00001", 0x1100), false),
         file_with("00801.mpls", 33, 8300, b"not an mpls".to_vec(), false),
@@ -651,7 +649,7 @@ fn parse_reuses_the_playlists_the_scan_kept() {
 /// whose STN lists it, so one PID in two short clips stays two streams.
 #[test]
 fn a_unioned_stream_is_named_by_the_clip_that_carries_it() {
-    use super::super::clpi_orphan_tests::build_mpls_items;
+    use crate::test_util::bluray::build_mpls_items;
     let playlist = |extra: &[u8; 5], lang| {
         let feature = [(0x1100, 0x83, "eng")];
         let short = [(0x1100, 0x81, "eng"), (0x1103, 0x81, lang)];

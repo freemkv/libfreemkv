@@ -6,8 +6,7 @@
 //! Token format: `{lang}_{codec?}_{purpose?}_{region?}_`
 
 use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, text, vocab};
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
+use udf::{SectorRead, UdfFs};
 
 /// Known audio codec tokens
 const AUDIO_CODECS: &[&str] = &["MLP", "AC3", "DTS", "DDL", "WAV", "AC"];
@@ -78,11 +77,11 @@ impl UnknownParts {
     }
 }
 
-pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
+pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     super::jar_file_exists(udf, "bluray_project.bin")
 }
 
-pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let data = super::read_jar_file(reader, udf, "bluray_project.bin")?;
     // The token grammar is `{lang3}_{codec?}_{purpose?}_{region?}_` so the
     // shortest meaningful run is 4 chars (lang + underscore). The extractor caps run count (untrusted blob).
@@ -128,7 +127,7 @@ fn feature_start(data: &[u8]) -> Option<usize> {
 
 // Walk the feature section's token strings, emitting a `StreamLabel` per
 // editorial token in STN order. Split out from `parse` for unit-testing
-// without a `SectorSource`/`UdfFs`.
+// without a `SectorRead`/`UdfFs`.
 fn assign_labels(strings: &[String], unknown: &mut UnknownParts) -> Vec<StreamLabel> {
     // The authoritative per-feature stream list lives in `FPL_` (FeaturePlaylist), in
     // STN order. `SEG_*` menu segments can carry stray tokens, so anchor on `FPL_` when

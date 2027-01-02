@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::bluray::{disc_with_jar, stored_zip_of};
 
 // A budget no test fixture can exhaust.
 fn unbounded() -> u64 {
@@ -242,8 +243,8 @@ fn try_each_resource_reads_non_class_entries_and_skips_classes() {
 
 #[test]
 fn is_jar_matches_files_with_a_case_insensitive_extension() {
-    let is_jar = |e: &crate::udf::DirEntry| crate::labels::is_file(e, ".jar");
-    let entry = |name: &str, is_dir| crate::udf::DirEntry {
+    let is_jar = |e: &udf::DirEntry| crate::labels::is_file(e, ".jar");
+    let entry = |name: &str, is_dir| udf::DirEntry {
         name: name.to_string(),
         is_dir,
         meta_lba: 0,
@@ -346,18 +347,16 @@ fn budget_bounds_total_inflation() {
 }
 
 // Counts sectors read through it.
-struct Counting<'a>(&'a mut crate::udf::fixture::MemDisc, u64);
+struct Counting<'a>(&'a mut udf::fixture::MemDisc, u64);
 
-impl SectorSource for Counting<'_> {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> crate::error::Result<usize> {
-        self.1 += u64::from(count);
-        self.0.read_sectors(lba, count, buf, recovery)
+impl SectorRead for Counting<'_> {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> std::io::Result<usize> {
+        self.1 += (buf.len() / 2048) as u64;
+        self.0.read_sectors(lba, buf, retry)
+    }
+
+    fn capacity_sectors(&self) -> u32 {
+        0
     }
 }
 
@@ -365,8 +364,8 @@ impl SectorSource for Counting<'_> {
 // entry data is never read.
 #[test]
 fn framework_detect_reads_only_the_central_directory() {
-    use crate::udf::fixture::{dir, file_with, mount};
     use std::io::Write as _;
+    use udf::fixture::{dir, file_with, mount};
     let mut buf = Vec::new();
     {
         let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
@@ -392,7 +391,7 @@ fn framework_detect_reads_only_the_central_directory() {
     );
     let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
     let (mut disc, udf) = mount(&root);
-    let detects: [fn(&mut dyn SectorSource, &UdfFs) -> bool; 3] = [
+    let detects: [fn(&mut dyn SectorRead, &UdfFs) -> bool; 3] = [
         super::super::deluxe::detect,
         super::super::dbp::detect,
         super::super::fox::detect,
@@ -411,8 +410,8 @@ fn framework_detect_reads_only_the_central_directory() {
 // A jar with bytes prepended still detects in place: the EOCD gives the archive offset.
 #[test]
 fn framework_detect_reads_only_the_central_directory_of_a_jar_with_prepended_bytes() {
-    use crate::udf::fixture::{dir, file_with, mount};
     use std::io::Write as _;
+    use udf::fixture::{dir, file_with, mount};
     let mut zipped = Vec::new();
     {
         let mut w = zip::ZipWriter::new(Cursor::new(&mut zipped));
@@ -447,8 +446,8 @@ fn framework_detect_reads_only_the_central_directory_of_a_jar_with_prepended_byt
 // the file's ZIP64 sizes) but the zip reader opens still detects, as via `for_each_jar`.
 #[test]
 fn framework_detect_falls_back_when_in_place_open_fails() {
-    use crate::udf::fixture::{dir, file_with, mount};
     use std::io::Write as _;
+    use udf::fixture::{dir, file_with, mount};
     let mut buf = Vec::new();
     {
         let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
@@ -521,8 +520,8 @@ fn try_each_class_bounds_total_inflation() {
 // whole-jar visit and a detect read nothing more; outside the cache each visit reads.
 #[test]
 fn jar_cache_reads_each_jar_once_per_scan() {
-    use crate::udf::fixture::{MemDisc, dir, file_with, mount};
     use std::io::Write as _;
+    use udf::fixture::{MemDisc, dir, file_with, mount};
     let mut buf = Vec::new();
     {
         let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
@@ -685,20 +684,18 @@ fn a_kept_sweep_bounds_the_parsed_classes_it_holds() {
 // Serves an image from memory; sectors past its end read as zeros.
 struct Flat(Vec<u8>);
 
-impl SectorSource for Flat {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> crate::error::Result<usize> {
-        let len = usize::from(count) * 2048;
-        buf[..len].fill(0);
+impl SectorRead for Flat {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], _retry: bool) -> std::io::Result<usize> {
+        let len = buf.len();
+        buf.fill(0);
         let at = (lba as usize * 2048).min(self.0.len());
         let n = len.min(self.0.len() - at);
         buf[..n].copy_from_slice(&self.0[at..at + n]);
         Ok(len)
+    }
+
+    fn capacity_sectors(&self) -> u32 {
+        0
     }
 }
 
@@ -786,15 +783,13 @@ fn an_oversized_central_directory_is_refused() {
 // Answers every read one sector short.
 struct Short;
 
-impl SectorSource for Short {
-    fn read_sectors(
-        &mut self,
-        _lba: u32,
-        count: u16,
-        _buf: &mut [u8],
-        _recovery: bool,
-    ) -> crate::error::Result<usize> {
-        Ok(usize::from(count).saturating_sub(1) * 2048)
+impl SectorRead for Short {
+    fn read_sectors(&mut self, _lba: u32, buf: &mut [u8], _retry: bool) -> std::io::Result<usize> {
+        Ok(buf.len().saturating_sub(2048))
+    }
+
+    fn capacity_sectors(&self) -> u32 {
+        0
     }
 }
 
@@ -831,7 +826,7 @@ fn an_entry_that_inflates_to_nothing_is_still_charged() {
 
 #[test]
 fn a_jar_past_the_cache_cap_is_read_each_time() {
-    use crate::udf::fixture::{MemDisc, dir, file_with, mount};
+    use udf::fixture::{MemDisc, dir, file_with, mount};
     let jar = build_stored_zip("com/dbp/B.class", MINIMAL_CLASS, MINIMAL_CLASS.len() as u32);
     let jar_dir = dir(
         "JAR",
@@ -857,32 +852,6 @@ fn a_jar_past_the_cache_cap_is_read_each_time() {
         assert!(first > 0);
         assert_eq!(visit(&mut disc), first);
     });
-}
-
-// A disc holding `jar` as `/BDMV/JAR/00000.jar`.
-fn disc_with_jar(jar: Vec<u8>) -> (crate::udf::fixture::MemDisc, UdfFs) {
-    use crate::udf::fixture::{dir, file_with, mount};
-    let jar_dir = dir(
-        "JAR",
-        30,
-        vec![file_with("00000.jar", 32, 4000, jar, true)],
-        vec![],
-    );
-    let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    mount(&root)
-}
-
-// A stored zip of `entries`.
-fn stored_zip_of(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
-    use std::io::Write as _;
-    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let opts =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    for (name, body) in entries {
-        w.start_file(name.as_str(), opts).expect("start_file");
-        w.write_all(body).expect("write");
-    }
-    w.finish().expect("finish").into_inner()
 }
 
 #[test]
@@ -925,7 +894,7 @@ fn jar_reads_are_bounded_per_scan() {
 
 #[test]
 fn a_jar_costs_no_more_than_its_stated_size() {
-    use crate::udf::fixture::{PART_START, build_file_icb_ads};
+    use udf::fixture::{PART_START, build_file_icb_ads};
     let jar = stored_zip_of(&[("a/b".to_string(), vec![0x5A; 5000])]);
     let size = jar.len();
     let (mut disc, udf) = disc_with_jar(jar);
@@ -1011,32 +980,12 @@ fn a_jar_that_is_no_zip_is_reported() {
 }
 
 #[test]
-fn a_prefetched_jar_is_not_read_again_in_place() {
-    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
-    let jar = stored_zip_of(&[
-        ("assets/bg.png".to_string(), vec![0x5A; 200 * 1024]),
-        ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
-    ]);
-    let sectors = jar.len().div_ceil(2048) as u32;
-    let (disc, udf) = disc_with_jar(jar);
-    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
-    let mut buffered = crate::udf::BufferedSectorReader::new(&mut disc, 32);
-    let start = PART_START + 4000;
-    buffered
-        .prefetch_ranges(&[(start, sectors)])
-        .expect("prefetch");
-    buffered.inner_mut().reads.clear();
-    assert!(any_jar_has_prefix(&mut buffered, &udf, "com/dbp/"));
-    let again = |l: &&u32| (start..start + sectors).contains(*l);
-    assert_eq!(buffered.inner_mut().reads.iter().filter(again).count(), 0);
-}
-
-#[test]
 fn a_small_jar_that_cannot_be_read_is_asked_for_once() {
-    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    use udf::Fault;
+    use udf::fixture::{FaultyDisc, PART_START};
     let (disc, udf) = disc_with_jar(stored_zip_of(&[("a/b".to_string(), vec![0x5A; 16])]));
     let bad = PART_START + 4000;
-    let mut disc = FaultyDisc::new(disc, &[bad], bad_sector, 0);
+    let mut disc = FaultyDisc::new(disc, &[bad], Fault::Sector, 0);
     assert!(!any_jar_has_prefix(&mut disc, &udf, "com/dbp/"));
     assert_eq!(disc.reads.iter().filter(|&&l| l == bad).count(), 1);
 }
@@ -1164,7 +1113,7 @@ fn a_jar_that_does_not_open_is_tried_once_per_scan() {
 // Eight jars that each cost the whole per-open cap: the scan stops opening them.
 #[test]
 fn opening_jars_is_bounded_per_scan() {
-    use crate::udf::fixture::{dir, file_with, mount};
+    use udf::fixture::{dir, file_with, mount};
     let jar = jar_of_failing_records(2500, 800);
     let files = (0..8u32)
         .map(|n| {
@@ -1202,13 +1151,14 @@ fn a_detected_jar_without_labels_is_reported_as_detected() {
 
 #[test]
 fn a_bad_sector_in_a_picture_costs_only_the_picture() {
-    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    use udf::Fault;
+    use udf::fixture::{FaultyDisc, PART_START};
     let jar = stored_zip_of(&[
         ("assets/bg.png".to_string(), vec![7; 200 * 1024]),
         ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
     ]);
     let (disc, udf) = disc_with_jar(jar);
-    let mut disc = FaultyDisc::new(disc, &[PART_START + 4000 + 40], bad_sector, 0);
+    let mut disc = FaultyDisc::new(disc, &[PART_START + 4000 + 40], Fault::Sector, 0);
     let classes = visit_jars(&mut disc, &udf, |_, jar| {
         let mut n = 0;
         for_each_class_budgeted(jar?, &mut unbounded(), |_, _| n += 1);
@@ -1261,28 +1211,47 @@ fn a_jar_with_huge_extra_fields_is_not_opened() {
 // A Stop ends the jar at once: no open in place after it.
 #[test]
 fn a_stop_while_reading_a_jar_is_not_tried_in_place() {
-    use crate::udf::fixture::{FaultyDisc, PART_START};
+    use udf::Fault;
+    use udf::fixture::{FaultyDisc, PART_START};
     let jar = stored_zip_of(&[("assets/bg.png".to_string(), vec![7; 200 * 1024])]);
     let (disc, udf) = disc_with_jar(jar);
     let bad = PART_START + 4000 + 40;
-    let mut disc = FaultyDisc::new(disc, &[bad], || crate::error::Error::Halted, 0);
+    let mut disc = FaultyDisc::new(disc, &[bad], Fault::Ended, 0);
     let opened = visit_jars(&mut disc, &udf, |_, jar| Some(jar.is_some()));
     assert_eq!(opened, Some(false));
     assert_eq!(disc.failed_at, Some(disc.reads.len()));
+}
+
+// Only the end of all reading keeps a jar from a second try in place: a damaged one still gives its
+// classes, and a source that is gone is not asked again.
+#[test]
+fn a_failed_jar_is_tried_in_place_unless_the_source_is_gone() {
+    use udf::Fault;
+    use udf::fixture::{FaultyDisc, PART_START};
+    let jar = stored_zip_of(&[
+        ("assets/bg.png".to_string(), vec![7; 200 * 1024]),
+        ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
+    ]);
+    for (fault, opens) in [
+        (Fault::Sector, true),
+        (Fault::NoAnswer, true),
+        (Fault::Source, true),
+        (Fault::Ended, false),
+    ] {
+        let (disc, udf) = disc_with_jar(jar.clone());
+        let mut disc = FaultyDisc::new(disc, &[PART_START + 4000 + 40], fault, 0);
+        let opened = visit_jars(&mut disc, &udf, |_, jar| Some(jar.is_some()));
+        assert_eq!(opened, Some(opens), "{fault:?}");
+        assert_eq!(disc.failed_at != Some(disc.reads.len()), opens, "{fault:?}");
+    }
 }
 
 // On a live drive each failed read can be a timeout: one jar costs a few, however many of its
 // classes lie beside the bad sector.
 #[test]
 fn a_jar_beside_a_bad_sector_costs_a_few_failed_reads() {
-    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
-    thread_local! {
-        static FAILED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    }
-    fn counted() -> crate::error::Error {
-        FAILED.with(|n| n.set(n.get() + 1));
-        bad_sector()
-    }
+    use udf::Fault;
+    use udf::fixture::{FaultyDisc, PART_START};
     let mut entries: Vec<(String, Vec<u8>)> = (0..200)
         .map(|n| (format!("com/dbp/C{n}.class"), MINIMAL_CLASS.to_vec()))
         .collect();
@@ -1291,13 +1260,13 @@ fn a_jar_beside_a_bad_sector_costs_a_few_failed_reads() {
     let read_around = |jar: &[u8], sectors: &[u32]| {
         let (disc, udf) = disc_with_jar(jar.to_vec());
         let at: Vec<u32> = sectors.iter().map(|s| PART_START + 4000 + s).collect();
-        let mut disc = FaultyDisc::new(disc, &at, counted, 0);
+        let mut disc = FaultyDisc::new(disc, &at, Fault::Sector, 0);
         let mut classes = 0;
         let _: Option<()> = visit_jars(&mut disc, &udf, |_, jar| {
             for_each_class_budgeted(jar?, &mut unbounded(), |_, _| classes += 1);
             None
         });
-        (classes, FAILED.with(|n| n.replace(0)))
+        (classes, disc.failures)
     };
     let (classes, failed) = read_around(&jar, &[20]);
     assert!(failed <= 5, "{failed}");

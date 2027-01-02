@@ -7,12 +7,12 @@
 //! labels when the disc matches a recognized authoring tool; this
 //! module is the fallback, always Low confidence.
 
-use super::{ParseResult, StreamLabel, StreamLabelType};
+use super::{ParseResult, StreamLabel, StreamLabelType, vocab};
+use crate::CodecKind;
+use crate::language::iso639_b_to_t;
 use crate::mpls::{Playlists, StreamClips};
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
 use std::collections::HashSet;
-use titles::CodecKind;
+use udf::{SectorRead, UdfFs};
 
 // Retained-label cap: a crafted image can carry tens of thousands of playlists, each
 // naming distinct clips with a full STN table.
@@ -20,7 +20,7 @@ const MAX_MPLS_LABELS: usize = 4096;
 
 /// True iff `/BDMV/PLAYLIST/` exists and contains at least one
 /// `.mpls` file. Cheap directory walk only — no sector reads.
-pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
+pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls")
         .next()
         .is_some()
@@ -34,7 +34,7 @@ pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 /// parsed successfully, or every parsed stream was a type we skip
 /// like IG / DV EL).
 pub fn parse(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     playlists: &Playlists,
 ) -> Option<ParseResult> {
@@ -55,7 +55,7 @@ pub fn parse(
         let Some(data) = budget.read(reader, udf, entry) else {
             break;
         };
-        let Ok(playlist) = data.and_then(|d| Ok(crate::mpls::parse(&d)?)) else {
+        let Ok(playlist) = data.and_then(|d| crate::mpls::parse(&d)) else {
             continue;
         };
         add_playlist_labels(&playlist, &mut labels, &mut seen);
@@ -95,7 +95,7 @@ fn add_playlist_labels(
 /// the stream it is and that stream's language; None when the disc has no readable one or
 /// `budget` has run out.
 pub(super) fn playlist_slots(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     budget: &mut super::ReadBudget,
     playlists: &Playlists,
@@ -113,11 +113,11 @@ pub(super) fn playlist_slots(
     }
     let parsed = budget
         .read(reader, udf, entry)?
-        .and_then(|data| Ok(crate::mpls::parse(&data)?));
+        .and_then(|data| crate::mpls::parse(&data));
     match parsed {
         Ok(p) => Some(slots_of(StreamClips::of(&p).as_ref(), &p.streams)),
         Err(e) => {
-            tracing::warn!(file = ?name, error_code = e.code(), "playlist cannot be read");
+            tracing::warn!(file = ?name, error = %e, "playlist cannot be read");
             None
         }
     }
@@ -159,7 +159,7 @@ fn add_stream_labels(
     };
 
     // 1-based STN slot within THIS playlist's table, per type — matches how
-    // `titles::bluray` counts the same entries. Nothing binds through it (labels
+    // `bluray` counts the same entries. Nothing binds through it (labels
     // bind by id); it's stated truthfully so the label list shows real slots.
     let mut slots = [0usize; 2];
 
@@ -197,7 +197,7 @@ fn add_stream_labels(
 
 // The label type of an STN entry, by the rule that gives the title its streams.
 fn label_type_for(entry: &crate::mpls::StreamEntry) -> Option<StreamLabelType> {
-    match titles::stream_kind(entry)? {
+    match crate::stream_kind(entry)? {
         CodecKind::Audio => Some(StreamLabelType::Audio),
         CodecKind::Subtitle => Some(StreamLabelType::Subtitle),
         CodecKind::Video | CodecKind::Unknown => None,
@@ -209,61 +209,21 @@ pub(super) fn normalize_language(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-/// Human-readable English name for an ISO 639-2 code, or empty if
-/// the code is unknown. Kept inline rather than in vocab because
-/// vocab is the *reverse* mapping (name → code).
+// The English name of an ISO 639-2 code, or empty if it is unknown.
 fn language_display_name(iso: &str) -> String {
-    match iso {
-        "eng" => "English",
-        "fra" | "fre" => "French",
-        "spa" => "Spanish",
-        "deu" | "ger" => "German",
-        "ita" => "Italian",
-        "jpn" => "Japanese",
-        "zho" | "chi" => "Chinese",
-        "kor" => "Korean",
-        "por" => "Portuguese",
-        "pol" => "Polish",
-        "ces" | "cze" => "Czech",
-        "hun" => "Hungarian",
-        "nld" | "dut" => "Dutch",
-        "ara" => "Arabic",
-        "hin" => "Hindi",
-        "tur" => "Turkish",
-        "tha" => "Thai",
-        "swe" => "Swedish",
-        "nor" => "Norwegian",
-        "dan" => "Danish",
-        "fin" => "Finnish",
-        "heb" => "Hebrew",
-        "rus" => "Russian",
-        "ell" | "gre" => "Greek",
-        "vie" => "Vietnamese",
-        "ind" => "Indonesian",
-        "msa" | "may" => "Malay",
-        "ukr" => "Ukrainian",
-        "ron" | "rum" => "Romanian",
-        "bul" => "Bulgarian",
-        "hrv" => "Croatian",
-        "srp" => "Serbian",
-        "slk" | "slo" => "Slovak",
-        "slv" => "Slovenian",
-        "est" => "Estonian",
-        "lav" => "Latvian",
-        "lit" => "Lithuanian",
-        "isl" | "ice" => "Icelandic",
-        "eus" | "baq" => "Basque",
-        "cat" => "Catalan",
-        "glg" => "Galician",
-        _ => "",
+    let code = iso639_b_to_t(iso).unwrap_or(iso);
+    let known = vocab::BARE_LANGS.iter().find(|(_, c)| *c == code);
+    let mut name = known.map_or_else(String::new, |(name, _)| name.to_string());
+    if let Some(first) = name.get_mut(..1) {
+        first.make_ascii_uppercase();
     }
-    .to_string()
+    name
 }
 
 /// BD coding_type byte to codec name. Empty for a byte with no name here: VC-1, MVC, text
 /// subtitles, and values the spec does not define.
 fn codec_name(coding_type: u8) -> &'static str {
-    use crate::consts::coding_type as c;
+    use crate::coding_type as c;
     match coding_type {
         c::MPEG2_VIDEO => "MPEG-2",
         c::H264 => "H.264",
@@ -287,7 +247,7 @@ fn codec_name(coding_type: u8) -> &'static str {
 /// append `" <channels>"` and/or `" <rate>"` suffixes. Sample rate is
 /// only spelled out for non-48k (the universal default).
 fn build_codec_hint(label_type: StreamLabelType, entry: &crate::mpls::StreamEntry) -> String {
-    use crate::consts::coding_type as c;
+    use crate::coding_type as c;
     let base = codec_name(entry.coding_type);
     if base.is_empty() {
         return String::new();

@@ -369,10 +369,10 @@ fn parse_token_pgstream_prefix_is_subtitle() {
 #[test]
 fn parse_token_all_regions_recognized() {
     for region in REGIONS {
-        let token = format!("eng_MLP_{}_", region);
+        let token = format!("eng_MLP_{region}_");
         let l = parse_token(&token, &mut UnknownParts::default())
             .unwrap_or_else(|| panic!("region {region} should parse"));
-        assert_eq!(l.variant, *region, "region {} should be in variant", region);
+        assert_eq!(l.variant, *region, "region {region} should be in variant");
     }
 }
 
@@ -463,7 +463,7 @@ fn assign_labels_max_streams_cap_prevents_overflow() {
     // Build 520 Audio Stream placeholders inside FPL, then an editorial token.
     let mut tokens = vec!["FPL_MainFeature".to_string()];
     for i in 1..=520 {
-        tokens.push(format!("Audio Stream {}", i));
+        tokens.push(format!("Audio Stream {i}"));
     }
     tokens.push("eng_ACOM_".to_string());
     // Must not panic. The editorial token after the cap should be silently dropped.
@@ -590,7 +590,7 @@ fn assign_labels_audio_cap_alone_does_not_stop_subtitle_processing() {
     let mut flag = UnknownParts::default();
     let mut tokens = vec!["FPL_MainFeature".to_string()];
     for i in 1..=(MAX_STREAMS_PER_TYPE as usize) {
-        tokens.push(format!("Audio Stream {}", i));
+        tokens.push(format!("Audio Stream {i}"));
     }
     // Subtitle counter is still 0 here — well under the cap.
     tokens.push("eng_SDH_".to_string());
@@ -762,7 +762,7 @@ fn unknown_parts_dedups_but_counts_every_occurrence() {
 fn unknown_parts_retention_is_bounded() {
     let mut acc = UnknownParts::default();
     for i in 0..10_000 {
-        acc.record(&format!("PART{}", i));
+        acc.record(&format!("PART{i}"));
     }
     assert_eq!(acc.seen.len(), MAX_REPORTED_UNKNOWN);
     assert_eq!(acc.total, 10_000, "occurrences still counted past the cap");
@@ -835,7 +835,7 @@ fn notice_clip_token_is_recorded_unlabelled_and_takes_a_slot() {
 
 // Lay `bluray_project.bin` into /BDMV/JAR/00000 and run the real `parse`.
 fn parse_blob(blob: &[u8]) -> Option<ParseResult> {
-    use crate::udf::fixture::*;
+    use udf::fixture::*;
     let dir = |name: &str, icb, data, files, subdirs| dir_at(name, icb, data, files, subdirs);
     let file = file_with("bluray_project.bin", 100, 2000, blob.to_vec(), true);
     let sub = dir("00000", 54, 55, vec![file], vec![]);

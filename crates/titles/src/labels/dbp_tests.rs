@@ -54,8 +54,8 @@ fn build_jar(entries: &[(&str, Vec<u8>)]) -> jar::Jar {
 }
 
 // An in-memory disc holding one `/BDMV/JAR/<name>` jar per entry.
-fn jar_disc(jars: &[(&str, Vec<u8>)]) -> (crate::udf::fixture::MemDisc, UdfFs) {
-    use crate::udf::fixture::{dir_at, file_with, mount};
+fn jar_disc(jars: &[(&str, Vec<u8>)]) -> (udf::fixture::MemDisc, UdfFs) {
+    use udf::fixture::{dir_at, file_with, mount};
     let specs = jars
         .iter()
         .enumerate()

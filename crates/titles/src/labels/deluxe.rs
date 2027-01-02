@@ -24,13 +24,12 @@ use super::class_reader::{
 };
 use super::{LabelPurpose, ParseResult, StreamLabel, StreamLabelType, jar, vocab};
 use crate::mpls::Playlists;
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use udf::{SectorRead, UdfFs};
 
-pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
+pub fn detect(reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     // Real signal is `com/bydeluxe/` in a jar's central directory: a cheap
     // scan, no bytecode walk, so this parser claims only Deluxe discs.
     // `parse()` repeats the check.
@@ -38,7 +37,7 @@ pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 }
 
 pub fn parse(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     playlists: &Playlists,
 ) -> Option<ParseResult> {
@@ -47,7 +46,7 @@ pub fn parse(
 }
 
 fn parse_with_budget(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     playlists: &Playlists,
     mut budget: u64,
@@ -61,7 +60,7 @@ fn parse_with_budget(
     let mut tried: HashSet<String> = HashSet::new();
     // A jar, or a class in one, could not be read: it may have held the list the labels should
     // come from.
-    let mut unread = super::clpi_audit::list_cut(udf, "/BDMV/JAR");
+    let mut unread = super::list_cut(udf, "/BDMV/JAR");
     let mut reads = super::ReadBudget::new();
     for round in 0..MAX_RATED_JARS {
         let done = tried.clone();
@@ -262,7 +261,7 @@ struct Found {
 
 // Binds the title lists to their playlists and rates the result.
 fn rate(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     playlists: &Playlists,
     reads: &mut super::ReadBudget,
@@ -339,7 +338,7 @@ const MAX_STUDIO_CONFIG_BYTES: u64 = 256 * 1024;
 // Reads the studio id from a Deluxe disc's config.xml (`<TitleConfig
 // studio="uni"...>`), scanning numbered /BDMV/JAR/ subdirs. Returns the
 // lowercased studio token, or None if no config.xml names one.
-fn detect_studio(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<String> {
+fn detect_studio(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<String> {
     let dir = udf.find_dir("/BDMV/JAR")?;
     dir.entries
         .iter()

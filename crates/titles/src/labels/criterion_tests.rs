@@ -130,8 +130,8 @@ fn map_fully_drives_numbers_when_complete() {
 // ── parse(): the playbackconfig.xml -> stream_map wiring ────────────────
 
 // Lay /BDMV/JAR/00000/<files> onto an in-memory disc and open its filesystem.
-fn jar_disc(files: &[(&str, &str)]) -> (crate::udf::fixture::MemDisc, UdfFs) {
-    use crate::udf::fixture::{dir_at, file_with, mount};
+fn jar_disc(files: &[(&str, &str)]) -> (udf::fixture::MemDisc, UdfFs) {
+    use udf::fixture::{dir_at, file_with, mount};
     let specs = files
         .iter()
         .enumerate()
@@ -312,12 +312,12 @@ fn fallback_skips_a_dense_block_of_claimed_numbers() {
     // 500 claimed numbers force the fallback counter past a dense block.
     let mut map = HashMap::new();
     for n in 1u16..=500 {
-        map.insert(format!("taken_{}", n), n);
+        map.insert(format!("taken_{n}"), n);
     }
     // Add 500 infos that are all mapped, plus 1 unmapped.
     let mut infos: Vec<StreamInfo> = (1u16..=500)
         .map(|n| StreamInfo {
-            id: format!("taken_{}", n),
+            id: format!("taken_{n}"),
             stream_type: StreamLabelType::Audio,
             language: "eng".into(),
             variant: String::new(),
@@ -600,16 +600,16 @@ fn a_type_the_map_does_not_list_is_numbered_in_file_order() {
 // A cut folder list may hide `playbackconfig.xml`: the numbers are then lost, not absent.
 #[test]
 fn a_map_hidden_by_a_cut_folder_list_is_a_lost_map() {
-    use crate::sector::SectorSource;
-    use crate::udf::fixture::PART_START;
+    use udf::SectorRead;
+    use udf::fixture::PART_START;
     let sp = two_english_one_french();
     let (mut disc, _) = jar_disc(&[("streamproperties.xml", &sp)]);
     let mut block = [0u8; 2048];
-    disc.read_sectors(PART_START + 54, 1, &mut block, false)
+    disc.read_sectors(PART_START + 54, &mut block, false)
         .expect("icb");
     block[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
     disc.put_bytes(PART_START + 54, &block);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
     let got = parse(&mut disc, &udf).expect("labels");
     let languages: Vec<&str> = got.labels.iter().map(|l| l.language.as_str()).collect();
     assert_eq!(languages, ["fra"]);

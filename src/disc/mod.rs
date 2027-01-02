@@ -73,7 +73,6 @@ use crate::sector::SectorSource;
 use crate::udf;
 
 pub(crate) use titles::DeclaredTrack;
-pub(crate) use titles::mpls::MPLS_TICKS_PER_SEC;
 pub use titles::{
     AudioChannels, AudioStream, BdRegion, Chapter, Clip, ClipId, Codec, CodecKind, ColorSpace,
     ContentFormat, ContentSegment, DiscRegion, DiscTitle, EpisodeEvidence, Extent, FrameRate,

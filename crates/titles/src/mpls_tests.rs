@@ -1385,7 +1385,7 @@ fn one_byte_stream_attributes_yields_bare_entry() {
 }
 
 // Type 0 is reserved, type 2 a link point; neither is a chapter.
-// `labels::collect_chapter_summary` once filtered on `mark_type <= 1`,
+// The chapter summary of the labels once filtered on `mark_type <= 1`,
 // inflating `chapter_count`. Both call sites now share this predicate.
 #[test]
 fn only_entry_marks_count_as_chapters() {

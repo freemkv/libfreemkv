@@ -18,6 +18,7 @@ mod error;
 mod harness;
 mod hddvd;
 pub mod ifo;
+pub mod labels;
 #[doc(hidden)]
 pub mod language;
 pub mod mpls;

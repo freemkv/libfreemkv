@@ -16,23 +16,22 @@
 
 use super::class_reader::CpInfo;
 use super::{ParseResult, StreamLabel, StreamLabelType, jar, vocab};
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
 use std::collections::BTreeMap;
+use udf::{SectorRead, UdfFs};
 
 /// The real dbp signal is the `com/dbp/` package prefix inside a top-level
 /// jar's central directory. With a reader in `detect`, we check that directly
 /// (a cheap central-directory scan, no class decode) so this parser claims
 /// only dbp discs instead of firing on every BD-J disc. `parse()` repeats the
 /// check as belt-and-suspenders.
-pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
+pub fn detect(reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     jar::any_jar_has_prefix(reader, udf, jar::DBP_PREFIX)
 }
 
 /// Scan every top-level `/BDMV/JAR/*.jar` for the dbp framework and
 /// extract its stream labels. Returns `None` if no jar carries a
 /// `com/dbp/` package path or none yields any labels.
-pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     // One inflate budget for every jar this parse sweeps.
     let mut budget = jar::PARSE_INFLATE_BUDGET;
     // A jar, or a class in one, could not be read: it may have held labels.

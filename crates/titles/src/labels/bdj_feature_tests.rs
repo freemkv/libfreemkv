@@ -1,6 +1,6 @@
 use super::*;
-use crate::udf::fixture::{FileSpec, MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
 use std::io::{Cursor, Write as _};
+use udf::fixture::{FileSpec, MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
 
 // ── scan_locator_ids ────────────────────────────────────────────────────
 #[test]
@@ -234,7 +234,7 @@ fn build_disc(
     playlists: Vec<(&str, Vec<u8>)>,
     jars: Vec<(&str, Vec<u8>)>,
     bdjos: Vec<(&str, Vec<u8>)>,
-) -> (MemDisc, crate::udf::UdfFs) {
+) -> (MemDisc, udf::UdfFs) {
     build_disc_with(playlists, jars, bdjos, vec![])
 }
 
@@ -244,7 +244,7 @@ fn build_disc_with(
     jars: Vec<(&str, Vec<u8>)>,
     bdjos: Vec<(&str, Vec<u8>)>,
     loose: Vec<(&str, Vec<u8>)>,
-) -> (MemDisc, crate::udf::UdfFs) {
+) -> (MemDisc, udf::UdfFs) {
     let mut icb = 100u32;
     let mut data = 2000u32;
     let mut next = |sz: u64| {
@@ -279,7 +279,7 @@ fn build_disc_with(
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
     (disc, udf)
 }
 
@@ -635,7 +635,7 @@ fn mpls_stats_counts_only_audio_streams() {
         vec![],
         vec![],
     );
-    let files = crate::udf::FileIndex::of(udf.find_dir("/BDMV/PLAYLIST"));
+    let files = udf::FileIndex::of(udf.find_dir("/BDMV/PLAYLIST"));
     let mut budget = super::super::ReadBudget::new();
     let stats = mpls_stats(&mut disc, &udf, &files, &mut budget, 800);
     assert_eq!(stats, Some((7000, 1, false)));
@@ -660,16 +660,14 @@ fn real_playlist_ids_requires_five_digit_stems() {
 
 // A sector source that records every LBA it is asked for.
 struct Counting<'a>(&'a mut MemDisc, Vec<u32>);
-impl SectorSource for Counting<'_> {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> crate::error::Result<usize> {
-        self.1.extend(lba..lba + count as u32);
-        self.0.read_sectors(lba, count, buf, recovery)
+impl SectorRead for Counting<'_> {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> std::io::Result<usize> {
+        self.1.extend(lba..lba + (buf.len() / 2048) as u32);
+        self.0.read_sectors(lba, buf, retry)
+    }
+
+    fn capacity_sectors(&self) -> u32 {
+        0
     }
 }
 
@@ -962,13 +960,13 @@ fn jar_with_manifest(manifest: (&str, &[u8]), damage: Option<&[u8]>) -> Vec<u8> 
 }
 
 // `disc` mounted again with the list of the folder at `icb` cut short.
-fn cut_list(disc: &mut MemDisc, icb: u32) -> crate::udf::UdfFs {
-    let at = crate::udf::fixture::PART_START + icb;
+fn cut_list(disc: &mut MemDisc, icb: u32) -> udf::UdfFs {
+    let at = udf::fixture::PART_START + icb;
     let mut block = [0u8; 2048];
-    disc.read_sectors(at, 1, &mut block, false).expect("icb");
+    disc.read_sectors(at, &mut block, false).expect("icb");
     block[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
     disc.put_bytes(at, &block);
-    crate::udf::read_filesystem(disc).expect("fs")
+    udf::read_filesystem(disc).expect("fs")
 }
 
 // A cut JAR, BDJO or PLAYLIST list may hide the jar or playlist that decides: no guess.
@@ -1091,7 +1089,7 @@ fn the_candidate_playlists_are_read_within_a_budget() {
 }
 
 // 00800 and 00801 of the same shape, a class naming 00801, and `loose` in /BDMV/JAR/00000.
-fn disc_with_loose(loose: Vec<(&str, Vec<u8>)>) -> (MemDisc, crate::udf::UdfFs) {
+fn disc_with_loose(loose: Vec<(&str, Vec<u8>)>) -> (MemDisc, udf::UdfFs) {
     let class = build_class(&["00801.mpls"]);
     build_disc_with(
         vec![
@@ -1109,7 +1107,7 @@ fn disc_with_loose(loose: Vec<(&str, Vec<u8>)>) -> (MemDisc, crate::udf::UdfFs) 
 
 #[test]
 fn an_unreadable_loose_manifest_is_not_replaced_by_a_guess() {
-    use crate::udf::fixture::{FaultyDisc, bad_sector};
+    use udf::{Fault, fixture::FaultyDisc};
     let xml = br#"<playlist name="Feature" id="00800" aud="eng" duration="7000"/>"#;
     let (mut disc, udf) = disc_with_loose(vec![("playlists.xml", xml.to_vec())]);
     let hint = crate::labels::apply(&mut disc, &udf, &mut Vec::new());
@@ -1119,7 +1117,7 @@ fn an_unreadable_loose_manifest_is_not_replaced_by_a_guess() {
         .file_extents(&mut disc, "/BDMV/JAR/00000/playlists.xml")
         .expect("extents")[0]
         .0;
-    let mut disc = FaultyDisc::new(disc, &[at], bad_sector, 0);
+    let mut disc = FaultyDisc::new(disc, &[at], Fault::Sector, 0);
     let hint = crate::labels::apply(&mut disc, &udf, &mut Vec::new());
     assert_eq!(hint.and_then(|h| h.playlist_id), None);
 }
@@ -1140,7 +1138,7 @@ fn cut_mpls(secs: u32, n_audio: u8) -> Vec<u8> {
 }
 
 // 00800 and 00850 as given, and a class naming both.
-fn two_candidates(first: Vec<u8>, second: Vec<u8>) -> (MemDisc, crate::udf::UdfFs) {
+fn two_candidates(first: Vec<u8>, second: Vec<u8>) -> (MemDisc, udf::UdfFs) {
     let class = build_class(&["00800.mpls", "00850.mpls"]);
     build_disc(
         vec![("00800.mpls", first), ("00850.mpls", second)],
@@ -1165,7 +1163,7 @@ fn a_cut_title_is_not_scored_by_its_length() {
     let mut kept = crate::mpls::Playlists::default();
     let parsed = crate::mpls::parse(&cut).expect("what is left of it");
     kept.keep("00800.mpls", parsed);
-    let mut title = crate::disc::DiscTitle::empty();
+    let mut title = crate::DiscTitle::empty();
     title.playlist = "00800.mpls".into();
     title.playlist_id = 800;
     title.duration_secs = 40.0;

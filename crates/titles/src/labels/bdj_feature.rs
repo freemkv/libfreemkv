@@ -9,10 +9,9 @@
 
 use super::class_reader::CpInfo;
 use super::{FeaturePlaylistHint, fox, jar, paramount};
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
+use crate::bdjo;
 use std::collections::{HashMap, HashSet};
-use titles::bdjo;
+use udf::{SectorRead, UdfFs};
 
 /// A playlist's (duration, primary-audio count) as already scanned by the caller.
 pub(crate) struct PlaylistStat {
@@ -31,7 +30,7 @@ const INFLATE_BUDGET: u64 = 256 * 1024 * 1024;
 /// hint only when one is unambiguously recoverable; `None` otherwise (defer to
 /// the failsafe). `known` supplies stats for playlists the scan already parsed.
 pub(crate) fn resolve(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     known: &[PlaylistStat],
 ) -> Option<FeaturePlaylistHint> {
@@ -45,7 +44,7 @@ enum Stop {
 }
 
 fn resolve_with_budget(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     known: &[PlaylistStat],
     mut budget: u64,
@@ -61,7 +60,7 @@ fn resolve_with_budget(
     // A cut list may hide the jar that names the feature, or the playlist it names.
     let mut complete = !["/BDMV/JAR", "/BDMV/BDJO", "/BDMV/PLAYLIST"]
         .iter()
-        .any(|dir| super::clpi_audit::list_cut(udf, dir));
+        .any(|dir| super::list_cut(udf, dir));
     // The same for a loose manifest that did not read, or that a folder's cut list may hide.
     let hidden = jar_dir
         .entries
@@ -251,7 +250,7 @@ const DOMINANCE_RATIO: f64 = 1.5;
 // Score the harvested candidates that are real playlists and pick a dominant one.
 // A candidate missing from the scan's stats is re-read; an unreadable one → abstain.
 fn tier2_score(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     candidates: &HashSet<u16>,
     real: &HashSet<u16>,
@@ -260,7 +259,7 @@ fn tier2_score(
     let stats: HashMap<u16, &PlaylistStat> = known.iter().map(|s| (s.id, s)).collect();
     let mut hits: Vec<u16> = candidates.intersection(real).copied().collect();
     hits.sort_unstable();
-    let files = crate::udf::FileIndex::of(udf.find_dir("/BDMV/PLAYLIST"));
+    let files = udf::FileIndex::of(udf.find_dir("/BDMV/PLAYLIST"));
     let mut budget = super::ReadBudget::new();
     let mut reads = 0usize;
     let mut scored: Vec<(u16, u64, usize)> = Vec::with_capacity(hits.len());
@@ -317,7 +316,7 @@ const MAX_AUTOSTART_JARS: usize = if cfg!(test) { 64 } else { 4096 };
 // The jar ids of every AUTOSTART application across all `.bdjo` files. Empty when any BDJO is
 // unreadable, or they are too much to read or name too many jars (a partial set would hide
 // jars) — Tier 2 then scans all.
-fn autostart_jar_ids(reader: &mut dyn SectorSource, udf: &UdfFs) -> HashSet<String> {
+fn autostart_jar_ids(reader: &mut dyn SectorRead, udf: &UdfFs) -> HashSet<String> {
     let mut out = HashSet::new();
     let mut budget = super::ReadBudget::new();
     for entry in super::dir_files(udf, "/BDMV/BDJO", ".bdjo") {
@@ -434,9 +433,9 @@ fn real_playlist_ids(udf: &UdfFs) -> HashSet<u16> {
 // (duration_secs, primary-audio-stream count, cut short) for one playlist id, or None if it
 // cannot be read/parsed.
 fn mpls_stats(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
-    files: &crate::udf::FileIndex<'_>,
+    files: &udf::FileIndex<'_>,
     budget: &mut super::ReadBudget,
     id: u16,
 ) -> Option<(u64, usize, bool)> {
@@ -448,7 +447,7 @@ fn mpls_stats(
         .iter()
         .filter(|s| s.stream_type == crate::mpls::STREAM_CATEGORY_AUDIO)
         .count();
-    let secs = pl.duration_ticks() as f64 / crate::disc::MPLS_TICKS_PER_SEC;
+    let secs = pl.duration_ticks() as f64 / crate::mpls::MPLS_TICKS_PER_SEC;
     Some((secs as u64, audio, pl.truncated))
 }
 

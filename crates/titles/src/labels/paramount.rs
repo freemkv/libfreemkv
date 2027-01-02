@@ -17,16 +17,17 @@
 //! `forced_sub` is an ENUMERATION, not a boolean — see [`ForcedSub`].
 
 use super::MIN_FEATURE_SECS;
-use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, xml};
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
+use super::{
+    LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, element_hint, xml,
+};
 use std::collections::HashSet;
+use udf::{SectorRead, UdfFs};
 
-pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
+pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     super::jar_file_exists(udf, "playlists.xml")
 }
 
-pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let data = super::read_jar_file(reader, udf, "playlists.xml")?;
     let text = String::from_utf8_lossy(&data);
 
@@ -45,12 +46,6 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     let mut result = ParseResult::high(labels);
     result.feature_playlist = element_hint(feature);
     Some(result)
-}
-
-/// The feature playlist hint for a `playlists.xml` `<playlist>` element: its
-/// authoring id, surfaced so title selection can prefer it over a size-inflated decoy.
-fn element_hint(feature: &str) -> Option<super::FeaturePlaylistHint> {
-    super::authored_hint(&xml::attr(feature, "id")?)
 }
 
 // One cell of the `forced_sub` CSV. Reads like a boolean but is an enumeration.
@@ -103,7 +98,7 @@ fn forced_sub_cell(cell: &str) -> ForcedSub {
 
 // Build the stream labels from a single `<playlist .../>` feature element.
 // Split out from `parse` so numbering/commentary/forced-index logic is
-// unit-testable without a `SectorSource`/`UdfFs`.
+// unit-testable without a `SectorRead`/`UdfFs`.
 fn labels_from_feature(feature: &str) -> Vec<StreamLabel> {
     let mut labels = Vec::new();
     for (stream_type, list, commentary) in [

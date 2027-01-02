@@ -1,11 +1,11 @@
 use super::*;
-use crate::disc::{Codec, Stream, SubtitleStream};
-use crate::test_util::parts::subtitle_stream;
-use crate::udf::fixture::*;
+use crate::test_util::subtitle_stream;
+use crate::{Codec, Stream, SubtitleStream};
+use udf::fixture::*;
 
 // With no playlist kept from a scan.
 fn extract(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
 ) -> (Vec<StreamLabel>, Option<FeaturePlaylistHint>) {
     super::extract(reader, udf, &Playlists::default())
@@ -103,7 +103,7 @@ fn ordinal_binding_needs_a_stated_subtitle_language() {
         })],
         chapters: Vec::new(),
         extents: Vec::new(),
-        content_format: crate::disc::ContentFormat::BdTs,
+        content_format: crate::ContentFormat::BdTs,
         codec_privates: Vec::new(),
     };
     let labels = vec![StreamLabel {
@@ -154,7 +154,7 @@ fn open(root: DirSpec) -> (MemDisc, UdfFs) {
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
     (disc, udf)
 }
 

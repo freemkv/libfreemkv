@@ -2,21 +2,24 @@
 //!
 //! Each parser module represents one BD-J authoring framework. To add a
 //! new format:
-//!   1. Create `src/labels/myformat.rs`
-//!   2. Implement `pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool`
-//!   3. Implement `pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult>`
+//!   1. Create `myformat.rs` in this folder
+//!   2. Implement `pub fn detect(reader: &mut dyn SectorRead, udf: &UdfFs) -> bool`
+//!   3. Implement `pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult>`
 //!      (set [`ParseResult::confidence`] to drive tie-breaking)
 //!   4. Add `mod myformat;` below and one line to `PARSERS` array. A parser that wants the
 //!      playlists of the title scan takes `&Playlists` too, as `deluxe` does
 
+#[cfg(any(test, feature = "test-util"))]
+mod analyze;
 mod bdj_feature;
 pub(crate) mod class_reader;
-pub mod clpi_audit;
 mod criterion;
 mod ctrm;
 mod dbp;
 pub(crate) mod deluxe;
 pub(crate) mod fox;
+#[cfg(test)]
+mod harness;
 pub(crate) mod jar;
 mod mpls_universal;
 mod paramount;
@@ -25,16 +28,18 @@ mod png_filenames;
 pub(crate) mod text;
 pub mod vocab;
 
-use crate::disc::{AudioChannels, Codec, DiscTitle, Stream};
 use crate::mpls::Playlists;
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
+use crate::{AudioChannels, Codec, DiscTitle, Stream};
+use udf::{SectorRead, UdfFs};
 
-use titles::language::{same_code, same_language};
-use titles::names::generate_audio_label;
-use titles::text::truncate_str;
-use titles::xml;
-pub use titles::{LabelPurpose, LabelQualifier, audio_codec_label, fill_defaults};
+use crate::language::{same_code, same_language};
+use crate::names::generate_audio_label;
+use crate::text::truncate_str;
+use crate::xml;
+pub use crate::{LabelPurpose, LabelQualifier, audio_codec_label, fill_defaults};
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use analyze::{ChapterSummary, LabelAnalysis, analyze};
 
 /// The one elementary stream a label describes, named the way the disc names
 /// it: a PID inside a clip. A PID is only unique within one clip — two
@@ -46,7 +51,7 @@ pub use titles::{LabelPurpose, LabelQualifier, audio_codec_label, fill_defaults}
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StreamId {
     /// Clip filename without extension (e.g. "00294"), matching
-    /// [`crate::disc::Clip::clip_id`].
+    /// [`crate::Clip::clip_id`].
     pub clip_id: String,
     /// MPEG-TS PID of the elementary stream within that clip.
     pub pid: u16,
@@ -107,8 +112,8 @@ pub enum StreamLabelType {
 // ── Parser registry ── entries: (name, detect_fn, parse_fn); order is
 // tiebreak only. `detect` takes the reader so it can inspect jar
 // contents (vendor prefix / project file) instead of firing on "any jar".
-type DetectFn = fn(&mut dyn SectorSource, &UdfFs) -> bool;
-type ParseFn = fn(&mut dyn SectorSource, &UdfFs, &Playlists) -> Option<ParseResult>;
+type DetectFn = fn(&mut dyn SectorRead, &UdfFs) -> bool;
+type ParseFn = fn(&mut dyn SectorRead, &UdfFs, &Playlists) -> Option<ParseResult>;
 
 /// Per-parser claim of how reliable its output is. Used by the
 /// registry to pick between parsers when more than one matches.
@@ -124,12 +129,13 @@ pub enum Confidence {
     High,
 }
 
-pub use titles::FeaturePlaylistHint;
+pub use crate::FeaturePlaylistHint;
 
-// A hint from an authoring id attribute (digits only). The filename is formatted from the one
-// parsed u16, so the two fields cannot disagree.
-pub(crate) fn authored_hint(id: &str) -> Option<FeaturePlaylistHint> {
-    Some(FeaturePlaylistHint::for_playlist(digits(id).parse().ok()?))
+// The hint of a manifest's `<playlist>` element: its authoring id (digits only). The filename is
+// formatted from the one parsed u16, so the two fields cannot disagree.
+fn element_hint(element: &str) -> Option<FeaturePlaylistHint> {
+    let id = digits(&xml::attr(element, "id")?);
+    Some(FeaturePlaylistHint::for_playlist(id.parse().ok()?))
 }
 
 // Words of an identifier, in its own case: letter runs, also split at camelCase boundaries
@@ -276,29 +282,30 @@ const PARSERS: &[(&str, DetectFn, ParseFn)] = &[
 /// Returns the disc's authoring-designated feature playlist when a parser
 /// surfaced one (`None` otherwise), so the caller can bias title selection
 /// toward it. Label binding onto streams is a side effect on `titles`. A label that names its
-/// stream by clip binds to a title on several clips only during a [`Disc`](crate::Disc) scan,
-/// which alone knows which clip carries each stream.
-pub fn apply(
-    reader: &mut dyn SectorSource,
+/// stream by clip binds to a title on several clips only with [`apply_with`]: the title scan
+/// alone knows which clip carries each stream.
+pub fn apply<R: SectorRead + ?Sized>(
+    reader: &mut R,
     udf: &UdfFs,
     titles: &mut [DiscTitle],
 ) -> Option<FeaturePlaylistHint> {
     apply_with(reader, udf, titles, &Playlists::default())
 }
 
-/// [`apply`] with what the title scan kept of the playlists, which are then not read again.
-pub(crate) fn apply_with(
-    reader: &mut dyn SectorSource,
+/// [`apply`] with what the title scan kept of the playlists ([`Scan::playlists`](crate::Scan)),
+/// which are then not read again.
+pub fn apply_with<R: SectorRead + ?Sized>(
+    mut reader: &mut R,
     udf: &UdfFs,
     titles: &mut [DiscTitle],
     playlists: &Playlists,
 ) -> Option<FeaturePlaylistHint> {
     // Every detector and parser below shares one read of each jar.
-    jar::with_jar_cache(|| apply_with_jar_cache(reader, udf, titles, playlists))
+    jar::with_jar_cache(|| apply_with_jar_cache(&mut reader, udf, titles, playlists))
 }
 
 fn apply_with_jar_cache(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     titles: &mut [DiscTitle],
     playlists: &Playlists,
@@ -341,7 +348,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 // carries one, else the generic BD-J menu-walk (`bdj_feature::resolve`). Kept
 // separate from extraction so a hint survives an empty/absent label set.
 fn resolve_feature_hint(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     winner_hint: Option<FeaturePlaylistHint>,
     titles: &[DiscTitle],
@@ -360,7 +367,7 @@ fn resolve_feature_hint(
             audio: t
                 .streams
                 .iter()
-                .filter(|s| matches!(s, crate::disc::Stream::Audio(a) if !a.secondary))
+                .filter(|s| matches!(s, crate::Stream::Audio(a) if !a.secondary))
                 .count(),
         })
         .collect();
@@ -608,7 +615,7 @@ pub(crate) fn apply_labels(
         for idx in tables_of(&vendor, titles, stream_type) {
             tables[type_tag(stream_type) as usize].insert(idx);
             let title = &titles[idx];
-            let clips = titles::title_clips(title, playlists);
+            let clips = crate::title_clips(title, playlists);
             for (i, (pid, _)) in slots_of(title, stream_type).enumerate() {
                 let Some(pos) = vendor.position(stream_type, slot_number(i + 1)) else {
                     continue;
@@ -645,7 +652,7 @@ pub(crate) fn apply_labels(
         let mut sub_idx = 0usize;
         // The clip that carries each of this title's streams. Unknown, no PID fact applies:
         // the stream falls to the language-checked ordinal.
-        let clips = titles::title_clips(title, playlists);
+        let clips = crate::title_clips(title, playlists);
 
         // Resolve one stream to (label, authoritative). Authoritative means the
         // label is known to belong to THIS stream rather than guessed onto it
@@ -778,8 +785,8 @@ impl AsciiFolded<'_> {
 
 // Does codec_hint name a codec consistent with the stream's actual codec (matched by family,
 // e.g. Atmos on TrueHD)? Rejects shuffled-label mis-binds.
-fn codec_hint_consistent(hint: &str, codec: &crate::disc::Codec) -> bool {
-    use crate::disc::Codec;
+fn codec_hint_consistent(hint: &str, codec: &crate::Codec) -> bool {
+    use crate::Codec;
     let h = AsciiFolded(hint);
 
     let says_truehd = h.contains("truehd") || h.contains("true hd");
@@ -859,7 +866,7 @@ pub(crate) fn label_text(s: &str) -> String {
 // Run one registry parser and make its text safe to show, whichever parser it is.
 fn run_parser(
     parse: ParseFn,
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     playlists: &Playlists,
 ) -> Option<ParseResult> {
@@ -881,18 +888,14 @@ fn run_parser(
 
 // What the whole registry made of a disc.
 struct RegistryRun {
-    // Every parser whose discriminator matched, in registry order.
-    detected: Vec<&'static str>,
-    // The parser whose labels were taken.
-    selected: Option<(&'static str, Confidence)>,
     labels: Vec<StreamLabel>,
-    // How many of `labels` the MPLS floor added.
-    gap_fill_added: usize,
     hint: Option<FeaturePlaylistHint>,
+    #[cfg(any(test, feature = "test-util"))]
+    seen: analyze::Seen,
 }
 
 fn extract(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     playlists: &Playlists,
 ) -> (Vec<StreamLabel>, Option<FeaturePlaylistHint>) {
@@ -900,7 +903,7 @@ fn extract(
     (run.labels, run.hint)
 }
 
-fn run_registry(reader: &mut dyn SectorSource, udf: &UdfFs, playlists: &Playlists) -> RegistryRun {
+fn run_registry(reader: &mut dyn SectorRead, udf: &UdfFs, playlists: &Playlists) -> RegistryRun {
     let mut candidates: Vec<(&'static str, ParseResult)> = Vec::new();
     let mut detected: Vec<&'static str> = Vec::new();
     for (name, detect, parse) in PARSERS {
@@ -919,11 +922,14 @@ fn run_registry(reader: &mut dyn SectorSource, udf: &UdfFs, playlists: &Playlist
             tracing::info!(?detected, "label parsers detected but produced no labels");
         }
         return RegistryRun {
-            detected,
-            selected: None,
             labels: Vec::new(),
-            gap_fill_added: 0,
             hint: best_hint(&candidates),
+            #[cfg(any(test, feature = "test-util"))]
+            seen: analyze::Seen {
+                detected,
+                selected: None,
+                gap_fill_added: 0,
+            },
         };
     };
     let mut labels = best.labels;
@@ -945,9 +951,12 @@ fn run_registry(reader: &mut dyn SectorSource, udf: &UdfFs, playlists: &Playlist
     }
 
     RegistryRun {
-        detected,
-        selected: Some((name, best.confidence)),
-        gap_fill_added: labels.len() - authored,
+        #[cfg(any(test, feature = "test-util"))]
+        seen: analyze::Seen {
+            detected,
+            selected: Some((name, best.confidence)),
+            gap_fill_added: labels.len() - authored,
+        },
         labels,
         // The feature hint is separate evidence: a parser that lost on labels may still name it.
         hint: best
@@ -1058,116 +1067,6 @@ fn select_index(results: &[(&'static str, ParseResult)]) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
-/// Diagnostic introspection — returns the parser that matched, the
-/// labels it emitted, and the inventory of files under `/BDMV/JAR/*/`
-/// that the discriminators looked at. Intended for `freemkv-tools
-/// labels-analyze` and corpus regression tooling, not production code
-/// paths. It is the same registry run as [`apply`]'s; only the return shape
-/// is richer (includes confidence and all detected parsers).
-#[doc(hidden)]
-pub fn analyze(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
-    jar::with_jar_cache(|| analyze_cached(reader, udf))
-}
-
-fn analyze_cached(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
-    let inventory = jar_inventory(udf);
-    let run = run_registry(reader, udf, &Playlists::default());
-
-    let chapter_summary = collect_chapter_summary(reader, udf);
-
-    LabelAnalysis {
-        parser: run.selected.map(|(name, _)| name),
-        parsers_detected: run.detected,
-        confidence: run.selected.map(|(_, confidence)| confidence),
-        jar_inventory: inventory,
-        labels: run.labels,
-        gap_fill_added: run.gap_fill_added,
-        chapter_summary,
-    }
-}
-
-// Scan /BDMV/PLAYLIST/*.mpls for a chapter-count + duration row per playlist, sorted by
-// filename. Unparseable/markless entries silently dropped.
-fn collect_chapter_summary(reader: &mut dyn SectorSource, udf: &UdfFs) -> Vec<ChapterSummary> {
-    let mut files: Vec<_> = dir_files(udf, "/BDMV/PLAYLIST", ".mpls").collect();
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let mut out: Vec<ChapterSummary> = Vec::new();
-    let mut budget = ReadBudget::new();
-    for entry in files {
-        let Some(data) = budget.read(reader, udf, entry) else {
-            break;
-        };
-        let Ok(playlist) = data.and_then(|d| Ok(crate::mpls::parse(&d)?)) else {
-            continue;
-        };
-        let chapter_count = playlist
-            .marks
-            .iter()
-            .filter(|m| m.is_chapter_mark())
-            .count();
-        if chapter_count == 0 {
-            continue;
-        }
-        // Not sample-accurate, just enough to identify "the long one" (main movie).
-        let duration_secs = playlist.duration_ticks() as f64 / crate::disc::MPLS_TICKS_PER_SEC;
-        out.push(ChapterSummary {
-            playlist: entry.name.clone(),
-            chapter_count,
-            duration_secs,
-        });
-    }
-    out
-}
-
-/// Result of [`analyze`].
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct LabelAnalysis {
-    /// Which parser was SELECTED — the one whose `ParseResult` had
-    /// the highest confidence among non-empty results (array order
-    /// tiebreaker). `None` means either no parser recognized the
-    /// disc, OR every parser that recognized it returned no labels.
-    /// Use `parsers_detected` to disambiguate.
-    pub parser: Option<&'static str>,
-    /// Confidence of the selected parser, `None` if no parser was
-    /// selected.
-    pub confidence: Option<Confidence>,
-    /// Every parser whose discriminator matched, in registry order.
-    /// Distinguishes "we recognized this disc but couldn't extract
-    /// labels" from "we don't recognize this disc at all" — the
-    /// former points at a parser bug or a truncated capture, the
-    /// latter points at a missing parser.
-    pub parsers_detected: Vec<&'static str>,
-    /// Filenames found under any `/BDMV/JAR/*/` subdirectory, deduped
-    /// and sorted. Helps spot unknown authoring formats when no
-    /// parser detected.
-    pub jar_inventory: Vec<String>,
-    /// Raw labels emitted by the selected parser (empty if `parser`
-    /// is `None`).
-    pub labels: Vec<StreamLabel>,
-    /// Number of MPLS-derived floor labels merged on top of the framework parser's output: one
-    /// per `(clip, PID)` a playlist lists and no framework label names by its `stream_id`. A
-    /// label that names only an STN slot names no stream, so its stream is counted too. 0 when
-    /// MPLS itself was the chosen parser or gave nothing. Diagnostic for the labels-analyze tool.
-    pub gap_fill_added: usize,
-    /// Per-playlist chapter summary rows ([`ChapterSummary`]): playlist filename,
-    /// chapter count, duration in seconds.
-    /// Sourced from MPLS PlaylistMark entries with `mark_type == 1`
-    /// (chapter entries). Ordered by playlist filename. Empty if no
-    /// MPLS files have parseable marks, or the disc isn't Blu-ray.
-    pub chapter_summary: Vec<ChapterSummary>,
-}
-
-/// One row of the per-playlist chapter summary in `LabelAnalysis`.
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct ChapterSummary {
-    pub playlist: String,
-    pub chapter_count: usize,
-    pub duration_secs: f64,
-}
-
 // List filenames under any /BDMV/JAR/<x>/ subdirectory, deduped and sorted (empty if none).
 // pub(crate) so filename parsers can scan menu-asset names without a reader.
 pub(crate) fn jar_inventory(udf: &UdfFs) -> Vec<String> {
@@ -1179,7 +1078,7 @@ pub(crate) fn jar_inventory(udf: &UdfFs) -> Vec<String> {
 
 // Body of jar_inventory, unit-testable without a UdfFs. Uses a BTreeSet (not Vec::contains)
 // since entry names are attacker-controlled disc data.
-fn jar_inventory_from(entries: &[crate::udf::DirEntry]) -> Vec<String> {
+fn jar_inventory_from(entries: &[udf::DirEntry]) -> Vec<String> {
     let mut out: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for entry in entries {
         if entry.is_dir {
@@ -1211,14 +1110,14 @@ impl ReadBudget {
     /// The file of `entry`, read whole. `None`, logged once, when the budget has run out.
     pub(crate) fn read(
         &mut self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         udf: &UdfFs,
-        entry: &crate::udf::DirEntry,
-    ) -> Option<crate::error::Result<Vec<u8>>> {
+        entry: &udf::DirEntry,
+    ) -> Option<crate::Result<Vec<u8>>> {
         let left = self.0?;
         // A file over the cap is refused unread: it costs its File Entry only, so a damaged size
         // does not end the pass.
-        let whole = entry.size <= crate::udf::MAX_FILE_BYTES;
+        let whole = entry.size <= udf::image::MAX_FILE_BYTES;
         let size = if whole { entry.size } else { 0 };
         self.0 = left.checked_sub(size + 2048);
         if self.0.is_none() {
@@ -1237,6 +1136,22 @@ impl ReadBudget {
     }
 }
 
+// Whether files of `dir` may be missing from the tree: its own list is cut short, or it is not
+// listed and the list of `/BDMV` is.
+fn list_cut(udf: &UdfFs, dir: &str) -> bool {
+    let cut = udf
+        .find_dir(dir)
+        .or_else(|| udf.find_dir("/BDMV"))
+        .is_some_and(|d| udf.cut_short(d).is_some());
+    if cut {
+        tracing::warn!(
+            dir,
+            "a folder's list is damaged; the files it may hide are not accounted for"
+        );
+    }
+    cut
+}
+
 // Whether `name` ends with `ext` (lower case), in any case: discs use both. Compared on a
 // lowercased copy, never by slicing: UDF names are lossily decoded, so the cut may fall inside
 // a multi-byte replacement char.
@@ -1244,7 +1159,7 @@ fn has_extension(name: &str, ext: &str) -> bool {
     name.to_ascii_lowercase().ends_with(ext)
 }
 
-fn is_file(e: &crate::udf::DirEntry, ext: &str) -> bool {
+fn is_file(e: &udf::DirEntry, ext: &str) -> bool {
     !e.is_dir && has_extension(&e.name, ext)
 }
 
@@ -1253,7 +1168,7 @@ pub(crate) fn dir_files<'a>(
     udf: &'a UdfFs,
     dir: &str,
     ext: &'a str,
-) -> impl Iterator<Item = &'a crate::udf::DirEntry> + use<'a> {
+) -> impl Iterator<Item = &'a udf::DirEntry> + use<'a> {
     udf.find_dir(dir)
         .into_iter()
         .flat_map(|d| &d.entries)
@@ -1269,14 +1184,13 @@ pub(crate) fn jar_file_exists(udf: &UdfFs, filename: &str) -> bool {
 fn jar_files<'a>(
     udf: &'a UdfFs,
     filename: &'a str,
-) -> impl Iterator<Item = (&'a crate::udf::DirEntry, &'a crate::udf::DirEntry)> {
+) -> impl Iterator<Item = (&'a udf::DirEntry, &'a udf::DirEntry)> {
     udf.find_dir("/BDMV/JAR")
         .into_iter()
         .flat_map(|jar_dir| &jar_dir.entries)
         .filter(|e| e.is_dir)
         .filter_map(move |dir| {
-            let named =
-                |c: &&crate::udf::DirEntry| !c.is_dir && c.name.eq_ignore_ascii_case(filename);
+            let named = |c: &&udf::DirEntry| !c.is_dir && c.name.eq_ignore_ascii_case(filename);
             Some((dir, dir.entries.iter().find(named)?))
         })
 }
@@ -1284,7 +1198,8 @@ fn jar_files<'a>(
 /// The files the labels read from a BDMV/JAR subdirectory (`read_jar_file`, Deluxe's
 /// `config.xml`): the scan's metadata prefetch loads these and none of the subdirectory's
 /// image assets. A name missing here still reads, unprefetched.
-pub(crate) const JAR_DIR_FILES: &[&str] = &[
+#[doc(hidden)]
+pub const JAR_DIR_FILES: &[&str] = &[
     "config.xml",
     "playlists.xml",
     "language_streams.txt",
@@ -1298,7 +1213,7 @@ pub(crate) const JAR_DIR_FILES: &[&str] = &[
 /// Read a file from any BDMV/JAR subdirectory by filename; the first copy
 /// that reads successfully and is non-empty wins. The copies share one [`ReadBudget`].
 pub(crate) fn read_jar_file(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     filename: &str,
 ) -> Option<Vec<u8>> {
@@ -1321,7 +1236,7 @@ pub(crate) fn read_jar_file(
             Ok(data) if !data.is_empty() => return Some(data),
             Ok(_) => tracing::warn!(file = ?path, "label manifest is empty"),
             Err(e) => {
-                tracing::warn!(file = ?path, error_code = e.code(), "label manifest cannot be read");
+                tracing::warn!(file = ?path, error = %e, "label manifest cannot be read");
                 lost = true;
             }
         }
@@ -1355,23 +1270,21 @@ mod gap_fill_tests;
 
 // ── apply() integration tests ──────────────────────────────────────────────
 // End-to-end coverage for apply_labels + fill_defaults without needing a
-// SectorSource / UdfFs. Synthetic DiscTitle + StreamLabel inputs.
+// disc. Synthetic DiscTitle + StreamLabel inputs.
 
 #[cfg(test)]
 #[path = "mod_apply_tests.rs"]
 mod apply_tests;
+
+#[cfg(test)]
+#[path = "mod_scan_tests.rs"]
+mod scan_tests;
 
 // ── merge_mpls_floor and label sorting ────────────────────────────────────
 
 #[cfg(test)]
 #[path = "mod_fill_gaps_sort_tests.rs"]
 mod fill_gaps_sort_tests;
-
-// ── CLPI and MPLS fixtures (shared with the audit, label and disc tests) ────
-
-#[cfg(test)]
-#[path = "mod_clpi_orphan_tests.rs"]
-pub(crate) mod clpi_orphan_tests;
 
 // ── apply(): independent feature-hint pass (issue #45 menu-walk) ─────────────
 

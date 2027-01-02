@@ -448,7 +448,10 @@ pub enum AfterFault {
 /// `inner`, except that a read covering a sector in `at` fails, which means `fault`.
 pub struct FaultyDisc<S> {
     after: AfterFault,
-    failed: bool,
+    /// `reads` up to the first failed one, that one included.
+    pub failed_at: Option<usize>,
+    /// How many reads failed.
+    pub failures: u32,
     pub inner: S,
     pub at: Vec<u32>,
     pub fault: Fault,
@@ -462,7 +465,8 @@ impl<S> FaultyDisc<S> {
     pub fn new(inner: S, at: &[u32], fault: Fault, sectors: u32) -> Self {
         FaultyDisc {
             after: AfterFault::SameSectors,
-            failed: false,
+            failed_at: None,
+            failures: 0,
             inner,
             at: at.to_vec(),
             fault,
@@ -484,11 +488,12 @@ impl<S: SectorRead> SectorRead for FaultyDisc<S> {
         let hit = self.at.iter().any(|at| covered.contains(at));
         let fails = match self.after {
             AfterFault::SameSectors => hit,
-            AfterFault::Clears => hit && !self.failed,
-            AfterFault::Dead => hit || self.failed,
+            AfterFault::Clears => hit && self.failed_at.is_none(),
+            AfterFault::Dead => hit || self.failed_at.is_some(),
         };
         if fails {
-            self.failed = true;
+            self.failed_at.get_or_insert(self.reads.len());
+            self.failures += 1;
             return Err(std::io::Error::other(Meant(self.fault)));
         }
         self.inner.read_sectors(lba, buf, retry)

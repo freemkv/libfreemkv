@@ -362,9 +362,11 @@ version = "0.1.0"
 dependencies = [
  "freemkv-menus",
  "freemkv-udf",
+ "memchr",
  "roxmltree",
  "serde",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -525,7 +527,6 @@ dependencies = [
  "socket2",
  "tempfile",
  "tracing",
- "zip",
 ]
 
 [[package]]

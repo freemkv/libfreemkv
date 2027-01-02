@@ -12,9 +12,9 @@ fn mpls_parse_never_panics() {
 }
 
 #[test]
-fn clpi_parse_never_panics() {
+fn clpi_packet_count_never_panics() {
     sweep("clpi", b"HDMV", |b| {
-        let _ = crate::clpi::parse(b);
+        let _ = crate::clpi::packet_count(b);
     });
 }
 

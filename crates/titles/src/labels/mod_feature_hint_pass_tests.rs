@@ -1,6 +1,6 @@
 use super::*;
-use crate::udf::fixture::*;
 use std::io::{Cursor, Write as _};
+use udf::fixture::*;
 
 // Zip entries into an in-memory jar (Stored, no compression).
 fn build_jar(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {

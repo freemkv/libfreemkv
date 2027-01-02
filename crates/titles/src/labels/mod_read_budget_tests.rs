@@ -1,7 +1,9 @@
+use super::analyze::collect_chapter_summary;
 use super::*;
-use crate::udf::fixture::{
-    FaultyDisc, FileSpec, MemDisc, PART_START, bad_sector, build_file_icb, dir, dir_at, file,
-    file_with, mount, volume,
+use udf::Fault;
+use udf::fixture::{
+    FaultyDisc, FileSpec, MemDisc, PART_START, build_file_icb, dir, dir_at, file, file_with, mount,
+    volume,
 };
 
 const DATA: u32 = 10_000;
@@ -18,7 +20,7 @@ fn disc_of(folder: &str, files: Vec<FileSpec>) -> (FaultyDisc<MemDisc>, UdfFs) {
     let bdmv = dir("BDMV", 12, 13, vec![], vec![node]);
     let root = dir("", 10, 11, vec![], vec![bdmv]);
     let (disc, udf) = mount(&root);
-    (FaultyDisc::new(disc, &[], bad_sector, 0), udf)
+    (FaultyDisc::new(disc, &[], Fault::Sector, 0), udf)
 }
 
 // `/BDMV/<folder>` listing `names`, all one file of `size` bytes that starts with `head`.
@@ -71,20 +73,9 @@ fn the_chapter_summary_reads_a_bounded_amount() {
 }
 
 #[test]
-fn the_clip_audit_reads_a_bounded_amount() {
-    let (mut disc, udf) = repeats("PLAYLIST", &twelve(".mpls"), b"", 64 << 20);
-    assert!(clpi_audit::audit(&mut disc, &udf).rows.is_empty());
-    assert!(
-        data_sectors(&disc) <= MAX_SECTORS,
-        "{}",
-        data_sectors(&disc)
-    );
-}
-
-#[test]
 fn a_file_of_absurd_size_does_not_end_the_pass() {
-    let audio = [(0x1100, crate::consts::coding_type::AC3, "eng")];
-    let good = clpi_orphan_tests::build_mpls_items(&[(b"00001", 7000, &audio)]);
+    let audio = [(0x1100, crate::coding_type::AC3, "eng")];
+    let good = crate::test_util::bluray::build_mpls_items(&[(b"00001", 7000, &audio)]);
     let files = vec![
         file("00000.mpls", 40, DATA, 1 << 40, true),
         file_with("00001.mpls", 41, 9000, good, true),
@@ -109,8 +100,8 @@ fn a_menu_manifest_that_never_reads_costs_a_bounded_amount() {
     let mut icb = build_file_icb(64 << 20, DATA, true);
     icb[216..220].copy_from_slice(&((64u32 << 20) - 2048).to_le_bytes());
     disc.put_bytes(PART_START + 40, &icb);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
-    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
+    let mut disc = FaultyDisc::new(disc, &[], Fault::Sector, 0);
     assert!(read_jar_file(&mut disc, &udf, "playlists.xml").is_none());
     assert!(
         data_sectors(&disc) <= MAX_SECTORS,

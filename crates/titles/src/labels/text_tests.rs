@@ -129,7 +129,7 @@ fn output_strings_are_pure_ascii() {
     let got = extract_ascii_strings(&buf, 1);
     assert_eq!(got.len(), 1);
     for s in &got {
-        assert!(s.is_ascii(), "output must be pure ASCII: {:?}", s);
+        assert!(s.is_ascii(), "output must be pure ASCII: {s:?}");
     }
 }
 

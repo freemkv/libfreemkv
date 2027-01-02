@@ -428,7 +428,7 @@ fn audio_stream_numbers_are_consecutive() {
     // 300 slots is sufficient to exercise the number-assignment logic
     // via labels_from_feature without building the full 65535-entry CSV.
     let aud: String = (0..300).map(|_| "eng").collect::<Vec<_>>().join(",");
-    let feature = format!(r#"<playlist name="Feature" aud="{}" />"#, aud);
+    let feature = format!(r#"<playlist name="Feature" aud="{aud}" />"#);
     let labels = labels_from_feature(&feature);
     let numbers: Vec<u16> = labels.iter().map(|l| l.stream_number).collect();
     assert_eq!(numbers, (1..=300).collect::<Vec<u16>>());
@@ -714,7 +714,7 @@ fn a_feature_name_without_audio_is_not_the_feature() {
 
 #[test]
 fn parse_surfaces_the_feature_playlist() {
-    use crate::udf::fixture::{dir, file_with, mount};
+    use udf::fixture::{dir, file_with, mount};
     let xml = br#"<playlist name="Feature" id="00800" aud="eng" duration="7000" />"#.to_vec();
     let files = vec![file_with("playlists.xml", 60, 2000, xml, true)];
     let sub = dir("00000", 40, files, vec![]);

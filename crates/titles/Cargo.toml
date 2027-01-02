@@ -16,9 +16,13 @@ name = "titles"
 test-util = ["udf/test-util"]
 
 [dependencies]
+# Searches menu programs for names and file headers.
+memchr = "2"
 menus = { workspace = true }
 # Parses an HD DVD playlist: real XML from the disc, with entity expansion bounded.
 roxmltree = "0.21"
 serde = "1"
 tracing = "0.1"
 udf = { workspace = true }
+# A Blu-ray's menu programs are jars.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

@@ -1,5 +1,5 @@
 use super::*;
-use titles::language::ISO_639_1_TO_2;
+use crate::language::ISO_639_1_TO_2;
 
 #[test]
 fn mandarin_chinese_compound_keeps_its_variant() {
@@ -336,9 +336,9 @@ fn lang_bare_all_entries_spot_check() {
         "table and cases must stay in step"
     );
     for (name, code) in cases {
-        let r = lang(name).unwrap_or_else(|| panic!("lang({:?}) must be Some", name));
-        assert_eq!(r.code, code, "wrong code for {}", name);
-        assert_eq!(r.variant, "", "bare lang {} must have empty variant", name);
+        let r = lang(name).unwrap_or_else(|| panic!("lang({name:?}) must be Some"));
+        assert_eq!(r.code, code, "wrong code for {name}");
+        assert_eq!(r.variant, "", "bare lang {name} must have empty variant");
     }
 }
 
@@ -496,9 +496,7 @@ fn menu_lang_covers_every_table_entry() {
         assert_eq!(
             menu_lang(token),
             Some(*expected),
-            "menu_lang({:?}) should map to {:?}",
-            token,
-            expected
+            "menu_lang({token:?}) should map to {expected:?}"
         );
     }
     // Case-insensitive and trimmed.

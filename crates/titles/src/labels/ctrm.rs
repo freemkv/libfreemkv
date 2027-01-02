@@ -5,9 +5,8 @@
 //! menu_base.prop provides stream number → button name mapping.
 
 use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, vocab};
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use udf::{SectorRead, UdfFs};
 
 // Untrusted-input caps: labels per language_streams, distinct menu_base prefixes,
 // and properties kept per prefix.
@@ -18,7 +17,7 @@ const MAX_ENTRIES_PER_SLOT: usize = 64;
 
 /// Cheap signature check: a CTRM disc ships `menu_base.prop` and/or
 /// `language_streams.txt` inside a `/BDMV/JAR/*` archive.
-pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
+pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     super::jar_file_exists(udf, "menu_base.prop")
         || super::jar_file_exists(udf, "language_streams.txt")
 }
@@ -27,7 +26,7 @@ pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 /// `menu_base.prop` (stream numbers + button names), merging when both
 /// are present. Returns `None` when neither file is present/parseable or
 /// no labels result.
-pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let mut labels_of = |file: &str, parse: fn(&str) -> Vec<StreamLabel>| {
         let data = super::read_jar_file(reader, udf, file)?;
         let labels = parse(&super::manifest_text(data, file));

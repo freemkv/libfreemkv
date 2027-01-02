@@ -626,8 +626,8 @@ fn prefix_is_commentary_matches_bare_comm_segment() {
 }
 
 // An in-memory disc holding `/BDMV/JAR/00000/<files>`.
-fn jar_disc(files: &[(&str, &[u8])]) -> (crate::udf::fixture::MemDisc, UdfFs) {
-    use crate::udf::fixture::{dir_at, file_with, mount};
+fn jar_disc(files: &[(&str, &[u8])]) -> (udf::fixture::MemDisc, UdfFs) {
+    use udf::fixture::{dir_at, file_with, mount};
     let specs = (0u32..)
         .zip(files)
         .map(|(n, (name, body))| file_with(name, 100 + n, 2000 + n * 4, body.to_vec(), true))
@@ -737,16 +737,17 @@ fn an_unreadable_manifest_lowers_confidence() {
 
 #[test]
 fn a_label_manifest_read_error_is_logged() {
-    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    use udf::Fault;
+    use udf::fixture::{FaultyDisc, PART_START};
     let body: &[u8] = b"audio_1.streamNumber=1\n";
     let (disc, udf) = jar_disc(&[("menu_base.prop", body)]);
     // The data of `jar_disc`'s first file.
-    let mut disc = FaultyDisc::new(disc, &[PART_START + 2000], bad_sector, 0);
+    let mut disc = FaultyDisc::new(disc, &[PART_START + 2000], Fault::Sector, 0);
     let (got, events) = crate::testlog::capture(|| parse(&mut disc, &udf));
     assert!(got.is_none());
     assert!(
         events.iter().any(|e| e.level == tracing::Level::WARN
-            && e.field("error_code").is_some()
+            && e.field("error").is_some()
             && e.fields.iter().any(|(_, v)| v.contains("menu_base.prop"))),
         "{events:?}"
     );

@@ -12,8 +12,8 @@ fn name_words_splits_camel_case_but_not_all_caps() {
     assert_eq!(words("FeatureHD"), ["Feature", "HD"]);
 }
 
-fn dir_entry(name: &str, is_dir: bool, entries: Vec<crate::udf::DirEntry>) -> crate::udf::DirEntry {
-    crate::udf::DirEntry {
+fn dir_entry(name: &str, is_dir: bool, entries: Vec<udf::DirEntry>) -> udf::DirEntry {
+    udf::DirEntry {
         name: name.to_string(),
         is_dir,
         meta_lba: 0,
@@ -31,7 +31,7 @@ fn jar_inventory_dedup_does_not_hang_on_a_hostile_directory() {
     let worker = std::thread::spawn(move || {
         // Long shared prefix so every comparison runs to the tail.
         let prefix = "a".repeat(180);
-        let children: Vec<crate::udf::DirEntry> = (0..FILES)
+        let children: Vec<udf::DirEntry> = (0..FILES)
             .map(|i| dir_entry(&format!("{prefix}{i:08}.png"), false, Vec::new()))
             .collect();
         let entries = vec![dir_entry("00000", true, children)];

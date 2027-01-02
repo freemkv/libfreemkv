@@ -8,13 +8,12 @@
 //! of them repeats the zip-archive boilerplate.
 
 use super::class_reader::ClassFile;
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::sync::Arc;
+use udf::{SectorRead, UdfFs};
 use zip::ZipArchive;
 
 // Cap on bytes read from one `.class` entry — the jar's declared size is attacker-controlled,
@@ -289,10 +288,10 @@ fn open_within<'a, R: Read + Seek + 'a>(
 // The whole jar of `entry` in `/BDMV/JAR`: from the active cache, else read (and cached).
 // `Err` holds the error of a failed read, and nothing when the jar was refused.
 fn load_jar(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
-    entry: &crate::udf::DirEntry,
-) -> std::result::Result<SharedBytes, Option<crate::error::Error>> {
+    entry: &udf::DirEntry,
+) -> Result<SharedBytes, Option<udf::Error>> {
     let path = format!("/BDMV/JAR/{}", entry.name);
     if let Some(bytes) = scan_cache(|cache| cache.jars.get(&path).cloned()).flatten() {
         return Ok(bytes);
@@ -303,13 +302,10 @@ fn load_jar(
     }
     // No more than the stated size is read or held: that is what both budgets are charged.
     let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
-    let bytes = match udf
-        .read_entry_limited(reader, entry, Some(size))
-        .map_err(crate::error::Error::from)
-    {
+    let bytes = match udf.read_entry_limited(reader, entry, Some(size)) {
         Ok(bytes) => SharedBytes::from(bytes),
         Err(e) => {
-            tracing::warn!(jar = ?entry.name, error_code = e.code(), "jar: cannot be read");
+            tracing::warn!(jar = ?entry.name, error = %e, "jar: cannot be read");
             return Err(Some(e));
         }
     };
@@ -348,10 +344,10 @@ fn load_jar(
 // `entry` read whole (see `load_jar`) and opened: `Ok(None)` when it is no archive, which the
 // scan remembers.
 fn open_whole<'a>(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
-    entry: &crate::udf::DirEntry,
-) -> std::result::Result<Option<DiscJar<'a>>, Option<crate::error::Error>> {
+    entry: &udf::DirEntry,
+) -> Result<Option<DiscJar<'a>>, Option<udf::Error>> {
     let jar = open_zip(Cursor::new(load_jar(reader, udf, entry)?));
     if jar.is_none() {
         keep_unopenable(&entry.name);
@@ -362,9 +358,9 @@ fn open_whole<'a>(
 // `entry` opened in place: its directory and the entries used are read on demand. A failure is
 // not remembered: the whole read may still work.
 fn open_in_place<'a>(
-    reader: &'a mut dyn SectorSource,
+    reader: &'a mut dyn SectorRead,
     udf: &UdfFs,
-    entry: &crate::udf::DirEntry,
+    entry: &udf::DirEntry,
 ) -> Option<DiscJar<'a>> {
     let extents = udf.extents_abs_at(reader, entry.meta_lba).ok()?;
     if !extents.iter().all(|e| e.recorded || e.len == 0) {
@@ -386,7 +382,7 @@ fn open_in_place<'a>(
 /// "Top-level" means entries directly under `/BDMV/JAR/`, not nested under a subdir. A jar
 /// that cannot be read or opened is skipped.
 #[cfg(test)]
-pub fn for_each_jar<R, F>(reader: &mut dyn SectorSource, udf: &UdfFs, mut f: F) -> Option<R>
+pub fn for_each_jar<R, F>(reader: &mut dyn SectorRead, udf: &UdfFs, mut f: F) -> Option<R>
 where
     F: FnMut(&str, &mut DiscJar<'_>) -> Option<R>,
 {
@@ -397,7 +393,7 @@ where
 /// returns `Some`; a jar that cannot be read or opened is logged and offered as `None`. Neither
 /// read nor offered: the jars `skip` names, and those this scan already found without `prefix`.
 pub(super) fn for_each_jar_with<R>(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     prefix: &str,
     skip: &dyn Fn(&str) -> bool,
@@ -432,7 +428,7 @@ const IN_MEMORY_JAR_BYTES: u64 = 64 * 1024 * 1024;
 /// A jar that could not be read or opened comes as `None`, so a caller can tell a skipped jar
 /// from an absent one. Large jars are read in place.
 pub fn visit_jars<R>(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     f: impl FnMut(&str, Option<&mut DiscJar<'_>>) -> Option<R>,
 ) -> Option<R> {
@@ -441,7 +437,7 @@ pub fn visit_jars<R>(
 
 #[cfg(test)]
 pub(crate) fn visit_jars_limited<R, F>(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     in_memory_max: u64,
     f: F,
@@ -455,7 +451,7 @@ where
 // `visit_jars` without the jars `skip` names: those are neither read nor offered. A jar of up to
 // `in_memory_max` bytes is read whole.
 fn visit_jars_skipping<R>(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     in_memory_max: u64,
     skip: &dyn Fn(&str) -> bool,
@@ -468,10 +464,7 @@ fn visit_jars_skipping<R>(
             match open_whole(reader, udf, entry) {
                 Ok(jar) => jar,
                 // A bad sector costs the entries on it: the rest still open in place.
-                Err(Some(e))
-                    if entry.size > DETECT_IN_MEMORY_JAR_BYTES
-                        && !crate::keys::evidence::fatal_read_of(reader, &e) =>
-                {
+                Err(Some(e)) if entry.size > DETECT_IN_MEMORY_JAR_BYTES && !e.ends(reader) => {
                     open_in_place(reader, udf, entry)
                 }
                 Err(_) => None,
@@ -524,7 +517,7 @@ const ZIP64_LOCATOR_SIG: &[u8; 4] = b"PK\x06\x07";
 /// sectors on demand (one cached chunk, aligned to the read direction). Reads end at
 /// the file's byte `size`.
 pub struct ExtentReader<'a> {
-    reader: &'a mut dyn SectorSource,
+    reader: &'a mut dyn SectorRead,
     extents: Vec<(u32, u64)>,
     size: u64,
     pos: u64,
@@ -538,7 +531,7 @@ pub struct ExtentReader<'a> {
 }
 
 impl<'a> ExtentReader<'a> {
-    pub fn new(reader: &'a mut dyn SectorSource, extents: Vec<(u32, u64)>, size: u64) -> Self {
+    pub fn new(reader: &'a mut dyn SectorRead, extents: Vec<(u32, u64)>, size: u64) -> Self {
         Self {
             reader,
             extents,
@@ -755,7 +748,7 @@ impl<'a> ExtentReader<'a> {
         let mut buf = vec![0u8; count as usize * 2048];
         let got = self
             .reader
-            .read_sectors(start, count, &mut buf, true)
+            .read_sectors(start, &mut buf, true)
             .inspect_err(|_| self.faults += 1)?;
         if got < buf.len() {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -837,7 +830,7 @@ fn keep_frameworks<Z: Read + Seek>(name: &str, archive: &ZipArchive<Z>) {
 
 /// True if any top-level `/BDMV/JAR/*.jar` has a central-directory entry starting
 /// with `prefix`: a framework detector that never reads entry data.
-pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &str) -> bool {
+pub fn any_jar_has_prefix(reader: &mut dyn SectorRead, udf: &UdfFs, prefix: &str) -> bool {
     let jars = || super::dir_files(udf, "/BDMV/JAR", ".jar");
     // A jar another detector or parser already opened is answered from the cache, unread.
     if jars().any(|e| known_to_hold(&e.name, prefix) == Some(true)) {

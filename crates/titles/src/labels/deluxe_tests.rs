@@ -1,18 +1,14 @@
 use super::super::LabelQualifier;
 use super::*;
-use crate::test_util::parts;
-use crate::test_util::parts::audio_stream;
+use crate::test_util as parts;
+use crate::test_util::audio_stream;
 
 // Both with no playlist kept from a scan.
-fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     super::parse(reader, udf, &Playlists::default())
 }
 
-fn parse_with_budget(
-    reader: &mut dyn SectorSource,
-    udf: &UdfFs,
-    budget: u64,
-) -> Option<ParseResult> {
+fn parse_with_budget(reader: &mut dyn SectorRead, udf: &UdfFs, budget: u64) -> Option<ParseResult> {
     super::parse_with_budget(reader, udf, &Playlists::default(), budget)
 }
 
@@ -1218,7 +1214,7 @@ fn binding_decoder_recognizes_simple_construction() {
             assert_eq!(*kind, "Language");
             assert_eq!(*ordinal, 0); // English at ordinal 0
         }
-        other => panic!("expected EnumRef, got {:?}", other),
+        other => panic!("expected EnumRef, got {other:?}"),
     }
 }
 
@@ -1669,7 +1665,7 @@ fn binding_decoder_resolves_master_enum_ordinal() {
     // isn't in MasterEnumTable.
     match &decoder.constructions[0].args[0] {
         StackVal::Unknown => {}
-        other => panic!("expected Unknown, got {:?}", other),
+        other => panic!("expected Unknown, got {other:?}"),
     }
 }
 
@@ -1746,12 +1742,12 @@ fn mismatched_ctor_receiver_keeps_later_slots_aligned() {
 
 // Two-class Deluxe jar on a disc: a 70-value Language enum and a binding class
 // of four `new Slot(Lang.English)`, each preceded by `extra` bytecode.
-fn deluxe_disc(extra: &[u8]) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
+fn deluxe_disc(extra: &[u8]) -> (udf::fixture::MemDisc, udf::UdfFs) {
     deluxe_disc_with(&[(extra, 4)])
 }
 
 // As `deluxe_disc`, over one binding class per `(extra bytecode, binding count)`.
-fn deluxe_disc_with(binds: &[(&[u8], usize)]) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
+fn deluxe_disc_with(binds: &[(&[u8], usize)]) -> (udf::fixture::MemDisc, udf::UdfFs) {
     deluxe_disc_plus(binds, &[])
 }
 
@@ -1759,8 +1755,8 @@ fn deluxe_disc_with(binds: &[(&[u8], usize)]) -> (crate::udf::fixture::MemDisc, 
 fn deluxe_disc_plus(
     binds: &[(&[u8], usize)],
     extra: &[(&str, &[u8])],
-) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
-    use crate::udf::fixture::{MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
+) -> (udf::fixture::MemDisc, udf::UdfFs) {
+    use udf::fixture::{MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
     let mut values = vec!["English", "French", "Spanish", "Dutch"];
     let rest: Vec<String> = (4..70).map(|i| format!("L{i}")).collect();
     values.extend(rest.iter().map(String::as_str));
@@ -1840,7 +1836,7 @@ fn deluxe_disc_plus(
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
     (disc, udf)
 }
 
@@ -2858,7 +2854,7 @@ fn an_untyped_binding_follows_its_siblings() {
 fn bd_disc(
     jar: &[(&str, Vec<u8>)],
     playlists: &[(&str, Vec<u8>)],
-) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
+) -> (udf::fixture::MemDisc, udf::UdfFs) {
     bd_disc_jars(&[jar], playlists)
 }
 
@@ -2866,8 +2862,8 @@ fn bd_disc(
 fn bd_disc_jars(
     jars: &[&[(&str, Vec<u8>)]],
     playlists: &[(&str, Vec<u8>)],
-) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
-    use crate::udf::fixture::{MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
+) -> (udf::fixture::MemDisc, udf::UdfFs) {
+    use udf::fixture::{MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
     let files = (0u32..)
         .zip(jars)
         .map(|(n, jar)| {
@@ -2886,7 +2882,7 @@ fn bd_disc_jars(
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
     (disc, udf)
 }
 
@@ -2894,9 +2890,9 @@ fn bd_disc_jars(
 fn audio_playlist(clip: &[u8; 5], streams: &[(u16, &str)]) -> Vec<u8> {
     let audio: Vec<(u16, u8, &str)> = streams
         .iter()
-        .map(|&(pid, lang)| (pid, crate::consts::coding_type::AC3, lang))
+        .map(|&(pid, lang)| (pid, crate::coding_type::AC3, lang))
         .collect();
-    super::super::clpi_orphan_tests::build_mpls_items(&[(clip, 7000, &audio)])
+    crate::test_util::bluray::build_mpls_items(&[(clip, 7000, &audio)])
 }
 
 const ENG_FRA_SPA: [(u16, &str); 3] = [(0x1100, "eng"), (0x1101, "fra"), (0x1102, "spa")];
@@ -3107,24 +3103,20 @@ fn universal_jar() -> Vec<(&'static str, Vec<u8>)> {
 }
 
 // A 7200 s title on `clip` with these `(pid, codec, language)` audio streams.
-fn bd_title(
-    playlist_id: u16,
-    clip: &str,
-    audio: &[(u16, crate::disc::Codec, &str)],
-) -> crate::disc::DiscTitle {
-    let mut title = crate::disc::DiscTitle::empty();
+fn bd_title(playlist_id: u16, clip: &str, audio: &[(u16, crate::Codec, &str)]) -> crate::DiscTitle {
+    let mut title = crate::DiscTitle::empty();
     title.playlist = format!("{playlist_id:05}.mpls");
     title.playlist_id = playlist_id;
     title.duration_secs = 7200.0;
-    title.clips = vec![crate::disc::Clip {
+    title.clips = vec![crate::Clip {
         duration_secs: 7200.0,
         ..parts::clip(clip, 0, 0)
     }];
     title.streams = audio
         .iter()
         .map(|&(pid, codec, language)| {
-            crate::disc::Stream::Audio(crate::disc::AudioStream {
-                channels: crate::disc::AudioChannels::Surround51,
+            crate::Stream::Audio(crate::AudioStream {
+                channels: crate::AudioChannels::Surround51,
                 language: language.into(),
                 ..audio_stream(pid, codec)
             })
@@ -3133,12 +3125,12 @@ fn bd_title(
     title
 }
 
-fn audio_purposes(title: &crate::disc::DiscTitle) -> Vec<LabelPurpose> {
+fn audio_purposes(title: &crate::DiscTitle) -> Vec<LabelPurpose> {
     title
         .streams
         .iter()
         .filter_map(|s| match s {
-            crate::disc::Stream::Audio(a) => Some(a.purpose),
+            crate::Stream::Audio(a) => Some(a.purpose),
             _ => None,
         })
         .collect()
@@ -3155,9 +3147,9 @@ fn bound(r: &ParseResult, language: &str) -> Vec<(u16, Option<u16>)> {
 
 #[test]
 fn each_title_keeps_its_own_slots() {
-    use crate::consts::coding_type as c;
-    use crate::disc::Codec;
-    let playlist = super::super::clpi_orphan_tests::build_mpls_items(&[(
+    use crate::Codec;
+    use crate::coding_type as c;
+    let playlist = crate::test_util::bluray::build_mpls_items(&[(
         b"00001",
         7895,
         &[
@@ -3291,7 +3283,7 @@ fn a_list_outside_the_titles_is_kept() {
 
 #[test]
 fn another_cut_on_another_clip_keeps_the_labels() {
-    use crate::disc::Codec;
+    use crate::Codec;
     let table: &[SynStream] = &[
         (1, "English", Some("Normal")),
         (2, "French", Some("Normal")),
@@ -3469,7 +3461,7 @@ fn a_jar_without_usable_labels_does_not_hide_the_next_one() {
 
 #[test]
 fn a_later_jar_labels_only_the_playlists_it_names() {
-    use crate::disc::Codec;
+    use crate::Codec;
     let first = title_jar(
         title_class(&[MENU, MAIN], &[(20, 0), (21, 1)], false),
         false,
@@ -3496,8 +3488,8 @@ fn a_later_jar_labels_only_the_playlists_it_names() {
 }
 
 // `/BDMV/JAR/<n>/config.xml`, each of `body`, for `n` below `dirs`; data at `5000 + n`.
-fn config_disc(dirs: u32, body: &[u8]) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
-    use crate::udf::fixture::{dir, file_with, mount};
+fn config_disc(dirs: u32, body: &[u8]) -> (udf::fixture::MemDisc, udf::UdfFs) {
+    use udf::fixture::{dir, file_with, mount};
     let subdirs = (0..dirs)
         .map(|n| {
             let config = file_with("config.xml", 102 + 4 * n, 5000 + n, body.to_vec(), true);
@@ -3512,16 +3504,17 @@ fn config_disc(dirs: u32, body: &[u8]) -> (crate::udf::fixture::MemDisc, crate::
 
 #[test]
 fn the_studio_search_reads_a_bounded_number_of_small_files() {
-    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    use udf::Fault;
+    use udf::fixture::{FaultyDisc, PART_START};
     let (disc, udf) = config_disc(100, b"<TitleConfig>");
-    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    let mut disc = FaultyDisc::new(disc, &[], Fault::Sector, 0);
     assert_eq!(detect_studio(&mut disc, &udf), None);
     let data = PART_START + 5000..PART_START + 5100;
     let read = disc.reads.iter().filter(|&lba| data.contains(lba)).count();
     assert_eq!(read, 64);
 
     let (disc, udf) = config_disc(1, &[b' '; 300 * 1024]);
-    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    let mut disc = FaultyDisc::new(disc, &[], Fault::Sector, 0);
     assert_eq!(detect_studio(&mut disc, &udf), None);
     assert!(!disc.reads.contains(&(PART_START + 5000)));
 }
@@ -3911,11 +3904,12 @@ fn a_null_field_of_an_enum_takes_no_ordinal() {
 
 #[test]
 fn an_unreadable_jar_is_not_high_confidence() {
-    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    use udf::Fault;
+    use udf::fixture::{FaultyDisc, PART_START};
     let jar = title_jar(title_class(&[MAIN], &[(800, 0)], false), false);
     let playlists = [("00800.mpls", audio_playlist(b"00001", &ENG_FRA_SPA))];
     let (disc, udf) = bd_disc_jars(&[&jar[..], &jar[..]], &playlists);
-    let mut disc = FaultyDisc::new(disc, &[PART_START + 4000], bad_sector, 0);
+    let mut disc = FaultyDisc::new(disc, &[PART_START + 4000], Fault::Sector, 0);
     let r = parse(&mut disc, &udf).expect("deluxe labels");
     assert!(bound(&r, "fra").contains(&(2, Some(0x1101))));
     assert_eq!(r.confidence, super::super::Confidence::Medium);
@@ -3952,11 +3946,12 @@ fn a_title_list_that_cannot_be_bound_is_reported() {
 
 #[test]
 fn a_jar_known_not_to_be_deluxe_is_not_read_again() {
-    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector};
+    use udf::Fault;
+    use udf::fixture::{FaultyDisc, PART_START};
     let menu = [("assets/bg.png", vec![0x5A; 100 * 1024])];
     let jar = title_jar(title_class(&[MAIN], &[(800, 0)], false), false);
     let (disc, udf) = bd_disc_jars(&[&menu[..], &jar[..]], &[]);
-    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    let mut disc = FaultyDisc::new(disc, &[], Fault::Sector, 0);
     jar::with_jar_cache(|| {
         assert!(detect(&mut disc, &udf));
         disc.reads.clear();
@@ -3968,7 +3963,8 @@ fn a_jar_known_not_to_be_deluxe_is_not_read_again() {
 
 #[test]
 fn the_title_playlists_are_read_within_a_budget() {
-    use crate::udf::fixture::*;
+    use udf::Fault;
+    use udf::fixture::*;
     let titles: Vec<(u16, usize)> = (800..812).map(|p| (p, 0)).collect();
     let jar = build_zip(&title_jar(title_class(&[MAIN], &titles, false), false));
     let jars = dir(
@@ -3985,7 +3981,7 @@ fn the_title_playlists_are_read_within_a_budget() {
     let playlist_dir = dir("PLAYLIST", 40, lists, vec![]);
     let bdmv = dir("BDMV", 20, vec![], vec![jars, playlist_dir]);
     let (disc, udf) = mount(&dir("", 10, vec![], vec![bdmv]));
-    let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
+    let mut disc = FaultyDisc::new(disc, &[], Fault::Sector, 0);
     let r = parse(&mut disc, &udf).expect("deluxe labels");
     assert!(!r.labels.is_empty());
     let read = disc
@@ -4309,18 +4305,18 @@ fn a_subtitle_list_may_open_with_an_empty_element() {
 // A damaged JAR folder list may hide the jar that holds the real lists.
 #[test]
 fn a_cut_jar_folder_lowers_the_rating() {
-    use crate::sector::SectorSource as _;
-    use crate::udf::fixture::PART_START;
+    use udf::SectorRead as _;
+    use udf::fixture::PART_START;
     let bind = title_class(&[MAIN], &[(800, 0)], false);
     let playlist = audio_playlist(b"00001", &ENG_FRA_SPA);
     let (mut disc, _) = bd_disc(&title_jar(bind, false), &[("00800.mpls", playlist)]);
     // The JAR folder's File Entry states more than its extents hold.
     let at = PART_START + 30;
     let mut icb = [0u8; 2048];
-    disc.read_sectors(at, 1, &mut icb, false).expect("icb");
+    disc.read_sectors(at, &mut icb, false).expect("icb");
     icb[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
     disc.put_bytes(at, &icb);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let udf = udf::read_filesystem(&mut disc).expect("fs");
     let r = parse(&mut disc, &udf).expect("deluxe labels");
     assert_eq!(r.confidence, super::super::Confidence::Medium);
 }

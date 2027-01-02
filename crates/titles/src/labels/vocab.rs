@@ -9,7 +9,7 @@
 //! `None` — never guesses. Not for BD spec STN codec IDs; those decode in `mpls.rs`.
 
 use super::{LabelPurpose, LabelQualifier};
-pub use titles::language::iso639_1_to_iso639_2;
+pub use crate::language::iso639_1_to_iso639_2;
 
 // ── Codec aliases ────────────────────────────────────────────────────────────
 
@@ -94,7 +94,8 @@ const COMPOUND_LANGS: &[(&str, &str, &str)] = &[
     ("cantonese chinese", "zho", "Cantonese"),
 ];
 
-const BARE_LANGS: &[(&str, &str)] = &[
+// The first name of a code is its display name.
+pub(super) const BARE_LANGS: &[(&str, &str)] = &[
     ("english", "eng"),
     ("spanish", "spa"),
     ("french", "fra"),

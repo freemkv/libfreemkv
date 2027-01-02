@@ -18,7 +18,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => titles::first_play_bluray(&mut image, &fs, &scan.titles),
         dvd => dvd,
     };
-    titles::sort_main_feature(&mut scan.titles, size, None, first);
+    let hint = titles::labels::apply_with(&mut image, &fs, &mut scan.titles, &scan.playlists);
+    titles::sort_main_feature(&mut scan.titles, size, hint.as_ref(), first);
     if let Some(film) = scan.titles.first() {
         let tracks = film.audio_streams().count();
         println!("{} {}, {tracks} audio tracks", film.playlist, film.duration_display());
@@ -28,8 +29,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The crate reads through [`udf`](https://github.com/freemkv/libfreemkv/tree/main/crates/udf). It
-does not decrypt or read drives. The streams of an HD DVD and the stream names in a disc's menus
-are not here either.
+does not decrypt or read drives, and does not find the streams of an HD DVD.
+
+`titles::labels` is a step of its own, and optional. It reads the names that publishers put in their
+Blu-ray menus, such as a commentary or a forced subtitle. Everything else follows from a standard
+and does not use it. A new menu format is one file in `src/labels`; its `mod.rs` says how.
 
 Part of [freemkv](https://github.com/freemkv/freemkv). MIT licence.
 

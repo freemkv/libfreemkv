@@ -6,8 +6,8 @@ pub(crate) use ::udf::image::{
     NameRule, SectorBytePatch, descriptor_crc16, tag_checksum,
 };
 pub(crate) use ::udf::{
-    ANCHOR_LBA, AbsExtent, DirEntry, FileIndex, MAX_STREAM_EXTENTS, MAX_WALK_RANGES, WHOLE_FILE,
-    merge_ranges, parse_dstring, parse_udf_name,
+    ANCHOR_LBA, AbsExtent, DirEntry, MAX_STREAM_EXTENTS, MAX_WALK_RANGES, WHOLE_FILE, merge_ranges,
+    parse_dstring, parse_udf_name,
 };
 
 pub(crate) use crate::sector::buffered::{BufferedSectorReader, MAX_FAILED_REPEATS};

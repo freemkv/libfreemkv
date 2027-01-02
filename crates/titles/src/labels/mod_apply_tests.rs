@@ -1,10 +1,10 @@
 use super::*;
-use crate::disc::{
+use crate::test_util as parts;
+use crate::test_util::{audio_stream, subtitle_stream, video_stream};
+use crate::{
     AudioChannels, AudioStream, Codec, ColorSpace, HdrFormat, Resolution, SubtitleStream,
     VideoStream,
 };
-use crate::test_util::parts;
-use crate::test_util::parts::{audio_stream, subtitle_stream, video_stream};
 
 // For titles whose playlists nobody kept.
 fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
@@ -46,7 +46,7 @@ fn title_with(streams: Vec<Stream>) -> DiscTitle {
         streams,
         chapters: Vec::new(),
         extents: Vec::new(),
-        content_format: crate::disc::ContentFormat::BdTs,
+        content_format: crate::ContentFormat::BdTs,
         codec_privates: Vec::new(),
     }
 }
@@ -57,7 +57,7 @@ fn title_on_clip(playlist: &str, clip_id: &str, streams: Vec<Stream>) -> DiscTit
     DiscTitle {
         selection_evidence: Default::default(),
         playlist: playlist.into(),
-        clips: vec![crate::disc::Clip {
+        clips: vec![crate::Clip {
             duration_secs: 7200.0,
             ..parts::clip(clip_id, 0, 0)
         }],
@@ -167,7 +167,7 @@ fn audio_label(num: u16, lang: &str, codec_hint: &str, variant: &str) -> StreamL
 fn apply_skips_mp2_extension_tracks() {
     let mut ext = audio(0x00D0, Codec::Mp2, AudioChannels::Unknown, "eng");
     if let Stream::Audio(a) = &mut ext {
-        a.label = crate::disc::MP2_EXTENSION_LABEL.into();
+        a.label = crate::MP2_EXTENSION_LABEL.into();
     }
     let mut titles = vec![title_with(vec![
         video(),
@@ -185,7 +185,7 @@ fn apply_skips_mp2_extension_tracks() {
             _ => None,
         })
         .collect();
-    assert_eq!(labels_of[1], crate::disc::MP2_EXTENSION_LABEL);
+    assert_eq!(labels_of[1], crate::MP2_EXTENSION_LABEL);
     assert!(labels_of[2].contains("Commentary mix"), "{labels_of:?}");
     assert!(!labels_of[0].contains("Commentary mix"), "{labels_of:?}");
 }
@@ -313,7 +313,7 @@ fn apply_keeps_consistent_dtsx_hint_on_dts_hd_ma() {
 
 #[test]
 fn dtsx_hint_consistent_with_dts_hd_carriers() {
-    use crate::disc::Codec;
+    use crate::Codec;
     // The MED fix: a DTS:X hint must now be judged consistent with
     // its DTS-HD lossless carriers (previously it was rejected,
     // because says_dts_ma/says_dts_hr were both false for "DTS:X").
@@ -984,7 +984,7 @@ fn title_on_clips(playlist: &str, clip_ids: &[&str], streams: Vec<Stream>) -> Di
         playlist: playlist.into(),
         clips: clip_ids
             .iter()
-            .map(|id| crate::disc::Clip {
+            .map(|id| crate::Clip {
                 marks_on_pes_clock: true,
                 feed_span: None,
                 clip_id: (*id).into(),
@@ -1003,7 +1003,7 @@ fn title_on_clips(playlist: &str, clip_ids: &[&str], streams: Vec<Stream>) -> Di
 fn record_supplier(kept: &mut Playlists, playlist: &str, supplier: &[u8; 5], next: &[u8; 5]) {
     let one = [(0x1100, 0x81, "eng")];
     let items = [(supplier, 3600, &one[..]), (next, 3600, &one[..])];
-    let mpls = super::clpi_orphan_tests::build_mpls_items(&items);
+    let mpls = crate::test_util::bluray::build_mpls_items(&items);
     kept.keep_title(playlist, &crate::mpls::parse(&mpls).expect("mpls"));
 }
 

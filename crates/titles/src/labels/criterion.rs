@@ -14,9 +14,8 @@
 //! check can verify are kept, at Medium.
 
 use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, xml};
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
 use std::collections::{HashMap, HashSet};
+use udf::{SectorRead, UdfFs};
 
 // Info id -> stream number, one map per stream type (indexed by `type_tag`): the two lists
 // number their ids separately.
@@ -24,7 +23,7 @@ type NumberMap = [HashMap<String, u16>; 2];
 
 /// Cheap signature check: a Criterion disc ships `streamproperties.xml`
 /// inside a `/BDMV/JAR/*` archive.
-pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
+pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     super::jar_file_exists(udf, "streamproperties.xml")
 }
 
@@ -33,7 +32,7 @@ pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 /// absent/unparseable or yields no streams. Stream numbering follows
 /// the contract documented at module level (see
 /// [`assign_stream_numbers`]).
-pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let sp_data = super::read_jar_file(reader, udf, "streamproperties.xml")?;
     let sp_text = String::from_utf8_lossy(&sp_data);
 
@@ -86,8 +85,8 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     if lost[0] || lost[1] {
         let key = |l: &StreamLabel| {
             let code = super::stated(&l.language);
-            let code = titles::language::iso639_b_to_t(code).unwrap_or(code);
-            let code = titles::language::general_language(code).unwrap_or(code);
+            let code = crate::language::iso639_b_to_t(code).unwrap_or(code);
+            let code = crate::language::general_language(code).unwrap_or(code);
             (l.stream_type, code.to_ascii_lowercase())
         };
         let mut seen: HashMap<(StreamLabelType, String), usize> = HashMap::new();
