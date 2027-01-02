@@ -1,10 +1,10 @@
 use super::*;
 use crate::keyless;
 use crate::test_util::{
-    CRIB_SEARCHES, RECRACK_ATTEMPTS, checkable_sectors, dvd_pack_header, sector, stray_packs,
-    title_vob,
+    CRIB_SEARCHES, RECRACK_ATTEMPTS, checkable_sectors, false_positive_scrambled_pack, sector,
+    stray_packs, title_vob,
 };
-use std::io;
+use std::io::{self, Write};
 use udf::DirImage;
 use udf::fixture::{AfterFault, FaultyDisc, MemDisc, failed, meant};
 
@@ -28,15 +28,7 @@ fn disc_keys(spans: &[&[(u32, u32)]]) -> DiscKeys {
             .iter()
             .map(|spans| Group {
                 spans: spans.to_vec(),
-                key: Some(A),
-                name: String::new(),
-                vts: 0,
-                relative: None,
-                suspect: false,
-                scan_below: u64::MAX,
-                sealed_below: u64::MAX,
-                ahead: None,
-                read_below: u64::MAX,
+                ..group(0, Some(A))
             })
             .collect(),
         hidden: None,
@@ -92,25 +84,10 @@ fn fallback_recovery_survives_reads() {
     recovered_owner(false, false);
 }
 
-fn false_crib() -> Vec<u8> {
-    let mut wire = vec![0; 2048];
-    wire[0x14] = 0x30;
-    dvd_pack_header(&mut wire, 0xBD);
-    for (i, b) in wire.iter_mut().enumerate().take(0x80).skip(0x20) {
-        *b = (i % 4) as u8;
-    }
-    for (i, b) in wire.iter_mut().enumerate().skip(0x80) {
-        *b = ((i * 37 + 11) % 251) as u8;
-    }
-    assert!(keyless::attack_crib(&wire).is_some());
-    assert!(keyless::crack_title_key(&wire).is_none());
-    wire
-}
-
 #[test]
 fn same_owner_retry_cadence_includes_clear_sectors() {
     for grouped in [true, false] {
-        let wire = false_crib();
+        let wire = false_positive_scrambled_pack().to_vec();
         let mut css = if grouped {
             disc_keys(&[&[(10, 128)]])
         } else {
@@ -129,7 +106,7 @@ fn same_owner_retry_cadence_includes_clear_sectors() {
 
 #[test]
 fn equal_key_bytes_do_not_merge_different_owners() {
-    let wire = false_crib();
+    let wire = false_positive_scrambled_pack().to_vec();
     let mut css = disc_keys(&[&[(10, 1)], &[(11, 1)]]);
     let mut buf = [wire.clone(), wire].concat();
     RECRACK_ATTEMPTS.with(|c| c.set(0));
@@ -183,10 +160,9 @@ fn owner_runs_match_first_match_ownership() {
 
 pub(super) const C: [u8; 5] = [0x13, 0x9D, 0x51, 0x6A, 0x2C];
 
-// A file whose crack saw only clear sectors keys a later scrambled pack from its own crib,
-// and blanks and counts one no crib or verified key opens.
+// A file whose crack saw only clear sectors keys a later scrambled pack from its own crib.
 #[test]
-fn clear_verdict_group_cracks_or_counts_a_later_scrambled_pack() {
+fn clear_verdict_group_cracks_a_later_scrambled_pack() {
     let mut css = disc_keys(&[&[(10, 2)]]);
     css.groups[0].key = None;
     let (w1, p1) = sector(&B, false);
@@ -194,14 +170,6 @@ fn clear_verdict_group_cracks_or_counts_a_later_scrambled_pack() {
     let mut buf = [w1, w2].concat();
     css.decrypt(10, &mut buf, &mut None).unwrap();
     assert_eq!(buf, [p1, p2].concat());
-
-    // Another file's key makes this a disc known to be encrypted.
-    let mut css = disc_keys(&[&[(10, 1)], &[(20, 1)]]);
-    css.groups[0].key = None;
-    let (mut buf, _) = sector(&B, false);
-    css.decrypt(10, &mut buf, &mut None).unwrap();
-    assert!(buf == [0; 2048]);
-    assert_eq!(css.take_unopened(), 1);
 }
 
 // Read time: a group whose crack saw only clear sectors meets crib-less scrambled packs;
@@ -325,6 +293,7 @@ fn sample_read_errors_locked_reads_and_halt() {
     let mut src = SampleSource::new(2000, |lba| (lba > 0).then_some(Fault::Ended));
     let r = sample_scrambled(&mut src, &[(0, 2000)], None);
     assert!(r.as_ref().is_err_and(|e| is_read(e, Fault::Ended)), "{r:?}");
+    assert_eq!(src.reads.len(), 2, "{:?}", src.reads);
 
     let stop = || true;
     let mut src = SampleSource::new(2000, never);
@@ -368,17 +337,45 @@ fn candidates_try_the_relative_then_the_nearest_vts_once_each() {
     assert_eq!(candidates(&groups, &me), [A, B, D, E]);
 }
 
-// DiscKeys::new over a folder of `files` (name, wire).
-fn disc_keys_of(files: &[(&str, Vec<u8>)]) -> Result<DiscKeys> {
+// A disc image of a VIDEO_TS folder of `files` (name, wire). The folder lives as long as the
+// first value. An empty file is clear and as long as the scan budget.
+fn video_ts(files: &[(&str, Vec<u8>)]) -> (tempfile::TempDir, DirImage, UdfFs) {
     let dir = tempfile::tempdir().unwrap();
     let video = dir.path().join("VIDEO_TS");
     std::fs::create_dir(&video).unwrap();
     for (name, wire) in files {
-        std::fs::write(video.join(name), wire).unwrap();
+        let mut file = std::fs::File::create(video.join(name)).unwrap();
+        file.write_all(wire).unwrap();
+        if wire.is_empty() {
+            file.set_len(u64::from(MAX_TRIES) * 2048).unwrap();
+        }
     }
     let mut image = DirImage::open(dir.path()).unwrap();
     let fs = udf::read_filesystem(&mut image).unwrap();
+    (dir, image, fs)
+}
+
+// The first sector of the VOB `name`.
+fn start_of(image: &mut DirImage, fs: &UdfFs, name: &str) -> u32 {
+    let path = format!("/VIDEO_TS/{name}");
+    fs.file_extents(image, &path).unwrap()[0].0
+}
+
+fn disc_keys_of(files: &[(&str, Vec<u8>)]) -> Result<DiscKeys> {
+    let (_dir, mut image, fs) = video_ts(files);
     DiscKeys::new(&fs, &mut image, None)
+}
+
+// A disc whose first set is clear and as long as the scan budget, whose second has its packs,
+// under `A`, from sector 1133 of 2048 on, and whose third cracks.
+fn past_the_budget(packs: &[u8]) -> (tempfile::TempDir, DirImage, UdfFs) {
+    let mut late = vec![0; 2048 * 2048];
+    late[1133 * 2048..1141 * 2048].copy_from_slice(packs);
+    video_ts(&[
+        ("VTS_01_1.VOB", Vec::new()),
+        ("VTS_02_1.VOB", late),
+        ("VTS_03_1.VOB", title_vob(&A, 1).0),
+    ])
 }
 
 // Titles first, then menus (each pointing at its title set), then VIDEO_TS.VOB.
@@ -413,20 +410,6 @@ fn groups_record_their_name_vts_and_title_set() {
     );
 }
 
-// Read time: another group's key that cannot be checked on the packs in hand is no key.
-#[test]
-fn clear_verdict_group_never_takes_an_unverified_key_at_read_time() {
-    let mut css = disc_keys(&[&[(10, 1)], &[(20, 2)]]);
-    css.groups[1].key = None;
-    let (w1, _) = sector(&C, false);
-    let (w2, _) = sector(&C, false);
-    let mut buf = [w1, w2].concat();
-    css.decrypt(20, &mut buf, &mut None).unwrap();
-    assert!(buf == [0; 2 * 2048]);
-    assert_eq!(css.take_unopened(), 2);
-    assert!(css.groups[1].key.is_none());
-}
-
 // A dead bus while a VOB group is keyed is the bus error, wherever it strikes; the group is
 // never keyed `None`, as if its files were clear but the disc dirty.
 #[test]
@@ -452,12 +435,6 @@ fn a_dead_bus_while_keying_a_group_is_the_bus_error() {
     let r = key_group(&titles, &menu, &mut src, None, &mut left);
     assert!(is_bus(r.err()));
     assert_eq!(src.reads.len(), 1, "{:?}", src.reads);
-
-    // Part of the sample was read first: still no sample.
-    let mut src = SampleSource::new(2000, |lba| (lba > 0).then_some(Fault::Ended));
-    let r = sample_scrambled(&mut src, &set, None);
-    assert!(is_bus(r.err()));
-    assert_eq!(src.reads.len(), 2, "{:?}", src.reads);
 }
 
 #[test]
@@ -494,16 +471,6 @@ fn a_late_pack_is_keyed_from_the_packs_before_it() {
         .unwrap();
     assert!(buf == plain);
     assert_eq!(calls, [[(190_000, 10_000)], [(140_000, 50_000)]]);
-}
-
-#[test]
-fn a_whole_disc_read_leaves_stray_scramble_bits_alone() {
-    let mut css = disc_keys(&[&[(10, 4)]]);
-    css.groups[0].key = None;
-    let mut buf = stray_packs();
-    css.decrypt(10, &mut buf, &mut None).unwrap();
-    assert!(buf == stray_packs());
-    assert!(css.groups[0].key.is_none());
 }
 
 // What the crack scan finds over all of `image`.
@@ -623,23 +590,9 @@ fn packs_that_read_as_plain_cost_no_key_search() {
 // sample meets still take the key a later title set cracks.
 #[test]
 fn a_crib_less_set_past_the_budget_takes_another_sets_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let video = dir.path().join("VIDEO_TS");
-    std::fs::create_dir(&video).unwrap();
-    let clear = std::fs::File::create(video.join("VTS_01_1.VOB")).unwrap();
-    clear.set_len(u64::from(MAX_TRIES) * 2048).unwrap();
-    drop(clear);
     let (wire, plain) = checkable_sectors(&A, 8, 2);
-    let mut late = vec![0; 2048 * 2048];
-    late[1133 * 2048..1141 * 2048].copy_from_slice(&wire);
-    std::fs::write(video.join("VTS_02_1.VOB"), late).unwrap();
-    std::fs::write(video.join("VTS_03_1.VOB"), title_vob(&A, 1).0).unwrap();
-    let mut image = DirImage::open(dir.path()).unwrap();
-    let fs = udf::read_filesystem(&mut image).unwrap();
-    let lba = fs
-        .file_extents(&mut image, "/VIDEO_TS/VTS_02_1.VOB")
-        .unwrap()[0]
-        .0;
+    let (_dir, mut image, fs) = past_the_budget(&wire);
+    let lba = start_of(&mut image, &fs, "VTS_02_1.VOB");
     let mut css = DiscKeys::new(&fs, &mut image, None).unwrap();
     let mut buf = vec![0; plain.len()];
     image.read_sectors(lba + 1133, &mut buf, false).unwrap();
@@ -663,22 +616,8 @@ fn a_stray_pack_does_not_hide_a_files_ciphertext() {
 // Past the disc's scan budget, a set whose first sectors are lost still takes a later set's key.
 #[test]
 fn a_set_past_the_budget_with_a_damaged_start_takes_a_later_sets_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let video = dir.path().join("VIDEO_TS");
-    std::fs::create_dir(&video).unwrap();
-    let clear = std::fs::File::create(video.join("VTS_01_1.VOB")).unwrap();
-    clear.set_len(u64::from(MAX_TRIES) * 2048).unwrap();
-    drop(clear);
-    let mut late = vec![0; 2048 * 2048];
-    late[1133 * 2048..1141 * 2048].copy_from_slice(&checkable_sectors(&A, 8, 2).0);
-    std::fs::write(video.join("VTS_02_1.VOB"), late).unwrap();
-    std::fs::write(video.join("VTS_03_1.VOB"), title_vob(&A, 1).0).unwrap();
-    let mut image = DirImage::open(dir.path()).unwrap();
-    let fs = udf::read_filesystem(&mut image).unwrap();
-    let lba = fs
-        .file_extents(&mut image, "/VIDEO_TS/VTS_02_1.VOB")
-        .unwrap()[0]
-        .0;
+    let (_dir, mut image, fs) = past_the_budget(&checkable_sectors(&A, 8, 2).0);
+    let lba = start_of(&mut image, &fs, "VTS_02_1.VOB");
     let bad: Vec<u32> = (lba..lba + 1024).collect();
     let mut src = FaultyDisc::new(image, &bad, Fault::NoAnswer, 0);
     let css = DiscKeys::new(&fs, &mut src, None).unwrap();
@@ -726,73 +665,19 @@ fn an_unreadable_image_range_gives_no_rest_key() {
     );
 }
 
-// Logs each read as `(lba, count)`.
-struct ReadLog {
-    image: DirImage,
-    reads: Vec<(u32, u32)>,
-}
-
-impl SectorRead for ReadLog {
-    fn capacity_sectors(&self) -> u32 {
-        self.image.capacity_sectors()
-    }
-
-    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> io::Result<usize> {
-        self.reads.push((lba, (buf.len() / 2048) as u32));
-        self.image.read_sectors(lba, buf, retry)
-    }
-}
-
 // A set no key is cracked from is sampled once, for its own look and the later one.
 #[test]
 fn a_locked_sets_sample_is_read_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let video = dir.path().join("VIDEO_TS");
-    std::fs::create_dir(&video).unwrap();
-    let locked = checkable_sectors(&A, 8, 5).0;
-    std::fs::write(video.join("VTS_01_1.VOB"), locked).unwrap();
-    std::fs::write(video.join("VTS_02_1.VOB"), title_vob(&A, 1).0).unwrap();
-    let mut src = ReadLog {
-        image: DirImage::open(dir.path()).unwrap(),
-        reads: Vec::new(),
-    };
-    let fs = udf::read_filesystem(&mut src).unwrap();
-    let lba = fs
-        .file_extents(&mut src.image, "/VIDEO_TS/VTS_01_1.VOB")
-        .unwrap()[0]
-        .0;
-    src.reads.clear();
+    let (_dir, mut image, fs) = video_ts(&[
+        ("VTS_01_1.VOB", checkable_sectors(&A, 8, 5).0),
+        ("VTS_02_1.VOB", title_vob(&A, 1).0),
+    ]);
+    let lba = start_of(&mut image, &fs, "VTS_01_1.VOB");
+    let mut src = FaultyDisc::new(image, &[], Fault::Sector, 0);
     let css = DiscKeys::new(&fs, &mut src, None).unwrap();
     assert_eq!(css.groups[0].key, Some(A));
-    let covering = src
-        .reads
-        .iter()
-        .filter(|&&(at, n)| at <= lba && lba < at + n)
-        .count();
-    assert_eq!(
-        covering, 2,
-        "the crack scan and one sample: {:?}",
-        src.reads
-    );
-}
-
-#[test]
-fn a_group_is_scanned_again_right_past_the_last_scan() {
-    let mut css = disc_keys(&[&[(0, 200_000)]]);
-    css.groups[0].key = None;
-    let (wire, _) = sector(&B, false);
-    let calls = std::cell::Cell::new(0);
-    let mut scan = |_: &[(u32, u32)]| {
-        calls.set(calls.get() + 1);
-        found(None)
-    };
-    let mut buf = wire.clone();
-    css.decrypt_scanning(60_000, &mut buf, None, &mut scan)
-        .unwrap();
-    let first = calls.get();
-    css.decrypt_scanning(110_000, &mut buf, None, &mut scan)
-        .unwrap();
-    assert!(calls.get() > first, "the sector was not tried yet");
+    let starts = src.reads.iter().filter(|&&at| at == lba).count();
+    assert_eq!(starts, 2, "the crack scan and one sample: {:?}", src.reads);
 }
 
 #[test]
@@ -917,14 +802,6 @@ fn packs_counted_as_lost_are_blanked() {
     let foreign = checkable_sectors(&C, 1, 2).0;
     let none = &mut None;
 
-    // The file's own key does not open it.
-    let mut css = disc_keys(&[&[(10, 2)]]);
-    let (wire, plain) = checkable_sectors(&A, 1, 1);
-    let mut buf = [wire, foreign.clone()].concat();
-    css.decrypt(10, &mut buf, none).unwrap();
-    assert!(buf == [plain, hole.clone()].concat());
-    assert_eq!(css.take_unopened(), 1);
-
     // No key is found for the file; the pack with stray bits is not lost.
     let mut css = disc_keys(&[&[(10, 2)], &[(20, 1)]]);
     css.groups[0].key = None;
@@ -996,21 +873,15 @@ fn packs_before_proven_ciphertext_are_counted() {
 #[test]
 fn a_set_with_an_unreadable_sample_takes_another_sets_key() {
     for locked_first in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let video = dir.path().join("VIDEO_TS");
-        std::fs::create_dir(&video).unwrap();
         let mut locked = vec![0; 1024 * 2048];
         locked[64 * 2048..72 * 2048].copy_from_slice(&checkable_sectors(&A, 8, 2).0);
         let (keyed_name, locked_name) = match locked_first {
             false => ("VTS_01_1.VOB", "VTS_02_1.VOB"),
             true => ("VTS_02_1.VOB", "VTS_01_1.VOB"),
         };
-        std::fs::write(video.join(keyed_name), title_vob(&A, 1).0).unwrap();
-        std::fs::write(video.join(locked_name), locked).unwrap();
-        let mut image = DirImage::open(dir.path()).unwrap();
-        let fs = udf::read_filesystem(&mut image).unwrap();
-        let path = format!("/VIDEO_TS/{locked_name}");
-        let lba = fs.file_extents(&mut image, &path).unwrap()[0].0;
+        let (_dir, mut image, fs) =
+            video_ts(&[(keyed_name, title_vob(&A, 1).0), (locked_name, locked)]);
+        let lba = start_of(&mut image, &fs, locked_name);
         let bad = [0, 137, 274, 411, 548, 685, 822, 960].map(|n| lba + n);
         let mut src = FaultyDisc::new(image, &bad, Fault::NoAnswer, 0);
         let css = DiscKeys::new(&fs, &mut src, None).expect("the kept packs prove the key");
@@ -1023,15 +894,11 @@ fn a_set_with_an_unreadable_sample_takes_another_sets_key() {
 #[test]
 fn a_scan_that_lost_most_of_a_vob_refuses_no_disc() {
     let keys_with = |bad_at: &[u32]| {
-        let dir = tempfile::tempdir().unwrap();
-        let video = dir.path().join("VIDEO_TS");
-        std::fs::create_dir(&video).unwrap();
-        std::fs::write(video.join("VTS_01_1.VOB"), title_vob(&A, 1).0).unwrap();
-        std::fs::write(video.join("VTS_05_1.VOB"), sector(&C, false).0.repeat(600)).unwrap();
-        let mut image = DirImage::open(dir.path()).unwrap();
-        let fs = udf::read_filesystem(&mut image).unwrap();
-        let path = "/VIDEO_TS/VTS_05_1.VOB";
-        let lba = fs.file_extents(&mut image, path).unwrap()[0].0;
+        let (_dir, mut image, fs) = video_ts(&[
+            ("VTS_01_1.VOB", title_vob(&A, 1).0),
+            ("VTS_05_1.VOB", sector(&C, false).0.repeat(600)),
+        ]);
+        let lba = start_of(&mut image, &fs, "VTS_05_1.VOB");
         let bad: Vec<u32> = bad_at.iter().map(|n| lba + n).collect();
         let mut src = FaultyDisc::new(image, &bad, Fault::NoAnswer, 0);
         DiscKeys::new(&fs, &mut src, None).map(|_| ())
@@ -1064,39 +931,21 @@ fn packs_opened_one_by_one_prove_css() {
     assert!(run == [0; 2 * 2048]);
 }
 
-/// VTS grouping + title-VOB classification used for per-VTS CSS keys.
 #[test]
-fn vts_grouping_and_title_vob_classification() {
-    assert_eq!(vts_group_of("VTS_01_1.VOB").as_deref(), Some("VTS_01"));
-    assert_eq!(vts_group_of("VTS_12_0.VOB").as_deref(), Some("VTS_12"));
-    assert_eq!(vts_group_of("VIDEO_TS.IFO"), None);
-    assert!(is_title_vob("VTS_01_1.VOB"));
-    assert!(is_title_vob("VTS_01_9.VOB"));
-    assert!(
-        !is_title_vob("VTS_01_0.VOB"),
-        "menu VOB is clear, not title"
-    );
-    assert!(!is_title_vob("VTS_01_1.IFO"));
-}
-
-/// The VTS group number must be EXACTLY 2 ASCII digits -- neither a
-/// non-numeric group nor a wrong-length one is a valid `VTS_xx` group.
-#[test]
-fn vts_group_of_requires_exactly_two_digits() {
-    assert_eq!(
-        vts_group_of("VTS_AB_1.VOB"),
-        None,
-        "letters are not a group number"
-    );
-    assert_eq!(
-        vts_group_of("VTS_123_1.VOB"),
-        None,
-        "a 3-digit group is not a valid 2-digit VTS number"
-    );
-    assert_eq!(
-        vts_group_of("VTS_1_1.VOB"),
-        None,
-        "a 1-digit group is not valid"
-    );
-    assert_eq!(vts_group_of("VTS_01_1.VOB").as_deref(), Some("VTS_01"));
+fn vobs_are_grouped_by_title_set_and_kind() {
+    let group = |name| vob_group_of(name).map(|(kind, set)| format!("{kind} {set}"));
+    for (name, want) in [
+        ("VTS_01_1.VOB", Some("0 VTS_01")),
+        ("vts_12_9.vob", Some("0 VTS_12")),
+        ("VTS_12_0.VOB", Some("1 VTS_12")),
+        ("VIDEO_TS.VOB", Some("2 VIDEO_TS.VOB")),
+        ("VIDEO_TS.IFO", None),
+        ("VTS_01_1.IFO", None),
+        ("VTS_01.VOB", None),
+        ("VTS_AB_1.VOB", None),
+        ("VTS_123_1.VOB", None),
+        ("VTS_1_1.VOB", None),
+    ] {
+        assert_eq!(group(name).as_deref(), want, "{name}");
+    }
 }

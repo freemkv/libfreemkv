@@ -16,16 +16,7 @@ fn the_right_key_passes() {
 #[test]
 fn a_wrong_key_never_passes() {
     let (wire, _) = checkable_sectors(&KEY, 8, 2);
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    for _ in 0..2000 {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let mut key = [0u8; 5];
-        key.copy_from_slice(&state.to_be_bytes()[..5]);
-        if key == KEY {
-            continue;
-        }
+    for key in wrong_keys(2000) {
         assert_ne!(verify_key(&key, chunks(&wire)), Verdict::Pass, "{key:02x?}");
     }
 }
@@ -34,20 +25,9 @@ fn a_wrong_key_never_passes() {
 // payload starts in the clear, it has no crib and its plaintext is start-code-free noise.
 #[test]
 fn uncheckable_packs_are_inconclusive() {
-    let mut buf = Vec::new();
-    for n in 0..8u8 {
-        let mut plain = vec![0u8; 2048];
-        for (i, b) in plain.iter_mut().enumerate() {
-            *b = ((i * 37 + 11 + usize::from(n)) % 251) as u8 | 1;
-        }
-        plain[0x14] = 0;
-        dvd_pack_header(&mut plain, 0xE0);
-        plain[0x15..0x17].fill(0);
-        let mut wire = plain;
-        lfsr::scramble_sector(&KEY, &mut wire);
-        assert!(keyless::attack_crib(&wire).is_none());
-        buf.extend_from_slice(&wire);
-    }
+    let plain: Vec<u8> = (0..8).flat_map(noise_video_pack).collect();
+    let buf = scramble(&plain, &KEY);
+    assert!(buf.chunks(2048).all(|s| keyless::attack_crib(s).is_none()));
     assert_eq!(verify_key(&KEY, chunks(&buf)), Verdict::Inconclusive);
     assert_eq!(
         verify_key(&[1, 2, 3, 4, 5], chunks(&buf)),
@@ -75,11 +55,7 @@ fn one_broken_check_fails_the_key() {
         // Packs 0 and 1 are video and AC-3; break the one this offset belongs to.
         let pack = usize::from(offset == 0x300);
         plain[pack * 2048 + offset] = byte;
-        let mut wire = plain;
-        for s in wire.chunks_mut(2048) {
-            s[0x14] &= 0xCF;
-            lfsr::scramble_sector(&KEY, s);
-        }
+        let wire = scramble(&plain, &KEY);
         assert_eq!(
             verify_key(&KEY, chunks(&wire)),
             Verdict::Fail,

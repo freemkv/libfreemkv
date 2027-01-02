@@ -10,17 +10,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// `[C]` §3.2.5.1.4 Verify-Media-Key plaintext prefix.
 pub(super) const VERIFY_MAGIC: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
 
-/// Derive Media Key from MKB data using processing keys.
-///
-/// A Processing Key is **terminal**: tried *directly* against the MKB
-/// cvalue tables (no tree descent) — the fast path.
-///
-/// If you hold a **device-node label** at unknown tree depth (not a
-/// terminal PK), use [`derive_media_key_from_dk`] instead — only that path
-/// walks the Subset-Difference tree.
+/// The Media Key that one of `processing_keys` gives for this MKB: each is tried on every entry of
+/// its tables. A device key goes to [`derive_media_key_from_dk`].
 pub fn derive_media_key_from_pk(mkb: &[u8], processing_keys: &[[u8; 16]]) -> Option<[u8; 16]> {
     let t = MkbTables::parse(mkb)?;
-    try_pk_against_tables(processing_keys, t.uvs, t.cvalues, &t.mk_dv)
+    let uvs = &t.uvs.as_chunks::<5>().0[..sd_slots(t.uvs)];
+    processing_keys.iter().find_map(|pk| {
+        // One key schedule for all entries, of which a UHD MKB has some 46,000.
+        let cipher = new_cipher_for(pk);
+        let mut entries = uvs.iter().zip(t.cvalues.as_chunks::<16>().0);
+        entries.find_map(|([_, uv @ ..], cv)| {
+            validate_processing_key(&cipher, cv, u32::from_be_bytes(*uv), &t.mk_dv)
+        })
+    })
 }
 
 // The three MKB tables every DK/PK derivation reads, located once and BORROWED
@@ -77,41 +79,15 @@ impl<'a> MkbTables<'a> {
     }
 }
 
-// Core terminal-PK table scan: each PK tried directly against every (uv, cvalue) pair, no
-// tree descent.
-pub(crate) fn try_pk_against_tables(
-    processing_keys: &[[u8; 16]],
-    uvs: &[u8],
-    cvalues: &[u8],
+// The Media Key a Processing Key gives with one entry of the tables (`[C]` §3.2.4), when it
+// verifies (§3.2.5.1.4).
+pub(super) fn validate_processing_key(
+    pk: &aes::Aes128,
+    cvalue: &[u8; 16],
+    uv: u32,
     mk_dv: &[u8; 16],
 ) -> Option<[u8; 16]> {
-    let uvs = &uvs.as_chunks::<5>().0[..sd_slots(uvs)];
-    for pk in processing_keys {
-        // `pk` is loop-invariant across every (uv, cvalue) candidate below (up to ~46k on a
-        // UHD MKB): build its AES-128 schedule once and reuse it via
-        // `validate_processing_key_with_cipher`, byte-identical to `validate_processing_key`.
-        let cipher = new_cipher_for(pk);
-        for (entry, cv) in uvs.iter().zip(cvalues.as_chunks::<16>().0) {
-            if let Some(mk) = validate_processing_key_with_cipher(&cipher, cv, &entry[1..], mk_dv) {
-                return Some(mk);
-            }
-        }
-    }
-    None
-}
-
-// Same relation as [`validate_processing_key`], but driven by a caller-supplied AES-128 key
-// schedule for `pk` instead of building one internally — the cvalue-loop fast path
-// ([`try_pk_against_tables`]) shares one schedule across every candidate for a given pk.
-fn validate_processing_key_with_cipher(
-    cipher: &aes::Aes128,
-    cvalue: &[u8],
-    uv: &[u8],
-    mk_dv: &[u8; 16],
-) -> Option<[u8; 16]> {
-    let (cvalue, uv) = (cvalue.first_chunk::<16>()?, uv.first_chunk::<4>()?);
-    // mk = AES-128D(pk, cvalue) XOR uv, then dec_vd = AES-128D(mk, mk_dv): verify magic.
-    let mk = decrypt_xor_uv(cipher, cvalue, u32::from_be_bytes(*uv));
+    let mk = decrypt_xor_uv(pk, cvalue, uv);
     (aes_ecb_decrypt(&mk, mk_dv)[..8] == VERIFY_MAGIC).then_some(mk)
 }
 
@@ -120,18 +96,6 @@ fn validate_processing_key_with_cipher(
 pub(super) fn decrypt_xor_uv(key: &aes::Aes128, block: &[u8; 16], uv: u32) -> [u8; 16] {
     let out = aes_ecb_decrypt_with_cipher(key, block);
     (u128::from_be_bytes(out) ^ u128::from(uv)).to_be_bytes()
-}
-
-// Validate a processing key against a cvalue/UV pair; returns the Media Key
-// if valid. `[C]` §3.2.4 (mk = AES-128D(pk,cvalue); mk[12..16] ^= uv) then
-// §3.2.5.1.4 (dec_vd = AES-128D(mk,mk_dv); valid iff dec_vd[0..8] == magic).
-pub(crate) fn validate_processing_key(
-    pk: &[u8; 16],
-    cvalue: &[u8],
-    uv: &[u8],
-    mk_dv: &[u8; 16],
-) -> Option<[u8; 16]> {
-    validate_processing_key_with_cipher(&new_cipher_for(pk), cvalue, uv, mk_dv)
 }
 
 /// Slots of an Explicit Subset-Difference record body: 5-byte entries up to the first one with a
@@ -214,9 +178,7 @@ pub(super) fn calc_pk_from_dk(
     let mut node = *dk;
     let mut current_v_mask = dev_key_v_mask;
 
-    // Tree is <=32 levels deep (u32 mask). The arithmetic `>> 1` sign-extends, so a
-    // v_mask coarser than dev_key_v_mask (crafted/corrupt MKB) would saturate to
-    // 0xFFFF_FFFF and spin forever; bound to 32 steps so a bad disc can't hang the rip.
+    // The tree has at most 32 levels. A damaged MKB can ask for a mask the steps never reach.
     let mut steps = 0u32;
     while current_v_mask != v_mask {
         if steps >= 32 {
@@ -245,23 +207,13 @@ pub(super) fn calc_pk_from_dk(
     aesg3(&node, 1)
 }
 
-/// Derive Media Key from MKB using device keys (subset-difference tree).
-///
-/// Thin wrapper over [`derive_media_key_and_pk_from_dk`] that drops the
-/// intermediate Processing Key. Callers that need the PK lineage (e.g.
-/// the key service banking DK·PK·MK) should call the `_and_pk_` form.
+/// The Media Key that one of `device_keys` gives for this MKB, by the subset-difference tree.
 pub fn derive_media_key_from_dk(mkb: &[u8], device_keys: &[DeviceKey]) -> Option<[u8; 16]> {
     derive_media_key_and_pk_from_dk(mkb, device_keys).map(|(mk, _pk)| mk)
 }
 
-/// Derive both the Media Key and the intermediate Processing Key from an
-/// MKB using device keys (subset-difference tree).
-///
-/// Identical walk to [`derive_media_key_from_dk`]; this form additionally
-/// returns the Processing Key `Kp` derived at the matching subset-difference
-/// node — the value `calc_pk_from_dk` produces immediately before it
-/// validates into the Media Key. Returns `Some((mk, pk))` for the first DK
-/// that walks a uv slot whose Processing Key validates against the MKB.
+/// As [`derive_media_key_from_dk`], with the Processing Key on the way to it: `(media key,
+/// processing key)`.
 pub fn derive_media_key_and_pk_from_dk(
     mkb: &[u8],
     device_keys: &[DeviceKey],
@@ -285,7 +237,7 @@ fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u
         slots(t.uvs).find_map(|slot| {
             let pk = slot.processing_key(dk)?;
             let cv = cvalues.get(slot.index)?;
-            let mk = validate_processing_key(&pk, cv, &slot.uv.to_be_bytes(), &t.mk_dv)?;
+            let mk = validate_processing_key(&new_cipher_for(&pk), cv, slot.uv, &t.mk_dv)?;
             Some((mk, pk))
         })
     })
@@ -305,20 +257,15 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16], threads: usize) -> Option
     let uvs = &t.uvs.as_chunks::<5>().0[..sd_slots(t.uvs)];
     let cvalues = t.cvalues.as_chunks::<16>().0;
 
-    // Hoisted once: the zero-descent Processing Key (device sits exactly at a record)
-    // is `AES-G3(key, 1)`, independent of the record, so every slot's zero-descent
-    // probe reuses this instead of re-deriving it per slot.
-    let pk_zero_descent = aesg3(key, 1);
+    // The Processing Key of a device that sits exactly at a slot's node: the same for every slot.
+    let pk_zero_descent = new_cipher_for(&aesg3(key, 1));
 
     let slot = |i: usize| -> Option<(u32, u8)> {
         let s = Slot::parse(i, &uvs[i])?;
         let (uv_r, u_mask_shift) = (s.uv, s.u_mask_shift);
         let v_mask = calc_v_mask(uv_r);
         let cv = &cvalues[i];
-        let uv_bytes = &uvs[i][1..];
-
-        // Zero descent (device sits at this slot's node): cheapest, most common.
-        if validate_processing_key(&pk_zero_descent, cv, uv_bytes, &mk_dv).is_some() {
+        if validate_processing_key(&pk_zero_descent, cv, uv_r, &mk_dv).is_some() {
             return Some((uv_r, u_mask_shift));
         }
         // Descent: device is an ANCESTOR of the slot. Walk the depth bit up from
@@ -331,7 +278,7 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16], threads: usize) -> Option
                 (uv_r & (0xFFFF_FFFFu32 << (k + 1))) | (1u32 << k)
             };
             let pk = calc_pk_from_dk(key, uv_r, v_mask, calc_v_mask(uv_d));
-            if validate_processing_key(&pk, cv, uv_bytes, &mk_dv).is_some() {
+            if validate_processing_key(&new_cipher_for(&pk), cv, uv_r, &mk_dv).is_some() {
                 return Some((uv_d, u_mask_shift));
             }
         }
@@ -396,10 +343,7 @@ pub(crate) fn resolve_dk_node(
         .find(|dk| dk_walk(&t, std::slice::from_ref(dk)).is_some())
 }
 
-/// Public, side-effect-free accessors over the MKB record helpers, exposed so
-/// independent reproduction harnesses can exercise the exact same parser + verify
-/// primitives the production walk uses.
-/// These are thin wrappers — no new logic.
+/// The parser and the checks the derivation uses, for programs that repeat it step by step.
 #[doc(hidden)]
 pub mod probe {
     use crate::crypto::aes_ecb_decrypt;
@@ -439,9 +383,7 @@ pub fn decrypt_unit_key(vuk: &[u8; 16], encrypted_uk: &[u8; 16]) -> [u8; 16] {
     aes_ecb_decrypt(vuk, encrypted_uk)
 }
 
-// Decrypt every encrypted unit key in a parsed Unit_Key_RO.inf with a VUK,
-// paired with its declared CPS-unit number. The single VUK->unit-keys step
-// `resolve_candidate` calls.
+// Every unit key of a key file, decrypted, with its number.
 pub(crate) fn derive_unit_keys(uk_file: &UnitKeyFile, vuk: &[u8; 16]) -> Vec<(u32, [u8; 16])> {
     uk_file
         .encrypted_keys
@@ -480,9 +422,7 @@ pub struct ResolvedChain {
     pub dk: Option<DeviceKey>,
 }
 
-// Redacting `Debug`: `unit_keys` holds raw title-key bytes, never printed. The
-// other rungs are `types` newtypes that self-redact. Guarded by
-// `resolved_chain_debug_is_redacted`.
+// `unit_keys` holds raw keys; the other fields hide their own.
 impl std::fmt::Debug for ResolvedChain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedChain")
@@ -557,9 +497,6 @@ pub fn resolve_candidate(
 #[path = "derive_resolve_candidate_tests.rs"]
 mod resolve_candidate_tests;
 
-// Device-key POSITION recovery and the MKB probe accessors. No published AACS test vectors
-// exist; the relations (`[C]` §3.2.3-§3.2.5) are invertible, so `plant_mkb` below builds a
-// valid MKB for a CHOSEN key.
 #[cfg(test)]
 #[path = "derive_position_recovery_tests.rs"]
 mod position_recovery_tests;
