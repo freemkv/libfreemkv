@@ -1747,7 +1747,7 @@ fn deluxe_disc_plus(
     binds: &[(&[u8], usize)],
     extra: &[(&str, &[u8])],
 ) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
-    use crate::udf::fixture::{MemDisc, build_udf_skeleton, file_with, lay_dir};
+    use crate::udf::fixture::{MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
     let mut values = vec!["English", "French", "Spanish", "Dutch"];
     let rest: Vec<String> = (4..70).map(|i| format!("L{i}")).collect();
     values.extend(rest.iter().map(String::as_str));
@@ -2854,7 +2854,7 @@ fn bd_disc_jars(
     jars: &[&[(&str, Vec<u8>)]],
     playlists: &[(&str, Vec<u8>)],
 ) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
-    use crate::udf::fixture::{MemDisc, build_udf_skeleton, file_with, lay_dir};
+    use crate::udf::fixture::{MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
     let files = (0u32..)
         .zip(jars)
         .map(|(n, jar)| {
@@ -3971,7 +3971,7 @@ fn the_title_playlists_are_read_within_a_budget() {
         .collect();
     let playlist_dir = dir("PLAYLIST", 40, lists, vec![]);
     let bdmv = dir("BDMV", 20, vec![], vec![jars, playlist_dir]);
-    let (mut disc, udf) = mount(&dir("", 10, vec![], vec![bdmv]));
+    let (disc, udf) = mount(&dir("", 10, vec![], vec![bdmv]));
     let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
     let r = parse(&mut disc, &udf).expect("deluxe labels");
     assert!(!r.labels.is_empty());

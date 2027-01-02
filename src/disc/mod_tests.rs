@@ -568,12 +568,7 @@ fn hddvd_two_clip_disc(
         file("MAIN.EVO", 100, 5_000, main_bytes as u64, true),
         file("OTHER.EVO", 101, 50_000, other_bytes as u64, true),
     ];
-    let root = fixture::dir(
-        "",
-        10,
-        vec![],
-        vec![fixture::dir("HVDVD_TS", 20, files, vec![])],
-    );
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     lay_dir(&mut disc, &root);
@@ -1236,7 +1231,7 @@ fn read_mkb_content_grows_prefix_past_16mib_when_records_run_longer() {
             vec![],
         )],
     );
-    let (mut disc, udf) = mount(&root);
+    let (disc, udf) = mount(&root);
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2620,12 +2615,12 @@ fn structure_image(
     bdjo: Vec<udf::fixture::FileSpec>,
 ) -> udf::fixture::MemDisc {
     use udf::fixture::{MemDisc, build_udf_skeleton, lay_dir};
-    let sub = |name: &str, icb: u32, files| fixture::dir(name, icb, files, vec![]);
-    let root = fixture::dir(
+    let sub = |name: &str, icb: u32, files| dir(name, icb, files, vec![]);
+    let root = dir(
         "",
         10,
         vec![],
-        vec![fixture::dir(
+        vec![dir(
             "BDMV",
             20,
             bdmv,
@@ -4449,29 +4444,29 @@ fn bus_fixture_with(
     let aacs_files = cert
         .map(|c| vec![file_with("Content000.cer", 44, 600, c, true)])
         .unwrap_or_default();
-    let stream = fixture::dir(
+    let stream = dir(
         "STREAM",
         30,
         vec![file("00001.m2ts", 40, 1_000, 3 * 2048, true), m2],
-        vec![fixture::dir(
+        vec![dir(
             "SSIF",
             32,
             vec![file("00003.ssif", 42, 3_000, 3 * 2048, true)],
             vec![],
         )],
     );
-    let root = fixture::dir(
+    let root = dir(
         "",
         10,
         vec![],
         vec![
-            fixture::dir(
+            dir(
                 "BDMV",
                 20,
                 vec![file("index.bdmv", 43, 500, 2048, true)],
                 vec![stream],
             ),
-            fixture::dir("AACS", 22, aacs_files, vec![]),
+            dir("AACS", 22, aacs_files, vec![]),
         ],
     );
     let mut disc = MemDisc::new();

@@ -1112,13 +1112,13 @@ fn make_hddvd_fs_xpl(
             )
         })
         .collect();
-    let root = fixture::dir(
+    let root = dir(
         "",
         10,
         vec![],
         vec![
-            fixture::dir("HVDVD_TS", 20, hv_files, vec![]),
-            fixture::dir(
+            dir("HVDVD_TS", 20, hv_files, vec![]),
+            dir(
                 "ADV_OBJ",
                 30,
                 vec![file_with("VPLST000.XPL", 40, 4000, xpl.to_vec(), true)],
