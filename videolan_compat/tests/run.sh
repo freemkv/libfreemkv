@@ -1,8 +1,6 @@
 #!/bin/bash
-# Runs the same programs with VideoLAN's libraries and with ours, and compares what they print and
-# every byte they read: run.sh OURS THEIRS WORK
-#   OURS    the folder with libdvdcss.so, libudfread.so, libaacs.so and compat-discs
-#   THEIRS  the prefix that theirs.sh installed to
+# Compares VideoLAN's libraries with ours in the same programs: run.sh OURS THEIRS WORK
+# OURS has our libraries and compat-discs, THEIRS is the prefix that theirs.sh installed to.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$3"
