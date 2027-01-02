@@ -1,6 +1,6 @@
 //! End-to-end ISO read bench, no drive: a synthetic AACS image on disk, read through
-//! `FileSectorSource`, the keyed whole-disc reader and the prefetcher, drained by a
-//! consumer that recycles every buffer, as the demux does.
+//! `FileSectorSource` and the keyed whole-disc reader into one reused buffer, as the mux's
+//! read thread does.
 //!
 //! `cargo bench --bench iso_read_path` (`FREEMKV_BENCH_MIB` sets the image size;
 //! `FREEMKV_BENCH_DIR` the directory it is written to, default the temp dir).
@@ -9,8 +9,7 @@
 mod common;
 
 use common::{bench_mib, encrypted_unit, measure, report};
-use libfreemkv::disc::Extent;
-use libfreemkv::sector::{FileSectorSource, PrefetchedSectorSource};
+use libfreemkv::sector::{FileSectorSource, SectorSource};
 use libfreemkv::test_util::keyed_reader;
 use std::io::Write;
 
@@ -54,23 +53,22 @@ fn write_image(path: &std::path::Path, units: u32) {
 fn run(path: &std::path::Path, file_sectors: u32, batch: u16, threads: usize) {
     libfreemkv::set_decrypt_threads(threads);
     let file = FileSectorSource::open(path).expect("open image");
-    let reader = keyed_reader(file, KEY, &[(LEAD, LEAD + file_sectors)]);
-    let extents = vec![Extent {
-        start_lba: LEAD,
-        sector_count: file_sectors,
-    }];
-    let ctx = libfreemkv::Ctx::default();
+    let mut reader = keyed_reader(file, KEY, &[(LEAD, LEAD + file_sectors)]);
+    let mut buf = vec![0u8; batch as usize * SECTOR];
     let mut bytes = 0u64;
     let (wall, cpu) = measure(|| {
-        let src = PrefetchedSectorSource::new(reader, extents, batch, &ctx).expect("prefetch");
-        let (rx, recycle, shell) = src.into_channels();
-        while let Ok(item) = rx.recv() {
-            let buf = item.expect("batch");
-            bytes += buf.len() as u64;
-            std::hint::black_box(&buf);
-            let _ = recycle.send(buf);
+        let end = LEAD + file_sectors;
+        let mut lba = LEAD;
+        while lba < end {
+            let count = u32::from(batch).min(end - lba) as u16;
+            let chunk = &mut buf[..count as usize * SECTOR];
+            let n = reader
+                .read_sectors(lba, count, chunk, false)
+                .expect("batch");
+            std::hint::black_box(&chunk[..n]);
+            bytes += n as u64;
+            lba += (n / SECTOR) as u32;
         }
-        drop(shell);
     });
     assert_eq!(
         bytes,
@@ -82,7 +80,7 @@ fn run(path: &std::path::Path, file_sectors: u32, batch: u16, threads: usize) {
         n => n.to_string(),
     };
     report(
-        &format!("iso prefetch batch {batch} threads {threads}"),
+        &format!("iso read batch {batch} threads {threads}"),
         bytes,
         wall,
         cpu,

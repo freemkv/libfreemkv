@@ -263,15 +263,6 @@ impl ExtentWalk {
         self.loss.clone()
     }
 
-    /// Total sectors across the extents (advisory; clamped to `u32`).
-    pub fn total_sectors(&self) -> u32 {
-        self.extents
-            .iter()
-            .map(|e| e.sector_count as u64)
-            .sum::<u64>()
-            .min(u32::MAX as u64) as u32
-    }
-
     // The next extent with sectors left, as `(start, sectors, remaining)`; `None` at the end.
     // Iterative, not recursive: a malformed disc can declare thousands of empty extents.
     fn current(&mut self) -> Option<(u32, u32, u32)> {

@@ -595,8 +595,8 @@ impl KeyRing {
         allow_pending: bool,
     ) -> Result<()> {
         if !random_access {
-            // KU §2.4: side reads need random access; `Prefetched(Decrypting(..))`, never
-            // the other way round (SG27).
+            // KU §2.4: side reads need random access, so nothing that orders its own
+            // reads may sit under the decrypting reader (SG27).
             return Err(Self::caller_bug("decrypting reader over a prefetcher"));
         }
         if self.forensic_pending() && self.touches_clip(extents) && !allow_pending {

@@ -126,16 +126,15 @@ fn open_with_succeeds_after_stopped_op_drops() {
         start_lba: 0,
         sector_count: 300,
     }];
-    let pf = crate::sector::PrefetchedSectorSource::new(
-        drive,
-        extents,
-        3,
-        &crate::ctx::Ctx::new(h1.clone()),
-    )
-    .expect("spawn");
+    let ctx = crate::ctx::Ctx::new(h1.clone());
+    let policy = crate::sector::read_stage::ReadPolicy::Image { batch: 3 };
+    let walk = crate::sector::read_stage::ExtentWalk::new(extents, policy, 3, &ctx).expect("walk");
+    let (reader, packets) =
+        crate::mux::demux_thread::spawn(drive, walk, None, &ctx, None, None).expect("spawn");
     std::thread::sleep(Duration::from_millis(20));
     h1.cancel();
-    drop(pf);
+    drop(packets);
+    drop(reader);
     assert_eq!(fake1.live_handles(), 0, "the stopped op's handle is closed");
     assert_eq!(fake1.drive_holders(), 0, "the prefetcher was joined");
 
