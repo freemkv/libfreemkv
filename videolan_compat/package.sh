@@ -30,7 +30,8 @@ esac
 # Only these three: with freemkv-compat-tests beside them they would get its test features.
 packages=(-p freemkv-compat-dvdcss -p freemkv-compat-udfread -p freemkv-compat-aacs)
 tree=$(cargo tree --locked "${packages[@]}" -e normal,build --prefix none --no-dedupe -f '{p} {l} [{f}]')
-if grep -E 'test-util|^(freemkv-unlock|libfreemkv) ' <<<"$tree"; then
+# Nor a network client: a program that loads one of these must not find it calling somebody.
+if grep -E 'test-util|^(freemkv-unlock|libfreemkv|ureq|rustls|native-tls) ' <<<"$tree"; then
   echo "this does not belong in the download" >&2
   exit 1
 fi
@@ -80,12 +81,14 @@ for i in 0 1 2; do
   fi
 done
 
+registry=${CARGO_HOME:-$HOME/.cargo}/registry/src
+[ "$ending" != .dll ] || registry=$(cygpath -u "$registry")
 {
   echo "What the libraries contain besides our own code. The Rust standard library, MIT OR Apache-2.0:"
   echo "https://github.com/rust-lang/rust/blob/master/COPYRIGHT"
-  printf "%s\n" "$tree" | sed "s/ \[[^]]*\]\$//" | grep -vE '\((/|[A-Z]:)' | sort -u | while read -r crate version licence; do
+  printf "%s\n" "$tree" | sed "s/ \[[^]]*\]\$//" | grep -vE '^$|\((/|[A-Z]:)' | sort -u | while read -r crate version licence; do
     printf '\n==== %s %s: %s\n' "$crate" "$version" "$licence"
-    find "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$crate-${version#v}" -maxdepth 1 -type f \
+    find "$registry"/*/"$crate-${version#v}" -maxdepth 1 -type f \
       \( -iname 'licen*' -o -iname 'copying*' -o -iname 'notice*' \) -exec cat {} +
   done
 } >"$dir/third-party-notices.txt"
