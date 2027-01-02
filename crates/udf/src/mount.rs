@@ -253,12 +253,16 @@ pub(super) fn volume(
     let recorded = sequence_extent(&avdp, 16);
     let reserve = sequence_extent(&avdp, 24).filter(|_| scan);
     let fallback = (VDS_FALLBACK_START, VDS_MAX_SECTORS);
+    // Nothing of UDF should be at sector 0: a sequence said to start there waits its turn.
+    let order = match recorded {
+        Some((0, _)) => [Some(fallback), recorded, reserve],
+        _ => [recorded, Some(fallback), reserve],
+    };
     let mut candidates = Vec::with_capacity(3);
-    candidates.extend(recorded);
     // Compare the whole extent, not just its start: an anchor can record the
     // customary LBA but declare a narrower window than the fallback's. Matching
     // on start alone would drop the WIDER sweep, missing anything past it.
-    for next in [Some(fallback), reserve].into_iter().flatten() {
+    for next in order.into_iter().flatten() {
         if !candidates.contains(&next) {
             candidates.push(next);
         }
