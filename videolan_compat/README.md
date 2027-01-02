@@ -23,7 +23,7 @@ newer, as in Ubuntu 22.04), macOS (Apple silicon and Intel in one file) and Wind
 the shared libraries, each under the name that programs look for, their C headers and READMEs. The
 static libraries are not in it, nor import libraries for Windows: build those from source.
 
-The files are not signed by Apple. macOS blocks what a browser downloaded until you allow it:
+The files have no signature of a registered developer. macOS blocks what a browser downloaded until you allow it:
 
 ```sh
 xattr -dr com.apple.quarantine freemkv-disc-libraries-macos

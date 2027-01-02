@@ -62,6 +62,8 @@ for i in 0 1 2; do
   for target in "${targets[@]}"; do built+=("target/$target/release/$prefix$name$ending"); done
   if [ "$ending" = .dylib ]; then
     lipo -create -output "$file" "${built[@]}"
+    # Without an identity: the linker does so for Apple silicon only.
+    codesign --force --sign - "$file"
     codesign --verify --strict "$file"
   else
     cp "${built[0]}" "$file"
