@@ -137,7 +137,7 @@ impl<'u> PesOutput<'u> {
             PesOutput::Mp4(_) => mp4::fit_report(title),
             PesOutput::M2ts(_) => keep_fit(title, None, |i| mpeg::m2ts::fit_refusal(title, i)),
             PesOutput::Mkv(_) => keep_fit(title, None, |i| {
-                title.streams.get(i).and_then(super::mkv::fit_refusal)
+                title.streams.get(i).and_then(mkv::fit_refusal)
             }),
             PesOutput::Tracks { kind, .. } => keep_fit(title, Some(*kind), |_| None),
             PesOutput::Network(_)

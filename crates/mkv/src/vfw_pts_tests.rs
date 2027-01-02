@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_util::parts::pes_frame;
+use packetizer::test_util::pes_frame;
 
 // 1/24 s in ns: the frame period of the fixtures.
 const T: i64 = 41_666_667;

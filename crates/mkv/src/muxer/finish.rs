@@ -18,7 +18,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
         if c != DtsCounters::default() {
             tracing::warn!(
-                target: "mux",
+                target: "mkv",
                 dts_order_violations = c.order_violations,
                 dts_hold_overflow = c.hold_overflow,
                 "mkv: VC-1 block timestamps (DTS) needed correction"
@@ -31,9 +31,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
     /// A cluster opens on a keyframe of the primary video track. Without video the first one
     /// opens on the earliest held keyframe of any track, and later ones on those of the sound
     /// driver. With video, the caller must deliver its keyframe before or alongside other-track
-    /// data, or every frame is dropped and `finish` returns `Error::MkvInvalid` rather than emit
+    /// data, or every frame is dropped and `finish` returns `Error::Empty` rather than emit
     /// an empty MKV.
-    pub(crate) fn finish(mut self) -> io::Result<Vec<usize>> {
+    pub fn finish(mut self) -> io::Result<Vec<usize>> {
         // End of input resolves a VfW start-up window still open (a title of one
         // picture); its held frames go out before anything is finalized.
         for d in self.vfw_dts.iter_mut().flatten() {
@@ -65,7 +65,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 // A count read from the bitstream may still be the placeholder.
                 if count.is_none() && f.claimed == 0 {
                     tracing::warn!(
-                        target: "mux",
+                        target: "mkv",
                         track = i + 1,
                         "audio track's channel count is unknown and its frames state none; Channels says 1"
                     );
@@ -78,30 +78,30 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
         self.continuity.report_damaged(None, self.lost.as_ref());
         // Order matters: a title the seam plan dropped ENTIRELY also has zero frames,
-        // and `MkvInvalid` is classified as a skippable empty nav/menu stub — so that
+        // and `Error::Empty` is classified as a skippable empty nav/menu stub — so that
         // case must be decided FIRST, or a real feature silently drops at exit 0.
         if self.frame_count == 0 && self.continuity.dropped_total() > 0 {
-            return Err(crate::error::Error::SinkWroteNothing.into());
+            return Err(packetizer::Error::NothingWritten.into());
         }
         if self.frame_count == 0 {
             // Skippable, so an all-titles rip goes on; frames that arrived and were all
             // dropped are still reported.
             if self.dropped_pre_cluster > 0 {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     dropped = self.dropped_pre_cluster,
                     driver_track = self.cluster_driver(),
                     "every frame of the title was dropped: no keyframe arrived on the cluster-driving track; the title has no output"
                 );
             }
-            return Err(crate::error::Error::MkvInvalid.into());
+            return Err(crate::Error::Empty.into());
         }
         // Partial pre-cluster drops don't fail the mux (leading audio ahead of the
         // first video IDR is normal), but must leave a record — this counter was
         // write-only, so frames silently vanished while the run reported success.
         if self.dropped_pre_cluster > 0 {
             tracing::warn!(
-                target: "mux",
+                target: "mkv",
                 dropped = self.dropped_pre_cluster,
                 frames_written = self.frame_count,
                 driver_track = self.cluster_driver(),
@@ -110,14 +110,13 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
         if self.additionals_dropped > 0 {
             tracing::warn!(
-                target: "mux",
+                target: "mkv",
                 dropped = self.additionals_dropped,
                 "3D: the dependent view was dropped because its parameter sets were not found or not usable; the output is base-view (2D) only"
             );
         }
         self.continuity
-            .check_drops(self.continuity.dropped_total(), self.frame_count)
-            .map_err(crate::error_from::of_format)?;
+            .check_drops(self.continuity.dropped_total(), self.frame_count)?;
         // The source declared no duration up-front (DURATION was reserved as a
         // placeholder). Derive the real runtime from the muxed timeline so the
         // Segment declares it — and so the BPS tags below can be computed.
@@ -147,7 +146,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 && packetizer::codec::pgs::demotable(facts, disc_uses_forced_flag, busiest)
             {
                 tracing::info!(
-                    target: "mux",
+                    target: "mkv",
                     displays = facts.displays,
                     forced_displays = facts.forced_displays,
                     busiest,
@@ -185,7 +184,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             let order = majority.filter(|&o| interlaced && f.initial_field_order != Some(o));
             if order.is_some() && f.initial_field_order.is_some() {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     tff = f.tff_pics,
                     bff = f.bff_pics,
                     "FieldOrder corrected from the whole-stream majority; the first coded picture did not represent the title"
@@ -214,7 +213,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             }
             if interlaced != f.initial_interlaced {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     interlaced,
                     "FlagInterlaced corrected from the whole-stream scan majority; the first coded picture did not represent the title"
                 );
@@ -266,7 +265,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     ebml::void_element(SEEK_ENTRY_LEN)?,
                 ),
                 // The other targets are always written.
-                None => return Err(crate::error::Error::MkvUnencodable.into()),
+                None => return Err(crate::Error::Unencodable.into()),
             };
             self.writer.seek(std::io::SeekFrom::Start(at))?;
             self.writer.write_all(&bytes)?;

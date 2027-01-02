@@ -3,7 +3,7 @@
 use super::ebml_read::{
     MAX_STRING_LEN, checked_size, for_each_child, read_uint_bounded, read_uint_or, skip_bytes,
 };
-use crate::mux::ebml;
+use crate::ebml;
 use std::io::{self, Read};
 
 // Matroska ContentEncodings (RFC 9559 5.1.4.1.31).
@@ -45,7 +45,7 @@ pub(super) fn parse_content_encodings(r: &mut impl Read, size: u64) -> io::Resul
             return skip_bytes(r, cs);
         }
         if list.len() >= MAX_CONTENT_ENCODINGS {
-            return Err(crate::error::Error::MkvSourceInvalid.into());
+            return Err(crate::Error::Invalid.into());
         }
         // RFC defaults: order 0, scope 1 (frames), type 0 (compression), algo 0 (zlib).
         let (mut order, mut scope, mut etype, mut algo) = (0, 1, 0, 0);

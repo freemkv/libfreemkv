@@ -965,10 +965,7 @@ fn a_cut_at_any_byte_is_counted_once() {
         }
         // Cut inside the first block: no frame, so the source is invalid, not short.
         let e = open(whole[..first_end - 1].to_vec()).read().unwrap_err();
-        assert_eq!(
-            crate::error::error_code(&e),
-            Some(crate::error::E_MKV_SOURCE_INVALID)
-        );
+        assert_eq!(crate::error::held(&e), Some(crate::Error::Invalid));
     }
 }
 
@@ -1027,10 +1024,7 @@ fn a_corrupt_size_in_a_whole_file_is_an_error() {
     let mut s = open(bytes);
     assert!(s.read().unwrap().is_some());
     let e = s.read().unwrap_err();
-    assert_eq!(
-        crate::error::error_code(&e),
-        Some(crate::error::E_MKV_SOURCE_INVALID)
-    );
+    assert_eq!(crate::error::held(&e), Some(crate::Error::Invalid));
 }
 
 // With no sizes around it, an unknown ID may be payload read as a header.
@@ -1043,10 +1037,7 @@ fn an_unknown_element_past_eof_in_a_file_without_sizes_is_an_error() {
     let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
     assert!(s.read().unwrap().is_some());
     let e = s.read().unwrap_err();
-    assert_eq!(
-        crate::error::error_code(&e),
-        Some(crate::error::E_MKV_SOURCE_INVALID)
-    );
+    assert_eq!(crate::error::held(&e), Some(crate::Error::Invalid));
 }
 
 // Audio ahead of the first picture does not make a file cut inside that picture usable.
@@ -1063,10 +1054,7 @@ fn a_cut_inside_the_first_picture_is_an_error() {
     let mut s = open(mkv(&tracks, &cluster));
     assert_eq!(s.read().unwrap().expect("audio").track, 1);
     let e = s.read().unwrap_err();
-    assert_eq!(
-        crate::error::error_code(&e),
-        Some(crate::error::E_MKV_SOURCE_INVALID)
-    );
+    assert_eq!(crate::error::held(&e), Some(crate::Error::Invalid));
 }
 
 #[test]
@@ -1081,7 +1069,7 @@ fn an_empty_element_takes_its_default() {
     assert!(s.info().selection_evidence.declared[0].default);
     match &s.info().streams[0] {
         Stream::Audio(a) => {
-            assert_eq!(a.channels, crate::disc::AudioChannels::Mono);
+            assert_eq!(a.channels, titles::AudioChannels::Mono);
             assert_eq!(a.language.to_string(), "eng");
         }
         other => panic!("expected audio, got {other:?}"),
@@ -1214,7 +1202,7 @@ fn a_second_file_after_the_segment_is_reported() {
 
 #[test]
 fn an_unstated_channel_count_of_our_own_file_is_unknown() {
-    use crate::disc::AudioChannels;
+    use titles::AudioChannels;
     for (app, want) in [
         ("freemkv 1.9.0", AudioChannels::Unknown),
         ("libmatroska", AudioChannels::Mono),
@@ -1260,11 +1248,10 @@ fn a_source_cut_before_its_first_frame_is_invalid() {
         let mut s = open(whole[..cut].to_vec());
         let e = s.read().unwrap_err();
         assert_eq!(
-            crate::error::error_code(&e),
-            Some(crate::error::E_MKV_SOURCE_INVALID),
+            crate::error::held(&e),
+            Some(crate::Error::Invalid),
             "cut {cut}"
         );
-        assert!(!crate::error::is_skippable_title_stub(&e));
         assert_eq!(s.errors(), 1, "cut {cut}");
         assert!(s.read().unwrap().is_none(), "cut {cut}");
     }
@@ -1281,10 +1268,7 @@ fn a_file_whose_only_block_is_dropped_is_invalid() {
     let cluster = cluster_of(&[&BAD_LACE]);
     let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
     let e = s.read().unwrap_err();
-    assert_eq!(
-        crate::error::error_code(&e),
-        Some(crate::error::E_MKV_SOURCE_INVALID)
-    );
+    assert_eq!(crate::error::held(&e), Some(crate::Error::Invalid));
     assert!(s.read().unwrap().is_none());
     assert_eq!(s.errors(), 1);
 }
@@ -1453,10 +1437,7 @@ fn a_damaged_group_with_a_wrong_size_is_an_error() {
     let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
     assert_eq!(s.read().unwrap().expect("a frame").data, [0x11]);
     let e = s.read().unwrap_err();
-    assert_eq!(
-        crate::error::error_code(&e),
-        Some(crate::error::E_MKV_SOURCE_INVALID)
-    );
+    assert_eq!(crate::error::held(&e), Some(crate::Error::Invalid));
 }
 
 // A block that runs past its Cluster has a wrong size: its end is no place to go on from.
@@ -1475,10 +1456,7 @@ fn a_bad_lace_past_its_cluster_is_an_error() {
     let mut s = open(mkv(&[entry(1, 2, ebml::CODEC_AC3, &[])], &cluster));
     assert!(s.read().unwrap().is_some());
     let e = s.read().unwrap_err();
-    assert_eq!(
-        crate::error::error_code(&e),
-        Some(crate::error::E_MKV_LACING_INVALID)
-    );
+    assert_eq!(crate::error::held(&e), Some(crate::Error::Lacing));
 }
 
 #[test]
@@ -1559,8 +1537,8 @@ fn a_fault_met_while_probing_ends_the_read_not_the_open() {
         assert_eq!(first.data, [0xAB], "{probed}");
         let e = s.read().unwrap_err();
         assert_eq!(
-            crate::error::error_code(&e),
-            Some(crate::error::E_MKV_SOURCE_INVALID),
+            crate::error::held(&e),
+            Some(crate::Error::Invalid),
             "{probed}"
         );
     }

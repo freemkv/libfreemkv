@@ -7,17 +7,21 @@ use super::ebml_read::{
 };
 use super::read_state::{Element, SILENT_TRACKS, first_time, is_segment_or_cluster_child};
 use super::{MkvStream, Mode};
-use crate::disc::Stream;
-use crate::mux::ebml;
+use crate::ebml;
 use std::io::{self, Read};
+use titles::Stream;
 
 impl MkvStream {
+    fn is_stop(&self, e: &io::Error) -> bool {
+        matches!(&self.mode, Mode::Read(rs) if (rs.is_stop)(e))
+    }
+
     // `read_parsed` for a read-ahead at open: a fault is held for `read`, a Stop is not.
     pub(super) fn read_ahead(&mut self) -> io::Result<Option<packetizer::Frame>> {
         match self.read_parsed() {
-            Err(e) if !crate::error::is_halt(&e) => {
+            Err(e) if !self.is_stop(&e) => {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     error = %e,
                     "mkv read-back: a read at open failed; it is reported after the frames ahead \
                      of it"
@@ -42,7 +46,7 @@ impl MkvStream {
         let read = self.read_next();
         if let Mode::Read(rs) = &mut self.mode {
             // The end or a fault: no Timestamp comes for what still waits.
-            if !matches!(read, Ok(Some(_))) && !read.as_ref().is_err_and(crate::error::is_halt) {
+            if !matches!(read, Ok(Some(_))) && !read.as_ref().is_err_and(rs.is_stop) {
                 rs.lose_untimed();
             }
             rs.parsed |= matches!(read, Ok(Some(_)));
@@ -71,7 +75,7 @@ impl MkvStream {
     fn read_next(&mut self) -> io::Result<Option<packetizer::Frame>> {
         let rs = match self.mode {
             Mode::Read(ref mut rs) => rs,
-            Mode::Write(_) => return Err(crate::error::Error::StreamWriteOnly.into()),
+            Mode::Write(_) => return Err(crate::Error::WriteOnly.into()),
         };
 
         loop {
@@ -116,7 +120,7 @@ impl MkvStream {
                 } else {
                     // More of the title may follow an element this reader does not know.
                     let skipped = if size == u64::MAX {
-                        Err(crate::error::Error::MkvSourceInvalid.into())
+                        Err(crate::Error::Invalid.into())
                     } else {
                         skip_bytes(&mut rs.reader, size)
                     };
@@ -147,7 +151,7 @@ impl MkvStream {
             let fits =
                 (id == ebml::CLUSTER || is_segment_or_cluster_child(id)) && rs.element_fits();
             if rs.recheck && !fits {
-                return Err(crate::error::Error::MkvSourceInvalid.into());
+                return Err(crate::Error::Invalid.into());
             }
 
             match id {
@@ -164,7 +168,7 @@ impl MkvStream {
                     // negative i64 and poison every block PTS in the cluster; reject
                     // it, mirroring the EBML-size guard in parse_mkv_header.
                     if raw > i64::MAX as u64 {
-                        return Err(crate::error::Error::MkvSourceInvalid.into());
+                        return Err(crate::Error::Invalid.into());
                     }
                     let ticks = raw as i64;
                     (rs.cluster_ts_ticks, rs.timed) = (Some(ticks), true);
@@ -216,7 +220,7 @@ impl MkvStream {
                         // Block is mandatory (RFC 9559); count the unit as lost, never silent.
                         if first_time(&mut rs.warned.blockless) {
                             tracing::warn!(
-                                target: "mux",
+                                target: "mkv",
                                 bytes = size,
                                 "mkv read-back: dropping a BlockGroup with no Block; \
                                  counted in lost_bytes/errors."
@@ -231,7 +235,7 @@ impl MkvStream {
                         .tracks
                         .index_of(block_vint(&block).0)
                         .and_then(|i| self.disc_title.streams.get(i));
-                    let counted = stream.is_some_and(super::super::mkv::is_mappable);
+                    let counted = stream.is_some_and(crate::muxer::is_mappable);
                     // BLOCK_DURATION is TimestampScale ticks, not ms — scale by
                     // ts_scale_ns (1_000_000 for our own 1ms scale, non-default
                     // in foreign MKVs), same scaling PTS uses.
@@ -246,7 +250,7 @@ impl MkvStream {
                         && first_time(&mut rs.warned.unknown_additions)
                     {
                         tracing::warn!(
-                            target: "mux",
+                            target: "mkv",
                             bytes = additions.1,
                             "mkv read-back: BlockAdditions of a track with an unknown codec are \
                              not carried to any output; not counted as a loss"
@@ -257,7 +261,7 @@ impl MkvStream {
                         // side-payload field, so a 3D re-mux becomes 2D. Never silent: counted.
                         if first_time(&mut rs.warned.additions) {
                             tracing::warn!(
-                                target: "mux",
+                                target: "mkv",
                                 bytes = additions.1,
                                 "mkv read-back: dropping a BlockAdditions payload this \
                                  reader cannot carry (a Blu-ray 3D MVC dependent view is \
@@ -289,7 +293,7 @@ impl MkvStream {
                     // (take(u64::MAX)) and silently drop all later frames;
                     // reject it like the rest of the parser.
                     if size == u64::MAX {
-                        return Err(crate::error::Error::MkvSourceInvalid.into());
+                        return Err(crate::Error::Invalid.into());
                     }
                     skip_bytes(&mut rs.reader, size)?;
                     // Legal to skip, so not counted; but a block with a damaged ID looks the same.
@@ -298,7 +302,7 @@ impl MkvStream {
                         && first_time(&mut rs.warned.unknown_element)
                     {
                         tracing::warn!(
-                            target: "mux",
+                            target: "mkv",
                             id = format_args!("{id:#x}"),
                             bytes = size,
                             "mkv read-back: an element of unknown ID was skipped; if it was a \
@@ -313,7 +317,7 @@ impl MkvStream {
 }
 
 impl MkvStream {
-    fn vfw_pts(&mut self) -> Option<&mut super::super::vfw_pts::VfwPts> {
+    fn vfw_pts(&mut self) -> Option<&mut crate::vfw_pts::VfwPts> {
         match &mut self.mode {
             Mode::Read(rs) => rs.vfw_pts.as_mut(),
             Mode::Write(_) => None,
@@ -330,13 +334,13 @@ impl MkvStream {
         // A VC-1 VfW track's blocks are decode-ordered: frames leave once their PTS is
         // rebuilt, every track in read order.
         loop {
-            if let Some(frame) = self.vfw_pts().and_then(super::super::vfw_pts::VfwPts::pop) {
+            if let Some(frame) = self.vfw_pts().and_then(crate::vfw_pts::VfwPts::pop) {
                 return Ok(Some(frame));
             }
             let next = match self.read_parsed() {
                 Ok(next) => next,
                 // The frames read ahead of a fault go out first; a Stop ends at once.
-                Err(e) if !crate::error::is_halt(&e) => {
+                Err(e) if !self.is_stop(&e) => {
                     let waiting = self.vfw_pts().and_then(|v| {
                         v.finish();
                         v.pop()

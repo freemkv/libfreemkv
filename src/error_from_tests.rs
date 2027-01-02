@@ -175,6 +175,26 @@ fn an_error_of_a_format_keeps_the_code_it_always_had() {
         let io = crate::error_from::of_format(error.into());
         assert_eq!(error_code(&io), Some(code));
     }
+    use mkv::Error as K;
+    let range = K::TrackRange {
+        track: 5,
+        tracks: 1,
+    };
+    for (error, code) in [
+        (K::Invalid, E_MKV_SOURCE_INVALID),
+        (K::Lacing, E_MKV_LACING_INVALID),
+        (K::Unencodable, E_MKV_UNENCODABLE),
+        (K::Empty, E_MKV_INVALID),
+        (range, E_MUX_TRACK_RANGE),
+        (K::HeaderWritten, E_STREAM_HEADER_WRITTEN),
+        (K::ReadOnly, E_STREAM_READ_ONLY),
+        (K::WriteOnly, E_STREAM_WRITE_ONLY),
+    ] {
+        let io = crate::error_from::of_format(error.into());
+        assert_eq!(error_code(&io), Some(code));
+        // Only a title without a frame is a stub that an all-titles rip skips.
+        assert_eq!(is_skippable_title_stub(&io), error == K::Empty);
+    }
     let other = crate::error_from::of_format(std::io::ErrorKind::StorageFull.into());
     assert_eq!(other.kind(), std::io::ErrorKind::StorageFull);
 }

@@ -8,7 +8,7 @@ use super::ebml_read::{
 };
 use super::read_state::first_time;
 use super::track::TrackTable;
-use crate::mux::ebml;
+use crate::ebml;
 use std::io::{self, Read};
 
 // A BlockGroup's children.
@@ -37,7 +37,7 @@ pub(super) fn read_block_group(r: &mut impl Read, size: u64) -> io::Result<Group
             ebml::DISCARD_PADDING => {
                 // Zero length is a valid EBML signed integer of value 0.
                 if cs > 8 {
-                    return Err(crate::error::Error::MkvSourceInvalid.into());
+                    return Err(crate::Error::Invalid.into());
                 }
                 if cs > 0 {
                     let raw = read_uint_bounded(r, cs)?;
@@ -106,7 +106,7 @@ pub(super) fn lace_svint(d: &[u8]) -> Option<(i64, usize)> {
 
 // Split a LACED (Simple)Block's body into frame payloads per RFC 9559 §10.3. `None` on a
 // malformed lacing header — caller MUST reject the block, not treat it as one frame.
-pub(crate) fn split_lacing(lacing: u8, body: &[u8]) -> Option<Vec<&[u8]>> {
+pub(super) fn split_lacing(lacing: u8, body: &[u8]) -> Option<Vec<&[u8]>> {
     let (&count_minus_one, rest) = body.split_first()?;
     let n = count_minus_one as usize + 1;
 
@@ -340,7 +340,7 @@ fn parse_block_raw(
 
     let Some(laced) = split_lacing(lacing, body) else {
         tracing::debug!(
-            target: "mux",
+            target: "mkv",
             track_number = track,
             lacing,
             body_len = body.len(),
@@ -349,7 +349,7 @@ fn parse_block_raw(
              downstream as one mangled frame"
         );
         // Its own code: the reader drops the block and goes on.
-        return Err(crate::error::Error::MkvLacingInvalid.into());
+        return Err(crate::Error::Lacing.into());
     };
 
     // RFC 9559 §10.3.5: a Block's timestamp applies to the FIRST laced frame only;
@@ -363,7 +363,7 @@ fn parse_block_raw(
         .or_else(|| duration_ns.map(|d| d / count));
     if per_frame_ns.is_none() && laced.len() > 1 && first_time(warned) {
         tracing::warn!(
-            target: "mux",
+            target: "mkv",
             track_number = track,
             frames = laced.len(),
             "mkv read-back: laced Block on a track with neither DefaultDuration nor \

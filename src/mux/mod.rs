@@ -33,7 +33,6 @@ pub(crate) mod demux_thread;
 // Internal modules — implementation details. Their *types* are re-exported where
 // appropriate (`MkvStream`/`M2tsStream` from `lib.rs`), but the paths are not API.
 // Pre-0.13 these were `pub`, leaking EBML/TS/network/stdio internals.
-pub(crate) mod ebml;
 /// `fvi://` sink — freemkv's native per-picture video index. A write-only PES sink that emits
 /// one JSON-Lines record per coded picture; records are [`videomap`] types.
 pub(crate) mod fvi_sink;
@@ -46,15 +45,11 @@ pub mod meta;
 pub(crate) mod meta_sink;
 
 pub(crate) mod fit;
-pub(crate) mod mkv;
-pub(crate) mod mkvstream;
-
 pub(crate) mod network;
 pub(crate) mod null;
 pub(crate) mod pes_output;
 pub(crate) mod stdio;
-// PTS of VC-1 read from a Matroska VfW-compatibility (decode-order) track.
-pub(crate) mod vfw_pts;
+
 // Per-picture video index (FVI model) consumed by fvi_sink; pure data,
 // serialization-independent.
 pub(crate) mod videomap;
@@ -68,6 +63,10 @@ pub(crate) use mpeg::ts;
 pub(crate) mod ts {
     pub(crate) use mpeg::ts::*;
     pub(crate) use packetizer::Packet as PesPacket;
+}
+#[cfg(feature = "bench-internals")]
+mod mkv {
+    pub(super) use ::mkv::{MkvMuxer, MkvTrack};
 }
 #[cfg(feature = "bench-internals")]
 mod codec {
@@ -85,14 +84,13 @@ pub mod __bench;
 // `demux://`/`fvi://` sinks are built internally by `output()`; not public API.
 // The provenance types ARE public: `output()` takes a `SourceInfo` so an `fvi://`
 // destination records the INPUT it was built from (§6.2), not the file written.
-pub use container::{Container, M2tsStream, Mp4Sink, MpgSink};
+pub use container::{
+    Container, M2tsStream, MkvStream, Mp4Sink, MpgSink, probe_mkv, probe_mkv_with_cues,
+};
 pub use driver::{MuxOptions, MuxOutcome, mux_url, mux_with_keys};
 pub use fit::fit_report;
 
-pub use mkvstream::{
-    MkvProbe, MkvProbeTrack, MkvStream, MkvTrackKind, parse_freemkv_version, probe_mkv,
-    probe_mkv_with_cues,
-};
+pub use ::mkv::{MkvProbe, MkvProbeTrack, MkvTrackKind, WriteSeek, parse_freemkv_version};
 pub use packetizer::{FitReport, SkipReason};
 pub use source::{ScannedTitle, Source, open_source};
 pub use videomap::{Medium, SourceInfo};
@@ -106,19 +104,6 @@ pub use pipelined_stream::PipelinedPesStream;
 pub use resolve::{InputOptions, SinkCaps, StreamUrl, disc_root_of, input, output, parse_url};
 pub use scheme::{SchemeInfo, SinkKind, SourceKind, UrlTarget};
 pub use stdio::StdioStream;
-
-use std::io::{Seek, Write};
-
-/// Combined `Write + Seek` for sinks accepted by the MKV muxer.
-///
-/// Matroska's `SeekHead`, `Cues`, and `Cluster` size fields are written with
-/// placeholder values during streaming and updated in-place at finalization,
-/// so the output sink must support seeking. Provided as a single trait
-/// alias so callers don't have to repeat `Write + Seek` everywhere; the
-/// blanket impl below opts every `T: Write + Seek` in automatically
-/// (`File`, `BufWriter<File>`, `Cursor<Vec<u8>>`).
-pub trait WriteSeek: Write + Seek {}
-impl<T: Write + Seek> WriteSeek for T {}
 
 #[cfg(test)]
 mod fvi_pipeline_tests;

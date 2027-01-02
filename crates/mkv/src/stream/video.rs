@@ -3,9 +3,9 @@
 use super::ebml_read::{
     MAX_STRING_LEN, checked_size, for_each_child, read_uint_bounded, skip_bytes,
 };
-use crate::disc::*;
-use crate::mux::ebml;
+use crate::ebml;
 use std::io::{self, Read};
+use titles::*;
 
 // Matroska Video>DisplayUnit (RFC 9559 5.1.4.1.28.14); 3 = aspect ratio, 4 = unknown.
 pub(super) const DISPLAY_UNIT: u32 = 0x54B2;
@@ -197,7 +197,7 @@ pub(super) fn dolby_vision_bl(mapping: &[u8]) -> Option<bool> {
         Ok(())
     })
     .ok()?;
-    use super::super::mkv::{BLOCK_ADD_ID_TYPE_DVCC, BLOCK_ADD_ID_TYPE_DVVC};
+    use crate::muxer::{BLOCK_ADD_ID_TYPE_DVCC, BLOCK_ADD_ID_TYPE_DVVC};
     if kind != BLOCK_ADD_ID_TYPE_DVCC && kind != BLOCK_ADD_ID_TYPE_DVVC {
         return None;
     }

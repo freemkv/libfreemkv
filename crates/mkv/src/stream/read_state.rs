@@ -3,14 +3,16 @@
 use super::block::{Undone, block_is_malformed, parse_block_counted};
 use super::ebml_read::{Counted, is_bad_lace};
 use super::probe::{MkvProbe, parse_freemkv_version};
-use super::track::{TrackTable, is_own_app};
+use super::track::TrackTable;
 use super::{MAX_PENDING_BYTES, MAX_PENDING_FRAMES};
-use crate::disc::DiscTitle;
-use crate::mux::ebml;
+use crate::ebml;
 use std::io::{self, Read};
+use titles::DiscTitle;
 
 pub(super) struct ReadState {
     pub(super) reader: Counted<Box<dyn Read + Send>>,
+    /// Whether an error of `reader` is a stop: it ends a read at once and is never held back.
+    pub(super) is_stop: fn(&io::Error) -> bool,
     /// Furthest end a sized Segment or Cluster declares, in bytes from the start; `None` when
     /// unknown.
     pub(super) declared_end: Option<u64>,
@@ -71,7 +73,7 @@ pub(super) struct ReadState {
     /// PTS rebuild for VC-1 VfW-compatibility tracks, whose block timestamps are
     /// decode-order (see `vfw_pts`); `None` when the file has none, or was written by a
     /// freemkv that stamped VC-1 blocks with PTS.
-    pub(super) vfw_pts: Option<super::super::vfw_pts::VfwPts>,
+    pub(super) vfw_pts: Option<crate::vfw_pts::VfwPts>,
 }
 
 // The sized element being read: where its header and its body begin, and where it ends.
@@ -139,10 +141,11 @@ pub(super) fn vfw_pts_for(
     codec_privates: &[(u16, Vec<u8>)],
     tracks: &TrackTable,
     probe: &MkvProbe,
-) -> Option<super::super::vfw_pts::VfwPts> {
+) -> Option<crate::vfw_pts::VfwPts> {
     let apps = [probe.muxing_app.as_deref(), probe.writing_app.as_deref()];
     let pts_stamped = apps.into_iter().flatten().any(|app| {
-        is_own_app(app) && parse_freemkv_version(app).is_none_or(|v| v <= LAST_PTS_STAMPED_VFW)
+        app.trim() == "freemkv"
+            || parse_freemkv_version(app).is_some_and(|v| v <= LAST_PTS_STAMPED_VFW)
     });
     if pts_stamped {
         return None;
@@ -151,9 +154,7 @@ pub(super) fn vfw_pts_for(
         .streams
         .iter()
         .enumerate()
-        .filter(|(_, s)| {
-            matches!(s, crate::disc::Stream::Video(v) if v.codec == crate::disc::Codec::Vc1)
-        })
+        .filter(|(_, s)| matches!(s, titles::Stream::Video(v) if v.codec == titles::Codec::Vc1))
         .map(|(idx, _)| {
             let num = tracks.num_of(idx);
             let cp = codec_privates
@@ -162,7 +163,7 @@ pub(super) fn vfw_pts_for(
                 .map(|(_, cp)| cp.clone());
             (idx, cp)
         });
-    super::super::vfw_pts::VfwPts::new(vc1)
+    crate::vfw_pts::VfwPts::new(vc1)
 }
 
 impl ReadState {
@@ -170,8 +171,8 @@ impl ReadState {
     pub(super) fn count_unusable(&mut self, bytes: u64) {
         if first_time(&mut self.warned.unusable) {
             tracing::warn!(
-                target: "mux",
-                code = crate::error::E_MKV_SOURCE_INVALID,
+                target: "mkv",
+                error = %crate::Error::Invalid,
                 bytes,
                 "mkv read-back: a block is malformed, or its track is undeclared or was \
                  dropped; counted in lost_bytes/errors"
@@ -259,7 +260,7 @@ impl ReadState {
     pub(super) fn end_at_segment(&mut self) {
         self.past_segment = true;
         tracing::warn!(
-            target: "mux",
+            target: "mkv",
             "the MKV source holds bytes after its Segment that are not part of it; not read"
         );
     }
@@ -267,8 +268,8 @@ impl ReadState {
     // Count the part of the title a cut source does not hold.
     fn count_missing(&mut self, missing: u64) {
         tracing::warn!(
-            target: "mux",
-            code = crate::error::E_MKV_SOURCE_INVALID,
+            target: "mkv",
+            error = %crate::Error::Invalid,
             missing,
             "the MKV source ends before its declared end; the rest of the title is missing. \
              Counted in lost_bytes/errors"
@@ -304,8 +305,8 @@ impl ReadState {
         }
         if first_time(&mut self.warned.untimed) {
             tracing::warn!(
-                target: "mux",
-                code = crate::error::E_MKV_SOURCE_INVALID,
+                target: "mkv",
+                error = %crate::Error::Invalid,
                 blocks = held.len(),
                 "mkv read-back: a Cluster states no time; its blocks are left out. Counted in \
                  lost_bytes/errors"
@@ -327,16 +328,16 @@ impl ReadState {
     pub(super) fn count_undecoded(&mut self, lost: &[u64]) {
         if self.refused_left == 0 && first_time(&mut self.warned.inflate_budget) {
             tracing::warn!(
-                target: "mux",
-                code = crate::error::E_MKV_SOURCE_INVALID,
+                target: "mkv",
+                error = %crate::Error::Invalid,
                 "mkv read-back: too much compressed data was inflated for nothing; further \
                  compressed frames are not inflated. Counted in lost_bytes/errors"
             );
         }
         if !lost.is_empty() && first_time(&mut self.warned.inflate) {
             tracing::warn!(
-                target: "mux",
-                code = crate::error::E_MKV_SOURCE_INVALID,
+                target: "mkv",
+                error = %crate::Error::Invalid,
                 "mkv read-back: a compressed frame could not be inflated; dropped and \
                  counted in lost_bytes/errors"
             );

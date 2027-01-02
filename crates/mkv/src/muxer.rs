@@ -13,17 +13,16 @@ mod track;
 
 use super::ebml;
 use packetizer::decode_ts::DtsDeriver;
-// Clip-boundary timeline-continuity corrector — shared verbatim with the
-// `demux://` sink.
+// Clip-boundary timeline-continuity corrector, which the other writers use too.
 use packetizer::timeline::TimelineContinuity;
 // Named here so the `super::` paths in the child modules resolve.
-use crate::disc::{Chapter, Codec};
+use titles::{Chapter, Codec};
 // Production code reaches resolutions only through `VideoStream::resolution`;
 // the fixtures below name the variants directly.
-#[cfg(test)]
-use crate::disc::{AudioStream, ColorSpace, HdrFormat, Resolution, SubtitleStream, VideoStream};
 use std::collections::VecDeque;
 use std::io::{self, Seek, Write};
+#[cfg(test)]
+use titles::{AudioStream, ColorSpace, HdrFormat, Resolution, SubtitleStream, VideoStream};
 
 #[cfg(test)]
 use block::{
@@ -40,7 +39,8 @@ use fixups::{
 };
 use state::{CuePoint, TrackMap};
 pub use track::MkvTrack;
-pub(crate) use track::{fit_refusal, is_mappable};
+pub use track::fit_refusal;
+pub(crate) use track::is_mappable;
 
 /// BlockAddIDType "dvcC" — the DOVIDecoderConfigurationRecord fourcc, big-endian
 /// ASCII 'd''v''c''C'. Matroska BlockAdditionMapping/BlockAddIDType for a Dolby
@@ -255,14 +255,12 @@ fn write_byte_at<W: Write + Seek>(w: &mut W, id: u32, value: u8) -> io::Result<u
 // AUs.
 const TIMESTAMP_SCALE_NS: i64 = 100_000;
 
-// Preserve the existing goldens' 24-byte masked stamp, including in consumers'
-// dev-dependency builds. Writing the mask itself makes their normalizers inert.
-#[cfg(any(test, feature = "test-util"))]
-pub(super) const FIXTURE_MUX_APP: &str = "########################";
+// The writing program of a file whose caller names none.
+pub(super) const OWN_APP: &str = concat!("freemkv-mkv ", env!("CARGO_PKG_VERSION"));
 
 impl<W: Write + Seek> MkvMuxer<W> {
-    /// Create a new MKV muxer: writes EBML header, Segment start, Info, Tracks, Chapters.
-    #[cfg(test)]
+    /// [`Self::new_with_timing`] without timings.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn new(
         writer: W,
         tracks: &[MkvTrack],
@@ -270,19 +268,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
         duration_secs: f64,
         chapters: &[Chapter],
     ) -> io::Result<Self> {
-        // Direct writer tests retain coverage of the actual production stamp.
-        Self::new_with_app(
-            writer,
-            tracks,
-            &[],
-            title,
-            duration_secs,
-            chapters,
-            crate::MUX_APP,
-        )
+        Self::new_with_timing(writer, tracks, &[], title, duration_secs, chapters)
     }
 
-    pub(crate) fn new_with_timing(
+    /// Create a new MKV muxer: writes EBML header, Segment start, Info, Tracks, Chapters.
+    pub fn new_with_timing(
         writer: W,
         tracks: &[MkvTrack],
         timings: &[packetizer::TrackTiming],
@@ -290,14 +280,19 @@ impl<W: Write + Seek> MkvMuxer<W> {
         duration_secs: f64,
         chapters: &[Chapter],
     ) -> io::Result<Self> {
-        #[cfg(any(test, feature = "test-util"))]
-        let app = FIXTURE_MUX_APP;
-        #[cfg(not(any(test, feature = "test-util")))]
-        let app = crate::MUX_APP;
-        Self::new_with_app(writer, tracks, timings, title, duration_secs, chapters, app)
+        Self::new_with_app(
+            writer,
+            tracks,
+            timings,
+            title,
+            duration_secs,
+            chapters,
+            OWN_APP,
+        )
     }
 
-    fn new_with_app(
+    /// [`Self::new_with_timing`] with the name of the writing program.
+    pub fn new_with_app(
         mut writer: W,
         tracks: &[MkvTrack],
         timings: &[packetizer::TrackTiming],
@@ -506,7 +501,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
             if track.track_type == ebml::TRACK_TYPE_VIDEO && track.pixel_width == 0 {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     track = i + 1,
                     "video track's size is unknown; the Video element is not written"
                 );
@@ -601,7 +596,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 // BlockAdditionals are dropped — file stays conforming, no orphan BlockAddID.
                 (None, Some((s, p))) => {
                     tracing::warn!(
-                        target: "mux",
+                        target: "mkv",
                         "MVC track: could not build MVCDecoderConfigurationRecord from the \
                          dependent view's parameter sets (subset_sps={} B, pps={} B); \
                          emitting no mvcC mapping — the 3D pairing will not be signalled.",
@@ -642,7 +637,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 let known_rate = track.sample_rate > 0.0;
                 if channels == 0 {
                     tracing::warn!(
-                        target: "mux",
+                        target: "mkv",
                         track = i + 1,
                         "audio track's channel count is unknown; Channels is not written and players read it as 1"
                     );
@@ -657,7 +652,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                         )?;
                     } else {
                         tracing::warn!(
-                            target: "mux",
+                            target: "mkv",
                             track = i + 1,
                             "audio track's sample rate is unknown; SamplingFrequency is not written"
                         );
@@ -802,7 +797,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             Some(r) => r,
             None => {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     track = track + 1,
                     len = cp.len(),
                     "late AAC CodecPrivate does not fit the space reserved for it; the track has no decoder configuration"
@@ -857,7 +852,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     /// exactly as long as the playlist says. A single clip is trimmed to its marks too. No-op
     /// without usable marks on the PES clock: DVD, HD-DVD and file sources keep the
     /// inference path.
-    pub(crate) fn set_clips(&mut self, clips: &[crate::disc::Clip]) {
+    pub(crate) fn set_clips(&mut self, clips: &[titles::Clip]) {
         self.continuity = TimelineContinuity::with_clips(clips);
     }
 
@@ -871,7 +866,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     ///
     /// TEST-ONLY wrapper over [`MkvMuxer::write_frame_at`] — production
     /// calls `write_frame_at_with_padding` to preserve container trimming.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn write_frame(
         &mut self,
         track_idx: usize,
@@ -895,7 +890,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
     /// [`Self::write_frame_at_with_padding`] without padding, its coding made from `scan`.
     #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn write_frame_at(
         &mut self,
         track_idx: usize,
@@ -941,7 +936,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     /// `block_additional` is the dependent view of a Blu-ray 3D frame (BlockAddID 2), always
     /// in a `BlockGroup`. `duration_ns` also selects a `BlockGroup`, else a `SimpleBlock`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn write_frame_at_with_padding(
+    pub fn write_frame_at_with_padding(
         &mut self,
         track_idx: usize,
         pts_ns: i64,
@@ -964,7 +959,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
         // A block for an undeclared TrackNumber would make the file inconsistent.
         if track_idx >= self.track_uids.len() {
-            return Err(crate::error::Error::MuxTrackRange {
+            return Err(crate::Error::TrackRange {
                 track: track_idx,
                 tracks: self.track_uids.len(),
             }
@@ -1083,5 +1078,5 @@ impl<W: Write + Seek> MkvMuxer<W> {
 }
 
 #[cfg(test)]
-#[path = "mkv_tests.rs"]
+#[path = "muxer_tests.rs"]
 mod tests;

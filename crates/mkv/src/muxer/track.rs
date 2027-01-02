@@ -2,9 +2,9 @@
 
 use super::color::{dolby_vision_config, dv_level_2160p};
 use super::ebml;
-use crate::disc::{AudioStream, Codec, CodecKind, HdrFormat, SubtitleStream, VideoStream};
 use titles::cicp::cicp_for_video;
 use titles::language::language_or_und;
+use titles::{AudioStream, Codec, CodecKind, HdrFormat, SubtitleStream, VideoStream};
 
 /// MKV track definition (built from disc stream metadata).
 pub struct MkvTrack {
@@ -85,27 +85,27 @@ fn codec_id(codec: Codec, kind: CodecKind) -> Option<&'static str> {
     (codec.kind() == kind).then_some(id)
 }
 
-/// Whether `s` has a Matroska CodecID, i.e. whether `mkv://` carries it.
-pub(crate) fn is_mappable(s: &crate::disc::Stream) -> bool {
+// Whether `s` has a Matroska CodecID.
+pub(crate) fn is_mappable(s: &titles::Stream) -> bool {
     match s {
-        crate::disc::Stream::Video(v) => codec_id(v.codec, CodecKind::Video).is_some(),
-        crate::disc::Stream::Audio(a) => codec_id(a.codec, CodecKind::Audio).is_some(),
-        crate::disc::Stream::Subtitle(t) => codec_id(t.codec, CodecKind::Subtitle).is_some(),
+        titles::Stream::Video(v) => codec_id(v.codec, CodecKind::Video).is_some(),
+        titles::Stream::Audio(a) => codec_id(a.codec, CodecKind::Audio).is_some(),
+        titles::Stream::Subtitle(t) => codec_id(t.codec, CodecKind::Subtitle).is_some(),
     }
 }
 
-// The pre-mux plan's reason `mkv://` leaves stream `s` out: no Matroska CodecID.
-pub(crate) fn fit_refusal(s: &crate::disc::Stream) -> Option<packetizer::SkipReason> {
+/// Why Matroska cannot carry stream `s`, which is then left out: it has no CodecID for it.
+pub fn fit_refusal(s: &titles::Stream) -> Option<packetizer::SkipReason> {
     use packetizer::SkipReason;
     (!is_mappable(s)).then_some(match s {
-        crate::disc::Stream::Video(_) => SkipReason::UnmappableVideo,
-        crate::disc::Stream::Audio(_) => SkipReason::UnmappableAudio,
-        crate::disc::Stream::Subtitle(_) => SkipReason::UnmappableSubtitle,
+        titles::Stream::Video(_) => SkipReason::UnmappableVideo,
+        titles::Stream::Audio(_) => SkipReason::UnmappableAudio,
+        titles::Stream::Subtitle(_) => SkipReason::UnmappableSubtitle,
     })
 }
 
 // Test shorthands for [`MkvTrack::from_stream`] on a stream known to be mappable.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl MkvTrack {
     pub fn video(v: &VideoStream) -> Self {
         Self::try_video(v).expect("mappable video codec")
@@ -121,11 +121,11 @@ impl MkvTrack {
 impl MkvTrack {
     /// Build the track for a title stream, or `None` when its codec has no Matroska CodecID
     /// (the stream is then left out rather than declared under another codec's ID).
-    pub(crate) fn from_stream(s: &crate::disc::Stream) -> Option<Self> {
+    pub fn from_stream(s: &titles::Stream) -> Option<Self> {
         match s {
-            crate::disc::Stream::Video(v) => Self::try_video(v),
-            crate::disc::Stream::Audio(a) => Self::try_audio(a),
-            crate::disc::Stream::Subtitle(t) => Self::try_subtitle(t),
+            titles::Stream::Video(v) => Self::try_video(v),
+            titles::Stream::Audio(a) => Self::try_audio(a),
+            titles::Stream::Subtitle(t) => Self::try_subtitle(t),
         }
     }
 
@@ -196,7 +196,7 @@ impl MkvTrack {
         };
         if v.hdr == HdrFormat::DolbyVision && !v.secondary {
             tracing::warn!(
-                target: "mux",
+                target: "mkv",
                 pid = v.pid,
                 "Dolby Vision profile of the source track is unknown; the MKV track is not signalled as Dolby Vision"
             );

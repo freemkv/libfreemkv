@@ -6,14 +6,14 @@ use super::ebml_read::{
 };
 use super::probe::{MkvProbe, MkvProbeTrack};
 use super::track::{MAX_TRACK_ENTRIES, TrackTable, assign_free_pids, is_own_app, parse_track};
-use crate::disc::*;
-use crate::mux::ebml;
+use crate::ebml;
 use std::io::{self, Read};
+use titles::*;
 
 // Parsed Info + Tracks. `ts_scale_ns` feeds the frame read path; `tracks` maps Matroska
 // TrackNumbers onto `DiscTitle::streams` indices; `probe` is the public header view.
 pub(super) struct MkvHeader {
-    pub(super) title: crate::disc::DiscTitle,
+    pub(super) title: titles::DiscTitle,
     pub(super) codec_privates: Vec<(u16, Vec<u8>)>,
     pub(super) ts_scale_ns: i64,
     pub(super) tracks: TrackTable,
@@ -40,7 +40,7 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
     let (mut muxing_app, mut writing_app, mut title_seen) = (None, None, false);
     let mut probe_tracks: Vec<MkvProbeTrack> = Vec::new();
     let mut ts_scale: u64 = 1_000_000;
-    let mut streams: Vec<crate::disc::Stream> = Vec::new();
+    let mut streams: Vec<titles::Stream> = Vec::new();
     let mut codec_privates: Vec<(u16, Vec<u8>)> = Vec::new();
     let mut codec_private_bytes = 0usize;
     let mut inflate_left = MAX_CODEC_PRIVATE_TOTAL;
@@ -54,10 +54,10 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
 
     let (id, size, _) = ebml::read_element_header(r)?;
     if id != ebml::EBML {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     if size > i64::MAX as u64 {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     skip_bytes(r, size)?;
 
@@ -119,7 +119,7 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
                     // default of 1 is not meant. Info precedes Tracks in its files.
                     if t.channels_unstated
                         && muxing_app.as_deref().is_some_and(is_own_app)
-                        && let Some(crate::disc::Stream::Audio(a)) = &mut t.stream
+                        && let Some(titles::Stream::Audio(a)) = &mut t.stream
                         && a.codec != Codec::Lpcm
                     {
                         a.channels = AudioChannels::Unknown;
@@ -132,7 +132,7 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
                     if probe_tracks.len() >= MAX_TRACK_ENTRIES
                         || probe_tracks.iter().any(|p| p.number == number)
                     {
-                        return Err(crate::error::Error::MkvSourceInvalid.into());
+                        return Err(crate::Error::Invalid.into());
                     }
                     probe_tracks.push(t.probe);
                     // A track of a type not carried is remembered; its blocks are no loss.
@@ -149,7 +149,7 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
                     if let Some(cp) = t.codec_private {
                         codec_private_bytes = codec_private_bytes.saturating_add(cp.len());
                         if codec_private_bytes > MAX_CODEC_PRIVATE_TOTAL {
-                            return Err(crate::error::Error::MkvSourceInvalid.into());
+                            return Err(crate::Error::Invalid.into());
                         }
                         codec_privates.push((number, cp));
                     }
@@ -163,7 +163,7 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
                     Ok(buf) => match parse_chapters(&buf) {
                         Ok(c) => chapters = c,
                         Err(e) => {
-                            tracing::warn!(target: "mux", error = %e, "ignoring malformed MKV Chapters element")
+                            tracing::warn!(target: "mkv", error = %e, "ignoring malformed MKV Chapters element")
                         }
                     },
                     Err(e) if is_truncation(&e) => {
@@ -193,8 +193,8 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
 
     if !got_tracks {
         tracing::warn!(
-            target: "mux",
-            code = crate::error::E_MKV_SOURCE_INVALID,
+            target: "mkv",
+            error = %crate::Error::Invalid,
             "the MKV source ends or starts its clusters before any Tracks element; it has no streams"
         );
     }
@@ -255,7 +255,7 @@ pub(super) const MAX_CHAPTERS_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) fn read_chapters_buf(r: &mut impl Read, size: u64) -> io::Result<Vec<u8>> {
     if size > MAX_CHAPTERS_BYTES {
         tracing::warn!(
-            target: "mux",
+            target: "mkv",
             size,
             cap = MAX_CHAPTERS_BYTES,
             "the MKV Chapters element is too large to read; the title has no chapters"
@@ -266,7 +266,7 @@ pub(super) fn read_chapters_buf(r: &mut impl Read, size: u64) -> io::Result<Vec<
     let mut buf = Vec::new();
     r.take(size).read_to_end(&mut buf)?;
     if buf.len() as u64 != size {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     Ok(buf)
 }
@@ -337,7 +337,7 @@ pub(super) fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
     })?;
     if unnamed > 0 {
         tracing::warn!(
-            target: "mux",
+            target: "mkv",
             unnamed,
             "MKV chapter names that are not UTF-8 are left out"
         );
@@ -347,7 +347,7 @@ pub(super) fn parse_chapters(body: &[u8]) -> io::Result<Vec<Chapter>> {
     };
     if over > 0 {
         tracing::warn!(
-            target: "mux",
+            target: "mkv",
             over,
             cap = MAX_CHAPTERS,
             "MKV chapters past the limit are left out"
