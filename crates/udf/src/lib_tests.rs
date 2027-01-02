@@ -1618,7 +1618,6 @@ fn metadata_sector_ranges_leave_out_the_files_wanted_refuses() {
         }
 
         fn read_sectors(&mut self, lba: u32, buf: &mut [u8], r: bool) -> std::io::Result<usize> {
-            let n = (buf.len() / 2048) as u32;
             self.1.push(lba);
             self.0.read_sectors(lba, buf, r)
         }
