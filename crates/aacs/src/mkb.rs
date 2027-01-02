@@ -305,24 +305,24 @@ impl RevokedIds {
 /// The entries of the MKB's list of revoked hosts or drives; `None` as for
 /// [`host_revocation_list`].
 pub fn revoked_ids(mkb: &[u8], who: Revoked) -> Option<Vec<RevokedIds>> {
-    revocation_list(mkb, who)?;
-    Some(revocation_entries(find_record_slice(mkb, who.record())?).collect())
+    let list = find_record_slice(mkb, who.record())?;
+    let entries = u32::from_be_bytes(*list.first_chunk()?);
+    let ids: Vec<_> = revocation_entries(list).collect();
+    (ids.len() == entries as usize).then_some(ids)
 }
 
 /// The part of an MKB that says who is revoked, itself an MKB: its version record and the list.
 /// `None` as for [`host_revocation_list`].
 pub fn revocation_excerpt(mkb: &[u8], who: Revoked) -> Option<Vec<u8>> {
-    revocation_list(mkb, who)?;
+    revoked_ids(mkb, who)?;
     let version = find_record(mkb, REC_TYPE_AND_VERSION)?;
     Some([version, find_record(mkb, who.record())?].concat())
 }
 
 fn revocation_list(mkb: &[u8], who: Revoked) -> Option<RevocationList> {
-    let list = find_record_slice(mkb, who.record())?;
-    let entries = u32::from_be_bytes(*list.first_chunk()?);
-    (revocation_entries(list).count() == entries as usize).then_some(RevocationList {
+    Some(RevocationList {
+        entries: revoked_ids(mkb, who)?.len() as u32,
         version: mkb_version(mkb)?,
-        entries,
     })
 }
 
