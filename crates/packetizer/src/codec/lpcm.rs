@@ -798,7 +798,7 @@ pub fn dvd_header(channels: usize, rate: u32, bits: u8) -> Option<[u8; 3]> {
     if !(1..=8).contains(&channels) {
         return None;
     }
-    // header[0] 0x0c, header[2] 0x80 (no dynamic range control).
+    // MS-30: header[0] 0x0c, header[2] 0x80 (no dynamic range control).
     Some([
         0x0C,
         (quant << 6) | (rate_code << 4) | (channels as u8 - 1),
