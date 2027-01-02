@@ -64,7 +64,7 @@ impl SectorRead for Input {
                 // What comes before the bad block, or the end of a cut image, still counts.
                 Err(_) if buf.len() > BLOCK => {
                     let mut done = 0;
-                    for (at, block) in (lba..).zip(buf.chunks_exact_mut(BLOCK)) {
+                    for (at, block) in (lba..).zip(buf.as_chunks_mut::<BLOCK>().0.iter_mut()) {
                         match file.read_sectors(at, block, retry) {
                             Ok(n) => done += n,
                             Err(e) if done == 0 => return Err(e),

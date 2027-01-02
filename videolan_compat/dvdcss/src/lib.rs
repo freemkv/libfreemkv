@@ -295,7 +295,7 @@ pub unsafe extern "C" fn dvdcss_read(
         if got <= 0 || flags & READ_DECRYPT == 0 {
             return got;
         }
-        let mut read = buf.chunks_exact_mut(BLOCK).take(got as usize);
+        let mut read = buf.as_chunks_mut::<BLOCK>().0.iter_mut().take(got as usize);
         if disc.key != NO_KEY {
             read.for_each(|block| disc.open_block(block));
         } else if read.any(|block| block[0x14] & 0x30 != 0) {
@@ -349,7 +349,7 @@ pub unsafe extern "C" fn dvdcss_readv(
         // SAFETY: each entry names `len` writable bytes that nothing else uses during the call.
         let filled = list.iter().filter(|v| v.len > 0).flat_map(|v| {
             let buf = unsafe { std::slice::from_raw_parts_mut(v.base.cast::<u8>(), v.len) };
-            buf.chunks_exact_mut(BLOCK)
+            buf.as_chunks_mut::<BLOCK>().0.iter_mut()
         });
         if disc.key != NO_KEY {
             filled

@@ -49,7 +49,7 @@ pub fn title_key_at(reader: &mut dyn SectorRead, start: u32) -> TitleKey {
         if got == 0 {
             break;
         }
-        for pack in buf.chunks_exact(SECTOR_LEN).take(got) {
+        for pack in buf.as_chunks::<SECTOR_LEN>().0.iter().take(got) {
             if pack[..3] != [0, 0, 1] {
                 break 'title;
             }
@@ -58,7 +58,7 @@ pub fn title_key_at(reader: &mut dyn SectorRead, start: u32) -> TitleKey {
                 if let Some(key) = crack_pack_at(pack, at) {
                     return TitleKey::Found(key);
                 }
-                marks.add(verify::raw_verdict([pack]));
+                marks.add(verify::raw_verdict([pack.as_slice()]));
             }
         }
         if read >= CLEAR_AFTER && marks.none() {
