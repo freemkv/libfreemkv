@@ -81,3 +81,26 @@ fn unlocked_and_host_cert_zeroize_on_drop() {
     assert_zeroize_on_drop::<Unlocked>();
     assert_zeroize_on_drop::<HostCert>();
 }
+
+#[test]
+fn a_drive_says_without_a_login_whether_it_encrypts_the_bus() {
+    for bec in [true, false] {
+        let mut drive = test_util::DriveEmu::with_bec(bec);
+        assert_eq!(bus_encryption_capable(&mut drive), Some(bec));
+        assert_eq!(drive.cdbs.len(), 1);
+    }
+    let mut old = scsi::mock::MockTransport::always(scsi::mock::Reply::illegal_request());
+    assert_eq!(bus_encryption_capable(&mut old), None);
+}
+
+// What a program of another crate tests with: the key it asks for is the key it gets.
+#[test]
+fn the_drive_for_tests_hands_its_read_data_key_over() {
+    let mut drive = test_util::DriveEmu::new();
+    (drive.vid, drive.read_data_key) = ([0x31; 16], Some([0x32; 16]));
+    let cert = test_util::host_cert([0xFF; 6], true);
+    let login = test_util::login().unlock(&mut drive, &[cert]);
+    let login = login.expect("login");
+    assert_eq!(login.vid, Some([0x31; 16]));
+    assert_eq!(login.bus_key, Some([0x32; 16]));
+}

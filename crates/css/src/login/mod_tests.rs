@@ -1016,3 +1016,37 @@ fn crypt_key_known_answers_across_types_variants_and_challenges() {
         "crypt_key output changed: {hash:#018x} {first:02x?}"
     );
 }
+
+// ── The protection of a disc, and the drive that other crates test with ─────
+
+#[test]
+fn the_protection_is_what_the_disc_says() {
+    let mut drive = test_util::DvdDrive::new(Vec::new());
+    for told in [Some(0), Some(1), Some(2), None] {
+        drive.protection = told;
+        assert_eq!(protection(&mut drive).expect("an answer"), told);
+    }
+    let e = protection(&mut MockTransport::always(Reply::TransportFault)).expect_err("dead bus");
+    assert!(e.is_transport_failure());
+}
+
+#[test]
+fn a_drive_gives_scrambled_sectors_out_only_after_a_login() {
+    let (wire, _) = crate::test_util::title_vob(&[0x42, 0x13, 0x37, 0xBE, 0xEF], 1);
+    let read = |drive: &mut test_util::DvdDrive| {
+        let mut buf = [0u8; crate::SECTOR_LEN];
+        let read = [0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0];
+        let r = drive.execute(&read, DataDirection::FromDevice, &mut buf, 1);
+        let r = r.expect("an answer");
+        assert_eq!(r.status == 0, buf == wire[2048..4096]);
+        r.status == 0
+    };
+    let mut drive = test_util::DvdDrive::new(wire.clone());
+    assert!(!read(&mut drive));
+    drive.refuse = true;
+    assert!(!unlock(&mut drive).expect("an answer"));
+    assert!(!read(&mut drive));
+    drive.refuse = false;
+    assert!(unlock(&mut drive).expect("an answer"));
+    assert!(read(&mut drive));
+}

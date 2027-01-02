@@ -4,9 +4,13 @@
 //! Flag (ASF=1) and so opens the reads, then a best-effort read of the disc key. Those bytes are
 //! not used: the title keys are found in the packs themselves, so no device or player key is
 //! needed. The caller sends the commands through [`ScsiTransport`].
+//!
+//! [`protection`] says beforehand whether a disc needs the login.
 
 mod error;
 mod scsi;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util;
 
 pub use error::Error;
 pub use scsi::{DataDirection, ScsiError, ScsiResult, ScsiTransport};
@@ -196,6 +200,22 @@ pub fn unlock(scsi: &mut dyn ScsiTransport) -> Result<bool> {
         Ok(()) => Ok(true),
         Err(e) if e.is_transport_failure() => Err(e),
         Err(_) => Ok(false),
+    }
+}
+
+/// The protection that a DVD says it has: 0 for none, 1 for CSS or CPPM, 2 for CPRM. `None` when
+/// the drive does not tell. It needs no login. The only error is a dead bus.
+pub fn protection(scsi: &mut dyn ScsiTransport) -> Result<Option<u8>> {
+    // READ DISC STRUCTURE with format 01h, the copyright information: the type is in byte 4.
+    let mut cdb = [0u8; 12];
+    cdb[0] = scsi::SCSI_READ_DISC_STRUCTURE;
+    cdb[7] = 0x01;
+    cdb[9] = 8;
+    let mut buf = [0u8; 8];
+    match css_scsi(scsi, &cdb, DataDirection::FromDevice, &mut buf, 5) {
+        Ok(()) => Ok(Some(buf[4])),
+        Err(e) if e.is_transport_failure() => Err(e),
+        Err(_) => Ok(None),
     }
 }
 

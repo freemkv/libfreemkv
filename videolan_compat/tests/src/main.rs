@@ -8,6 +8,8 @@ use aacs::{derive::derive_vuk, inf::disc_hash, test_util as made};
 use css::test_util::{checkable_sectors, title_vob};
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
+use udf::fixture::blu_ray_image;
+use udf::{SECTOR_BYTES, SectorRead};
 
 const CSS_KEYS: [[u8; 5]; 2] = [
     [0x42, 0x13, 0x37, 0xBE, 0xEF],
@@ -25,6 +27,7 @@ fn main() -> io::Result<()> {
     let out = Out(out.into());
     dvd(&out)?;
     let blu_ray = blu_ray(&out)?;
+    image(&out, "bd", "bd250.iso")?;
     let hd_dvd = hd_dvd(&out)?;
     let keys = format!(
         "{blu_ray} = A Blu-ray | I | {id}\n{hd_dvd} = An HD DVD | I | {id}\n| PK | {pk}\n",
@@ -121,6 +124,15 @@ fn blu_ray(out: &Out) -> io::Result<String> {
         out.put(&format!("plain/0000{n}.m2ts"), &plain)?;
     }
     Ok(hex(&disc_hash(&units)))
+}
+
+// The folder `disc` as an image of UDF 2.50. No free program at hand writes that with the Metadata
+// Partition of a Blu-ray.
+fn image(out: &Out, disc: &str, name: &str) -> io::Result<()> {
+    let mut image = blu_ray_image(&out.0.join(disc))?;
+    let mut bytes = vec![0; image.capacity_sectors() as usize * SECTOR_BYTES];
+    image.read_sectors(0, &mut bytes, true)?;
+    out.put(name, &bytes)
 }
 
 // The stream and a menu file of an HD DVD. Returns its hash, as above.

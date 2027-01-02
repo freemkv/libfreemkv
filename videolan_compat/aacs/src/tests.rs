@@ -12,6 +12,9 @@ use aacs::test_util::{
 use std::ffi::CString;
 use std::path::Path;
 
+#[path = "tests_drive.rs"]
+mod with_a_drive;
+
 const PROCESSING: [u8; 16] = [0x31; 16];
 const MEDIA: [u8; 16] = [0x4D; 16];
 const VOLUME_ID: [u8; 16] = [0x56; 16];

@@ -6,9 +6,13 @@
 //! sectors map to on-demand file reads. 3D/SSIF folders are rejected up front
 //! ([`Error::DirImageSsifUnsupported`]).
 
+#[cfg(any(test, feature = "test-util"))]
+mod blu_ray;
 mod encode;
 mod layout;
 
+#[cfg(any(test, feature = "test-util"))]
+pub use blu_ray::blu_ray_image;
 pub use layout::is_nav_pack;
 
 use crate::error::{Error, Result};

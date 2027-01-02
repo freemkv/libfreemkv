@@ -43,6 +43,8 @@ fn log_in(drive: &mut dyn ScsiTransport) -> Result<(), Error> {
 }
 ```
 
+`css::login::protection` tells before that whether the disc says it is protected at all.
+
 The tables in `login`, and the five bytes beside them, are no secrets. They are the published
 constants of the calculation with which drive and host greet each other, the same for every drive.
 No player key and no disc key is among them.
