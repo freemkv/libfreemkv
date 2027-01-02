@@ -565,7 +565,7 @@ fn the_program_can_open_all_files_itself() {
     );
     let opened = lock(&OPENED);
     let here = test.0.path().to_str().expect("path");
-    let ours = |name| {
+    let ours = |name: &str| {
         opened
             .iter()
             .any(|p| p.starts_with(here) && p.ends_with(name))

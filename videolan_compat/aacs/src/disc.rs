@@ -133,6 +133,14 @@ pub struct Disc {
 }
 
 impl Disc {
+    /// No disc yet; `caching` says whether its keys are kept for the next time.
+    pub fn new(caching: bool) -> Self {
+        Disc {
+            caching,
+            ..Disc::default()
+        }
+    }
+
     /// Reads the AACS files and works out the keys of the content.
     pub fn open(&mut self) -> Result<Content, c_int> {
         if let Some(titles) = self.hd_dvd_file("VTKF000.AACS") {
@@ -297,7 +305,7 @@ impl Disc {
         if let Some(id) = self.volume_id {
             return Ok(id);
         }
-        let id = match self.from_drive(drive::Ask::VolumeId) {
+        let id = match self.ask_drive(drive::Ask::VolumeId) {
             Ok(id) => {
                 self.cache("vid", &id);
                 id
@@ -316,11 +324,11 @@ impl Disc {
         if let Some(serial) = self.serial {
             return Ok(serial);
         }
-        let serial = self.from_drive(drive::Ask::Serial)?;
+        let serial = self.ask_drive(drive::Ask::Serial)?;
         Ok(*self.serial.insert(serial))
     }
 
-    fn from_drive(&mut self, what: drive::Ask) -> Result<[u8; 16], c_int> {
+    fn ask_drive(&mut self, what: drive::Ask) -> Result<[u8; 16], c_int> {
         self.keys().ok_or(NO_CONFIG)?;
         drive::ask(self.path.as_deref(), what)
     }

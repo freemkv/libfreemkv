@@ -221,10 +221,7 @@ pub unsafe extern "C" fn aacs_get_version(major: *mut c_int, minor: *mut c_int, 
 #[unsafe(no_mangle)]
 pub extern "C" fn aacs_init() -> *mut Aacs {
     guard(null_mut(), || {
-        let disc = Disc {
-            caching: std::env::var_os("AACS_NO_CACHE").is_none(),
-            ..Disc::default()
-        };
+        let disc = Disc::new(std::env::var_os("AACS_NO_CACHE").is_none());
         Box::into_raw(Box::new(Aacs {
             disc: Mutex::new(disc),
             ciphers: RwLock::default(),
