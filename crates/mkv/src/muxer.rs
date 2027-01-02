@@ -223,7 +223,7 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Per track: the DTS deriver of a `V_MS/VFW/FOURCC` video track (VC-1), else `None`.
     /// A VfW-compatibility track stores decode-order timestamps, the AVI convention: muxers
     /// write and players read DTS there. A PTS in display order reads back as a DTS going
-    /// backwards at every B-picture.
+    /// backwards at every B-picture. Empty without such a track.
     vfw_dts: Vec<Option<DtsDeriver>>,
     /// Kept frames of every track, in arrival order, held while a VfW deriver's
     /// start-up window waits for the unit that resolves it.
@@ -709,6 +709,16 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
 
         let pos = writer.stream_position()?;
+        let is_vfw =
+            |t: &MkvTrack| t.track_type == ebml::TRACK_TYPE_VIDEO && t.codec_id == ebml::CODEC_VC1;
+        let vfw_dts = if tracks.iter().any(is_vfw) {
+            let deriver = |t: &MkvTrack| {
+                is_vfw(t).then(|| DtsDeriver::for_codec(Codec::Vc1, t.codec_private.as_deref()))
+            };
+            tracks.iter().map(deriver).collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             writer,
             segment_start,
@@ -773,13 +783,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             opening_capture: None,
             codec_private_reserves,
             frame_rate_fixups,
-            vfw_dts: tracks
-                .iter()
-                .map(|t| {
-                    (t.track_type == ebml::TRACK_TYPE_VIDEO && t.codec_id == ebml::CODEC_VC1)
-                        .then(|| DtsDeriver::for_codec(Codec::Vc1, t.codec_private.as_deref()))
-                })
-                .collect(),
+            vfw_dts,
             dts_hold: VecDeque::new(),
             dts_hold_bytes: 0,
             jumps: vec![Default::default(); tracks.len()],
@@ -1060,7 +1064,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             discard_padding_ns,
         };
         if self.dts_hold.is_empty() && !self.vfw_dts_pending() {
-            return self.write_block(block);
+            return self.write_block(&block);
         }
         // A start-up window is open: hold every track's frames in arrival order until
         // it resolves, so the replay keeps the interleave the source had.
