@@ -187,7 +187,7 @@ pub(crate) fn resolve(
         || langs.iter().any(|&l| differs(&[(16, l), (17, l), (18, l)]))
         || countries.iter().any(|&c| differs(&[(19, c)]))
     {
-        tracing::debug!(target: "freemkv::scan", pick, "bdnav: the main title depends on a player setting");
+        tracing::debug!(target: "titles", pick, "bdnav: the main title depends on a player setting");
         return None;
     }
     Some(pick)

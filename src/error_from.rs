@@ -20,6 +20,20 @@ impl From<udf::Error> for Error {
     }
 }
 
+impl From<titles::Error> for Error {
+    fn from(e: titles::Error) -> Self {
+        use titles::Error as T;
+        match e {
+            T::Udf(e) => Error::from(e),
+            T::Ifo => Error::IfoParse,
+            T::Mpls => Error::MplsParse,
+            T::Clpi => Error::ClpiParse,
+            // `titles::Error` can grow.
+            _ => Error::unread(0u32),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "error_from_tests.rs"]
 mod tests;

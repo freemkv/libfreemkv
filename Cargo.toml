@@ -22,6 +22,7 @@ exclude = ["fuzz"]
 [workspace.dependencies]
 aacs = { package = "freemkv-aacs", path = "crates/aacs" }
 css = { package = "freemkv-css", path = "crates/css" }
+titles = { package = "freemkv-titles", path = "crates/titles" }
 udf = { package = "freemkv-udf", path = "crates/udf" }
 
 [profile.release]
@@ -37,7 +38,7 @@ codegen-units = 1
 #           none of the ripping dependency tree.
 # `rip`   — the full ripping tree (drive lifecycle, disc/UDF/MPLS/CLPI parsing,
 #           AACS/CSS decrypt, PES/mux pipeline, freemkv-unlock seam). All
-#           heavy deps (aacs, css, udf, serde, zip, flate2, roxmltree, crossbeam, memchr,
+#           heavy deps (aacs, css, titles, udf, serde, zip, flate2, roxmltree, crossbeam, memchr,
 #           sha2, base64, socket2, rustix, freemkv-unlock, serde_json) live here.
 # `default = ["rip", "scsi"]` preserves today's full build byte-for-byte;
 # consumers wanting transport only use `default-features = false, features =
@@ -50,6 +51,7 @@ rip = [
     "scsi",
     "dep:aacs",
     "dep:css",
+    "dep:titles",
     "dep:udf",
     "dep:serde",
     "dep:serde_json",
@@ -67,7 +69,7 @@ rip = [
 # `test-util`: `libfreemkv::test_util` fixtures for consumers' tests (dev-dependency
 # only; never in a release build). Implies the rip tree the fixtures build on.
 # Mux sinks use a fixed application stamp so parity goldens survive version bumps.
-test-util = ["rip", "aacs/test-util", "css/test-util", "udf/test-util"]
+test-util = ["rip", "aacs/test-util", "css/test-util", "titles/test-util", "udf/test-util"]
 # `keyproof`: exposes `aacs::content::unit_key_opens` — a data-free check
 # (one bit, never plaintext) for an offline tool that checks candidate keys.
 # NOT in `default`, so the open public API still cannot decrypt AACS (KU §2.2;
@@ -81,6 +83,7 @@ bench-internals = ["rip"]
 [dependencies]
 aacs = { workspace = true, optional = true }
 css = { workspace = true, optional = true }
+titles = { workspace = true, optional = true }
 udf = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }

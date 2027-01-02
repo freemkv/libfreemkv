@@ -34,3 +34,19 @@ fn an_error_of_udf_keeps_the_code_it_always_had() {
         matches!(Error::from(U::NameCollision { path: path() }), Error::DirNameCollision { host } if host == "/F")
     );
 }
+
+#[test]
+fn an_error_of_titles_keeps_the_code_it_always_had() {
+    use titles::Error as T;
+    let stopped = udf::Error::Read(Error::Halted.into());
+    for (error, code) in [
+        (T::Ifo, E_IFO_PARSE),
+        (T::Mpls, E_MPLS_PARSE),
+        (T::Clpi, E_CLPI_PARSE),
+        (T::Udf(udf::Error::NotUdf), E_UDF_NOT_FILESYSTEM),
+        (T::Udf(stopped), E_HALTED),
+    ] {
+        let text = format!("{error:?}");
+        assert_eq!(Error::from(error).code(), code, "{text}");
+    }
+}

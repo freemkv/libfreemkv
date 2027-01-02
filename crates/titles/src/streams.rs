@@ -1,6 +1,28 @@
 //! The streams of a title: video, audio and subtitle tracks and their codec properties.
 
-use super::{LabelPurpose, LabelQualifier, Lang};
+use crate::Lang;
+
+/// What an audio track is for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LabelPurpose {
+    Normal,
+    Commentary,
+    Descriptive,
+    Score,
+    /// Alternate music track (e.g. an alternate end-credits / closing-
+    /// theme music stream), tagged by the `ime` token some BD-J
+    /// authoring tools emit on the secondary music audio.
+    Ime,
+}
+
+/// What a subtitle track adds to the dialogue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LabelQualifier {
+    None,
+    Sdh,
+    DescriptiveService,
+    Forced,
+}
 
 /// A stream within a title.
 #[derive(Debug, Clone)]
@@ -336,7 +358,8 @@ impl Codec {
 
     // Every variant but `Unknown`, which `FromStr` falls back to. Add a new one here too: the
     // compiler does not check this list.
-    pub(super) const ALL_CODECS: &[Codec] = &[
+    #[doc(hidden)]
+    pub const ALL_CODECS: &[Codec] = &[
         Codec::Hevc,
         Codec::H264,
         Codec::Vc1,
@@ -361,8 +384,9 @@ impl Codec {
         Codec::Ssa,
     ];
 
-    pub(crate) fn from_coding_type(ct: u8) -> Self {
-        use crate::consts::coding_type as c;
+    #[doc(hidden)]
+    pub fn from_coding_type(ct: u8) -> Self {
+        use crate::coding_type as c;
         match ct {
             c::HEVC => Codec::Hevc,
             // 0x1B base-view AVC and 0x20 MVC dependent-view (Blu-ray 3D right
@@ -583,7 +607,8 @@ impl AudioChannels {
 
     /// Exact layout from full-range (heights included) and LFE channel counts,
     /// the `N.M` label; `Unknown` when no variant names it.
-    pub(crate) fn from_layout(full: u8, lfe: u8) -> Self {
+    #[doc(hidden)]
+    pub fn from_layout(full: u8, lfe: u8) -> Self {
         match (full, lfe) {
             (1, 0) => AudioChannels::Mono,
             (2, 0) => AudioChannels::Stereo,

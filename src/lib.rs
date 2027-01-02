@@ -66,11 +66,7 @@ pub mod spec;
 #[cfg(feature = "rip")]
 pub mod aacs;
 #[cfg(feature = "rip")]
-pub(crate) mod bdnav;
-#[cfg(feature = "rip")]
 pub(crate) mod bytes;
-#[cfg(feature = "rip")]
-pub(crate) mod clpi;
 #[cfg(feature = "rip")]
 pub mod consts;
 #[cfg(feature = "rip")]
@@ -88,8 +84,6 @@ pub mod disc;
 #[cfg(feature = "rip")]
 pub mod drive;
 #[cfg(feature = "rip")]
-pub(crate) mod dvdnav;
-#[cfg(feature = "rip")]
 pub mod event;
 #[cfg(all(test, feature = "rip"))]
 mod harness;
@@ -98,8 +92,6 @@ pub mod hex;
 #[cfg(feature = "rip")]
 pub(crate) mod identity;
 #[cfg(feature = "rip")]
-pub(crate) mod ifo;
-#[cfg(feature = "rip")]
 pub mod io;
 #[cfg(feature = "rip")]
 pub mod keys;
@@ -107,8 +99,6 @@ pub mod keys;
 pub mod keysource;
 #[cfg(feature = "rip")]
 pub mod labels;
-#[cfg(feature = "rip")]
-pub(crate) mod mpls;
 #[cfg(feature = "rip")]
 pub mod mux;
 #[cfg(feature = "rip")]
@@ -121,6 +111,8 @@ pub mod progress;
 pub mod sector;
 #[cfg(feature = "rip")]
 pub mod session;
+#[cfg(all(test, feature = "rip"))]
+mod sweep;
 #[cfg(all(feature = "rip", any(test, feature = "test-util")))]
 pub mod test_util;
 #[cfg(all(test, feature = "rip"))]
@@ -131,6 +123,9 @@ pub(crate) mod udf;
 pub(crate) mod unlock_bridge;
 #[cfg(feature = "rip")]
 pub mod whole_disc;
+
+#[cfg(feature = "rip")]
+pub(crate) use titles::{bdnav, clpi, dvdnav, ifo, mpls};
 
 // ─── Drive lifecycle ────────────────────────────────────────────────────────
 // `Drive::open(path)` → `wait_ready()` → `init()` → `Disc::scan()`. `Drive` owns

@@ -241,6 +241,7 @@ impl M2tsMeta {
                 crate::disc::ContentFormat::MpegPs | crate::disc::ContentFormat::DvdPs => {
                     "mpeg_ps".into()
                 }
+                _ => "unknown".into(),
             },
             frame_padding: false,
         }

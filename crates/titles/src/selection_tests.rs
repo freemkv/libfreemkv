@@ -1,6 +1,6 @@
 use super::*;
-use crate::disc::{Clip, Extent};
-use crate::test_util::parts;
+use crate::test_util as parts;
+use crate::{Clip, Extent};
 
 fn clip(id: &str, in_time: u32, out_time: u32) -> Clip {
     Clip {

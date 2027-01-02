@@ -35,7 +35,9 @@ use crate::udf::UdfFs;
 // disc-level metadata via `labels::DiscMetadata`. The module itself
 // stays private — analyze() drives the parse path.
 pub use bdmt::DiscMetadata;
-pub(crate) use bdmt::{display_text, is_bdmt_filename, title_element};
+pub(crate) use bdmt::{is_bdmt_filename, title_element};
+pub(crate) use titles::text::{display_text, truncate_str};
+pub use titles::{LabelPurpose, LabelQualifier};
 
 /// The one elementary stream a label describes, named the way the disc names
 /// it: a PID inside a clip. A PID is only unique within one clip — two
@@ -103,26 +105,6 @@ impl StreamLabel {
 pub enum StreamLabelType {
     Audio,
     Subtitle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum LabelPurpose {
-    Normal,
-    Commentary,
-    Descriptive,
-    Score,
-    /// Alternate music track (e.g. an alternate end-credits / closing-
-    /// theme music stream), tagged by the `ime` token some BD-J
-    /// authoring tools emit on the secondary music audio.
-    Ime,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum LabelQualifier {
-    None,
-    Sdh,
-    DescriptiveService,
-    Forced,
 }
 
 // ── Parser registry ── entries: (name, detect_fn, parse_fn); order is
@@ -1168,15 +1150,6 @@ fn generate_audio_label_inner(
 // Longest text kept in one label field, in bytes: a real one is a few words.
 const MAX_LABEL_TEXT: usize = 256;
 
-// `s` cut to at most `max` bytes, between characters.
-pub(crate) fn truncate_str(s: &str, max: usize) -> &str {
-    let mut end = s.len().min(max);
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 fn cut_label(s: &str) -> &str {
     truncate_str(s, MAX_LABEL_TEXT)
 }
@@ -1438,7 +1411,7 @@ fn collect_chapter_summary(reader: &mut dyn SectorSource, udf: &UdfFs) -> Vec<Ch
         let Some(data) = budget.read(reader, udf, entry) else {
             break;
         };
-        let Ok(playlist) = data.and_then(|d| crate::mpls::parse(&d)) else {
+        let Ok(playlist) = data.and_then(|d| Ok(crate::mpls::parse(&d)?)) else {
             continue;
         };
         let chapter_count = playlist

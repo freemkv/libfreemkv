@@ -10,12 +10,12 @@ use crate::udf;
 
 // Reads and parses a VMG copy (VIDEO_TS.IFO or .BUP), returning its bytes for dvdnav reuse.
 fn load_vmg(
-    reader: &mut dyn SectorSource,
+    mut reader: &mut dyn SectorSource,
     udf_fs: &udf::UdfFs,
     path: &str,
 ) -> Result<(Vec<u8>, ifo::DvdInfo)> {
     let bytes = udf_fs.read_file(reader, path)?;
-    let info = ifo::parse_vmg_with(reader, udf_fs, Some(&bytes))?;
+    let info = ifo::parse_vmg_with(&mut reader, udf_fs, Some(&bytes))?;
     Ok((bytes, info))
 }
 
@@ -149,7 +149,7 @@ impl Disc {
     // Scan DVD titles; a Stop or a dead bus is `Err`, never a short or empty list. Also
     // returns the nav-resolved main feature (or None) and the VMG's region coding.
     pub(super) fn scan_dvd_titles(
-        reader: &mut dyn SectorSource,
+        mut reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
         halt: Option<&crate::halt::Halt>,
     ) -> Result<(Vec<DiscTitle>, Option<u16>, DiscRegion)> {
@@ -203,8 +203,8 @@ impl Disc {
         let nav_target = dvd_info
             .bup_vmg
             .as_deref()
-            .and_then(|bup| crate::dvdnav::resolve_main_title(reader, udf_fs, Some(bup)))
-            .or_else(|| crate::dvdnav::resolve_main_title(reader, udf_fs, Some(&vmg_bytes)));
+            .and_then(|bup| crate::dvdnav::resolve_main_title(&mut reader, udf_fs, Some(bup)))
+            .or_else(|| crate::dvdnav::resolve_main_title(&mut reader, udf_fs, Some(&vmg_bytes)));
         let mut nav_feature: Option<u16> = None;
 
         let mut titles = Vec::new();
@@ -270,22 +270,7 @@ impl Disc {
                 // per-cell IFO detail. No-op unless freemkv::diag is enabled.
                 crate::diag::dump_dvd_cells(ts.vts_number, title_number, dvd_title);
 
-                // Feature-start nav resolution is PARKED (#40): the "menu at start" symptom
-                // was actually a sector-mapping fault in `ifo::parse_vts`'s VOB rebase, not
-                // navigation. Bypassed via `USE_NAV_RESOLVER = false`; fallback is the filter.
-                const USE_NAV_RESOLVER: bool = false;
-                let feature_start = if USE_NAV_RESOLVER {
-                    crate::dvdnav::resolve_feature_start(
-                        reader,
-                        udf_fs,
-                        ts.vts_number as u16,
-                        (vts_title_idx + 1) as u16,
-                    )
-                    .unwrap_or_else(|| dvd_title.feature_start_cell())
-                } else {
-                    dvd_title.feature_start_cell()
-                }
-                .min(dvd_title.cells.len());
+                let feature_start = dvd_title.feature_start_cell().min(dvd_title.cells.len());
                 let dropped_secs: f64 = dvd_title.cells[..feature_start]
                     .iter()
                     .map(|c| c.duration_secs)
@@ -366,7 +351,7 @@ impl Disc {
                 let codec_data: Option<std::sync::Arc<[u8]>> = dvd_title
                     .palette
                     .as_ref()
-                    .map(|pal| crate::mux::codec::dvdsub::format_palette(pal, vid_w, vid_h).into());
+                    .map(|pal| titles::dvd_streams::format_palette(pal, vid_w, vid_h).into());
 
                 // Logical stream i routes to the physical id this PGC's SPST_CTL names (not
                 // 0x20+i: anamorphic discs interleave wide/letterbox/pan-scan variants).
@@ -469,24 +454,22 @@ impl Disc {
                     },
                     _ => Reach::Unknown,
                 });
+                let mut selection_evidence = TitleSelectionEvidence::default();
+                selection_evidence.unlisted = unlisted;
+                // Random, shuffle, chained, multi-PGC, branching, button-jumping,
+                // cut and guessed titles do not play just these cells in this order.
+                if dvd_title.sequential
+                    && dvd_title.mapped
+                    && dvd_title.pgcs == 1
+                    && one_sequential_pgc
+                    && !buttons_jump
+                    && !cut
+                    && exact
+                {
+                    selection_evidence.segments = ContentSegment::from_cell_extents(&extents);
+                }
                 titles.push(DiscTitle {
-                    selection_evidence: TitleSelectionEvidence {
-                        // Random, shuffle, chained, multi-PGC, branching, button-jumping,
-                        // cut and guessed titles do not play just these cells in this order.
-                        segments: match dvd_title.sequential
-                            && dvd_title.mapped
-                            && dvd_title.pgcs == 1
-                            && one_sequential_pgc
-                            && !buttons_jump
-                            && !cut
-                            && exact
-                        {
-                            true => ContentSegment::from_cell_extents(&extents),
-                            false => Vec::new(),
-                        },
-                        unlisted,
-                        ..Default::default()
-                    },
+                    selection_evidence,
                     playlist: format!("VTS_{:02}_{}.VOB", ts.vts_number, title_number),
                     playlist_id: title_number,
                     // The dropped head is angle pieces, which the title time already leaves out.

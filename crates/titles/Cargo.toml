@@ -1,0 +1,21 @@
+[package]
+name = "freemkv-titles"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Read the titles, streams and chapters of DVD, Blu-ray and UHD discs and images"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "titles"
+
+[features]
+# `titles::test_util` and the makers of IFO tables: parts for tests, never in a release.
+test-util = ["udf/test-util"]
+
+[dependencies]
+serde = "1"
+tracing = "0.1"
+udf = { workspace = true }

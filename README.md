@@ -151,6 +151,7 @@ re-exports what it used to offer itself:
 |---|---|
 | [`aacs`](crates/aacs) | Parse AACS files, derive keys and decrypt Blu-ray, UHD and HD DVD content in memory |
 | [`css`](crates/css) | Recognise, crack and descramble CSS sectors in memory |
+| [`titles`](crates/titles) | Model of a disc's titles, and the parsers of what describes them: IFO, MPLS, CLPI, navigation |
 | [`udf`](crates/udf) | Read the UDF file system of a disc or an image: the tree, files, and where they lie |
 
 Build API documentation with `cargo doc --workspace --no-deps --open`. The public

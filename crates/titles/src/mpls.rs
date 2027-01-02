@@ -17,12 +17,13 @@ const MAX_STN_ENTRIES: usize = 262_144;
 // Entries above it are dropped, which bounds the streams of one playlist.
 const MAX_STREAM_PID: u16 = 0x1FFE;
 
+// MPLS and CLPI timestamps tick at 45 kHz.
+pub const MPLS_TICKS_PER_SEC: f64 = 45000.0;
+
 /// Parsed MPLS playlist.
 #[derive(Debug)]
-pub(crate) struct Playlist {
-    /// MPLS version (e.g. "0200" or "0300"). Parsed for completeness;
-    /// no production reader yet.
-    #[allow(dead_code)]
+pub struct Playlist {
+    /// MPLS version (e.g. "0200" or "0300").
     pub version: String,
     /// Play items in playback order
     pub play_items: Vec<PlayItem>,
@@ -48,7 +49,7 @@ pub(crate) struct Playlist {
 
 /// A playlist mark entry from the PlayListMark section.
 #[derive(Debug, Clone)]
-pub(crate) struct PlaylistMark {
+pub struct PlaylistMark {
     /// PlayListMark mark_type (BD-ROM PlayListMark spec):
     ///   0 = reserved, 1 = entry mark (chapter), 2 = link point.
     /// Chapter filters should test `== 1`, not `<= 1`.
@@ -65,23 +66,21 @@ impl PlaylistMark {
     // Only mark_type == 1 is a chapter (0 = reserved, 2 = link point).
     // Route all chapter filters through here; a hand-rolled `<= 1` copy
     // once drifted and silently counted reserved marks as chapters.
-    pub(crate) fn is_chapter_mark(&self) -> bool {
+    pub fn is_chapter_mark(&self) -> bool {
         self.mark_type == 1
     }
 }
 
 /// A play item — one clip reference with in/out times.
 #[derive(Debug)]
-pub(crate) struct PlayItem {
+pub struct PlayItem {
     /// Clip filename without extension (e.g. "00001")
     pub clip_id: String,
     /// In-time in 45kHz ticks
     pub in_time: u32,
     /// Out-time in 45kHz ticks
     pub out_time: u32,
-    /// Connection condition (1=non-seamless, 5/6=seamless). Parsed for
-    /// completeness; no production reader yet.
-    #[allow(dead_code)]
+    /// Connection condition (1=non-seamless, 5/6=seamless).
     pub connection_condition: u8,
 }
 
@@ -134,15 +133,13 @@ impl Defects {
 
     fn warn(&self, what: &str) {
         if self.count > 0 {
-            tracing::warn!(target: "freemkv::mpls", items = self.count, first = self.first, "{what}");
+            tracing::warn!(target: "titles", items = self.count, first = self.first, "{what}");
         }
     }
 }
 
-/// Parse an MPLS file from raw bytes.
-///
-/// `data` is the raw contents of a `BDMV/PLAYLIST/*.mpls` file. Returns
-/// [`Error::MplsParse`] on a malformed header, or when truncation leaves no play item. The
+/// Parses a `BDMV/PLAYLIST/*.mpls` file. Returns
+/// [`Error::Mpls`] on a malformed header, or when truncation leaves no play item. The
 /// items before the damage are kept, and the STN tables up to `MAX_STN_ENTRIES` stream
 /// entries; either cut is warned about and sets `truncated`.
 ///
@@ -151,7 +148,7 @@ impl Defects {
 /// PlayItems list. The PID alone is the key, and one primary video is kept.
 pub fn parse(data: &[u8]) -> Result<Playlist> {
     if data.len() < 40 || !data.starts_with(b"MPLS") {
-        return Err(Error::MplsParse);
+        return Err(Error::Mpls);
     }
 
     let version = String::from_utf8_lossy(&data[4..8]).to_string();
@@ -160,7 +157,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
 
     // PlayList: length(4), reserved(2), number of PlayItems(2), number of SubPaths(2).
     let pl = data.get(playlist_start..).filter(|pl| pl.len() >= 10);
-    let pl = pl.ok_or(Error::MplsParse)?;
+    let pl = pl.ok_or(Error::Mpls)?;
     let num_play_items = be16(pl, 6) as usize;
 
     // AppInfoPlayList sits at byte 40: length(4), reserved(1), playback type(1).
@@ -249,7 +246,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             impossible_pids += listed - parsed.len();
             if stn_entries > MAX_STN_ENTRIES {
                 tracing::warn!(
-                    target: "freemkv::mpls",
+                    target: "titles",
                     item_idx,
                     cap = MAX_STN_ENTRIES,
                     "too many stream entries; the tables of this and the later items are dropped"
@@ -275,7 +272,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     inverted.warn("play items end before they start; they count as no time");
     if unreadable.count > 0 {
         tracing::warn!(
-            target: "freemkv::mpls",
+            target: "titles",
             items = unreadable.count,
             first = unreadable.first,
             kind = unreadable_kind,
@@ -284,14 +281,14 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     }
     if impossible_pids > 0 {
         tracing::warn!(
-            target: "freemkv::mpls",
+            target: "titles",
             dropped = impossible_pids,
             "stream entries naming a PID above 0x1FFE are dropped"
         );
     }
     if no_pid > 0 {
         tracing::warn!(
-            target: "freemkv::mpls",
+            target: "titles",
             entries = no_pid,
             "stream entries that name no PID (unknown type, too short, or PID 0) are not used"
         );
@@ -300,7 +297,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     let listed = streams.iter().filter(|e| subclip.contains(&e.pid)).count();
     if listed > 0 {
         tracing::warn!(
-            target: "freemkv::mpls",
+            target: "titles",
             streams = listed,
             "streams of a sub-path clip are listed, but that clip is not read: such a track may stay empty"
         );
@@ -308,10 +305,10 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
 
     if truncated {
         if play_items.is_empty() {
-            return Err(Error::MplsParse);
+            return Err(Error::Mpls);
         }
         tracing::warn!(
-            target: "freemkv::mpls",
+            target: "titles",
             kept = play_items.len(),
             declared = num_play_items,
             "truncated playlist: keeping the play items parsed so far"
@@ -328,7 +325,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         for i in 0..usize::from(num_marks) {
             let Some(m) = entries.get(i * 14..(i + 1) * 14) else {
                 tracing::warn!(
-                    target: "freemkv::mpls",
+                    target: "titles",
                     kept = marks.len(),
                     declared = num_marks,
                     "chapter mark table is cut short; the later marks are dropped"
@@ -353,7 +350,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         }
     } else if mark_start > 0 {
         tracing::warn!(
-            target: "freemkv::mpls",
+            target: "titles",
             mark_start,
             "chapter mark table lies outside the playlist file; it has no chapters"
         );
@@ -544,17 +541,17 @@ const STREAM_ENTRY_SUBPATH_DV_EL: u8 = 0x04; // SubPath Dolby Vision enhancement
 /// STN-table stream categories — the `stream_type` tag carried on each
 /// [`StreamEntry`]. `parse` re-tags secondary audio/video and the DV
 /// enhancement layer with the SECONDARY_*/DV_EL codes and sets `secondary`.
-pub(crate) const STREAM_CATEGORY_VIDEO: u8 = 1;
-pub(crate) const STREAM_CATEGORY_AUDIO: u8 = 2;
-pub(crate) const STREAM_CATEGORY_PG_SUBTITLE: u8 = 3;
+pub const STREAM_CATEGORY_VIDEO: u8 = 1;
+pub const STREAM_CATEGORY_AUDIO: u8 = 2;
+pub const STREAM_CATEGORY_PG_SUBTITLE: u8 = 3;
 const STREAM_CATEGORY_IG: u8 = 4;
-pub(crate) const STREAM_CATEGORY_SECONDARY_AUDIO: u8 = 5;
-pub(crate) const STREAM_CATEGORY_SECONDARY_VIDEO: u8 = 6;
-pub(crate) const STREAM_CATEGORY_DV_EL: u8 = 7;
+pub const STREAM_CATEGORY_SECONDARY_AUDIO: u8 = 5;
+pub const STREAM_CATEGORY_SECONDARY_VIDEO: u8 = 6;
+pub const STREAM_CATEGORY_DV_EL: u8 = 7;
 
 // Parse one stream entry from the STN table: the entry and the next position, or `None`.
 fn parse_stream_entry(item: &[u8], pos: usize, stream_type: u8) -> Option<(StreamEntry, usize)> {
-    use crate::consts::coding_type as c;
+    use crate::coding_type as c;
     // Stream entry: length(1) + data
     let se_end = pos + 1 + usize::from(*item.get(pos)?);
     let se = item.get(pos..se_end)?;

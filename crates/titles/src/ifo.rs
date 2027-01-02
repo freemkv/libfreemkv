@@ -8,12 +8,11 @@
 //! to build DiscTitle structs (parallel to MPLS for Blu-ray).
 
 use crate::bytes::{be16, be16_at, be32, be32_at};
-use crate::disc::{Codec, Resolution};
 use crate::dvdnav::vmcmd as vm;
 use crate::error::{Error, Result};
-use crate::keys::evidence::fatal_read_of;
-use crate::sector::SectorSource;
-use crate::udf::UdfFs;
+use crate::{Codec, Resolution};
+use udf::SectorRead;
+use udf::UdfFs;
 
 // ── Public types ────────────────────────────────────────────────────────────
 
@@ -34,14 +33,17 @@ pub struct DvdInfo {
     /// title set or an unparseable PGC.
     pub complete: bool,
     /// VIDEO_TS.BUP's bytes when its title table replaced the IFO's.
-    pub(crate) bup_vmg: Option<Vec<u8>>,
+    #[doc(hidden)]
+    pub bup_vmg: Option<Vec<u8>>,
 }
 
 /// TT_SRPT title playback type bit 6, libdvdread ifo_types.h `playback_type_t`
 /// `multi_or_random_pgc_title` ("0: one sequential pgc title"), read MSB first.
-pub(crate) const TT_MULTI_OR_RANDOM_PGC: u8 = 0x40;
+#[doc(hidden)]
+pub const TT_MULTI_OR_RANDOM_PGC: u8 = 0x40;
 /// Bit 3, `jlc_exists_in_button_cmd`: the title's highlight buttons jump, link or call.
-pub(crate) const TT_BUTTON_JUMPS: u8 = 0x08;
+#[doc(hidden)]
+pub const TT_BUTTON_JUMPS: u8 = 0x08;
 
 /// One title set (VTS_XX_0.IFO).
 #[derive(Debug)]
@@ -212,7 +214,8 @@ impl DvdTitle {
         !self.truncated && !self.cells.is_empty() && !self.has_inverted_cell()
     }
 
-    pub(crate) fn has_inverted_cell(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_inverted_cell(&self) -> bool {
         self.cells.iter().any(|c| c.last_sector < c.first_sector)
     }
 }
@@ -261,7 +264,8 @@ pub struct DvdAudioAttr {
 /// The on-wire VobSub sub-stream id (0x20..=0x3F) of one PGC_SPST_CTL entry, or `None` when
 /// the stream is absent from the PGC. 16:9 takes the wide id (the rip keeps the anamorphic
 /// frame); 4:3 takes the 4:3 id. Letterbox/pan-scan variants are display-side downscales.
-pub(crate) fn subpicture_stream_id(ctl: u32, aspect: DvdAspect) -> Option<u8> {
+#[doc(hidden)]
+pub fn subpicture_stream_id(ctl: u32, aspect: DvdAspect) -> Option<u8> {
     // libdvdnav vm_get_subp_stream: "if((vm->state).pgc->subp_control[subpN] & (1u<<31))";
     // mpucoder PGC_SPST_CTL byte 0: "1 = stream available".
     if ctl & 0x8000_0000 == 0 {
@@ -279,7 +283,8 @@ pub(crate) fn subpicture_stream_id(ctl: u32, aspect: DvdAspect) -> Option<u8> {
 /// of one PGC. 4:3 uses the 4:3 field; 16:9 uses the `wide` field (0 is a valid id), falling
 /// back to letterbox/pan-scan/4:3 only for distinct entries that collide on wide 0, without
 /// breaking duplicate-`ctl` dedup or stealing a later stream's declared `wide` id.
-pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Option<u8>> {
+#[doc(hidden)]
+pub fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Option<u8>> {
     if aspect == DvdAspect::R4x3 {
         return ctls
             .iter()
@@ -361,37 +366,39 @@ pub struct DvdSubtitleAttr {
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
-pub(crate) const VMG_MAGIC: &[u8; 12] = b"DVDVIDEO-VMG";
+#[doc(hidden)]
+pub const VMG_MAGIC: &[u8; 12] = b"DVDVIDEO-VMG";
 // TT_SRPT's sector, relative to VIDEO_TS.IFO (u32, VMGI_MAT).
 pub(crate) const VMG_TT_SRPT_PTR: usize = 0xC4;
 // The shortest VMGI the parsers read: to the end of the TT_SRPT pointer.
 pub(crate) const VMG_MIN_LEN: usize = VMG_TT_SRPT_PTR + 4;
 // VMG_CATEGORY is the u32 at 0x22 (libdvdread vmgi_mat_t); its second byte is the region mask.
 const VMG_REGION_MASK_OFFSET: usize = 0x23;
-pub(crate) const VTS_MAGIC: &[u8; 12] = b"DVDVIDEO-VTS";
-use crate::consts::SECTOR_BYTES;
+#[doc(hidden)]
+pub const VTS_MAGIC: &[u8; 12] = b"DVDVIDEO-VTS";
+use udf::SECTOR_BYTES;
 
 // ── Helper: safe binary reads ───────────────────────────────────────────────
 
 /// Read a big-endian u16 from `data` at `offset`, with bounds check.
 fn be_u16(data: &[u8], offset: usize) -> Result<u16> {
-    be16_at(data, offset).ok_or(Error::IfoParse)
+    be16_at(data, offset).ok_or(Error::Ifo)
 }
 
 /// Read a big-endian u32 from `data` at `offset`, with bounds check.
 fn be_u32(data: &[u8], offset: usize) -> Result<u32> {
-    be32_at(data, offset).ok_or(Error::IfoParse)
+    be32_at(data, offset).ok_or(Error::Ifo)
 }
 
 /// Read a single byte with bounds check.
 fn byte_at(data: &[u8], offset: usize) -> Result<u8> {
-    data.get(offset).copied().ok_or(Error::IfoParse)
+    data.get(offset).copied().ok_or(Error::Ifo)
 }
 
 // Where the table is that the u32 at `ptr` names by its sector, counted from the start of the IFO.
 fn table_offset(ifo: &[u8], ptr: usize) -> Result<usize> {
     let sector = be_u32(ifo, ptr)? as usize;
-    sector.checked_mul(SECTOR_BYTES).ok_or(Error::IfoParse)
+    sector.checked_mul(SECTOR_BYTES).ok_or(Error::Ifo)
 }
 
 // An attribute block's code-extension byte (offset 5 in both the 8-byte audio and 6-byte
@@ -405,7 +412,7 @@ fn sub_slice(data: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
     offset
         .checked_add(len)
         .and_then(|end| data.get(offset..end))
-        .ok_or(Error::IfoParse)
+        .ok_or(Error::Ifo)
 }
 
 // ── BCD time parsing ────────────────────────────────────────────────────────
@@ -517,16 +524,17 @@ fn bcd_byte(b: u8) -> u32 {
 /// Read-and-parse convenience over [`parse_vmg_with`] (reads VIDEO_TS.IFO
 /// itself). Retained for the diagnostic image tests; production callers reuse
 /// already-read bytes via `parse_vmg_with`.
-#[cfg(test)]
-pub fn parse_vmg(reader: &mut dyn SectorSource, udf: &UdfFs) -> Result<DvdInfo> {
+#[cfg(any(test, feature = "test-util"))]
+pub fn parse_vmg(reader: &mut dyn SectorRead, udf: &UdfFs) -> Result<DvdInfo> {
     parse_vmg_with(reader, udf, None)
 }
 
 // Parses VIDEO_TS.IFO + all VTS_XX_0.IFO into a DvdInfo. `vmg_bytes`, if
 // `Some`, reuses already-read VIDEO_TS.IFO bytes instead of re-reading the
 // file; the parse is byte-for-byte identical either way.
-pub(crate) fn parse_vmg_with(
-    reader: &mut dyn SectorSource,
+#[doc(hidden)]
+pub fn parse_vmg_with(
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     vmg_bytes: Option<&[u8]>,
 ) -> Result<DvdInfo> {
@@ -541,7 +549,7 @@ pub(crate) fn parse_vmg_with(
 
     // Minimum size: need at least through the TT_SRPT pointer at offset 0xC4
     if vmg_data.len() < VMG_MIN_LEN || !vmg_data.starts_with(VMG_MAGIC) {
-        return Err(Error::IfoParse);
+        return Err(Error::Ifo);
     }
 
     // The TT_SRPT pointer is at 0xC4 per the DVD-Video VMGI spec.
@@ -550,7 +558,7 @@ pub(crate) fn parse_vmg_with(
 
     // The whole file was read, so a TT_SRPT past its end does not exist.
     if tt_srpt_offset + TT_SRPT_HEADER_LEN > vmg_data.len() {
-        return Err(Error::IfoParse);
+        return Err(Error::Ifo);
     }
 
     let mut table = parse_tt_srpt(vmg_data, tt_srpt_offset)?;
@@ -559,12 +567,12 @@ pub(crate) fn parse_vmg_with(
     if !table.complete && !table.playback.is_empty() {
         match fuller_bup_table(reader, udf, &table)? {
             Some((whole, data, at)) => {
-                tracing::warn!(target: "freemkv::scan", "VIDEO_TS.IFO's title table is damaged; using its BUP's");
+                tracing::warn!(target: "titles", "VIDEO_TS.IFO's title table is damaged; using its BUP's");
                 table = whole;
                 bup = Some((data, at));
             }
             None => {
-                tracing::warn!(target: "freemkv::scan", "the title table in use is damaged and VIDEO_TS.BUP gives no better one")
+                tracing::warn!(target: "titles", "the title table in use is damaged and VIDEO_TS.BUP gives no better one")
             }
         }
     }
@@ -581,14 +589,14 @@ pub(crate) fn parse_vmg_with(
         match parse_vts(reader, udf, vts_number, titles_info) {
             Ok(ts) => {
                 if ts.titles.iter().any(DvdTitle::has_inverted_cell) {
-                    tracing::warn!(target: "freemkv::scan", vts = vts_number, "a cell ends before it starts in the copy of the title set in use; its content is missing from the title");
+                    tracing::warn!(target: "titles", vts = vts_number, "a cell ends before it starts in the copy of the title set in use; its content is missing from the title");
                 }
                 complete &= ts.titles.len() >= titles_info.len();
                 title_sets.push(ts)
             }
             // A Stop or a dead bus is no placeholder title set: omitting it here would
             // silently truncate the scan.
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
+            Err(e) if e.ends(reader) => return Err(e),
             Err(e) => {
                 // Some discs carry placeholder TT_SRPT entries for title sets that
                 // aren't really there, so one failure isn't fatal — but it must not
@@ -596,7 +604,7 @@ pub(crate) fn parse_vmg_with(
                 skipped += 1;
                 complete = false;
                 tracing::warn!(
-                    target: "freemkv::scan",
+                    target: "titles",
                     vts = vts_number,
                     titles = titles_info.len(),
                     error = %e,
@@ -609,7 +617,7 @@ pub(crate) fn parse_vmg_with(
 
     if skipped > 0 {
         tracing::warn!(
-            target: "freemkv::scan",
+            target: "titles",
             skipped,
             kept = title_sets.len(),
             declared = title_set_map.len(),
@@ -659,7 +667,7 @@ pub(crate) struct TtSrpt {
 
 // The titles of `table` whose title set has an IFO or a BUP on the disc.
 fn present_titles(udf: &UdfFs, table: &TtSrpt) -> usize {
-    let files = crate::udf::FileIndex::of(udf.find_dir("/VIDEO_TS"));
+    let files = udf::FileIndex::of(udf.find_dir("/VIDEO_TS"));
     let present = |vts: u8| {
         ["IFO", "BUP"]
             .iter()
@@ -675,7 +683,7 @@ fn present_titles(udf: &UdfFs, table: &TtSrpt) -> usize {
 // titles the disc has than `ifo`, or as many and is whole. `Err` for a Stop or a dead bus: what
 // the copy holds is then unknown.
 fn fuller_bup_table(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     ifo: &TtSrpt,
 ) -> Result<Option<(TtSrpt, Vec<u8>, usize)>> {
@@ -684,9 +692,9 @@ fn fuller_bup_table(
         .map_err(Error::from)
     {
         Ok(data) => data,
-        Err(e) if fatal_read_of(reader, &e) => return Err(e),
+        Err(e) if e.ends(reader) => return Err(e),
         Err(e) => {
-            tracing::warn!(target: "freemkv::scan", code = e.code(), "VIDEO_TS.BUP cannot be read");
+            tracing::warn!(target: "titles", error = %e, "VIDEO_TS.BUP cannot be read");
             return Ok(None);
         }
     };
@@ -709,7 +717,7 @@ pub(crate) fn parse_tt_srpt(vmg_data: &[u8], tt_srpt_offset: usize) -> Result<Tt
     let declared = be_u16(vmg_data, tt_srpt_offset)? as usize;
     if declared > MAX_TT_SRPT_TITLES {
         tracing::warn!(
-            target: "freemkv::scan",
+            target: "titles",
             declared,
             cap = MAX_TT_SRPT_TITLES,
             "TT_SRPT title count exceeds the DVD-Video maximum, clamping"
@@ -749,7 +757,7 @@ pub(crate) fn parse_tt_srpt(vmg_data: &[u8], tt_srpt_offset: usize) -> Result<Tt
     }
     if dropped > 0 {
         tracing::warn!(
-            target: "freemkv::scan",
+            target: "titles",
             dropped,
             declared = num_titles,
             "TT_SRPT entries that name no title, or lie past the IFO, are dropped"
@@ -808,7 +816,7 @@ fn parse_txtdt_chapter_names(
         };
         if names.len() != usize::from(chapters) {
             tracing::debug!(
-                target: "freemkv::scan",
+                target: "titles",
                 title = i + 1,
                 chapters,
                 names = names.len(),
@@ -887,8 +895,8 @@ fn txtdt_name(data: &[u8], at: usize, charset: u8) -> Option<String> {
 }
 
 // Builds a one-language TXTDT_MG of `(kind, text)` items in the layout parsed above.
-#[cfg(test)]
-pub(crate) fn build_txtdt_mg(charset: u8, items: &[(u8, &[u8])]) -> Vec<u8> {
+#[cfg(any(test, feature = "test-util"))]
+pub fn build_txtdt_mg(charset: u8, items: &[(u8, &[u8])]) -> Vec<u8> {
     let lu = TXTDT_MG_HDR + 8;
     let base = lu + TXTDT_LU_ITEMS;
     let mut d = vec![0u8; base + 4 + items.len() * 8];
@@ -911,8 +919,8 @@ pub(crate) fn build_txtdt_mg(charset: u8, items: &[(u8, &[u8])]) -> Vec<u8> {
 }
 
 // Appends `txtdt` to a VMG at the next sector boundary and points 0xD4 at it.
-#[cfg(test)]
-pub(crate) fn with_txtdt(mut vmg: Vec<u8>, txtdt: &[u8]) -> Vec<u8> {
+#[cfg(any(test, feature = "test-util"))]
+pub fn with_txtdt(mut vmg: Vec<u8>, txtdt: &[u8]) -> Vec<u8> {
     let sector = vmg.len().div_ceil(SECTOR_BYTES);
     vmg.resize(sector * SECTOR_BYTES, 0);
     vmg[TXTDT_MG_PTR..TXTDT_MG_PTR + 4].copy_from_slice(&(sector as u32).to_be_bytes());
@@ -929,7 +937,7 @@ pub(crate) fn with_txtdt(mut vmg: Vec<u8>, txtdt: &[u8]) -> Vec<u8> {
 ///
 /// `titles_info` is a list of (chapter_count, vts_title_number) from TT_SRPT.
 fn parse_vts(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     vts_number: u8,
     titles_info: &[(u16, u8)],
@@ -952,47 +960,47 @@ fn parse_vts(
     match parse_vts_file(reader, udf, &path, &path, vts_number, titles_info) {
         Ok(ts) if rank(&ts) >= want => return Ok(ts),
         Ok(ts) => partial = Some(ts),
-        Err(e) if fatal_read_of(reader, &e) => return Err(e),
+        Err(e) if e.ends(reader) => return Err(e),
         Err(e) => err = Some(e),
     }
     let bup = format!("/VIDEO_TS/VTS_{vts_number:02}_0.BUP");
     let used = match parse_vts_file(reader, udf, &bup, &path, vts_number, titles_info) {
         Ok(ts) if partial.as_ref().is_none_or(|p| rank(&ts) > rank(p)) => {
             tracing::warn!(
-                target: "freemkv::scan",
+                target: "titles",
                 vts = vts_number,
-                code = err.as_ref().map(|e: &Error| e.code()),
+                error = err.as_ref().map(tracing::field::display),
                 "VTS IFO bad; using BUP"
             );
             ts
         }
-        Err(e) if fatal_read_of(reader, &e) => return Err(e),
+        Err(e) if e.ends(reader) => return Err(e),
         other => {
             // The same fault in both is said once, by the caller.
             if let Err(e) = &other
-                && err.as_ref().is_none_or(|i| i.code() != e.code())
+                && err.as_ref().is_none_or(|i| !i.is_like(e))
             {
                 tracing::warn!(
-                    target: "freemkv::scan",
+                    target: "titles",
                     vts = vts_number,
-                    code = e.code(),
+                    error = %e,
                     "VTS IFO incomplete or damaged, and its BUP cannot be used"
                 );
             }
             match (partial, err) {
                 (Some(ts), _) => ts,
                 (None, Some(e)) => return Err(e),
-                (None, None) => return Err(Error::IfoParse),
+                (None, None) => return Err(Error::Ifo),
             }
         }
     };
     if rank(&used).1 < used.titles.len() {
-        tracing::warn!(target: "freemkv::scan", vts = vts_number, "the part table in use does not place every title; the rest are matched to PGCs by position");
+        tracing::warn!(target: "titles", vts = vts_number, "the part table in use does not place every title; the rest are matched to PGCs by position");
     } else if used.titles.iter().any(|t| t.pgcs == 0) {
-        tracing::warn!(target: "freemkv::scan", vts = vts_number, "a title's part list in use is unreadable; it may start early or miss later parts");
+        tracing::warn!(target: "titles", vts = vts_number, "a title's part list in use is unreadable; it may start early or miss later parts");
     }
     if used.titles.iter().any(|t| t.cells.is_empty()) {
-        tracing::debug!(target: "freemkv::scan", vts = vts_number, "a title has no cells in the copy of the VTS IFO in use");
+        tracing::debug!(target: "titles", vts = vts_number, "a title has no cells in the copy of the VTS IFO in use");
     }
     Ok(used)
 }
@@ -1000,7 +1008,7 @@ fn parse_vts(
 // Parses the IFO bytes at `src` (IFO or BUP). Cell sectors are relative to the IFO's LBA, so
 // `ifo_path` anchors the title VOBS even when the bytes come from the BUP.
 fn parse_vts_file(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     udf: &UdfFs,
     src: &str,
     ifo_path: &str,
@@ -1012,7 +1020,7 @@ fn parse_vts_file(
 
     // Need at least 0x204 bytes for header fields
     if vts_data.len() < 0x204 || !vts_data.starts_with(VTS_MAGIC) {
-        return Err(Error::IfoParse);
+        return Err(Error::Ifo);
     }
 
     // VTSI_MAT (VTS_xx_0.IFO header) field offsets — fixed by the DVD-Video
@@ -1028,10 +1036,10 @@ fn parse_vts_file(
     let vtstt_vobs = be_u32(&vts_data, VTSTT_VOBS_OFFSET)?;
     let vob_start_sector = match udf.file_start_lba(reader, path).map_err(Error::from) {
         Ok(ifo_lba) => ifo_lba.saturating_add(vtstt_vobs),
-        Err(e) if src == ifo_path || fatal_read_of(reader, &e) => return Err(e),
+        Err(e) if src == ifo_path || e.ends(reader) => return Err(e),
         // The IFO's place on the disc is lost with it: the title VOBS starts at its first VOB.
         Err(e) => {
-            tracing::warn!(target: "freemkv::scan", vts = vts_number, code = e.code(), "VTS IFO not located; using its first VOB's place");
+            tracing::warn!(target: "titles", vts = vts_number, error = %e, "VTS IFO not located; using its first VOB's place");
             udf.file_start_lba(reader, &format!("/VIDEO_TS/VTS_{vts_number:02}_1.VOB"))?
         }
     };
@@ -1078,16 +1086,20 @@ const V_ATR_VIDEO_FORMAT_SHIFT: u8 = 4;
 const V_ATR_ASPECT_SHIFT: u8 = 2;
 const V_ATR_FIELD_MASK: u8 = 0x03;
 // video_format field values (2/3 are reserved → parsed as NTSC).
-pub(crate) const VIDEO_FORMAT_NTSC: u8 = 0;
-pub(crate) const VIDEO_FORMAT_PAL: u8 = 1;
+#[doc(hidden)]
+pub const VIDEO_FORMAT_NTSC: u8 = 0;
+#[doc(hidden)]
+pub const VIDEO_FORMAT_PAL: u8 = 1;
 // display_aspect_ratio field values (1/2 are reserved → parsed as 4:3).
-pub(crate) const ASPECT_4X3: u8 = 0;
-pub(crate) const ASPECT_16X9: u8 = 3;
+#[doc(hidden)]
+pub const ASPECT_4X3: u8 = 0;
+#[doc(hidden)]
+pub const ASPECT_16X9: u8 = 3;
 
 // Composes a VTS_V_ATR byte 0 from its video_format/display_aspect fields,
 // mirroring parse_video_attr's layout. Test-only, for self-documenting fixtures.
-#[cfg(test)]
-pub(crate) fn v_atr_byte(video_format: u8, display_aspect: u8) -> u8 {
+#[cfg(any(test, feature = "test-util"))]
+pub fn v_atr_byte(video_format: u8, display_aspect: u8) -> u8 {
     // mpeg_version = 1: an MPEG-2 stream's.
     0x40 | (video_format << V_ATR_VIDEO_FORMAT_SHIFT) | (display_aspect << V_ATR_ASPECT_SHIFT)
 }
@@ -1125,7 +1137,7 @@ fn parse_video_attr(data: &[u8]) -> Result<DvdVideoAttr> {
     // Sizes 1-3 are narrower or half height, and `Resolution` has no name for them.
     let picture_size = (b1 >> 2) & V_ATR_FIELD_MASK;
     if picture_size != 0 {
-        tracing::warn!(target: "freemkv::scan", picture_size, "DVD video is not full size; it is listed as full size");
+        tracing::warn!(target: "titles", picture_size, "DVD video is not full size; it is listed as full size");
     }
 
     Ok(DvdVideoAttr {
@@ -1136,9 +1148,10 @@ fn parse_video_attr(data: &[u8]) -> Result<DvdVideoAttr> {
     })
 }
 
-// Parses one audio stream attribute block (8 bytes at `offset`). pub(crate) so src/mux/mkv.rs's
-// cross-module tests can call the real parser directly.
-pub(crate) fn parse_audio_attr(data: &[u8], offset: usize) -> Result<DvdAudioAttr> {
+// Parses one audio stream attribute block (8 bytes at `offset`). libfreemkv's MKV
+// tests call it too.
+#[doc(hidden)]
+pub fn parse_audio_attr(data: &[u8], offset: usize) -> Result<DvdAudioAttr> {
     let b0 = byte_at(data, offset)?;
     let b1 = byte_at(data, offset + 1)?;
 
@@ -1189,17 +1202,19 @@ pub(crate) fn audio_sub_stream_id(codec: Codec, n: u8) -> Option<u8> {
 
 /// The routing PID of physical audio stream `n` (0..=7), shared with the demuxer's
 /// `dvd_pid()`: `0xBD00 | sub-id` on `private_stream_1`, or MPEG audio's own PES id `0xC0|n`.
-pub(crate) fn audio_pid(codec: Codec, n: u8) -> Option<u16> {
+#[doc(hidden)]
+pub fn audio_pid(codec: Codec, n: u8) -> Option<u16> {
     match codec {
         // mpucoder PES: "0xC0 - 0xDF MPEG-1 or MPEG-2 audio stream number x xxxx".
-        Codec::Mp2 => crate::mux::ps::dvd_mpeg_audio_pid(0xC0 | n),
-        _ => audio_sub_stream_id(codec, n).and_then(crate::mux::ps::dvd_audio_pid),
+        Codec::Mp2 => crate::dvd_streams::dvd_mpeg_audio_pid(0xC0 | n),
+        _ => audio_sub_stream_id(codec, n).and_then(crate::dvd_streams::dvd_audio_pid),
     }
 }
 
 /// The physical stream number (0..=7) of one PGC_AST_CTL entry, or `None` when the
 /// stream is absent from the PGC. Bits 14-11 are reserved (libdvdnav masks `& 0x07`).
-pub(crate) fn audio_stream_number(ctl: u16) -> Option<u8> {
+#[doc(hidden)]
+pub fn audio_stream_number(ctl: u16) -> Option<u8> {
     // libdvdnav vm_get_audio_stream: "if((vm->state).pgc->audio_control[audioN] & (1<<15))"
     // then "streamN = ((vm->state).pgc->audio_control[audioN] >> 8) & 0x07;".
     (ctl & 0x8000 != 0).then_some(((ctl >> 8) & 0x07) as u8)
@@ -1227,7 +1242,7 @@ fn parse_raw_dvd_lang_bytes(lang_bytes: &[u8]) -> String {
 // Converts a DVD IFO audio/subtitle language code (ISO 639-1, or empty) to ISO 639-2 for
 // Matroska/MP4 language fields; unrecognized/empty -> "und".
 fn dvd_lang_to_iso639_2(raw: &str) -> String {
-    crate::labels::vocab::iso639_1_to_iso639_2(raw)
+    crate::text::iso639_1_to_iso639_2(raw)
         .unwrap_or("und")
         .to_string()
 }
@@ -1305,7 +1320,8 @@ const MAX_REACH_PGCS: usize = 256;
 const MAX_REACH_CELLS: usize = 4 * MAX_REACH_PGCS;
 
 // A cell's sector count, `first..=last` saturating: the one rule for extents and reach.
-pub(crate) fn cell_sectors(first: u32, last: u32) -> u32 {
+#[doc(hidden)]
+pub fn cell_sectors(first: u32, last: u32) -> u32 {
     last.saturating_sub(first).saturating_add(1)
 }
 
@@ -1396,7 +1412,7 @@ pub(crate) fn parse_pgcit(
         .checked_add(8)
         .is_none_or(|end| end > data.len())
     {
-        return Err(Error::IfoParse);
+        return Err(Error::Ifo);
     }
 
     let num_pgcs = be_u16(data, pgcit_offset)?;
@@ -1419,7 +1435,7 @@ pub(crate) fn parse_pgcit(
         if pgc_index >= num_pgcs as usize {
             skipped += 1;
             tracing::warn!(
-                target: "freemkv::scan",
+                target: "titles",
                 pgc_index,
                 num_pgcs,
                 "title points past the end of the PGC table; its title is omitted"
@@ -1437,7 +1453,7 @@ pub(crate) fn parse_pgcit(
         if entry_offset + 8 > data.len() {
             skipped += 1;
             tracing::warn!(
-                target: "freemkv::scan",
+                target: "titles",
                 pgc_index,
                 entry_offset,
                 len = data.len(),
@@ -1450,7 +1466,7 @@ pub(crate) fn parse_pgcit(
         let pgc_byte_offset = be_u32(data, entry_offset + 4)? as usize;
         let pgc_abs = pgcit_offset
             .checked_add(pgc_byte_offset)
-            .ok_or(Error::IfoParse)?;
+            .ok_or(Error::Ifo)?;
 
         match parse_title_pgc(data, pgc_abs, chapter_count, pgcs == 1) {
             Ok(mut title) => {
@@ -1476,7 +1492,7 @@ pub(crate) fn parse_pgcit(
                 // a disc quietly reporting fewer titles than it has is what this warns.
                 skipped += 1;
                 tracing::warn!(
-                    target: "freemkv::scan",
+                    target: "titles",
                     pgc = pgc_index + 1,
                     of = num_pgcs,
                     error = %e,
@@ -1489,7 +1505,7 @@ pub(crate) fn parse_pgcit(
 
     if skipped > 0 {
         tracing::warn!(
-            target: "freemkv::scan",
+            target: "titles",
             skipped,
             kept = titles.len(),
             declared = titles_info.len(),
@@ -1546,7 +1562,7 @@ fn apply_parts(data: &[u8], pgc: usize, title: &mut DvdTitle, parts: &[(u16, u16
         }
         first = start;
         tracing::info!(
-            target: "freemkv::scan",
+            target: "titles",
             pgcn = own,
             program = start,
             cells = cell,
@@ -1587,7 +1603,8 @@ fn program_first_cell(data: &[u8], pgc: usize, pgn: usize) -> Option<usize> {
 }
 
 /// Parse a single PGC (Program Chain) to extract duration and cells.
-pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result<DvdTitle> {
+#[doc(hidden)]
+pub fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result<DvdTitle> {
     parse_title_pgc(data, pgc_offset, chapters, false)
 }
 
@@ -1601,7 +1618,7 @@ fn parse_title_pgc(
     // A PGC needs 0xEA bytes: its last fixed field is the u16 cell playback offset at 0xE8. With
     // them, only what its table offsets point at can be missing.
     let pgc = data.get(pgc_offset..).filter(|p| p.len() >= 0xEA);
-    let pgc = pgc.ok_or(Error::IfoParse)?;
+    let pgc = pgc.ok_or(Error::Ifo)?;
 
     // PGC layout: 0x00-0x01 misc flags, 0x02 nr_of_programs,
     // 0x03 nr_of_cells, 0x04-0x07 playback_time (4 BCD bytes).
@@ -1630,7 +1647,7 @@ fn parse_title_pgc(
     let truncated = cells.len() < num_cells;
     if truncated {
         tracing::warn!(
-            target: "freemkv::scan",
+            target: "titles",
             declared = num_cells,
             kept = cells.len(),
             "PGC cell table runs past the IFO; its title keeps only the leading cells"
@@ -1645,7 +1662,7 @@ fn parse_title_pgc(
         cells_secs(&cells)
     } else if !bcd_time_valid(time_bytes) {
         tracing::warn!(
-            target: "freemkv::scan",
+            target: "titles",
             "a PGC's playback time holds an invalid digit; its cells' own times are used"
         );
         cells_secs(&cells).max(duration_secs)
@@ -1693,7 +1710,7 @@ fn parse_title_pgc(
 
     // Subtitle palette at PGC offset 0xA4: 16 colors × 4 bytes [padding, Y, Cr, Cb].
     // Chroma order is Cr (byte 2) BEFORE Cb (byte 3) per the DVD-Video PGC CLUT format;
-    // `mux::codec::dvdsub::ycbcr_to_rgb` must read it the same way.
+    // `dvd_streams::ycbcr_to_rgb` must read it the same way.
     let colors = pgc[0xA4..0xE4].as_chunks::<4>().0;
     // Only include palette if it's not all zeros (some DVDs have empty palettes)
     let palette = colors.iter().any(|c| c[1..] != [0; 3]);

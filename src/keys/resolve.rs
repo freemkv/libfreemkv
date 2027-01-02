@@ -671,7 +671,7 @@ fn probe_scope<'e>(
     let before = sampler.stats();
     // HD DVD: no piece is judged by its probes (`resolve_hddvd`), so one request's samples are
     // enough, from the largest pieces first.
-    let per_pack = ev.container.aacs_per_pack();
+    let per_pack = crate::aacs::content::per_pack(ev.container);
     let mut order: Vec<usize> = (0..ps.len()).collect();
     if per_pack {
         order.sort_by_key(|&i| (std::cmp::Reverse(ps[i].piece.rank), ps[i].id()));
@@ -1198,7 +1198,7 @@ fn unread_error(run: &Run, ps: &[Probed]) -> Option<Error> {
 // flag): content read in the clear asks no source, whatever key files the disc declares;
 // encrypted content is keyed by the format's rules, refused when no key is found.
 fn decide(run: &mut Run, sampler: &mut Sampler) -> Result<Inner> {
-    let per_pack = run.ev.container.aacs_per_pack();
+    let per_pack = crate::aacs::content::per_pack(run.ev.container);
     // BD/UHD, FMTS included: trusted as declared (segment units are never unit-key samples).
     if !per_pack {
         let trusted = match run.n_decl {

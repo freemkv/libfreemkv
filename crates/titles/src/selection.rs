@@ -30,7 +30,7 @@ pub enum EpisodeEvidence {
 /// compare content without knowing the format. Units and scales compare only within one disc.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContentSegment {
-    pub unit: super::ClipId,
+    pub unit: crate::ClipId,
     pub start: u64,
     pub end: u64,
 }
@@ -38,7 +38,7 @@ pub struct ContentSegment {
 impl ContentSegment {
     /// Playlist items in play order: the clip and its in/out ticks. Empty unless every
     /// clip has an id and a positive span.
-    pub fn from_clips(clips: &[super::Clip]) -> Vec<Self> {
+    pub fn from_clips(clips: &[crate::Clip]) -> Vec<Self> {
         clips
             .iter()
             .map(|clip| {
@@ -54,7 +54,7 @@ impl ContentSegment {
 
     /// Authored cell extents in play order, as sector ranges in the disc's single address
     /// space (one unit). Empty unless every extent has sectors.
-    pub fn from_cell_extents(extents: &[super::Extent]) -> Vec<Self> {
+    pub fn from_cell_extents(extents: &[crate::Extent]) -> Vec<Self> {
         extents
             .iter()
             .map(|extent| {
@@ -75,12 +75,12 @@ impl ContentSegment {
 /// It may gain fields: outside this crate, start from `Default` and set them.
 ///
 /// ```
-/// let mut evidence = libfreemkv::disc::TitleSelectionEvidence::default();
+/// let mut evidence = titles::TitleSelectionEvidence::default();
 /// evidence.segments.clear();
 /// ```
 ///
 /// ```compile_fail
-/// let evidence = libfreemkv::disc::TitleSelectionEvidence {
+/// let evidence = titles::TitleSelectionEvidence {
 ///     segments: Vec::new(),
 ///     episodes: Default::default(),
 /// };
@@ -98,25 +98,27 @@ pub struct TitleSelectionEvidence {
     pub unlisted: Vec<u16>,
     /// What a source container's own track table declares, by PID, for a remux to carry on.
     /// Empty for a disc.
-    pub(crate) declared: Vec<DeclaredTrack>,
+    #[doc(hidden)]
+    pub declared: Vec<DeclaredTrack>,
 }
 
 /// Facts of one container track that no public stream field holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct DeclaredTrack {
-    pub(crate) pid: u16,
+#[doc(hidden)]
+pub struct DeclaredTrack {
+    pub pid: u16,
     /// Whether the track is flagged as a default one.
-    pub(crate) default: bool,
+    pub default: bool,
     /// Coded size, when it is not the one the stream's `Resolution` stands for.
-    pub(crate) pixels: Option<(u32, u32)>,
+    pub pixels: Option<(u32, u32)>,
     /// Matroska FieldOrder of an interlaced video track.
-    pub(crate) field_order: Option<u8>,
+    pub field_order: Option<u8>,
     /// Sampling rate (Hz) of an audio track whose `SampleRate` is unknown.
-    pub(crate) sample_rate_hz: Option<u32>,
+    pub sample_rate_hz: Option<u32>,
     /// Channel count of an audio track whose `AudioChannels` is unknown.
-    pub(crate) channels: Option<u8>,
+    pub channels: Option<u8>,
     /// The reader lists the track but reads none of its samples.
-    pub(crate) unread: bool,
+    pub unread: bool,
 }
 
 #[cfg(test)]

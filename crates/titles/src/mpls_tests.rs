@@ -1701,7 +1701,7 @@ fn stn_entries_past_the_cap_are_dropped_and_mark_the_playlist_truncated() {
     assert!(pl.streams.iter().all(|s| s.pid == 0x1100));
     assert!(pl.truncated, "a cut stream list must not read as whole");
     let warned = |e: &&crate::testlog::CapturedEvent| {
-        e.target == "freemkv::mpls" && e.level == tracing::Level::WARN
+        e.target == "titles" && e.level == tracing::Level::WARN
     };
     assert_eq!(events.iter().filter(warned).count(), 1, "{events:?}");
 }
@@ -1734,7 +1734,7 @@ fn stn_entries_with_an_impossible_pid_are_dropped() {
     assert_eq!(pl.stream_items, [0, 0, 1]);
     let warned = events
         .iter()
-        .filter(|e| e.target == "freemkv::mpls" && e.level == tracing::Level::WARN);
+        .filter(|e| e.target == "titles" && e.level == tracing::Level::WARN);
     assert_eq!(warned.count(), 1, "{events:?}");
 
     // Every PID a u16 can name, spread over many items: only the 8190 usable ones are left.
@@ -1776,7 +1776,7 @@ fn an_audio_only_primary_item_takes_one_video() {
 fn mpls_warns(events: &[crate::testlog::CapturedEvent]) -> Vec<&crate::testlog::CapturedEvent> {
     events
         .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::mpls")
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "titles")
         .collect()
 }
 

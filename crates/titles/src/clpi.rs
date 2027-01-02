@@ -12,10 +12,9 @@ use crate::error::{Error, Result};
 
 /// Parsed CLPI clip info.
 #[derive(Debug)]
-pub(crate) struct ClipInfo {
-    /// Total source packets in the m2ts (each 192 bytes). The scan reads it through
-    /// [`packet_count`]; only the tests read it here.
-    #[cfg(test)]
+pub struct ClipInfo {
+    /// Total source packets in the m2ts (each 192 bytes). [`packet_count`] reads it
+    /// from a file's head.
     pub source_packet_count: u32,
     /// Per-stream metadata from the ProgramInfo section (BD spec).
     /// Cross-validates the MPLS STN view — see `labels/clpi_audit.rs`.
@@ -27,7 +26,7 @@ pub(crate) struct ClipInfo {
 /// table. Mirrors the same fields the MPLS STN table carries — see
 /// `mpls::StreamEntry` for the playlist-side equivalent.
 #[derive(Debug, Clone)]
-pub(crate) struct ClpiStream {
+pub struct ClpiStream {
     /// PID of the stream in the MPEG-TS (matches MPLS).
     pub pid: u16,
     /// BD stream coding type byte (0x80 LPCM, 0x83 TrueHD, 0x86 DTS-HD MA,
@@ -39,15 +38,15 @@ pub(crate) struct ClpiStream {
 
 /// Bytes of a CLPI the scan needs: the header through `source_packet_count` (56..60).
 /// The scan reads only this prefix, never the CPI/EP map behind it.
-pub(crate) const HEADER_BYTES: usize = 60;
+pub const HEADER_BYTES: usize = 60;
 
 /// `source_packet_count` from a CLPI head (at least [`HEADER_BYTES`] of the file, or all
 /// of it): the same value as [`parse`]'s field. It fails only on a bad magic or a head under 16
 /// bytes, never on ProgramInfo.
-pub(crate) fn packet_count(data: &[u8]) -> Result<u32> {
+pub fn packet_count(data: &[u8]) -> Result<u32> {
     // 16 bytes reach the section offsets; below that, nothing usable.
     if data.len() < 16 || &data[0..4] != b"HDMV" {
-        return Err(Error::ClpiParse);
+        return Err(Error::Clpi);
     }
     // ClipInfo section at offset 40
     // source_packet_count at offset 40 + 4(len) + 2(reserved) + 1(stream_type) + 1(app_type) + 4(reserved) + 4(ts_rate)
@@ -60,8 +59,6 @@ pub(crate) fn packet_count(data: &[u8]) -> Result<u32> {
 pub fn parse(data: &[u8]) -> Result<ClipInfo> {
     // Also the magic and length check the header offsets below rely on.
     let source_packet_count = packet_count(data)?;
-    #[cfg(not(test))]
-    let _ = source_packet_count;
 
     // Header offsets
     let prog_info_start = be32(data, 12) as usize;
@@ -72,11 +69,10 @@ pub fn parse(data: &[u8]) -> Result<ClipInfo> {
     } else {
         data.get(prog_info_start..)
             .and_then(parse_program_info)
-            .ok_or(Error::ClpiParse)?
+            .ok_or(Error::Clpi)?
     };
 
     Ok(ClipInfo {
-        #[cfg(test)]
         source_packet_count,
         streams,
     })
@@ -84,7 +80,7 @@ pub fn parse(data: &[u8]) -> Result<ClipInfo> {
 
 // Parse the ProgramInfo section: per-stream (pid, coding_type, language). `None` when it is cut.
 fn parse_program_info(data: &[u8]) -> Option<Vec<ClpiStream>> {
-    use crate::consts::coding_type as c;
+    use crate::coding_type as c;
     let mut out = Vec::new();
     // The 4-byte length is not checked: the slice runs to the end of the file. Byte 4 is
     // reserved, num_programs is at 5.

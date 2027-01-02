@@ -284,10 +284,10 @@ fn program_info_secondary_audio_fields() {
 }
 
 fn c_ac3_plus_secondary() -> u8 {
-    crate::consts::coding_type::AC3_PLUS_SECONDARY
+    crate::coding_type::AC3_PLUS_SECONDARY
 }
 fn c_dts_hd_secondary() -> u8 {
-    crate::consts::coding_type::DTS_HD_SECONDARY
+    crate::coding_type::DTS_HD_SECONDARY
 }
 
 // A 1-byte sci (coding_type only) is the accepted minimum: PID and
@@ -424,5 +424,5 @@ fn packet_count_from_the_header_matches_a_full_parse() {
 fn program_info_outside_the_file_errs() {
     let mut data = build_clpi(1000, None);
     data[12..16].copy_from_slice(&5000u32.to_be_bytes());
-    assert!(matches!(parse(&data), Err(Error::ClpiParse)));
+    assert!(matches!(parse(&data), Err(Error::Clpi)));
 }

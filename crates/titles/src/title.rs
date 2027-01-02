@@ -1,10 +1,28 @@
 //! A scanned title and the parts it is made of: clips, chapters and extents.
 
-#[cfg(doc)]
-use super::Disc;
-use super::{
-    AudioStream, ClipId, ContentFormat, Stream, SubtitleStream, TitleSelectionEvidence, VideoStream,
-};
+use crate::{AudioStream, ClipId, Stream, SubtitleStream, TitleSelectionEvidence, VideoStream};
+
+/// Content format — determines how sectors are interpreted downstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ContentFormat {
+    /// Blu-ray BD Transport Stream (192-byte packets)
+    BdTs,
+    /// MPEG-2 Program Stream: HD-DVD (`.evo`) and plain program-stream files. For AACS
+    /// content this selects the PS-aware encrypted-flag / structural checks.
+    MpegPs,
+    /// The program stream of a DVD-Video title (`.vob`), set only by the DVD scan: the same
+    /// container as [`Self::MpegPs`], plus what is DVD's alone (CSS, DVD navigation packs,
+    /// extents that are IFO cells). No other source gets the DVD-only stages.
+    DvdPs,
+}
+
+impl ContentFormat {
+    /// Whether the sectors hold an MPEG-2 program stream (DVD or not).
+    pub fn is_program_stream(self) -> bool {
+        matches!(self, Self::MpegPs | Self::DvdPs)
+    }
+}
 
 /// A title: a Blu-ray playlist, a DVD title, or an HD DVD playlist title or clip.
 #[derive(Debug, Clone)]
@@ -73,12 +91,14 @@ pub struct Chapter {
 /// Default chapter name for the 0-based chapter index `i`: the bare
 /// 1-based ordinal as a string. Keeps chapter labelling language-neutral
 /// (apps localize) and gives BD and DVD a single source of truth.
-pub(crate) fn chapter_name(i: usize) -> String {
+#[doc(hidden)]
+pub fn chapter_name(i: usize) -> String {
     (i + 1).to_string()
 }
 
 // Chapters at `times` (seconds; before the start is at it), named by their ordinal.
-pub(crate) fn numbered_chapters(times: impl Iterator<Item = f64>) -> Vec<Chapter> {
+#[doc(hidden)]
+pub fn numbered_chapters(times: impl Iterator<Item = f64>) -> Vec<Chapter> {
     let chapter = |(i, time_secs): (usize, f64)| Chapter {
         time_secs: time_secs.max(0.0),
         name: chapter_name(i),
@@ -158,8 +178,7 @@ impl DiscTitle {
     /// Whether this title carries at least one primary video stream. A title
     /// with no video can never mux a feature — a playlist-obfuscation "decoy"
     /// (long/large but streamless) is the canonical case — so main-feature
-    /// selection demotes it below every title that has video
-    /// (see [`Disc::main_feature_order`]).
+    /// selection demotes it below every title that has video.
     pub fn has_video(&self) -> bool {
         self.video_streams().next().is_some()
     }
@@ -169,8 +188,8 @@ impl DiscTitle {
     /// (at least 2 GB and 5 minutes). Deliberately MORE permissive than
     /// [`Self::has_video`] (only ever ADMITS a title the stricter gate would
     /// reject) so a bumper-led feature isn't wrongly disqualified, while a
-    /// clip-less pure-metadata decoy is still rejected. Used as the
-    /// `has-video` key by [`Disc::main_feature_order`].
+    /// clip-less pure-metadata decoy is still rejected. It is the `has-video` key of
+    /// main-feature selection.
     pub fn has_probable_video(&self) -> bool {
         self.has_video()
             || (!self.clips.is_empty()

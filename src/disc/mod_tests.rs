@@ -5937,9 +5937,10 @@ fn scan_prefetch_loads_only_the_clpi_header() {
 
 #[test]
 fn only_hd_dvd_program_streams_key_aacs_per_pack() {
-    assert!(ContentFormat::MpegPs.aacs_per_pack());
-    assert!(!ContentFormat::BdTs.aacs_per_pack());
-    assert!(!ContentFormat::DvdPs.aacs_per_pack());
+    use crate::aacs::content::per_pack;
+    assert!(per_pack(ContentFormat::MpegPs));
+    assert!(!per_pack(ContentFormat::BdTs));
+    assert!(!per_pack(ContentFormat::DvdPs));
 }
 
 // Reads `inner` only inside `scope`; zeroes elsewhere, as an image staged with it.

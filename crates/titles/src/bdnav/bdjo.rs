@@ -12,14 +12,13 @@
 //! accessible-playlists, and application-management-table sections in sequence.
 //!
 //! This is a DOCUMENTED BINARY FORMAT read as data, never executed. Every field
-//! is bounds-checked and any malformed input yields `None` — panic-free like
-//! [`crate::bdnav::index`]. Tier-2 falls back to scanning every jar when this
-//! returns `None`.
+//! is bounds-checked and any malformed input yields `None`; Tier-2 then
+//! falls back to scanning every jar.
 
 /// One application record from a BDJO Application Management Table — only the
 /// fields the menu-walk consumes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BdjoApp {
+pub struct BdjoApp {
     /// `application_control_code`: 1 = AUTOSTART, 2 = PRESENT.
     pub control_code: u8,
     /// `base_directory`: the primary jar ("00000" is `/BDMV/JAR/00000.jar`), optionally followed
@@ -75,7 +74,7 @@ const MAGIC: u32 = u32::from_be_bytes(*b"BDJO");
 
 /// Parse a `.bdjo` file's Application Management Table. Returns the list of
 /// application records (in file order), or `None` on any structural problem.
-pub(crate) fn parse(data: &[u8]) -> Option<Vec<BdjoApp>> {
+pub fn parse(data: &[u8]) -> Option<Vec<BdjoApp>> {
     let mut r = BitReader::new(data);
 
     // ── Header ──────────────────────────────────────────────────────────────
