@@ -4,15 +4,17 @@
 //! Tier 1: a manifest embedded in a jar. Tier 2: the string constants of the autostart Xlets
 //! that name a playlist of the disc; one counts only when it runs much longer than the next and
 //! has several audio streams. What a menu means by its constants is a guess, so any doubt (an
-//! unreadable file, a spent budget) gives no hint, and the caller ranks by chapters.
+//! unreadable file, a spent budget) gives no hint, which is logged, and the caller ranks by
+//! chapters.
 
 use super::class_reader::CpInfo;
 use super::{FeaturePlaylistHint, fox, jar, paramount};
-use crate::bdjo;
+use crate::mpls::{MPLS_TICKS_PER_SEC, PlaylistStreams, Playlists};
+use crate::{CodecKind, DiscTitle, bdjo};
 use std::collections::{HashMap, HashSet};
 use udf::{SectorRead, UdfFs};
 
-/// What the scan knows of a playlist it parsed.
+/// What is known of a playlist.
 pub(crate) struct PlaylistStat {
     pub id: u16,
     pub secs: u64,
@@ -20,6 +22,42 @@ pub(crate) struct PlaylistStat {
     pub cut: bool,
     /// Its primary audio streams.
     pub audio: usize,
+}
+
+impl PlaylistStat {
+    fn of(id: u16, playlist: &PlaylistStreams, cut: bool) -> Self {
+        // By the rule that gives a title its streams.
+        let audio = playlist
+            .streams
+            .iter()
+            .filter(|s| !s.secondary && crate::stream_kind(s) == Some(CodecKind::Audio));
+        PlaylistStat {
+            id,
+            secs: (playlist.ticks as f64 / MPLS_TICKS_PER_SEC) as u64,
+            cut,
+            audio: audio.count(),
+        }
+    }
+}
+
+/// What the scan knows of the playlists: the titles, and every playlist it kept, as one too short
+/// for a title.
+pub(crate) fn known_stats(
+    udf: &UdfFs,
+    titles: &[DiscTitle],
+    playlists: &Playlists,
+) -> Vec<PlaylistStat> {
+    let of_titles = titles.iter().map(|t| PlaylistStat {
+        id: t.playlist_id,
+        secs: t.duration_secs as u64,
+        cut: playlists.was_cut(&t.playlist),
+        audio: t.audio_streams().filter(|a| !a.secondary).count(),
+    });
+    let kept = real_playlists(udf).filter_map(|(id, name)| {
+        let playlist = playlists.streams(name)?;
+        Some(PlaylistStat::of(id, playlist, playlists.was_cut(name)))
+    });
+    of_titles.chain(kept).collect()
 }
 
 // Most bytes inflated of all jars together. A hostile jar spends them, and no hint is given.
@@ -34,81 +72,102 @@ pub(crate) fn resolve(
     resolve_with_budget(reader, udf, known, INFLATE_BUDGET)
 }
 
-// Why the single jar pass stopped early.
-enum Stop {
-    Tier1(FeaturePlaylistHint),
-    BudgetSpent,
-}
-
 fn resolve_with_budget(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
     known: &[PlaylistStat],
-    mut budget: u64,
+    budget: u64,
 ) -> Option<FeaturePlaylistHint> {
-    let jar_dir = udf.find_dir("/BDMV/JAR")?;
-    let real = real_playlist_ids(udf);
+    search(reader, udf, known, budget).unwrap_or_else(|why| {
+        tracing::warn!(%why, "bdj menu-walk: the feature is not guessed");
+        None
+    })
+}
+
+// `Err` says why the jars leave doubt; without a doubt they may still name no feature.
+fn search(
+    reader: &mut dyn SectorRead,
+    udf: &UdfFs,
+    known: &[PlaylistStat],
+    mut budget: u64,
+) -> Result<Option<FeaturePlaylistHint>, String> {
+    let Some(jar_dir) = udf.find_dir("/BDMV/JAR") else {
+        return Ok(None);
+    };
+    let real: HashSet<u16> = real_playlists(udf).map(|(id, _)| id).collect();
     // The jars Tier 2 searches; empty for all.
     let targets = autostart_jar_ids(reader, udf);
 
     let mut candidates = HashSet::new();
-    // A cut list may hide the jar that names the feature, or the playlist it names.
-    let mut complete = !["/BDMV/JAR", "/BDMV/BDJO", "/BDMV/PLAYLIST"]
+    // Why Tier 2 must not answer, the first reason. A cut list may hide the jar that names the
+    // feature, or the playlist it names.
+    let mut doubt = ["/BDMV/JAR", "/BDMV/BDJO", "/BDMV/PLAYLIST"]
         .iter()
-        .any(|dir| super::list_cut(udf, dir));
+        .any(|dir| super::list_cut(udf, dir))
+        .then_some("the list of a folder is damaged");
     // The same for a loose manifest that did not read, or that a folder's cut list may hide.
     let hidden = jar_dir
         .entries
         .iter()
         .any(|e| e.is_dir && udf.cut_short(e).is_some());
     if hidden || jar::manifest_lost() {
-        tracing::warn!("bdj menu-walk: a loose manifest may be lost; the feature is not guessed");
-        complete = false;
+        doubt.get_or_insert("a loose manifest may be lost");
     }
-    let stop = jar::visit_jars(reader, udf, |name, archive| {
+    let stated = jar::visit_jars(reader, udf, |name, archive| {
         let id = name.rsplit_once('.').map_or(name, |(id, _)| id);
         let is_target = targets.is_empty() || targets.contains(id);
         let Some(archive) = archive else {
-            complete &= !is_target; // an unreadable target hides candidates
+            if is_target {
+                doubt.get_or_insert("a jar cannot be read");
+            }
             return None;
         };
-        if let Some(hint) = tier1_manifest_sweep(archive, &real, &mut budget, &mut complete) {
-            return Some(Stop::Tier1(hint));
+        if let Some(hint) = tier1_manifest_sweep(archive, &real, &mut budget, &mut doubt) {
+            return Some(Some(hint));
         }
         // After an unreadable jar, class or manifest Tier 2 abstains: nothing more is harvested
         // for it.
-        if is_target && complete && candidates.len() < MAX_CANDIDATES {
-            complete &= harvest_candidates(archive, &mut candidates, &mut budget);
+        if is_target
+            && doubt.is_none()
+            && candidates.len() < MAX_CANDIDATES
+            && !harvest_candidates(archive, &mut candidates, &mut budget)
+        {
+            doubt = Some("a class cannot be read");
         }
-        (budget == 0).then_some(Stop::BudgetSpent)
+        if budget == 0 {
+            doubt = Some("the jars hold more than is searched");
+            return Some(None);
+        }
+        None
     });
-    // A full candidate set means later jars were skipped: like a spent budget, abstain.
-    complete &= candidates.len() < MAX_CANDIDATES;
-    match stop {
-        Some(Stop::Tier1(hint)) => {
-            tracing::info!(?hint, "bdj menu-walk: Tier-1 embedded manifest hint");
-            Some(hint)
-        }
-        Some(Stop::BudgetSpent) => None,
-        None if !complete => None,
-        None => {
-            let hint = tier2_score(reader, udf, &candidates, &real, known)?;
-            tracing::info!(?hint, "bdj menu-walk: Tier-2 autostart-Xlet locator hint");
-            Some(hint)
-        }
+    if let Some(hint) = stated.flatten() {
+        tracing::info!(?hint, "bdj menu-walk: Tier-1 embedded manifest hint");
+        return Ok(Some(hint));
     }
+    // A full candidate set means later jars were skipped: like a spent budget, abstain.
+    if candidates.len() >= MAX_CANDIDATES {
+        doubt.get_or_insert("the menus name too many playlists");
+    }
+    if let Some(why) = doubt {
+        return Err(why.to_string());
+    }
+    let hint = tier2_score(reader, udf, &candidates, &real, known)?;
+    if let Some(hint) = &hint {
+        tracing::info!(?hint, "bdj menu-walk: Tier-2 autostart-Xlet locator hint");
+    }
+    Ok(hint)
 }
 
 // Most bytes of one embedded manifest: a real one is small.
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
-// The first embedded manifest in this jar that names a real playlist. Clears `complete` when
-// one that may name the feature cannot be read or is too large.
+// The first embedded manifest in this jar that names a real playlist. One that may name the
+// feature and cannot be read, or is too large, is a `doubt`.
 fn tier1_manifest_sweep(
     archive: &mut jar::DiscJar<'_>,
     real: &HashSet<u16>,
     budget: &mut u64,
-    complete: &mut bool,
+    doubt: &mut Option<&'static str>,
 ) -> Option<FeaturePlaylistHint> {
     // One byte past the cap tells an oversized manifest.
     let cap = MAX_MANIFEST_BYTES as u64 + 1;
@@ -119,12 +178,14 @@ fn tier1_manifest_sweep(
             // A manifest by its name may state the feature: Tier 2 must not answer in its
             // place. Any other `.properties` or `.version` says nothing of one.
             let names_feature = kind != Manifest::Properties;
-            if names_feature && *complete {
-                tracing::warn!(entry = ?name, "bdj menu-walk: an embedded manifest cannot be read or is too large; the feature is not guessed");
+            if names_feature && doubt.is_none() {
+                tracing::warn!(entry = ?name, "bdj menu-walk: an embedded manifest cannot be read or is too large");
             } else {
                 tracing::debug!(entry = ?name, names_feature, "bdj menu-walk: an embedded manifest cannot be read or is too large");
             }
-            *complete &= !names_feature;
+            if names_feature {
+                doubt.get_or_insert("an embedded manifest cannot be read");
+            }
             return None;
         };
         let text = super::manifest_text(bytes.to_vec(), name);
@@ -184,7 +245,8 @@ fn props_hint(text: &str, exists: &dyn Fn(u16) -> bool) -> Option<FeaturePlaylis
         if !(identity_only && feature) {
             return None;
         }
-        let (id, locator) = playlist_number(val)?;
+        // `java.util.Properties` writes a backslash before a `:` or `=`.
+        let (id, locator) = playlist_number(&val.replace('\\', ""))?;
         (exists(id) && (locator || playlist)).then(|| FeaturePlaylistHint::for_playlist(id))
     })
 }
@@ -217,15 +279,15 @@ const MAX_STAT_READS: usize = 32;
 // How many times longer than the runner-up the feature must run.
 const DOMINANCE_RATIO: f64 = 1.5;
 
-// The candidate that dominates the others, of those on the disc. None when one that the scan
-// does not know cannot be read.
+// The candidate that dominates the others, of those on the disc. `Err` when one is not known well
+// enough to tell.
 fn tier2_score(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
     candidates: &HashSet<u16>,
     real: &HashSet<u16>,
     known: &[PlaylistStat],
-) -> Option<FeaturePlaylistHint> {
+) -> Result<Option<FeaturePlaylistHint>, String> {
     let stats: HashMap<u16, &PlaylistStat> = known.iter().map(|s| (s.id, s)).collect();
     let mut hits: Vec<u16> = candidates.intersection(real).copied().collect();
     hits.sort_unstable();
@@ -237,10 +299,13 @@ fn tier2_score(
     for id in hits {
         let (secs, aud, cut) = match stats.get(&id) {
             Some(s) => (s.secs, s.audio, s.cut),
-            None if reads >= MAX_STAT_READS => return None,
+            None if reads >= MAX_STAT_READS => {
+                return Err("the menus name too many playlists the scan did not keep".to_string());
+            }
             None => {
                 reads += 1;
-                mpls_stats(reader, udf, &files, &mut budget, id)?
+                mpls_stats(reader, udf, &files, &mut budget, id)
+                    .ok_or_else(|| format!("playlist {id:05} cannot be read"))?
             }
         };
         if cut {
@@ -250,16 +315,14 @@ fn tier2_score(
     }
     // Longest first; the lowest id first of two that run as long.
     scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let top = choose_dominant(&scored)?;
+    let Some(top) = choose_dominant(&scored) else {
+        return Ok(None);
+    };
     // A cut playlist's length is only its least: one that lost to the winner may be the longer.
     if let Some(id) = cut_ids.iter().find(|&&id| id != top) {
-        tracing::warn!(
-            playlist = id,
-            "bdj menu-walk: a candidate playlist is damaged; the feature is not guessed"
-        );
-        return None;
+        return Err(format!("playlist {id:05} is damaged"));
     }
-    Some(FeaturePlaylistHint::for_playlist(top))
+    Ok(Some(FeaturePlaylistHint::for_playlist(top)))
 }
 
 // The first of `(id, seconds, audio streams)`, sorted longest first, when it has several audio
@@ -356,13 +419,13 @@ fn scan_locator_ids(s: &str, out: &mut HashSet<u16>) {
     }
 }
 
-// The playlist ids present as `/BDMV/PLAYLIST/NNNNN.mpls`.
-fn real_playlist_ids(udf: &UdfFs) -> HashSet<u16> {
-    super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls")
-        .map(|e| &e.name[..e.name.len() - ".mpls".len()])
-        .filter(|stem| stem.len() == 5 && stem.bytes().all(|b| b.is_ascii_digit()))
-        .filter_map(|stem| stem.parse().ok())
-        .collect()
+// The playlists present as `/BDMV/PLAYLIST/NNNNN.mpls`: id and file name.
+fn real_playlists(udf: &UdfFs) -> impl Iterator<Item = (u16, &str)> {
+    super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls").filter_map(|e| {
+        let stem = &e.name[..e.name.len() - ".mpls".len()];
+        let is_id = stem.len() == 5 && stem.bytes().all(|b| b.is_ascii_digit());
+        Some((stem.parse::<u16>().ok().filter(|_| is_id)?, e.name.as_str()))
+    })
 }
 
 // The seconds and primary audio streams of a playlist, and whether its file is cut short; None
@@ -376,14 +439,10 @@ fn mpls_stats(
 ) -> Option<(u64, usize, bool)> {
     let entry = files.get(&format!("{id:05}.mpls"))?;
     let data = budget.read(reader, udf, entry)?.ok()?;
-    let pl = crate::mpls::parse(&data).ok()?;
-    let audio = pl
-        .streams
-        .iter()
-        .filter(|s| s.stream_type == crate::mpls::STREAM_CATEGORY_AUDIO)
-        .count();
-    let secs = pl.duration_ticks() as f64 / crate::mpls::MPLS_TICKS_PER_SEC;
-    Some((secs as u64, audio, pl.truncated))
+    let playlist = crate::mpls::parse(&data).ok()?;
+    let cut = playlist.truncated;
+    let stat = PlaylistStat::of(id, &playlist.into(), cut);
+    Some((stat.secs, stat.audio, stat.cut))
 }
 
 #[cfg(test)]

@@ -105,6 +105,8 @@ pub(crate) struct DvdReach {
 pub(crate) struct DvdCell {
     pub first_sector: u32,
     pub last_sector: u32,
+    /// Where its last VOBU starts, as the IFO says.
+    pub last_vobu: u32,
     /// See [`CellCategory`].
     pub category: u8,
     pub duration_secs: f64,
@@ -112,7 +114,7 @@ pub(crate) struct DvdCell {
 
 impl DvdCell {
     // A piece of an angle block that is not its first angle.
-    fn other_angle(&self) -> bool {
+    pub(crate) fn other_angle(&self) -> bool {
         CellCategory::decode(self.category).is_secondary_block_piece()
     }
 }
@@ -157,11 +159,16 @@ impl CellCategory {
     }
 }
 
-/// The cells that are read: of an angle block only its first angle. All of them when each is
-/// marked as another angle's, which is damage.
+/// Whether the cells of other angles are left out. Not when every cell is marked as one, which is
+/// damage.
+pub(crate) fn skips_other_angles(cells: &[DvdCell]) -> bool {
+    !cells.iter().all(DvdCell::other_angle)
+}
+
+/// The cells that are read: of an angle block only its first angle.
 pub(crate) fn played_cells(cells: &[DvdCell]) -> impl Iterator<Item = &DvdCell> {
-    let all = cells.iter().all(DvdCell::other_angle);
-    cells.iter().filter(move |c| all || !c.other_angle())
+    let skip = skips_other_angles(cells);
+    cells.iter().filter(move |c| !(skip && c.other_angle()))
 }
 
 /// How many sectors a cell from `first` to `last` has, saturating.
@@ -170,12 +177,6 @@ pub(crate) fn cell_sectors(first: u32, last: u32) -> u32 {
 }
 
 impl DvdTitle {
-    /// The first of [`played_cells`].
-    pub(crate) fn feature_start_cell(&self) -> usize {
-        let first = self.cells.iter().position(|c| !c.other_angle());
-        first.unwrap_or(0)
-    }
-
     // Every cell is there, and none ends before it starts: such an entry is damaged.
     fn whole(&self) -> bool {
         !self.truncated && !self.cells.is_empty() && !self.has_inverted_cell()
@@ -717,6 +718,9 @@ fn parse_vts(
     Ok(used)
 }
 
+// The most read of an IFO: its tables are at the start, and a real one is well below 1 MiB.
+const MAX_VTS_IFO_BYTES: usize = 4 << 20;
+
 // Parses one copy of a title set's IFO: `copy` is its extension, IFO or BUP.
 fn parse_vts_file(
     reader: &mut dyn SectorRead,
@@ -726,20 +730,23 @@ fn parse_vts_file(
     titles_info: &[(u16, u8)],
 ) -> Result<DvdTitleSet> {
     let path = |file: &str| format!("/VIDEO_TS/VTS_{vts_number:02}_{file}");
-    let vts = udf.read_file(reader, &path(&format!("0.{copy}")))?;
+    // Asked before the data is read: the File Entries stand before the files.
+    let ifo_lba = match udf
+        .file_start_lba(reader, &path("0.IFO"))
+        .map_err(Error::from)
+    {
+        Err(e) if copy == "IFO" || e.ends(reader) => return Err(e),
+        found => found,
+    };
+    let vts = udf.read_file_prefix(reader, &path(&format!("0.{copy}")), MAX_VTS_IFO_BYTES)?;
     if vts.len() < 0x204 || !vts.starts_with(b"DVDVIDEO-VTS") {
         return Err(Error::Ifo);
     }
 
     // Cells count from the title VOBs, which the u32 at 0xC4 places from the IFO (0xC0 is the
     // menu's). That is the IFO itself, also when its copy is read.
-    let title_vobs = be32(&vts, 0xC4);
-    let vob_start_sector = match udf
-        .file_start_lba(reader, &path("0.IFO"))
-        .map_err(Error::from)
-    {
-        Ok(ifo_lba) => ifo_lba.saturating_add(title_vobs),
-        Err(e) if copy == "IFO" || e.ends(reader) => return Err(e),
+    let vob_start_sector = match ifo_lba {
+        Ok(ifo_lba) => ifo_lba.saturating_add(be32(&vts, 0xC4)),
         // The IFO's place on the disc is lost with it: the title VOBS starts at its first VOB.
         Err(e) => {
             tracing::warn!(target: "titles", vts = vts_number, error = %e, "VTS IFO not located; using its first VOB's place");
@@ -952,7 +959,7 @@ fn title_reach(
                 return None;
             }
         }
-        for cell in title.cells.iter().filter(|c| !c.other_angle()) {
+        for cell in played_cells(&title.cells) {
             let n = cell_sectors(cell.first_sector, cell.last_sector);
             sectors = sectors.saturating_add(u64::from(n));
         }
@@ -1018,6 +1025,7 @@ pub(crate) fn parse_pgcit(
         match parse_title_pgc(data, offset, chapter_count, pgcns.len() == 1) {
             Ok(mut title) => {
                 title.vts_title_num = vts_title_num;
+                log_damage(&data[offset..], &title);
                 title.pgcs = pgcns.len();
                 title.mapped = mapped.is_some();
                 title.reach = mapped
@@ -1130,6 +1138,43 @@ pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result
     parse_title_pgc(data, pgc_offset, chapters, false)
 }
 
+// Whether the hours, minutes and seconds of a playback time are decimal.
+fn has_valid_digits(time: u32) -> bool {
+    time.to_be_bytes()[..3].iter().all(|&b| bcd(b).is_some())
+}
+
+// Says what the PGC of a title has lost. Its parser does not: it also reads each PGC that a title
+// can reach, again for every title.
+fn log_damage(pgc: &[u8], title: &DvdTitle) {
+    let (cells, marks) = (title.cells.len(), title.chapter_times.len());
+    if title.truncated {
+        tracing::warn!(
+            target: "titles",
+            declared = pgc[0x03],
+            kept = cells,
+            "PGC cell table runs past the IFO; its title keeps only the leading cells"
+        );
+    }
+    if cells == 0 {
+        return;
+    }
+    let time = be32(pgc, 0x04);
+    if playing_secs(time) != 0.0 && !has_valid_digits(time) {
+        tracing::warn!(
+            target: "titles",
+            "a PGC's playback time holds an invalid digit; its cells' own times are used"
+        );
+    }
+    if marks < usize::from(pgc[0x02]) {
+        tracing::warn!(
+            target: "titles",
+            declared = pgc[0x02],
+            kept = marks,
+            "a PGC's program map is missing or cut short; its later chapters are lost"
+        );
+    }
+}
+
 // Parses a PGC into a title of `chapters` chapters; what only the tables around it say is left for
 // the caller. A LinkPTTN before its first cell keeps it `sequential` when `one_pgc_title`.
 fn parse_title_pgc(
@@ -1157,32 +1202,18 @@ fn parse_title_pgc(
         .map(|c| DvdCell {
             first_sector: be32(c, 8),
             last_sector: be32(c, 20),
+            last_vobu: be32(c, 16),
             category: c[0],
             duration_secs: playing_secs(be32(c, 4)),
         })
         .collect();
 
     let truncated = cells.len() < num_cells;
-    if truncated {
-        tracing::warn!(
-            target: "titles",
-            declared = num_cells,
-            kept = cells.len(),
-            "PGC cell table runs past the IFO; its title keeps only the leading cells"
-        );
-    }
 
     // The cells give the time where the PGC has none, or one with an invalid digit, which reads
     // short. Its frames are worth less than a second.
     let mut duration_secs = playing_secs(time);
-    let valid = time.to_be_bytes()[..3].iter().all(|&b| bcd(b).is_some());
-    if !cells.is_empty() && duration_secs == 0.0 {
-        duration_secs = cells_secs(&cells);
-    } else if !cells.is_empty() && !valid {
-        tracing::warn!(
-            target: "titles",
-            "a PGC's playback time holds an invalid digit; its cells' own times are used"
-        );
+    if !cells.is_empty() && (duration_secs == 0.0 || !has_valid_digits(time)) {
         duration_secs = cells_secs(&cells).max(duration_secs);
     }
 
@@ -1191,13 +1222,14 @@ fn parse_title_pgc(
     // with no rate flag fall back to plain seconds, tracked separately.
     let mut rate: Option<TvSystem> = None;
     let (mut frames, mut extra) = (0u64, 0u64);
+    let skip = skips_other_angles(&cells);
     let mut before = Vec::with_capacity(cells.len() + 1);
     before.push((frames, extra));
     for (entry, cell) in cell_table.iter().zip(&cells) {
         let time = be32(entry, 4);
         // An angle block plays one angle: its other angles' cells take no time.
         match timecode_frames(time) {
-            _ if cell.other_angle() => {}
+            _ if skip && cell.other_angle() => {}
             Some((f, r)) => {
                 // First rate wins; a mixed-rate PGC is malformed, and reinterpreting earlier
                 // cells would be worse than staying on the rate the title started in.

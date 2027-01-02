@@ -1669,6 +1669,17 @@ fn deluxe_jars_past_the_limit_are_reported() {
         let told = warnings.any(|e| e.message().contains("jars are not read"));
         assert_eq!(told, want, "{count} jars");
     }
+    // A jar the scan knows to be no Deluxe one is not missed.
+    let mut jars = vec![&jar; MAX_RATED_JARS];
+    let other = vec![("com/studio/Main.class".to_string(), vec![0])];
+    jars.push(&other);
+    let (mut disc, udf) = disc(&jars, &[]);
+    let ((), events) = jar::with_jar_cache(|| {
+        let _: Option<()> = jar::visit_jars(&mut disc, &udf, |_, _| None);
+        testlog::capture(|| assert!(parse(&mut disc, &udf).is_none()))
+    });
+    let told = |e: &testlog::CapturedEvent| e.message().contains("jars are not read");
+    assert!(!events.iter().any(told), "{events:?}");
 }
 
 #[test]

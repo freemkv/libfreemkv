@@ -15,7 +15,7 @@ struct CanonicalKey {
     // runs long but is tiny.
     size: Reverse<u64>,
     duration: Reverse<i64>,
-    // Of titles of one size, one with full audio comes before one with stereo only.
+    // Of titles of one size and length, one with full audio comes before one with stereo only.
     richness: Reverse<(u8, u8, usize)>,
     // What the audio does not tell: a Dolby Vision layer, another subtitle.
     video: Reverse<usize>,
@@ -81,11 +81,12 @@ impl FeaturePlaylistHint {
 
 // Each of these gates a decision of its own: that some are equal is chance.
 
-// A title the navigation may pick runs at least this share of the longest title with video.
+// A title the navigation may pick runs at least this share of the longest that may be a film.
 const NAV_CANDIDATE_MIN_DURATION_FRAC: f64 = 0.5;
 // The same for a title that the menus name.
 const AUTHORING_MIN_DURATION_FRAC: f64 = 0.5;
-// Either has at least this share of the largest title's bytes: a short branch of a film plays too.
+// Each of these has at least this share of the bytes of the largest title with video. So a long
+// loop of small clips does not set the length, and a short branch of a film still counts.
 const FEATURE_PAYLOAD_MIN_SIZE_FRAC: f64 = 0.10;
 // A part with less than this share of a title's bytes does not make that title a wrapper.
 const WRAPPER_MIN_SIZE_FRAC: f64 = 0.5;
@@ -146,24 +147,37 @@ pub fn sort_canonical(titles: &mut [DiscTitle], capacity_bytes: u64) {
     titles.sort_by_cached_key(|t| canonical_key(t, capacity_bytes));
 }
 
-// The running time of the longest title that may be a film, 0 without one.
-fn longest_video(titles: &[DiscTitle]) -> f64 {
+// The fewest bytes of a title that may be the film.
+fn film_floor(titles: &[DiscTitle]) -> f64 {
     let films = titles.iter().filter(|t| t.has_probable_video());
+    FEATURE_PAYLOAD_MIN_SIZE_FRAC * films.map(|t| t.size_bytes).max().unwrap_or(0) as f64
+}
+
+// The running time of the longest title of `floor` bytes or more that may be a film, else 0.
+fn longest_film(titles: &[DiscTitle], floor: f64) -> f64 {
+    let films = titles
+        .iter()
+        .filter(|t| t.has_probable_video() && t.size_bytes as f64 >= floor);
     films.map(|t| t.duration_secs).fold(0.0, f64::max)
 }
 
 /// Follows a Blu-ray's own start-up navigation like a player, to the playlist it plays as the
-/// film: one of `titles`, with video and not a mere logo or trailer. `None` for a disc whose menu
-/// is a Java program.
+/// film: one of `titles` with a video stream, at least a tenth of the largest title's bytes, and at
+/// least half the length of the longest title that large. `None` for a disc whose menu is a Java
+/// program.
 pub fn first_play_bluray<R: SectorRead + ?Sized>(
     mut reader: &mut R,
     fs: &UdfFs,
     titles: &[DiscTitle],
 ) -> Option<u16> {
-    let shortest = NAV_CANDIDATE_MIN_DURATION_FRAC * longest_video(titles);
+    let floor = film_floor(titles);
+    let shortest = NAV_CANDIDATE_MIN_DURATION_FRAC * longest_film(titles, floor);
+    let may_be_film = |t: &&DiscTitle| {
+        t.has_video() && t.size_bytes as f64 >= floor && t.duration_secs >= shortest
+    };
     let candidates: HashSet<u16> = titles
         .iter()
-        .filter(|t| t.has_video() && t.duration_secs >= shortest)
+        .filter(may_be_film)
         .map(|t| t.playlist_id)
         .collect();
     menus::bluray::first_play(&mut reader, fs, |id| candidates.contains(&id))
@@ -213,7 +227,7 @@ pub const MAIN_FEATURE_ORDER_KEYS: &[&str] = &[
 ///
 /// `nav` and `authoring` are only for a title with a video stream and at least a tenth of the
 /// largest title's bytes; `authoring` also not for a composite, nor for a title that runs less
-/// than half as long as the longest.
+/// than half as long as the longest title of that size.
 ///
 /// Title `P` is a composite when another title `Q` with plausible video has a non-empty clip set
 /// that is a proper subset of `P`'s, holds at least half `P`'s declared size, and is either a much
@@ -232,11 +246,17 @@ pub fn rank_titles(
     let max_clips = clip_sets.iter().map(BTreeSet::len).max().unwrap_or(0);
     let pairs = titles.len().saturating_mul(titles.len());
     let scan_composites = pairs.saturating_mul(max_clips.max(1)) <= COMPOSITE_SCAN_MAX_WORK;
+    if !scan_composites {
+        tracing::warn!(
+            target: "titles",
+            titles = titles.len(),
+            max_clips,
+            "too many titles and clips to compare; a play-all is not told from a film"
+        );
+    }
 
-    let shortest = AUTHORING_MIN_DURATION_FRAC * longest_video(titles);
-    let films = titles.iter().filter(|t| t.has_probable_video());
-    let largest = films.map(|t| t.size_bytes).max().unwrap_or(0);
-    let smallest = FEATURE_PAYLOAD_MIN_SIZE_FRAC * largest as f64;
+    let floor = film_floor(titles);
+    let shortest = AUTHORING_MIN_DURATION_FRAC * longest_film(titles, floor);
     titles
         .iter()
         .zip(&clip_sets)
@@ -250,7 +270,7 @@ pub fn rank_titles(
                         && wraps(p, q)
                         && part.is_subset(clips)
                 });
-            let eligible = p.has_video() && p.size_bytes as f64 >= smallest;
+            let eligible = p.has_video() && p.size_bytes as f64 >= floor;
             TitleRank {
                 nav: eligible && first_play == Some(p.playlist_id),
                 authoring: eligible

@@ -12,6 +12,7 @@ fn cell(first_sector: u32, category: u8) -> DvdCell {
     DvdCell {
         first_sector,
         last_sector: first_sector + 9,
+        last_vobu: first_sector,
         category,
         duration_secs: 12.5,
     }

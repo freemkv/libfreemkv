@@ -541,6 +541,7 @@ fn walk(
     let cell = ifo::DvdCell {
         first_sector,
         last_sector,
+        last_vobu: 0,
         category: 0x04,
         duration_secs: 0.0,
     };

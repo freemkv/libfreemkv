@@ -125,8 +125,15 @@ impl TextFields {
 
 fn make_label(slot: u16, text: String, stream_type: StreamLabelType) -> StreamLabel {
     let (language, variant) = vocab::lang(&text).map_or(("", ""), |l| (l.code, l.variant));
+    // A track with a variant does not show its name, which has the object audio.
+    let codec_hint = if variant.is_empty() {
+        ""
+    } else {
+        vocab::object_audio(&text)
+    };
     StreamLabel {
         variant: variant.to_string(),
+        codec_hint: codec_hint.to_string(),
         qualifier: vocab::qualifier(&text),
         purpose: vocab::purpose(&text),
         name: text,

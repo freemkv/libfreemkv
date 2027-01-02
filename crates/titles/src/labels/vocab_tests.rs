@@ -19,6 +19,23 @@ fn codec_tokens_have_display_names_in_any_case() {
 }
 
 #[test]
+fn a_text_names_object_audio_in_any_spelling() {
+    for (text, want) in [
+        ("Dolby Atmos", "Dolby Atmos"),
+        ("English TrueHD ATMOS", "Dolby Atmos"),
+        ("DTS:X", "DTS:X"),
+        ("DTS-X 7.1", "DTS:X"),
+        ("dtsx", "DTS:X"),
+        ("Dolby TrueHD", ""),
+        ("DTS-HD Master Audio", ""),
+        ("Dolby Digital Plus 5.1", ""),
+        ("", ""),
+    ] {
+        assert_eq!(object_audio(text), want, "{text}");
+    }
+}
+
+#[test]
 fn a_bare_language_name_has_no_variant() {
     let names = "English eng Spanish spa French fra German deu Italian ita Japanese jpn Chinese zho
         Mandarin zho Cantonese zho Portuguese por Polish pol Czech ces Hungarian hun Dutch nld

@@ -296,6 +296,7 @@ impl<'a> BdScan<'a> {
             Err(e) => {
                 tracing::warn!(target: "titles", playlist = ?name, error = %e, "playlist unusable; its title is not listed");
                 self.complete = false;
+                self.playlists.note_unread(name);
                 return Ok(None);
             }
         };
@@ -366,12 +367,12 @@ impl<'a> BdScan<'a> {
                         // The title stays: its other clips are a truthful read plan.
                         lost(playlist, id, Loss::Empty);
                     }
-                    // The packet count may be unknown, is the base view's alone in a 3D file, and
-                    // says nothing of an empty file: then the extents give the size.
-                    size_bytes += if packets == 0 || from_ssif || span.is_none() {
-                        feed_pos - start
-                    } else {
-                        u64::from(packets) * BD_SOURCE_PACKET_BYTES
+                    // The packet count may be unknown, false, or the base view's alone in a 3D
+                    // file: then the extents give the size. It is never more than they hold.
+                    let held = feed_pos - start;
+                    size_bytes += match u64::from(packets) * BD_SOURCE_PACKET_BYTES {
+                        stated if stated > 0 && !from_ssif => stated.min(held),
+                        _ => held,
                     };
                     seen.insert(id, (packets, span));
                     (packets, span)
@@ -441,31 +442,32 @@ pub(crate) fn scan_bluray_titles(
     let mut scan = BdScan::new(fs);
     // A playlist missing from a damaged list could compete with any roster.
     scan.complete = fs.cut_short(dir).is_none();
-    // The entry a path lookup of each name finds (the first of that name).
+    // The entry a path lookup of each name finds: of a name listed twice only the first counts.
     let by_name = FileIndex::of(Some(dir));
     let mut titles = Vec::new();
     let mut room = MAX_PLAYLIST_BYTES;
     let mut omitted = 0usize;
     for entry in &dir.entries {
         let name = &entry.name;
-        if entry.is_dir || stem(name, ".mpls").is_none() {
+        let found = by_name.get(name).is_some_and(|f| std::ptr::eq(f, entry));
+        if !found || stem(name, ".mpls").is_none() {
             continue;
         }
-        let file = by_name.get(name).unwrap_or(entry);
         // One over the cap is refused unread. At least a sector each: an empty one costs a read.
-        let refused = file.size > udf::image::MAX_FILE_BYTES;
-        let read = if refused { 0 } else { file.size };
+        let refused = entry.size > udf::image::MAX_FILE_BYTES;
+        let read = if refused { 0 } else { entry.size };
         let Some(left) = room.checked_sub(read.max(udf::SECTOR_BYTES as u64)) else {
             omitted += 1;
             continue;
         };
         room = left;
-        match fs.read_entry(reader, file) {
+        match fs.read_entry(reader, entry) {
             Ok(data) => titles.extend(scan.title_of(reader, name, &data)?),
             Err(e) if e.ends(reader) => return Err(e.into()),
             // One unreadable playlist is no reason to abandon the disc.
             Err(e) => {
                 scan.complete = false;
+                scan.playlists.note_unread(name);
                 tracing::warn!(target: "titles", playlist = ?name, error = %e,
                     "playlist unreadable; its title is not listed");
             }

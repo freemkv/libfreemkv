@@ -107,7 +107,7 @@ pub struct AudioStream {
     pub language: Lang,
     /// Sample rate
     pub sample_rate: SampleRate,
-    /// Whether this is a secondary stream (commentary)
+    /// Whether the playlist lists it as secondary audio
     pub secondary: bool,
     /// Stream purpose (commentary / descriptive / score / IME / normal).
     /// Callers translate this to display text in their own locale.

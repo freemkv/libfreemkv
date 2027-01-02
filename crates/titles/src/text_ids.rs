@@ -60,8 +60,8 @@ macro_rules! like_str {
     };
 }
 
-/// A clip's id (e.g. "00001"). Every title and content segment of a scan that names the clip
-/// shares one allocation.
+/// A clip's id (e.g. "00001"). In a Blu-ray scan every title and content segment that names the
+/// clip shares one allocation.
 #[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClipId(std::sync::Arc<str>);
 

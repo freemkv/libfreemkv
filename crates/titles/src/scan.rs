@@ -39,9 +39,12 @@ pub fn scan<R: SectorRead + ?Sized>(mut reader: &mut R, fs: &UdfFs) -> Result<Sc
     } else if fs.find_dir("/VIDEO_TS").is_some() {
         scan.content_format = ContentFormat::DvdPs;
         let (titles, first_play, region) = dvd::scan_dvd_titles(&mut reader, fs)?;
-        // A navigation that ends at an entry without video names no film.
-        scan.first_play =
-            first_play.filter(|id| titles.iter().any(|t| t.playlist_id == *id && t.has_video()));
+        // A navigation that ends at a title without cells names no film.
+        scan.first_play = first_play.filter(|id| {
+            titles
+                .iter()
+                .any(|t| t.playlist_id == *id && t.size_bytes > 0)
+        });
         scan.dvd_region = Some(region);
         scan.titles = titles;
     }

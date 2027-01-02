@@ -29,19 +29,28 @@ pub fn parse(
     let mut seen: HashSet<super::StreamId> = HashSet::new();
     let mut budget = super::ReadBudget::new();
     for entry in super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls") {
-        if labels.len() >= MAX_MPLS_LABELS {
-            break;
-        }
-        // The scan already parsed most playlists: no second read of those.
-        if let Some(p) = playlists.streams(&entry.name) {
-            add_stream_labels(p, &mut labels, &mut seen);
-            continue;
-        }
-        let Some(data) = budget.read(reader, udf, entry) else {
-            break;
+        // The scan already tried most playlists: no second read of those.
+        let read: PlaylistStreams;
+        let playlist = match playlists.streams(&entry.name) {
+            Some(kept) => kept,
+            None if playlists.is_unread(&entry.name) => continue,
+            None => {
+                let Some(data) = budget.read(reader, udf, entry) else {
+                    break;
+                };
+                let Ok(parsed) = data.and_then(|d| crate::mpls::parse(&d)) else {
+                    continue;
+                };
+                read = parsed.into();
+                &read
+            }
         };
-        if let Ok(playlist) = data.and_then(|d| crate::mpls::parse(&d)) {
-            add_stream_labels(&playlist.into(), &mut labels, &mut seen);
+        if !add_stream_labels(playlist, &mut labels, &mut seen) {
+            tracing::warn!(
+                kept = labels.len(),
+                "the playlists list too many streams; the rest get no label from them"
+            );
+            break;
         }
     }
 
@@ -71,6 +80,10 @@ pub(super) fn playlist_slots(
     };
     if let Some(p) = playlists.streams(&entry.name) {
         return Some(slots(p));
+    }
+    // The scan has said why.
+    if playlists.is_unread(&entry.name) {
+        return None;
     }
     let parsed = budget
         .read(reader, udf, entry)?
@@ -106,31 +119,33 @@ fn label_streams(
     })
 }
 
+// Adds a label for each stream not seen before. False when one does not fit.
 fn add_stream_labels(
     playlist: &PlaylistStreams,
     labels: &mut Vec<StreamLabel>,
     seen: &mut HashSet<super::StreamId>,
-) {
+) -> bool {
     // The streams of each type so far, so the STN slot in this playlist. It is for show: these
     // labels bind by their stream.
     let mut slots = [0usize; 2];
     for (kind, id, entry) in label_streams(playlist) {
         let slot = &mut slots[kind as usize];
         *slot += 1;
-        if labels.len() >= MAX_MPLS_LABELS {
-            return;
-        }
         if !seen.insert(id.clone()) {
             continue;
+        }
+        if labels.len() >= MAX_MPLS_LABELS {
+            return false;
         }
         let language = normalize_language(&entry.language);
         labels.push(StreamLabel {
             stream_id: Some(id),
             name: language_display_name(&language),
-            codec_hint: build_codec_hint(kind, entry),
+            codec_hint: codec_name(entry.coding_type).to_string(),
             ..StreamLabel::slot(kind, super::slot_number(*slot), language)
         });
     }
+    true
 }
 
 pub(super) fn normalize_language(raw: &str) -> String {
@@ -169,31 +184,6 @@ fn codec_name(coding_type: u8) -> &'static str {
         c::DTS_HD_SECONDARY => "DTS-HD Secondary",
         _ => "",
     }
-}
-
-// The codec, and for audio what the table states of its channels and any rate but 48 kHz.
-fn build_codec_hint(kind: StreamLabelType, entry: &StreamEntry) -> String {
-    use crate::coding_type as c;
-    let codec = codec_name(entry.coding_type);
-    if codec.is_empty() || kind != StreamLabelType::Audio {
-        return codec.to_string();
-    }
-    let channels = match entry.audio_format {
-        1 => " mono",
-        3 => " 2.0",
-        // Multi-channel: 5.1 at most for AC-3 and DTS. The other codecs go to 7.1, so the
-        // count is not stated.
-        6 if matches!(entry.coding_type, c::AC3 | c::DTS) => " 5.1",
-        // 12 is a stereo core with a multi-channel extension: the count is not known either.
-        _ => "",
-    };
-    // 12 and 14 are a 48 kHz core with a 192 or 96 kHz extension.
-    let rate = match entry.audio_rate {
-        4 | 14 => " 96kHz",
-        5 | 12 => " 192kHz",
-        _ => "",
-    };
-    format!("{codec}{channels}{rate}")
 }
 
 #[cfg(test)]

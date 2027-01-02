@@ -347,19 +347,7 @@ fn resolve_feature_hint(
         return Some(hint);
     }
     // Reuse the scan's parsed playlists instead of re-reading them for Tier 2.
-    let known: Vec<bdj_feature::PlaylistStat> = titles
-        .iter()
-        .map(|t| bdj_feature::PlaylistStat {
-            id: t.playlist_id,
-            secs: t.duration_secs as u64,
-            cut: playlists.was_cut(&t.playlist),
-            audio: t
-                .streams
-                .iter()
-                .filter(|s| matches!(s, crate::Stream::Audio(a) if !a.secondary))
-                .count(),
-        })
-        .collect();
+    let known = bdj_feature::known_stats(udf, titles, playlists);
     bdj_feature::resolve(reader, udf, &known)
 }
 
@@ -473,7 +461,7 @@ fn find_anchor(
     }
     let extent = vendor.extent[stream_type as usize];
     // (slots confirmed, stream count, title index) — most confirmed wins, then
-    // the longest table, then title order (which is duration-descending).
+    // the longest table, then title order (the canonical one: size first).
     let mut best: Option<(Confirmed, usize, usize)> = None;
     for (idx, title) in titles.iter().enumerate() {
         let n = slots_of(title, stream_type).count();
@@ -699,7 +687,7 @@ fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle], playlists: &Pl
                         let codec_desc = if hint.is_empty() && label.variant.is_empty() {
                             // No codec hint — leave for fill_defaults.
                             std::borrow::Cow::Borrowed("")
-                        } else if codec_hint_adds_detail(hint)
+                        } else if !vocab::object_audio(hint).is_empty()
                             && codec_hint_consistent(hint, &a.codec)
                         {
                             // Consistent AND richer than the spec codec can express
@@ -778,11 +766,12 @@ fn codec_hint_consistent(hint: &str, codec: &Codec) -> bool {
     let says_dts_hr = says("high resolution") || says("hd hr");
     let says_dts = !says_dts_ma && !says_dts_hr && says("dts");
     let says_lpcm = says("pcm");
-    let says_atmos = says("atmos");
+    let object = vocab::object_audio(hint);
+    let says_atmos = object == "Dolby Atmos";
     // DTS:X is an object-audio extension carried on a DTS-HD MA (or HR) core,
     // as Atmos rides TrueHD/DD+. The spec Codec enum has no DtsX variant, so a correctly
     // authored hint must be judged consistent with its carrier, and with no other DTS stream.
-    let says_dtsx = says("dts:x") || says("dts-x") || says("dtsx");
+    let says_dtsx = object == "DTS:X";
 
     let names_family =
         says_truehd || says_ddp || says_ac3 || says_dts_ma || says_dts_hr || says_dts || says_lpcm;
@@ -810,15 +799,6 @@ fn codec_hint_consistent(hint: &str, codec: &Codec) -> bool {
         // Unknown / other stream codec — don't second-guess the parser's hint.
         _ => true,
     }
-}
-
-/// Does the hint carry object-audio detail the spec codec can't express
-/// (Atmos / DTS:X)? Such hints are kept verbatim; plain codec/channel hints are
-/// normalized to the stream's own descriptor for uniform styling across tracks.
-fn codec_hint_adds_detail(hint: &str) -> bool {
-    ["atmos", "dts:x", "dts-x", "dtsx"]
-        .iter()
-        .any(|needle| contains_ci(hint, needle))
 }
 
 // Longest text kept in one label field, in bytes: a real one is a few words.
@@ -928,17 +908,15 @@ fn best_hint(candidates: &[(&'static str, ParseResult)]) -> Option<FeaturePlayli
     best.feature_playlist.clone()
 }
 
-// The labels of a manifest's feature element, with its hint. Without labels it only names the
-// feature: `None` when that playlist is not on the disc, as the hint would stop the menu walk.
+// The labels of a manifest's feature element, with its hint if that playlist is on the disc: one
+// that is not would stop the menu walk. `None` with neither.
 fn feature_result(udf: &UdfFs, feature: &str, labels: Vec<StreamLabel>) -> Option<ParseResult> {
-    let hint = element_hint(feature);
-    if labels.is_empty() {
-        let file = hint.as_ref()?.filename.as_deref()?;
-        let on_disc = |e: &udf::DirEntry| !e.is_dir && e.name.eq_ignore_ascii_case(file);
-        udf.find_dir("/BDMV/PLAYLIST")?
-            .entries
-            .iter()
-            .find(|e| on_disc(e))?;
+    let hint = element_hint(feature).filter(|h| {
+        let file = h.filename.as_deref().unwrap_or_default();
+        dir_files(udf, "/BDMV/PLAYLIST", ".mpls").any(|e| e.name.eq_ignore_ascii_case(file))
+    });
+    if labels.is_empty() && hint.is_none() {
+        return None;
     }
     let mut result = ParseResult::high(labels);
     result.feature_playlist = hint;
@@ -1136,9 +1114,12 @@ fn read_jar_file(reader: &mut dyn SectorRead, udf: &UdfFs, filename: &str) -> Op
     None
 }
 
-/// A manifest's text. One that is not UTF-8 is read as ISO-8859-1, the encoding of Java
-/// `.properties` files: every byte is a character, so no key or language code is lost.
+/// A manifest's text: UTF-16 with that byte order mark, else UTF-8, else ISO-8859-1, the encoding
+/// of Java `.properties` files: every byte is a character, so no key or language code is lost.
 fn manifest_text(data: Vec<u8>, file: &str) -> String {
+    if matches!(data[..], [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]) {
+        return crate::xml_text(&data).into_owned();
+    }
     String::from_utf8(data).unwrap_or_else(|e| {
         tracing::warn!(file, "label manifest is not UTF-8; read as ISO-8859-1");
         e.into_bytes().into_iter().map(char::from).collect()

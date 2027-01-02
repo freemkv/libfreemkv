@@ -684,6 +684,24 @@ fn a_pid_listed_twice_in_one_table_is_one_stream() {
     }
 }
 
+// Every text subtitle has PID 0x1800, each in a clip of its own: two languages are two streams.
+#[test]
+fn text_subtitles_share_a_pid_and_stay_apart() {
+    let text = |clip: u8, lang: &str| {
+        let attributes = [&[5, 0x92, 1][..], lang.as_bytes()].concat();
+        [&[5, 2, clip, 0, 0x18, 0][..], &attributes].concat()
+    };
+    let entries = [text(1, "eng"), text(2, "fra"), pg(0x1200, "eng")];
+    let pl = one_item([0, 0, 3, 0, 0, 0, 0, 0], &entries);
+    let got: Vec<_> = pl
+        .streams
+        .iter()
+        .map(|s| (s.pid, &s.language[..]))
+        .collect();
+    assert_eq!(got, [(0x1800, "eng"), (0x1800, "fra"), (0x1200, "eng")]);
+    assert_eq!(pl.stream_items, [0, 0, 0]);
+}
+
 // Only the videos of other items are left out.
 #[test]
 fn the_primary_item_keeps_a_second_video_of_its_own() {
@@ -814,4 +832,11 @@ fn the_kept_playlists_stop_at_their_entry_cap() {
         playlists.keep("00800.mpls", two_clip_playlist(1..2, 0));
         assert_eq!(playlists.streams("00800.mpls").is_some(), kept, "{entries}");
     }
+    // The room of entries that were dropped is not kept with the others.
+    let mut wide = two_clip_playlist(1..2, 0);
+    wide.streams.reserve(1000);
+    let mut playlists = Playlists::default();
+    playlists.keep("00800.mpls", wide);
+    let kept = playlists.streams("00800.mpls").expect("room for it");
+    assert!(kept.streams.capacity() < 1000);
 }

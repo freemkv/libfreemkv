@@ -265,11 +265,11 @@ fn mpls_stats_counts_only_primary_audio_streams() {
 }
 
 #[test]
-fn real_playlist_ids_requires_five_digit_stems() {
+fn a_real_playlist_has_a_five_digit_stem() {
     let names = ["800.mpls", "0800a.mpls", "+0800.mpls", "00801.mpls"];
     let playlists = names.map(|name| (name, build_mpls(60, 1))).to_vec();
     let (_disc, udf) = build_disc(playlists, vec![], vec![]);
-    assert_eq!(real_playlist_ids(&udf), HashSet::from([801]));
+    assert!(real_playlists(&udf).eq([(801, "00801.mpls")]));
 }
 
 #[test]
@@ -518,15 +518,28 @@ fn a_cut_title_is_not_scored_by_its_length() {
     ];
     let jar = xlet_jar(&["00800.mpls", "00801.mpls"]);
     let (mut disc, udf) = build_disc(playlists, vec![("00000.jar", jar)], vec![]);
-    let mut kept = crate::mpls::Playlists::default();
-    let parsed = crate::mpls::parse(&cut).expect("what is left of it");
-    kept.keep("00800.mpls", parsed);
     let mut title = crate::DiscTitle::empty();
     title.playlist = "00800.mpls".into();
     title.playlist_id = 800;
     title.duration_secs = 40.0;
-    let hint = crate::labels::resolve_feature_hint(&mut disc, &udf, None, &[title], &kept);
-    assert_eq!(hint, None);
+    let titles = [title];
+    // Also when the scan had no room to keep the playlist.
+    for full in [false, true] {
+        let mut kept = crate::mpls::Playlists::default();
+        if full {
+            let streams = vec![Default::default(); 65_536];
+            let other = crate::mpls::Playlist {
+                streams,
+                ..Default::default()
+            };
+            kept.keep("00900.mpls", other);
+        }
+        let parsed = crate::mpls::parse(&cut).expect("what is left of it");
+        kept.keep("00800.mpls", parsed);
+        assert_eq!(kept.streams("00800.mpls").is_none(), full);
+        let hint = crate::labels::resolve_feature_hint(&mut disc, &udf, None, &titles, &kept);
+        assert_eq!(hint, None, "{full}");
+    }
 }
 
 // `jar` with a byte of the first `text` in it flipped, so that its entry fails the CRC check.
@@ -721,50 +734,59 @@ fn the_log_says_once_why_nothing_is_guessed() {
     let bad_manifest = damaged(jar_with_manifest("00000/dcx.xml", DCX), b"durs=");
     let much = INFLATE_BUDGET;
     for (what, playlists, jar, budget, want) in [
-        ("a guess", two_features(), good(), much, (true, 0)),
+        ("a guess", two_features(), good(), much, None),
         (
             "an unreadable manifest",
             two_features(),
             bad_manifest,
             much,
-            (false, 1),
+            Some("an embedded manifest cannot be read"),
         ),
         (
             "an unreadable jar",
             two_features(),
             b"not a zip".to_vec(),
             much,
-            (false, 1),
+            Some("a jar cannot be read"),
         ),
-        ("a spent budget", two_features(), good(), 8, (false, 1)),
+        (
+            "a spent budget",
+            two_features(),
+            good(),
+            8,
+            Some("the jars hold more than is searched"),
+        ),
         (
             "more than MAX_CANDIDATES",
             two_features(),
             xlet_jar(&names),
             much,
-            (false, 1),
+            Some("the menus name too many playlists"),
         ),
         (
             "an unreadable playlist",
             unreadable,
             good(),
             much,
-            (false, 1),
+            Some("playlist 00800 cannot be read"),
         ),
         (
             "more than MAX_STAT_READS",
             short.collect(),
             xlet_jar(unknown),
             much,
-            (false, 1),
+            Some("the menus name too many playlists the scan did not keep"),
         ),
     ] {
         let (mut disc, udf) = build_disc(playlists, vec![("00000.jar", jar)], vec![]);
         let (hint, events) = capture(|| resolve_with_budget(&mut disc, &udf, &[], budget));
         let told = events
             .iter()
-            .filter(|e| e.level == tracing::Level::WARN && e.message().contains("not guessed"));
-        assert_eq!((hint.is_some(), told.count()), want, "{what}: {events:?}");
+            .filter(|e| e.message().contains("not guessed"));
+        let told: Vec<_> = told.map(|e| (e.level, e.field("why"))).collect();
+        let line = want.map(|why| (tracing::Level::WARN, Some(why)));
+        assert_eq!(told, Vec::from_iter(line), "{what}");
+        assert_eq!(hint.is_some(), want.is_none(), "{what}");
     }
 }
 
@@ -798,7 +820,7 @@ fn the_candidate_playlists_are_read_within_a_budget() {
     let list = build_mpls(7000, 6);
     let (mut disc, udf) = repeats("PLAYLIST", &twelve(".mpls"), &list, 64 << 20);
     let ids: HashSet<u16> = (0..12).collect();
-    assert!(tier2_score(&mut disc, &udf, &ids, &ids, &[]).is_none());
+    assert!(tier2_score(&mut disc, &udf, &ids, &ids, &[]).is_err());
     let read = data_sectors(&disc);
     assert!(read <= MAX_SECTORS, "{read}");
 }

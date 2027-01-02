@@ -8,6 +8,10 @@ fn scan(reader: &mut dyn SectorRead, fs: &UdfFs) -> Vec<DiscTitle> {
     scan_hddvd_titles(reader, fs).expect("scan")
 }
 
+fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
+    parse_xpl(xpl).unwrap_or_default()
+}
+
 fn names(titles: &[DiscTitle]) -> Vec<&str> {
     titles.iter().map(|t| t.playlist.as_str()).collect()
 }
@@ -967,8 +971,9 @@ fn a_title_without_a_readable_duration_lasts_as_long_as_its_clips() {
 
 // The clips then stand in for the disc's own titles.
 #[test]
-fn a_playlist_that_names_no_clip_is_logged() {
-    for xpl in ["<Playlist/>", "<Playlist><Title/></Playlist>"] {
+fn a_playlist_that_gives_no_title_is_logged_once() {
+    let no_xml = "<Playlist>";
+    for xpl in ["<Playlist/>", "<Playlist><Title/></Playlist>", no_xml] {
         let mut disc = MemDisc::new();
         let fs = make_hddvd_fs_xpl(&mut disc, &[("REAL.EVO", 100, 5000)], xpl.as_bytes());
         let (titles, warned) = warnings(|| scan(&mut disc, &fs));

@@ -30,6 +30,7 @@ fn playlist(clip: &str, streams: Vec<StreamEntry>) -> PlaylistStreams {
     PlaylistStreams {
         clips: Some(crate::mpls::StreamClips::all_in(clip.into())),
         streams,
+        ticks: 0,
     }
 }
 
@@ -61,7 +62,7 @@ fn the_streams_of_a_playlist_become_labels() {
         (
             "audio",
             vec![eng(), fra()],
-            "A1 eng [TrueHD] 'English', A2 fra [AC-3 5.1] 'French'",
+            "A1 eng [TrueHD] 'English', A2 fra [AC-3] 'French'",
         ),
         (
             "subtitles",
@@ -82,7 +83,7 @@ fn the_streams_of_a_playlist_become_labels() {
         (
             "padding",
             vec![eng(), audio(0x1102, 0, 0, 0, ""), fra()],
-            "A1 eng [TrueHD] 'English', A2 fra [AC-3 5.1] 'French'",
+            "A1 eng [TrueHD] 'English', A2 fra [AC-3] 'French'",
         ),
         (
             "a PiP subtitle",
@@ -102,13 +103,13 @@ fn the_streams_of_a_playlist_become_labels() {
                 fra(),
                 pg(0x1201, "deu"),
             ],
-            "A1 eng [TrueHD] 'English', S1 spa [PG] 'Spanish', A2 fra [AC-3 5.1] 'French', \
+            "A1 eng [TrueHD] 'English', S1 spa [PG] 'Spanish', A2 fra [AC-3] 'French', \
              S2 deu [PG] 'German'",
         ),
         (
             "secondary audio",
             vec![with(5, true, audio(0x1A00, 0x83, 3, 1, "eng"))],
-            "A1 eng [TrueHD 2.0] 'English'",
+            "A1 eng [TrueHD] 'English'",
         ),
         (
             "a menu and a Dolby Vision layer",
@@ -144,7 +145,7 @@ fn a_stream_has_one_label_across_playlists() {
     ]);
     assert_eq!(
         shown(&labels),
-        "A1 eng [TrueHD] 'English', A2 fra [AC-3 5.1] 'French', A2 deu [DTS 5.1] 'German', \
+        "A1 eng [TrueHD] 'English', A2 fra [AC-3] 'French', A2 deu [DTS] 'German', \
          A1 eng [TrueHD] 'English'"
     );
     assert_eq!(
@@ -187,21 +188,23 @@ fn retained_labels_are_capped() {
     assert_eq!(labels_of(&playlists).len(), MAX_MPLS_LABELS);
 }
 
-// Each playlist is over a clip of its own, so no stream is one of another playlist.
 #[test]
 fn a_cut_of_the_labels_is_logged_once() {
     let most = MAX_MPLS_LABELS as u16;
-    for (stream_counts, warnings) in [
-        (&[most][..], 0),
-        (&[most + 1], 1),
-        (&[most, 1], 1),
-        (&[most + 1, 1], 1),
+    // Each playlist by its clip and its number of streams.
+    for (playlists, warnings) in [
+        (&[(1, most)][..], 0),
+        (&[(1, most + 1)], 1),
+        (&[(1, most), (2, 1)], 1),
+        (&[(1, most + 1), (2, 1)], 1),
+        // The streams of the second have their labels already.
+        (&[(1, most), (1, 5)], 0),
     ] {
         let mut kept = Playlists::default();
         let mut names = Vec::new();
-        for (id, &count) in (800..).zip(stream_counts) {
+        for (id, &(clip, count)) in (800..).zip(playlists) {
             let item = crate::mpls::PlayItem {
-                clip_id: format!("{id:05}"),
+                clip_id: format!("{clip:05}"),
                 ..Default::default()
             };
             let streams = (1..=count).map(|pid| audio(pid, 0x81, 6, 1, "eng"));
@@ -218,7 +221,7 @@ fn a_cut_of_the_labels_is_logged_once() {
         let (got, events) = capture(|| parse(&mut disc, &udf, &kept));
         assert_eq!(got.expect("labels").labels.len(), MAX_MPLS_LABELS);
         let warned = events.iter().filter(|e| e.level == tracing::Level::WARN);
-        assert_eq!(warned.count(), warnings, "{stream_counts:?}");
+        assert_eq!(warned.count(), warnings, "{playlists:?}");
     }
 }
 
@@ -252,34 +255,6 @@ fn every_coding_type_with_a_name() {
     ] {
         assert_eq!(codec_name(coding_type), want, "{coding_type:#04x}");
     }
-}
-
-#[test]
-fn an_audio_hint_has_the_channels_and_rate_that_are_stated() {
-    for (coding_type, format, rate, want) in [
-        (0x83, 1, 1, "TrueHD mono"),
-        (0x83, 3, 1, "TrueHD 2.0"),
-        (0x81, 6, 1, "AC-3 5.1"),
-        (0x82, 6, 1, "DTS 5.1"),
-        // It may be 7.1.
-        (0x83, 6, 1, "TrueHD"),
-        (0x86, 6, 1, "DTS-HD MA"),
-        (0x83, 12, 1, "TrueHD"),
-        (0x83, 0, 1, "TrueHD"),
-        (0x83, 6, 4, "TrueHD 96kHz"),
-        (0x83, 12, 4, "TrueHD 96kHz"),
-        (0x83, 6, 14, "TrueHD 96kHz"),
-        (0x83, 6, 5, "TrueHD 192kHz"),
-        (0x83, 6, 12, "TrueHD 192kHz"),
-        (0x83, 3, 4, "TrueHD 2.0 96kHz"),
-        (0x00, 6, 1, ""),
-    ] {
-        let entry = audio(0x1100, coding_type, format, rate, "eng");
-        let hint = build_codec_hint(StreamLabelType::Audio, &entry);
-        assert_eq!(hint, want, "{coding_type:#04x} {format} {rate}");
-    }
-    let entry = audio(0x1200, 0x90, 1, 4, "eng");
-    assert_eq!(build_codec_hint(StreamLabelType::Subtitle, &entry), "PG");
 }
 
 #[test]

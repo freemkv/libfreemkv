@@ -377,8 +377,6 @@ fn one_angle_of_a_block_is_played() {
         let title = parse_pgc(&build_pgc([0; 4], &cells, &[]), 0, 1).expect("a PGC");
         let got: Vec<u32> = played_cells(&title.cells).map(|c| c.first_sector).collect();
         assert_eq!(got, played, "{categories:x?}");
-        let first = played.first().map_or(0, |&c| c as usize);
-        assert_eq!(title.feature_start_cell(), first, "{categories:x?}");
     }
 }
 

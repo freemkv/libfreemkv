@@ -11,8 +11,7 @@ pub mod coding_type;
 #[doc(hidden)]
 pub mod diag;
 mod disc_name;
-#[doc(hidden)]
-pub mod dvd;
+mod dvd;
 #[doc(hidden)]
 pub mod dvd_streams;
 mod error;

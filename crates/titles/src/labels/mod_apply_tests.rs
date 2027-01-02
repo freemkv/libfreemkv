@@ -393,21 +393,6 @@ fn a_codec_hint_is_consistent_with_its_own_codec_family() {
     }
 }
 
-#[test]
-fn codec_hint_adds_detail_atmos_and_dtsx_only() {
-    for hint in ["Dolby Atmos", "DTS:X", "DTS-X 7.1", "dtsx"] {
-        assert!(codec_hint_adds_detail(hint), "{hint}");
-    }
-    for hint in [
-        "Dolby TrueHD",
-        "DTS-HD Master Audio",
-        "Dolby Digital Plus 5.1",
-        "",
-    ] {
-        assert!(!codec_hint_adds_detail(hint), "{hint}");
-    }
-}
-
 // The slot index answers as a scan of the list does: the first vendor label of a slot counts,
 // one that names its own stream never does, and the top slot is per type.
 #[test]
