@@ -9,7 +9,9 @@ on:
     # dev only: qa gets the exact commit dev already passed (qa.yml adds the
     # release-candidate checks), and main only ever receives the release commit.
     branches: [dev]
+  # A draft runs only changelog, lint and test. Marking it ready starts the rest.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # Rapid pushes supersede their own in-progress runs instead of stacking. A push titled as a lone
 # version bump may test nothing, so it has a group of its own: it cancels no run, and no later
@@ -126,7 +128,7 @@ jobs:
   # The drive code of macOS and Windows: no job above compiles it.
   lint-macos:
     needs: resolve-msrv
-    if: needs.resolve-msrv.outputs.bump != 'true'
+    if: github.event.pull_request.draft != true && needs.resolve-msrv.outputs.bump != 'true'
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',lint-macos,') && '["self-hosted","native","macOS","ARM64"]' || '"macos-latest"') }}
     timeout-minutes: 30
     steps: &lint-os
@@ -152,7 +154,7 @@ jobs:
 
   lint-windows:
     needs: resolve-msrv
-    if: needs.resolve-msrv.outputs.bump != 'true'
+    if: github.event.pull_request.draft != true && needs.resolve-msrv.outputs.bump != 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps: *lint-os
@@ -210,7 +212,7 @@ jobs:
   # path dep from manifest RESOLUTION.
   loom:
     needs: resolve-msrv
-    if: needs.resolve-msrv.outputs.bump != 'true'
+    if: github.event.pull_request.draft != true && needs.resolve-msrv.outputs.bump != 'true'
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',loom,') && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     timeout-minutes: 30
     env:
@@ -246,7 +248,7 @@ jobs:
 
   deny:
     needs: resolve-msrv
-    if: needs.resolve-msrv.outputs.bump != 'true'
+    if: github.event.pull_request.draft != true && needs.resolve-msrv.outputs.bump != 'true'
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',deny,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deny,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
     steps:
@@ -277,7 +279,7 @@ jobs:
   # engine fixture break the moment it landed, so it stays on the dev fast lane.
   consumers:
     needs: resolve-msrv
-    if: needs.resolve-msrv.outputs.bump != 'true'
+    if: github.event.pull_request.draft != true && needs.resolve-msrv.outputs.bump != 'true'
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',consumers,') && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     timeout-minutes: 60
     # Seven linkers at once ran out of memory on the debug info, which no test needs.
@@ -357,7 +359,7 @@ jobs:
   # targets in codecov.yml.
   coverage:
     needs: resolve-msrv
-    if: needs.resolve-msrv.outputs.bump != 'true'
+    if: github.event.pull_request.draft != true && needs.resolve-msrv.outputs.bump != 'true'
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',coverage,') && '["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     timeout-minutes: 45
     steps:

@@ -7,6 +7,7 @@ on:
     branches: [dev]
     paths: ['src/**', 'crates/**', 'tests/**', 'build.rs', 'Cargo.toml', '.github/workflows/freebsd.yml']
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: ['src/scsi/**', 'src/io/**', 'src/platform/**', 'src/drive/**', 'src/mux/network*', 'build.rs', 'Cargo.toml', '.github/workflows/freebsd.yml']
 
 concurrency:
@@ -18,6 +19,7 @@ permissions:
 
 jobs:
   freebsd:
+    if: github.event.pull_request.draft != true
     # Our own machines cannot start the virtual machine, so never self-hosted.
     runs-on: ubuntu-latest
     timeout-minutes: 90
