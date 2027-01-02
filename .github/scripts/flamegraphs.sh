@@ -23,6 +23,7 @@ moved=$(awk '{ printf "s~\\b%s\\b~%s~g\n", $1, $2 }' <<'MOVED'
 libfreemkv::(aacs|css|udf) \1
 libfreemkv::dirimage udf::dirimage
 libfreemkv::io::file_sector_source udf::file_sector_source
+libfreemkv::(drive|halt|identity|scsi) drive::\1
 libfreemkv::bdnav menus::bluray
 libfreemkv::dvdnav menus::dvd
 libfreemkv::(clpi|ifo|labels|mpls) titles::\1
