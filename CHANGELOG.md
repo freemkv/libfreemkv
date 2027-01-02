@@ -29,6 +29,7 @@
 ### Changed
 
 - `labels::analyze`, `labels::fill_defaults`, `labels::vocab` and the types that only they used are removed: no program used them. `labels::apply` names the streams as before.
+- MKV: the writer keeps what it knows of each track in one list. Files and speed stay as they are.
 - `DiscInputs::volume_label` and `ResolveCtx::title` are removed: no key source asks for the title of a disc.
 - `PesFrame::serialize` and `PesFrame::deserialize` are the functions `pes::serialize` and `pes::deserialize`. The bytes are the same.
 

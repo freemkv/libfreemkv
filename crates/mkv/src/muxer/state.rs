@@ -9,6 +9,24 @@ pub(super) struct CuePoint {
     pub(super) cluster_pos: u64, // relative to Segment start
 }
 
+/// What the frame path asks of a track, set once with the header.
+#[derive(Clone, Copy)]
+pub(super) struct TrackTraits {
+    /// By type, not by index 0: a title can carry a second video track (a Dolby Vision
+    /// enhancement layer), whose B-frame PTS steps back just as legitimately.
+    pub(super) is_video: bool,
+    /// Its blocks always carry a BlockDuration: the track has no DefaultDuration, and ffmpeg
+    /// reports "Timestamps are unset in a packet" for a bare `SimpleBlock` (issue #52).
+    pub(super) is_subtitle: bool,
+    /// `S_VOBSUB`, whose SPU carries its own display duration.
+    pub(super) is_vobsub: bool,
+    /// It declared the `mvcC` BlockAdditionMapping, without which a `BlockAdditional` with
+    /// BlockAddID 2 does not conform and is dropped.
+    pub(super) has_mvc_mapping: bool,
+    /// DefaultDuration in ns (0 = none).
+    pub(super) default_duration_ns: u64,
+}
+
 /// Per-track state keyed by muxer track index: one slot per track instead of a hashed
 /// map, since the frame path consults several on every frame. Iterates in track order.
 pub(super) struct TrackMap<V> {
