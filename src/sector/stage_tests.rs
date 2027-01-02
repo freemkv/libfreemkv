@@ -230,7 +230,7 @@ fn one_pack_test_serves_disc_and_file() {
     ] {
         assert_eq!(scrambled_at(&s), None);
         let mut region = s.clone();
-        crate::css::descramble_region(&mut region, &mut [0x42; 5]).unwrap();
+        ::css::descramble_region(&mut region, &mut [0x42; 5]);
         assert_eq!(region, s, "the disc path's descramble leaves it untouched");
     }
 }

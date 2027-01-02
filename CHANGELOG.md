@@ -13,7 +13,6 @@
 
 ### Changed
 
-- The title scan logs under the target `titles`, where it logged under `freemkv::disc` and `freemkv::scan`, and names the cause in words instead of an error code.
 - `DiscInputs::volume_label` is removed, as no key source is given the title of a disc any more. `ResolveCtx::title` has a default and goes next.
 
 ### Fixed
@@ -868,7 +867,7 @@
 - Debug log lines of the CSS cipher carry the target `css`, not `freemkv::css`. Add `css=debug` to a log filter that names `freemkv`.
 - Log lines of the key derivation carry the target `aacs`, not `freemkv::disc`. Add `aacs=warn` to a log filter that names `freemkv`.
 - Log lines of the file system reader carry the target `udf`, not `freemkv::udf`, and say what failed (`error`) where they had a `code`. Add `udf=warn` to a log filter that names `freemkv`.
-- Log lines about playlists, IFO files and disc navigation carry the target `titles`, not `freemkv::scan`, `freemkv::mpls` or `freemkv::dvdnav`, and say what failed (`error`) where they had a `code`. Add `titles=warn` to a log filter that names `freemkv`.
+- Log lines about titles, playlists, IFO files and disc navigation carry the target `titles`, not `freemkv::disc`, `freemkv::scan`, `freemkv::mpls` or `freemkv::dvdnav`, and say what failed (`error`) where they had a `code`. Add `titles=warn` to a log filter that names `freemkv`.
 - `disc::ContentFormat` may gain formats: a `match` on it outside the library needs a `_` arm.
 - The methods of `UdfFs` return `udf::Error`. `libfreemkv::Error` is made from it with `?` or `Error::from`, with the code it always had. They take any `udf::SectorRead`: `dyn SectorSource`, `Drive`, `FileSectorSource` and `DirImage` are ones.
 - `aacs::variant::{derive_media_key_variant, media_key_variant_from_kp}` take the key correction data as a last argument (`&[0; 16]` is what they used), as the library holds none.
@@ -880,7 +879,7 @@
 - AACS and CSS items nothing calls: `aacs::{host_certs, index_select}`, `aacs::PATH_MKB_RW`, `aacs::content::ts_packet_total`, `aacs::derive::probe::{mkb_subdiff, mkb_cvalues, mkb_record_body}`, `aacs::inf::{read_mkb_from_drive, read_mkb_pack}`, `ContentCert::cc_id`, `aacs::mkb::{mkb_find_subdiff_records, mkb_find_cvalues, mkb_is_uhd}`, `aacs::segment::{fmts_key_ranges, segment_for_unit, lba_byte_offset}` and the `Segment` range helpers, `SegmentKeyTable::record_payload`, `UnitKey::is_default_index`, `aacs::types::DiscEntry`, `css::{crack_key_outcome, has_scramble_flag_bits}`, `css::keyless::recover_title_key`. `decrypt::decrypt_sectors_in_content` is `decrypt_sectors`, which no longer takes the unit key index it ignored.
 - The image writer and block sinks nothing calls: `write_image`, `io::image_writer`, `io::block_sink` (`BlockSink`, `IsoSink`, `NullBlockSink`, `open_block_sink`) and `io::open_tree_sink`. `freemkv_engine::copy` writes an image and `Disc::extract_tree` a folder. `io::{null_device, is_null_device}` stay.
 - `PrefetchedSectorSource`, which nothing used since the mux demuxes on its read thread, and `ExtentWalk::total_sectors`.
-- Public items no program uses: `PesSink::info` and the title argument of `NullStream` (now a unit struct), `NetworkStream::{listen, listen_with_halt, accept_from, accept_from_with_halt}` and `StdioStream::input` (use `input()`), `Source::{session_mut, into_session, into_image, reader_mut}`, the deprecated `Mp4SkipReason` and `Mp4FitReport`, `Disc::{read_aacs_inputs_from_dir, read_aacs_inputs_from_drive, stream_content_ranges}`, `AacsState::uk_ro_bytes` (use `uk_ro`), `Drive::{set_bus_content_ranges, unlocker_name, is_unlocked, enable_recovered_error_reporting}`, `BusMap::{from_files, from_ranges, covered_ranges}`, `Error::is_marginal_read`, `ScsiSense::{is_marginal, is_medium_error, is_data_protect, is_aborted_command}` (compare `sense_key`), `DriveHolder::{role, is_finished}`, `DriveId::match_key`, `KeyEvidence::{scope, media}` and `DirImage::data_bytes`.
+- Public items no program uses: `PesSink::info` and the title argument of `NullStream` (now a unit struct), `NetworkStream::{listen, listen_with_halt, accept_from, accept_from_with_halt}` and `StdioStream::input` (use `input()`), `Source::{session_mut, into_session, into_image, reader_mut}`, the deprecated `Mp4SkipReason` and `Mp4FitReport`, `Disc::{read_aacs_inputs_from_dir, read_aacs_inputs_from_drive, stream_content_ranges}`, `AacsState::uk_ro_bytes` (use `uk_ro`), `Drive::{set_bus_content_ranges, unlocker_name, is_unlocked, enable_recovered_error_reporting}`, `BusMap::{from_files, from_ranges, covered_ranges}`, `Error::is_marginal_read`, `ScsiSense::{is_marginal, is_medium_error, is_data_protect, is_aborted_command}` (compare `sense_key`), `DriveHolder::{role, is_finished}`, `DriveId::match_key`, `KeyEvidence::{scope, media}`, `DirImage::data_bytes`, `decrypt_sectors` and `css::descramble_region` (the crate `css` has it, without a result).
 
 ## [1.8.15] — 2026-12-30
 
