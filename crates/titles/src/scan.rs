@@ -11,6 +11,7 @@ use udf::{SectorRead, UdfFs};
 pub struct Scan {
     /// In no particular order. HD DVD titles have no `streams`: the disc does not list them.
     pub titles: Vec<DiscTitle>,
+    /// Whether its files are transport or program streams.
     pub content_format: ContentFormat,
     /// The region, where the disc is a DVD.
     pub dvd_region: Option<DiscRegion>,
@@ -39,9 +40,12 @@ pub fn scan<R: SectorRead + ?Sized>(mut reader: &mut R, fs: &UdfFs) -> Result<Sc
     } else if fs.find_dir("/VIDEO_TS").is_some() {
         scan.content_format = ContentFormat::DvdPs;
         let (titles, first_play, region) = dvd::scan_dvd_titles(&mut reader, fs)?;
-        // A navigation that ends at an entry without video names no film.
-        scan.first_play =
-            first_play.filter(|id| titles.iter().any(|t| t.playlist_id == *id && t.has_video()));
+        // A navigation that ends at a title without cells names no film.
+        scan.first_play = first_play.filter(|id| {
+            titles
+                .iter()
+                .any(|t| t.playlist_id == *id && t.size_bytes > 0)
+        });
         scan.dvd_region = Some(region);
         scan.titles = titles;
     }

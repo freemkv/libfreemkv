@@ -78,7 +78,7 @@ pub fn length_prefixed(nals: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// H.264 SPS options (defaults: High 4.0 1920×1080 progressive, POC type 0, no VUI).
+/// H.264 SPS options (defaults: High 4.0 1920×1088 progressive, POC type 0, no VUI).
 #[derive(Clone)]
 pub struct H264Sps {
     pub profile_idc: u8,

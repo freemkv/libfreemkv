@@ -38,6 +38,26 @@ pub fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
 }
 
+/// Frames of a TrueHD track cut by the parser from packets of (units, PTS in 90 kHz ticks).
+pub fn truehd_frames(track: usize, packets: &[(usize, i64)]) -> Vec<Frame> {
+    use crate::codec::{CodecParser as _, truehd::TrueHdParser};
+    // 200 bytes long by its header, and no restart point.
+    let mut unit = [0x11; 200];
+    unit[..4].copy_from_slice(&[0, 100, 0, 0]);
+    let mut parser = TrueHdParser::new();
+    let mut units = Vec::new();
+    for &(n, pts) in packets {
+        units.extend(parser.parse(&make_pes(unit.repeat(n), Some(pts))));
+    }
+    units.extend(parser.flush());
+    let frames = units.into_iter().map(|u| Frame::from_unit(track, u));
+    frames.collect()
+}
+
+/// Packets of an undamaged TrueHD track whose second and third time are over one unit early.
+pub const TRUEHD_EARLY_TIMES: [(usize, i64); 4] =
+    [(4, 90_000), (2, 90_150), (1, 90_225), (1, 90_450)];
+
 // A xorshift for the property fuzzes; seed it through `mix`.
 pub struct Rng(pub u64);
 

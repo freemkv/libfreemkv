@@ -34,7 +34,7 @@ const DSI_NEXT_ILVU_SA: usize = DSI_DATA + 32 + 6;
 const NO_NEXT_ILVU: u32 = 0x7FFF_FFFF;
 
 // Most interleaved units one scan reads, and again adds to its titles.
-const MAX_SCAN_UNITS: usize = 1 << 22;
+const MAX_SCAN_UNITS: usize = if cfg!(test) { 1 << 12 } else { 1 << 22 };
 // A cell's walked units, shared by the titles that name it, or why there are none.
 type UnitChain = std::result::Result<Rc<[Extent]>, &'static str>;
 const CHAIN_UNREADABLE: &str = "unit chain unreadable";
@@ -48,8 +48,8 @@ pub(crate) fn extents_bytes(extents: &[Extent]) -> u64 {
 }
 
 // An interleaved cell's own units, each unit's nav pack naming the next, clipped to the cell.
-// `room`: units the scan may still read. `Ok(None)` when it is spent or a pack does not read
-// whole or parse: the caller takes the cell's range. `Err` when reading is over.
+// `room`: units the scan may still read. `Ok(None)` when it is spent, a pack does not read whole
+// or parse, or the chain ends early: the caller takes the cell's range. `Err` when reading is over.
 fn walk_units(
     reader: &mut dyn SectorRead,
     vob_start: u32,
@@ -97,7 +97,13 @@ fn walk_units(
         };
         at = next;
     }
-    Ok((!units.is_empty()).then_some(units))
+    // A chain that ends before the cell's last VOBU is damaged. A last VOBU outside the cell is
+    // no evidence.
+    let known = (cell.first_sector..=cell.last_sector).contains(&cell.last_vobu);
+    let cut = units
+        .last()
+        .is_none_or(|u| known && u.start_lba - vob_start + (u.sector_count - 1) < cell.last_vobu);
+    Ok((!cut).then_some(units))
 }
 
 // A cell's VOB-relative sectors `first..=last` as read from the VOB at `vob_start`,
@@ -338,10 +344,11 @@ pub(crate) fn scan_dvd_titles(
             let in_head = times.iter().filter(|&&t| t <= 0.0).count();
             let skipped = in_head.saturating_sub(1);
             let mut chapters = numbered_chapters(times.iter().skip(skipped).copied());
-            // Names fit only when the marks are the parts they name.
-            let marked = dvd_title.ptt_programs;
+            // Names fit only when the marks are the parts they name, or without a part list the
+            // programs.
+            let marked = dvd_title.ptt_programs.unwrap_or(times.len());
             let names = dvd_info.chapter_names.get(&key);
-            let names = names.filter(|n| marked.is_none_or(|parts| parts == n.len()));
+            let names = names.filter(|n| n.len() == marked);
             for (chapter, name) in chapters
                 .iter_mut()
                 .zip(names.into_iter().flatten().skip(skipped))

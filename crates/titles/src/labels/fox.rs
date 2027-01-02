@@ -37,7 +37,7 @@ pub fn detect(reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
 // A stream's `dial` (regional dialect) is not read, so two tracks of one language can look alike.
 pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let data = super::read_jar_file(reader, udf, "dcx.xml")?;
-    let text = String::from_utf8_lossy(&data);
+    let text = crate::xml_text(&data);
     let feature = select_feature_playlist(&text)?;
     super::feature_result(udf, feature, labels_from_feature(feature))
 }

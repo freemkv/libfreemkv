@@ -810,3 +810,77 @@ fn a_false_first_header_is_not_a_frame() {
         assert!(f.iter().all(|fr| fr.data == mp2), "head {head:02x?}");
     }
 }
+
+// A damaged free-format header does not teach twice the frame size: only its own frame is lost.
+#[test]
+fn a_damaged_free_format_header_does_not_double_the_size() {
+    // Layer II and Layer I, 48 kHz; the padding of every other frame is one slot.
+    for (layer, slot) in [(2u8, 1usize), (3, 4)] {
+        let frames: Vec<Vec<u8>> = (0..9)
+            .map(|i| {
+                let padding = i % 2;
+                let mut f = mpa(3, layer, 0, 1, padding as u8, 0);
+                f.resize(300 + padding * slot, 0x55);
+                f
+            })
+            .collect();
+        // The first packet holds more than six frames, or two and a half.
+        for (bad, cut) in [(1, 2000), (2, 2000), (3, 2000), (1, 750), (2, 750)] {
+            let mut sent = frames.clone();
+            sent[bad][..2].fill(0);
+            let sent = sent.concat();
+            let mut p = MpegAudioParser::new();
+            let mut f = p.parse(&make_pes(sent[..cut].to_vec(), Some(0)));
+            f.extend(p.parse(&make_pes(sent[cut..].to_vec(), None)));
+            f.extend(p.flush());
+            let want: Vec<usize> = (0..9).filter(|&i| i != bad).collect();
+            let got: Vec<&[u8]> = f.iter().map(|f| &f.data[..]).collect();
+            let kept: Vec<&[u8]> = want.iter().map(|&i| &frames[i][..]).collect();
+            assert_eq!(got, kept, "layer code {layer}, frame {bad}");
+            let ns = if layer == 2 { 24_000_000 } else { 8_000_000 };
+            let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+            let slots: Vec<i64> = want.iter().map(|&i| i as i64 * ns).collect();
+            assert_eq!(pts, slots, "layer code {layer}, frame {bad}");
+            assert_eq!(p.lost_units(), 1, "layer code {layer}, frame {bad}");
+        }
+    }
+}
+
+// A packet past the buffer bound is framed in pieces; its time names its first frame.
+#[test]
+fn a_packet_larger_than_the_buffer_keeps_its_frames() {
+    let mut frame = vec![0xFF, 0xFD, 0xA4, 0]; // Layer II, 192 kbit/s, 48 kHz
+    frame.resize(576, 0x55);
+    let mut pes = make_pes(frame.repeat(1900), Some(90_000));
+    pes.source = Some(crate::SourcePos::at_byte(7_777));
+    pes.discontinuity = true;
+    let mut p = MpegAudioParser::new();
+    let mut f = p.parse(&pes);
+    f.extend(p.flush());
+    assert_eq!(f.len(), 1900);
+    for (i, got) in (0i64..).zip(&f) {
+        assert_eq!(got.data, frame);
+        assert_eq!(got.pts_ns, 1_000_000_000 + i * 24_000_000);
+        assert_eq!(got.source, pes.source);
+    }
+    assert!(f[0].discontinuity);
+    assert!(!f[1899].discontinuity);
+    assert_eq!(p.lost_units(), 0);
+}
+
+// The frames of a free-format stream become twice as long at a join that nothing flags.
+#[test]
+fn a_free_format_size_can_double() {
+    let frame = |n: usize| {
+        let mut f = free_frame();
+        f.resize(n, 0xAA);
+        f
+    };
+    let sent = [frame(200).repeat(3), frame(400).repeat(4)].concat();
+    let mut p = MpegAudioParser::new();
+    let mut f = p.parse(&make_pes(sent, Some(0)));
+    f.extend(p.flush());
+    let sizes: Vec<usize> = f.iter().map(|f| f.data.len()).collect();
+    assert_eq!(sizes, [200, 200, 200, 400, 400, 400, 400]);
+    assert_eq!(p.lost_units(), 0);
+}

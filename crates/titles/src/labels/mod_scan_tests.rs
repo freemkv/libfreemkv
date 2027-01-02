@@ -100,3 +100,28 @@ fn a_label_binds_by_the_clip_that_supplied_the_streams() {
         assert_eq!(titles[0], [(0x1100, want.to_string())]);
     }
 }
+
+/// A menu counts a track that its playlist lists twice as two: the labels behind it still fit.
+#[test]
+fn a_label_finds_its_track_behind_a_repeated_entry() {
+    let vendor = [
+        audio_label(1, "eng", "", "Main"),
+        audio_label(2, "eng", "", "Again"),
+        audio_label(3, "fra", "", "Dub"),
+        audio_label(4, "eng", "", "Commentary"),
+    ];
+    let streams = [
+        (0x1100, 0x83, "eng"),
+        (0x1100, 0x83, "eng"),
+        (0x1101, 0x81, "fra"),
+        (0x1102, 0x81, "eng"),
+    ];
+    let items: [StnItem; 1] = [(b"00010", 7000, &streams)];
+    let titles = scan_labelled(&[("00800.mpls", &items)], &vendor);
+    let want = [
+        (0x1100, "(Main) Dolby TrueHD".to_string()),
+        (0x1101, "(Dub) Dolby Digital 5.1".to_string()),
+        (0x1102, "(Commentary) Dolby Digital 5.1".to_string()),
+    ];
+    assert_eq!(titles[0], want);
+}

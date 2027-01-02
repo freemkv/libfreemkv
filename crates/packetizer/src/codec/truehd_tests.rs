@@ -462,7 +462,8 @@ fn discontinuity_drops_truncated_partial() {
         discontinuity: true,
         ..pes_packet(0x1100, Some(180000), fresh.clone())
     };
-    let frames = parser.parse(&pes2);
+    let mut frames = parser.parse(&pes2);
+    frames.extend(parser.flush());
     assert_eq!(frames.len(), 1, "exactly one clean unit across the gap");
     assert_eq!(
         frames[0].data.len(),
@@ -490,7 +491,8 @@ fn a_long_zero_word_run_is_drained_once_not_per_word() {
     // A real unit follows, so the run has a clean end to detect.
     data.extend_from_slice(&make_truehd_unit(100));
     let pes = make_pes(data, Some(90000));
-    let frames = parser.parse(&pes);
+    let mut frames = parser.parse(&pes);
+    frames.extend(parser.flush());
     assert_eq!(frames.len(), 1, "the trailing real unit is still emitted");
     assert_eq!(frames[0].data.len(), 100);
     assert!(
@@ -506,7 +508,8 @@ fn parse_multiple_units_incrementing_pts() {
     let mut data = make_truehd_unit(100);
     data.extend_from_slice(&make_truehd_unit(120));
     let pes = make_pes(data, Some(90000));
-    let frames = parser.parse(&pes);
+    let mut frames = parser.parse(&pes);
+    frames.extend(parser.flush());
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].data.len(), 100);
     assert!(!frames[0].keyframe, "no major sync, no keyframe");
@@ -526,12 +529,13 @@ fn pes_pts_lagging_the_au_cadence_never_emits_backward() {
     let mut d1 = au.clone();
     d1.extend_from_slice(&au);
     d1.extend_from_slice(&au);
-    let f1 = parser.parse(&make_pes(d1, Some(90000)));
-    assert_eq!(f1.len(), 3);
-    let last1 = f1.last().unwrap().pts_ns;
+    let mut frames = parser.parse(&make_pes(d1, Some(90000)));
     // PES2's PTS (90001) maps to fewer ns than the running cadence.
-    let f2 = parser.parse(&make_pes(au.clone(), Some(90001)));
+    frames.extend(parser.parse(&make_pes(au.clone(), Some(90001))));
+    frames.extend(parser.flush());
+    let (f1, f2) = frames.split_at(3);
     assert_eq!(f2.len(), 1);
+    let last1 = f1[2].pts_ns;
     assert!(
         f2[0].pts_ns >= last1,
         "AU pts must not go backward when PES PTS lags the cadence: got {} after {}",
@@ -550,14 +554,15 @@ fn clip_boundary_pts_reset_is_adopted_not_clamped() {
     // Clip 1: an AU at PES PTS = 10s (90000 ticks/s → 900_000 ticks). Buffer
     // empties, so the next PES seeds a fresh base.
     let clip1_pts = 90_000 * 10; // 10 s in 90 kHz ticks
-    let f1 = parser.parse(&make_pes(au.clone(), Some(clip1_pts)));
-    assert_eq!(f1.len(), 1);
-    let last1 = f1[0].pts_ns;
-    assert_eq!(last1, pts_to_ns(clip1_pts));
+    let mut frames = parser.parse(&make_pes(au.clone(), Some(clip1_pts)));
     // Clip 2: PES PTS resets to 0 — 10 s backward, far beyond the 3 s
     // discontinuity threshold. Must be adopted, not clamped to the cadence.
-    let f2 = parser.parse(&make_pes(au.clone(), Some(0)));
+    frames.extend(parser.parse(&make_pes(au.clone(), Some(0))));
+    frames.extend(parser.flush());
+    let (f1, f2) = frames.split_at(1);
     assert_eq!(f2.len(), 1);
+    let last1 = f1[0].pts_ns;
+    assert_eq!(last1, pts_to_ns(clip1_pts));
     assert_eq!(
         f2[0].pts_ns, 0,
         "clip-boundary PTS reset must be adopted raw (got {}, expected the \
@@ -584,7 +589,8 @@ fn continuation_pes_pts_does_not_override_au_in_progress() {
 
     // Continuation PES carries a later PTS that must be ignored for this AU.
     let pes2 = make_pes(unit[mid..].to_vec(), Some(99999));
-    let frames = parser.parse(&pes2);
+    let mut frames = parser.parse(&pes2);
+    frames.extend(parser.flush());
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].data.len(), 200);
     assert_eq!(
@@ -599,12 +605,13 @@ fn new_au_after_empty_buffer_takes_new_pes_pts() {
     // After an AU fully drains (buffer empty), the next PES legitimately
     // seeds a fresh PTS base.
     let mut parser = TrueHdParser::new();
-    let f1 = parser.parse(&make_pes(make_truehd_unit(200), Some(90000)));
-    assert_eq!(f1.len(), 1);
-    assert_eq!(f1[0].pts_ns, pts_to_ns(90000));
+    let mut frames = parser.parse(&make_pes(make_truehd_unit(200), Some(90000)));
 
     // Buffer is now empty; a new PES with a new PTS starts a new AU.
-    let f2 = parser.parse(&make_pes(make_truehd_unit(200), Some(180000)));
+    frames.extend(parser.parse(&make_pes(make_truehd_unit(200), Some(180000))));
+    frames.extend(parser.flush());
+    let (f1, f2) = frames.split_at(1);
+    assert_eq!(f1[0].pts_ns, pts_to_ns(90000));
     assert_eq!(f2.len(), 1);
     assert_eq!(
         f2[0].pts_ns,
@@ -621,7 +628,8 @@ fn zero_length_au_drains_full_header() {
     let mut parser = TrueHdParser::new();
     let mut data = vec![0x00, 0x00, 0x01, 0x90]; // length=0, timing=0x0190
     data.extend_from_slice(&make_truehd_unit(200));
-    let frames = parser.parse(&make_pes(data, Some(90000)));
+    let mut frames = parser.parse(&make_pes(data, Some(90000)));
+    frames.extend(parser.flush());
     assert_eq!(frames.len(), 1, "real unit parses after zero-length header");
     assert_eq!(frames[0].data.len(), 200);
 }
@@ -635,14 +643,15 @@ fn unmappable_ac3_header_resyncs_not_stalls() {
     let mut data = vec![0x0B, 0x77, 0x00, 0x00, 0xC0, 0x00];
     // A clean TrueHD AU follows.
     data.extend_from_slice(&make_truehd_unit(200));
-    let frames = parser.parse(&make_pes(data, Some(90000)));
+    let mut frames = parser.parse(&make_pes(data, Some(90000)));
+    assert!(parser.acc.is_empty(), "buffer fully consumed, no stall");
+    frames.extend(parser.flush());
     assert_eq!(
         frames.len(),
         1,
         "TrueHD AU behind a bad header is recovered"
     );
     assert_eq!(frames[0].data.len(), 200);
-    assert!(parser.acc.is_empty(), "buffer fully consumed, no stall");
 }
 
 #[test]
@@ -657,7 +666,8 @@ fn truehd_au_with_0b77_head_not_stolen_by_ac3() {
     let mut unit = vec![0u8; 5870];
     unit[0] = 0x0B; // 0xB high nibble of the 12-bit length, check nibble 0
     unit[1] = 0x77; // low byte of length 0xB77
-    let frames = parser.parse(&make_pes(unit, Some(90000)));
+    let mut frames = parser.parse(&make_pes(unit, Some(90000)));
+    frames.extend(parser.flush());
     assert_eq!(frames.len(), 1, "0x0B77-headed TrueHD AU kept whole");
     assert_eq!(
         frames[0].data.len(),
@@ -795,7 +805,8 @@ fn au_length_uses_low_12_bits_only() {
     let mut unit = vec![0u8; 512];
     unit[0] = 0xF1; // high nibble 0xF must be masked off
     unit[1] = 0x00;
-    let f = parser.parse(&make_pes(unit, Some(90000)));
+    let mut f = parser.parse(&make_pes(unit, Some(90000)));
+    f.extend(parser.flush());
     assert_eq!(f.len(), 1);
     assert_eq!(
         f[0].data.len(),
@@ -928,7 +939,8 @@ fn ac3_frame_at_head_needs_more_when_buffer_short() {
     );
     let mut rest = ac3[100..].to_vec();
     rest.extend_from_slice(&make_truehd_unit(200));
-    let f = parser.parse(&make_pes(rest, None));
+    let mut f = parser.parse(&make_pes(rest, None));
+    f.extend(parser.flush());
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].data.len(), 200);
 }
@@ -1049,7 +1061,8 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
 
     let mut p2 = make_pes(unit[200..].to_vec(), Some(180_000));
     p2.source = Some(crate::SourcePos::at_byte(9_000));
-    let frames = parser.parse(&p2);
+    let mut frames = parser.parse(&p2);
+    frames.extend(parser.flush());
     assert!(!frames.is_empty(), "the completed unit is emitted");
     assert_eq!(
         frames[0].source.map(|s| s.byte),
@@ -1333,6 +1346,7 @@ fn drop_reason_labels_are_the_logged_names() {
     assert_eq!(DropReason::BufferLimit.as_str(), "buffer-limit");
     assert_eq!(DropReason::Truncated.as_str(), "truncated");
     assert_eq!(DropReason::Zeros.as_str(), "zeros");
+    assert_eq!(DropReason::NoFrame.as_str(), "no-frame");
 }
 
 // An MLP major sync has no extension flag: byte 25 belongs to the words its checksum covers.
@@ -1450,4 +1464,398 @@ fn units_are_added_to_the_callers_list_byte_for_byte() {
     assert_eq!(out[0].pts_ns, pts_to_ns(90_000));
     assert_eq!(out[2].pts_ns, pts_to_ns(90_000) + 2 * AU_DURATION_NS);
     assert_eq!(out[3].pts_ns, pts_to_ns(180_000));
+}
+
+// The times of every frame that the packets `(data, pts)` give.
+fn times_of(parser: &mut TrueHdParser, packets: Vec<(Vec<u8>, i64)>) -> Vec<i64> {
+    let mut frames = Vec::new();
+    for (data, pts) in packets {
+        frames.extend(parser.parse(&make_pes(data, Some(pts))));
+    }
+    frames.extend(parser.flush());
+    frames.iter().map(|f| f.pts_ns).collect()
+}
+
+// An AC-3 frame with a body and a good checksum.
+fn sealed_ac3_frame() -> Vec<u8> {
+    let mut f = make_ac3_frame();
+    f[6..126].fill(0x11);
+    let crc = crate::codec::crc::crc16_ansi(&f[2..126]);
+    f[126..].copy_from_slice(&crc.to_be_bytes());
+    f
+}
+
+#[test]
+fn an_interleaved_ac3_packet_does_not_move_the_running_clock() {
+    let mut parser = TrueHdParser::new();
+    let packets = vec![
+        ([valid_major_sync(), valid_normal_au()].concat(), 90_000),
+        (make_ac3_frame(), 90_900),
+        (valid_normal_au(), 90_150),
+        // The units behind an AC-3 frame in one packet run on as well.
+        ([make_ac3_frame(), valid_normal_au()].concat(), 91_800),
+    ];
+    let base = pts_to_ns(90_150);
+    assert_eq!(
+        times_of(&mut parser, packets),
+        [
+            pts_to_ns(90_000),
+            pts_to_ns(90_000) + AU_DURATION_NS,
+            base,
+            base + AU_DURATION_NS,
+        ]
+    );
+}
+
+#[test]
+fn the_first_truehd_packet_takes_the_clock_from_an_ac3_packet() {
+    let mut parser = TrueHdParser::new();
+    let packets = vec![(make_ac3_frame(), 90_900), (valid_major_sync(), 90_000)];
+    assert_eq!(times_of(&mut parser, packets), [pts_to_ns(90_000)]);
+}
+
+// Padding, an AC-3 packet, then a unit in time: the AC-3 time is no proof of missing units.
+#[test]
+fn an_ac3_packet_behind_padding_is_no_loss() {
+    let mut parser = TrueHdParser::new();
+    let packets = vec![
+        ([valid_major_sync(), vec![0; 200]].concat(), 90_000),
+        (make_ac3_frame(), 90_900),
+        (valid_normal_au(), 90_075),
+    ];
+    assert_eq!(times_of(&mut parser, packets).len(), 2);
+    assert_eq!(parser.lost_units(), 0);
+}
+
+#[test]
+fn a_packet_that_opens_with_a_unit_headed_0b77_sets_the_clock() {
+    let mut big = make_truehd_unit(5870);
+    big[4..].fill(0x11);
+    let big = headed_0b77(big, finalize_normal_parity);
+    let mut parser = TrueHdParser::new();
+    let packets = vec![
+        (valid_major_sync(), 90_000),
+        ([big, valid_normal_au()].concat(), 180_000),
+    ];
+    let late = pts_to_ns(180_000);
+    assert_eq!(
+        times_of(&mut parser, packets),
+        [pts_to_ns(90_000), late, late + AU_DURATION_NS]
+    );
+}
+
+#[test]
+fn a_late_timestamp_does_not_stay_in_the_clock() {
+    let mut parser = TrueHdParser::new();
+    let packets = vec![
+        (valid_major_sync(), 90_000),
+        (valid_normal_au(), 315_000),
+        (valid_normal_au(), 90_150),
+        (valid_normal_au(), 90_225),
+        (valid_normal_au(), 90_300),
+        (valid_normal_au(), 315_300),
+    ];
+    let late = pts_to_ns(315_000);
+    assert_eq!(
+        times_of(&mut parser, packets),
+        [
+            pts_to_ns(90_000),
+            late,
+            late + AU_DURATION_NS,
+            late + AU_DURATION_NS + TICK_NS,
+            late + AU_DURATION_NS + 2 * TICK_NS,
+            // The clock itself went back: this time is ahead of it again.
+            pts_to_ns(315_300),
+        ]
+    );
+}
+
+// Two times in a row over one unit early, on a clean track: the clock goes back to them, the units
+// do not.
+#[test]
+fn units_close_up_where_the_clock_steps_back() {
+    let sync = |n: usize| [valid_major_sync(), valid_normal_au().repeat(n - 1)].concat();
+    let packets = crate::test_util::TRUEHD_EARLY_TIMES.map(|(n, pts)| (sync(n), pts));
+    let mut parser = TrueHdParser::new();
+    let base = pts_to_ns(90_000);
+    let mut want: Vec<i64> = (0..6).map(|i| base + i * AU_DURATION_NS).collect();
+    want.extend([want[5] + TICK_NS, pts_to_ns(90_450)]);
+    assert_eq!(times_of(&mut parser, packets.into()), want);
+    assert_eq!(parser.lost_units(), 0);
+}
+
+// An AC-3 packet timed the units behind it; the first time of a TrueHD packet is earlier.
+#[test]
+fn the_first_truehd_time_does_not_send_a_unit_back() {
+    let mut parser = TrueHdParser::new();
+    let packets = vec![
+        ([make_ac3_frame(), valid_major_sync()].concat(), 90_900),
+        (valid_normal_au(), 90_075),
+        (valid_normal_au(), 91_050),
+    ];
+    let first = pts_to_ns(90_900);
+    assert_eq!(
+        times_of(&mut parser, packets),
+        [first, first + TICK_NS, pts_to_ns(91_050)]
+    );
+}
+
+#[test]
+fn one_early_timestamp_does_not_move_the_clock() {
+    let mut parser = TrueHdParser::new();
+    let packets = vec![
+        (valid_major_sync(), 90_000),
+        (valid_normal_au(), 90_075),
+        (valid_normal_au(), 45_000),
+        (valid_normal_au(), 90_225),
+        (valid_normal_au(), 45_000),
+    ];
+    let base = pts_to_ns(90_000);
+    assert_eq!(
+        times_of(&mut parser, packets),
+        [
+            base,
+            base + AU_DURATION_NS,
+            base + 2 * AU_DURATION_NS,
+            pts_to_ns(90_225),
+            pts_to_ns(90_225) + AU_DURATION_NS,
+        ]
+    );
+}
+
+#[test]
+fn a_zero_run_of_odd_words_does_not_take_the_next_unit() {
+    // A timing word, as real units have: the zeros end at the unit's length word.
+    let timed = |mut u: Vec<u8>, finalize: fn(&mut [u8])| {
+        u[2..4].copy_from_slice(&[0x12, 0x34]);
+        finalize(&mut u);
+        u
+    };
+    let sync = timed(valid_major_sync(), finalize_major_sync);
+    let normal = timed(valid_normal_au(), finalize_normal_parity);
+    for zeros in [2, 6] {
+        for next in [&sync, &normal] {
+            let data = [&sync[..], &vec![0; zeros], next, &normal].concat();
+            let mut parser = TrueHdParser::new();
+            let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+            frames.extend(parser.flush());
+            let got: Vec<Vec<u8>> = frames.into_iter().map(|f| f.data).collect();
+            assert_eq!(got, [sync.clone(), next.clone(), normal.clone()]);
+            assert_eq!(parser.tally.dropped_frames(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_lock_without_a_timestamp_is_timed_at_the_next_major_sync() {
+    let (sync, normal) = (valid_major_sync(), valid_normal_au());
+    let mut parser = TrueHdParser::new();
+    let first = [&sync[..], &normal].concat();
+    let untimed = [
+        &unit_with_false_length(300)[..],
+        &sync,
+        &normal,
+        &normal,
+        &normal[..100],
+    ]
+    .concat();
+    let timed = [&normal[100..], &sync, &normal].concat();
+    let mut frames = parser.parse(&make_pes(first, Some(90_000)));
+    frames.extend(parser.parse(&make_pes(untimed, None)));
+    frames.extend(parser.parse(&make_pes(timed, Some(99_000))));
+    frames.extend(parser.flush());
+    let times: Vec<i64> = frames.iter().map(|f| f.pts_ns).collect();
+    let (base, late) = (pts_to_ns(90_000), pts_to_ns(99_000));
+    assert_eq!(
+        times,
+        [
+            base,
+            base + AU_DURATION_NS,
+            base + 3 * AU_DURATION_NS,
+            base + 4 * AU_DURATION_NS,
+            base + 5 * AU_DURATION_NS,
+            base + 6 * AU_DURATION_NS,
+            late,
+            late + AU_DURATION_NS,
+        ]
+    );
+}
+
+#[test]
+fn an_intact_ac3_frame_before_zeros_is_not_a_unit() {
+    let (sync, normal) = (valid_major_sync(), valid_normal_au());
+    let data = [&sync[..], &sealed_ac3_frame(), &[0; 4], &normal, &normal].concat();
+    let mut parser = TrueHdParser::new();
+    let mut frames = parser.parse(&make_pes(data, Some(90_000)));
+    frames.extend(parser.flush());
+    let got: Vec<Vec<u8>> = frames.into_iter().map(|f| f.data).collect();
+    assert_eq!(got, [sync, normal.clone(), normal]);
+    assert_eq!(parser.tally.dropped_frames(), 0);
+}
+
+#[test]
+fn units_before_the_first_major_sync_are_dropped_without_a_loss() {
+    let (sync, normal) = (valid_major_sync(), valid_normal_au());
+    let mut parser = TrueHdParser::new();
+    let mut frames = parser.parse(&make_pes(normal.repeat(2), Some(90_000)));
+    let rest = [&sync[..], &normal].concat();
+    frames.extend(parser.parse(&make_pes(rest, None)));
+    frames.extend(parser.flush());
+    assert_eq!(frames.len(), 2);
+    assert!(frames[0].keyframe);
+    assert_eq!(frames[0].pts_ns, pts_to_ns(90_000) + 2 * AU_DURATION_NS);
+    assert_eq!(parser.tally.dropped_frames(), 2);
+    assert_eq!(parser.lost_units(), 0);
+}
+
+// No major sync ever comes: all units come out, in order, over a gap too.
+#[test]
+fn a_stream_without_a_major_sync_comes_out_whole() {
+    let unit = |i: u16| {
+        let mut u = make_truehd_unit(1000);
+        u[500..502].copy_from_slice(&i.to_be_bytes());
+        u
+    };
+    let units: Vec<Vec<u8>> = (0..700).map(unit).collect();
+    let mut parser = TrueHdParser::new();
+    let mut frames = Vec::new();
+    for (i, u) in units.iter().enumerate() {
+        let mut pes = make_pes(u.clone(), None);
+        pes.discontinuity = i == 650;
+        frames.extend(parser.parse(&pes));
+    }
+    frames.extend(parser.flush());
+    let got: Vec<Vec<u8>> = frames.into_iter().map(|f| f.data).collect();
+    assert_eq!(got, units);
+    assert_eq!(parser.tally.dropped_frames(), 0);
+}
+
+#[test]
+fn a_major_sync_with_bad_parity_behind_a_gap_is_counted() {
+    let mut parser = TrueHdParser::new();
+    parser.parse(&make_pes(valid_major_sync(), Some(90_000)));
+    let mut bad = valid_major_sync();
+    bad[0] ^= 0x10;
+    let post = [bad, valid_normal_au(), valid_major_sync()].concat();
+    let frames = parser.parse(&Packet {
+        discontinuity: true,
+        ..make_pes(post, Some(180_000))
+    });
+    assert_eq!(frames.len(), 1);
+    assert_eq!(parser.lost_units(), 2);
+}
+
+// Zeros past the buffer limit that end in the first bytes of a major sync are kept for more
+// data, then discarded.
+#[test]
+fn bytes_discarded_at_the_buffer_limit_are_a_loss() {
+    let sync = valid_major_sync();
+    let mut parser = TrueHdParser::new();
+    let mut frames = parser.parse(&make_pes(sync.clone(), Some(90_000)));
+    let zeros = [vec![0; 300_002], sync[..5].to_vec()].concat();
+    frames.extend(parser.parse(&Packet {
+        discontinuity: true,
+        ..make_pes(zeros, Some(180_000))
+    }));
+    assert!(parser.acc.is_empty());
+    let next = [sync, valid_normal_au()].concat();
+    frames.extend(parser.parse(&make_pes(next, Some(270_000))));
+    frames.extend(parser.flush());
+    assert_eq!(frames.len(), 3);
+    assert_eq!(parser.lost_units(), 1);
+}
+
+// A zeroed unit between two good ones in one packet: the next packet's time tells it from
+// padding.
+#[test]
+fn a_unit_zeroed_inside_a_packet_is_counted() {
+    for (next, lost) in [(90_225, 1), (90_150, 0)] {
+        let data = [valid_major_sync(), vec![0; 200], valid_normal_au()].concat();
+        let mut parser = TrueHdParser::new();
+        let packets = vec![(data, 90_000), (valid_normal_au(), next)];
+        assert_eq!(times_of(&mut parser, packets).len(), 3, "next {next}");
+        assert_eq!(parser.lost_units(), lost, "next {next}");
+    }
+}
+
+#[test]
+fn data_that_never_gives_a_unit_is_one_loss() {
+    for (data, lost) in [(vec![0; 64], 1), (make_ac3_frame(), 1), (Vec::new(), 0)] {
+        let mut parser = TrueHdParser::new();
+        assert!(times_of(&mut parser, vec![(data, 90_000)]).is_empty());
+        assert_eq!(parser.lost_units(), lost);
+    }
+}
+
+// The major sync behind a gap proves the units before it undecodable, as one without a gap does.
+#[test]
+fn a_gap_does_not_send_on_units_before_the_first_major_sync() {
+    let (sync, normal) = (valid_major_sync(), valid_normal_au());
+    let mut parser = TrueHdParser::new();
+    let mut frames = parser.parse(&make_pes(normal.repeat(3), Some(90_000)));
+    let mut pes = make_pes([&sync[..], &normal].concat(), Some(180_000));
+    pes.discontinuity = true;
+    frames.extend(parser.parse(&pes));
+    frames.extend(parser.flush());
+    assert_eq!(frames.len(), 2);
+    assert!(frames[0].keyframe);
+    assert_eq!(frames[0].pts_ns, pts_to_ns(180_000));
+}
+
+#[test]
+fn an_ac3_frame_behind_padding_does_not_move_the_clock() {
+    let mut parser = TrueHdParser::new();
+    let packets = vec![
+        ([valid_major_sync(), valid_normal_au()].concat(), 90_000),
+        ([vec![0; 4], make_ac3_frame()].concat(), 90_900),
+        (valid_normal_au(), 90_150),
+    ];
+    let first = pts_to_ns(90_000);
+    assert_eq!(
+        times_of(&mut parser, packets),
+        [first, first + AU_DURATION_NS, pts_to_ns(90_150)]
+    );
+}
+
+// While the clock stands on the time of an AC-3 frame, padding is no missing unit either.
+#[test]
+fn padding_between_ac3_times_costs_no_unit() {
+    let mut parser = TrueHdParser::new();
+    let (sync, normal) = (valid_major_sync(), valid_normal_au());
+    let packets = vec![
+        ([&make_ac3_frame()[..], &sync, &normal].concat(), 90_000),
+        ([&[0; 4][..], &make_ac3_frame(), &normal].concat(), 90_225),
+    ];
+    let first = pts_to_ns(90_000);
+    assert_eq!(
+        times_of(&mut parser, packets),
+        [first, first + AU_DURATION_NS, pts_to_ns(90_225)]
+    );
+    assert_eq!(parser.lost_units(), 0);
+}
+
+// The packet of the major sync that ends a loss of framing opens with an AC-3 frame, maybe
+// behind padding.
+#[test]
+fn a_lock_does_not_take_the_time_of_an_ac3_frame() {
+    let (sync, normal) = (valid_major_sync(), valid_normal_au());
+    for padding in [0, 4] {
+        let mut parser = TrueHdParser::new();
+        let mut frames = parser.parse(&make_pes([&sync[..], &normal].concat(), Some(90_000)));
+        frames.extend(parser.parse(&make_pes(unit_with_false_length(300), Some(90_150))));
+        let last = [&vec![0; padding][..], &make_ac3_frame(), &sync, &normal].concat();
+        let mut last = make_pes(last, Some(90_900));
+        last.dts = last.pts;
+        frames.extend(parser.parse(&last));
+        frames.extend(parser.flush());
+        let (first, bad) = (pts_to_ns(90_000), pts_to_ns(90_150));
+        let want = [
+            first,
+            first + AU_DURATION_NS,
+            bad + AU_DURATION_NS,
+            bad + 2 * AU_DURATION_NS,
+        ];
+        let got: Vec<i64> = frames.iter().map(|f| f.pts_ns).collect();
+        assert_eq!(got, want, "padding {padding}");
+    }
 }

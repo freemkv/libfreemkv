@@ -21,9 +21,9 @@ const SEGMENT_END: u8 = 0x80;
 // Upper bound on a pending display set's bytes (real sets are well under 1 MB). Past it the
 // set is dropped, and its segments up to the next PCS with it.
 const MAX_PGS_PENDING_BYTES: usize = 4 * 1024 * 1024;
-// Fallback on-screen dwell (5 s) for a display set whose real end is unknown (EOS
-// trailing set, no-PTS/truncated arms): a None duration on a DefaultDuration-less
-// subtitle track leaves ffmpeg "Timestamps are unset in a packet" (issue #52).
+/// Fallback on-screen dwell (5 s) for a display set whose real end is unknown (EOS
+/// trailing set, no-PTS/truncated arms): a None duration on a DefaultDuration-less
+/// subtitle track leaves ffmpeg "Timestamps are unset in a packet" (issue #52).
 pub const DEFAULT_PGS_DURATION_NS: u64 = 5_000_000_000;
 // Cap on a COMPUTED span (clear_pts - display_pts): a missing intermediate PCS can
 // inflate one set to minutes. A longer span is cut to this cap, not to the fallback
@@ -98,6 +98,7 @@ pub fn demotable(facts: ForcedFacts, disc_uses_forced_flag: bool, busiest_displa
 }
 
 impl ForcedTracker {
+    /// A tracker that has seen no subtitle yet.
     pub fn new() -> Self {
         Self::default()
     }
@@ -239,9 +240,12 @@ impl PgsParser {
         let (facts, data) = self.pending.take()?;
         self.scan_offset = 0;
         let start_pts = facts.pts_ns.unwrap_or(0);
+        // An end before the start is of another clock, or past a PTS wrap: unknown.
         let computed = end_pts_ns
-            .map(|end| end.saturating_sub(start_pts).max(0) as u64)
-            .unwrap_or(DEFAULT_PGS_DURATION_NS);
+            .filter(|&end| end >= start_pts)
+            .map_or(DEFAULT_PGS_DURATION_NS, |end| {
+                end.saturating_sub(start_pts) as u64
+            });
         // A clear is a state change, not a cue: 0 (the MKV writer rounds it up to one tick).
         let duration = if Self::is_clear(&data) {
             0

@@ -8,7 +8,7 @@ use std::io;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-    /// The output was closed before, and that closing had failed.
+    /// The output is closed: it was finished before, or a write or its closing failed.
     Closed,
     /// The marks of the playlist left no frame to write.
     NothingWritten,

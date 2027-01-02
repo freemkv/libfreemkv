@@ -22,6 +22,10 @@ pub const MAX_AU_BUFFER: usize = 8 * 1024 * 1024;
 // `MAX_AU_BUFFER` mark-prune and could grow unbounded otherwise.
 const MAX_MARKS: usize = 64 * 1024;
 
+// Most bytes ahead of the first access unit start that can be the rest of one access unit: the
+// coded picture buffer of HD DVD video.
+const MAX_LEAD_IN: usize = 2 * 1024 * 1024;
+
 // Access units one push may return. Real pictures are far larger than the 1 KiB this allows for
 // in the largest PES.
 const MAX_AUS_PER_PUSH: usize = 65_536;
@@ -29,10 +33,15 @@ const MAX_AUS_PER_PUSH: usize = 65_536;
 /// One AU-complete unit drained from the buffer: its elementary-stream bytes plus
 /// the timing/source/discontinuity of the fragment that opened the AU.
 pub struct AssembledAu {
+    /// The unit's elementary-stream bytes.
     pub data: Vec<u8>,
+    /// Presentation time of the fragment that opened the unit, in 90 kHz ticks.
     pub pts: Option<i64>,
+    /// Decode time of that fragment, in 90 kHz ticks.
     pub dts: Option<i64>,
+    /// Where that fragment was read from.
     pub source: Option<SourcePos>,
+    /// Data was lost ahead of this unit.
     pub discontinuity: bool,
 }
 
@@ -170,8 +179,8 @@ pub struct AuAssembler {
 }
 
 impl AuAssembler {
-    // An assembler for `codec`. H.264/HEVC/VC-1 get a reassembling `Mode`; MPEG-2
-    // (self-reassembles) and audio/subtitle codecs (self-framing) get `Mode::Passthrough`.
+    /// An assembler for `codec`. H.264/HEVC/VC-1 get a reassembling `Mode`; MPEG-2
+    /// (self-reassembles) and audio/subtitle codecs (self-framing) get `Mode::Passthrough`.
     pub fn for_codec(codec: Codec) -> Self {
         let mode = match codec {
             Codec::H264 => Mode::StartCode(0x09), // access_unit_delimiter NAL (type 9)
@@ -187,7 +196,7 @@ impl AuAssembler {
         Self::with_mode(mode, capacity)
     }
 
-    // An assembler that reassembles MPEG-2 access units, owned directly by the MPEG-2 parser.
+    /// An assembler that reassembles MPEG-2 access units, owned directly by the MPEG-2 parser.
     pub fn mpeg2() -> Self {
         Self::with_mode(Mode::Mpeg2, 128 * 1024)
     }
@@ -215,7 +224,7 @@ impl AuAssembler {
         }
     }
 
-    // Each fragment is a unit: nothing is buffered.
+    /// Each fragment is a unit: nothing is buffered.
     pub fn is_passthrough(&self) -> bool {
         matches!(self.mode, Mode::Passthrough)
     }
@@ -312,6 +321,13 @@ impl AuAssembler {
                 // Leading bytes before the first AU boundary are a partial AU from
                 // before we synced (or junk) — discard them and any stale marks.
                 let n = a0 - self.head;
+                // After a limit was hit (`pending_gap`) this is the rest of what was counted there.
+                if n > MAX_LEAD_IN && !self.pending_gap {
+                    self.lost += 1;
+                    tracing::warn!(target: "packetizer", bytes = n, "bytes before the first access unit start were discarded");
+                } else {
+                    tracing::debug!(target: "packetizer", bytes = n, "bytes before the first access unit start were discarded");
+                }
                 self.head = a0;
                 self.base += n as u64;
                 self.reset_scan();

@@ -2130,3 +2130,32 @@ fn a_keyframe_repeats_all_its_parameter_sets_or_none() {
     .concat();
     crate::codec::tests::assert_repeats_all_sets_or_none(&mut HevcParser::new(), first, idr);
 }
+
+#[test]
+fn parameter_sets_that_came_with_a_dropped_rasl_go_to_the_next_kept_picture() {
+    let sets = |last: u8| {
+        [
+            nal_bytes(32, &[0x11, last]),
+            nal_bytes(33, &[0x22, last]),
+            nal_bytes(34, &[0xC0, last]),
+        ]
+        .concat()
+    };
+    for reorder in [false, true] {
+        let mut p = HevcParser::new().with_ps_reorder(reorder);
+        let pes = [
+            make_pes([sets(0x55), cra_au(&[0x80])].concat(), Some(3 * 3750)),
+            make_pes([sets(0x66), nal_bytes(9, &[0xE0])].concat(), Some(3750)),
+            make_pes([sets(0x66), nal_bytes(1, &[0xD0])].concat(), Some(4 * 3750)),
+        ];
+        let mut f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
+        f.extend(p.flush());
+        assert_eq!(f.len(), 2, "the RASL is dropped");
+        assert_eq!(types_of(&f[1].data), [32, 33, 34, 1], "reorder {reorder}");
+        let nals = nals_of(&f[1].data);
+        assert!(
+            nals[..3].iter().all(|n| n.ends_with(&[0x66])),
+            "{nals:02x?}"
+        );
+    }
+}

@@ -4,7 +4,7 @@
 //! `tag=`.
 
 use crate::Resolution;
-use crate::ifo::{CellCategory, DvdAudioAttr, DvdCell, DvdTitle, DvdTitleSet};
+use crate::ifo::{self, CellCategory, DvdAudioAttr, DvdCell, DvdTitle, DvdTitleSet};
 
 const DIAG: &str = "freemkv::diag";
 
@@ -52,6 +52,8 @@ pub(crate) fn dump_dvd_cells(vts: u8, title_num: u16, title: &DvdTitle) {
     if !tracing::enabled!(target: DIAG, tracing::Level::DEBUG) {
         return;
     }
+    let skip = ifo::skips_other_angles(&title.cells);
+    let dropped = |c: &DvdCell| skip && c.other_angle();
     tracing::debug!(
         target: DIAG,
         "tag=dvd.pgc vts={vts} title={title_num} cells={} chapters={} \
@@ -59,13 +61,10 @@ pub(crate) fn dump_dvd_cells(vts: u8, title_num: u16, title: &DvdTitle) {
         title.cells.len(),
         title.chapters,
         title.duration_secs,
-        title.feature_start_cell(),
+        title.cells.iter().position(|c| !dropped(c)).unwrap_or(0),
     );
-    // As the scan has it: another angle is left out, unless there is nothing else.
-    let other = |c: &DvdCell| CellCategory::decode(c.category).is_secondary_block_piece();
-    let skip = !title.cells.iter().all(other);
     for (i, cell) in title.cells.iter().enumerate() {
-        let row = dvd_cell_row(i, cell, skip && other(cell));
+        let row = dvd_cell_row(i, cell, dropped(cell));
         tracing::debug!(target: DIAG, "{row}");
     }
     for (i, &t) in title.chapter_times.iter().enumerate() {

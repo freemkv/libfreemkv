@@ -362,13 +362,21 @@ fn multichannel_needs_a_valid_mc_crc_check() {
 /// declaring 6 channels on a plain MPEG-1 frame must not turn ancillary bytes into channels.
 #[test]
 fn mpeg1_ancillary_data_is_never_read_as_an_mc_header() {
-    let mut f = frame(STEREO_256);
-    let start = f.len() - 40;
-    for (i, b) in f[start..].iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(37) ^ 0xA5; // arbitrary ancillary bytes
+    // The ancillary data begins at the bit behind the audio data, where a multichannel frame has
+    // its mc_header().
+    let (_, at) = write(with_mc(STEREO_256, MC_3_2_LFE));
+    let field = at.iter().find(|f| f.0 == "ext_bit_stream_present");
+    let start = field.unwrap().1;
+    for seed in [0xA5u8, 0x3C, 0x96, 0x0F] {
+        let mut f = frame(STEREO_256);
+        for (i, b) in f[start / 8..].iter_mut().enumerate() {
+            let junk = (i as u8).wrapping_mul(37) ^ seed; // arbitrary ancillary bytes
+            let keep = if i == 0 { start % 8 } else { 0 };
+            *b |= junk & (0xFF >> keep);
+        }
+        // 11172-3 §2.4.2.8: "Ancillary_bit - user definable"; §2.5.3.1 needs a valid CRC first.
+        assert!(multichannel(&f).is_none(), "seed {seed:#x}");
     }
-    // 11172-3 §2.4.2.8: "Ancillary_bit - user definable"; §2.5.3.1 needs a valid CRC first.
-    assert!(multichannel(&f).is_none());
 }
 
 /// Every centre x surround x lfe value, all stored in the base frame. This is per spec; do not

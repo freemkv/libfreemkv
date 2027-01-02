@@ -278,8 +278,8 @@ pub fn pts_to_ns(pts: i64) -> i64 {
 }
 
 /// Convert nanoseconds to 90 kHz ticks, rounding to nearest (half up, also below 0):
-/// the one ns → tick helper of the mux sinks (design §2.3, J16/J20). It inverts
-/// [`pts_to_ns`] exactly, and does not saturate: only `ticks − origin` does.
+/// it gives back exactly what
+/// [`pts_to_ns`] was given. Times near the ends of `i64` saturate.
 pub fn ns_to_ticks(ns: i64) -> i64 {
     // |ns − p·100 000/9| ≤ 0.5 for a pts_to_ns value, a tick error ≤ 4.5·10⁻⁵ < 0.5.
     ns.saturating_mul(9)
