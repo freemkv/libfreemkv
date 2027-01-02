@@ -824,8 +824,16 @@ fn a_damaged_free_format_header_does_not_double_the_size() {
                 f
             })
             .collect();
-        // The first packet holds more than six frames, or two and a half.
-        for (bad, cut) in [(1, 2000), (2, 2000), (3, 2000), (1, 750), (2, 750)] {
+        // The first packet holds more than six frames, two and a half, or one and a bit more
+        // behind the damage.
+        for (bad, cut) in [
+            (1, 2000),
+            (2, 2000),
+            (3, 2000),
+            (1, 750),
+            (2, 750),
+            (3, 1300),
+        ] {
             let mut sent = frames.clone();
             sent[bad][..2].fill(0);
             let sent = sent.concat();

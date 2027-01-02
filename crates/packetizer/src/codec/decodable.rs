@@ -46,8 +46,8 @@ const FALLBACK_PERIOD_NS: i64 = 1_000_000_000 / 24;
 // PTS steps below this are not a frame period (none is under 1/120 s).
 const MIN_PERIOD_NS: i64 = 5_000_000;
 
-// Most parameter sets carried from dropped pictures: as many as H.264 has ids for (256 PPS, 32
-// SPS, 32 subset SPS).
+// Most parameter sets carried from dropped pictures: more than H.264 has ids for (256 PPS, 32
+// SPS).
 const MAX_CARRIED_SETS: usize = 320;
 
 // Steps before a segment's own period may lengthen the one in force.
@@ -317,8 +317,10 @@ impl Decodable {
         }
         if ok {
             frame.discontinuity |= std::mem::take(&mut self.carry_discontinuity);
-            if !self.carried.is_empty() {
-                self.release_sets(&mut frame.data);
+            if !self.carried.is_empty()
+                && let Some(is_param_set) = self.is_param_set
+            {
+                self.release_sets(&mut frame.data, is_param_set);
             }
             Some(frame)
         } else {
@@ -350,10 +352,7 @@ impl Decodable {
     }
 
     // Put the carried parameter sets in front of a kept frame, but those it holds itself.
-    fn release_sets(&mut self, data: &mut Vec<u8>) {
-        let Some(is_param_set) = self.is_param_set else {
-            return;
-        };
+    fn release_sets(&mut self, data: &mut Vec<u8>, is_param_set: fn(u8) -> bool) {
         let mut lead = Vec::new();
         for set in std::mem::take(&mut self.carried) {
             if leading_sets(data, is_param_set).all(|own| own != set) {

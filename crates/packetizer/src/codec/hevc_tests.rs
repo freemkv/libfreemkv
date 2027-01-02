@@ -2160,6 +2160,28 @@ fn parameter_sets_that_came_with_a_dropped_rasl_go_to_the_next_kept_picture() {
     }
 }
 
+#[test]
+fn an_oversized_set_of_a_dropped_rasl_is_left_out() {
+    let mut p = HevcParser::new();
+    let rasl = [
+        nal_bytes(33, &[0x22, 0x66]),
+        nal_bytes(34, &[0xC0; 5000]),
+        nal_bytes(9, &[0xE0]),
+    ];
+    let pes = [
+        make_pes(
+            [nal_bytes(33, &[0x22, 0x55]), cra_au(&[0x80])].concat(),
+            Some(3 * 3750),
+        ),
+        make_pes(rasl.concat(), Some(3750)),
+        make_pes(nal_bytes(1, &[0xD0]), Some(4 * 3750)),
+    ];
+    let mut f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    f.extend(p.flush());
+    assert_eq!(f.len(), 2, "the RASL is dropped");
+    assert_eq!(types_of(&f[1].data), [33, 1]);
+}
+
 // As for H.264: a keyframe has the active PPS of every id, and a PES without a NAL is a loss.
 #[test]
 fn a_keyframe_repeats_the_active_pps_of_every_id() {

@@ -1587,6 +1587,21 @@ fn units_close_up_where_the_clock_steps_back() {
     assert_eq!(parser.lost_units(), 0);
 }
 
+// The major sync that ends a damaged run starts in a packet of an earlier clip time.
+#[test]
+fn a_relock_in_a_packet_far_back_takes_its_time() {
+    let first = [valid_major_sync(), unit_with_false_length(300)].concat();
+    let second = [valid_major_sync(), valid_normal_au().repeat(40)].concat();
+    let times = times_of(
+        &mut TrueHdParser::new(),
+        vec![(first, 900_000), (second, 450_000)],
+    );
+    let base = pts_to_ns(450_000);
+    let mut want = vec![pts_to_ns(900_000)];
+    want.extend((0..41).map(|i| base + i * AU_DURATION_NS));
+    assert_eq!(times, want);
+}
+
 // An AC-3 packet timed the units behind it; the first time of a TrueHD packet is earlier.
 #[test]
 fn the_first_truehd_time_does_not_send_a_unit_back() {
