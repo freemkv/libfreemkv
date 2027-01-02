@@ -23,6 +23,7 @@
 - `claimed_by` names the firmware unlocker for a drive from its `DriveId`.
 - `init_drive` sets up a drive, and `scsi::Error` and `scsi::Result` name what its commands return. Use these names in a transport of your own.
 - **Facts about an AACS disc, for a report:** `Disc::aacs_facts` gives the copy control flags of each CPS unit of a Blu-ray, the ID of the content certificate, the hash of the BD-J root certificate, and the size and version of the lists of revoked hosts and drives. `Disc::read_media_serial` asks the drive for the serial number of a pressed disc, which few discs have; it is redacted in debug output. A scan or a rip calls neither. What no published specification covers (most of it for UHD) is unknown, not guessed, except the ID of a UHD's certificate, which is read where players look for it.
+- **The C libraries are a download of their own.** Each release has `freemkv-disc-libraries-*` for Linux, macOS and Windows: the three shared libraries under the names that programs look for, with their headers, and a checksum beside each file.
 
 ### Changed
 
