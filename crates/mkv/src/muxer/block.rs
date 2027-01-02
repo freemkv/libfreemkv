@@ -370,7 +370,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
             discard_padding_ns,
         } = *block;
         let pts_ns = self.block_time_ns(track_idx, pts_ns);
-        let is_video = self.track_is_video.get(track_idx).copied().unwrap_or(false);
+        let traits = self.traits[track_idx];
+        let is_video = traits.is_video;
         let raw_ticks = pts_ns / TIMESTAMP_SCALE_NS;
 
         // Without video, hold until the sound track speaks or has kept others waiting.
@@ -382,9 +383,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
             }
             self.hold_before_key(block.held());
             let sound_key = keyframe && track_idx == self.sound_driver;
-            let sub = |t: usize| self.track_is_subtitle.get(t).copied().unwrap_or(false);
-            let all = self.track_is_subtitle.iter().all(|&s| s);
-            if keyframe && self.waits_since_ns.is_none() && (all || !sub(track_idx)) {
+            let all = self.traits.iter().all(|t| t.is_subtitle);
+            if keyframe && self.waits_since_ns.is_none() && (all || !traits.is_subtitle) {
                 self.waits_since_ns = Some(pts_ns);
             }
             let waited =
@@ -530,16 +530,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // Defense in depth (issue #52): a SUBTITLE block must never be a bare
         // SimpleBlock (no DefaultDuration => unbounded cue, ffmpeg "Timestamps are
         // unset"). An unknown end gets a cap; the next block shows the end, for `finish`.
-        let is_subtitle = self
-            .track_is_subtitle
-            .get(track_idx)
-            .copied()
-            .unwrap_or(false);
-        let is_vobsub = self
-            .track_is_vobsub
-            .get(track_idx)
-            .copied()
-            .unwrap_or(false);
+        let (is_subtitle, is_vobsub) = (traits.is_subtitle, traits.is_vobsub);
         let open_end_ticks = if is_vobsub {
             VOBSUB_OPEN_END_TICKS
         } else {
@@ -568,7 +559,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // the matching mvcC mapping; if not (dependent-view params never captured
         // before the header was written), drop it and emit a plain block instead.
         let block_additional = match block_additional {
-            Some(a) if self.has_mvc_mapping(track_idx) => Some(a),
+            Some(a) if traits.has_mvc_mapping => Some(a),
             Some(_) => {
                 self.additionals_dropped += 1;
                 None
@@ -577,7 +568,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         };
         // RFC 9559 5.1.3.5.3: a BlockGroup states its duration where the track has a default one.
         let grouped = discard_padding_ns != 0 || block_additional.is_some();
-        let default_ns = self.default_durations.get(track_idx).copied().unwrap_or(0);
+        let default_ns = traits.default_duration_ns;
         let duration_ticks =
             duration_ticks.or_else(|| (grouped && default_ns > 0).then(|| ns_to_ticks(default_ns)));
         // A BlockGroup has no keyframe bit: a ReferenceBlock says the frame needs another one.
