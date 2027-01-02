@@ -3319,6 +3319,7 @@ fn a_source_halted_mid_request_keeps_the_asked_step() {
     );
 }
 
+mod bdplus_tests;
 mod key_path_tests;
 mod parity;
 mod parity_live;

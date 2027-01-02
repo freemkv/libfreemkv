@@ -226,13 +226,19 @@ pub(crate) fn segments_clear(
     Ok(true)
 }
 
-/// Sends one anchor batch to the sources: `Ok(None)` for an empty answer.
-pub(crate) type AskFn<'a> = dyn FnMut(&[Vec<u8>]) -> Result<Option<Vec<[u8; 16]>>> + 'a;
+/// Sends one anchor batch to the sources, with the disc for what they ask of it: `Ok(None)` for
+/// an empty answer.
+pub(crate) type AskFn<'a> =
+    dyn FnMut(&mut dyn SectorSource, &[Vec<u8>]) -> Result<Option<Vec<[u8; 16]>>> + 'a;
 
 // One request with `batch`; `None` for no answer or an empty one. A failure of the request
 // itself (a Stop) ends the anchor.
-fn whole_set(ask: &mut AskFn, batch: &[Vec<u8>]) -> Result<Option<Vec<[u8; 16]>>> {
-    Ok(ask(batch)?.filter(|keys| !keys.is_empty()))
+fn whole_set(
+    ask: &mut AskFn,
+    reader: &mut dyn SectorSource,
+    batch: &[Vec<u8>],
+) -> Result<Option<Vec<[u8; 16]>>> {
+    Ok(ask(reader, batch)?.filter(|keys| !keys.is_empty()))
 }
 
 /// Anchor the forensic set from index-1 batches (KU §5.1; KS-26: the samples of a segment
@@ -279,7 +285,7 @@ pub(crate) fn anchor(
             }
             asked[phase] += 1;
             // KS-26 (evidence): a non-empty reply to an index-1 batch is the whole set.
-            if let Some(keys) = whole_set(ask, &batch)? {
+            if let Some(keys) = whole_set(ask, reader, &batch)? {
                 return Ok(Anchor::Keys(keys));
             }
         }
@@ -291,7 +297,7 @@ pub(crate) fn anchor(
                 break;
             }
             asked[phase] += 1;
-            if let Some(keys) = whole_set(ask, &batch)? {
+            if let Some(keys) = whole_set(ask, reader, &batch)? {
                 return Ok(Anchor::Keys(keys));
             }
         }

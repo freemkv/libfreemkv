@@ -106,6 +106,13 @@ pub trait SectorSource: Send {
     fn random_access(&self) -> bool {
         true
     }
+
+    /// A second reader of the same image file or folder, on its own, for reads in the
+    /// background. `None`, the default, for a live drive, which only one reader may use, and
+    /// for every source that cannot be opened again.
+    fn reopen(&self) -> Option<Box<dyn SectorSource>> {
+        None
+    }
 }
 
 // Generic decorators like `DecryptingSectorSource<S: SectorSource>` also wrap a trait object,
@@ -152,6 +159,10 @@ macro_rules! forward_sector_source {
 
             fn random_access(&self) -> bool {
                 (**self).random_access()
+            }
+
+            fn reopen(&self) -> Option<Box<dyn SectorSource>> {
+                (**self).reopen()
             }
         }
     };

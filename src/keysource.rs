@@ -10,7 +10,9 @@
 use crate::aacs::types::HostCert;
 use crate::aacs::types::{UnitKey, Vid};
 use crate::error::Error;
+use crate::sector::SectorSource;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// Minimum encrypted-content unit samples a single online key request must carry.
@@ -117,14 +119,23 @@ impl std::fmt::Debug for DiscInputs {
     }
 }
 
+/// A file of the disc.
+pub struct DiscFile {
+    /// Its name, without the folder.
+    pub name: String,
+    /// Its size.
+    pub bytes: u64,
+    /// Its bytes: all of them, or an error.
+    pub data: Box<dyn std::io::Read + Send>,
+}
+
 /// A lazy view of a disc's AACS material, handed to [`KeySource::get_unit_keys`] so a
 /// source can drive the derivation chain without holding the disc reader.
 ///
 /// "Lazy" by contract: each accessor returns only what the source asks for, so a
 /// source that already holds terminal Unit Keys never touches the MKB or
-/// samples. (Today the backing [`DiscInputsCtx`] is eagerly populated from a
-/// scan-time [`DiscInputs`]; the trait keeps the lazy signature so a future
-/// implementation can fetch on demand without a source-API break.)
+/// samples. (The backing [`DiscInputsCtx`] is populated from a scan-time [`DiscInputs`];
+/// only [`bdplus_files`](Self::bdplus_files) reads the disc on demand.)
 pub trait ResolveCtx {
     /// SHA-1 of `Unit_Key_RO.inf`, `0x`-prefixed hex — the per-disc lookup key.
     fn disc_hash(&self) -> &str;
@@ -151,6 +162,17 @@ pub trait ResolveCtx {
     /// existing/foreign `ResolveCtx` impls keep compiling unchanged.
     fn unit_key_ro(&self) -> &[u8] {
         &[]
+    }
+    /// Every file `*.svm` of the disc's `BDSVM` folder (BD+), name and bytes as they are on the
+    /// disc; not those of `BDSVM/BACKUP`. Empty when the disc has none, or for a ctx without
+    /// a disc.
+    ///
+    /// Call it only for a service that asks for them, and once: they can be 256 MiB. From a
+    /// live drive each call reads all of them into memory, and is an error when one cannot be
+    /// read. Those of an image or a folder are read one by one as their `data` is, which may
+    /// be later and on another thread.
+    fn bdplus_files(&self) -> Result<Vec<DiscFile>, Error> {
+        Ok(Vec::new())
     }
     /// The op's Stop token (stop design §2.7): a source waits on it, never past a Stop.
     /// `None` for a ctx built with no token. Defaulted so foreign impls compile unchanged.
@@ -179,6 +201,8 @@ pub struct DiscInputsCtx<'a> {
     enc_keys: Cow<'a, [[u8; 16]]>,
     halt: Option<&'a crate::halt::Halt>,
     progress: Option<&'a crate::halt::Liveness>,
+    // The disc and its capacity in sectors, for what is read only when a source asks for it.
+    disc: Option<(RefCell<&'a mut dyn SectorSource>, u32)>,
 }
 
 /// The encrypted title keys of `inputs`, in on-disc order (see [`DiscInputsCtx::new`]).
@@ -211,6 +235,7 @@ impl<'a> DiscInputsCtx<'a> {
             enc_keys: Cow::Owned(parse_enc_title_keys(inputs)),
             halt: None,
             progress: None,
+            disc: None,
         }
     }
 
@@ -228,6 +253,7 @@ impl<'a> DiscInputsCtx<'a> {
             enc_keys: Cow::Borrowed(enc_keys),
             halt: None,
             progress: None,
+            disc: None,
         }
     }
 
@@ -241,6 +267,14 @@ impl<'a> DiscInputsCtx<'a> {
         Self {
             halt,
             progress,
+            ..self
+        }
+    }
+
+    // With the disc itself, `capacity` sectors long, to read from while a source is asked.
+    pub(crate) fn with_disc(self, reader: &'a mut dyn SectorSource, capacity: u32) -> Self {
+        Self {
+            disc: Some((RefCell::new(reader), capacity)),
             ..self
         }
     }
@@ -268,6 +302,14 @@ impl ResolveCtx for DiscInputsCtx<'_> {
     }
     fn unit_key_ro(&self) -> &[u8] {
         &self.inner.unit_key_ro
+    }
+    fn bdplus_files(&self) -> Result<Vec<DiscFile>, Error> {
+        match &self.disc {
+            Some((reader, capacity)) => {
+                crate::keys::bdplus::files(&mut **reader.borrow_mut(), *capacity)
+            }
+            None => Ok(Vec::new()),
+        }
     }
     fn halt(&self) -> Option<&crate::halt::Halt> {
         self.halt
@@ -410,7 +452,7 @@ pub trait KeySource {
 /// no error. A short or empty result is not proof of clear content: check your `Halt` and
 /// the drive.
 pub fn read_encrypted_units(
-    reader: &mut dyn crate::sector::SectorSource,
+    reader: &mut dyn SectorSource,
     title: &crate::disc::DiscTitle,
     n: usize,
 ) -> Vec<Vec<u8>> {
@@ -425,7 +467,7 @@ pub fn read_encrypted_units(
 // range `[start, end)`, sorted and disjoint (FMTS segments: their units carry a forensic key).
 // A Stop on `halt` ends it before the next read, with what it has.
 pub(crate) fn encrypted_units_until(
-    reader: &mut dyn crate::sector::SectorSource,
+    reader: &mut dyn SectorSource,
     clips: &[&[crate::disc::Extent]],
     format: crate::disc::ContentFormat,
     n: usize,

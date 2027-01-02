@@ -274,6 +274,10 @@ impl SectorSource for DirImage {
         self.total_sectors
     }
 
+    fn reopen(&self) -> Option<Box<dyn SectorSource>> {
+        Some(Box::new(Self::open(&self.root).ok()?))
+    }
+
     fn read_sectors(
         &mut self,
         lba: u32,
