@@ -35,29 +35,38 @@ fn cell_row_shows_raw_byte_and_verdict() {
     }
 }
 
-// The dump gives the scan's verdict: other angles of a block are dropped.
+// The dump gives the scan's verdict: other angles of a block are dropped, unless there is nothing
+// else.
 #[test]
 fn the_dump_marks_other_angles_dropped() {
-    let title = DvdTitle {
-        chapters: 1,
-        duration_secs: 50.0,
-        cells: [0x00, 0x50, 0x90, 0xD0, 0x00].map(|c| cell(0, c)).into(),
-        chapter_times: vec![0.0],
-        palette: None,
-        ast_ctl: [0; 8],
-        spst_ctl: [0; 32],
-        vts_title_num: 1,
-        pgcs: 1,
-        ptt_programs: None,
-        sequential: true,
-        truncated: false,
-        mapped: true,
-        reach: None,
-    };
-    let ((), events) = crate::testlog::capture(|| dump_dvd_cells(1, 1, &title));
-    let rows = events
-        .iter()
-        .filter(|e| e.message().contains("tag=dvd.cell "));
-    let kept: Vec<bool> = rows.map(|e| e.message().contains(" keep(")).collect();
-    assert_eq!(kept, [true, true, false, false, true]);
+    for (categories, want) in [
+        (
+            &[0x00, 0x50, 0x90, 0xD0, 0x00][..],
+            &[true, true, false, false, true][..],
+        ),
+        (&[0x90, 0xD0], &[true, true]),
+    ] {
+        let title = DvdTitle {
+            chapters: 1,
+            duration_secs: 50.0,
+            cells: categories.iter().map(|&c| cell(0, c)).collect(),
+            chapter_times: vec![0.0],
+            palette: None,
+            ast_ctl: [0; 8],
+            spst_ctl: [0; 32],
+            vts_title_num: 1,
+            pgcs: 1,
+            ptt_programs: None,
+            sequential: true,
+            truncated: false,
+            mapped: true,
+            reach: None,
+        };
+        let ((), events) = crate::testlog::capture(|| dump_dvd_cells(1, 1, &title));
+        let rows = events
+            .iter()
+            .filter(|e| e.message().contains("tag=dvd.cell "));
+        let kept: Vec<bool> = rows.map(|e| e.message().contains(" keep(")).collect();
+        assert_eq!(kept, want, "{categories:x?}");
+    }
 }

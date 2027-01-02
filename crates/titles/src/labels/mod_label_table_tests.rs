@@ -85,6 +85,41 @@ fn read_jar_file_skips_empty_copies_and_matches_names_without_case() {
     assert_eq!(got.as_deref(), Some(&b"<p/>"[..]));
 }
 
+// By its byte order mark UTF-16, else UTF-8, else ISO-8859-1.
+#[test]
+fn a_manifest_is_read_in_the_encoding_it_has() {
+    let cases: [&[u8]; 4] = [
+        b"\xC3\xA9=1",
+        b"\xE9=1",
+        b"\xFF\xFE\xE9\x00=\x001\x00",
+        b"\xFE\xFF\x00\xE9\x00=\x001",
+    ];
+    for bytes in cases {
+        let text = manifest_text(bytes.to_vec(), "menu_base.prop");
+        assert_eq!(text, "\u{e9}=1", "{bytes:02x?}");
+    }
+}
+
+#[test]
+fn every_text_of_a_label_is_made_printable_and_bounded() {
+    let parse: ParseFn = |_, _, _| {
+        let text = || format!("a\x1b[2J{}", "x".repeat(5_000));
+        Some(ParseResult::high(vec![StreamLabel {
+            name: text(),
+            codec_hint: text(),
+            variant: text(),
+            ..StreamLabel::slot(StreamLabelType::Audio, 1, text())
+        }]))
+    };
+    let (mut disc, udf) = jar_dir_disc(&[], false);
+    let result = run_parser(parse, &mut disc, &udf, &Playlists::default());
+    let label = result.expect("a result").labels.remove(0);
+    for text in [label.language, label.name, label.codec_hint, label.variant] {
+        assert!(text.starts_with(r"a\u{1b}[2Jx"), "{text}");
+        assert!(text.len() <= 256, "{} bytes", text.len());
+    }
+}
+
 #[test]
 fn label_text_from_any_parser_is_printable_and_bounded() {
     for lang_id in [

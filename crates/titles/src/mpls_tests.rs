@@ -514,9 +514,16 @@ fn a_short_item_is_dropped_with_its_marks() {
 
 #[test]
 fn an_item_that_ends_inside_its_stream_table_is_damage() {
-    let mut item = play_item(b"00001", 0..9000, [0; 8], &[]);
-    item.truncate(40);
-    assert!(playlist(&[item]).truncated);
+    let mut cut = play_item(b"00001", 0..9000, [0; 8], &[]);
+    cut.truncate(40);
+    // 255 angles, which would put the table far past the item.
+    let mut angles = play_item(b"00001", 0..9000, VIDEO, &[video(0x1011)]);
+    (angles[10], angles[32]) = (0x10, 0xFF);
+    for item in [cut, angles] {
+        let pl = playlist(&[item]);
+        assert!(pl.truncated && pl.streams.is_empty(), "{pl:?}");
+        assert_eq!(pl.play_items.len(), 1);
+    }
 }
 
 #[test]
@@ -646,6 +653,42 @@ fn a_later_items_entry_replaces_only_an_unusable_one() {
             row(0x1201, 0x90, "kor", true),
         ]
     );
+}
+
+// A PID names one stream of a clip: the first usable entry says what it is.
+#[test]
+fn a_pid_listed_twice_in_one_table_is_one_stream() {
+    for (entries, want) in [
+        (
+            [
+                audio(0x1100, 0x83, "eng"),
+                audio(0x1100, 0x81, "deu"),
+                audio(0x1101, 0x81, "fra"),
+            ],
+            [(0x1100, 0x83), (0x1101, 0x81)],
+        ),
+        // Padding gives way to the entry behind it.
+        (
+            [
+                audio(0x1100, 0, "und"),
+                audio(0x1100, 0x83, "eng"),
+                audio(0x1101, 0x81, "fra"),
+            ],
+            [(0x1100, 0x83), (0x1101, 0x81)],
+        ),
+    ] {
+        let pl = one_item([0, 3, 0, 0, 0, 0, 0, 0], &entries);
+        let got: Vec<_> = pl.streams.iter().map(|s| (s.pid, s.coding_type)).collect();
+        assert_eq!(got, want);
+        assert_eq!(pl.stream_items, [0, 0]);
+    }
+}
+
+// Only the videos of other items are left out.
+#[test]
+fn the_primary_item_keeps_a_second_video_of_its_own() {
+    let pl = one_item([2, 0, 0, 0, 0, 0, 0, 0], &[video(0x1011), video(0x1012)]);
+    assert_eq!(pids(&pl), [0x1011, 0x1012]);
 }
 
 #[test]

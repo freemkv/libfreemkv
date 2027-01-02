@@ -553,9 +553,10 @@ fn an_interleaved_cell_has_the_units_its_packs_chain() {
     let chain = |last| [(1100, 9, 30), (1130, 4, 20), (1150, 9, last)];
     let units = [(1100, 10), (1130, 5), (1150, 10)];
     for (units_on_disc, vobs, cell, want) in [
-        // Both ways to say that a unit is the last.
+        // The ways to say that a unit is the last.
         (&chain(LAST_UNIT)[..], 1000, (100, 159), Some(&units[..])),
         (&chain(0x7FFF_FFFF), 1000, (100, 159), Some(&units)),
+        (&chain(0), 1000, (100, 159), Some(&units)),
         // A unit ends with the cell, and before the next unit.
         (&[(100, 50, LAST_UNIT)], 0, (100, 120), Some(&[(100, 21)])),
         (
@@ -564,8 +565,10 @@ fn an_interleaved_cell_has_the_units_its_packs_chain() {
             (100, 159),
             Some(&[(100, 1), (101, 10)]),
         ),
-        // No pack, and a unit of every sector there can be, which has no u32 count.
+        // No pack, one that gives no end, and a unit of every sector there can be, which has no
+        // u32 count.
         (&[], 0, (500, 600), None),
+        (&[(100, 9, 30), (130, 0, LAST_UNIT)], 0, (100, 159), None),
         (&[(0, u32::MAX, LAST_UNIT)], 0, (0, u32::MAX), None),
     ] {
         let got = walk(&mut packs(units_on_disc), vobs, cell, usize::MAX).expect("no fault");
@@ -719,6 +722,8 @@ fn chapters_are_the_parts_of_the_title() {
         // Fewer parts than chapters.
         (&[(1, 1), (1, 2)], 4, 0x00, all, 40.0, PROGRAM_MARKS),
         (&[(1, 3), (1, 4)], 4, 0x00, all, 40.0, PROGRAM_MARKS),
+        // No part table, and fewer names than programs: which ones they name is not known.
+        (&[], 2, 0x00, all, 40.0, PROGRAM_MARKS),
     ] {
         let t = scan_cells(secs(time), &cells, &[1, 2, 3, 4], parts, count);
         let case = format!("{parts:?} of {count}, {time:x}");
@@ -896,6 +901,22 @@ fn the_first_title_can_be_one_that_only_the_bup_lists() {
     }
 }
 
+// A title without cells has nothing to read, so it is not the film.
+#[test]
+fn a_first_title_without_cells_names_no_film() {
+    let vmg = with_first_play(build_vmg(&[(1, 1, 1)]), 1);
+    let first_play = |cells: &[(u32, u32)]| {
+        let vts = build_vts(100, 0x00, &[], &[], cells, false);
+        let files: [(&str, &[u8]); 2] = [("VIDEO_TS.IFO", &vmg), ("VTS_01_0.IFO", &vts)];
+        let (mut disc, udf) = video_ts_disc(&files);
+        let scan = crate::scan(&mut disc, &udf).expect("scan");
+        assert_eq!(scan.titles.len(), 1);
+        scan.first_play
+    };
+    assert_eq!(first_play(&[(0, 9)]), Some(1));
+    assert_eq!(first_play(&[]), None);
+}
+
 // The cells stay where the IFO is when its copy is read. With neither there are no titles, which is
 // no error.
 #[test]
@@ -932,6 +953,25 @@ fn a_stop_in_an_ifo_ends_the_scan() {
         let mut drive = FaultyDisc::new(disc, &[file_lba(file)], Fault::Ended, 0);
         let r = scan_dvd_titles(&mut drive, &udf);
         assert!(matches!(&r, Err(e) if e.ends(&drive)), "{r:?}");
+    }
+}
+
+// Each of these needs VIDEO_TS.BUP, which might list titles that the IFO does not.
+#[test]
+fn a_stop_in_the_bup_of_the_vmg_ends_the_scan() {
+    for (case, vmg) in [
+        ("a bad IFO", vec![0x55; 4096]),
+        ("no title", build_vmg(&[])),
+        ("a title lost", build_vmg(&[(1, 1, 1), (1, 0, 2)])),
+    ] {
+        let (disc, udf) = video_ts_disc(&[
+            ("VIDEO_TS.IFO", &vmg),
+            ("VIDEO_TS.BUP", &build_vmg(&[(1, 1, 1)])),
+            ("VTS_01_0.IFO", &one_title(100)),
+        ]);
+        let mut drive = FaultyDisc::new(disc, &[file_lba(1)], Fault::Ended, 0);
+        let r = scan_dvd_titles(&mut drive, &udf);
+        assert!(matches!(&r, Err(e) if e.ends(&drive)), "{case}: {r:?}");
     }
 }
 
@@ -1265,6 +1305,7 @@ fn a_play_all_that_goes_elsewhere_has_no_roster() {
         post(LINK_PGCN_8),
         post(JUMP_TT_8),
         post(TIMER),
+        post(link(PGN, 1)),                   // plays its cells again
         post([0x71, 0x04, 0, 1, 0, 5, 0, 8]), // SetGPRM, then LinkPGCN 8
         cell(LINK_PGCN_8),
         cell(CALL_MENU),
@@ -1473,4 +1514,101 @@ fn a_dead_bus_in_a_unit_chain_ends_the_scan() {
     let mut reader = FaultyDisc::new(disc, &[vobs + 110], Fault::Ended, 0);
     let r = scan_dvd_titles(&mut reader, &udf);
     assert!(matches!(&r, Err(e) if e.ends(&reader)), "{r:?}");
+}
+
+// Reads the disc, but every sector from `vobs` on is a unit of its own, whose pack names the next.
+struct OneSectorUnits {
+    disc: MemDisc,
+    vobs: u32,
+    pack: [u8; SECTOR_BYTES],
+}
+
+impl SectorRead for OneSectorUnits {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> std::io::Result<usize> {
+        if lba < self.vobs {
+            return self.disc.read_sectors(lba, buf, retry);
+        }
+        buf.copy_from_slice(&self.pack);
+        Ok(buf.len())
+    }
+
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+}
+
+// Titles 1 and 2 share a cell of just over half the units, and title 3 has one of its own. The
+// second time the units are too many to hold, and for the other cell too many to read.
+#[test]
+fn a_scan_follows_a_bounded_number_of_units() {
+    let units = MAX_SCAN_UNITS as u32 / 2 + 1;
+    let pgc = |first: u32| {
+        build_pgc(
+            HALF_MINUTE,
+            &[(0x04, HALF_MINUTE, first, first + units - 1)],
+            &[1],
+        )
+    };
+    let vts = build_vts_ifo(100, &[pgc(0), pgc(0), pgc(units)]);
+    let (disc, udf) = video_ts_disc(&[("VIDEO_TS.IFO", &vmg_of(3)), ("VTS_01_0.IFO", &vts)]);
+    let mut reader = OneSectorUnits {
+        disc,
+        vobs: IFO_LBA + 100,
+        pack: packs(&[(0, 1, 1)]).sector(0),
+    };
+    let (titles, events) = capture(|| scan_dvd_titles(&mut reader, &udf).expect("scan").0);
+    let extents: Vec<_> = titles.iter().map(|t| t.extents.len()).collect();
+    assert_eq!(extents, [units as usize, 1, 1]);
+    let causes: Vec<_> = events.iter().filter_map(|e| e.field("cause")).collect();
+    assert_eq!(causes, [UNITS_SPENT; 2]);
+}
+
+// Scans a title of one interleaved cell, 100-129, with these packs, whose last VOBU starts at
+// `last_vobu` by the IFO. Gives its extents, from the title VOBs, and whether they are exact.
+fn scan_chain(last_vobu: u32, chain: &[(u32, u32, u32)]) -> (Vec<(u32, u32)>, bool) {
+    let mut vts = programs(&[&[(100, 129)]]);
+    poke(&mut vts, 1, CATEGORY, 0x0400);
+    let cell = pgc_at(&vts, 0) + PGC_CELLS;
+    put32(&mut vts, cell + 16, last_vobu);
+    let files: [(&str, &[u8]); 2] = [("VIDEO_TS.IFO", &vmg_of(1)), ("VTS_01_0.IFO", &vts)];
+    let (mut disc, udf) = video_ts_disc(&files);
+    let vobs = IFO_LBA + 100;
+    for &(at, end, next) in chain {
+        nav_pack(&mut disc, vobs + at, end, next);
+    }
+    let (titles, ..) = scan_dvd_titles(&mut disc, &udf).expect("scan");
+    let extents = spans(&titles[0].extents);
+    let extents = extents.iter().map(|&(at, n)| (at - vobs, n)).collect();
+    let segments = &titles[0].selection_evidence.segments;
+    (extents, !segments.is_empty())
+}
+
+// The last unit is 120-124. A last VOBU outside the cell says nothing.
+#[test]
+fn a_chain_that_holds_the_last_vobu_is_followed() {
+    let units = vec![(100, 5), (110, 5), (120, 5)];
+    for last_vobu in [0, 99, 120, 124, 130, u32::MAX] {
+        let chain = [(100, 4, 10), (110, 4, 10), (120, 4, LAST_UNIT)];
+        let got = scan_chain(last_vobu, &chain);
+        assert_eq!(got, (units.clone(), true), "{last_vobu}");
+    }
+}
+
+// The rest of the cell would be missing: it is read whole.
+#[test]
+fn a_chain_that_ends_before_the_last_vobu_is_damage() {
+    for (last_vobu, chain) in [
+        (120, &[(100, 4, 10), (110, 4, LAST_UNIT)][..]),
+        (120, &[(100, 4, 10), (110, 4, 0)]),
+        // The next unit is past the cell.
+        (120, &[(100, 4, 10), (110, 4, 500)]),
+        // One sector, and at the end of the cell.
+        (125, &[(100, 4, 10), (110, 4, 10), (120, 4, LAST_UNIT)]),
+        (129, &[(100, 4, LAST_UNIT)]),
+    ] {
+        let (got, events) = capture(|| scan_chain(last_vobu, chain));
+        assert_eq!(got, (vec![(100, 30)], false), "{last_vobu}: {chain:x?}");
+        let causes: Vec<_> = events.iter().filter_map(|e| e.field("cause")).collect();
+        assert_eq!(causes, [CHAIN_UNREADABLE], "{last_vobu}: {chain:x?}");
+    }
 }

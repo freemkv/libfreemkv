@@ -135,6 +135,14 @@ fn a_clip_gives_its_extents_size_and_times() {
     }
 }
 
+// A count no file of its size can hold would make a short clip the largest title of the disc.
+#[test]
+fn a_false_packet_count_does_not_make_a_clip_larger_than_its_file() {
+    let (mut disc, fs) = bd(&[("00001", 1000, u32::MAX, 5000), ("00002", 500, 2000, 9000)]);
+    let t = title_of(&mut disc, &fs, &plays(&[b"00001", b"00002"], MINUTE)).expect("title");
+    assert_eq!(t.size_bytes, 1000 * 2048 + 2000 * 192);
+}
+
 // A clip played again keeps its entry and its segment, but its data counts once.
 #[test]
 fn a_repeated_clip_counts_its_data_once() {
@@ -605,6 +613,26 @@ fn an_unreadable_playlist_costs_its_own_title_only() {
     assert_eq!(titles[0].playlist, "00801.mpls");
 }
 
+// The path finds the first file of a name, in any case, and every later reader goes by it.
+#[test]
+fn a_playlist_name_listed_twice_is_one_title() {
+    for second in ["00800.mpls", "00800.MPLS"] {
+        let (streams, clpis) = clip_files("m2ts", &[("00001", 100, 400, 5000)]);
+        let list = |minutes: u32| plays(&[b"00001"], minutes * MINUTE);
+        let lists = vec![
+            file_with("00800.mpls", 110, 30000, list(120), false),
+            file_with(second, 111, 40000, list(60), false),
+        ];
+        let mut disc = MemDisc::new();
+        let fs = lay_bdmv(&mut disc, streams, vec![], clpis, lists);
+        let titles = scan_titles(&mut disc, &fs);
+        let found: Vec<_> = (titles.iter())
+            .map(|t| (t.playlist.as_str(), t.duration_secs))
+            .collect();
+        assert_eq!(found, [("00800.mpls", 7200.0)], "{second}");
+    }
+}
+
 // A read that was stopped is no defect of the disc: the scan must not end as one with fewer
 // titles. The second playlist, the `.clpi`, and the File Entry of the stream file.
 #[test]
@@ -874,6 +902,18 @@ fn an_unreadable_playlist_holds_the_roster() {
     let (disc, fs) = episodes_disc(&playlists);
     let mut src = FaultyDisc::new(disc, &[PART_START + 30400], Fault::Sector, 0);
     let titles = scan_titles(&mut src, &fs);
+    assert_eq!(titles.len(), 4);
+    assert_no_roster(&titles);
+}
+
+// A menu, which would be no title, in a file as large as all that one scan reads.
+#[test]
+fn a_playlist_past_the_read_limit_holds_the_roster() {
+    let mut playlists = episode_playlists();
+    let mut menu = plays(&[b"00001"], 5 * 45_000);
+    menu.resize(MAX_PLAYLIST_BYTES as usize, 0);
+    playlists.push(("00900.mpls", menu));
+    let titles = scan_episodes(&playlists);
     assert_eq!(titles.len(), 4);
     assert_no_roster(&titles);
 }

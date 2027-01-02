@@ -124,6 +124,7 @@ fn each_entry_of_a_section_holds_its_stream_slot() {
             &["WARNING"],
         ),
         ("eng_ADLG_|eng_|eng_ACOM_", "A1 eng, A3 eng Commentary", &[]),
+        ("eng_SDH_|fra_CF_|spa_SDH_", "S1 eng Sdh, S3 spa Sdh", &[]),
         // The shape of a real UHD feature.
         (
             "Video Stream 1|AR_169|Audio Stream 1|eng_ADES_|fra_CF_|fra_PF_|Audio Stream 5|\

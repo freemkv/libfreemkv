@@ -207,9 +207,12 @@ fn disc_name_no_meta_dir_is_none() {
 
 #[test]
 fn disc_name_falls_back_past_an_unreadable_english_file() {
-    let (disc, udf) = meta_disc(&[("bdmt_eng.xml", FILM), ("bdmt_deu.xml", DER_FILM)]);
-    let mut src = FaultyDisc::new(disc, &[PART_START + 50_000], Fault::Sector, 0);
-    assert_eq!(disc_name(&mut src, &udf).as_deref(), Some("Der Film"));
+    // Once reading is over, no other file is tried.
+    for (fault, want) in [(Fault::Sector, Some("Der Film")), (Fault::Ended, None)] {
+        let (disc, udf) = meta_disc(&[("bdmt_eng.xml", FILM), ("bdmt_deu.xml", DER_FILM)]);
+        let mut src = FaultyDisc::new(disc, &[PART_START + 50_000], fault, 0);
+        assert_eq!(disc_name(&mut src, &udf).as_deref(), want, "{fault:?}");
+    }
 }
 
 #[test]

@@ -351,16 +351,45 @@ fn a_field_goes_by_the_constant_it_holds() {
         .member(PUTSTATIC, name, &"f".repeat(300), LANG);
     a.ldc("Spanish").member(PUTSTATIC, name, "f2", LANG);
     let want = [("f0", 0), ("DEFAULT", 0), ("ALSO", 0), ("", 1), ("f2", 2)];
-    assert_eq!(
-        clinit_enum_fields(&a.parsed(name)),
-        HashMap::from(want.map(|(field, ordinal)| (field.to_string(), ordinal)))
-    );
+    assert_eq!(fields_of(&a, name), fields(&want));
     // A class with an over-long name has none: nothing could name its fields.
     let long = "L".repeat(300);
     let mut a = Asm::new();
     a.ldc("English")
         .member(PUTSTATIC, &long, "f0", &format!("L{long};"));
-    assert!(clinit_enum_fields(&a.parsed(&long)).is_empty());
+    assert_eq!(fields_of(&a, &long), fields(&[]));
+}
+
+fn fields_of(a: &Asm, name: &str) -> HashMap<String, u16> {
+    clinit_enum_fields(&a.parsed(name))
+}
+
+fn fields(want: &[(&str, u16)]) -> HashMap<String, u16> {
+    want.iter().map(|&(f, n)| (f.to_string(), n)).collect()
+}
+
+// `dup; putstatic; putstatic`: the second field holds the constant too, as does each of a chain.
+#[test]
+fn a_constant_duplicated_into_several_fields_takes_one_ordinal() {
+    let name = "com/bydeluxe/Lang";
+    let mut a = Asm::new();
+    a.ldc("English").op(&[DUP]);
+    a.member(PUTSTATIC, name, "f0", LANG);
+    a.member(PUTSTATIC, name, "FIRST", LANG);
+    a.ldc("French").op(&[DUP]);
+    a.member(PUTSTATIC, name, "f1", LANG).op(&[DUP]);
+    a.member(PUTSTATIC, name, "SECOND", LANG);
+    a.member(PUTSTATIC, name, "ALSO", LANG);
+    a.ldc("Spanish").member(PUTSTATIC, name, "f2", LANG);
+    let want = [
+        ("f0", 0),
+        ("FIRST", 0),
+        ("f1", 1),
+        ("SECOND", 1),
+        ("ALSO", 1),
+        ("f2", 2),
+    ];
+    assert_eq!(fields_of(&a, name), fields(&want));
 }
 
 // A class has one `<clinit>`: a crafted second one is not read.
@@ -1133,7 +1162,7 @@ fn a_title_list_that_cannot_be_bound_is_reported() {
 fn disc(jars: &[&Jar], playlists: &[(&str, Vec<u8>)]) -> (MemDisc, UdfFs) {
     let jars = (0u32..).zip(jars).map(|(n, jar)| {
         let name = format!("{n:05}.jar");
-        file_with(&name, 32 + n, 4000 + n * 200, stored_zip_of(jar), true)
+        file_with(&name, 100 + n, 4000 + n * 200, stored_zip_of(jar), true)
     });
     let lists = (0u32..)
         .zip(playlists)
@@ -1544,13 +1573,21 @@ fn a_missing_purpose_enum_is_not_high_confidence() {
 
 #[test]
 fn a_list_no_playlist_confirms_keeps_its_slots_at_medium_confidence() {
-    for playlists in [&[][..], &[("00800.mpls", b"junk".to_vec())]] {
+    let other = [(0x1100, "eng"), (0x1101, "deu"), (0x1102, "spa")];
+    // No playlist, none that parses, one of another language, and one with fewer streams.
+    let cases: [&[(&str, Vec<u8>)]; 4] = [
+        &[],
+        &[("00800.mpls", b"junk".to_vec())],
+        &[("00800.mpls", audio_playlist(b"00001", &other))],
+        &[("00800.mpls", audio_playlist(b"00001", &ENG_FRA_SPA[..2]))],
+    ];
+    for (case, playlists) in cases.into_iter().enumerate() {
         let r = read(&[&main_jar()], playlists).expect("labels");
-        assert_eq!(r.labels.len(), 3);
+        assert_eq!(r.labels.len(), 3, "{case}");
         for (language, slot) in [("eng", 1), ("fra", 2), ("spa", 3)] {
-            assert_eq!(bound(&r, language), [(slot, None)], "{language}");
+            assert_eq!(bound(&r, language), [(slot, None)], "{language} in {case}");
         }
-        assert_eq!(r.confidence, Confidence::Medium, "{}", playlists.len());
+        assert_eq!(r.confidence, Confidence::Medium, "{case}");
     }
 }
 
@@ -1620,6 +1657,18 @@ fn a_jar_without_usable_labels_does_not_hide_the_next_one() {
         warnings.any(|e| e.field("jar").is_some_and(names_it)),
         "{events:?}"
     );
+}
+
+#[test]
+fn deluxe_jars_past_the_limit_are_reported() {
+    let jar = jar_without_usable_labels();
+    for (count, want) in [(MAX_RATED_JARS, false), (MAX_RATED_JARS + 1, true)] {
+        let (r, events) = testlog::capture(|| read(&vec![&jar; count], &[]));
+        assert!(r.is_none());
+        let mut warnings = events.iter().filter(|e| e.level == tracing::Level::WARN);
+        let told = warnings.any(|e| e.message().contains("jars are not read"));
+        assert_eq!(told, want, "{count} jars");
+    }
 }
 
 #[test]

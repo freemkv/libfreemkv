@@ -451,7 +451,7 @@ fn the_vendor_slot_index_answers_as_a_scan_of_the_list() {
 #[test]
 fn the_anchor_is_the_title_that_confirms_most_of_the_list() {
     type Row<'a> = (&'a [(u16, &'a str)], &'a [&'a [&'a str]], Option<usize>);
-    let table: [Row; 8] = [
+    let table: [Row; 9] = [
         // One agreeing stream is no evidence: some menu clip always has it.
         (&[(1, "eng")], &[&["eng"]], None),
         // The longer one contradicts nothing and confirms nothing.
@@ -464,6 +464,12 @@ fn the_anchor_is_the_title_that_confirms_most_of_the_list() {
             &[(1, ""), (2, "")],
             &[&["eng", "fra"], &["eng", "fra", "spa"]],
             None,
+        ),
+        // Of two that confirm as much the longer table.
+        (
+            &[(1, "eng"), (2, "fra")],
+            &[&["eng", "fra"], &["eng", "fra", "spa"]],
+            Some(1),
         ),
         // Two streams cannot be a table with a third slot, however well they fit.
         (

@@ -492,8 +492,10 @@ fn a_pgc_without_a_time_lasts_as_long_as_its_cells() {
 fn an_invalid_digit_in_the_pgc_time_gives_way_to_the_cells() {
     let cells = cells_of(&[(0, [0x01, 0x45, 0x00, 0xC0])]);
     let pgc = build_pgc([0xFF, 0x45, 0x00, 0xC0], &cells, &[]);
-    let (title, events) = capture(|| parse_pgc(&pgc, 0, 1).expect("a PGC"));
-    assert!(close(&[title.duration_secs], &[6306.3]), "{title:?}");
+    // Logged once, though the PGC is also read for what the title can reach.
+    let (data, pgcit, ptt) = tables(&[pgc], &[&[(1, 1)]]);
+    let (titles, events) = capture(|| parse_pgcit(&data, pgcit, ptt, &[(1, 1)]).expect("a table"));
+    assert!(close(&[titles[0].duration_secs], &[6306.3]), "{titles:?}");
     assert_eq!(warnings(&events).len(), 1, "{events:?}");
 
     // Cells that say less than what is left of it do not count.
@@ -543,6 +545,12 @@ fn chapters_start_where_their_programs_do() {
         (vec![(0, plain(10))], vec![0xFF], vec![10.0]),
         // One at cell 0, which there is not, at the head.
         (vec![(0, plain(10))], vec![0, 1], vec![0.0, 0.0]),
+        // When every cell is another angle's, all are played and take time.
+        (
+            vec![(0x90, plain(10)), (0xD0, plain(10))],
+            vec![1, 2],
+            vec![0.0, 10.0],
+        ),
     ] {
         let pgc = build_pgc(secs(59), &cells_of(&cells), &programs);
         let title = parse_pgc(&pgc, 0, 1).expect("a PGC");
@@ -607,6 +615,44 @@ fn a_damaged_pgc_keeps_what_it_holds() {
     // The fixed fields have to be there.
     assert!(parse_pgc(&good[..0xEA], 0, 1).is_ok());
     assert!(parse_pgc(&good[..0xE9], 0, 1).is_err());
+}
+
+// Each program without an entry in the map is a chapter lost.
+#[test]
+fn a_program_map_short_of_its_programs_is_logged() {
+    let good = build_pgc(
+        secs(30),
+        &cells_of(&[(0, secs(10)), (0, secs(20))]),
+        &[1, 2],
+    );
+    // The map is at 0xEC and runs to the end of the IFO at the most.
+    let behind = tables(&[], &[&[(1, 1), (1, 2)]]);
+    let held = (good.len() - 0xEC + behind.0.len() - behind.2).to_string();
+    for (case, changes, want) in [
+        ("no map", &[(0xE6, 0)][..], &[("2", "0")][..]),
+        ("200 programs", &[(0x02, 0xC802)], &[("200", held.as_str())]),
+        ("whole", &[], &[]),
+        ("no programs, no map", &[(0xE6, 0), (0x02, 0x0002)], &[]),
+        ("no cells, no map", &[(0xE6, 0), (0x02, 0x0200)], &[]),
+    ] {
+        let mut pgc = good.clone();
+        for &(at, value) in changes {
+            put16(&mut pgc, at, value);
+        }
+        // Once, though the PGC is also read for what the title can reach.
+        let (data, pgcit, ptt) = tables(&[pgc], &[&[(1, 1), (1, 2)]]);
+        let (titles, events) = capture(|| parse_pgcit(&data, pgcit, ptt, &[(2, 1)]));
+        assert_eq!(titles.expect(case).len(), 1, "{case}");
+        let field = |e: &CapturedEvent, name| e.field(name).unwrap_or("?").to_string();
+        let warned = warnings(&events).into_iter();
+        let got: Vec<_> = warned
+            .map(|e| (field(e, "declared"), field(e, "kept")))
+            .collect();
+        let want: Vec<_> = (want.iter())
+            .map(|&(declared, kept)| (declared.to_string(), kept.to_string()))
+            .collect();
+        assert_eq!(got, want, "{case}");
+    }
 }
 
 // ── Part and PGC tables ─────────────────────────────────────────────────────
@@ -769,6 +815,10 @@ fn a_title_reaches_its_parts_and_their_chains() {
     let whole = build_pgc(secs(10), &[(0, secs(10), 0, u32::MAX)], &[1]);
     let sectors = reach_of(&[whole], PART_1).expect("bounded").sectors;
     assert_eq!(sectors, u64::from(u32::MAX));
+    // When every cell is another angle's, all are played.
+    let others = cells_of(&[(0x90, secs(10)), (0xD0, secs(10))]);
+    let others = build_pgc(secs(20), &others, &[1]);
+    assert_eq!(reach_of(&[others], PART_1).expect("bounded").sectors, 20);
 }
 
 #[test]
@@ -914,7 +964,8 @@ fn set_nvtmr_leaves_but_other_set_commands_only_link() {
 
 #[test]
 fn some_path_through_the_pre_commands_starts_at_the_first_cell() {
-    let goto = |kind| [0x00, kind, 0, 0, 0, 0, 0, 3];
+    let goto_line = |kind, line| [0x00, kind, 0, 0, 0, 0, 0, line];
+    let goto = |kind| goto_line(kind, 3);
     for (pre, starts) in [
         (&[][..], true),
         (&[NOP], true),
@@ -927,6 +978,10 @@ fn some_path_through_the_pre_commands_starts_at_the_first_cell() {
         (&[goto(0x11), BREAK, LINK_ELSEWHERE], true),
         (&[goto(0x01), BREAK, LINK_ELSEWHERE], false),
         (&[goto(0x03), BREAK, LINK_ELSEWHERE], true),
+        // A plain goto to itself or back never ends; with a condition it may go on.
+        (&[goto_line(0x01, 1)], false),
+        (&[NOP, goto_line(0x01, 1)], false),
+        (&[goto_line(0x11, 1)], true),
     ] {
         assert_eq!(may_start_at_first_cell(pre), starts, "{pre:x?}");
     }
@@ -1258,6 +1313,33 @@ fn a_title_set_has_its_streams_titles_and_place() {
     assert_eq!((subtitle(0), subtitle(1)), (("und", 0), ("deu", 9)));
     assert_eq!(ts.vob_start_sector, file_lba(0) + 7);
     assert_eq!(ts.titles[0].duration_secs, 22.022);
+}
+
+// Reads title set 1, of two titles, from the IFO `vts`, and gives the sectors read.
+fn reads_of(vts: &[u8]) -> Vec<u32> {
+    let (disc, udf) = video_ts_disc(&[(IFO, vts)]);
+    let mut src = FaultyDisc::new(disc, &[], Fault::Sector, 0);
+    let ts = parse_vts(&mut src, &udf, 1, &[(1, 1), (1, 2)]).expect("a title set");
+    assert_eq!(ts.titles.len(), 2);
+    src.reads
+}
+
+// The File Entries stand before the files: no read goes back to them.
+#[test]
+fn a_title_set_is_read_in_disc_order() {
+    let reads = reads_of(&swapped_vts());
+    assert!(reads.contains(&file_lba(0)), "{reads:?}");
+    assert!(reads.is_sorted(), "{reads:?}");
+}
+
+// Its tables are at the start, and a real one has well below 1 MiB.
+#[test]
+fn a_title_set_is_read_up_to_4_mib() {
+    let mut vts = swapped_vts();
+    vts.resize(5 << 20, 0);
+    let reads = reads_of(&vts);
+    let data = reads.iter().filter(|&&lba| lba >= file_lba(0)).count();
+    assert_eq!(data, (4 << 20) / SECTOR_BYTES);
 }
 
 #[test]
