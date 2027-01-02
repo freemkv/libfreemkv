@@ -6,8 +6,8 @@ use crate::udf::fixture::{PART_START, dir, file_ads, file_with, mount};
 #[test]
 fn read_aacs_inputs_reads_long_ad_files_in_full() {
     let files = vec![
-        file_ads("Unit_Key_RO.inf", 21, &[(100, 2048), (300, 2048)], true),
-        file_with("MKB_RO.inf", 22, 500, vec![0xCC; 2048], true),
+        file_ads("Unit_Key_RO.inf", 22, &[(100, 2048), (300, 2048)], true),
+        file_with("MKB_RO.inf", 23, 500, vec![0xCC; 2048], true),
     ];
     let (mut disc, fs) = mount(&dir("", 10, vec![], vec![dir("AACS", 20, files, vec![])]));
     disc.put_bytes(PART_START + 100, &[0xAA; 2048]);
@@ -31,8 +31,8 @@ fn read_aacs_inputs_falls_through_to_hddvd_any_dir() {
         0x10, 0x00, 0x00, 0x0C, 0x00, 0x04, 0x10, 0x03, 0x00, 0x00, 0x00, 0x03,
     ]);
     let files = vec![
-        file_with("VTKF000.AACS", 21, 100, vtkf, true),
-        file_with("MKBROM.AACS", 22, 200, mkb, true),
+        file_with("VTKF000.AACS", 22, 100, vtkf, true),
+        file_with("MKBROM.AACS", 23, 200, mkb, true),
     ];
     let (mut disc, fs) = mount(&dir("", 10, vec![], vec![dir("ANY!", 20, files, vec![])]));
     let (inf, _mkb, _version) =
