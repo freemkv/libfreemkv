@@ -1003,7 +1003,7 @@ fn hd_clip(n: usize, navs: &[usize]) -> (Vec<u8>, Vec<u8>) {
 // elsewhere.
 fn hd_av_clip(n: usize, navs: &[usize], audio: impl Fn(usize) -> bool) -> (Vec<u8>, Vec<u8>) {
     use crate::aacs::hddvd::encrypt_pack;
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack, video_pack};
+    use crate::aacs::test_util::{audio_pack, cpi, nav_pack, video_pack};
     let (mut plain, mut enc) = (Vec::new(), Vec::new());
     let mut cur = cpi(1, 0);
     for i in 0..n {

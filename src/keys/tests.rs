@@ -3727,7 +3727,7 @@ fn ps_clip(sectors: usize) -> Vec<u8> {
 // An HD DVD clip of whole packs: an NV_PCK every 10 packs whose CPI names Title Key `ptr`,
 // then audio and video packs (`aacs::hddvd` fixtures), all in the clear.
 fn ps_clip_keyed(sectors: usize, ptr: u16) -> Vec<u8> {
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack, video_pack};
+    use crate::aacs::test_util::{audio_pack, cpi, nav_pack, video_pack};
     (0..sectors)
         .flat_map(|i| match i % 10 {
             0 => nav_pack(&cpi(ptr, i as u32 + 1)),
@@ -4272,7 +4272,7 @@ fn hddvd_fx(packs: Vec<u8>, title_keys: usize, ranges: &[(u32, u32, [u8; 16])]) 
 /// only checkable pack is damaged is still held.
 #[test]
 fn a_title_key_whose_one_checkable_pack_is_damaged_is_kept() {
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack, video_pack};
+    use crate::aacs::test_util::{audio_pack, cpi, nav_pack, video_pack};
     // Title Key 2 names sectors 10..30: video, and one audio pack at 11. The proof windows
     // start at 10, 30 and 50, so only the first reads that pack.
     let packs: Vec<u8> = (0..60usize)
@@ -4456,7 +4456,7 @@ fn a_keyless_set_never_passes_aacs_ciphertext() {
 /// A proven piece's units share one key schedule per read.
 #[test]
 fn a_proven_lazy_piece_builds_one_key_schedule_per_read() {
-    use crate::aacs::crypto::UNIT_KEY_SCHEDULES;
+    use crate::aacs::test_util::UNIT_KEY_SCHEDULES;
     let (fx, set, src) = lazy_b(&[K1, K2]);
     let mut r = set.title_reader(&fx.disc, 0, src).unwrap();
     read(&mut r, &fx, 1, 0, 2).unwrap();
@@ -4771,7 +4771,7 @@ fn a_borrowed_request_without_a_key_does_not_refuse_the_other_titles() {
 // An HD DVD feature of 4098 packs with an NV_PCK every 100 and at each of `navs`: `audio`
 // packs can be checked against a key, the video packs cannot.
 fn hd_windowed_packs(navs: &[(usize, u16)], audio: impl Fn(usize) -> bool) -> Vec<u8> {
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack, video_pack};
+    use crate::aacs::test_util::{audio_pack, cpi, nav_pack, video_pack};
     (0..4098usize)
         .flat_map(|i| match navs.iter().find(|n| n.0 == i) {
             Some(&(_, ptr)) => nav_pack(&cpi(ptr, i as u32 + 1)),
@@ -5223,7 +5223,7 @@ fn an_image_copy_keeps_a_clear_unit_split_between_extents() {
 // so they do not count against the key in force before it.
 #[test]
 fn packs_after_a_lost_nv_pck_do_not_count_against_the_key() {
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack};
+    use crate::aacs::test_util::{audio_pack, cpi, nav_pack};
     let packs: Vec<u8> = (0..60usize)
         .flat_map(|i| match i {
             0 | 10 | 16 => nav_pack(&cpi(1, i as u32 + 1)),

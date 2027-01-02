@@ -190,7 +190,7 @@ pub use decrypt::{decrypt_sectors, decrypt_threads, set_decrypt_threads};
 // `Disc::scan()` fully populates `Disc`; `Disc::identify()` is a UDF-only fast path
 // for name/format display. Codec enums are canonical; never compare display strings.
 #[cfg(feature = "rip")]
-pub use aacs::trace::KeyOrigin;
+pub use crate::aacs::trace::KeyOrigin;
 #[cfg(feature = "rip")]
 pub use dirimage::DirImage;
 #[cfg(feature = "rip")]

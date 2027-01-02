@@ -1,7 +1,7 @@
 use super::*;
-use crate::aacs::crypto::aes_ecb_encrypt;
+use crate::crypto::aes_ecb_encrypt;
 
-// A Class II MKB is reported as an unsupported class (typed, E7109), not as "no key
+// A Class II MKB is reported as an unsupported class (typed), not as "no key
 // matched": derivation stops before reading its tables. A pre-recorded MKB passes.
 #[test]
 fn a_class_ii_mkb_is_an_explicit_unsupported_class() {
@@ -14,7 +14,7 @@ fn a_class_ii_mkb_is_an_explicit_unsupported_class() {
     let class2 = mkb(MKB_TYPE_10_CLASS_II);
     let err = check_mkb_class(&class2).expect_err("class II is unsupported");
     assert_eq!(err, MkbClassError::Unsupported(MkbType::ClassII));
-    assert_eq!(err.code(), crate::error::E_MKB_CLASS_UNSUPPORTED);
+    assert!(err.to_string().contains("ClassII"), "{err}");
     assert!(MkbTables::parse(&class2).is_none());
     assert_eq!(derive_media_key_from_pk(&class2, &[[0u8; 16]]), None);
     assert_eq!(check_mkb_class(&mkb(MKB_TYPE_4_PRERECORDED)), Ok(()));
@@ -26,7 +26,7 @@ fn a_class_ii_mkb_is_an_explicit_unsupported_class() {
 // all 2,556 tests, i.e. unverified verification.
 #[test]
 fn km_verifies_accepts_only_the_key_its_record_was_built_for() {
-    use crate::aacs::mkb::mkb_find_mk_dv;
+    use crate::mkb::mkb_find_mk_dv;
 
     let km: [u8; 16] = [
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
@@ -274,7 +274,7 @@ fn resolve_candidate_pk_drives_full_chain() {
 // primitive and the trailing XOR (a dropped XOR or encrypt-swap changes it).
 #[test]
 fn derive_vuk_matches_the_fips197_aes_decrypt_xor_relation() {
-    use crate::aacs::crypto::aes_ecb_decrypt;
+    use crate::crypto::aes_ecb_decrypt;
 
     // FIPS-197 Appendix example: AES-128D(key, ciphertext) == plaintext.
     let key: [u8; 16] = [

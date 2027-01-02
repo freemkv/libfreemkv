@@ -743,7 +743,7 @@ fn pre_ake_read_refusal_is_a_plain_scan_error() {
 fn evo(scrambled: bool) -> Vec<u8> {
     (0..64u8)
         .flat_map(|i| {
-            let mut p = crate::aacs::hddvd::tests::video_pack(i);
+            let mut p = crate::aacs::test_util::video_pack(i);
             if scrambled {
                 p[20] |= 0x10;
             }

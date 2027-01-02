@@ -482,7 +482,7 @@ fn hddvd_damaged_main_samples_are_topped_up_from_the_probes() {
 /// are used as best effort, and the status says so.
 #[test]
 fn hddvd_packs_nothing_can_check_are_best_effort() {
-    use crate::aacs::hddvd::tests::{cpi, nav_pack, video_pack};
+    use crate::aacs::test_util::{cpi, nav_pack, video_pack};
     let clip: Vec<u8> = (0..60)
         .flat_map(|i| match i % 10 {
             0 => nav_pack(&cpi(1, i + 1)),

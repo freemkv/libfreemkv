@@ -3277,7 +3277,7 @@ fn an_unsupported_subpicture_is_reported() {
 // `count` video packs from absolute sector `lba`.
 fn put_video_packs(disc: &mut MemDisc, lba: u32, count: u32, scrambled: bool) {
     for i in 0..count {
-        let mut pack = crate::aacs::hddvd::tests::video_pack(i as u8);
+        let mut pack = crate::aacs::test_util::video_pack(i as u8);
         if scrambled {
             pack[20] |= 0x10;
         }

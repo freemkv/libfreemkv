@@ -1,9 +1,9 @@
 # Spec-governed code sites (KU design §3.6.1 rule 11): `<file>\t<fn>\t<id>`, one row per
 # (site, quote). `spec_governed_sites_cite_the_spec` checks that the body of `fn <fn>` in
 # `<file>` names `<id>`. KU rows are KS-n; Stop adds its SS-n rows, mpg:// its MS-n.
-src/aacs/content.rs	clear_copy_permission_indicator	KS-5
-src/aacs/content.rs	clear_copy_permission_indicator	KS-6
-src/aacs/content.rs	clear_copy_permission_indicator	KS-22
+crates/aacs/src/content.rs	mark_clear	KS-5
+crates/aacs/src/content.rs	mark_clear	KS-6
+crates/aacs/src/content.rs	mark_clear	KS-22
 src/decrypt.rs	apply_aacs_map	KS-3
 src/decrypt.rs	apply_aacs_map	KS-5
 src/decrypt.rs	apply_aacs_map	KS-25

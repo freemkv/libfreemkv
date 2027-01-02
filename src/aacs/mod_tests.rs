@@ -739,3 +739,36 @@ fn another_playlists_key_file_is_not_used_silently() {
         "{events:?}"
     );
 }
+
+const VARIANT_ERRORS: [super::variant::MediaKeyVariantError; 8] = {
+    use super::variant::MediaKeyVariantError::*;
+    [
+        NotVariantMkb,
+        MkbIncomplete,
+        ProcessingKeyUnavailable,
+        SoftCorrectionRequired,
+        OnlineChallengeRequired,
+        VariantsTableUnavailable,
+        VkdIndexOutOfRange,
+        MediaKeyVerifyFailed,
+    ]
+};
+
+// A copy-paste collision (two variants sharing a code) would break operator triage. The codes
+// are registered in error.rs, whose own test guards uniqueness across modules.
+#[test]
+fn variant_error_codes_are_unique_and_in_7100_range() {
+    let nums = VARIANT_ERRORS.map(super::variant_error_code);
+    assert_eq!(nums, [7100, 7101, 7102, 7103, 7104, 7106, 7107, 7108]);
+    assert!(!nums.contains(&7105), "7105 is a reserved gap");
+}
+
+#[test]
+fn an_unsupported_mkb_class_has_its_own_code() {
+    let class = super::mkb::MkbType::ClassII;
+    let err = super::derive::MkbClassError::Unsupported(class);
+    assert_eq!(
+        super::mkb_class_error_code(err),
+        crate::error::E_MKB_CLASS_UNSUPPORTED
+    );
+}

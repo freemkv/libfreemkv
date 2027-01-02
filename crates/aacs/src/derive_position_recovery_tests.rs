@@ -1,5 +1,5 @@
 use super::*;
-use crate::aacs::crypto::aes_ecb_encrypt;
+use crate::crypto::aes_ecb_encrypt;
 
 fn mkb_find_subdiff_records(mkb: &[u8]) -> Option<Vec<u8>> {
     find_record_slice(mkb, REC_SUBSET_DIFFERENCE).map(<[u8]>::to_vec)
@@ -130,7 +130,7 @@ fn recover_dk_position_finds_a_position_that_derives_the_planted_media_key() {
     let p = plant_mkb();
 
     let recovered =
-        recover_dk_position(&p.mkb, &p.dkey).expect("the planted key applies to this MKB");
+        recover_dk_position(&p.mkb, &p.dkey, 1).expect("the planted key applies to this MKB");
 
     assert_eq!(
         recovered.uv, p.uv,
@@ -159,7 +159,7 @@ fn recover_dk_position_rejects_a_key_the_mkb_does_not_open() {
     let mut stranger = p.dkey;
     stranger[0] ^= 0x01; // one bit off — the strongest form of wrong key
     assert!(
-        recover_dk_position(&p.mkb, &stranger).is_none(),
+        recover_dk_position(&p.mkb, &stranger, 1).is_none(),
         "a key differing by one bit must not be handed a position"
     );
 }
@@ -356,7 +356,7 @@ fn the_planted_descent_mkb_has_three_slots_and_is_keyed_at_the_last() {
 fn recover_dk_position_finds_an_ancestor_position_in_a_multi_slot_mkb() {
     let p = plant_descent_mkb();
 
-    let recovered = recover_dk_position(&p.mkb, &p.dkey)
+    let recovered = recover_dk_position(&p.mkb, &p.dkey, 1)
         .expect("the planted key opens slot 2 from one level above it");
 
     assert_eq!(
@@ -384,7 +384,7 @@ fn recover_dk_position_rejects_a_stranger_against_the_multi_slot_mkb() {
     let p = plant_descent_mkb();
     let mut stranger = p.dkey;
     stranger[15] ^= 0x01;
-    assert!(recover_dk_position(&p.mkb, &stranger).is_none());
+    assert!(recover_dk_position(&p.mkb, &stranger, 1).is_none());
 }
 
 // A FOUR-LEVEL descent taking both branches, pinning the per-level decision ([C]
@@ -481,7 +481,7 @@ fn calc_pk_from_dk_walks_the_uv_bits_right_left_right_left() {
 fn recover_dk_position_descends_four_levels_to_the_planted_media_key() {
     let p = plant_four_level_mkb();
 
-    let recovered = recover_dk_position(&p.mkb, &p.dkey)
+    let recovered = recover_dk_position(&p.mkb, &p.dkey, 1)
         .expect("the planted key opens the slot from four levels above it");
 
     assert_eq!(
@@ -565,7 +565,7 @@ fn a_cvalue_table_shorter_than_the_slot_index_is_not_read_past() {
     // The unpositioned-key scan walks the same tables and must also stop at
     // the last cvalue rather than at the last slot.
     assert!(
-        recover_dk_position(&mkb, &dkey).is_none(),
+        recover_dk_position(&mkb, &dkey, 1).is_none(),
         "the position scan must stop at the last cvalue, not the last slot"
     );
 
@@ -793,7 +793,7 @@ fn a_revoked_marker_slot_terminates_the_subset_difference_table() {
         "the table ends at the revoked marker; slot 2 is not in it"
     );
     assert!(
-        recover_dk_position(&mkb, &dkey).is_none(),
+        recover_dk_position(&mkb, &dkey, 1).is_none(),
         "the position scan must stop at the marker too"
     );
     let uvs = mkb_find_subdiff_records(&mkb).expect("subdiff");
@@ -1006,7 +1006,7 @@ fn recover_dk_position_descends_from_an_odd_uv_slot_at_tree_depth_zero() {
     let (mkb, dkey, mk, pk) = plant_odd_uv_mkb();
 
     let recovered =
-        recover_dk_position(&mkb, &dkey).expect("the planted key opens the odd-uv slot");
+        recover_dk_position(&mkb, &dkey, 1).expect("the planted key opens the odd-uv slot");
 
     assert_eq!(
         recovered.uv, UV_ODD_ANC,
@@ -1037,7 +1037,7 @@ fn an_odd_uv_slot_sweeps_every_descent_level_without_arithmetic_overflow() {
     let mut stranger = dkey;
     stranger[0] ^= 0x01;
     assert!(
-        recover_dk_position(&mkb, &stranger).is_none(),
+        recover_dk_position(&mkb, &stranger, 1).is_none(),
         "a key one bit off must not be handed a position"
     );
 }
@@ -1046,7 +1046,7 @@ fn an_odd_uv_slot_sweeps_every_descent_level_without_arithmetic_overflow() {
 #[test]
 fn resolve_candidate_walks_a_device_key_down_to_the_unit_keys() {
     let p = plant_mkb();
-    let dk = recover_dk_position(&p.mkb, &p.dkey).expect("the planted key applies");
+    let dk = recover_dk_position(&p.mkb, &p.dkey, 1).expect("the planted key applies");
     let mut inf = vec![0u8; 96];
     inf[..4].copy_from_slice(&32u32.to_be_bytes());
     inf[33] = 1; // Num_of_CPS_Unit
@@ -1076,7 +1076,7 @@ fn a_small_mkb_is_searched_on_the_calling_thread() {
         .collect();
     let mkb = build_mkb(&slots, &[0u8; 8 * 16], &mk_dv);
     KEY_EXPANSIONS.with(|c| c.set(0));
-    assert!(recover_dk_position(&mkb, &[0xFF; 16]).is_none());
+    assert!(recover_dk_position(&mkb, &[0xFF; 16], 1).is_none());
     assert!(KEY_EXPANSIONS.with(|c| c.get()) >= 8);
 }
 
@@ -1084,7 +1084,7 @@ fn a_small_mkb_is_searched_on_the_calling_thread() {
 #[test]
 fn a_position_above_16_bits_is_recovered() {
     let p = plant_mkb_at(0x0080_0400, 23);
-    let recovered = recover_dk_position(&p.mkb, &p.dkey).expect("the planted key applies");
+    let recovered = recover_dk_position(&p.mkb, &p.dkey, 1).expect("the planted key applies");
     assert_eq!(recovered.uv, p.uv);
     assert_eq!(
         derive_media_key_from_dk(&p.mkb, std::slice::from_ref(&recovered)),
@@ -1102,7 +1102,7 @@ fn a_key_recovered_by_descent_opens_its_own_slot_on_another_disc() {
         *a ^= b;
     }
     let first = build_mkb(&[(16, 0x200)], &aes_ecb_encrypt(&pk, &raw), &p.mk_dv);
-    let dk = recover_dk_position(&first, &p.dkey).expect("opens by descent");
+    let dk = recover_dk_position(&first, &p.dkey, 1).expect("opens by descent");
     assert_eq!(dk.uv, 0x400);
     assert_eq!(
         derive_media_key_from_dk(&p.mkb, std::slice::from_ref(&dk)),
@@ -1116,7 +1116,6 @@ fn a_key_recovered_by_descent_opens_its_own_slot_on_another_disc() {
 fn recover_dk_position_finds_the_slot_in_every_share_of_a_long_table() {
     let p = plant_mkb();
     for threads in [1, 4] {
-        crate::decrypt::set_decrypt_threads(threads);
         for (slots, at) in [(1000, 3), (1000, 999), (129, 128)] {
             let mut subdiff = [[12, 0, 0, 0x11, 0]].repeat(slots);
             subdiff[at][0] = p.u_mask_shift;
@@ -1130,10 +1129,9 @@ fn recover_dk_position_finds_the_slot_in_every_share_of_a_long_table() {
                 rec(0x05, cvalues.as_flattened()),
             ]
             .concat();
-            let found = recover_dk_position(&mkb, &p.dkey).expect("the planted slot");
+            let found = recover_dk_position(&mkb, &p.dkey, threads).expect("the planted slot");
             assert_eq!((found.uv, found.u_mask_shift), (p.uv, p.u_mask_shift));
-            assert!(recover_dk_position(&mkb, &[0x42; 16]).is_none());
+            assert!(recover_dk_position(&mkb, &[0x42; 16], threads).is_none());
         }
     }
-    crate::decrypt::set_decrypt_threads(0);
 }

@@ -695,3 +695,13 @@ fn unknown_ranges_fill_only_the_gaps() {
     assert!(matches!(map.locate(103), Some(Some(_))));
     assert!(matches!(map.locate(107), Some(None)));
 }
+
+// One key schedule per buffer, not one per 2048-byte sector: the key is the same for all.
+#[test]
+fn a_read_expands_the_read_data_key_once() {
+    use ::aacs::test_util::KEY_EXPANSIONS;
+    let mut unit = vec![0x47u8; 3 * SECTOR_BYTES];
+    KEY_EXPANSIONS.with(|c| c.set(0));
+    debus_read(None, &mut unit, &[0x4E; 16], 0, &mut |_| None);
+    assert_eq!(KEY_EXPANSIONS.with(|c| c.get()), 1);
+}

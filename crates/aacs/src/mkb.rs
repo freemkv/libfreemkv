@@ -68,7 +68,7 @@ pub fn walk_mkb(mkb: &[u8]) -> Vec<MkbRecord> {
         })
         .collect();
     if records.next().is_some() {
-        tracing::warn!(target: "freemkv::disc", kept = out.len(), "MKB with too many records: the rest are ignored");
+        tracing::warn!(target: "aacs", kept = out.len(), "MKB with too many records: the rest are ignored");
     }
     out
 }
@@ -111,9 +111,7 @@ pub(crate) fn mkb_find_body(records: &[MkbRecord], rec_type: u8) -> Option<&[u8]
 /// byte is rejected, see [`super::inf::parse_content_cert`]). A V21 disc carries a V20 cert, so
 /// [`resolve_aacs_version`] gives V20 for it: only the MKB type ([`MkbType::CategoryC21`])
 /// tells V21, and [`super::variant::is_variant_mkb`] the Variant records.
-///
-/// Key-storage stride in `Unit_Key_RO.inf` is 48 bytes for V10 and 64
-/// bytes for V20 / V21.
+/// Key-storage stride in `Unit_Key_RO.inf` is 48 bytes for V10 and 64 bytes for V20 / V21.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AacsVersion {
     /// AACS 1.0 — original BD-ROM.
@@ -201,7 +199,7 @@ pub(crate) fn mkb_find_mk_dv(mkb: &[u8]) -> Option<[u8; 16]> {
             let mut dv = [0u8; 16];
             dv.copy_from_slice(&mkb[o + 4..o + 20]);
             tracing::debug!(
-                target: "freemkv::disc",
+                target: "aacs",
                 phase = "mkb_mk_dv_found",
                 rec_type,
                 pos = o,
@@ -212,7 +210,7 @@ pub(crate) fn mkb_find_mk_dv(mkb: &[u8]) -> Option<[u8; 16]> {
         }
         None => {
             tracing::warn!(
-                target: "freemkv::disc",
+                target: "aacs",
                 phase = "mkb_mk_dv_not_found",
                 "no 0x81/0x86 record with rec_len>=20 found"
             );
@@ -233,7 +231,7 @@ pub(crate) fn find_record_slice(mkb: &[u8], rec_type_wanted: u8) -> Option<&[u8]
 /// a total count, then signature blocks of a count, that many 8-byte entries (range, first
 /// id) and a 40-byte signature. No list, or one that does not hold what its counts claim,
 /// names nobody. The signature is not checked: the answer only orders certificates.
-pub(crate) fn host_is_revoked(mkb: &[u8], host_id: &[u8; 6]) -> bool {
+pub fn host_is_revoked(mkb: &[u8], host_id: &[u8; 6]) -> bool {
     const ENTRY: usize = 8;
     const SIGNATURE: usize = 40;
     let number = |id: &[u8]| id.iter().fold(0u64, |n, b| (n << 8) | u64::from(*b));
@@ -281,7 +279,7 @@ pub fn mkb_content_len(mkb: &[u8]) -> usize {
 /// stopped on a header inside `buf` (the `00 000000` end marker, padding, or a header that
 /// frames no record), so the stream ends at `end`. `Err(need)`: a record, or the header
 /// after it, runs past `buf`; the stream needs at least `need` bytes to be seen.
-pub(crate) fn mkb_prefix_end(buf: &[u8]) -> std::result::Result<usize, usize> {
+pub fn mkb_prefix_end(buf: &[u8]) -> std::result::Result<usize, usize> {
     let mut pos = 0usize;
     loop {
         let Some(head) = buf.get(pos..pos + 4) else {

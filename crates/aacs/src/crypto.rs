@@ -3,9 +3,8 @@
 //! Source: `[C]` = AACS Introduction and Common Cryptographic Elements Book,
 //! Rev 0.953. The shared low-level building blocks — AES-128 ECB E/D, AES-G,
 //! the AES-G3 Triple Generator, AES-CBC decrypt — and their fixed constants
-//! (`iv0`, `s0`). Used by every AACS generation; relocated here so the
-//! primitives live in one place instead of being scattered across the
-//! content / keys / variant modules.
+//! (`iv0`, `s0`). Used by every AACS generation. They live here once, for the
+//! content, derive and variant modules.
 
 use aes::cipher::consts::U16;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
@@ -19,30 +18,30 @@ pub(crate) const AACS_IV: [u8; 16] = [
 // Per-thread count of key schedules built through `new_cipher_for` and `new_decrypt_cipher`.
 // Test-only: lets tests assert the CBC decrypt hot path builds one schedule
 // per loop-invariant key. Thread-local, not atomic, since `cargo test` runs concurrently.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 thread_local! {
-    pub(crate) static KEY_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static KEY_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Build an AES-128 key schedule to share over several blocks or regions under one key.
 /// `KEY_EXPANSIONS` counts this and [`new_decrypt_cipher`] under test; the one-block ECB
 /// helpers build their own schedule, uncounted.
 pub(crate) fn new_cipher_for(key: &[u8; 16]) -> Aes128 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     KEY_EXPANSIONS.with(|c| c.set(c.get() + 1));
     Aes128::new(&(*key).into())
 }
 
 // Per-thread count of unit-key schedules built (test-only): a read builds one per key it uses.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 thread_local! {
-    pub(crate) static UNIT_KEY_SCHEDULES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static UNIT_KEY_SCHEDULES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The encrypt-only key schedule of a CPS unit key, built once and reused for every unit
 /// under it ([`aes_ecb_encrypt_with`]; KS-4: Block Key = AES-128E(Kcu, seed) ⊕ seed).
 pub(crate) fn unit_key_cipher(key: &[u8; 16]) -> Aes128Enc {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     UNIT_KEY_SCHEDULES.with(|c| c.set(c.get() + 1));
     Aes128Enc::new(&(*key).into())
 }
@@ -56,7 +55,7 @@ pub(crate) fn aes_ecb_encrypt_with(cipher: &Aes128Enc, data: &[u8; 16]) -> [u8; 
 
 /// A decrypt-only key schedule for [`cbc_decrypt_blocks`] (a unit's one-off block key).
 pub(crate) fn new_decrypt_cipher(key: &[u8; 16]) -> Aes128Dec {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     KEY_EXPANSIONS.with(|c| c.set(c.get() + 1));
     Aes128Dec::new(&(*key).into())
 }
@@ -165,15 +164,15 @@ pub(crate) fn cbc_decrypt_blocks<C: BlockCipherDecrypt<BlockSize = U16>>(
 // Per-thread count of `aes_g` calls. Test-only: the variant chain hoists the slot-independent
 // `aes_g(kp, nonce)` out of the AACS 2.1 variant per-slot loop (~46k slots/disc), so a test
 // can assert it now runs once per variant MKB, not once per slot.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 thread_local! {
-    pub(crate) static AES_G_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static AES_G_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // AES-G(x1, x2) = AES-128D(x1, x2) XOR x2 (`[C]` §2.1.3, uses AES-128D). Used by the Media Key
 // Variant chain to derive Kvn and Kvu.
 pub(crate) fn aes_g(x1: &[u8; 16], x2: &[u8; 16]) -> [u8; 16] {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     AES_G_CALLS.with(|c| c.set(c.get() + 1));
     let mut out = aes_ecb_decrypt(x1, x2);
     for i in 0..16 {

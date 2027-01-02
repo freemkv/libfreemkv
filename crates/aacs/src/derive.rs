@@ -39,12 +39,14 @@ pub enum MkbClassError {
     Unsupported(MkbType),
 }
 
-impl MkbClassError {
-    /// The stable numeric error code ([`E_MKB_CLASS_UNSUPPORTED`](crate::error::E_MKB_CLASS_UNSUPPORTED)).
-    pub fn code(&self) -> u16 {
-        crate::error::E_MKB_CLASS_UNSUPPORTED
+impl std::fmt::Display for MkbClassError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self::Unsupported(t) = self;
+        write!(f, "no media key derivation for an MKB of type {t:?}")
     }
 }
+
+impl std::error::Error for MkbClassError {}
 
 /// `Err` when this MKB's class has no Media Key Data the PK/DK derivation can read, so a
 /// caller can report it instead of "no key matched". `Ok` for every other (or no) MKB.
@@ -59,9 +61,9 @@ impl<'a> MkbTables<'a> {
     pub(crate) fn parse(mkb: &'a [u8]) -> Option<Self> {
         if let Err(e) = check_mkb_class(mkb) {
             tracing::warn!(
-                target: "freemkv::disc",
+                target: "aacs",
                 phase = "mkb_class",
-                error_code = e.code(),
+                error = %e,
                 "Class II MKB (0x000A1003) keeps its media key data in record 0x0c; PK/DK \
                  derivation reads only 0x05 and cannot derive a media key from it"
             );
@@ -296,8 +298,8 @@ fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u
 /// On the first verifying candidate it pins `(uv, u_mask_shift)` — invariant for
 /// the key across all discs — and resolves a gate-passing `node`. Returns a
 /// [`DeviceKey`] ready to bank and reuse on every future disc via [`derive_media_key_from_dk`].
-/// `None` if the key does not apply to this MKB, or no 16-bit `node` passes its gate.
-pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
+/// `None` if it does not apply to this MKB or no `node` passes its gate. Takes `threads` threads.
+pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16], threads: usize) -> Option<DeviceKey> {
     let t = MkbTables::parse(mkb)?;
     let mk_dv = t.mk_dv;
     let uvs = &t.uvs.as_chunks::<5>().0[..sd_slots(t.uvs)];
@@ -352,7 +354,7 @@ pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
             }
         }
     };
-    let helpers = crate::decrypt::decrypt_threads().min(n.div_ceil(TASK));
+    let helpers = threads.min(n.div_ceil(TASK));
     let found = std::thread::scope(|scope| {
         // One that cannot be spawned leaves its share to the others.
         let helpers: Vec<_> = (1..helpers)
@@ -400,7 +402,7 @@ pub(crate) fn resolve_dk_node(
 /// These are thin wrappers — no new logic.
 #[doc(hidden)]
 pub mod probe {
-    use super::super::crypto::aes_ecb_decrypt;
+    use crate::crypto::aes_ecb_decrypt;
 
     /// `mk_dv` from the MKB's Verify-Media-Key record (type 0x81 / 0x86).
     pub fn mkb_mk_dv(mkb: &[u8]) -> Option<[u8; 16]> {
@@ -466,9 +468,8 @@ pub enum KeyCandidate {
 ///
 /// PURE DERIVATION — no unit sampling, no validation. `unit_keys` holds every
 /// CPS-unit key the disc's `Unit_Key_RO.inf` yields from the VUK (paired with
-/// its declared CPS-unit number). Which of them opens the disc is proven by
-/// [`KeyRing::acquire`](crate::keys::KeyRing::acquire), which a [`KeySource`](crate::KeySource)
-/// hands its keys to. Rungs above the candidate are `None`.
+/// its declared CPS-unit number). Which of them opens the disc is for the caller to prove, see
+/// [`crate::content::is_clean`]. Rungs above the candidate are `None`.
 #[derive(Clone)]
 pub struct ResolvedChain {
     pub unit_keys: Vec<(u32, [u8; 16])>,
@@ -499,9 +500,7 @@ impl std::fmt::Debug for ResolvedChain {
 /// Runs the deterministic derivation DOWNWARD to the disc's terminal unit keys:
 /// `DK → MK → VUK → UKs`, `PK → MK → VUK → UKs`, `MK → VUK → UKs`,
 /// `VUK → UKs`, or `UK → itself`, parsing `Unit_Key_RO.inf` at `version` (from
-/// [`resolve_aacs_version`], the resolver the scan
-/// uses) so a multi-CPS disc yields all its unit keys at the right stride.
-///
+/// [`resolve_aacs_version`]) so a multi-CPS disc yields all its unit keys at the right stride.
 /// PURE DERIVATION: no sampling, no validation, no position recovery. Returns `None` only when
 /// derivation itself cannot proceed.
 pub fn resolve_candidate(

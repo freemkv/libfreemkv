@@ -1,21 +1,60 @@
-//! AACS primitives: MKB, title-key file, derivation, unit crypto and the resolution trace.
+//! AACS on a disc: where its files lie, the unit checks by container and the resolution trace.
+//! Parsing, key derivation and the ciphers are the `aacs` crate's, re-exported here by name.
 //! Keys are acquired only through [`crate::keys::KeyRing::acquire`]; title keys decrypt
 //! m2ts stream content (AES-128-CBC).
 
 pub mod content;
-pub mod crypto;
-pub mod derive;
-// HD DVD per-pack content encryption (`[HD]` §4.3).
-pub(crate) mod hddvd;
-pub mod inf;
-pub mod mkb;
 pub mod segment;
-// No production caller; not the live FMTS path.
-#[doc(hidden)]
-pub mod segment_key;
 pub mod trace;
 pub mod types;
-pub mod variant;
+
+// These hold nothing that decrypts content, so they are public as they are.
+#[doc(hidden)]
+pub use ::aacs::segment_key;
+pub use ::aacs::{inf, mkb, variant};
+
+// HD DVD per-pack content encryption (`[HD]` §4.3).
+pub(crate) use ::aacs::hddvd;
+#[cfg(test)]
+pub(crate) use ::aacs::test_util;
+
+/// Key derivation: device, processing, media and volume keys down to the unit keys.
+pub mod derive {
+    pub use ::aacs::derive::{
+        KeyCandidate, MkbClassError, ResolvedChain, check_mkb_class, decrypt_unit_key,
+        derive_media_key_and_pk_from_dk, derive_media_key_from_dk, derive_media_key_from_pk,
+        derive_vuk, probe, resolve_candidate,
+    };
+
+    /// [`recover_dk_position`](::aacs::derive::recover_dk_position) on
+    /// [`decrypt_threads`](crate::decrypt::decrypt_threads) threads.
+    pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<super::DeviceKey> {
+        ::aacs::derive::recover_dk_position(mkb, key, crate::decrypt::decrypt_threads())
+    }
+}
+
+/// The stable error code (the `E71xx` family) of a failed variant derivation.
+pub fn variant_error_code(e: variant::MediaKeyVariantError) -> u16 {
+    use crate::error::*;
+    use variant::MediaKeyVariantError as V;
+    match e {
+        V::NotVariantMkb => E_MKB_VARIANT_NOT_VARIANT,
+        V::MkbIncomplete => E_MKB_VARIANT_INCOMPLETE,
+        V::ProcessingKeyUnavailable => E_MKB_VARIANT_PK_UNAVAILABLE,
+        V::SoftCorrectionRequired => E_MKB_VARIANT_SOFT_CORRECTION,
+        V::OnlineChallengeRequired => E_MKB_VARIANT_ONLINE_CHALLENGE,
+        V::VariantsTableUnavailable => E_MKB_VARIANT_TABLE_UNAVAILABLE,
+        V::VkdIndexOutOfRange => E_MKB_VARIANT_VKD_RANGE,
+        V::MediaKeyVerifyFailed => E_MKB_VARIANT_VERIFY_FAILED,
+    }
+}
+
+/// The stable error code of an MKB whose class has no supported derivation.
+pub fn mkb_class_error_code(e: derive::MkbClassError) -> u16 {
+    match e {
+        derive::MkbClassError::Unsupported(_) => crate::error::E_MKB_CLASS_UNSUPPORTED,
+    }
+}
 
 // On-disc UDF paths to the AACS key-input files; each AacsRole resolves to an ordered
 // candidate list walked by read_first (see role_paths, find_hddvd_aacs_dir).

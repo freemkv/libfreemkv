@@ -17,17 +17,6 @@ fn assert_redacted(what: &str, dbg: &str) {
 }
 
 #[test]
-fn device_key_debug_is_redacted() {
-    let d = DeviceKey {
-        key: [S; 16],
-        node: 1,
-        uv: 2,
-        u_mask_shift: 3,
-    };
-    assert_redacted("DeviceKey", &format!("{d:?}"));
-}
-
-#[test]
 fn host_cert_debug_is_redacted() {
     let h = HostCert {
         private_key: [S; 20],
@@ -36,17 +25,4 @@ fn host_cert_debug_is_redacted() {
         certificate_v2: None,
     };
     assert_redacted("HostCert", &format!("{h:?}"));
-}
-
-#[test]
-fn newtype_keys_debug_is_redacted() {
-    assert_redacted("Vid", &format!("{:?}", Vid([S; 16])));
-    assert_redacted("MediaKey", &format!("{:?}", MediaKey([S; 16])));
-    assert_redacted("Vuk", &format!("{:?}", Vuk([S; 16])));
-    assert_redacted("ProcessingKey", &format!("{:?}", ProcessingKey([S; 16])));
-}
-
-#[test]
-fn unit_key_debug_is_redacted() {
-    assert_redacted("UnitKey", &format!("{:?}", UnitKey::new(0, [S; 16])));
 }

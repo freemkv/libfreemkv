@@ -458,7 +458,7 @@ fn slipped_ts_matches_the_plain_form() {
 #[test]
 fn a_byte_stream_of_an_hd_dvd_names_the_aacs_key() {
     use crate::aacs::hddvd::encrypt_pack;
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack};
+    use crate::aacs::test_util::{audio_pack, cpi, nav_pack};
     let cpi = cpi(1, 1);
     let mut ps = nav_pack(&cpi);
     let mut audio = audio_pack(3);

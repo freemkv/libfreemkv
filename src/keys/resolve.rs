@@ -9,11 +9,9 @@ use super::{
     AcquireOptions, ArrivalPiece, ForensicState, Inner, KeyResolution, KeyRing, KeyScope, overlaps,
 };
 use crate::aacs::content::{
-    ALIGNED_UNIT_LEN, aacs_unit_on_grid, decrypt_unit, is_clean, ts_unit_key_opens,
+    ALIGNED_UNIT_LEN, aacs_unit_on_grid, decrypt_unit, is_clean, ts_key_opens,
 };
-use crate::aacs::hddvd::{
-    Cpi, PACK_LEN, PackKind, classify, decrypt_pack_with, needs_key, payload_check,
-};
+use crate::aacs::hddvd::{Cpi, PACK_LEN, PackCipher, PackKind, classify, needs_key, payload_check};
 use crate::aacs::trace::{KeyNode, KeyOutcome, KeyStep, ResolutionTrace};
 use crate::ctx::Ctx;
 use crate::decrypt::{AacsKeyMap, Phase};
@@ -315,7 +313,7 @@ impl Run<'_> {
         // BD-TS: decrypt only each packet's head block, the same verdict as a full decrypt;
         // a wrong key fails without a copy or a whole-unit CBC pass.
         if self.ev.container == ContentFormat::BdTs && unit.len() == ALIGNED_UNIT_LEN {
-            return ts_unit_key_opens(unit, &self.pool[slot]);
+            return ts_key_opens(unit, &self.pool[slot]);
         }
         let mut u = unit.to_vec();
         decrypt_unit(&mut u, &self.pool[slot]);
@@ -1589,10 +1587,10 @@ impl HdPacks {
     fn tally(&self, num: u32, key: &[u8; 16]) -> Tally {
         let mut t = Tally::default();
         let mut bad = std::collections::HashSet::new();
-        let cipher = crate::aacs::crypto::new_cipher_for(key);
+        let cipher = PackCipher::new(key);
         for (b, i, c) in self.packs.iter().filter(|p| p.2.title_key_ptr() == num) {
             let mut plain = self.bufs[*b].1[i * PACK_LEN..(i + 1) * PACK_LEN].to_vec();
-            decrypt_pack_with(&mut plain, &cipher, c);
+            cipher.decrypt(&mut plain, c);
             match payload_check(&plain) {
                 Some(true) => t.opened += 1,
                 // Windows may overlap: one damaged pack is one failure.

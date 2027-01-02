@@ -149,6 +149,7 @@ re-exports what it used to offer itself:
 
 | Crate | Purpose |
 |---|---|
+| [`aacs`](crates/aacs) | Parse AACS files, derive keys and decrypt Blu-ray, UHD and HD DVD content in memory |
 | [`css`](crates/css) | Recognise, crack and descramble CSS sectors in memory |
 
 Build API documentation with `cargo doc --workspace --no-deps --open`. The public

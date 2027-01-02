@@ -1,0 +1,22 @@
+[package]
+name = "freemkv-aacs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Parse AACS files, derive keys and decrypt Blu-ray, UHD and HD DVD content"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "aacs"
+
+[features]
+# `aacs::test_util` and the encrypting helpers: synthetic key files and packs for tests, never in
+# a release.
+test-util = []
+
+[dependencies]
+aes = "0.9"
+sha1 = "0.11"
+tracing = "0.1"
