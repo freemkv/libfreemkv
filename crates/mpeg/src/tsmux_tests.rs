@@ -231,9 +231,9 @@ fn non_key_before_first_keyframe_dropped() {
         let p = fake_hevc_nal(1, 80);
         mux.write_frame(0, 0, false, &p).unwrap();
         // The single non-key frame was dropped (no keyframe to anchor), so
-        // finish() reports MuxEmpty instead of a header-only "success".
+        // finish() reports an error instead of a header-only "success".
         let err = mux.finish().unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.downcast::<crate::Error>().unwrap(), crate::Error::Empty);
     }
     // Nothing should be emitted for that PID.
     let packets = parse_bd_ts(&sink);
@@ -244,25 +244,13 @@ fn non_key_before_first_keyframe_dropped() {
 }
 
 #[test]
-fn finish_with_zero_frames_errors_mux_empty() {
+fn finish_with_zero_frames_is_an_error() {
     // Fix 4: a TsMuxer that never emitted a frame must not report a clean finish,
     // or an undecryptable m2ts:// source publishes a header-only file as success.
     let mut sink: Vec<u8> = Vec::new();
     let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
     let err = mux.finish().unwrap_err();
-    assert_eq!(
-        err.kind(),
-        std::io::ErrorKind::InvalidData,
-        "zero-frame finish must surface MuxEmpty (E9023 → InvalidData)"
-    );
-    // Pins the variant/code/kind wiring directly, since the io::Error round-trip
-    // (From<Error> for io::Error → from-io) loses fidelity back to IoError/E5000.
-    assert_eq!(
-        crate::error::Error::MuxEmpty.code(),
-        crate::error::E_MUX_EMPTY
-    );
-    let mapped: std::io::Error = crate::error::Error::MuxEmpty.into();
-    assert_eq!(mapped.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(err.downcast::<crate::Error>().unwrap(), crate::Error::Empty);
 }
 
 #[test]
@@ -349,9 +337,13 @@ fn out_of_range_track_errors() {
     let mut sink: Vec<u8> = Vec::new();
     let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
     let err = mux.write_frame(5, 0, true, &[0xAA]).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let want = crate::Error::TrackRange {
+        track: 5,
+        tracks: 1,
+    };
+    assert_eq!(err.downcast::<crate::Error>().unwrap(), want);
     let err2 = mux.set_codec_private(5, vec![0u8; 4]).unwrap_err();
-    assert_eq!(err2.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(err2.downcast::<crate::Error>().unwrap(), want);
 }
 
 #[test]
@@ -455,7 +447,7 @@ fn avcc_nal_length_size_drives_the_annex_b_conversion() {
     let mut sink: Vec<u8> = Vec::new();
     {
         let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        mux.set_video_codec(0, crate::disc::Codec::H264).unwrap();
+        mux.set_video_codec(0, titles::Codec::H264).unwrap();
         // avcC header only: lengthSizeMinusOne = 1, no SPS/PPS.
         mux.set_codec_private(0, vec![1, 0x42, 0xC0, 0x1E, 0xFD, 0xE0, 0])
             .unwrap();
@@ -1393,7 +1385,7 @@ fn s0a_tick(p: i64, seed: i64) -> u64 {
 /// Overwrite a PES header's PTS, keeping its prefix nibble.
 fn set_pts(pes: &mut [u8], pts: u64) {
     let mut v = Vec::new();
-    crate::mux::mpg::pack::push_timestamp(&mut v, pes[9] >> 4, pts);
+    crate::mpg::pack::push_timestamp(&mut v, pes[9] >> 4, pts);
     pes[9..14].copy_from_slice(&v);
 }
 
@@ -1601,7 +1593,7 @@ fn short_input_with_at_most_r_units_is_written_not_mux_empty() {
         mux.write_frame(0, 166_666_667, false, &f(false, 1))
             .unwrap();
         mux.finish()
-            .expect("held units are drained before the MuxEmpty check");
+            .expect("held units are drained before the check for an empty output");
     }
     let t: Vec<_> = pes_by_pid(&parse_bd_ts(&sink), VIDEO_PID)
         .iter()

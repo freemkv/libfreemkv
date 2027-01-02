@@ -10,12 +10,12 @@
 //! (TrueHD, LPCM, bitmap subtitles) are excluded by the fit oracle.
 
 use super::boxes::bx;
-use crate::disc::Codec;
 use packetizer::codec::dolby::{
     DEC3_DATA_RATE_BITS, DEC3_MAX_DATA_RATE_KBPS, DolbyConfig, EAC3_MIN_BSID, eac3_rate_blocks,
     parse_frame_set,
 };
 use packetizer::codec::dts_core::{DtsConfig, has_x96, parse_dts};
+use titles::Codec;
 
 /// The `dac3` config box (ETSI TS 102 366 Annex F.4): 24 bits —
 /// fscod(2) bsid(5) bsmod(3) acmod(3) lfeon(1) bit_rate_code(5) reserved(5).
@@ -217,7 +217,7 @@ pub(super) fn dolby_dts_sample_entry(
                     .and_then(|at| eac3_rate_blocks(&first_frame[at..]))
                     .is_some_and(|(_, blocks)| blocks < 6)
             {
-                tracing::warn!(target: "mux", "MP4: E-AC-3 frames of fewer than six blocks are stored one per sample; some players may refuse the track");
+                tracing::warn!(target: "mp4", "MP4: E-AC-3 frames of fewer than six blocks are stored one per sample; some players may refuse the track");
             }
             let (fourcc, config): (&[u8; 4], Vec<u8>) = if ec3 {
                 (b"ec-3", dec3_box(&c))

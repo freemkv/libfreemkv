@@ -1,6 +1,7 @@
 use super::*;
-use crate::test_util::parts::{audio_stream, pes_frame, video_stream};
 use packetizer::FrameSink as _;
+use packetizer::test_util::pes_frame;
+use titles::test_util::{audio_stream, video_stream};
 
 // A `len`-byte unit holding one whole length-prefixed NAL of `fill` bytes.
 fn nal(len: usize, fill: u8) -> Vec<u8> {
@@ -159,14 +160,14 @@ fn sample_offsets_advances_through_distinct_sizes_within_one_chunk() {
 
 #[test]
 fn a_sample_past_the_end_is_left_out_and_counted() {
-    use crate::disc::{Codec, DiscTitle, Stream as DiscStreamE, VideoStream};
-    use crate::mux::mp4::Mp4Sink;
+    use crate::Mp4Sink;
     use std::io::Cursor;
+    use titles::{Codec, DiscTitle, Stream as DiscStreamE, VideoStream};
 
     // The MP4 writer requires a primary video track, so build an HEVC one.
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStreamE::Video(VideoStream {
-        color_space: crate::disc::ColorSpace::Unknown,
+        color_space: titles::ColorSpace::Unknown,
         ..video_stream(0x1011, Codec::Hevc)
     })];
     t.codec_privates = vec![Some(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE])];
@@ -210,16 +211,16 @@ fn a_sample_over_the_buffer_cap_is_left_out() {
 fn write_then_read_round_trip() {
     // Mux a small A/V title to an in-memory MP4, then demux it back and
     // check the streams, codec_private, and sample payloads survive.
-    use crate::disc::{
+    use crate::Mp4Sink;
+    use std::io::Cursor;
+    use titles::{
         AudioChannels, AudioStream, Codec, DiscTitle, Stream as DiscStreamE, VideoStream,
     };
-    use crate::mux::mp4::Mp4Sink;
-    use std::io::Cursor;
 
     let mut t = DiscTitle::empty();
     t.streams = vec![
         DiscStreamE::Video(VideoStream {
-            color_space: crate::disc::ColorSpace::Unknown,
+            color_space: titles::ColorSpace::Unknown,
             ..video_stream(0x1011, Codec::Hevc)
         }),
         DiscStreamE::Audio(AudioStream {
@@ -261,8 +262,6 @@ fn write_then_read_round_trip() {
         sink.finish().unwrap();
     }
 
-    let path = std::env::temp_dir().join(format!("fmkv-mp4-rt-{}.mp4", std::process::id()));
-    std::fs::write(&path, &buf).unwrap();
     let mut rd = Mp4Reader::from_reader(Cursor::new(buf), "rt".into()).unwrap();
     // Two streams: HEVC video + AC-3 audio, and the hvcC round-trips.
     assert_eq!(rd.info().streams.len(), 2);
@@ -290,24 +289,6 @@ fn write_then_read_round_trip() {
     assert!(vids[0].2, "first video frame is a keyframe");
     assert!(!vids[1].2, "second video frame is not");
     assert_eq!(auds[0].1, ac3.len());
-
-    // `mp4://` reads the same file through the decryption stage: a clear container
-    // (Opaque) is handed through untouched, seeks included.
-    let url = format!("mp4://{}", path.display());
-    let mut staged =
-        crate::mux::resolve::input(&url, &Default::default(), &crate::ctx::Ctx::default()).unwrap();
-    let mut again = Vec::new();
-    while let Some(f) = staged.read().unwrap() {
-        again.push((f.track, f.data.len(), f.keyframe, f.data));
-    }
-    // A Stop ends the next read of the file.
-    let ctx = crate::ctx::Ctx::default();
-    let mut stopped = crate::mux::resolve::input(&url, &Default::default(), &ctx).unwrap();
-    ctx.halt.cancel();
-    assert!(crate::error::is_halt(&stopped.read().expect_err("stopped")));
-    drop(stopped);
-    let _ = std::fs::remove_file(&path);
-    assert_eq!(again, got);
 }
 
 // `stts` run-length expansion (ISO/IEC 14496-12 §8.6.1.2) must expand `(sample_count,
@@ -351,7 +332,7 @@ fn ctts_build_and_parse_are_exact_inverses_over_signed_offsets() {
     // value repeated non-adjacently — so a parser that loses the sign, drops
     // the run expansion, or returns a constant cannot agree.
     let offsets: Vec<i32> = vec![0, 2, -1, -1, 0, 3003];
-    let boxed = crate::mux::mp4::build_ctts(&offsets);
+    let boxed = crate::build_ctts(&offsets);
 
     assert_eq!(&boxed[4..8], b"ctts", "box type");
     assert_eq!(
@@ -381,16 +362,16 @@ fn b_frame_presentation_order_survives_the_mp4_round_trip() {
     // Four samples in DECODE order, classic I-P-B-B reorder: at 25 fps the
     // composition offsets are [0, +2, -1, -1] — negative, exercising the signed
     // version-1 path (prior tests left composition time unconstrained).
-    use crate::disc::{Codec, DiscTitle, FrameRate, Stream as DiscStreamE, VideoStream};
-    use crate::mux::mp4::Mp4Sink;
+    use crate::Mp4Sink;
     use std::io::Cursor;
+    use titles::{Codec, DiscTitle, FrameRate, Stream as DiscStreamE, VideoStream};
 
     const FRAME_NS: i64 = 40_000_000; // 25 fps, exact
 
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStreamE::Video(VideoStream {
         frame_rate: FrameRate::F25,
-        color_space: crate::disc::ColorSpace::Unknown,
+        color_space: titles::ColorSpace::Unknown,
         ..video_stream(0x1011, Codec::Hevc)
     })];
     t.codec_privates = vec![Some(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE])];
@@ -449,9 +430,9 @@ fn b_frame_presentation_order_survives_the_mp4_round_trip() {
 // `mvhd.duration` in movie timescale (§8.2.2, §8.4.2).
 #[test]
 fn declared_track_duration_equals_frame_count_times_frame_duration() {
-    use crate::disc::{Codec, DiscTitle, FrameRate, Stream as DiscStreamE, VideoStream};
-    use crate::mux::mp4::Mp4Sink;
+    use crate::Mp4Sink;
     use std::io::Cursor;
+    use titles::{Codec, DiscTitle, FrameRate, Stream as DiscStreamE, VideoStream};
 
     const FRAME_NS: i64 = 40_000_000; // 25 fps, exact
     const FRAMES: usize = 5;
@@ -459,7 +440,7 @@ fn declared_track_duration_equals_frame_count_times_frame_duration() {
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStreamE::Video(VideoStream {
         frame_rate: FrameRate::F25,
-        color_space: crate::disc::ColorSpace::Unknown,
+        color_space: titles::ColorSpace::Unknown,
         ..video_stream(0x1011, Codec::Hevc)
     })];
     t.codec_privates = vec![Some(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE])];
@@ -516,17 +497,17 @@ fn declared_track_duration_equals_frame_count_times_frame_duration() {
 // (e.g. 5-bit then 3-bit field), not thousands-style digit groups.
 #[allow(clippy::unusual_byte_groupings)]
 fn moov_tree_carries_the_mandatory_track_header_and_media_boxes() {
-    use crate::disc::{
+    use crate::Mp4Sink;
+    use std::io::Cursor;
+    use titles::{
         AudioChannels, AudioStream, Codec, DiscTitle, FrameRate, Stream as DiscStreamE, VideoStream,
     };
-    use crate::mux::mp4::Mp4Sink;
-    use std::io::Cursor;
 
     let mut t = DiscTitle::empty();
     t.streams = vec![
         DiscStreamE::Video(VideoStream {
             frame_rate: FrameRate::F25,
-            color_space: crate::disc::ColorSpace::Unknown,
+            color_space: titles::ColorSpace::Unknown,
             ..video_stream(0x1011, Codec::Hevc)
         }),
         DiscStreamE::Audio(AudioStream {
@@ -951,7 +932,7 @@ fn read_moov_exactly_header_sized_is_a_valid_empty_box() {
 }
 
 // The forward-progress/EOF guard is an `||` of two clauses; an input where exactly one is
-// true must still be rejected as `Mp4Invalid`, not fall through to a bare `UnexpectedEof`.
+// true must still be rejected as `Error::Invalid`, not fall through to a bare `UnexpectedEof`.
 #[test]
 fn read_moov_rejects_a_box_that_overruns_the_file_via_the_or_not_and_guard() {
     use std::io::Cursor;
@@ -962,9 +943,9 @@ fn read_moov_rejects_a_box_that_overruns_the_file_via_the_or_not_and_guard() {
     // bytes short of the claim.
     let err = read_moov(&mut Cursor::new(b)).unwrap_err();
     assert_eq!(
-        err.kind(),
-        std::io::ErrorKind::InvalidData,
-        "an overrunning box must be rejected by the guard itself (Mp4Invalid), \
+        err.downcast::<Error>().unwrap(),
+        Error::Invalid,
+        "an overrunning box must be rejected by the guard itself, \
              not fall through to a bare EOF error from read_exact"
     );
 }
@@ -1218,14 +1199,14 @@ fn a_dts_ddts_rate_outside_sample_rate_is_not_read_as_its_family_base() {
 // A 96 kHz DTS-HD MA track written by Mp4Sink reads back as 96 kHz.
 #[test]
 fn a_96k_dts_hd_track_round_trips_its_rate() {
-    use crate::disc::{AudioChannels, AudioStream, Codec, DiscTitle};
-    use crate::mux::mp4::Mp4Sink;
+    use crate::Mp4Sink;
     use std::io::Cursor;
+    use titles::{AudioChannels, AudioStream, Codec, DiscTitle};
 
     let mut t = DiscTitle::empty();
     t.streams = vec![
         DiscStream::Video(VideoStream {
-            color_space: crate::disc::ColorSpace::Unknown,
+            color_space: titles::ColorSpace::Unknown,
             ..video_stream(0x1011, Codec::Hevc)
         }),
         DiscStream::Audio(AudioStream {
@@ -1784,7 +1765,7 @@ fn missing_stco_drops_track_all_dropped_is_invalid() {
     let rd = Mp4Reader::from_reader(Cursor::new(moov), "no-stco".into());
     assert!(
         rd.is_err(),
-        "a track with stsz but no stco/co64 must be dropped; all-dropped → Mp4Invalid"
+        "a track with stsz but no stco/co64 must be dropped; all-dropped → Error::Invalid"
     );
 }
 
@@ -1796,7 +1777,7 @@ fn missing_stsc_drops_track_all_dropped_is_invalid() {
     let rd = Mp4Reader::from_reader(Cursor::new(moov), "no-stsc".into());
     assert!(
         rd.is_err(),
-        "a track with stsz + stco but no stsc must be dropped; all-dropped → Mp4Invalid"
+        "a track with stsz + stco but no stsc must be dropped; all-dropped → Error::Invalid"
     );
 }
 
@@ -1809,7 +1790,7 @@ fn missing_stts_drops_track_all_dropped_is_invalid() {
     let rd = Mp4Reader::from_reader(Cursor::new(moov), "no-stts".into());
     assert!(
         rd.is_err(),
-        "a track with stsz but no stts must be dropped; all-dropped → Mp4Invalid"
+        "a track with stsz but no stts must be dropped; all-dropped → Error::Invalid"
     );
 }
 
@@ -1842,7 +1823,7 @@ fn stsc_placing_fewer_samples_than_stsz_drops_the_track() {
     assert!(
         rd.is_err(),
         "an stsc that places 1 of 3 samples must drop the track; \
-             all-dropped → Mp4Invalid"
+             all-dropped → Error::Invalid"
     );
 }
 
@@ -1870,7 +1851,7 @@ fn short_stts_drops_the_track_like_an_absent_one() {
     assert!(
         rd.is_err(),
         "an stts covering 1 of 3 samples must drop the track; \
-             all-dropped → Mp4Invalid"
+             all-dropped → Error::Invalid"
     );
 }
 
@@ -2398,7 +2379,7 @@ fn non_av_handler_track_is_dropped_not_folded_into_audio() {
     assert!(
         rd.is_err(),
         "a hint (non-audio/video) handler must not become a stream; \
-             all-dropped → Mp4Invalid"
+             all-dropped → Error::Invalid"
     );
 }
 
@@ -2406,8 +2387,8 @@ fn non_av_handler_track_is_dropped_not_folded_into_audio() {
 // track_idx==0 a `+`↔`-`/`*` mutant is invisible, so this pushes track_idx past 0.
 #[test]
 fn per_track_pid_arithmetic_is_exact_past_the_first_track() {
-    use crate::disc::Stream as DiscStreamE;
     use std::io::Cursor;
+    use titles::Stream as DiscStreamE;
 
     let mut traks = Vec::new();
     traks.extend_from_slice(&video_trak(25)); // track_idx 0
@@ -2418,7 +2399,7 @@ fn per_track_pid_arithmetic_is_exact_past_the_first_track() {
     let rd = Mp4Reader::from_reader(Cursor::new(moov), "pids".into()).unwrap();
     assert_eq!(rd.info().streams.len(), 4);
 
-    let pid = |s: &crate::disc::Stream| -> u16 {
+    let pid = |s: &titles::Stream| -> u16 {
         match s {
             DiscStreamE::Video(v) => v.pid,
             DiscStreamE::Audio(a) => a.pid,
@@ -2448,8 +2429,8 @@ fn per_track_pid_arithmetic_is_exact_past_the_first_track() {
 // counter, else two tracks collide on the same PID.
 #[test]
 fn track_idx_advances_past_a_sample_less_track() {
-    use crate::disc::Stream as DiscStreamE;
     use std::io::Cursor;
+    use titles::Stream as DiscStreamE;
 
     let mut traks = audio_trak_missing(b"stsz"); // track_idx 0: no samples
     traks.extend_from_slice(&audio_trak(48_000)); // track_idx 1: has samples
@@ -2529,11 +2510,7 @@ fn truncated_largesize_is_mp4_invalid_not_eof() {
     f.extend_from_slice(b"moov");
     f.extend_from_slice(&[0, 0, 0, 0]); // only 4 of the 8 largesize bytes
     let err = read_moov(&mut std::io::Cursor::new(f)).unwrap_err();
-    assert!(
-        err.to_string()
-            .starts_with(&format!("E{}", crate::error::E_MP4_INVALID)),
-        "got {err}"
-    );
+    assert!(is_mp4_invalid(&err), "got {err}");
 }
 
 #[test]
@@ -2799,8 +2776,8 @@ fn open_moov(traks: &[u8]) -> io::Result<Mp4Reader<std::io::Cursor<Vec<u8>>>> {
 }
 
 fn is_mp4_invalid(e: &io::Error) -> bool {
-    e.to_string()
-        .starts_with(&format!("E{}", crate::error::E_MP4_INVALID))
+    let inner = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    inner == Some(&Error::Invalid)
 }
 
 fn alac_trak() -> Vec<u8> {
@@ -3100,10 +3077,10 @@ fn a_video_track_of_unknown_codec_claims_no_resolution() {
     let video = table_trak(b"vide", &stsd, &[1], &[0], &[(1, 1, 1)], &[(1, 1000)]);
     let rd = open_moov(&[audio_trak(48_000), video].concat()).unwrap();
     let res = rd.info().streams.iter().find_map(|s| match s {
-        crate::disc::Stream::Video(v) => Some(v.resolution),
+        titles::Stream::Video(v) => Some(v.resolution),
         _ => None,
     });
-    assert_eq!(res, Some(crate::disc::Resolution::Unknown));
+    assert_eq!(res, Some(titles::Resolution::Unknown));
 }
 
 #[test]
@@ -3732,7 +3709,7 @@ fn an_oversized_audio_configuration_is_left_out() {
 // The dac3 acmod and lfeon say which channels there are, not only how many.
 #[test]
 fn a_dac3_layout_without_an_lfe_is_not_named_2_1() {
-    use crate::disc::AudioChannels;
+    use titles::AudioChannels;
     for (acmod, lfe, want, count) in [
         (3u8, 0u8, AudioChannels::Surround30, 3),
         (3, 1, AudioChannels::Surround31, 4),
@@ -3787,29 +3764,6 @@ fn an_impossible_size_counts_its_whole_chunk_at_open() {
     assert_eq!((rd.errors(), rd.lost_bytes()), (1, MAX_ALLOC_BYTES + 11));
     assert_eq!(rd.read().unwrap().unwrap().data.len(), 10);
     assert!(rd.read().unwrap().is_none());
-}
-
-// A PCM track is listed and never read: the mux says it was not delivered.
-#[test]
-fn an_unread_pcm_track_is_reported_as_undelivered() {
-    let mut pcm = audio_trak_missing(b"____");
-    let at = pcm.windows(4).position(|w| w == b"ac-3").unwrap();
-    pcm[at..at + 4].copy_from_slice(b"sowt");
-    let moov = mp4_box(b"moov", &[audio_trak(48_000), pcm].concat());
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pcm.mp4");
-    std::fs::write(&path, &moov).unwrap();
-    let done = crate::mux::mux_url(
-        &format!("mp4://{}", path.display()),
-        None,
-        &format!("demux://{}", dir.path().join("out").display()),
-        &crate::mux::MuxOptions::default(),
-        &crate::ctx::Ctx::default(),
-    )
-    .unwrap();
-    assert!(done.completed);
-    assert_eq!(done.errors, 0);
-    assert_eq!(done.undelivered_streams, vec![1]);
 }
 
 #[test]

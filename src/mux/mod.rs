@@ -17,6 +17,7 @@
 //! [`crate::Disc::extract_tree`] do those.
 
 // Public modules — types here are intentionally part of the consumable API.
+mod container;
 pub mod driver;
 pub mod pipelined_stream;
 pub mod resolve;
@@ -37,7 +38,7 @@ pub(crate) mod ebml;
 /// one JSON-Lines record per coded picture; records are [`videomap`] types.
 pub(crate) mod fvi_sink;
 pub(crate) mod header_gate;
-pub(crate) mod m2ts;
+
 /// FMKV metadata header (used by `M2tsStream` / `NetworkStream` / `StdioStream`
 /// to round-trip codec_privates that don't fit inside the underlying format).
 /// Exposed for integration tests that exercise the wire format directly.
@@ -47,22 +48,27 @@ pub(crate) mod meta_sink;
 pub(crate) mod fit;
 pub(crate) mod mkv;
 pub(crate) mod mkvstream;
-pub(crate) mod mp4;
-pub(crate) mod mpg;
+
 pub(crate) mod network;
 pub(crate) mod null;
 pub(crate) mod pes_output;
-pub(crate) mod ps;
 pub(crate) mod stdio;
-pub(crate) mod ts;
-pub(crate) mod tsmux;
 // PTS of VC-1 read from a Matroska VfW-compatibility (decode-order) track.
 pub(crate) mod vfw_pts;
 // Per-picture video index (FVI model) consumed by fvi_sink; pure data,
 // serialization-independent.
 pub(crate) mod videomap;
 
+pub(crate) use mpeg::ps;
+#[cfg(not(feature = "bench-internals"))]
+pub(crate) use mpeg::ts;
+
 // `bench.yml` also builds `bench_internals.rs` in older versions, so it uses their names.
+#[cfg(feature = "bench-internals")]
+pub(crate) mod ts {
+    pub(crate) use mpeg::ts::*;
+    pub(crate) use packetizer::Packet as PesPacket;
+}
 #[cfg(feature = "bench-internals")]
 mod codec {
     pub(super) use packetizer::codec::{
@@ -79,9 +85,10 @@ pub mod __bench;
 // `demux://`/`fvi://` sinks are built internally by `output()`; not public API.
 // The provenance types ARE public: `output()` takes a `SourceInfo` so an `fvi://`
 // destination records the INPUT it was built from (§6.2), not the file written.
+pub use container::{Container, M2tsStream, Mp4Sink, MpgSink};
 pub use driver::{MuxOptions, MuxOutcome, mux_url, mux_with_keys};
 pub use fit::fit_report;
-pub use m2ts::M2tsStream;
+
 pub use mkvstream::{
     MkvProbe, MkvProbeTrack, MkvStream, MkvTrackKind, parse_freemkv_version, probe_mkv,
     probe_mkv_with_cues,
@@ -92,8 +99,7 @@ pub use videomap::{Medium, SourceInfo};
 // `Mp4Sink` is public so a caller driving the sink can ask `final_report()` what
 // the finished file contains — the pre-mux `mp4_fit_report` is only a prediction,
 // and two of its inclusions can still be dropped at `finish()`.
-pub use mp4::{Mp4Sink, fit_report as mp4_fit_report};
-pub use mpg::MpgSink;
+pub use mp4::fit_report as mp4_fit_report;
 pub use network::{NetworkStream, is_blocked_ip};
 pub use null::NullStream;
 pub use pipelined_stream::PipelinedPesStream;
@@ -118,6 +124,8 @@ impl<T: Write + Seek> WriteSeek for T {}
 mod fvi_pipeline_tests;
 #[cfg(test)]
 pub(crate) mod interop_tests;
+#[cfg(test)]
+mod mpg_tests;
 #[cfg(test)]
 pub(crate) mod parity_tests;
 #[cfg(test)]

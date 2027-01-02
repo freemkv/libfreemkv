@@ -513,7 +513,7 @@ fn scrambled_pid(sector: &[u8]) -> Option<u16> {
     }
     let at = flags + 3 + usize::from(*sector.get(flags + 2)?);
     let sub = sector.get(at).filter(|_| at < 0x80)?;
-    crate::mux::ps::dvd_subtitle_pid(*sub)
+    titles::dvd_streams::dvd_subtitle_pid(*sub)
 }
 
 // Feed demuxed packets to their tracks' SPU reassembly, recording each completed unit's start.

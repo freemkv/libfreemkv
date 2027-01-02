@@ -283,7 +283,7 @@ impl<W: Write> Mux<W> {
         self.counters
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn into_writer(self) -> W {
         self.writer
     }
@@ -815,17 +815,17 @@ impl<W: Write> Mux<W> {
                 if self.forcing {
                     let left: usize = self.streams.iter().map(|s| s.queue.len()).sum();
                     tracing::error!(
-                        target: "mux",
+                        target: "mpeg",
                         access_units = left,
                         "mpg: access units could not be packetized"
                     );
-                    return Err(crate::error::Error::MpgUnpacketized.into());
+                    return Err(crate::Error::Unpacketized.into());
                 }
                 self.forcing = true;
                 self.counters.forced_eof += 1;
                 let left: usize = self.streams.iter().map(|s| s.queue.len()).sum();
                 tracing::warn!(
-                    target: "mux",
+                    target: "mpeg",
                     access_units = left,
                     "mpg: end of input with access units no pack could take; the 0.95 s lead \
                      and whole-frame waits are lifted to write them"

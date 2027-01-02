@@ -782,7 +782,7 @@ fn short_pes_payload_injects_no_header_bytes() {
 
 #[test]
 fn scan_streams_handles_adaptation_field_in_pmt() {
-    use crate::disc::{Codec, Stream};
+    use titles::{Codec, Stream};
     let pmt_pid = 0x0100;
     let mut data = pat_packet(pmt_pid);
     // PMT carried in a packet with an adaptation field — payload base must
@@ -803,7 +803,7 @@ fn scan_streams_handles_adaptation_field_in_pmt() {
 // Many MPEG-audio PMT entries over a sync-free head: one walk, each PID keeps its layer.
 #[test]
 fn scan_streams_labels_many_mpeg_audio_pids_in_one_walk() {
-    use crate::disc::{Codec, Stream};
+    use titles::{Codec, Stream};
     let mut entries = vec![(0x1b, 0x1011)];
     entries.extend((0..60u16).map(|i| (0x03, 0x1100 + i)));
     let mut data = pat_packet(0x100);
@@ -822,7 +822,7 @@ fn scan_streams_labels_many_mpeg_audio_pids_in_one_walk() {
 // Give a single-packet PSI fixture (pointer_field 0) its real CRC_32.
 fn with_psi_crc(mut pkt: Vec<u8>) -> Vec<u8> {
     let total = 3 + ((((pkt[10] & 0x0F) as usize) << 8) | pkt[11] as usize);
-    let crc = crate::mux::mpg::pack::crc32(&pkt[9..9 + total - 4]);
+    let crc = crate::mpg::pack::crc32(&pkt[9..9 + total - 4]);
     pkt[9 + total - 4..9 + total].copy_from_slice(&crc.to_be_bytes());
     pkt
 }
@@ -830,7 +830,7 @@ fn with_psi_crc(mut pkt: Vec<u8>) -> Vec<u8> {
 // A PMT copy failing its CRC_32 (or not current) is skipped for a later valid copy.
 #[test]
 fn scan_streams_prefers_a_crc_valid_current_pmt() {
-    use crate::disc::{Codec, Stream};
+    use titles::{Codec, Stream};
     let good = [(0x1b, 0x1011), (0x81, 0x1100)];
     let mut flipped = with_psi_crc(pmt_packet(0x100, &good));
     flipped[9 + 12 + 5] = 0x87; // second entry's stream_type, after the CRC was set
@@ -847,7 +847,7 @@ fn scan_streams_prefers_a_crc_valid_current_pmt() {
 
 #[test]
 fn scan_streams_maps_standard_transport_audio_types() {
-    use crate::disc::{Codec, Stream};
+    use titles::{Codec, Stream};
     for (kind, expected) in [
         (0x03, Codec::Mp2),
         (0x04, Codec::Mp2),
@@ -864,7 +864,7 @@ fn scan_streams_maps_standard_transport_audio_types() {
 // stream_type 0x03/0x04 covers Layers I-III; the layer comes from the ES.
 #[test]
 fn scan_streams_labels_mpeg_audio_by_the_es_layer() {
-    use crate::disc::{Codec, Stream};
+    use titles::{Codec, Stream};
     for (header, expected) in [([0xFF, 0xFB], Codec::Mp3), ([0xFF, 0xFD], Codec::Mp2)] {
         let mut pes = vec![0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x00, 0x00];
         pes.extend_from_slice(&header);
@@ -885,7 +885,7 @@ fn scan_streams_labels_mpeg_audio_by_the_es_layer() {
 // MPEG-audio stream_id and the ES sync name the codec.
 #[test]
 fn scan_streams_types_private_data_audio_from_its_es() {
-    use crate::disc::{Codec, Stream};
+    use titles::{Codec, Stream};
     for (id, header, expected) in [
         (0xC0, [0xFF, 0xF1], Some(Codec::Aac)),
         (0xC1, [0xFF, 0xFB], Some(Codec::Mp3)),
@@ -909,7 +909,7 @@ fn scan_streams_types_private_data_audio_from_its_es() {
 
 #[test]
 fn scan_streams_maps_lpcm_via_from_coding_type() {
-    use crate::disc::{Codec, Stream};
+    use titles::{Codec, Stream};
     let pmt_pid = 0x0100;
     let mut data = pat_packet(pmt_pid);
     // 0x80 = LPCM (present in from_coding_type, was MISSING from the
@@ -985,7 +985,7 @@ fn pmt_two_packets(pmt_pid: u16, entries: &[(u8, u16)]) -> Vec<u8> {
 
 #[test]
 fn scan_streams_reassembles_pmt_across_packets() {
-    use crate::disc::{Codec, Stream};
+    use titles::{Codec, Stream};
     let pmt_pid = 0x0100;
     // Enough entries that the section exceeds one 183-byte payload:
     // 12 fixed + 4*N*... at 5 bytes/entry; 40 entries = 200 bytes of
@@ -1111,7 +1111,7 @@ fn scan_streams_tolerates_af_only_packet_between_pmt_continuations() {
 // treat it as a duplicate (not appended twice), not as a desync.
 #[test]
 fn scan_streams_tolerates_duplicate_pmt_continuation_packet() {
-    use crate::disc::{Codec, Stream};
+    use titles::{Codec, Stream};
     let pmt_pid = 0x0100;
     // Enough entries that the section spans three packets, so the duplicate
     // lands mid-assembly rather than after the section has completed.
@@ -1697,7 +1697,7 @@ fn scan_streams_pat_but_no_pmt_returns_none() {
 fn scan_streams_drops_unknown_stream_type() {
     // A PMT entry with an unknown stream_type maps to Codec::Unknown
     // (CodecKind::Unknown) and must be dropped, not emitted as a stream.
-    use crate::disc::Stream;
+    use titles::Stream;
     let pmt_pid = 0x0100;
     let mut data = pat_packet(pmt_pid);
     // 0x1B = H.264 (kept), 0x7F = unassigned/unknown (dropped).
@@ -1712,7 +1712,7 @@ fn scan_streams_drops_unknown_stream_type() {
 fn scan_streams_hevc_defaults_to_uhd_resolution() {
     // scan_streams seeds a default resolution by codec generation:
     // HEVC → R2160p (UHD). Grounded in the resolution-seed branch.
-    use crate::disc::{Resolution, Stream};
+    use titles::{Resolution, Stream};
     let pmt_pid = 0x0100;
     let mut data = pat_packet(pmt_pid);
     data.extend(pmt_packet(pmt_pid, &[(0x24, 0x1011)])); // 0x24 = HEVC
@@ -1731,7 +1731,7 @@ fn scan_streams_hevc_defaults_to_uhd_resolution() {
 #[test]
 fn scan_streams_mpeg2_defaults_to_1080i() {
     // MPEG-2 video (stream_type 0x02) defaults to R1080i in scan_streams.
-    use crate::disc::{Resolution, Stream};
+    use titles::{Resolution, Stream};
     let pmt_pid = 0x0100;
     let mut data = pat_packet(pmt_pid);
     data.extend(pmt_packet(pmt_pid, &[(0x02, 0x1011)])); // 0x02 = MPEG-2
@@ -1770,7 +1770,7 @@ fn scan_streams_skips_program_descriptors() {
     data.extend(pat_packet(pmt_pid));
     let streams = scan_streams(&data).expect("the PMT parses");
     assert!(
-        matches!(&streams[..], [crate::disc::Stream::Video(v)] if v.pid == 0x1011 && v.codec == crate::disc::Codec::H264),
+        matches!(&streams[..], [titles::Stream::Video(v)] if v.pid == 0x1011 && v.codec == titles::Codec::H264),
         "{streams:?}"
     );
 }
@@ -2015,8 +2015,8 @@ fn pmt_packet_desc(
     bdts_packet(body, pmt_pid, true)
 }
 
-fn stream_pids(streams: &[crate::disc::Stream]) -> Vec<u16> {
-    use crate::disc::Stream;
+fn stream_pids(streams: &[titles::Stream]) -> Vec<u16> {
+    use titles::Stream;
     streams
         .iter()
         .map(|s| match s {
@@ -2106,11 +2106,11 @@ fn scan_streams_steps_over_es_descriptors_to_reach_the_next_entry() {
              entry after them is still reached"
     );
     assert!(
-        matches!(streams[0], crate::disc::Stream::Video(_)),
+        matches!(streams[0], titles::Stream::Video(_)),
         "0x1B is video"
     );
     assert!(
-        matches!(streams[1], crate::disc::Stream::Audio(_)),
+        matches!(streams[1], titles::Stream::Audio(_)),
         "0x81 is audio"
     );
 }
@@ -2345,7 +2345,7 @@ fn header_remaining_decrements_correctly_across_two_continuations() {
 // run inside them is descriptor data, not a stream.
 #[test]
 fn scan_streams_honours_the_high_nibble_of_es_info_length() {
-    use crate::disc::Stream;
+    use titles::Stream;
     let pmt_pid = 0x0100;
     let mut pmt = pmt_packet(pmt_pid, &[(0x1B, 0x1011), (0x81, 0x1100)]);
     // Packet = 4-byte timecode + 4-byte TS header + pointer_field + table: the first entry
@@ -2491,7 +2491,7 @@ fn an_mvc_dependent_view_is_scanned_as_one() {
     data.extend(pmt_packet(0x0100, &[(0x1B, 0x1011), (0x20, 0x1012)]));
     data.extend(pat_packet(0x0100));
     let streams = scan_streams(&data).expect("streams");
-    let crate::disc::Stream::Video(v) = &streams[1] else {
+    let titles::Stream::Video(v) = &streams[1] else {
         panic!("video expected: {:?}", streams[1]);
     };
     assert!(v.is_mvc_dependent() && v.secondary);
@@ -2506,7 +2506,7 @@ fn secondary_audio_types_are_scanned_as_secondary() {
     let secondary: Vec<bool> = scan_streams(&data)
         .expect("streams")
         .iter()
-        .map(|s| matches!(s, crate::disc::Stream::Audio(a) if a.secondary))
+        .map(|s| matches!(s, titles::Stream::Audio(a) if a.secondary))
         .collect();
     assert_eq!(secondary, vec![false, true, true]);
 }
@@ -2518,7 +2518,7 @@ fn mpeg1_video_is_listed() {
     data.extend(pat_packet(0x0100));
     let streams = scan_streams(&data).unwrap_or_default();
     assert!(
-        matches!(&streams[..], [crate::disc::Stream::Video(v)] if v.codec == crate::disc::Codec::Mpeg1),
+        matches!(&streams[..], [titles::Stream::Video(v)] if v.codec == titles::Codec::Mpeg1),
         "{streams:?}"
     );
 }
@@ -2601,7 +2601,7 @@ fn a_bounded_pes_intact_across_a_hole_is_kept() {
 }
 
 fn assert_one_video_on_1011(data: &[u8]) {
-    use crate::disc::Stream;
+    use titles::Stream;
     let streams = scan_streams(data).expect("the tables are found");
     assert_eq!(streams.len(), 1);
     assert!(matches!(&streams[0], Stream::Video(v) if v.pid == 0x1011));
@@ -2649,7 +2649,7 @@ fn secondary_flags(data: &[u8]) -> Vec<bool> {
         .expect("the PMT parses")
         .iter()
         .filter_map(|s| match s {
-            crate::disc::Stream::Video(v) => Some(v.secondary),
+            titles::Stream::Video(v) => Some(v.secondary),
             _ => None,
         })
         .collect()

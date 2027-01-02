@@ -1,14 +1,5 @@
-//! Progressive MP4 (ISO-BMFF) muxer — `mp4://`.
-//!
-//! Writes `ftyp` + `moov` + `mdat` with **faststart on by default**: a
-//! `moov`-sized hole is reserved between `ftyp` and `mdat` at the start, sample
-//! data streams into `mdat`, and at `finish()` the `moov` index is written into
-//! the reserved hole, falling back to moov-at-end if the estimate is blown.
-//!
-//! One video track plus every audio track with a clean MP4 mapping; codecs MP4
-//! can't carry are **excluded, never silently dropped** — [`fit_report`] says why.
+#![doc = include_str!("../README.md")]
 
-use crate::disc::{Codec, DiscTitle, Stream as DiscStream};
 use packetizer::hevc::{KeyLoss, cut_tail, nal_length_size};
 use packetizer::timeline::{
     DISCONTINUITY_BACKSTEP_NS, FORWARD_JUMP_NS, JUMP_PICTURES, JUMP_RETURN_NS,
@@ -16,11 +7,15 @@ use packetizer::timeline::{
 use packetizer::{FitReport, SkipReason};
 use packetizer::{Frame, FrameSink};
 use std::io::{self, Seek, SeekFrom, Write};
+use titles::{Codec, DiscTitle, Stream as DiscStream};
 
 mod audio;
 mod boxes;
+mod bytes;
+mod error;
 mod read;
 use boxes::{bx, counted, fullbox, one_entry};
+pub use error::Error;
 pub use read::Mp4Reader;
 
 /// Nanoseconds per second — PTS is carried in ns, media timescales are Hz.
@@ -228,10 +223,7 @@ fn pack_language(lang: &str) -> [u8; 2] {
 }
 
 /// Progressive MP4 sink. Owns a seekable writer so it can seek back to patch the
-/// `mdat` size once all samples are written. For `mp4://` this library passes a buffered,
-/// bounded-cache `WritebackFile` (`pes_output.rs`), so a UHD-scale mux to slow / network
-/// staging doesn't hit the dirty-page burst pathology; the `mdat` patch is an ordinary
-/// backpatch seek, which `WritebackFile` handles as it does MKV cluster backpatching.
+/// `mdat` size once all samples are written. The writes are small: pass a buffered writer.
 pub struct Mp4Sink<W: Write + Seek> {
     writer: W,
     tracks: Vec<Track>,
@@ -284,7 +276,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             .iter()
             .any(|&i| matches!(title.streams[i], DiscStream::Video(_)));
         if !has_video {
-            return Err(crate::error::Error::Mp4NoVideoTrack.into());
+            return Err(Error::NoVideoTrack.into());
         }
 
         let mut tracks = Vec::new();
@@ -314,14 +306,11 @@ impl<W: Write + Seek> Mp4Sink<W> {
             match &title.streams[i] {
                 DiscStream::Video(v) => {
                     video_codec = v.codec;
-                    let cp = codec_private.ok_or(crate::error::Error::Mp4MissingCodecPrivate)?;
+                    let cp = codec_private.ok_or(Error::MissingCodecPrivate)?;
                     // ISO/IEC 14496-12 §8.3.2/§12.1.3 make width/height mandatory;
                     // writing 0x0 yields a structurally valid file no player can
                     // render, with no error anywhere, so refuse instead.
-                    let (w, h) = v
-                        .resolution
-                        .pixels()
-                        .ok_or(crate::error::Error::Mp4UnknownResolution)?;
+                    let (w, h) = v.resolution.pixels().ok_or(Error::UnknownResolution)?;
                     // The coded size replaces the bucket's where it can be read and the shape
                     // is known: a stated aspect, or the bucket's own shape (the same ratio, or
                     // squeezed in width only).
@@ -458,7 +447,8 @@ impl<W: Write + Seek> Mp4Sink<W> {
         bx(b"moov", &moov)
     }
 
-    pub(crate) fn set_lost(&mut self, lost: packetizer::LostUnits) {
+    /// Count in `lost`, at the end, the units that were left out.
+    pub fn set_lost(&mut self, lost: packetizer::LostUnits) {
         self.lost = Some(lost);
     }
 
@@ -466,7 +456,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
         self.timeline.report_damaged(None, self.lost.as_ref());
         if self.damaged_units > 0 {
             tracing::warn!(
-                target: "mux",
+                target: "mp4",
                 frames = self.damaged_units,
                 "mp4: damaged video access units; what was not a whole NAL, and what predicted \
                  from a lost keyframe, was left out"
@@ -479,7 +469,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
         if self.dropped_pre_key > 0 {
             tracing::warn!(
-                target: "mux",
+                target: "mp4",
                 dropped = self.dropped_pre_key,
                 "mp4: video frames before the first keyframe were left out"
             );
@@ -493,7 +483,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             let kept = !t.samples.is_empty();
             if !kept {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mp4",
                     stream = t.stream_idx,
                     codec = ?t.codec,
                     "mp4: track received no samples, dropping it (see final_report)"
@@ -509,7 +499,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             let describable = t.media != Media::Audio || t.audio_entry.is_some();
             if !describable {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mp4",
                     stream = t.stream_idx,
                     codec = ?t.codec,
                     samples = t.samples.len(),
@@ -522,7 +512,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
         });
         self.dropped.append(&mut dropped);
         if self.tracks.is_empty() {
-            return Err(crate::error::Error::MuxEmpty.into());
+            return Err(Error::Empty.into());
         }
         for t in &mut self.tracks {
             let repaired = match t.media {
@@ -531,7 +521,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
             };
             if repaired > 0 {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mp4",
                     stream = t.stream_idx,
                     samples = repaired,
                     "mp4: damaged timestamps were replaced from the ones around them"
@@ -574,7 +564,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
 impl<W: Write + Seek + Send> FrameSink for Mp4Sink<W> {
     fn write(&mut self, frame: &Frame) -> io::Result<()> {
         if self.ended.is_some() {
-            return Err(crate::error::Error::StreamClosed.into());
+            return Err(packetizer::Error::Closed.into());
         }
         if self.excluded.drop_frame(frame.track) {
             if !self.dropped.iter().any(|&(i, _)| i == frame.track) {
@@ -640,7 +630,6 @@ impl<W: Write + Seek + Send> FrameSink for Mp4Sink<W> {
     fn finish(&mut self) -> io::Result<()> {
         // Not re-run on retry: the drops would be recorded twice.
         packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
-            .map_err(crate::error_from::of_output)
     }
 
     // The streams finish() had to drop — see final_report() for reasons. Folded into
@@ -1040,7 +1029,7 @@ const RATE_TOLERANCE_FPS: f64 = 0.5;
 
 /// Nearest `STD_RATES` entry to `fps` inside the tolerance window, as (timescale, duration).
 // Nearest, not first: first-match declared exact 24/30/60 fps as their 1000/1001 twin.
-pub(super) fn nearest_std_rate(fps: f64) -> Option<(u32, u32)> {
+pub(crate) fn nearest_std_rate(fps: f64) -> Option<(u32, u32)> {
     let mut best: Option<(u32, u32, f64)> = None;
     for &(ts, dur, rate) in STD_RATES {
         let d = (fps - rate).abs();
@@ -1166,7 +1155,7 @@ fn video_colr(stream: &DiscStream) -> Option<(u16, u16, u16, bool)> {
     };
     // Nothing usable to signal: the resolver returns CICP "unspecified" (2/2/2)
     // here, but an absent `colr` box already means that, so omit it instead.
-    if v.measured_cicp.is_none() && v.color_space == crate::disc::ColorSpace::Unknown {
+    if v.measured_cicp.is_none() && v.color_space == titles::ColorSpace::Unknown {
         return None;
     }
     let (matrix, transfer, primaries, range) = titles::cicp::cicp_for_video(v);
@@ -1284,5 +1273,8 @@ fn build_visual_stsd(
 }
 
 #[cfg(test)]
-#[path = "mod_tests.rs"]
+#[path = "../../../src/testlog.rs"]
+mod testlog;
+#[cfg(test)]
+#[path = "write_tests.rs"]
 mod tests;

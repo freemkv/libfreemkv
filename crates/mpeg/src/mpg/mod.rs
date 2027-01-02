@@ -8,25 +8,28 @@
 //! LPCM, subpictures); everything else is excluded with a reason, never silently.
 
 mod fit;
-pub(crate) mod pack;
+#[doc(hidden)]
+pub mod pack;
 mod pstd;
 #[cfg(test)]
 mod replay;
-pub(crate) mod scan;
+mod scan;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use fit::plan;
-use fit::{Carriage, PrivateKind};
+pub use fit::fit_report;
+use fit::{Carriage, PrivateKind, plan};
 use pack::{PsmEntry, SubStreamInfo};
 use pstd::{Au, BufferSpec, Mux, Payload, PstdCounters, StreamSpec};
+pub use scan::{Scan, scan};
 
-use crate::disc::{Codec, DiscTitle, Stream as DiscStream};
 use packetizer::codec::ns_to_ticks;
 use packetizer::decode_ts::{DtsCounters, DtsDeriver};
+use packetizer::timeline::{MAX_RUN, outlier_run};
 use packetizer::{Frame, FrameSink};
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use titles::{Codec, DiscTitle, Stream as DiscStream};
 
 /// Design §2.3 "every output tick is `input tick − lowest + 135 000` (1.5 s)".
 const ORIGIN_TICKS: i64 = 135_000;
@@ -36,10 +39,6 @@ const WINDOW_TICKS: i64 = 90_000;
 const HOLD_CAP_TICKS: i64 = 90_000;
 /// The same cap in bytes.
 const HOLD_CAP_BYTES: usize = 64 * 1024 * 1024;
-/// 10 s: times this far from every other are judged alone.
-const FAR_TICKS: i64 = 900_000;
-/// Most units one damaged PES time is taken to cover.
-pub(crate) const MAX_RUN: usize = 16;
 /// Arrival-domain bias: ticks are held as `tick − first tick + BIAS`, positive for any
 /// source that starts within ~13 h of its first frame, so the deriver never clamps.
 const BIAS: i64 = 1 << 32;
@@ -150,17 +149,6 @@ fn note_time(ends: &mut Vec<(i64, usize)>, at: (i64, usize), before: fn(i64, i64
     ends.truncate(MAX_RUN + 1);
 }
 
-// How many of the outermost times `ends` are one output's run under 1 s long and over FAR_TICKS
-// from all others: the units one damaged PES time stamps.
-pub(crate) fn outlier_run(ends: &[(i64, usize)]) -> Option<usize> {
-    let gap = |w: &[(i64, usize)]| (w[1].0 - w[0].0).abs() > FAR_TICKS;
-    let n = ends.windows(2).position(gap)? + 1;
-    let (first, out) = ends[0];
-    (ends[..n].iter())
-        .all(|e| e.1 == out && (e.0 - first).abs() < WINDOW_TICKS)
-        .then_some(n)
-}
-
 // `vbv_buffer_size` (with its sequence-extension high bits) in bytes: 13818-2 counts it in
 // 16 384-bit units.
 fn vbv_bytes(es: &[u8]) -> Option<u64> {
@@ -207,7 +195,7 @@ fn lang3(lang: &str) -> [u8; 3] {
 }
 
 impl<W: Write + Send> MpgSink<W> {
-    /// Plan `title`; `MpgNoVideoTrack` (E9074) when no carriable video is left (design §0).
+    /// Plan `title`; [`Error::NoVideoTrack`](crate::Error::NoVideoTrack) when no carriable video is left (design §0).
     pub fn create(writer: W, title: &DiscTitle) -> io::Result<Self> {
         let plan = plan(title);
         let Some(video_track) = plan
@@ -215,7 +203,7 @@ impl<W: Write + Send> MpgSink<W> {
             .iter()
             .position(|c| matches!(c, Some(Carriage::Video { .. })))
         else {
-            return Err(crate::error::Error::MpgNoVideoTrack.into());
+            return Err(crate::Error::NoVideoTrack.into());
         };
         let mut outs: Vec<Out> = Vec::new();
         let mut buffers: Vec<BufferSpec> = Vec::new();
@@ -304,7 +292,7 @@ impl<W: Write + Send> MpgSink<W> {
             .codec_privates
             .get(video_track)
             .and_then(|c| c.as_deref());
-        let video_out = route[video_track].ok_or(crate::error::Error::MpgNoVideoTrack)?;
+        let video_out = route[video_track].ok_or(crate::Error::NoVideoTrack)?;
         let mut excluded = packetizer::UnstoredExtensions::new(title, "MPG");
         excluded.retain(|i| route[i].is_none());
         let mut timeline = packetizer::timeline::TimelineContinuity::with_clips(&title.clips);
@@ -377,7 +365,7 @@ impl<W: Write + Send> MpgSink<W> {
         let pts = pts.max(0) as u64;
         let dts = dts.map(|d| d.max(0) as u64).filter(|&d| d != pts);
         let Some(mux) = self.mux.as_mut() else {
-            return Err(crate::error::Error::StreamClosed.into());
+            return Err(packetizer::Error::Closed.into());
         };
         mux.push(
             out,
@@ -541,7 +529,7 @@ impl<W: Write + Send> MpgSink<W> {
         };
         let specs = self.outs.iter().map(|o| o.spec.clone()).collect();
         let Some(writer) = self.writer.take() else {
-            return Err(crate::error::Error::StreamClosed.into());
+            return Err(packetizer::Error::Closed.into());
         };
         self.mux = Some(Mux::new(writer, specs, self.buffers.clone(), first, r0));
         self.window_bytes = 0;
@@ -655,7 +643,7 @@ impl<W: Write + Send> MpgSink<W> {
                                 palette = own;
                             } else if own.is_some() && own != palette {
                                 tracing::warn!(
-                                    target: "mux",
+                                    target: "mpeg",
                                     track = o.track,
                                     "mpg: the file carries one palette; this subtitle track will show the first one's colours"
                                 );
@@ -711,7 +699,6 @@ impl<W: Write + Send> FrameSink for MpgSink<W> {
 
     fn finish(&mut self) -> io::Result<()> {
         packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
-            .map_err(crate::error_from::of_output)
     }
 
     fn undelivered_streams(&self) -> Vec<usize> {
@@ -741,7 +728,7 @@ impl<W: Write + Send> MpgSink<W> {
     // empty and is not read), so a kept frame is moved, not cloned.
     fn write_frame(&mut self, frame: &Frame, mut owned: Option<Vec<u8>>) -> io::Result<()> {
         if self.ended.is_some() {
-            return Err(crate::error::Error::StreamClosed.into());
+            return Err(packetizer::Error::Closed.into());
         }
         let Some(out) = self.route.get(frame.track).copied().flatten() else {
             self.excluded.drop_frame(frame.track);
@@ -815,7 +802,14 @@ impl<W: Write + Send> MpgSink<W> {
         Ok(())
     }
 
-    pub(crate) fn set_lost(&mut self, lost: packetizer::LostUnits) {
+    // The finished output.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn into_writer(mut self) -> W {
+        self.mux.take().expect("output was written").into_writer()
+    }
+
+    /// Count in `lost`, at the end, the units that were left out.
+    pub fn set_lost(&mut self, lost: packetizer::LostUnits) {
         self.lost = Some(lost);
     }
 
@@ -830,30 +824,30 @@ impl<W: Write + Send> MpgSink<W> {
                 }
             }
         }
-        // Design §2.3 EOF: a short input is written, not failed; zero frames is MuxEmpty.
+        // Design §2.3 EOF: a short input is written, not failed; zero frames is `Error::Empty`.
         self.timeline.report_damaged(None, self.lost.as_ref());
         self.timeline
             .check_drops(self.timeline.dropped_total(), self.frames)?;
         if self.unkeyed > 0 {
             tracing::warn!(
-                target: "mux",
+                target: "mpeg",
                 dropped = self.unkeyed,
                 "mpg: video frames before the first keyframe were left out"
             );
         }
         if self.frames == 0 {
-            return Err(crate::error::Error::MuxEmpty.into());
+            return Err(crate::Error::Empty.into());
         }
         self.maybe_set_origin(true)?;
         let Some(m) = self.mux.as_mut() else {
-            return Err(crate::error::Error::MuxEmpty.into());
+            return Err(crate::Error::Empty.into());
         };
         let finished = m.finish();
         // After the final drain, so EOF-time padding and forced passes are counted.
         let c = self.counters();
         if c != MpgCounters::default() {
             tracing::warn!(
-                target: "mux",
+                target: "mpeg",
                 dts_order_violations = c.dts.order_violations,
                 dts_hold_overflow = c.dts.hold_overflow,
                 pstd_late_aus = c.pstd.late_aus,

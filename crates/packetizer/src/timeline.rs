@@ -57,6 +57,22 @@ pub fn lost_showings(clips: &[titles::Clip]) -> u64 {
     lost
 }
 
+/// Most units one damaged PES time is taken to cover.
+pub const MAX_RUN: usize = 16;
+
+/// How many of the outermost times `ends` (90 kHz ticks, outermost first, each with its output)
+/// are one output's run under 1 s long and over 10 s from all others: the units one damaged PES
+/// time stamps.
+pub fn outlier_run(ends: &[(i64, usize)]) -> Option<usize> {
+    const SECOND: i64 = 90_000;
+    let gap = |w: &[(i64, usize)]| (w[1].0 - w[0].0).abs() > 10 * SECOND;
+    let n = ends.windows(2).position(gap)? + 1;
+    let (first, out) = ends[0];
+    (ends[..n].iter())
+        .all(|e| e.1 == out && (e.0 - first).abs() < SECOND)
+        .then_some(n)
+}
+
 /// One clip's placement on the output timeline, derived from its PlayItem marks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SeamClip {

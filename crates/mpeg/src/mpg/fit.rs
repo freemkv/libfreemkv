@@ -1,9 +1,9 @@
 //! What an `mpg://` program stream carries, and on which stream id (mpg-output-design v5
 //! §2.1-§2.2 as narrowed by J24 to the DVD core the 2000 edition of H.222.0 covers).
 
-use crate::disc::{Codec, DiscTitle, Stream};
 use packetizer::{FitReport, SkipReason};
 use std::ops::RangeInclusive;
+use titles::{Codec, DiscTitle, Stream};
 
 /// How one carried track is packetized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,11 @@ fn want(s: &Stream, have_video: bool) -> Result<Want, SkipReason> {
             _ => Err(SkipReason::UnmappableSubtitle),
         },
     }
+}
+
+/// Which streams of `title` [`MpgSink`](super::MpgSink) carries, and why not the others.
+pub fn fit_report(title: &DiscTitle) -> FitReport {
+    plan(title).report
 }
 
 /// Plan `title` for `mpg://`. DVD sources keep their source ids (the IR PID is the id);

@@ -133,9 +133,9 @@ impl<'u> PesOutput<'u> {
     /// The pre-mux plan of `title` for this sink (see [`super::fit::fit_report`]).
     pub(crate) fn fit(&self, title: &DiscTitle) -> FitReport {
         match self {
-            PesOutput::Mpg(_) => super::mpg::plan(title).report,
-            PesOutput::Mp4(_) => super::mp4::fit_report(title),
-            PesOutput::M2ts(_) => keep_fit(title, None, |i| super::m2ts::fit_refusal(title, i)),
+            PesOutput::Mpg(_) => mpeg::mpg::fit_report(title),
+            PesOutput::Mp4(_) => mp4::fit_report(title),
+            PesOutput::M2ts(_) => keep_fit(title, None, |i| mpeg::m2ts::fit_refusal(title, i)),
             PesOutput::Mkv(_) => keep_fit(title, None, |i| {
                 title.streams.get(i).and_then(super::mkv::fit_refusal)
             }),
@@ -215,14 +215,14 @@ impl<'u> PesOutput<'u> {
             PesOutput::Mp4(path) => {
                 validate_file_path(path, "mp4")?;
                 // A title this container refuses must not cost the file already there.
-                super::mp4::Mp4Sink::create(io::empty(), title)?;
-                warn_skipped(&super::mp4::fit_report(title), "MP4");
+                super::Mp4Sink::create(io::empty(), title)?;
+                warn_skipped(&mp4::fit_report(title), "MP4");
                 // Bounded-cache writeback (like mkv://); the mdat backpatch is an ordinary
                 // seek WritebackFile handles. BufWriter coalesces moov writes.
                 created(path, || {
                     let (file, id) = writeback_file(path, title.size_bytes, flush)?;
                     let writer = std::io::BufWriter::with_capacity(IO_BUF_SIZE, file);
-                    let mut sink = super::mp4::Mp4Sink::create(writer, title)?;
+                    let mut sink = super::Mp4Sink::create(writer, title)?;
                     if let Some(f) = flush {
                         sink.set_lost(f.progress.lost_units().clone());
                     }
@@ -232,13 +232,13 @@ impl<'u> PesOutput<'u> {
             PesOutput::Mpg(path) => {
                 validate_file_path(path, "mpg")?;
                 // A title this container refuses must not cost the file already there.
-                super::mpg::MpgSink::create(io::empty(), title)?;
-                warn_skipped(&super::mpg::plan(title).report, "MPG");
+                super::MpgSink::create(io::empty(), title)?;
+                warn_skipped(&mpeg::mpg::fit_report(title), "MPG");
                 // Streaming pack writer, no seeks: the bounded-cache writeback as for mkv://.
                 created(path, || {
                     let (file, id) = writeback_file(path, title.size_bytes, flush)?;
                     let writer = std::io::BufWriter::with_capacity(IO_BUF_SIZE, file);
-                    let mut sink = super::mpg::MpgSink::create(writer, title)?;
+                    let mut sink = super::MpgSink::create(writer, title)?;
                     if let Some(f) = flush {
                         sink.set_lost(f.progress.lost_units().clone());
                     }

@@ -1,0 +1,29 @@
+[package]
+name = "freemkv-mpeg"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Read and write MPEG transport streams, Blu-ray M2TS and DVD program streams"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "mpeg"
+
+[features]
+# `mpeg::test_util`: whole program streams for tests, never in a release.
+test-util = ["packetizer/test-util", "titles/test-util"]
+
+[dependencies]
+# Finds start codes.
+memchr = "2"
+packetizer = { workspace = true }
+titles = { workspace = true }
+tracing = "0.1"
+
+[dev-dependencies]
+css = { workspace = true }
+packetizer = { workspace = true, features = ["test-util"] }
+sha2 = "0.11"
+titles = { workspace = true, features = ["test-util"] }
