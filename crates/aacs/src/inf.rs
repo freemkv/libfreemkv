@@ -281,6 +281,12 @@ pub struct ContentCert {
     /// any other type does not parse. The certificate alone cannot distinguish
     /// V20 from V21: only the MKB type does (`MkbType::CategoryC21`).
     pub version: AacsVersion,
+    /// The Content Certificate ID: Applicant ID and Content Sequence Number (`[BD]` Table 2-1).
+    /// `None` for AACS 2, whose certificate has no published layout.
+    pub id: Option<[u8; 6]>,
+    /// The SHA-1 of the BD-J root certificate (`[BD]` §2.3.2.4). `None` when the disc has none,
+    /// and for AACS 2.
+    pub bdj_root_hash: Option<[u8; 20]>,
 }
 
 /// Parse a Content Certificate (ContentXXX.cer) file.
@@ -307,10 +313,27 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
     // AacsBusKeyUnavailable fail-loud gate in disc/encrypt.rs.
     let bus_encryption = (data[1] >> 7) & 1 == 1;
 
+    let published = version == AacsVersion::V10;
     Some(ContentCert {
         bus_encryption,
         version,
+        id: data[14..20].try_into().ok().filter(|_| published),
+        bdj_root_hash: published.then(|| bdj_root_hash(data)).flatten(),
     })
+}
+
+// `[BD]` Table 2-1: the format-specific section (its length at byte 24) is a manifest hash, the
+// BD-J root hash (zeros: no such certificate), and a count of CPS units with a hash for each.
+fn bdj_root_hash(cert: &[u8]) -> Option<[u8; 20]> {
+    let be16 = |at: usize| {
+        let b = cert.get(at..at + 2)?;
+        Some(usize::from(u16::from_be_bytes([b[0], b[1]])))
+    };
+    if be16(24)? != 42 + 20 * be16(66)? {
+        return None;
+    }
+    let hash: [u8; 20] = cert[46..66].try_into().ok()?;
+    (hash != [0; 20]).then_some(hash)
 }
 
 #[cfg(test)]
