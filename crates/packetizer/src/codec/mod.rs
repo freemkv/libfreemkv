@@ -275,6 +275,18 @@ fn insert_front(data: &mut Vec<u8>, prefix: &[u8]) {
     data[..by].copy_from_slice(prefix);
 }
 
+/// Take the first `n` bytes off `data`. The rest moves up in short steps: on some Intel
+/// processors glibc moves a large block by less than 64 bytes forty times slower than by more.
+pub fn drop_front(data: &mut Vec<u8>, n: usize) {
+    // Below the size from which glibc copies with `rep movsb`.
+    const STEP: usize = 2048;
+    for from in (n..data.len()).step_by(STEP) {
+        let end = data.len().min(from + STEP);
+        data.copy_within(from..end, from - n);
+    }
+    data.truncate(data.len() - n);
+}
+
 /// The PTS of a frame: its own, else the last one again. Time 0 would read as a jump back to
 /// the start of the title. 0 only before any timestamp was seen.
 pub(crate) fn pts_or_last(explicit: Option<i64>, last: &mut Option<i64>) -> i64 {

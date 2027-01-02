@@ -327,7 +327,7 @@ impl CodecParser for Vc1Parser {
         let frame_data = match frame_start {
             Some(start) if prefix.is_empty() => {
                 let mut d = std::mem::take(&mut pes.data);
-                d.drain(..start);
+                super::drop_front(&mut d, start);
                 d
             }
             Some(start) => {

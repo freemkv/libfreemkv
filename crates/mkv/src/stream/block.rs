@@ -287,7 +287,7 @@ fn parse_block_raw(
     if lacing == LACING_NONE {
         // The block's own buffer becomes the frame: only its header is taken off.
         let mut data = block;
-        data.drain(..vl + 3);
+        packetizer::codec::drop_front(&mut data, vl + 3);
         return Ok(vec![packetizer::Frame {
             discard_padding_ns: 0,
             coding: None,

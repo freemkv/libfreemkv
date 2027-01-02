@@ -202,3 +202,15 @@ fn a_prefix_goes_in_front_of_data_of_any_length() {
         }
     }
 }
+
+#[test]
+fn bytes_come_off_the_front_of_data_of_any_length() {
+    for rest in [0, 1, 2047, 2048, 2049, 4096, 10_000] {
+        for n in [0, 1, 4, 64, 2048, 5000] {
+            let old: Vec<u8> = (0..n + rest).map(|i| (i % 251) as u8).collect();
+            let mut data = old.clone();
+            drop_front(&mut data, n);
+            assert!(data == old[n..], "{n} bytes before {rest}");
+        }
+    }
+}
