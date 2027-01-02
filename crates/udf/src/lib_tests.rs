@@ -478,7 +478,7 @@ fn embedded_data_that_runs_past_the_entry_is_refused() {
         let fs = fs_with_file(5, 64);
         let got = fs.read_file(&mut reader, "/F");
         assert!(matches!(got, Err(Error::Damaged { .. })), "{at} {got:?}");
-        let got = fs.inline_data_at(&mut reader, 5);
+        let got = fs.file_map(&mut reader, &fs.root.entries[0]);
         assert!(got.is_err(), "{at} {got:?}");
     }
 }
