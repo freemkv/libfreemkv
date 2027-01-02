@@ -243,7 +243,7 @@ fn delivery_status_name(task_status: u8) -> &'static str {
     }
 }
 
-pub struct MacScsiTransport {
+pub(crate) struct MacScsiTransport {
     /// The last command's sense-key specific progress indication (§2.11).
     last_progress: Option<u16>,
     /// Target identity for reopen-after-fault (`None` for selftest fake devices).

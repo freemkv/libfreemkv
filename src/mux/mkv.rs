@@ -46,7 +46,8 @@ use fixups::{
     is_generated_truehd_name, uint_len,
 };
 use state::{CuePoint, TrackMap};
-pub use track::MkvTrack;
+#[allow(unused_imports)]
+pub(crate) use track::{MkvTrack};
 pub(crate) use track::{fit_refusal, is_mappable, language_or_und};
 
 /// BlockAddIDType "dvcC" — the DOVIDecoderConfigurationRecord fourcc, big-endian
@@ -65,7 +66,7 @@ pub(super) const BLOCK_ADD_ID_TYPE_MVCC: u64 = 0x6D76_6343;
 const BLOCK_ADD_ID_VALUE_MVC: u64 = 2;
 
 /// MKV muxer. Call `write_frame_at_with_padding` for each frame, then `finish` at the end.
-pub struct MkvMuxer<W: Write + Seek> {
+pub(crate) struct MkvMuxer<W: Write + Seek> {
     writer: W,
     segment_start: u64,
     cluster_open: bool,
@@ -880,7 +881,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     /// TEST-ONLY wrapper over [`MkvMuxer::write_frame_at`] — production
     /// calls `write_frame_at_with_padding` to preserve container trimming.
     #[cfg(test)]
-    pub fn write_frame(
+    pub(crate) fn write_frame(
         &mut self,
         track_idx: usize,
         pts_ns: i64,
@@ -904,7 +905,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     /// [`Self::write_frame_at_with_padding`] without padding, its coding made from `scan`.
     #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
-    pub fn write_frame_at(
+    pub(crate) fn write_frame_at(
         &mut self,
         track_idx: usize,
         pts_ns: i64,

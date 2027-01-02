@@ -161,7 +161,7 @@ impl DriveId {
     ///
     /// Used to look up this drive in the profile database.
     /// All fields trimmed for consistent matching.
-    pub fn match_key(&self) -> String {
+    pub(crate) fn match_key(&self) -> String {
         format!(
             "{}|{}|{}|{}",
             trimmed(&self.vendor_id),

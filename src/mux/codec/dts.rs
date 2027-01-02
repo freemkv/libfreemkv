@@ -27,7 +27,7 @@ struct BoundaryScan {
 /// emitted together as one access unit, delimited by the next valid core sync.
 /// This preserves the lossless extension data instead of downgrading to lossy
 /// core (the lossy-core downgrade bug).
-pub struct DtsParser {
+pub(crate) struct DtsParser {
     /// Bytes assembled across PES packets, each attributable to the packet
     /// that carried it. An emitted unit takes the facts of the packet covering
     /// its FIRST byte, so an AU whose core arrived in an earlier PES keeps that
@@ -123,13 +123,13 @@ impl DtsParser {
 
     /// Number of access units dropped as undecodable so far. Only the tally's
     /// end-of-stream summary logs it; no mux or CLI consumer reads this accessor.
-    pub fn dropped_frames(&self) -> u64 {
+    pub(crate) fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }
 
     /// Total decoded duration (ns) of all dropped access units — the length of
     /// audio silence introduced by dropping undecodable frames.
-    pub fn dropped_duration_ns(&self) -> u64 {
+    pub(crate) fn dropped_duration_ns(&self) -> u64 {
         self.tally.dropped_duration_ns()
     }
 

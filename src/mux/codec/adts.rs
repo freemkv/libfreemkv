@@ -154,7 +154,7 @@ pub(crate) fn adts_frame(
     Some([&h[..], raw].concat())
 }
 
-pub struct AdtsParser {
+pub(crate) struct AdtsParser {
     frames: AudioFrames,
     config: Option<Vec<u8>>,
     config_changes: u64,
@@ -192,14 +192,14 @@ impl AdtsParser {
     }
     /// Access units dropped as undecodable: a lower bound where no later timestamp measured a
     /// corrupt run (at EOS or a gap), which counts the fewest AUs it allows.
-    pub fn dropped_frames(&self) -> u64 {
+    pub(crate) fn dropped_frames(&self) -> u64 {
         self.frames.dropped_frames()
     }
     #[cfg(test)]
     pub(crate) fn verified_dropped(&self) -> u64 {
         self.frames.verified_dropped()
     }
-    pub fn dropped_duration_ns(&self) -> u64 {
+    pub(crate) fn dropped_duration_ns(&self) -> u64 {
         self.frames.dropped_duration_ns()
     }
 }

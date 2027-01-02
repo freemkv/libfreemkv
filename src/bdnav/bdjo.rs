@@ -35,14 +35,14 @@ pub(crate) struct BdjoApp {
 
 impl BdjoApp {
     /// Whether this application autostarts (the one whose Xlet drives the disc).
-    pub fn is_autostart(&self) -> bool {
+    pub(crate) fn is_autostart(&self) -> bool {
         self.control_code == AUTOSTART
     }
 
     /// The jars of this app's classpath, `base_directory`'s first, each once: the `<id>` of
     /// `/BDMV/JAR/<id>.jar`. As libbluray's `BDJClassLoader.translateClassPath`: the first five
     /// characters of a path name the jar, the rest is a directory in it. Shorter names no jar.
-    pub fn jar_ids(&self) -> Vec<String> {
+    pub(crate) fn jar_ids(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         // An entry without a leading "/" is a directory in the base jar: no further jar.
         let others = self

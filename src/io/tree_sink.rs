@@ -545,7 +545,7 @@ fn write_failed(e: io::Error) -> Error {
 
 /// Open the tree output `url` (`dir://<path>`); `force` writes into a non-empty folder.
 /// Any other scheme is [`Error::StreamUrlInvalid`].
-pub fn open_tree_sink(url: &str, force: bool) -> Result<TreeSink> {
+pub(crate) fn open_tree_sink(url: &str, force: bool) -> Result<TreeSink> {
     match crate::mux::parse_url(url) {
         crate::mux::StreamUrl::Dir { path } => TreeSink::create(&path, force),
         _ => Err(Error::StreamUrlInvalid {

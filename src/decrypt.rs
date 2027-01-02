@@ -16,7 +16,7 @@ const DEFAULT_MAX_THREADS: usize = 8;
 
 /// Hard upper bound on the configurable thread count. Anything larger is
 /// almost certainly a misconfiguration.
-pub const MAX_THREADS: usize = 64;
+pub(crate) const MAX_THREADS: usize = 64;
 
 /// Process-wide decrypt thread count override. `0` means "use env
 /// var, else default" — see [`decrypt_threads`] for the resolution
@@ -83,7 +83,7 @@ pub enum DecryptKeys {
 
 impl DecryptKeys {
     /// True if there are keys to decrypt with.
-    pub fn is_encrypted(&self) -> bool {
+    pub(crate) fn is_encrypted(&self) -> bool {
         !matches!(self, DecryptKeys::None)
     }
 }
@@ -244,7 +244,7 @@ impl AacsKeyMap {
     /// `None` when no range covers it (not encrypted content this map keys — pass
     /// the unit through untouched). O(log n). `range_start_lba` lets the mapped
     /// decrypt compute a unit's parity WITHIN a forensic segment (`Even`/`Odd`).
-    pub fn entry_for(&self, lba: u32) -> Option<(usize, Phase, u32)> {
+    pub(crate) fn entry_for(&self, lba: u32) -> Option<(usize, Phase, u32)> {
         let i = match self
             .ranges
             .binary_search_by(|&(start, _, _, _)| start.cmp(&lba))
@@ -277,7 +277,7 @@ impl AacsKeyMap {
     /// title's clip extents; `unit_sectors` is the AACS aligned-unit size (3 sectors). A map
     /// with no forensic range returns `extents` unchanged, and a kept unit is always one
     /// the mapped decrypt would open.
-    pub fn read_plan(
+    pub(crate) fn read_plan(
         &self,
         extents: &[crate::disc::Extent],
         unit_sectors: u32,
@@ -891,7 +891,7 @@ pub(crate) fn blank_damaged_units(
 /// exclusively through the resolved key map (the mapped decrypt); reaching this arm with
 /// AACS keys means a reader was built without installing its map (a bug). `unit_key_idx` is a
 /// legacy parameter, ignored.
-pub fn decrypt_sectors(
+pub(crate) fn decrypt_sectors(
     buf: &mut [u8],
     keys: &mut DecryptKeys,
     unit_key_idx: usize,
@@ -903,7 +903,7 @@ pub fn decrypt_sectors(
 /// [`decrypt_sectors`] under its old signature. `unit_key_idx`, `base_lba` and `content_ranges`
 /// have no effect: AACS keys always fail here, and CSS goes by each sector's scramble flag,
 /// inside the ranges or not. Prefer [`decrypt_sectors`].
-pub fn decrypt_sectors_in_content(
+pub(crate) fn decrypt_sectors_in_content(
     buf: &mut [u8],
     keys: &mut DecryptKeys,
     unit_key_idx: usize,

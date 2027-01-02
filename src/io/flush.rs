@@ -33,7 +33,7 @@ pub(crate) const LOCAL_FLUSH_STALL: Duration = Duration::from_secs(270);
 ///
 /// [`WritebackFile::set_flush_progress`]: crate::io::WritebackFile::set_flush_progress
 #[derive(Clone, Debug, Default)]
-pub struct FlushProgress {
+pub(crate) struct FlushProgress {
     progress: Liveness,
     durable: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
@@ -82,7 +82,7 @@ impl FlushProgress {
 
     /// Bytes made durable (or, on Linux local storage, written out) so far; never more
     /// than [`bytes_total`](Self::bytes_total).
-    pub fn bytes_durable(&self) -> u64 {
+    pub(crate) fn bytes_durable(&self) -> u64 {
         let total = self.bytes_total();
         self.durable.load(Ordering::Relaxed).min(total)
     }

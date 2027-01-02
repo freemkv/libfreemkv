@@ -11,21 +11,21 @@ use crate::pes::SourcePos;
 
 /// Value of the header `"format"` member — the FVI document signature. Identifies a stream as a
 /// freemkv video index.
-pub const FVI_FORMAT: &str = "freemkv/video-index";
+pub(crate) const FVI_FORMAT: &str = "freemkv/video-index";
 
 /// Value of the header `"fvi_version"` member — the FVI document format version. This spec
 /// defines `1`.
-pub const FVI_VERSION: u32 = 1;
+pub(crate) const FVI_VERSION: u32 = 1;
 
 /// Producing tool tag for the header `"generator"` member.
-pub const FVI_GENERATOR: &str = concat!("freemkv/", env!("FREEMKV_VERSION"), env!("GIT_SUFFIX"));
+pub(crate) const FVI_GENERATOR: &str = concat!("freemkv/", env!("FREEMKV_VERSION"), env!("GIT_SUFFIX"));
 
 /// Header `"timescale"` for all `pts`/`dts` ticks. The highway carries presentation timestamps
 /// in nanoseconds, so the timescale is `1_000_000_000` ticks per second.
-pub const FVI_TIMESCALE: u64 = 1_000_000_000;
+pub(crate) const FVI_TIMESCALE: u64 = 1_000_000_000;
 
 /// Bytes per `src.sector` unit. The highway's [`SourcePos`] counts 2048-byte logical sectors.
-pub const FVI_SECTOR_SIZE: u32 = crate::consts::SECTOR_BYTES as u32;
+pub(crate) const FVI_SECTOR_SIZE: u32 = crate::consts::SECTOR_BYTES as u32;
 
 // ── Logical model (serialization-independent) ────────────────────────────────
 
@@ -49,7 +49,7 @@ impl Colour {
     /// transfer override. This is what the sidecar must use so it never reports
     /// an SDR transfer (14) for an HDR10 BT.2020 title while the MKV container
     /// reports PQ (16) — the two sinks of one title must agree.
-    pub fn from_video(v: &VideoStream) -> Self {
+    pub(crate) fn from_video(v: &VideoStream) -> Self {
         let (matrix, transfer, primaries, range) = crate::mux::mkv::cicp_for_video(v);
         Self {
             primaries,
@@ -64,7 +64,7 @@ impl Colour {
     /// context). Retained for the no-video header fallback and unit coverage;
     /// the title path uses [`Colour::from_video`]. Unknown colorimetry maps to
     /// code point 2 ("unspecified"), the CICP convention.
-    pub fn from_color_space(cs: ColorSpace) -> Self {
+    pub(crate) fn from_color_space(cs: ColorSpace) -> Self {
         let (matrix, transfer, primaries, range) = super::mkv::cicp_for_color_space(cs);
         Self {
             primaries,
@@ -118,7 +118,7 @@ impl Medium {
 
 /// Provenance root for the header.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct SourceInfo {
+pub(crate) struct SourceInfo {
     /// Input medium.
     pub medium: Medium,
     /// Source path / label (may be empty).
@@ -133,7 +133,7 @@ pub struct SourceInfo {
 
 /// Per-title video facts for the header `stream` object.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamInfo {
+pub(crate) struct StreamInfo {
     /// Registered codec id (Appendix B), e.g. `"mpeg2video"`, `"hevc"`.
     pub codec: &'static str,
     /// Luma dimensions after cropping, in pixels.
@@ -151,7 +151,7 @@ pub struct StreamInfo {
 
 /// The header row: per-title facts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MapHeader {
+pub(crate) struct MapHeader {
     /// The indexed elementary stream.
     pub stream: StreamInfo,
     /// Provenance root.
@@ -182,7 +182,7 @@ impl MapHeader {
     /// this returns neutral stream defaults so the header still serializes (the
     /// record stream will be empty) — a malformed / audio-only title does not
     /// panic.
-    pub fn from_title(title: &DiscTitle, source: SourceInfo) -> Self {
+    pub(crate) fn from_title(title: &DiscTitle, source: SourceInfo) -> Self {
         let video = title.streams.iter().enumerate().find_map(|(i, s)| match s {
             DiscStream::Video(v) => Some((i, v)),
             _ => None,
@@ -258,7 +258,7 @@ fn display_aspect_ratio(v: &VideoStream, w: u32, h: u32) -> (u32, u32) {
 /// an audio / synthetic / provenance-absent frame yields a record whose
 /// coding-derived members are omitted and whose `src` is the spec-defined null.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PictureRecord {
+pub(crate) struct PictureRecord {
     /// Coded-order index, 0-based, contiguous.
     pub n: u64,
     /// Codec-agnostic per-picture coding info, if present. Set by every video
@@ -282,7 +282,7 @@ pub struct PictureRecord {
 /// `CodingType::{I,P,B}` → `"I"`/`"P"`/`"B"`. When `coding` is absent
 /// (audio / synthetic frames), the type degrades to the I-vs-non-I distinction
 /// the frame's keyframe flag still carries: `keyframe` → "I", otherwise "P".
-pub fn type_label(coding: Option<PictureInfo>, keyframe: bool) -> &'static str {
+pub(crate) fn type_label(coding: Option<PictureInfo>, keyframe: bool) -> &'static str {
     match coding {
         Some(c) => match c.coding_type() {
             CodingType::I => "I",
@@ -303,7 +303,7 @@ pub fn type_label(coding: Option<PictureInfo>, keyframe: bool) -> &'static str {
 /// Field-display-order label for the optional `field_order` member, or `None` when the codec
 /// did not measure it (signal absent / coding-type-only codec). `None` is an HONEST absence —
 /// the writer OMITS the member rather than guessing a default.
-pub fn field_order_label(coding: Option<PictureInfo>) -> Option<&'static str> {
+pub(crate) fn field_order_label(coding: Option<PictureInfo>) -> Option<&'static str> {
     match coding?.field_order()? {
         FieldOrder::Tff => Some("tff"),
         FieldOrder::Bff => Some("bff"),
@@ -317,7 +317,7 @@ pub fn field_order_label(coding: Option<PictureInfo>) -> Option<&'static str> {
 /// HEVC/H.264, the I-picture flag for MPEG-2/VC-1 — authored by each codec's parser through the
 /// highway. `key` is the parser-flagged decode-restart point (an intra picture), not the
 /// stricter clean random-access point: GOP closure (`PictureInfo::closed_gop`) is not looked at.
-pub fn is_random_access(keyframe: bool) -> bool {
+pub(crate) fn is_random_access(keyframe: bool) -> bool {
     keyframe
 }
 

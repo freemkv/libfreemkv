@@ -33,7 +33,7 @@ pub(crate) struct MkbTables<'a> {
 
 /// Why an MKB cannot be derived through at all, as opposed to no key matching it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MkbClassError {
+pub(crate) enum MkbClassError {
     /// Class II (`0x000A1003`): its Media Key Data is record `0x0c`, which the classical
     /// PK/DK derivation (record `0x05`) does not read.
     Unsupported(MkbType),
@@ -48,7 +48,7 @@ impl MkbClassError {
 
 /// `Err` when this MKB's class has no Media Key Data the PK/DK derivation can read, so a
 /// caller can report it instead of "no key matched". `Ok` for every other (or no) MKB.
-pub fn check_mkb_class(mkb: &[u8]) -> Result<(), MkbClassError> {
+pub(crate) fn check_mkb_class(mkb: &[u8]) -> Result<(), MkbClassError> {
     match mkb_type(mkb) {
         Some(t @ MkbType::ClassII) => Err(MkbClassError::Unsupported(t)),
         _ => Ok(()),
@@ -408,20 +408,20 @@ pub mod probe {
     }
 
     /// Body of the MKB's Explicit Subset-Difference record (type 0x04).
-    pub fn mkb_subdiff(mkb: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn mkb_subdiff(mkb: &[u8]) -> Option<Vec<u8>> {
         super::mkb_find_subdiff_records(mkb)
     }
 
     /// Body of the MKB's Media-Key-Data (cvalues) record `0x05` (1:1 with the
     /// `0x04` Explicit Subset-Difference list). `0x07` is an index, never read.
-    pub fn mkb_cvalues(mkb: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn mkb_cvalues(mkb: &[u8]) -> Option<Vec<u8>> {
         super::mkb_find_cvalues(mkb)
     }
 
     /// Body (header stripped) of the first MKB record of `rec_type`. Lets a
     /// harness pin an exact record type for cross-checking the production
     /// cvalue selection (e.g. compare record `0x05` vs `0x07` sizes).
-    pub fn mkb_record_body(mkb: &[u8], rec_type: u8) -> Option<Vec<u8>> {
+    pub(crate) fn mkb_record_body(mkb: &[u8], rec_type: u8) -> Option<Vec<u8>> {
         super::find_record_body(mkb, rec_type)
     }
 
@@ -488,7 +488,7 @@ pub enum KeyCandidate {
 /// [`KeyRing::acquire`](crate::keys::KeyRing::acquire), which a [`KeySource`](crate::KeySource)
 /// hands its keys to. Rungs above the candidate are `None`.
 #[derive(Clone)]
-pub struct ResolvedChain {
+pub(crate) struct ResolvedChain {
     pub unit_keys: Vec<(u32, [u8; 16])>,
     pub vuk: Option<Vuk>,
     pub mk: Option<MediaKey>,

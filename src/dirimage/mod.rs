@@ -171,7 +171,7 @@ impl DirImage {
 
     /// Total bytes of real file content the image carries — the folder's size,
     /// not the image's (which also counts metadata and inter-file gaps).
-    pub fn data_bytes(&self) -> u64 {
+    pub(crate) fn data_bytes(&self) -> u64 {
         self.data_bytes
     }
 

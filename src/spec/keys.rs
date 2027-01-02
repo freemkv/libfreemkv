@@ -22,7 +22,7 @@ const UDF_URL: &str =
 const LIBAACS_URL: &str =
     "https://code.videolan.org/videolan/libaacs/-/blob/55be92be/src/libaacs/aacs.c";
 
-pub const KS_1_ENCRYPT_EVERY_UNIT: SpecQuote = SpecQuote {
+pub(crate) const KS_1_ENCRYPT_EVERY_UNIT: SpecQuote = SpecQuote {
     id: "KS-1",
     kind: QuoteKind::Normative,
     source: BD,
@@ -33,7 +33,7 @@ pub const KS_1_ENCRYPT_EVERY_UNIT: SpecQuote = SpecQuote {
            encryption is applied to every Aligned Unit in the file.",
 };
 
-pub const KS_2_ALIGNED_UNIT: SpecQuote = SpecQuote {
+pub(crate) const KS_2_ALIGNED_UNIT: SpecQuote = SpecQuote {
     id: "KS-2",
     kind: QuoteKind::Normative,
     source: BD,
@@ -45,7 +45,7 @@ pub const KS_2_ALIGNED_UNIT: SpecQuote = SpecQuote {
            size of an Aligned Unit is 6144 bytes, which is equal to the size of 3 logical sectors.",
 };
 
-pub const KS_3_CBC_PER_UNIT: SpecQuote = SpecQuote {
+pub(crate) const KS_3_CBC_PER_UNIT: SpecQuote = SpecQuote {
     id: "KS-3",
     kind: QuoteKind::Normative,
     source: BD,
@@ -56,7 +56,7 @@ pub const KS_3_CBC_PER_UNIT: SpecQuote = SpecQuote {
            AES-128CBCE. A new CBC cipher chain is started for each Aligned Unit (see Figure 3-7).",
 };
 
-pub const KS_4_SEED: SpecQuote = SpecQuote {
+pub(crate) const KS_4_SEED: SpecQuote = SpecQuote {
     id: "KS-4",
     kind: QuoteKind::Normative,
     source: BD,
@@ -80,7 +80,7 @@ pub const KS_5_CPI: SpecQuote = SpecQuote {
            encrypted.",
 };
 
-pub const KS_6_TP_EXTRA_HEADER: SpecQuote = SpecQuote {
+pub(crate) const KS_6_TP_EXTRA_HEADER: SpecQuote = SpecQuote {
     id: "KS-6",
     kind: QuoteKind::Normative,
     source: BD,
@@ -90,7 +90,7 @@ pub const KS_6_TP_EXTRA_HEADER: SpecQuote = SpecQuote {
     text: "TP_extra_header { Copy_permission_indicator 2 uimsbf Arrival_time_stamp 30 uimsbf }",
 };
 
-pub const KS_7_UNIT_CONTIGUOUS: SpecQuote = SpecQuote {
+pub(crate) const KS_7_UNIT_CONTIGUOUS: SpecQuote = SpecQuote {
     id: "KS-7",
     kind: QuoteKind::Informative,
     source: BD,
@@ -101,7 +101,7 @@ pub const KS_7_UNIT_CONTIGUOUS: SpecQuote = SpecQuote {
            disc.",
 };
 
-pub const KS_8_EXTENTS_ASCENDING: SpecQuote = SpecQuote {
+pub(crate) const KS_8_EXTENTS_ASCENDING: SpecQuote = SpecQuote {
     id: "KS-8",
     kind: QuoteKind::Informative,
     source: BD,
@@ -112,7 +112,7 @@ pub const KS_8_EXTENTS_ASCENDING: SpecQuote = SpecQuote {
            physical layer.",
 };
 
-pub const KS_9_SSIF_ALIGNED: SpecQuote = SpecQuote {
+pub(crate) const KS_9_SSIF_ALIGNED: SpecQuote = SpecQuote {
     id: "KS-9",
     kind: QuoteKind::Normative,
     source: BD,
@@ -124,7 +124,7 @@ pub const KS_9_SSIF_ALIGNED: SpecQuote = SpecQuote {
            Aligned Unit boundary",
 };
 
-pub const KS_10_TITLE_ONE_CPS_UNIT: SpecQuote = SpecQuote {
+pub(crate) const KS_10_TITLE_ONE_CPS_UNIT: SpecQuote = SpecQuote {
     id: "KS-10",
     kind: QuoteKind::Normative,
     source: BD,
@@ -136,7 +136,7 @@ pub const KS_10_TITLE_ONE_CPS_UNIT: SpecQuote = SpecQuote {
            the same CPS Unit",
 };
 
-pub const KS_11_CPS_NUMBER_FROM_ONE: SpecQuote = SpecQuote {
+pub(crate) const KS_11_CPS_NUMBER_FROM_ONE: SpecQuote = SpecQuote {
     id: "KS-11",
     kind: QuoteKind::Normative,
     source: BD,
@@ -146,7 +146,7 @@ pub const KS_11_CPS_NUMBER_FROM_ONE: SpecQuote = SpecQuote {
     text: "CPS_Unit_number values are defined in ascending order, starting from one.",
 };
 
-pub const KS_12_UNIT_KEY_BLOCK_START: SpecQuote = SpecQuote {
+pub(crate) const KS_12_UNIT_KEY_BLOCK_START: SpecQuote = SpecQuote {
     id: "KS-12",
     kind: QuoteKind::Normative,
     source: BD,
@@ -157,7 +157,7 @@ pub const KS_12_UNIT_KEY_BLOCK_START: SpecQuote = SpecQuote {
            Unit_Key_Block() in the relative byte number from the first byte of CPS Unit Key File.",
 };
 
-pub const KS_13_UNIT_KEY_FILE_HEADER: SpecQuote = SpecQuote {
+pub(crate) const KS_13_UNIT_KEY_FILE_HEADER: SpecQuote = SpecQuote {
     id: "KS-13",
     kind: QuoteKind::Normative,
     source: BD,
@@ -170,7 +170,7 @@ pub const KS_13_UNIT_KEY_FILE_HEADER: SpecQuote = SpecQuote {
 };
 
 // "(reserved) 112" is a bit count (112 bits), not a rendered radix 11₂.
-pub const KS_14_UNIT_KEY_BLOCK: SpecQuote = SpecQuote {
+pub(crate) const KS_14_UNIT_KEY_BLOCK: SpecQuote = SpecQuote {
     id: "KS-14",
     kind: QuoteKind::Normative,
     source: BD,
@@ -182,7 +182,7 @@ pub const KS_14_UNIT_KEY_BLOCK: SpecQuote = SpecQuote {
            bits) indicates the number of CPS Units on the disc.",
 };
 
-pub const KS_15_KCU_WRAP: SpecQuote = SpecQuote {
+pub(crate) const KS_15_KCU_WRAP: SpecQuote = SpecQuote {
     id: "KS-15",
     kind: QuoteKind::Normative,
     source: BD,
@@ -203,7 +203,7 @@ pub const KS_16_KVU: SpecQuote = SpecQuote {
     text: "Kvu = AES-G(Km, IDv)",
 };
 
-pub const KS_17_AES_G: SpecQuote = SpecQuote {
+pub(crate) const KS_17_AES_G: SpecQuote = SpecQuote {
     id: "KS-17",
     kind: QuoteKind::Normative,
     source: CM,
@@ -213,7 +213,7 @@ pub const KS_17_AES_G: SpecQuote = SpecQuote {
     text: "AES-G(x1, x2) = AES-128D(x1, x2) ⊕ x2.",
 };
 
-pub const KS_18_BUS_ENCRYPTION_FLAG: SpecQuote = SpecQuote {
+pub(crate) const KS_18_BUS_ENCRYPTION_FLAG: SpecQuote = SpecQuote {
     id: "KS-18",
     kind: QuoteKind::Normative,
     source: BD,
@@ -226,7 +226,7 @@ pub const KS_18_BUS_ENCRYPTION_FLAG: SpecQuote = SpecQuote {
            “\\BDMV\\STREAM” directory.",
 };
 
-pub const KS_19_IV0: SpecQuote = SpecQuote {
+pub(crate) const KS_19_IV0: SpecQuote = SpecQuote {
     id: "KS-19",
     kind: QuoteKind::Normative,
     source: CM,
@@ -238,7 +238,7 @@ pub const KS_19_IV0: SpecQuote = SpecQuote {
            0BA0F8DDFEA61FB3D8DF9F566A050F78₁₆",
 };
 
-pub const KS_20_UDF_EXTENT_LENGTH: SpecQuote = SpecQuote {
+pub(crate) const KS_20_UDF_EXTENT_LENGTH: SpecQuote = SpecQuote {
     id: "KS-20",
     kind: QuoteKind::Normative,
     source: UDF,
@@ -251,7 +251,7 @@ pub const KS_20_UDF_EXTENT_LENGTH: SpecQuote = SpecQuote {
            extent",
 };
 
-pub const KS_21_UDF_EXTENT_TYPE: SpecQuote = SpecQuote {
+pub(crate) const KS_21_UDF_EXTENT_TYPE: SpecQuote = SpecQuote {
     id: "KS-21",
     kind: QuoteKind::Normative,
     source: UDF,
@@ -262,7 +262,7 @@ pub const KS_21_UDF_EXTENT_TYPE: SpecQuote = SpecQuote {
            recorded and not allocated / 3 The extent is the next extent of allocation descriptors",
 };
 
-pub const KS_22_LIBAACS_VERIFY_TS: SpecQuote = SpecQuote {
+pub(crate) const KS_22_LIBAACS_VERIFY_TS: SpecQuote = SpecQuote {
     id: "KS-22",
     kind: QuoteKind::Corroboration,
     source: LIBAACS,
@@ -273,7 +273,7 @@ pub const KS_22_LIBAACS_VERIFY_TS: SpecQuote = SpecQuote {
            copy_permission_indicator bits */ buf[i] &= ~0xc0;",
 };
 
-pub const KS_23_LIBAACS_BLOCK_KEY: SpecQuote = SpecQuote {
+pub(crate) const KS_23_LIBAACS_BLOCK_KEY: SpecQuote = SpecQuote {
     id: "KS-23",
     kind: QuoteKind::Corroboration,
     source: LIBAACS,
@@ -284,7 +284,7 @@ pub const KS_23_LIBAACS_BLOCK_KEY: SpecQuote = SpecQuote {
            here out_buf is plain data from in_buf */",
 };
 
-pub const KS_24_LIBAACS_CPI_CLEAR_UNIT: SpecQuote = SpecQuote {
+pub(crate) const KS_24_LIBAACS_CPI_CLEAR_UNIT: SpecQuote = SpecQuote {
     id: "KS-24",
     kind: QuoteKind::Corroboration,
     source: LIBAACS,
@@ -295,7 +295,7 @@ pub const KS_24_LIBAACS_CPI_CLEAR_UNIT: SpecQuote = SpecQuote {
            not encrypted",
 };
 
-pub const KS_25_AACS2_EVIDENCE: SpecQuote = SpecQuote {
+pub(crate) const KS_25_AACS2_EVIDENCE: SpecQuote = SpecQuote {
     id: "KS-25",
     kind: QuoteKind::Evidence,
     source: EVIDENCE,
@@ -306,7 +306,7 @@ pub const KS_25_AACS2_EVIDENCE: SpecQuote = SpecQuote {
            IndividualSegment.tbl / .fmts model have no public book.",
 };
 
-pub const KS_26_FMTS_ANCHOR_EVIDENCE: SpecQuote = SpecQuote {
+pub(crate) const KS_26_FMTS_ANCHOR_EVIDENCE: SpecQuote = SpecQuote {
     id: "KS-26",
     kind: QuoteKind::Evidence,
     source: EVIDENCE,
@@ -317,7 +317,7 @@ pub const KS_26_FMTS_ANCHOR_EVIDENCE: SpecQuote = SpecQuote {
            wrong phase",
 };
 
-pub const KS_27_HDDVD_EVIDENCE: SpecQuote = SpecQuote {
+pub(crate) const KS_27_HDDVD_EVIDENCE: SpecQuote = SpecQuote {
     id: "KS-27",
     kind: QuoteKind::Evidence,
     source: EVIDENCE,
@@ -327,7 +327,7 @@ pub const KS_27_HDDVD_EVIDENCE: SpecQuote = SpecQuote {
     text: "have been removed from this AACS website due to inactivity",
 };
 
-pub const KS_28_FILE_GRID_EVIDENCE: SpecQuote = SpecQuote {
+pub(crate) const KS_28_FILE_GRID_EVIDENCE: SpecQuote = SpecQuote {
     id: "KS-28",
     kind: QuoteKind::Evidence,
     source: EVIDENCE,
@@ -349,7 +349,7 @@ pub const KS_29_VID_FROM_MEDIA: SpecQuote = SpecQuote {
            in Section 4.3.",
 };
 
-pub const KS_30_HDDVD_PACK_ENCRYPTION: SpecQuote = SpecQuote {
+pub(crate) const KS_30_HDDVD_PACK_ENCRYPTION: SpecQuote = SpecQuote {
     id: "KS-30",
     kind: QuoteKind::Normative,
     source: HD,
@@ -362,7 +362,7 @@ pub const KS_30_HDDVD_PACK_ENCRYPTION: SpecQuote = SpecQuote {
            Otherwise, the PES_scrambling_control shall be 00₂.",
 };
 
-pub const KS_31_HDDVD_CPI_EVIDENCE: SpecQuote = SpecQuote {
+pub(crate) const KS_31_HDDVD_CPI_EVIDENCE: SpecQuote = SpecQuote {
     id: "KS-31",
     kind: QuoteKind::Evidence,
     source: EVIDENCE,

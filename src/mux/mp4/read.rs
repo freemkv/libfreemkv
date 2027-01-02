@@ -254,7 +254,7 @@ impl Damage {
 /// MP4 reader: a [`PesSource`] that emits a file's samples as PES frames.
 /// Generic over the backing reader so it works over a `File` (the `mp4://`
 /// source) or an in-memory `Cursor` (round-trip tests).
-pub struct Mp4Reader<R: Read + Seek> {
+pub(crate) struct Mp4Reader<R: Read + Seek> {
     file: R,
     /// Length of the backing file at open: samples past it are left out.
     file_len: u64,

@@ -203,7 +203,7 @@ pub(crate) fn mpa_frame_len(d: &[u8]) -> Option<usize> {
     frame_header(d, &mut None, false).map(|h| h.bytes)
 }
 
-pub struct MpegAudioParser {
+pub(crate) struct MpegAudioParser {
     frames: AudioFrames,
     // Free-format frame size (without padding), learned from the first sync spacing.
     free_size: Option<usize>,
@@ -236,14 +236,14 @@ impl MpegAudioParser {
     }
     /// Access units dropped as undecodable: a lower bound where no later timestamp measured a
     /// corrupt run (at EOS or a gap), which counts the fewest AUs it allows.
-    pub fn dropped_frames(&self) -> u64 {
+    pub(crate) fn dropped_frames(&self) -> u64 {
         self.frames.dropped_frames()
     }
     #[cfg(test)]
     pub(crate) fn verified_dropped(&self) -> u64 {
         self.frames.verified_dropped()
     }
-    pub fn dropped_duration_ns(&self) -> u64 {
+    pub(crate) fn dropped_duration_ns(&self) -> u64 {
         self.frames.dropped_duration_ns()
     }
 }

@@ -23,7 +23,7 @@ const OTHER_VIDEO_RUN: usize = 1024 * 1024;
 
 /// [`PesSource`] over the demuxed transport or program stream batches of the read thread,
 /// running codec parse on the caller's thread.
-pub struct PipelinedPesStream {
+pub(crate) struct PipelinedPesStream {
     title: DiscTitle,
     parsers: Vec<(u16, Box<dyn CodecParser>)>,
     pid_to_track: Vec<(u16, usize)>,

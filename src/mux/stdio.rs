@@ -114,7 +114,7 @@ thread_local! {
 
 /// Stdio stream — reads PES from stdin, writes PES to stdout.
 /// FMKV metadata header is written/read automatically.
-pub struct StdioStream {
+pub(crate) struct StdioStream {
     disc_title: DiscTitle,
     // Boxed so tests can drive the header logic without real stdin/stdout.
     reader: Option<Box<dyn Read + Send + Sync>>,

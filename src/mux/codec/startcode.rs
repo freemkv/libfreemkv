@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 /// on a 200 KB UHD HEVC frame the saving is in the hundreds of microseconds per
 /// call. The reported offset is the start of the `00 00 01` triple, so a 4-byte
 /// `00 00 00 01` start code is reported at the second `00`.
-pub fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
     if data.len() < from + 3 {
         return None;
     }
@@ -42,7 +42,7 @@ pub(crate) fn find_code(data: &[u8], from: usize, want: u8) -> Option<usize> {
 /// it. Handles both the 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) forms.
 /// Returns `None` if `pos` does not begin a start code or the buffer is too
 /// short to contain one.
-pub fn skip_start_code(data: &[u8], pos: usize) -> Option<usize> {
+pub(crate) fn skip_start_code(data: &[u8], pos: usize) -> Option<usize> {
     if pos + 2 >= data.len() {
         return None;
     }
@@ -71,7 +71,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read a single bit, MSB-first. `None` once the buffer is exhausted.
-    pub fn read_bit(&mut self) -> Option<u32> {
+    pub(crate) fn read_bit(&mut self) -> Option<u32> {
         let byte = self.bit / 8;
         if byte >= self.data.len() {
             return None;
@@ -86,7 +86,7 @@ impl<'a> BitReader<'a> {
     /// [`read_bit`](Self::read_bit)), leaving the reader's position unspecified.
     /// `n` must be `<= 32`; a larger `n` shifts the earliest bits out of the
     /// `u32`, keeping only the last 32. `read_bits(0)` yields `Some(0)`.
-    pub fn read_bits(&mut self, n: u32) -> Option<u32> {
+    pub(crate) fn read_bits(&mut self, n: u32) -> Option<u32> {
         let mut v = 0u32;
         for _ in 0..n {
             v = (v << 1) | self.read_bit()?;
@@ -95,7 +95,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Skip `n` bits; `None` if that would run past the end.
-    pub fn skip_bits(&mut self, n: u32) -> Option<()> {
+    pub(crate) fn skip_bits(&mut self, n: u32) -> Option<()> {
         let end = self.data.len() * 8;
         self.bit = (self.bit.checked_add(n as usize)).filter(|&bit| bit <= end)?;
         Some(())
@@ -106,7 +106,7 @@ impl<'a> BitReader<'a> {
     /// `code_num = 2^leadingZeros - 1 + info`. `None` on truncation or an
     /// absurdly long code (>31 leading zeros — malformed input, not a real
     /// slice header).
-    pub fn read_ue(&mut self) -> Option<u32> {
+    pub(crate) fn read_ue(&mut self) -> Option<u32> {
         let mut leading_zeros = 0u32;
         while self.read_bit()? == 0 {
             leading_zeros += 1;
@@ -119,7 +119,7 @@ impl<'a> BitReader<'a> {
 
     /// Read a signed Exp-Golomb code `se(v)` (H.264 §9.1.1 / HEVC §9.2): code_num k maps to
     /// `(−1)^(k+1)·Ceil(k÷2)`.
-    pub fn read_se(&mut self) -> Option<i64> {
+    pub(crate) fn read_se(&mut self) -> Option<i64> {
         let k = self.read_ue()? as i64;
         Some(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) })
     }

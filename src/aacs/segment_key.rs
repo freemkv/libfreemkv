@@ -13,7 +13,7 @@
 //! Record layout beyond an 8-byte sub-header is not yet reversed.
 
 /// Bytes of the fixed file header.
-pub const HEADER_LEN: usize = 8;
+pub(crate) const HEADER_LEN: usize = 8;
 
 // Bytes of the sub-header each record starts with.
 const RECORD_HEADER_LEN: usize = 8;
@@ -100,7 +100,7 @@ impl<'a> SegmentKeyTable<'a> {
     /// The encrypted key payload for a selector: the record with its 8-byte
     /// sub-header stripped. The internal layout of these bytes is not yet
     /// reversed (see module docs).
-    pub fn record_payload(&self, selector: u16) -> Option<&'a [u8]> {
+    pub(crate) fn record_payload(&self, selector: u16) -> Option<&'a [u8]> {
         self.record(selector)
             .and_then(|r| r.get(RECORD_HEADER_LEN..))
     }

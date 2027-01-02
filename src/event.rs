@@ -61,7 +61,7 @@ pub trait Events: Send + Sync {
 
 /// An [`Events`] that ignores everything.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct NoEvents;
+pub(crate) struct NoEvents;
 
 impl Events for NoEvents {}
 

@@ -59,7 +59,7 @@ const SET_XOR: u8 = 11;
 
 /// The title the First-Play navigation selects, in VMG coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolvedTitle {
+pub(crate) struct ResolvedTitle {
     /// 1-based VMG title number (the TT_SRPT index the `JumpTT` named).
     pub title: u8,
     /// 1-based VTS (title set) number the title lives in.
@@ -374,7 +374,7 @@ fn run_first_play(cmds: &[[u8; 8]]) -> Option<u8> {
 ///
 /// Pure and total: any malformed/hostile input returns `None`, never panics.
 /// This is the harness entry point.
-pub fn resolve_from_vmg(vmg: &[u8]) -> Option<ResolvedTitle> {
+pub(crate) fn resolve_from_vmg(vmg: &[u8]) -> Option<ResolvedTitle> {
     if vmg.len() < VMG_MIN_LEN || &vmg[0..12] != VMG_MAGIC {
         return None;
     }
@@ -399,7 +399,7 @@ pub fn resolve_from_vmg(vmg: &[u8]) -> Option<ResolvedTitle> {
 /// First-Play navigation. Returns `None` (→ caller keeps the heuristic) when the
 /// IFO cannot be read or the navigation does not deterministically reach a
 /// title.
-pub fn resolve_main_title(
+pub(crate) fn resolve_main_title(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
     vmg_bytes: Option<&[u8]>,

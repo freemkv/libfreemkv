@@ -422,7 +422,7 @@ impl Drive {
 
     /// [`set_bus_map`](Self::set_bus_map) over plain ranges, each treated as
     /// one unit-aligned stream file.
-    pub fn set_bus_content_ranges(&mut self, ranges: Arc<[(u32, u32)]>) {
+    pub(crate) fn set_bus_content_ranges(&mut self, ranges: Arc<[(u32, u32)]>) {
         self.set_bus_map(Arc::new(BusMap::from_ranges(&ranges)));
     }
 
@@ -947,7 +947,7 @@ impl Drive {
     /// The firmware unlocker that claims this drive by identity (the first in
     /// dispatch order), or `None`. A pure lookup: no drive I/O, and `init()`
     /// need not have run. The identity fact; see [`unlocked_by`](Self::unlocked_by).
-    pub fn claimed_by(&self) -> Option<&'static str> {
+    pub(crate) fn claimed_by(&self) -> Option<&'static str> {
         crate::unlock_bridge::claimed_by(&self.drive_id)
     }
 
@@ -1571,7 +1571,7 @@ impl Drive {
     /// Best-effort: a drive that doesn't support the page, or rejects the
     /// SELECT, simply keeps its default behaviour. Returns whether the page
     /// was successfully written.
-    pub fn enable_recovered_error_reporting(&mut self) -> bool {
+    pub(crate) fn enable_recovered_error_reporting(&mut self) -> bool {
         self.select_recovered_error_reporting().is_some()
     }
 
@@ -1647,7 +1647,7 @@ impl Drive {
     /// passes `false`; only a per-sector recovery handler asks for FUA.
     ///
     /// [`read`]: Drive::read
-    pub fn read_fua(
+    pub(crate) fn read_fua(
         &mut self,
         lba: u32,
         count: u16,
@@ -1868,7 +1868,7 @@ impl Drive {
     }
 
     /// SET CD SPEED "use the drive's maximum" sentinel (0xFFFF KB/s per MMC).
-    pub const SPEED_MAX_KBPS: u16 = 0xFFFF;
+    pub(crate) const SPEED_MAX_KBPS: u16 = 0xFFFF;
 
     /// Ask for a read speed. Best-effort: an error is logged. A changed disc reported here is
     /// given by the next read.
@@ -1909,7 +1909,7 @@ impl Drive {
     /// The read speed (KB/s) the drive reports for the loaded disc, via GET PERFORMANCE;
     /// `None` when unsupported. Logged once per scan so a drive that stays slow (DVD
     /// riplock) is visible.
-    pub fn read_speed_kbs(&mut self) -> Option<u32> {
+    pub(crate) fn read_speed_kbs(&mut self) -> Option<u32> {
         let cdb = crate::scsi::build_get_performance();
         let mut buf = [0u8; 24];
         let dir = DataDirection::FromDevice;

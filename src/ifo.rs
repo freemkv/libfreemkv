@@ -19,7 +19,7 @@ use crate::udf::UdfFs;
 
 /// Top-level DVD info parsed from VIDEO_TS.IFO + all VTS IFO files.
 #[derive(Debug)]
-pub struct DvdInfo {
+pub(crate) struct DvdInfo {
     pub title_sets: Vec<DvdTitleSet>,
     /// Chapter names from the VMG text data, keyed by (vts_number, vts_title_num) and
     /// indexed by 0-based chapter; `None` where the disc names no chapter.
@@ -45,7 +45,7 @@ pub(crate) const TT_BUTTON_JUMPS: u8 = 0x08;
 
 /// One title set (VTS_XX_0.IFO).
 #[derive(Debug)]
-pub struct DvdTitleSet {
+pub(crate) struct DvdTitleSet {
     /// 1-based title set number (XX in VTS_XX_0.IFO)
     pub vts_number: u8,
     /// First VOB sector in UDF
@@ -62,7 +62,7 @@ pub struct DvdTitleSet {
 
 /// A single title (from PGC + TT_SRPT chapter count).
 #[derive(Debug)]
-pub struct DvdTitle {
+pub(crate) struct DvdTitle {
     /// Number of chapters (PTTs)
     pub chapters: u16,
     /// Total playback duration in seconds
@@ -106,7 +106,7 @@ pub struct DvdTitle {
 
 /// Everything a title can play, as [`DvdTitle::reach`] bounds it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct DvdReach {
+pub(crate) struct DvdReach {
     /// Playback time in seconds.
     pub secs: f64,
     /// Sectors read, an angle block counted once.
@@ -119,7 +119,7 @@ pub struct DvdReach {
 
 /// A cell — contiguous sector range within a VOB.
 #[derive(Debug, Clone)]
-pub struct DvdCell {
+pub(crate) struct DvdCell {
     pub first_sector: u32,
     pub last_sector: u32,
     /// Raw cell-category byte at `cell_playback + 0` (DVD-Video IFO layout).
@@ -141,7 +141,7 @@ pub struct DvdCell {
 /// `interleaved`(2), `stc_discontinuity`(1), `seamless_angle`(0). (The real
 /// `cell_type` is a karaoke-only field in byte 1, not used here.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CellCategory {
+pub(crate) struct CellCategory {
     /// bits 7-6: 0=not in block, 1=first cell of block, 2=in block, 3=last cell.
     pub block_mode: u8,
     /// bits 5-4: 0=not part of a block, 1=angle block.
@@ -173,7 +173,7 @@ impl CellCategory {
     /// of a normal single-angle feature decodes to this (`block_mode` and
     /// `block_type` both 0, only the seamless/interleaved flags possibly set).
     /// Such a cell is NEVER dropped by the leading-cell filter.
-    pub fn is_plain_feature(&self) -> bool {
+    pub(crate) fn is_plain_feature(&self) -> bool {
         self.block_mode == 0 && self.block_type == 0
     }
 
@@ -182,7 +182,7 @@ impl CellCategory {
     /// Concatenating these back-to-back with the first angle duplicates content
     /// at the head of the feature. Conservative: the FIRST cell of a block
     /// (`block_mode==1`) is NOT flagged — it is the angle we keep.
-    pub fn is_secondary_block_piece(&self) -> bool {
+    pub(crate) fn is_secondary_block_piece(&self) -> bool {
         self.block_type == 1 && matches!(self.block_mode, 2 | 3)
     }
 }
@@ -203,7 +203,7 @@ impl DvdTitle {
     /// ([`CellCategory::is_secondary_block_piece`]). Returns the index of the first
     /// other cell: a plain one, or the first cell of an angle block. Conservative: only ever skips
     /// a prefix, never past the last cell or to zero cells.
-    pub fn feature_start_cell(&self) -> usize {
+    pub(crate) fn feature_start_cell(&self) -> usize {
         leading_secondary_cells(&self.cells)
     }
 
@@ -219,7 +219,7 @@ impl DvdTitle {
 
 /// DVD TV system, from VTS_V_ATR `video_format` (byte 0 bits 5-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TvSystem {
+pub(crate) enum TvSystem {
     Ntsc,
     Pal,
 }
@@ -228,14 +228,14 @@ pub enum TvSystem {
 /// (byte 0 bits 3-2). The pixels are anamorphic 720x480/576 either way;
 /// this is the intended *display* shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DvdAspect {
+pub(crate) enum DvdAspect {
     R4x3,
     R16x9,
 }
 
 /// DVD video stream attributes.
 #[derive(Debug, Clone)]
-pub struct DvdVideoAttr {
+pub(crate) struct DvdVideoAttr {
     pub codec: Codec,
     pub resolution: Resolution,
     pub aspect: DvdAspect,
@@ -244,7 +244,7 @@ pub struct DvdVideoAttr {
 
 /// DVD audio stream attributes.
 #[derive(Debug, Clone)]
-pub struct DvdAudioAttr {
+pub(crate) struct DvdAudioAttr {
     pub codec: Codec,
     pub channels: u8,
     pub sample_rate: u32,
@@ -351,7 +351,7 @@ pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Opt
 
 /// DVD subtitle stream attributes.
 #[derive(Debug, Clone)]
-pub struct DvdSubtitleAttr {
+pub(crate) struct DvdSubtitleAttr {
     pub language: String,
     /// Code extension, byte 5 (libdvdread `subp_attr_t.code_extension`; mpucoder "5 code
     /// extension", SPRM 19): 1 normal, 2 large, 3 children, 5-7 captions, 9 forced, 13-15
@@ -419,7 +419,7 @@ fn sub_slice(data: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
 /// For NTSC they do not: the seconds field advances every 30 frames, but the
 /// video runs at 30000/1001 fps, so 30 frames occupy 1001/1000 real seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DvdRate {
+pub(crate) struct DvdRate {
     /// Frames per timecode second: 25 (PAL) or 30 (NTSC — *not* 29.97).
     pub nominal_fps: u32,
     /// Real seconds per frame as an exact rational, `frame_num / frame_den`.
@@ -433,7 +433,7 @@ impl DvdRate {
     ///
     /// `0b01` = 25 fps (PAL), `0b11` = 30000/1001 fps (NTSC).
     /// `0b00` and `0b10` are unspecified/reserved and yield `None`.
-    pub fn from_flag(flag: u8) -> Option<DvdRate> {
+    pub(crate) fn from_flag(flag: u8) -> Option<DvdRate> {
         match flag {
             0x01 => Some(DvdRate {
                 nominal_fps: 25,
@@ -450,7 +450,7 @@ impl DvdRate {
     }
 
     /// Exact real-time seconds for a count of timecode frames.
-    pub fn frames_to_secs(&self, frames: u64) -> f64 {
+    pub(crate) fn frames_to_secs(&self, frames: u64) -> f64 {
         (frames as f64) * (self.frame_num as f64) / (self.frame_den as f64)
     }
 }
@@ -460,7 +460,7 @@ impl DvdRate {
 /// the frame-rate flag in bits 7-6 and the frame count in bits 5-0).
 ///
 /// `dvd_time_t` is a timecode, not elapsed wall-clock time.
-pub fn bcd_to_frames(bcd: &[u8]) -> Option<(u64, DvdRate)> {
+pub(crate) fn bcd_to_frames(bcd: &[u8]) -> Option<(u64, DvdRate)> {
     if bcd.len() < 4 {
         return None;
     }
@@ -481,7 +481,7 @@ pub fn bcd_to_frames(bcd: &[u8]) -> Option<(u64, DvdRate)> {
 /// A byte with an invalid BCD digit counts as 0 and the other fields still count, since some
 /// authoring tools write malformed times; only an input under 4 bytes is 0.0 as a whole. Without
 /// a valid rate flag H:M:S is read as literal seconds and the frame field is ignored.
-pub fn bcd_to_secs(bcd: &[u8]) -> f64 {
+pub(crate) fn bcd_to_secs(bcd: &[u8]) -> f64 {
     match bcd_to_frames(bcd) {
         Some((frames, rate)) => rate.frames_to_secs(frames),
         None => {
@@ -518,7 +518,7 @@ fn bcd_byte(b: u8) -> u32 {
 /// itself). Retained for the diagnostic image tests; production callers reuse
 /// already-read bytes via `parse_vmg_with`.
 #[cfg(test)]
-pub fn parse_vmg(reader: &mut dyn SectorSource, udf: &UdfFs) -> Result<DvdInfo> {
+pub(crate) fn parse_vmg(reader: &mut dyn SectorSource, udf: &UdfFs) -> Result<DvdInfo> {
     parse_vmg_with(reader, udf, None)
 }
 

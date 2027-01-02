@@ -51,7 +51,9 @@ pub mod truehd;
 /// VC-1 (SMPTE 421M) elementary-stream parser.
 pub mod vc1;
 
-pub use coding::{FieldOrder, Hdr10Metadata, PictureInfo};
+pub use coding::{FieldOrder};
+#[allow(unused_imports)]
+pub(crate) use coding::{Hdr10Metadata, PictureInfo};
 
 use super::ts::PesPacket;
 use crate::disc::Codec;
@@ -280,7 +282,7 @@ pub(crate) fn pts_or_last(explicit: Option<i64>, last: &mut Option<i64>) -> i64 
 }
 
 /// Convert 90kHz PTS to nanoseconds (round to nearest).
-pub fn pts_to_ns(pts: i64) -> i64 {
+pub(crate) fn pts_to_ns(pts: i64) -> i64 {
     // pts * 1_000_000_000 / 90_000 = pts * 100_000 / 9
     // Add half-divisor for rounding: (pts * 100_000 + 4) / 9
     (pts * 100_000 + 4) / 9
@@ -297,7 +299,7 @@ pub(crate) fn ns_to_ticks(ns: i64) -> i64 {
 }
 
 /// Trait for codec-specific elementary stream parsers.
-pub trait CodecParser: Send {
+pub(crate) trait CodecParser: Send {
     /// Parse a PES packet into zero or more frames.
     /// Most codecs: one PES = one frame.
     /// Some (TrueHD): multiple access units per PES.
@@ -358,7 +360,7 @@ pub(crate) fn parse_cloned(parser: &mut impl CodecParser, pes: &PesPacket) -> Ve
 /// AAC(ADTS), MP2/MP3 and FLAC now have their own gating parsers; PGS/DvdSub
 /// have their own subtitle parsers. Video codecs must NOT use the all-keyframe
 /// form of this parser — see `parser_for_codec`.
-pub struct PassthroughParser {
+pub(crate) struct PassthroughParser {
     keyframe: bool,
     /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
     last_pts_ns: Option<i64>,
@@ -410,7 +412,7 @@ impl CodecParser for PassthroughParser {
 /// the `PsDemuxer`, so the LPCM parser must NOT strip the 4-byte BD LPCM
 /// header again (that would drop one PCM sample pair per PES → progressive
 /// drift).
-pub fn parser_for_codec(
+pub(crate) fn parser_for_codec(
     codec: Codec,
     codec_data: Option<Vec<u8>>,
     is_dvd_ps: bool,
@@ -467,7 +469,7 @@ pub(crate) fn parser_for_mp2_extension() -> Box<dyn CodecParser> {
 /// passthrough mode so each emitted frame is a self-contained dependent access
 /// unit for a Matroska `BlockAdditional`. Non-H.264 (unexpected) falls back to
 /// the ordinary parser.
-pub fn parser_for_mvc_dependent(codec: Codec, is_dvd_ps: bool) -> Box<dyn CodecParser> {
+pub(crate) fn parser_for_mvc_dependent(codec: Codec, is_dvd_ps: bool) -> Box<dyn CodecParser> {
     match codec {
         Codec::H264 => Box::new(
             h264::H264Parser::new()

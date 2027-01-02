@@ -22,7 +22,8 @@ mod boxes;
 mod read;
 pub(in crate::mux) use audio::{dolby_channels, dts_hd_codec};
 use boxes::{bx, counted, fullbox, one_entry};
-pub use read::Mp4Reader;
+#[allow(unused_imports)]
+pub(crate) use read::{Mp4Reader};
 
 /// Nanoseconds per second — PTS is carried in ns, media timescales are Hz.
 const NS: i64 = 1_000_000_000;
@@ -233,7 +234,7 @@ fn pack_language(lang: &str) -> [u8; 2] {
 /// bounded-cache `WritebackFile` (`pes_output.rs`), so a UHD-scale mux to slow / network
 /// staging doesn't hit the dirty-page burst pathology; the `mdat` patch is an ordinary
 /// backpatch seek, which `WritebackFile` handles as it does MKV cluster backpatching.
-pub struct Mp4Sink<W: Write + Seek> {
+pub(crate) struct Mp4Sink<W: Write + Seek> {
     writer: W,
     title: DiscTitle,
     tracks: Vec<Track>,
@@ -422,7 +423,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
     ///
     /// Call this after `finish()`, not the pre-mux plan, before reporting what was written: the
     /// plan is only a prediction and can still list a stream `finish()` had to drop.
-    pub fn final_report(&self) -> FitReport {
+    pub(crate) fn final_report(&self) -> FitReport {
         let mut included = self.plan.included.clone();
         included.retain(|i| !self.dropped.iter().any(|(d, _)| d == i));
         let mut skipped = self.plan.skipped.clone();

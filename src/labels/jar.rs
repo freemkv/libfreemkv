@@ -28,7 +28,7 @@ pub(crate) const PARSE_INFLATE_BUDGET: u64 = 128 * 1024 * 1024;
 /// A jar's bytes, shared: every parser that opens the jar during one scan reads the same
 /// buffer (see [`with_jar_cache`]).
 #[derive(Clone)]
-pub struct SharedBytes(Arc<Vec<u8>>);
+pub(crate) struct SharedBytes(Arc<Vec<u8>>);
 
 impl From<Vec<u8>> for SharedBytes {
     fn from(v: Vec<u8>) -> Self {
@@ -45,7 +45,7 @@ impl AsRef<[u8]> for SharedBytes {
 /// In-memory zip archive over a jar read from UDF. Cloning shares the bytes; callers pass it
 /// to [`has_path_prefix`] and the class sweeps.
 #[cfg(test)]
-pub type Jar = ZipArchive<Cursor<SharedBytes>>;
+pub(crate) type Jar = ZipArchive<Cursor<SharedBytes>>;
 
 // Cap on the bytes the per-scan jar cache holds; a jar past it is read per use, as before.
 const MAX_CACHED_JAR_BYTES: usize = 128 * 1024 * 1024;
@@ -383,7 +383,7 @@ fn open_in_place<'a>(
 /// "Top-level" means entries directly under `/BDMV/JAR/`, not nested under a subdir. A jar
 /// that cannot be read or opened is skipped.
 #[cfg(test)]
-pub fn for_each_jar<R, F>(reader: &mut dyn SectorSource, udf: &UdfFs, mut f: F) -> Option<R>
+pub(crate) fn for_each_jar<R, F>(reader: &mut dyn SectorSource, udf: &UdfFs, mut f: F) -> Option<R>
 where
     F: FnMut(&str, &mut DiscJar<'_>) -> Option<R>,
 {
@@ -419,7 +419,7 @@ pub trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
 /// A jar opened by [`visit_jars`].
-pub type DiscJar<'a> = ZipArchive<Box<dyn ReadSeek + 'a>>;
+pub(crate) type DiscJar<'a> = ZipArchive<Box<dyn ReadSeek + 'a>>;
 
 // Jars up to this size are read whole; larger ones (image-heavy menus, past the
 // UDF whole-file cap) are opened in place, reading only the directory and entries used.
@@ -428,7 +428,7 @@ const IN_MEMORY_JAR_BYTES: u64 = 64 * 1024 * 1024;
 /// Open every top-level `*.jar` in `/BDMV/JAR/` and yield each to `f` until it returns `Some`.
 /// A jar that could not be read or opened comes as `None`, so a caller can tell a skipped jar
 /// from an absent one. Large jars are read in place.
-pub fn visit_jars<R>(
+pub(crate) fn visit_jars<R>(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
     f: impl FnMut(&str, Option<&mut DiscJar<'_>>) -> Option<R>,
@@ -520,7 +520,7 @@ const ZIP64_LOCATOR_SIG: &[u8; 4] = b"PK\x06\x07";
 /// `Read + Seek` over a UDF file's absolute `(lba, byte length)` extents, fetching
 /// sectors on demand (one cached chunk, aligned to the read direction). Reads end at
 /// the file's byte `size`.
-pub struct ExtentReader<'a> {
+pub(crate) struct ExtentReader<'a> {
     reader: &'a mut dyn SectorSource,
     extents: Vec<(u32, u64)>,
     size: u64,
@@ -554,7 +554,7 @@ impl<'a> ExtentReader<'a> {
     /// so a damaged jar costs a few bounded reads. Leaves the tail cached. `Some` is
     /// where the archive starts (the prepended bytes): given it, a zip reader reads
     /// only the central directory.
-    pub fn zip_tail_offset(&mut self) -> Option<u64> {
+    pub(crate) fn zip_tail_offset(&mut self) -> Option<u64> {
         let offset = self.find_eocd()?;
         self.seek(SeekFrom::Start(0)).ok()?;
         Some(offset)
@@ -808,7 +808,7 @@ impl Seek for ExtentReader<'_> {
 /// Used by parsers as a cheap "is this MY framework's jar?" check
 /// (e.g. `has_path_prefix(archive, "com/dbp/")` for dbp,
 /// `has_path_prefix(archive, "com/bydeluxe/")` for Deluxe).
-pub fn has_path_prefix<Z: Read + Seek>(archive: &ZipArchive<Z>, prefix: &str) -> bool {
+pub(crate) fn has_path_prefix<Z: Read + Seek>(archive: &ZipArchive<Z>, prefix: &str) -> bool {
     archive
         .file_names()
         .any(|n| n.is_ok_and(|n| n.starts_with(prefix)))
@@ -834,7 +834,7 @@ fn keep_frameworks<Z: Read + Seek>(name: &str, archive: &ZipArchive<Z>) {
 
 /// True if any top-level `/BDMV/JAR/*.jar` has a central-directory entry starting
 /// with `prefix`: a framework detector that never reads entry data.
-pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &str) -> bool {
+pub(crate) fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &str) -> bool {
     let jars = || super::dir_files(udf, "/BDMV/JAR", ".jar");
     // A jar another detector or parser already opened is answered from the cache, unread.
     if jars().any(|e| known_to_hold(&e.name, prefix) == Some(true)) {
@@ -891,7 +891,7 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorSource, udf: &UdfFs, prefix: &s
 /// skipped. Every inflated byte is charged to `budget`; the walk stops once it is
 /// spent, so a caller sweeping many jars bounds total inflation.
 #[cfg(test)]
-pub fn try_each_class_budgeted<Z: Read + Seek, R, F>(
+pub(crate) fn try_each_class_budgeted<Z: Read + Seek, R, F>(
     archive: &mut ZipArchive<Z>,
     budget: &mut u64,
     mut f: F,
@@ -927,7 +927,7 @@ pub(crate) fn try_each_class_checked<Z: Read + Seek, R>(
 /// Parse the one `.class` entry named `entry_name` (its full jar path) and call `f` on it.
 /// Every other entry is skipped by name, so it is neither inflated nor charged to `budget`.
 #[cfg(test)]
-pub fn try_class_budgeted<Z: Read + Seek, R, F>(
+pub(crate) fn try_class_budgeted<Z: Read + Seek, R, F>(
     archive: &mut ZipArchive<Z>,
     entry_name: &str,
     budget: &mut u64,
@@ -944,7 +944,7 @@ where
 
 /// [`try_each_class_budgeted`] visiting every class (no short-circuit).
 #[cfg(test)]
-pub fn for_each_class_budgeted<Z: Read + Seek, F>(
+pub(crate) fn for_each_class_budgeted<Z: Read + Seek, F>(
     archive: &mut ZipArchive<Z>,
     budget: &mut u64,
     mut f: F,
@@ -976,7 +976,7 @@ pub(crate) fn try_each_resource_checked<Z: Read + Seek, R>(
 
 /// [`try_each_resource_checked`] without the entries that could not be read.
 #[cfg(test)]
-pub fn try_each_resource<Z: Read + Seek, R, F>(
+pub(crate) fn try_each_resource<Z: Read + Seek, R, F>(
     archive: &mut ZipArchive<Z>,
     want: impl Fn(&str) -> bool,
     cap: u64,

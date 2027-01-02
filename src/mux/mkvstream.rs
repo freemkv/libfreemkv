@@ -24,9 +24,7 @@ mod write_setup;
 
 #[cfg(test)]
 pub(crate) use block::split_lacing;
-pub use probe::{
-    MkvProbe, MkvProbeTrack, MkvTrackKind, parse_freemkv_version, probe_mkv, probe_mkv_with_cues,
-};
+pub use probe::{MkvProbe, MkvProbeTrack, MkvTrackKind, parse_freemkv_version, probe_mkv, probe_mkv_with_cues};
 pub(super) use track::vfw_is_wmv3;
 pub(super) use video::{color_space_from_primaries, hdr_from_transfer};
 
@@ -99,7 +97,7 @@ fn muxer_unusable() -> io::Error {
 }
 
 /// Matroska container stream.
-pub struct MkvStream {
+pub(crate) struct MkvStream {
     disc_title: DiscTitle,
     mode: Mode,
     /// Blu-ray 3D (MVC) merge state — present iff the title carries an MVC

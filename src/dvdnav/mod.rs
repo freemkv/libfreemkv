@@ -15,7 +15,7 @@ use crate::sector::SectorSource;
 /// Parked seam for resolving the feature title's **start cell** (0-based, in the title PGC's cell
 /// list) by navigation. Always `None`, so the caller uses the structural leading-cell filter
 /// (`DvdTitle::feature_start_cell`). `vtsn` and `vts_ttn` only name the title in the log.
-pub fn resolve_feature_start(
+pub(crate) fn resolve_feature_start(
     reader: &mut dyn SectorSource,
     udf: &crate::udf::UdfFs,
     vtsn: u16,

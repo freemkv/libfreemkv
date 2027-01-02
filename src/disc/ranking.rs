@@ -61,7 +61,7 @@ impl Ord for TotalF64 {
 /// comparison), so they are precomputed once by [`Disc::rank_titles`] and
 /// threaded into the comparator.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct TitleRank {
+pub(crate) struct TitleRank {
     /// The disc's own HDMV navigation (played like a real player by the
     /// `crate::bdnav` VM) reaches this video-bearing title as the feature —
     /// the authoritative `nav-feature` signal, above `authoring`.
@@ -140,7 +140,7 @@ impl Disc {
     ];
 
     /// Compare two titles by [`Self::CANONICAL_TITLE_ORDER_KEYS`], the order the scan sorts by.
-    pub fn canonical_title_order(
+    pub(crate) fn canonical_title_order(
         a: &DiscTitle,
         b: &DiscTitle,
         capacity_bytes: u64,
@@ -182,7 +182,7 @@ impl Disc {
     /// menu-designated feature), `standalone` (demotes a play-all/wrapper COMPOSITE below the
     /// real title it wraps), `has-video` (demotes titles with no plausible video, see
     /// [`DiscTitle::has_probable_video`]). Kept beside the comparator.
-    pub const MAIN_FEATURE_ORDER_KEYS: &'static [&'static str] = &[
+    pub(crate) const MAIN_FEATURE_ORDER_KEYS: &'static [&'static str] = &[
         "nav-feature",
         "authoring-feature",
         "standalone",
@@ -195,7 +195,7 @@ impl Disc {
     /// much shorter cut, or `Q` is nearly `P`'s size and a complete feature itself (two or more
     /// chapter marks spanning at least half its runtime). The disc's capacity plays no part. With
     /// too many titles and clips to compare, none is called a composite.
-    pub fn rank_titles(
+    pub(crate) fn rank_titles(
         titles: &[DiscTitle],
         hint: Option<&crate::labels::FeaturePlaylistHint>,
         nav_feature: Option<u16>,
@@ -290,7 +290,7 @@ impl Disc {
     /// it, then plausible video ahead of none, then the physical [`Self::canonical_title_order`]
     /// keys. [`Self::sort_titles_by_main_feature`] drives it so `titles[0]` is
     /// the selected main feature.
-    pub fn main_feature_order(
+    pub(crate) fn main_feature_order(
         a: &DiscTitle,
         b: &DiscTitle,
         capacity_bytes: u64,
@@ -308,7 +308,7 @@ impl Disc {
     /// [`TitleRank`]s, then order by [`Self::main_feature_order`]. Used by
     /// the scan (after labels, so the authoring hint is available) and by the
     /// selection tests.
-    pub fn sort_titles_by_main_feature(
+    pub(crate) fn sort_titles_by_main_feature(
         titles: &mut Vec<DiscTitle>,
         capacity_bytes: u64,
         hint: Option<&crate::labels::FeaturePlaylistHint>,

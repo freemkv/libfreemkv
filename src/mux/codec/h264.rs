@@ -41,7 +41,7 @@ fn h264_slice_coding_type(slice_type: u32) -> Option<CodingType> {
 /// H.264 (AVC) Annex B → MKV codec parser: extracts SPS/PPS for the avcC
 /// codecPrivate, detects IDR keyframes, and converts each PES access unit into
 /// length-prefixed NAL units. Implements [`CodecParser`].
-pub struct H264Parser {
+pub(crate) struct H264Parser {
     sps: ParamSet,
     pps: ParamSet,
     /// MVC dependent-view (Blu-ray 3D right-eye) passthrough mode. When set, the

@@ -203,7 +203,7 @@ fn samples_to_ns(samples: u64, rate: u32) -> i64 {
     i64::try_from(u128::from(samples) * 1_000_000_000 / u128::from(rate)).unwrap_or(i64::MAX)
 }
 
-pub struct LpcmParser {
+pub(crate) struct LpcmParser {
     /// `true` for BD-TS (4-byte header), `false` for DVD-PS (3-byte header).
     bd: bool,
     /// Format of the previous PES; a change drops `carry`.
@@ -277,7 +277,7 @@ impl LpcmParser {
     }
 
     /// Packets dropped for a reserved or unsupported LPCM header, or a layout change.
-    pub fn dropped_frames(&self) -> u64 {
+    pub(crate) fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }
 
@@ -287,7 +287,7 @@ impl LpcmParser {
     }
 
     /// DVD-PS LPCM parser (3-byte DVD audio header per PES).
-    pub fn new_dvd() -> Self {
+    pub(crate) fn new_dvd() -> Self {
         Self::with(false)
     }
 

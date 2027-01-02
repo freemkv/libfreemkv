@@ -1690,7 +1690,7 @@ impl Error {
     /// What it shares with a transport failure: retrying smaller or skipping
     /// ahead cannot recover anything, so the pass must abort rather than
     /// fabricate zeros for the rest of the title.
-    pub fn is_source_terminated(&self) -> bool {
+    pub(crate) fn is_source_terminated(&self) -> bool {
         matches!(self, Error::SourceTerminated)
     }
 
@@ -1719,7 +1719,7 @@ impl Error {
     ///
     /// `false` for transport failures, HARDWARE ERROR, DATA PROTECT, UNIT ATTENTION, ILLEGAL
     /// REQUEST, BLANK CHECK, `IoError`, and non-SCSI variants.
-    pub fn is_marginal_read(&self) -> bool {
+    pub(crate) fn is_marginal_read(&self) -> bool {
         self.scsi_sense()
             .is_some_and(crate::scsi::ScsiSense::is_marginal)
     }

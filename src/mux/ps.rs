@@ -41,7 +41,7 @@ const MAX_PS_BUFFER: usize = 4 * 1024 * 1024;
 
 /// A demuxed PES packet from the Program Stream.
 #[derive(Debug, Clone)]
-pub struct PsPacket {
+pub(crate) struct PsPacket {
     /// PES stream ID (0xE0 for video, 0xC0 for audio, 0xBD for private, etc.).
     pub stream_id: u8,
     /// Sub-stream ID for private stream 1 (AC3: 0x80-0x87, DTS: 0x88-0x8F,
@@ -63,7 +63,7 @@ pub struct PsPacket {
 /// Canonical DVD video PID. DVD-Video carries a single MPEG-2 video elementary stream; both
 /// the scanner and the muxer use this PID. An HD DVD title's video PID is its main video's
 /// own `stream_id` (0xE0-0xEF), or `0xFD00 | stream_id_extension`.
-pub const DVD_VIDEO_PID: u16 = 0xE0;
+pub(crate) const DVD_VIDEO_PID: u16 = 0xE0;
 
 /// Canonical PID for a `private_stream_1` audio stream identified by its
 /// on-wire sub-stream id. Returns `None` for sub-ids outside the AC-3 /
@@ -72,7 +72,7 @@ pub const DVD_VIDEO_PID: u16 = 0xE0;
 /// The PID is `0xBD00 | sub_stream_id`, unique per sub-stream id (AC-3 / DTS `0x80..=0x8F`,
 /// LPCM `0xA0..=0xA7`, E-AC-3 `0xC0..=0xCF` (G17)) — the single source of truth shared with
 /// `Disc::scan_dvd_titles` (`src/disc/dvd.rs`).
-pub fn dvd_audio_pid(sub_stream_id: u8) -> Option<u16> {
+pub(crate) fn dvd_audio_pid(sub_stream_id: u8) -> Option<u16> {
     match sub_stream_id {
         0x80..=0x8F | 0xA0..=0xA7 | 0xC0..=0xCF => Some(0xBD00 | sub_stream_id as u16),
         _ => None,
@@ -82,7 +82,7 @@ pub fn dvd_audio_pid(sub_stream_id: u8) -> Option<u16> {
 /// Canonical PID for a DVD MPEG-audio stream, keyed by its PES `stream_id` (`0xC0|n`, DVD's
 /// eight audio streams): the stream id itself, disjoint from `0xBD00..` (which already holds
 /// HD-DVD E-AC-3 sub-ids `0xC0..`), VobSub `0x20..` and video `0xE0`.
-pub fn dvd_mpeg_audio_pid(stream_id: u8) -> Option<u16> {
+pub(crate) fn dvd_mpeg_audio_pid(stream_id: u8) -> Option<u16> {
     match stream_id {
         0xC0..=0xC7 => Some(stream_id as u16),
         _ => None,
@@ -92,7 +92,7 @@ pub fn dvd_mpeg_audio_pid(stream_id: u8) -> Option<u16> {
 /// Canonical PID for a DVD MPEG-2 audio extension bit stream (PES `0xD0|n`): the stream id,
 /// paired with its base `0xC0|n` (the same `n`). Inference, not spec: US5987417 gives MPEG audio
 /// packets "stream id ... 1100 0***b or 1101 0***b"; which one carries the extension is ours.
-pub fn dvd_mpeg_audio_extension_pid(stream_id: u8) -> Option<u16> {
+pub(crate) fn dvd_mpeg_audio_extension_pid(stream_id: u8) -> Option<u16> {
     match stream_id {
         0xD0..=0xD7 => Some(stream_id as u16),
         _ => None,
@@ -100,7 +100,7 @@ pub fn dvd_mpeg_audio_extension_pid(stream_id: u8) -> Option<u16> {
 }
 
 /// The base MPEG audio PID (`0xC0|n`) an extension PID (`0xD0|n`) belongs to.
-pub fn dvd_mpeg_audio_extension_base(ext_pid: u16) -> Option<u16> {
+pub(crate) fn dvd_mpeg_audio_extension_base(ext_pid: u16) -> Option<u16> {
     let id = u8::try_from(ext_pid).ok()?;
     dvd_mpeg_audio_extension_pid(id).map(|_| ext_pid & !0x0010)
 }
@@ -520,7 +520,7 @@ impl UnstoredExtensions {
 /// Canonical PID for a VobSub subtitle stream identified by its on-wire
 /// sub-stream id (`0x20..=0x3F`). The PID is the sub-id itself (identity),
 /// which never overlaps the `0xBD..` audio PID space.
-pub fn dvd_subtitle_pid(sub_stream_id: u8) -> Option<u16> {
+pub(crate) fn dvd_subtitle_pid(sub_stream_id: u8) -> Option<u16> {
     match sub_stream_id {
         0x20..=0x3F => Some(sub_stream_id as u16),
         _ => None,
@@ -534,7 +534,7 @@ pub fn dvd_subtitle_pid(sub_stream_id: u8) -> Option<u16> {
 /// scanner's head probe and `PsPacket::dvd_pid` derive the same PID from the same
 /// `stream_id_extension`, so demux output routes through the title's
 /// `pid_to_track`.
-pub fn hddvd_extended_pid(stream_id_extension: u8) -> u16 {
+pub(crate) fn hddvd_extended_pid(stream_id_extension: u8) -> u16 {
     0xFD00 | stream_id_extension as u16
 }
 
@@ -549,7 +549,7 @@ impl PsPacket {
     ///
     /// Returns `None` for combinations the DVD title scanner does not assign a PID to; the
     /// caller should WARN-and-drop.
-    pub fn dvd_pid(&self) -> Option<u16> {
+    pub(crate) fn dvd_pid(&self) -> Option<u16> {
         match self.stream_id {
             crate::consts::pes_stream_id::VIDEO..=0xEF => Some(DVD_VIDEO_PID),
             0xC0..=0xDF => dvd_mpeg_audio_pid(self.stream_id)
@@ -572,7 +572,7 @@ impl PsPacket {
     /// count them and emit one finalize summary instead. A `dvd_pid()` of
     /// `None` for any OTHER stream_id is unexpected (a possibly-dropped real
     /// stream) and stays an individual WARN.
-    pub fn is_nav(&self) -> bool {
+    pub(crate) fn is_nav(&self) -> bool {
         self.stream_id == PRIVATE_STREAM_2
     }
 }
@@ -581,7 +581,7 @@ impl PsPacket {
 ///
 /// Accepts raw PS bytes via `feed()` and produces demuxed PES packets.
 /// Handles non-aligned input by buffering leftover bytes between calls.
-pub struct PsDemuxer {
+pub(crate) struct PsDemuxer {
     buffer: Vec<u8>,
     /// Absolute source byte offset of `buffer[0]` — the running base that turns
     /// an in-buffer unit position into a [`crate::pes::SourcePos`]. Advanced as
@@ -656,7 +656,7 @@ impl PsDemuxer {
     /// `data[0]`, so every PES this call completes is stamped with a
     /// [`crate::pes::SourcePos`]. The provenance-stamping entry point; the
     /// highway calls this with each batch's known source offset.
-    pub fn feed_at(&mut self, base_offset: u64, data: &[u8]) -> Vec<PsPacket> {
+    pub(crate) fn feed_at(&mut self, base_offset: u64, data: &[u8]) -> Vec<PsPacket> {
         if !self.has_base {
             // First base seen: the offset of data[0] is base_offset, and data[0]
             // lands at buffer[buffer.len()], so buffer[0] is base_offset minus

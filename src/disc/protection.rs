@@ -43,7 +43,7 @@ impl Disc {
 
     /// Whether keys are recovered per title at read time (a DVD's CSS title keys)
     /// rather than once for the disc.
-    pub fn keys_per_title(&self) -> bool {
+    pub(crate) fn keys_per_title(&self) -> bool {
         self.format == DiscFormat::Dvd && self.aacs.is_none()
     }
 
@@ -73,7 +73,7 @@ impl Disc {
 
     /// The protection failure the scan recorded: the CSS crack's, else the AACS
     /// resolution's; `None` when neither failed.
-    pub fn protection_failure(&self) -> Option<&Error> {
+    pub(crate) fn protection_failure(&self) -> Option<&Error> {
         self.css_error.as_ref().or(self.aacs_error.as_ref())
     }
 }

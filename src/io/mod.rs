@@ -23,19 +23,23 @@ pub(crate) mod platform_macos;
 pub mod pipeline;
 pub mod tree_sink;
 
-pub use artifact_lock::ArtifactLock;
-pub use block_sink::{
-    BlockSink, IsoSink, NullBlockSink, is_null_device, null_device, open_block_sink,
-};
+pub use artifact_lock::{ArtifactLock};
+pub use block_sink::{null_device};
+#[allow(unused_imports)]
+pub(crate) use block_sink::{BlockSink, IsoSink, NullBlockSink, is_null_device, open_block_sink};
 #[cfg(test)]
 pub(crate) use flush::{FlushOps, FlushTiming};
-pub use flush::{FlushProgress, durable_sync_file};
-pub use tree_sink::{TreeSink, open_tree_sink};
-pub use writeback_file::WritebackFile;
+pub use flush::{durable_sync_file};
+#[allow(unused_imports)]
+pub(crate) use flush::{FlushProgress};
+pub use tree_sink::{TreeSink};
+#[allow(unused_imports)]
+pub(crate) use tree_sink::{open_tree_sink};
+pub use writeback_file::{WritebackFile};
 
-pub use pipeline::{
-    DEFAULT_PIPELINE_DEPTH, Flow, Pipeline, Sink, WRITE_PIPELINE_DEPTH, WRITE_THROUGH_DEPTH,
-};
+pub use pipeline::{DEFAULT_PIPELINE_DEPTH, Flow, Pipeline, Sink, WRITE_THROUGH_DEPTH};
+#[allow(unused_imports)]
+pub(crate) use pipeline::{WRITE_PIPELINE_DEPTH};
 
 /// Whether an open with O_NOFOLLOW failed because the path is a symlink: ELOOP, and EMLINK on
 /// FreeBSD.

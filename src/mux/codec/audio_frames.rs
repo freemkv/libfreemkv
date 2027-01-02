@@ -157,18 +157,18 @@ impl AudioFrames {
 
     /// Access units dropped as undecodable. A lower bound where no later timestamp measured
     /// a run (EOS, a gap): such a run counts the fewest AUs it allows (I5).
-    pub fn dropped_frames(&self) -> u64 {
+    pub(crate) fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }
     /// Access units lost to damage.
-    pub fn lost_units(&self) -> u64 {
+    pub(crate) fn lost_units(&self) -> u64 {
         self.tally.lost_units()
     }
-    pub fn dropped_duration_ns(&self) -> u64 {
+    pub(crate) fn dropped_duration_ns(&self) -> u64 {
         self.tally.dropped_duration_ns()
     }
     #[cfg(test)]
-    pub fn verified_dropped(&self) -> u64 {
+    pub(crate) fn verified_dropped(&self) -> u64 {
         self.tally.verified_dropped()
     }
 
@@ -824,7 +824,7 @@ impl AudioFrames {
 
     // Before a discontinuity clears the buffer: frame what `header` can size with no more
     // data coming (as at EOS), then drop the rest.
-    pub fn drain_before_gap(
+    pub(crate) fn drain_before_gap(
         &mut self,
         min_header: usize,
         header: impl FnMut(&[u8]) -> Option<Header>,
@@ -842,7 +842,7 @@ impl AudioFrames {
 
     // EOS: frame what `header` can size now that no more data is coming, then drop the
     // rest. A trailing partial syncframe is not decodable; never manufacture one.
-    pub fn flush_with(
+    pub(crate) fn flush_with(
         &mut self,
         min_header: usize,
         header: impl FnMut(&[u8]) -> Option<Header>,

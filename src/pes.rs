@@ -23,7 +23,7 @@ const MAX_FRAME_SIZE: usize = 256 * 1024 * 1024; // 256 MiB
 /// the load-bearing column for a frame-accurate source index (random-access
 /// position) and is reusable for loss-to-timestamp mapping and seek indexing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SourcePos {
+pub(crate) struct SourcePos {
     /// Source logical sector (2048-byte) of the unit's first byte.
     pub sector: u64,
     /// Absolute source byte offset of the unit's first byte.
@@ -34,7 +34,7 @@ impl SourcePos {
     /// Build a `SourcePos` from an absolute source byte offset, deriving the
     /// 2048-byte sector. The single construction helper — callers stamp the
     /// byte offset they know and the sector follows, so the two never disagree.
-    pub fn at_byte(byte: u64) -> Self {
+    pub(crate) fn at_byte(byte: u64) -> Self {
         Self {
             sector: byte / 2048,
             byte,
@@ -209,7 +209,7 @@ impl PesFrame {
 
 /// Decoder delay and seek preroll retained across container remuxing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TrackTiming {
+pub(crate) struct TrackTiming {
     /// Nanoseconds of decoder delay, applied by the container's consumer.
     pub codec_delay_ns: u64,
     /// Nanoseconds of decoding required before a seek target.
@@ -221,7 +221,7 @@ pub struct TrackTiming {
 /// [`crate::input`] / [`crate::open_source`] for every input scheme.
 ///
 /// `Send` so a source can move to the mux's producer thread.
-pub trait PesSource: Send {
+pub(crate) trait PesSource: Send {
     /// Read the next frame, or `Ok(None)` at end of stream.
     fn read(&mut self) -> std::io::Result<Option<PesFrame>>;
 
@@ -282,7 +282,7 @@ pub trait PesSource: Send {
 /// [`crate::output`] for every output scheme with the title it writes.
 ///
 /// `Send` so a sink can move to the mux's write consumer thread.
-pub trait PesSink: Send {
+pub(crate) trait PesSink: Send {
     /// Write a frame.
     fn write(&mut self, frame: &PesFrame) -> std::io::Result<()>;
 
@@ -355,7 +355,7 @@ pub(crate) fn finish_once<S>(
 ///
 /// The mux driver wraps every sink in it: `MuxOutcome::bytes_written` and
 /// `Event::BytesWritten` come from this count.
-pub struct CountingStream {
+pub(crate) struct CountingStream {
     inner: Box<dyn PesSink>,
     written: u64,
 }

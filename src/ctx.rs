@@ -107,7 +107,7 @@ impl Stats {
 
 /// A snapshot of [`Stats`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LossReport {
+pub(crate) struct LossReport {
     /// Losses: one per skipped read (live mux) or lossy batch, file lost whole or missing
     /// tail (extract); the byte count is `bytes_lost`.
     pub read_skips: u64,

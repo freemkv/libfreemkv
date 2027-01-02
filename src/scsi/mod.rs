@@ -103,18 +103,18 @@ use std::path::Path;
 /// [`drive_has_disc`] as the cheapest "is the drive responsive / does
 /// it have media?" probe.
 pub const SCSI_TEST_UNIT_READY: u8 = 0x00;
-pub const SCSI_INQUIRY: u8 = 0x12;
+pub(crate) const SCSI_INQUIRY: u8 = 0x12;
 pub const SCSI_READ_CAPACITY: u8 = 0x25;
 pub const SCSI_READ_10: u8 = 0x28;
 pub const SCSI_READ_BUFFER: u8 = 0x3C;
-pub const SCSI_READ_TOC: u8 = 0x43;
+pub(crate) const SCSI_READ_TOC: u8 = 0x43;
 pub const SCSI_GET_CONFIGURATION: u8 = 0x46;
 pub const SCSI_SET_CD_SPEED: u8 = 0xBB;
-pub const SCSI_SET_STREAMING: u8 = 0xB6;
-pub const SCSI_GET_PERFORMANCE: u8 = 0xAC;
+pub(crate) const SCSI_SET_STREAMING: u8 = 0xB6;
+pub(crate) const SCSI_GET_PERFORMANCE: u8 = 0xAC;
 pub const SCSI_SEND_KEY: u8 = 0xA3;
 pub const SCSI_REPORT_KEY: u8 = 0xA4;
-pub const SCSI_READ_12: u8 = 0xA8;
+pub(crate) const SCSI_READ_12: u8 = 0xA8;
 #[cfg(feature = "rip")]
 pub(crate) const SCSI_READ_16: u8 = 0x88;
 #[cfg(feature = "rip")]
@@ -152,7 +152,7 @@ pub(crate) const READ_RECOVERY_TIMEOUT_MS: u32 = 60_000;
 // ── SCSI status bytes (SPC-4 §4.5.5) ────────────────────────────────────────
 
 /// Status byte 0x00 — `GOOD`. Command completed successfully.
-pub const SCSI_STATUS_GOOD: u8 = 0x00;
+pub(crate) const SCSI_STATUS_GOOD: u8 = 0x00;
 /// Status byte 0x02 — `CHECK CONDITION`. Drive completed the command
 /// reply and attached sense data describing the failure.
 pub const SCSI_STATUS_CHECK_CONDITION: u8 = 0x02;
@@ -210,16 +210,16 @@ mod cdb_len_tests;
 // Names match the SCSI spec; predicate methods on [`ScsiSense`] read more
 // fluently than raw constant comparisons at call sites.
 
-pub const SENSE_KEY_NO_SENSE: u8 = 0x00;
+pub(crate) const SENSE_KEY_NO_SENSE: u8 = 0x00;
 pub const SENSE_KEY_RECOVERED_ERROR: u8 = 0x01;
 pub const SENSE_KEY_NOT_READY: u8 = 0x02;
 pub const SENSE_KEY_MEDIUM_ERROR: u8 = 0x03;
 pub const SENSE_KEY_HARDWARE_ERROR: u8 = 0x04;
 pub const SENSE_KEY_ILLEGAL_REQUEST: u8 = 0x05;
 pub const SENSE_KEY_UNIT_ATTENTION: u8 = 0x06;
-pub const SENSE_KEY_DATA_PROTECT: u8 = 0x07;
-pub const SENSE_KEY_BLANK_CHECK: u8 = 0x08;
-pub const SENSE_KEY_ABORTED_COMMAND: u8 = 0x0B;
+pub(crate) const SENSE_KEY_DATA_PROTECT: u8 = 0x07;
+pub(crate) const SENSE_KEY_BLANK_CHECK: u8 = 0x08;
+pub(crate) const SENSE_KEY_ABORTED_COMMAND: u8 = 0x0B;
 
 /// Coarse classification of a SCSI sense key, for callers that need to
 /// branch on "what kind of failure was this" without a `match` over every
@@ -295,7 +295,7 @@ impl ScsiSense {
     /// BU40N), ABORTED COMMAND, RECOVERED ERROR, or NO SENSE. `false` for HARDWARE ERROR, DATA
     /// PROTECT, UNIT ATTENTION, ILLEGAL REQUEST, BLANK CHECK, and unknown keys. Used by
     /// [`Error::is_marginal_read`] / the recovery-copy hysteresis dispatch.
-    pub fn is_marginal(&self) -> bool {
+    pub(crate) fn is_marginal(&self) -> bool {
         matches!(
             self.sense_key,
             SENSE_KEY_NO_SENSE
@@ -308,7 +308,7 @@ impl ScsiSense {
 
     /// `true` if `sense_key == MEDIUM ERROR (3)` — canonical "bad sector"
     /// signal from the drive.
-    pub fn is_medium_error(&self) -> bool {
+    pub(crate) fn is_medium_error(&self) -> bool {
         self.sense_key == SENSE_KEY_MEDIUM_ERROR
     }
 
@@ -334,7 +334,7 @@ impl ScsiSense {
 
     /// `true` if `sense_key == DATA PROTECT (7)` — read blocked by
     /// AACS / region / write-protect. Retry won't help.
-    pub fn is_data_protect(&self) -> bool {
+    pub(crate) fn is_data_protect(&self) -> bool {
         self.sense_key == SENSE_KEY_DATA_PROTECT
     }
 
@@ -351,13 +351,13 @@ impl ScsiSense {
     /// positive proof the sector is CSS-scrambled — the CSS crack scan keys on
     /// it to distinguish "encrypted but locked" from "unreadable", and must
     /// never collapse it to "unencrypted".
-    pub fn is_css_locked(&self) -> bool {
+    pub(crate) fn is_css_locked(&self) -> bool {
         self.sense_key == SENSE_KEY_ILLEGAL_REQUEST && self.asc == 0x6F && self.ascq == 0x03
     }
 
     /// `true` if `sense_key == ABORTED COMMAND (B)` — transient; one
     /// retry is usually safe.
-    pub fn is_aborted_command(&self) -> bool {
+    pub(crate) fn is_aborted_command(&self) -> bool {
         self.sense_key == SENSE_KEY_ABORTED_COMMAND
     }
 }
@@ -637,7 +637,7 @@ pub fn disc_presence(path: &Path) -> Result<DiscPresence> {
 /// medium change (UNIT ATTENTION 28h) while answering it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct PresenceProbe {
+pub(crate) struct PresenceProbe {
     pub presence: DiscPresence,
     /// SPC-4 ASC 28h, NOT READY TO READY CHANGE, MEDIUM MAY HAVE CHANGED, was among
     /// the UNIT ATTENTIONs re-polled: the disc may have been swapped since the drive's
@@ -665,7 +665,7 @@ pub fn drive_has_disc(path: &Path) -> Result<bool> {
 
 /// SCSI INQUIRY response.
 #[derive(Debug, Clone)]
-pub struct InquiryResult {
+pub(crate) struct InquiryResult {
     pub vendor_id: String,
     pub model: String,
     pub firmware: String,
@@ -772,7 +772,7 @@ pub fn build_read_buffer(mode: u8, buffer_id: u8, offset: u32, length: u32) -> [
 /// Build a SET STREAMING CDB and its performance descriptor (MMC Type 0). DVD and BD
 /// drives take their read speed from this; many ignore SET CD SPEED for DVD media,
 /// which leaves a video DVD at the drive's slow default (riplock).
-pub fn build_set_streaming(read_speed: u16) -> ([u8; 12], [u8; 28]) {
+pub(crate) fn build_set_streaming(read_speed: u16) -> ([u8; 12], [u8; 28]) {
     let cdb = [SCSI_SET_STREAMING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0];
     let kbs: u32 = if read_speed == 0xFFFF {
         u32::MAX
@@ -790,13 +790,13 @@ pub fn build_set_streaming(read_speed: u16) -> ([u8; 12], [u8; 28]) {
 
 /// Build a GET PERFORMANCE CDB asking for the nominal read performance (Type 0), one
 /// descriptor. Data Type 10h: Tolerance 10b, the only value MMC defines.
-pub fn build_get_performance() -> [u8; 12] {
+pub(crate) fn build_get_performance() -> [u8; 12] {
     [SCSI_GET_PERFORMANCE, 0x10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
 }
 
 /// The end-of-range read speed (KB/s) from a GET PERFORMANCE reply: 8-byte header, then
 /// 16-byte descriptors of start LBA, start speed, end LBA, end speed.
-pub fn parse_get_performance(buf: &[u8]) -> Option<u32> {
+pub(crate) fn parse_get_performance(buf: &[u8]) -> Option<u32> {
     let d = buf.get(8..24)?;
     let kbs = u32::from_be_bytes(d[12..16].try_into().ok()?);
     (kbs > 0).then_some(kbs)
@@ -824,7 +824,7 @@ pub fn build_set_cd_speed(read_speed: u16) -> [u8; 12] {
 /// (0x08). FUA bypasses the drive cache and reads directly from the
 /// medium. (Note: this is *not* a "raw" read; raw optical reads require
 /// READ CD, opcode 0xBE.)
-pub fn build_read10_fua(lba: u32, count: u16) -> [u8; 10] {
+pub(crate) fn build_read10_fua(lba: u32, count: u16) -> [u8; 10] {
     [
         SCSI_READ_10,
         0x08,

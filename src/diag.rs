@@ -18,7 +18,7 @@ const DIAG: &str = "freemkv::diag";
 // ── small format helpers (pure, unit-testable) ──────────────────────────────
 
 /// Compact name for a [`Resolution`] with the interlace marker preserved.
-pub fn res_str(r: Resolution) -> &'static str {
+pub(crate) fn res_str(r: Resolution) -> &'static str {
     match r {
         Resolution::R480i => "480i",
         Resolution::R480p => "480p",
@@ -34,7 +34,7 @@ pub fn res_str(r: Resolution) -> &'static str {
 }
 
 /// Frames-per-second string for a [`FrameRate`].
-pub fn fps_str(f: FrameRate) -> &'static str {
+pub(crate) fn fps_str(f: FrameRate) -> &'static str {
     match f {
         FrameRate::F23_976 => "23.976",
         FrameRate::F24 => "24",
@@ -50,7 +50,7 @@ pub fn fps_str(f: FrameRate) -> &'static str {
 
 /// PAL/NTSC family inferred from the frame rate alone. A DVD also states its
 /// standard in the IFO, which `dump_dvd_attrs` prints.
-pub fn tv_system_str(f: FrameRate) -> &'static str {
+pub(crate) fn tv_system_str(f: FrameRate) -> &'static str {
     match f {
         FrameRate::F25 | FrameRate::F50 => "PAL",
         FrameRate::F23_976 | FrameRate::F29_97 | FrameRate::F59_94 => "NTSC",
@@ -59,7 +59,7 @@ pub fn tv_system_str(f: FrameRate) -> &'static str {
 }
 
 /// CICP-ish short name for a [`ColorSpace`].
-pub fn color_str(c: ColorSpace) -> &'static str {
+pub(crate) fn color_str(c: ColorSpace) -> &'static str {
     match c {
         ColorSpace::Bt709 => "BT.709",
         ColorSpace::Bt2020 => "BT.2020",
@@ -70,7 +70,7 @@ pub fn color_str(c: ColorSpace) -> &'static str {
 }
 
 /// HDR format short name.
-pub fn hdr_str(h: HdrFormat) -> &'static str {
+pub(crate) fn hdr_str(h: HdrFormat) -> &'static str {
     match h {
         HdrFormat::Sdr => "SDR",
         HdrFormat::Hdr10 => "HDR10",
@@ -202,7 +202,7 @@ pub(crate) fn dump_dvd_attrs(ts: &crate::ifo::DvdTitleSet) {
 
 /// A title whose PGC control table (`ast`/`spst`) marks none of its `declared` streams present,
 /// so a disc that loses every audio or subtitle track to sloppy authoring is traceable.
-pub fn dvd_ctl_none_present(kind: &str, vts: u8, title: u16, declared: usize, outcome: &str) {
+pub(crate) fn dvd_ctl_none_present(kind: &str, vts: u8, title: u16, declared: usize, outcome: &str) {
     tracing::debug!(
         target: DIAG,
         "tag=dvd.{kind}ctl vts={vts} title={title} declared={declared} present=0 -> {outcome}",
@@ -211,7 +211,7 @@ pub fn dvd_ctl_none_present(kind: &str, vts: u8, title: u16, declared: usize, ou
 
 /// A logical stream dropped because an earlier one already routes to the same physical id
 /// (`id`: the VobSub sub-id, or the audio routing PID).
-pub fn dvd_ctl_duplicate(kind: &str, vts: u8, title: u16, id: u16, kept: &str, dropped: &str) {
+pub(crate) fn dvd_ctl_duplicate(kind: &str, vts: u8, title: u16, id: u16, kept: &str, dropped: &str) {
     tracing::debug!(
         target: DIAG,
         "tag=dvd.{kind}ctl vts={vts} title={title} id=0x{id:02X} kept={kept:?} dropped={dropped:?} (duplicate physical id)",
@@ -242,7 +242,7 @@ pub(crate) fn dvd_audio_route(
 /// row is `sub_id=0x8x channels=N` for a physical `private_stream_1` AC-3 sub-stream whose
 /// first frame was decoded. An empty probe (scrambled / unreadable / short VOB) logs a single
 /// `probed=0` line so the absence is explicit in a bug log.
-pub fn dump_dvd_substream_probe(title_id: u16, probed: &std::collections::BTreeMap<u8, u8>) {
+pub(crate) fn dump_dvd_substream_probe(title_id: u16, probed: &std::collections::BTreeMap<u8, u8>) {
     if !tracing::enabled!(target: DIAG, tracing::Level::DEBUG) {
         return;
     }
@@ -266,7 +266,7 @@ pub fn dump_dvd_substream_probe(title_id: u16, probed: &std::collections::BTreeM
 /// `true` when the `--log-level 3` diagnostic target is enabled. Hot-path
 /// callers (the opening-frame capture) check this once and skip all work when
 /// off, so a normal run pays nothing.
-pub fn diag_enabled() -> bool {
+pub(crate) fn diag_enabled() -> bool {
     tracing::enabled!(target: DIAG, tracing::Level::DEBUG)
 }
 
@@ -366,7 +366,7 @@ const OPENING_BYTES: u64 = 32 * 1024 * 1024;
 ///
 /// Side-file record framing (so a reader can split it back into frames):
 /// `[track:u8][keyframe:u8][pts_ns:i64 LE][len:u32 LE][raw frame bytes]`.
-pub struct OpeningCapture {
+pub(crate) struct OpeningCapture {
     file: std::fs::File,
     /// Frames captured so far, per track index. Capture for a track stops once
     /// its counter reaches [`OPENING_FRAMES_PER_TRACK`].
@@ -453,7 +453,7 @@ impl OpeningCapture {
 /// Emit the full scan diagnostic block for a built [`Disc`]. Terse, one line
 /// per row, under target `freemkv::diag` at DEBUG. No-op unless that target
 /// is enabled, so it costs nothing when `--log-level 3` is off.
-pub fn dump_disc(disc: &Disc) {
+pub(crate) fn dump_disc(disc: &Disc) {
     if !tracing::enabled!(target: DIAG, tracing::Level::DEBUG) {
         return;
     }

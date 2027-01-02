@@ -148,7 +148,7 @@ unsafe extern "system" {
 
 // ── Transport implementation ───────────────────────────────────────────────
 
-pub struct SptiTransport {
+pub(crate) struct SptiTransport {
     handle: isize,
     /// The path it was opened by, for errors.
     path: String,

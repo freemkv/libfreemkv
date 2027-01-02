@@ -28,7 +28,7 @@ pub type Batch = std::result::Result<Vec<u8>, std::io::Error>;
 ///
 /// Its [`SectorSource::read_sectors`] is a compatibility path that copies each batch into the
 /// caller's buffer; [`into_channels`](Self::into_channels) hands batches over without a copy.
-pub struct PrefetchedSectorSource {
+pub(crate) struct PrefetchedSectorSource {
     rx: Receiver<Batch>,
     /// Recycle channel — consumer returns drained buffers here; the
     /// producer re-fills them in place. Lets the producer/consumer
@@ -297,14 +297,14 @@ impl PrefetchedSectorSource {
     /// Drop both channel ends BEFORE the shell, or the join waits forever on a producer blocked
     /// on them. `let (rx, recycle, shell) = …` drops `shell` first at the end of a scope: end it
     /// with `drop((rx, recycle)); drop(shell);`.
-    pub fn into_channels(self) -> (Receiver<Batch>, Sender<Vec<u8>>, PrefetchShell) {
+    pub(crate) fn into_channels(self) -> (Receiver<Batch>, Sender<Vec<u8>>, PrefetchShell) {
         (self.rx, self.recycle_tx, self.shell)
     }
 }
 
 /// Returned from [`PrefetchedSectorSource::into_channels`]: owns the producer thread, which
 /// its drop joins. Drop both channel ends first.
-pub struct PrefetchShell {
+pub(crate) struct PrefetchShell {
     producer: Option<Producer>,
 }
 

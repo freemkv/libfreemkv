@@ -100,7 +100,7 @@ pub(crate) enum Origin<'a> {
 /// stream inputs (`m2ts://`, `mkv://`, `mp4://`, `mpg://`, `network://`, `stdio://`) open
 /// when read. `ctx.halt` stops the bring-up and the scan; when `probe.halt` is another
 /// token, that one stops the scan and `ctx.halt` is checked before and after it.
-pub fn open_source(url: &str, mut probe: ScanOptions, ctx: &Ctx) -> Result<Source<'static>> {
+pub(crate) fn open_source(url: &str, mut probe: ScanOptions, ctx: &Ctx) -> Result<Source<'static>> {
     if probe.halt.is_none() {
         probe.halt = Some(ctx.halt.clone());
     }
@@ -218,7 +218,7 @@ impl<'a> Source<'a> {
     }
 
     /// The opened drive session, for `disc://` and [`Self::from_session`].
-    pub fn session_mut(&mut self) -> Option<&mut DiscSession> {
+    pub(crate) fn session_mut(&mut self) -> Option<&mut DiscSession> {
         match &mut self.origin {
             Origin::Session(s) => Some(s),
             Origin::Drive(s) => Some(s),
@@ -228,7 +228,7 @@ impl<'a> Source<'a> {
 
     /// The drive session `open_source("disc://…")` opened, so the caller can finish it
     /// (unlock, eject) while no mux has taken its drive. `None` for every other input.
-    pub fn into_session(self) -> Option<DiscSession> {
+    pub(crate) fn into_session(self) -> Option<DiscSession> {
         match self.origin {
             Origin::Drive(s) => Some(*s),
             _ => None,
@@ -237,7 +237,7 @@ impl<'a> Source<'a> {
 
     /// The probe's layout and raw reader, for a caller that keys or copies the image itself
     /// (`iso://`, `dir://`). `None` for every other input.
-    pub fn into_image(self) -> Option<(Disc, Box<dyn SectorSource>)> {
+    pub(crate) fn into_image(self) -> Option<(Disc, Box<dyn SectorSource>)> {
         match self.origin {
             Origin::Image { reader, disc, .. } => Some((disc, reader)),
             _ => None,
@@ -245,7 +245,7 @@ impl<'a> Source<'a> {
     }
 
     /// The raw reader the layout was probed through, for key acquisition before a mux.
-    pub fn reader_mut(&mut self) -> Option<&mut dyn SectorSource> {
+    pub(crate) fn reader_mut(&mut self) -> Option<&mut dyn SectorSource> {
         match &mut self.origin {
             Origin::Session(s) => s.source_mut(),
             Origin::Drive(s) => s.source_mut(),

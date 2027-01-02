@@ -14,7 +14,7 @@ use crate::disc::{
 };
 
 /// BD-TS demuxer: counts what each feed completes instead of handing the packets out.
-pub struct TsDemux(TsDemuxer);
+pub(crate) struct TsDemux(TsDemuxer);
 
 impl TsDemux {
     /// Track `pids`.
@@ -24,7 +24,7 @@ impl TsDemux {
 
     /// Feed `data` (BD-TS, 192-byte packets) at source offset `base`.
     /// Returns `(PES completed, ES bytes completed)`.
-    pub fn feed_at(&mut self, base: u64, data: &[u8]) -> (usize, usize) {
+    pub(crate) fn feed_at(&mut self, base: u64, data: &[u8]) -> (usize, usize) {
         count(self.0.feed_at(base, data))
     }
 
@@ -77,7 +77,7 @@ impl Parser {
 }
 
 /// A valid 48 kHz AC-3 syncframe (`frmsizecod` 0..37) with a correct frame CRC.
-pub fn ac3_frame(frmsizecod: u8) -> Vec<u8> {
+pub(crate) fn ac3_frame(frmsizecod: u8) -> Vec<u8> {
     let size = super::codec::ac3::ac3_frame_size(&[0x0B, 0x77, 0, 0, frmsizecod]);
     let mut frame = vec![0u8; size];
     frame[0] = 0x0B;
@@ -92,13 +92,13 @@ pub fn ac3_frame(frmsizecod: u8) -> Vec<u8> {
 
 /// A TrueHD access unit of `size` bytes (even, >= 8) with no major sync. Its header parity
 /// holds for the two substreams that [`truehd_sync_unit`] declares.
-pub fn truehd_unit(size: usize) -> Vec<u8> {
+pub(crate) fn truehd_unit(size: usize) -> Vec<u8> {
     truehd_header(vec![0u8; size], 4)
 }
 
 /// A TrueHD access unit of `size` bytes (even, >= 36) that opens with a valid 48 kHz major
 /// sync of two substreams.
-pub fn truehd_sync_unit(size: usize) -> Vec<u8> {
+pub(crate) fn truehd_sync_unit(size: usize) -> Vec<u8> {
     let mut au = vec![0u8; size];
     au[4..8].copy_from_slice(&0xF872_6FBAu32.to_be_bytes());
     au[4 + 16] = 2 << 4;
@@ -119,7 +119,7 @@ fn truehd_header(mut au: Vec<u8>, dir: usize) -> Vec<u8> {
 }
 
 /// A 48 kHz, 512-sample DTS core frame of `size` bytes.
-pub fn dts_core(size: usize) -> Vec<u8> {
+pub(crate) fn dts_core(size: usize) -> Vec<u8> {
     let fsize = size - 1;
     let mut f = vec![0u8; size];
     f[0..4].copy_from_slice(&[0x7F, 0xFE, 0x80, 0x01]);
@@ -133,7 +133,7 @@ pub fn dts_core(size: usize) -> Vec<u8> {
 
 /// An MKV muxer over `writer` with an H.264 video track (0) and an AC-3 track (1).
 /// `mvc` gives the video track an mvcC mapping, so a block additional is written.
-pub struct MkvWriter<W: Write + Seek>(MkvMuxer<W>);
+pub(crate) struct MkvWriter<W: Write + Seek>(MkvMuxer<W>);
 
 impl<W: Write + Seek> MkvWriter<W> {
     /// Write the header for the two-track title.

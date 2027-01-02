@@ -100,7 +100,7 @@ struct LpcmState {
 }
 
 /// The `mpg://` sink.
-pub struct MpgSink<W: Write + Send> {
+pub(crate) struct MpgSink<W: Write + Send> {
     title: DiscTitle,
     route: Vec<Option<usize>>,
     outs: Vec<Out>,

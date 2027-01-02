@@ -53,7 +53,7 @@ impl DiscFormat {
 
     /// Region when the disc records none: [`DiscRegion::Free`] for UHD (region-free
     /// by spec), else [`DiscRegion::Unknown`].
-    pub fn default_region(self) -> DiscRegion {
+    pub(crate) fn default_region(self) -> DiscRegion {
         match self {
             DiscFormat::Uhd | DiscFormat::Fmts => DiscRegion::Free,
             DiscFormat::BluRay | DiscFormat::HdDvd | DiscFormat::Dvd | DiscFormat::Unknown => {

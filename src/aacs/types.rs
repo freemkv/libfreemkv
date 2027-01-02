@@ -89,7 +89,7 @@ impl UnitKey {
     }
 
     /// Whether this key decrypts ordinary (non-forensic) content (index 0).
-    pub const fn is_default_index(&self) -> bool {
+    pub(crate) const fn is_default_index(&self) -> bool {
         self.index_number == 0
     }
 }

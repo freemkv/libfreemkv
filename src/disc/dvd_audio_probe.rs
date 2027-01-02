@@ -23,7 +23,7 @@ const PROBE_SECTORS: u16 = 1024;
 /// unrepresentative logo/warning bed. Pure — takes the already-read bytes, never touches the
 /// disc. Returns a map `sub_id -> max channels`; absent for sub-streams that never appear or
 /// carry no decodable BSI bits.
-pub fn probe_ac3_substream_channels(ps_bytes: &[u8]) -> BTreeMap<u8, u8> {
+pub(crate) fn probe_ac3_substream_channels(ps_bytes: &[u8]) -> BTreeMap<u8, u8> {
     let mut found: BTreeMap<u8, u8> = BTreeMap::new();
     let mut demux = PsDemuxer::new();
     let mut packets = demux.feed(ps_bytes);
@@ -80,7 +80,7 @@ fn max_substream_channels(data: &[u8]) -> Option<u8> {
 ///
 /// `reader` MUST yield PLAINTEXT VOB bytes (a `DecryptingSectorSource` on a CSS disc);
 /// scrambled sectors yield no AC-3 syncs and log `probed=0`.
-pub fn probe_and_remap<S: SectorSource + ?Sized>(
+pub(crate) fn probe_and_remap<S: SectorSource + ?Sized>(
     reader: &mut S,
     title: &mut crate::disc::DiscTitle,
 ) {

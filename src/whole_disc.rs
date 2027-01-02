@@ -22,14 +22,12 @@ const SCRATCH_KEEP_BYTES: usize =
 const PROBES: u64 = 32;
 
 /// The decrypting reader a whole-disc copy reads through.
-pub type PreparedReader<S> = UnitAligned<DecryptingSectorSource<S>>;
+pub(crate) type PreparedReader<S> = UnitAligned<DecryptingSectorSource<S>>;
 /// Compatibility name for the prepared reader used by image copies.
 pub type WholeDiscReader<S> = PreparedReader<S>;
 
 mod image_names;
-pub use image_names::{
-    DecryptedNames, ImageNames, Masked, NamesKept, check_image_names, plan_image_names,
-};
+pub use image_names::{DecryptedNames, ImageNames, Masked, NamesKept, check_image_names, plan_image_names};
 
 // A decrypted copy renames its root `AACS` folder to `SCAA` (same length, so no sector or
 // layout moves); every AACS file inside stays byte for byte as the disc has it. With no

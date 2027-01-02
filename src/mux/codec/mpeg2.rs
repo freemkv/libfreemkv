@@ -55,7 +55,7 @@ pub(crate) const FRAME_RATES: [(u32, u32); 9] = [
 ];
 
 /// MPEG-2 Video elementary stream parser / access-unit reassembler.
-pub struct Mpeg2Parser {
+pub(crate) struct Mpeg2Parser {
     /// Raw bytes of the last seen sequence header (+ sequence extension if
     /// present), captured for MKV codecPrivate.
     seq_header: Option<Vec<u8>>,

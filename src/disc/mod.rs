@@ -16,7 +16,7 @@ use aacs_present::aacs_present;
 mod accessors;
 mod batch;
 pub(crate) use batch::DEFAULT_BATCH_SECTORS_OPTICAL;
-pub use batch::detect_max_batch_sectors;
+pub use batch::{detect_max_batch_sectors};
 #[cfg(test)]
 use batch::{MAX_BATCH_SECTORS, sysfs_batch_probe_supported};
 mod bluray;
@@ -33,7 +33,9 @@ mod hddvd;
 pub(crate) use hddvd::playlist_name as hddvd_playlist_name;
 mod identify;
 mod layer_map;
-pub use layer_map::{LayerMap, TrackPath, imgburn_dvd_descriptor, parse_bd_di, parse_dvd_pfi};
+pub use layer_map::{LayerMap, TrackPath, imgburn_dvd_descriptor};
+#[allow(unused_imports)]
+pub(crate) use layer_map::{parse_bd_di, parse_dvd_pfi};
 mod locate;
 #[cfg(test)]
 use locate::{byte_offset_in_title, range_chapter};
@@ -49,10 +51,11 @@ use prefetch::scan_parses;
 pub(crate) use prefetch::scan_prefetch_bytes;
 pub mod profile;
 mod protection;
-pub use protection::ProtectionLabel;
+pub use protection::{ProtectionLabel};
 mod ranking;
 use ranking::NAV_CANDIDATE_MIN_DURATION_FRAC;
-pub use ranking::TitleRank;
+#[allow(unused_imports)]
+pub(crate) use ranking::{TitleRank};
 #[cfg(test)]
 use ranking::is_complete_feature_presentation;
 mod read_ahead;
@@ -71,14 +74,14 @@ use stream_scan::{
 };
 use stream_scan::{FeRereads, bus_map};
 mod streams;
-pub use streams::{
-    AudioChannels, AudioStream, Codec, CodecKind, ColorSpace, FrameRate, HdrFormat,
-    MP2_EXTENSION_LABEL, MVC_DEPENDENT_LABEL, MeasuredCicp, Resolution, SampleRate, Stream,
-    SubtitleStream, VideoStream,
-};
+pub use streams::{AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, MP2_EXTENSION_LABEL, MVC_DEPENDENT_LABEL, Resolution, SampleRate, Stream, SubtitleStream, VideoStream};
+#[allow(unused_imports)]
+pub(crate) use streams::{CodecKind, MeasuredCicp};
 mod text_ids;
 pub(crate) use text_ids::xml_text;
-pub use text_ids::{ClipId, Lang};
+pub use text_ids::{Lang};
+#[allow(unused_imports)]
+pub(crate) use text_ids::{ClipId};
 mod title;
 #[cfg(test)]
 use title::chapter_name;
@@ -100,7 +103,9 @@ use crate::udf;
 // these to display text in their own locale.
 pub use crate::labels::{LabelPurpose, LabelQualifier};
 pub use extract::{ExtractOptions, ExtractResult, FileResult};
-pub use profile::{AudioTrack, DiscProfile, SubtitleTrack, TitleProfile, VideoTrack};
+pub use profile::{AudioTrack, DiscProfile, SubtitleTrack, VideoTrack};
+#[allow(unused_imports)]
+pub(crate) use profile::{TitleProfile};
 
 // ─── Public types ───────────────────────────────────────────────────────────
 
@@ -176,7 +181,7 @@ pub enum ContentFormat {
 
 impl ContentFormat {
     /// Whether the sectors hold an MPEG-2 program stream (DVD or not).
-    pub fn is_program_stream(self) -> bool {
+    pub(crate) fn is_program_stream(self) -> bool {
         matches!(self, Self::MpegPs | Self::DvdPs)
     }
 
@@ -290,7 +295,7 @@ pub struct AacsState {
 
 impl AacsState {
     /// The raw `Unit_Key_RO.inf` bytes (empty when not captured).
-    pub fn uk_ro_bytes(&self) -> &[u8] {
+    pub(crate) fn uk_ro_bytes(&self) -> &[u8] {
         &self.uk_ro
     }
 
@@ -373,7 +378,7 @@ pub struct ScanOptions {
 
 /// Quick disc identification — name, format, capacity. No title/stream parsing.
 #[derive(Debug)]
-pub struct DiscId {
+pub(crate) struct DiscId {
     /// UDF Volume Identifier (always present, e.g. "SAMPLE_FILM")
     pub volume_id: String,
     /// Disc title from META/DL/bdmt_eng.xml (e.g. "Sample Film")

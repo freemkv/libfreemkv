@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const DEMUX_CHANNEL_DEPTH: usize = 2;
 
 /// One demuxed batch flowing from the read thread to the consumer.
-pub enum DemuxBatch {
+pub(crate) enum DemuxBatch {
     /// Demuxed transport-stream packets; may be empty (sent so a consumer that is gone is
     /// noticed).
     Ts(Vec<super::ts::PesPacket>),

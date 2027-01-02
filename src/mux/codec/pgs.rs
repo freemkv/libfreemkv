@@ -44,7 +44,7 @@ const PCS_FORCED_ON_FLAG: u8 = 0x40;
 /// begins with the display PCS (segment type 0x16), so the flag is read
 /// directly from it. Returns `None` when the block is not a display PCS with
 /// a composition object (clear PCS, non-PCS segment, or truncated header).
-pub fn display_set_is_forced(frame_data: &[u8]) -> Option<bool> {
+pub(crate) fn display_set_is_forced(frame_data: &[u8]) -> Option<bool> {
     if frame_data.first() != Some(&SEGMENT_PCS) {
         return None;
     }
@@ -64,7 +64,7 @@ pub fn display_set_is_forced(frame_data: &[u8]) -> Option<bool> {
 /// track's frames during a rip) and the `info`-time forced probe (feeding the
 /// demuxed display sets), so both reach the identical verdict.
 #[derive(Debug, Clone, Default)]
-pub struct ForcedTracker {
+pub(crate) struct ForcedTracker {
     facts: ForcedFacts,
     /// A display set without the flag was seen.
     unforced: bool,
@@ -78,7 +78,7 @@ pub struct ForcedTracker {
 /// vendor label (the scan-time probe, which accumulates per-extent evidence,
 /// and the muxer, which holds a live tracker per track) feed the SAME rule.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct ForcedFacts {
+pub(crate) struct ForcedFacts {
     /// Display sets observed on this track.
     pub displays: u32,
     /// How many of them carried `forced_on_flag`.
@@ -92,7 +92,7 @@ pub struct ForcedFacts {
 /// track is SMALL (measured shape: tens of display sets for a whole feature), so
 /// a couple of unflagged sets is exactly what one looks like on a disc whose
 /// authoring never sets the flag.
-pub const DEMOTE_MIN_DISPLAY_SETS: u32 = 8;
+pub(crate) const DEMOTE_MIN_DISPLAY_SETS: u32 = 8;
 
 /// ...and it must carry at least this fraction (1/N) of the display sets of the
 /// BUSIEST subtitle track on the disc.
@@ -103,7 +103,7 @@ pub const DEMOTE_MIN_DISPLAY_SETS: u32 = 8;
 /// magnitude apart. A track sitting within a quarter of the busiest track's
 /// count is a full track, whatever its label says; a track at one percent of it
 /// is the forced-narrative track its label claims and must keep that label.
-pub const DEMOTE_MIN_DISPLAY_SHARE_DIVISOR: u32 = 4;
+pub(crate) const DEMOTE_MIN_DISPLAY_SHARE_DIVISOR: u32 = 4;
 
 /// Whether content evidence is strong enough to CONTRADICT a vendor label that says a track is
 /// forced — i.e. to demote 1 → 0. Promotion needs no such gate; demotion requires, in order:
@@ -111,7 +111,7 @@ pub const DEMOTE_MIN_DISPLAY_SHARE_DIVISOR: u32 = 4;
 /// and the track's SHAPE ([`DEMOTE_MIN_DISPLAY_SETS`], [`DEMOTE_MIN_DISPLAY_SHARE_DIVISOR`])
 /// matching a full dialogue track rather than a forced-narrative one. `busiest_displays` is the
 /// largest `displays` over every subtitle track judged together.
-pub fn demotable(facts: ForcedFacts, disc_uses_forced_flag: bool, busiest_displays: u32) -> bool {
+pub(crate) fn demotable(facts: ForcedFacts, disc_uses_forced_flag: bool, busiest_displays: u32) -> bool {
     if facts.displays == 0 {
         return false;
     }
@@ -154,7 +154,7 @@ impl ForcedTracker {
     /// Whether the track has already shown a NON-forced subtitle — i.e. its
     /// verdict is settled at "not forced" and further observation can be skipped
     /// (the early-exit the probe uses to avoid reading the whole clip).
-    pub fn settled_not_forced(&self) -> bool {
+    pub(crate) fn settled_not_forced(&self) -> bool {
         self.unforced
     }
 
@@ -167,7 +167,7 @@ impl ForcedTracker {
     }
 
     /// Final verdict: forced iff it displayed subtitles and every one was forced.
-    pub fn is_forced(&self) -> bool {
+    pub(crate) fn is_forced(&self) -> bool {
         self.observed() && !self.unforced
     }
 }
@@ -175,7 +175,7 @@ impl ForcedTracker {
 /// Stateful parser that preserves PGS display and clear sets. A visible set it saw complete
 /// carries no duration: nothing has ended it yet. Only one whose own END never came gets one.
 /// Implements [`CodecParser`].
-pub struct PgsParser {
+pub(crate) struct PgsParser {
     /// The display set being accumulated, with the facts of the PES that
     /// STARTED it. A set spans PES packets — it opens on a PCS and closes on its
     /// END (or the next PCS, if its END is lost) — so its timestamp and source are

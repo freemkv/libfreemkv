@@ -29,7 +29,7 @@ const BATCH_SECTORS: u32 = crate::sector::read_stage::READ_BATCH_SECTORS;
 /// # Errors
 /// [`Error::EmptyImage`], [`Error::ShortImageRead`] (never zero-filled), [`Error::Halted`],
 /// [`Error::IoError`], or whatever `read_sectors` or the flush returns.
-pub fn write_image(
+pub(crate) fn write_image(
     reader: &mut dyn SectorSource,
     dest: &Path,
     total_sectors: u32,

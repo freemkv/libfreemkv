@@ -42,7 +42,7 @@ pub enum SkipReason {
 
 /// The pre-mux plan for muxing `title` to one destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FitReport {
+pub(crate) struct FitReport {
     /// `title.streams` indices the destination will carry.
     pub included: Vec<usize>,
     /// Excluded `(stream index, reason)`, in stream order.

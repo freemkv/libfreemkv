@@ -27,7 +27,7 @@ const CC_CYCLE: usize = 16;
 
 /// A reassembled PES packet with timestamp info.
 #[derive(Debug, Clone)]
-pub struct PesPacket {
+pub(crate) struct PesPacket {
     /// MPEG-TS PID this packet belongs to.
     pub pid: u16,
     /// Presentation timestamp in 90kHz ticks (if present).
@@ -390,7 +390,7 @@ impl LastPayload {
 }
 
 /// BD Transport Stream demuxer.
-pub struct TsDemuxer {
+pub(crate) struct TsDemuxer {
     assemblers: Vec<PesAssembler>,
     pid_index: Vec<i32>, // PID → index into assemblers, -1 = not tracked
     remainder: Vec<u8>,  // leftover bytes from previous feed() call
@@ -481,7 +481,7 @@ impl TsDemuxer {
     /// `data[0]` first, so every PES this batch completes is stamped with a
     /// [`crate::pes::SourcePos`]. The single provenance-stamping entry point;
     /// the highway calls this with each batch's known source offset.
-    pub fn feed_at(&mut self, base_offset: u64, data: &[u8]) -> Vec<PesPacket> {
+    pub(crate) fn feed_at(&mut self, base_offset: u64, data: &[u8]) -> Vec<PesPacket> {
         self.feed_base = base_offset;
         self.has_base = true;
         self.feed_inner(data)
@@ -1173,7 +1173,7 @@ fn psi_section_ok(section: &[u8]) -> bool {
 
 /// Scan BD-TS data for streams by parsing PAT and PMT tables.
 /// Returns None if no valid program is found.
-pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
+pub(crate) fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
     use super::tsmux::{STREAM_TYPE_AAC_ADTS, STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG2_AUDIO};
     use crate::consts::coding_type as c;
     use crate::disc::*;

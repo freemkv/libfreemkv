@@ -84,32 +84,48 @@ pub mod __bench;
 // The provenance types ARE public: `output()` takes a `SourceInfo` so an `fvi://`
 // destination records the INPUT it was built from (§6.2), not the file written.
 pub use driver::{MuxOptions, MuxOutcome, mux_url, mux_with_keys};
-pub use fit::{FitReport, SkipReason, fit_report};
-pub use m2ts::M2tsStream;
-pub use mkvstream::{
-    MkvProbe, MkvProbeTrack, MkvStream, MkvTrackKind, parse_freemkv_version, probe_mkv,
-    probe_mkv_with_cues,
-};
-pub use source::{ScannedTitle, Source, open_source};
-pub use videomap::{Medium, SourceInfo};
+pub use fit::{SkipReason, fit_report};
+#[allow(unused_imports)]
+pub(crate) use fit::{FitReport};
+#[allow(unused_imports)]
+pub(crate) use m2ts::{M2tsStream};
+pub use mkvstream::{MkvProbe, MkvProbeTrack, MkvTrackKind, parse_freemkv_version, probe_mkv, probe_mkv_with_cues};
+#[allow(unused_imports)]
+pub(crate) use mkvstream::{MkvStream};
+pub use source::{ScannedTitle, Source};
+#[allow(unused_imports)]
+pub(crate) use source::{open_source};
+pub use videomap::{Medium};
+#[allow(unused_imports)]
+pub(crate) use videomap::{SourceInfo};
 /// Why a stream was excluded from an `mp4://` mux: the container-neutral [`SkipReason`].
 #[deprecated(note = "use SkipReason")]
-pub type Mp4SkipReason = fit::SkipReason;
+pub(crate) type Mp4SkipReason = fit::SkipReason;
 /// The plan for an `mp4://` mux: the container-neutral [`FitReport`]. A pre-mux plan is a
 /// prediction; [`Mp4Sink::final_report`] says what the file holds after `finish()`.
 #[deprecated(note = "use FitReport")]
-pub type Mp4FitReport = fit::FitReport;
+pub(crate) type Mp4FitReport = fit::FitReport;
 // `Mp4Sink` is public so a caller driving the sink can ask `final_report()` what
 // the finished file contains — the pre-mux `mp4_fit_report` is only a prediction,
 // and two of its inclusions can still be dropped at `finish()`.
-pub use mp4::{Mp4Sink, fit_report as mp4_fit_report};
-pub use mpg::MpgSink;
-pub use network::{NetworkStream, is_blocked_ip};
-pub use null::NullStream;
-pub use pipelined_stream::PipelinedPesStream;
+pub(crate) use mp4::fit_report as mp4_fit_report;
+#[allow(unused_imports)]
+pub(crate) use mp4::Mp4Sink;
+#[allow(unused_imports)]
+pub(crate) use mpg::{MpgSink};
+pub use network::{is_blocked_ip};
+#[allow(unused_imports)]
+pub(crate) use network::{NetworkStream};
+#[allow(unused_imports)]
+pub(crate) use null::{NullStream};
+#[allow(unused_imports)]
+pub(crate) use pipelined_stream::{PipelinedPesStream};
 pub use resolve::{InputOptions, SinkCaps, StreamUrl, disc_root_of, input, output, parse_url};
-pub use scheme::{SchemeInfo, SinkKind, SourceKind, UrlTarget};
-pub use stdio::StdioStream;
+pub use scheme::{SchemeInfo, SourceKind, UrlTarget};
+#[allow(unused_imports)]
+pub(crate) use scheme::{SinkKind};
+#[allow(unused_imports)]
+pub(crate) use stdio::{StdioStream};
 
 use std::io::{Seek, Write};
 
@@ -121,7 +137,7 @@ use std::io::{Seek, Write};
 /// alias so callers don't have to repeat `Write + Seek` everywhere; the
 /// blanket impl below opts every `T: Write + Seek` in automatically
 /// (`File`, `BufWriter<File>`, `Cursor<Vec<u8>>`).
-pub trait WriteSeek: Write + Seek {}
+pub(crate) trait WriteSeek: Write + Seek {}
 impl<T: Write + Seek> WriteSeek for T {}
 
 #[cfg(test)]

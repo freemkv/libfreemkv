@@ -27,7 +27,7 @@ const PROBE_THRESHOLD_SECTORS: u32 = (100 * 1024 * 1024 / SECTOR_BYTES) as u32;
 
 /// How the Read stage reads a source (the transport's policy, X-1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReadPolicy {
+pub(crate) enum ReadPolicy {
     /// An image or file: `batch`-sector reads in whole decrypt units (an extent tail shorter
     /// than one unit is one read); any read error ends the run.
     Image { batch: u16 },
@@ -55,7 +55,7 @@ impl ReadPolicy {
 /// Read loss the stage counted (skip events and zero-filled bytes), shared with the PES
 /// stream that reports it as `errors()` / `lost_bytes()`.
 #[derive(Debug, Default)]
-pub struct ReadLoss {
+pub(crate) struct ReadLoss {
     skips: AtomicU64,
     bytes: AtomicU64,
 }
@@ -184,7 +184,7 @@ struct Narrow {
 
 /// One title's extent walk under a [`ReadPolicy`]: each [`next`](Self::next) fills a buffer
 /// with the next chunk (today's read batch for the source kind).
-pub struct ExtentWalk {
+pub(crate) struct ExtentWalk {
     extents: Vec<Extent>,
     idx: usize,
     offset: u32,

@@ -290,7 +290,7 @@ impl UdfFs {
     /// Public wrapper over `read_inline_data` so the
     /// per-file tree extractor can honor inline nav files without re-walking a
     /// path. The caller trims to the entry's declared `size`.
-    pub fn inline_data_at(
+    pub(crate) fn inline_data_at(
         &self,
         reader: &mut dyn SectorSource,
         meta_lba: u32,

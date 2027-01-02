@@ -43,7 +43,7 @@ use crate::consts::BD_SOURCE_PACKET_BYTES;
 
 /// Metadata embedded in an m2ts file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct M2tsMeta {
+pub(crate) struct M2tsMeta {
     /// JSON layout version, always 1. Whether frames carry the DiscardPadding extension is the
     /// header's version byte, read into [`frame_padding`](Self::frame_padding).
     pub v: u8,
@@ -73,7 +73,7 @@ pub struct M2tsMeta {
 
 /// Decoder timing for one stream index, carried in the FMKV header.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct MetaTiming {
+pub(crate) struct MetaTiming {
     pub track: usize,
     #[serde(default)]
     pub codec_delay_ns: u64,
@@ -83,7 +83,7 @@ pub struct MetaTiming {
 
 /// One chapter mark carried in the FMKV header.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetaChapter {
+pub(crate) struct MetaChapter {
     pub time_secs: f64,
     #[serde(default)]
     pub name: String,
@@ -92,7 +92,7 @@ pub struct MetaChapter {
 /// A single stream descriptor in the metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
-pub enum MetaStream {
+pub(crate) enum MetaStream {
     #[serde(rename = "video")]
     Video {
         pid: u16,
@@ -164,7 +164,7 @@ pub enum MetaStream {
 
 impl M2tsMeta {
     /// Build metadata from a DiscTitle. Codec privates come from title.codec_privates.
-    pub fn from_title(title: &DiscTitle) -> Self {
+    pub(crate) fn from_title(title: &DiscTitle) -> Self {
         use base64::Engine;
         // Per-stream codec init data, base64-encoded. Preserved for ALL stream
         // kinds (video/audio/subtitle) so an FMKV-header-driven remux matches a
@@ -248,7 +248,7 @@ impl M2tsMeta {
 
     /// Attach per-track decoder timing; any non-default timing switches the
     /// stream to header v2 so DiscardPadding travels with each frame.
-    pub fn with_timings(mut self, timings: &[crate::pes::TrackTiming]) -> Self {
+    pub(crate) fn with_timings(mut self, timings: &[crate::pes::TrackTiming]) -> Self {
         self.timings = timings
             .iter()
             .enumerate()
@@ -527,7 +527,7 @@ fn drop_text(meta: &mut M2tsMeta) -> bool {
 }
 
 /// Write the metadata header to a writer. Padded to 192-byte boundary.
-pub fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
+pub(crate) fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
     // Serializing our own struct effectively cannot fail, but map the
     // error to a numeric crate variant rather than embedding serde's
     // English string into an io::Error (no-English rule).
@@ -601,7 +601,7 @@ pub fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
 /// Try to read an FMKV metadata header.
 /// Returns None if magic bytes don't match. Consumes header bytes on success.
 /// Caller handles seek-back on failure if needed (e.g. for fallback PMT scan).
-pub fn read_header(r: &mut impl Read) -> io::Result<Option<M2tsMeta>> {
+pub(crate) fn read_header(r: &mut impl Read) -> io::Result<Option<M2tsMeta>> {
     // Read the first byte alone so a zero-byte stream (legitimate headerless
     // file) stays Ok(None), while a stream that truncates mid-magic surfaces as
     // an error rather than being masked as "no header".

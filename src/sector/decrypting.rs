@@ -431,7 +431,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     /// AACS units outside pass through untouched, never TS-sync checked. A CSS pack is
     /// descrambled by its own scramble flag, inside the ranges or not. Every reader built by
     /// `KeyRing::decrypting` sets this; a bare decorator reads everything.
-    pub fn with_content_ranges(mut self, ranges: Arc<[(u32, u32)]>) -> Self {
+    pub(crate) fn with_content_ranges(mut self, ranges: Arc<[(u32, u32)]>) -> Self {
         self.content_ranges = Some(ranges);
         self
     }
@@ -470,7 +470,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     }
 
     /// Mutable borrow of the inner source.
-    pub fn inner_mut(&mut self) -> &mut S {
+    pub(crate) fn inner_mut(&mut self) -> &mut S {
         &mut self.inner
     }
 

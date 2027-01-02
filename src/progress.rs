@@ -139,7 +139,7 @@ impl PassProgress {
 /// most once per interval (default 5s), so a stalled loop is visible in the log
 /// as the absence of a beat.
 #[derive(Debug)]
-pub struct Heartbeat {
+pub(crate) struct Heartbeat {
     phase: &'static str,
     interval: std::time::Duration,
     start: std::time::Instant,
@@ -148,7 +148,7 @@ pub struct Heartbeat {
 
 impl Heartbeat {
     /// Default heartbeat interval.
-    pub const DEFAULT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+    pub(crate) const DEFAULT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
     /// Construct a heartbeat for `phase` with the default 5s interval.
     pub fn new(phase: &'static str) -> Self {
@@ -156,7 +156,7 @@ impl Heartbeat {
     }
 
     /// Construct a heartbeat with an explicit interval (used by tests).
-    pub fn with_interval(phase: &'static str, interval: std::time::Duration) -> Self {
+    pub(crate) fn with_interval(phase: &'static str, interval: std::time::Duration) -> Self {
         let now = std::time::Instant::now();
         Self {
             phase,

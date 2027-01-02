@@ -17,7 +17,7 @@ const LIBAACS_MMC_URL: &str =
 // SS-1, SS-2, SS-4: the Seagate manual reproduces the SPC text but is not SPC
 // itself, so these are Corroboration (J-5.5-6: the reviewer re-kinds per row).
 
-pub const SS_1_SENSE_PROGRESS: SpecQuote = SpecQuote {
+pub(crate) const SS_1_SENSE_PROGRESS: SpecQuote = SpecQuote {
     id: "SS-1",
     kind: QuoteKind::Corroboration,
     source: SEAGATE,
@@ -33,7 +33,7 @@ pub const SS_1_SENSE_PROGRESS: SpecQuote = SpecQuote {
            information as defined in this manual.",
 };
 
-pub const SS_2_DESCRIPTOR_SENSE: SpecQuote = SpecQuote {
+pub(crate) const SS_2_DESCRIPTOR_SENSE: SpecQuote = SpecQuote {
     id: "SS-2",
     kind: QuoteKind::Corroboration,
     source: SEAGATE,
@@ -47,7 +47,7 @@ pub const SS_2_DESCRIPTOR_SENSE: SpecQuote = SpecQuote {
            condition.",
 };
 
-pub const SS_3_READINESS_ERRORS: SpecQuote = SpecQuote {
+pub(crate) const SS_3_READINESS_ERRORS: SpecQuote = SpecQuote {
     id: "SS-3",
     kind: QuoteKind::Normative,
     source: MMC6,
@@ -61,7 +61,7 @@ pub const SS_3_READINESS_ERRORS: SpecQuote = SpecQuote {
            REQUIRED … 2 30 00 INCOMPATIBLE MEDIUM INSTALLED … 2 3A 00 MEDIUM NOT PRESENT",
 };
 
-pub const SS_4_TEST_UNIT_READY: SpecQuote = SpecQuote {
+pub(crate) const SS_4_TEST_UNIT_READY: SpecQuote = SpecQuote {
     id: "SS-4",
     kind: QuoteKind::Corroboration,
     source: SEAGATE,
@@ -75,7 +75,7 @@ pub const SS_4_TEST_UNIT_READY: SpecQuote = SpecQuote {
            status, with the sense key set to NOT READY.",
 };
 
-pub const SS_5_PREVENT_ALLOW: SpecQuote = SpecQuote {
+pub(crate) const SS_5_PREVENT_ALLOW: SpecQuote = SpecQuote {
     id: "SS-5",
     kind: QuoteKind::Normative,
     source: MMC6,
@@ -87,7 +87,7 @@ pub const SS_5_PREVENT_ALLOW: SpecQuote = SpecQuote {
            State shall be set (Locked)",
 };
 
-pub const SS_6_START_STOP_LOEJ: SpecQuote = SpecQuote {
+pub(crate) const SS_6_START_STOP_LOEJ: SpecQuote = SpecQuote {
     id: "SS-6",
     kind: QuoteKind::Normative,
     source: MMC6,
@@ -99,7 +99,7 @@ pub const SS_6_START_STOP_LOEJ: SpecQuote = SpecQuote {
            the disc if permitted.",
 };
 
-pub const SS_7_AGID_INVALIDATE: SpecQuote = SpecQuote {
+pub(crate) const SS_7_AGID_INVALIDATE: SpecQuote = SpecQuote {
     id: "SS-7",
     kind: QuoteKind::Evidence,
     source: LIBAACS_MMC,
@@ -114,7 +114,7 @@ pub const SS_7_AGID_INVALIDATE: SpecQuote = SpecQuote {
 
 const FLOCK_URL: &str = "https://man7.org/linux/man-pages/man2/flock.2.html";
 
-pub const SS_8_FLOCK_NFS: SpecQuote = SpecQuote {
+pub(crate) const SS_8_FLOCK_NFS: SpecQuote = SpecQuote {
     id: "SS-8",
     kind: QuoteKind::Normative,
     source: "Linux man-pages, flock(2)",
@@ -133,7 +133,7 @@ pub const SS_8_FLOCK_NFS: SpecQuote = SpecQuote {
            exclusive lock, the file must be opened for writing.",
 };
 
-pub const SS_9_FILE_IDENTITY: SpecQuote = SpecQuote {
+pub(crate) const SS_9_FILE_IDENTITY: SpecQuote = SpecQuote {
     id: "SS-9",
     kind: QuoteKind::Normative,
     source: "The Open Group Base Specifications Issue 8 (IEEE Std 1003.1-2024), XBD",
@@ -144,7 +144,7 @@ pub const SS_9_FILE_IDENTITY: SpecQuote = SpecQuote {
            any given time in a system, distinct files shall have distinct file identities",
 };
 
-pub const SS_10_WINDOWS_LOCK_AND_ID: SpecQuote = SpecQuote {
+pub(crate) const SS_10_WINDOWS_LOCK_AND_ID: SpecQuote = SpecQuote {
     id: "SS-10",
     kind: QuoteKind::Normative,
     source: "Microsoft Learn, Win32 API (fileapi.h): LockFileEx, CreateFileW, \
@@ -167,7 +167,7 @@ const ORDERING_URL: &str = "https://doc.rust-lang.org/std/sync/atomic/enum.Order
 const POSIX: &str = "The Open Group Base Specifications Issue 8 (IEEE Std 1003.1-2024), XSH";
 const FSYNC_URL: &str = "https://pubs.opengroup.org/onlinepubs/9799919799/functions/fsync.html";
 
-pub const SS_12_FSYNC_FDATASYNC: SpecQuote = SpecQuote {
+pub(crate) const SS_12_FSYNC_FDATASYNC: SpecQuote = SpecQuote {
     id: "SS-12",
     kind: QuoteKind::Normative,
     source: POSIX,
@@ -182,7 +182,7 @@ pub const SS_12_FSYNC_FDATASYNC: SpecQuote = SpecQuote {
            by file descriptor fildes to the synchronized I/O completion state.",
 };
 
-pub const SS_13_SYNC_FILE_RANGE: SpecQuote = SpecQuote {
+pub(crate) const SS_13_SYNC_FILE_RANGE: SpecQuote = SpecQuote {
     id: "SS-13",
     kind: QuoteKind::Normative,
     source: "Linux man-pages, sync_file_range(2)",
@@ -197,7 +197,7 @@ pub const SS_13_SYNC_FILE_RANGE: SpecQuote = SpecQuote {
            when sync_file_range() was called are committed to disk.",
 };
 
-pub const SS_14_F_FULLFSYNC: SpecQuote = SpecQuote {
+pub(crate) const SS_14_F_FULLFSYNC: SpecQuote = SpecQuote {
     id: "SS-14",
     kind: QuoteKind::Normative,
     source: "Apple xnu, fcntl(2) manual page (bsd/man/man2/fcntl.2)",
@@ -209,7 +209,7 @@ pub const SS_14_F_FULLFSYNC: SpecQuote = SpecQuote {
            HFS, MS-DOS (FAT), Universal Disk Format (UDF) and APFS file systems.",
 };
 
-pub const SS_15_FLUSH_FILE_BUFFERS: SpecQuote = SpecQuote {
+pub(crate) const SS_15_FLUSH_FILE_BUFFERS: SpecQuote = SpecQuote {
     id: "SS-15",
     kind: QuoteKind::Normative,
     source: "Microsoft Learn, Win32 API: FlushFileBuffers function (fileapi.h)",
@@ -220,7 +220,7 @@ pub const SS_15_FLUSH_FILE_BUFFERS: SpecQuote = SpecQuote {
            file to the device or pipe.",
 };
 
-pub const SS_23_RELEASE_ACQUIRE: SpecQuote = SpecQuote {
+pub(crate) const SS_23_RELEASE_ACQUIRE: SpecQuote = SpecQuote {
     id: "SS-23",
     kind: QuoteKind::Normative,
     source: RUST_STD,

@@ -35,7 +35,7 @@ fn cap_text(mut s: String) -> String {
 /// `"eng"`, `"fra"`, `"jpn"`) — the same key segment used in the
 /// `bdmt_<lang>.xml` filename.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
-pub struct DiscMetadata {
+pub(crate) struct DiscMetadata {
     /// Localized titles, keyed by 3-char ISO 639-2 lang code
     /// (e.g. "eng" → "Aurora Drift")
     pub titles: BTreeMap<String, String>,

@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// One row in the audit: a stream PID that's known to one source or
 /// both, with the fields each source reported.
 #[derive(Debug, Clone)]
-pub struct ClpiVsMplsRow {
+pub(crate) struct ClpiVsMplsRow {
     /// Clip id (e.g. "00001") the PID belongs to.
     pub clip: String,
     pub pid: u16,
@@ -70,7 +70,7 @@ impl ClpiVsMplsRow {
 
 /// Classification of one (PID) row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClpiVsMplsClass {
+pub(crate) enum ClpiVsMplsClass {
     /// PID seen in CLPI ProgramInfo but no MPLS STN table references
     /// it. Orphan on disc.
     ClpiOnly,
@@ -87,7 +87,7 @@ pub enum ClpiVsMplsClass {
 
 /// Full audit report.
 #[derive(Debug, Clone, Default)]
-pub struct ClpiVsMplsAudit {
+pub(crate) struct ClpiVsMplsAudit {
     pub rows: Vec<ClpiVsMplsRow>,
 }
 

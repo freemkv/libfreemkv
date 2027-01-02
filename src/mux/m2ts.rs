@@ -128,7 +128,7 @@ fn free_pid(s: &DiscStream, used: &[bool]) -> Option<u16> {
 
 /// BD transport stream write sink with embedded FMKV metadata
 /// header.
-pub struct M2tsStream {
+pub(crate) struct M2tsStream {
     disc_title: DiscTitle,
     muxer: super::tsmux::TsMuxer<Box<dyn Write + Send>>,
     /// Per input track: output track index (None = dropped at create) and its re-framing.

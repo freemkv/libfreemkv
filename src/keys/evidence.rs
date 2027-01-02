@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 /// The identity a ring is bound to: [`KeyRing::is_for`](super::KeyRing::is_for) compares
 /// it. No key bytes; the Volume ID only as its fingerprint.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MediaId {
+pub(crate) struct MediaId {
     /// SHA-1 of the title-key file (`Unit_Key_RO.inf` / VTKF), hex; empty when the medium
     /// has no AACS identity.
     pub disc_hash: String,
@@ -55,7 +55,7 @@ impl Disc {
 /// whole loose file. Spans are sectors `(start, count, unit anchor)`, sorted pieces by
 /// first sector.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Piece {
+pub(crate) struct Piece {
     pub spans: Vec<UnitSpan>,
     /// The titles (indices, ascending) that play it: only pieces sharing one lend samples (SG23).
     pub titles: Vec<usize>,
@@ -137,7 +137,7 @@ pub(crate) struct MainTitle {
 /// the medium's identity and AACS structures, the pieces in scope, the main feature, the
 /// container and the forensic layout. Holds key material (the title-key file, MKB, VID), so
 /// its `Debug` redacts them.
-pub struct KeyEvidence {
+pub(crate) struct KeyEvidence {
     pub(crate) scope: KeyScope,
     pub(crate) media: MediaId,
     pub(crate) aacs: Option<AacsEvidence>,
@@ -198,7 +198,7 @@ impl KeyEvidence {
     /// disc, whose forensic layout it holds; another title scope falls back to its title
     /// extents. A Stop, or a drive that no longer answers, ends it in every scope. A clear
     /// disc, a DVD, or `KeyScope::None`, reads nothing.
-    pub fn from_disc(
+    pub(crate) fn from_disc(
         disc: &Disc,
         reader: &mut dyn SectorSource,
         scope: KeyScope,
@@ -599,7 +599,7 @@ impl TitleRangeIndex {
 /// The one source key acquisition reads ciphertext from (design KA6): the raw (never decrypted)
 /// source the evidence describes. Stream files are probed one aligned unit at a time; the main
 /// title's samples and the HD DVD proof windows are longer runs. Random access is required.
-pub struct Sampler<'a> {
+pub(crate) struct Sampler<'a> {
     reader: &'a mut dyn SectorSource,
     stats: ReadStats,
 }

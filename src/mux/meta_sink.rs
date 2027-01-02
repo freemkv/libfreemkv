@@ -80,7 +80,7 @@ pub(crate) fn chapters_content(chapters: &[Chapter], ext: Option<&str>) -> Strin
 
 /// The `chapters://` and `json://` sink: writes the title's chapter markers or its structured
 /// metadata at construction; the PES stream is ignored.
-pub struct MetaSink {
+pub(crate) struct MetaSink {
     title: DiscTitle,
     file: TextFile,
 }

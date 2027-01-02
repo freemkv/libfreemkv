@@ -9,7 +9,7 @@ use crate::sector::SectorSource;
 impl UdfFs {
     /// Absolute LBA of a file's first recorded extent: a later one when the first is unrecorded.
     /// Locates a DVD's IFO and VOB files.
-    pub fn file_start_lba(&self, reader: &mut dyn SectorSource, path: &str) -> Result<u32> {
+    pub(crate) fn file_start_lba(&self, reader: &mut dyn SectorSource, path: &str) -> Result<u32> {
         let entry = self.entry_at(path)?;
         let data_lba = self.read_icb_extent(reader, entry.meta_lba)?.lba;
         self.partition_start
@@ -30,7 +30,7 @@ impl UdfFs {
     /// `MKB_RO.inf` — allocated to a fixed ~128 MiB and zero-padded — instead
     /// of reading 100+ MiB of padding (and tripping `MAX_FILE_BYTES`). The
     /// caller trims the returned prefix to the MKB record length.
-    pub fn read_file_prefix(
+    pub(crate) fn read_file_prefix(
         &self,
         reader: &mut dyn SectorSource,
         path: &str,

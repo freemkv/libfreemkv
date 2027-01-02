@@ -71,7 +71,7 @@ impl std::fmt::Debug for CssState {
 /// - `Halted`: cancelled by the halt token or a read returning `Halted`.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum CrackOutcome {
+pub(crate) enum CrackOutcome {
     Cracked(CssState),
     Unencrypted,
     ScrambledUncracked,
@@ -81,7 +81,7 @@ pub enum CrackOutcome {
 
 impl CrackOutcome {
     /// The cracked `CssState`, if any. `None` for every other outcome.
-    pub fn into_state(self) -> Option<CssState> {
+    pub(crate) fn into_state(self) -> Option<CssState> {
         match self {
             CrackOutcome::Cracked(s) => Some(s),
             _ => None,
@@ -90,7 +90,7 @@ impl CrackOutcome {
 
     /// True when scrambled sectors were seen but no key was recovered — the
     /// case callers must surface as a hard error instead of "unencrypted".
-    pub fn is_scrambled_uncracked(&self) -> bool {
+    pub(crate) fn is_scrambled_uncracked(&self) -> bool {
         matches!(self, CrackOutcome::ScrambledUncracked)
     }
 }
@@ -103,7 +103,7 @@ impl CrackOutcome {
 /// batch (the same cadence sweep/patch use) and emits a `freemkv::heartbeat`
 /// beat ("css_crack") each batch so a stuck scan over bad sectors stays
 /// visible in the log rather than hanging silently.
-pub fn crack_key_outcome(
+pub(crate) fn crack_key_outcome(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
     batch_sectors: u16,
@@ -569,7 +569,7 @@ const RECRACK_RETRY_EVERY: u32 = 16;
 ///
 /// Never returns `Err` and always returns `Ok(0)` (CSS drops no sectors); `Result` only
 /// matches the decrypt seam this is dispatched from (see [`crate::decrypt::decrypt_sectors`]).
-pub fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) -> crate::error::Result<usize> {
+pub(crate) fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) -> crate::error::Result<usize> {
     // Consecutive crib mismatches since the last re-crack attempt (0 = none
     // pending). Reset by a validated cache hit; a fresh run always attempts
     // on its first mismatch, then at most once every RECRACK_RETRY_EVERY.
@@ -777,7 +777,7 @@ fn descramble_cribbed(
 /// does. This stays public only because an integration test asserts the flag
 /// extraction directly; it has no production callers.
 #[doc(hidden)]
-pub fn has_scramble_flag_bits(sector: &[u8]) -> bool {
+pub(crate) fn has_scramble_flag_bits(sector: &[u8]) -> bool {
     sector.len() >= 2048 && (sector[0x14] >> 4) & 0x03 != 0
 }
 
@@ -790,7 +790,7 @@ pub(crate) const PACK_START: [u8; 4] = [0x00, 0x00, 0x01, 0xBA];
 /// pack stuffing and packets with no PES header: system header, map, padding, nav) is MPEG-2
 /// and carries scramble bits. The one test the crack scan and every descramble share, disc and
 /// file alike. An IFO/UDF sector, an 11172-1 pack and an MPEG-1 PES are never scrambled.
-pub fn is_scrambled_pack(sector: &[u8]) -> bool {
+pub(crate) fn is_scrambled_pack(sector: &[u8]) -> bool {
     scrambled_at(sector).is_some()
 }
 

@@ -5,7 +5,7 @@
 use super::mkb::*;
 
 /// Parsed Unit_Key_RO.inf file.
-pub struct UnitKeyFile {
+pub(crate) struct UnitKeyFile {
     /// Disc hash (SHA1 of the entire file) — used as KEYDB lookup key
     pub disc_hash: [u8; 20],
     /// Application type (1 = BD-ROM)
@@ -184,7 +184,7 @@ pub fn parse_unit_key_ro(data: &[u8], version: AacsVersion) -> Option<UnitKeyFil
 }
 
 /// HD DVD Video Title Key File (`VTKF%%%.AACS`) magic — "DVD_HD_V_TKF".
-pub const VTKF_MAGIC: &[u8; 12] = b"DVD_HD_V_TKF";
+pub(crate) const VTKF_MAGIC: &[u8; 12] = b"DVD_HD_V_TKF";
 /// Fixed header length before the first Title Key Entry (AACS HD DVD Book,
 /// Table 3-8).
 const VTKF_HEADER_LEN: usize = 0x80;
@@ -325,7 +325,7 @@ fn read_mkb_pack(
 /// Returns the concatenated MKB data from all packs. A short or over-long pack is a
 /// drive fault (`AacsKeyRead`), never a holed MKB; a header-only pack in a multi-pack MKB is
 /// `AacsKeyRead`; a single header-only pack is an empty MKB.
-pub fn read_mkb_from_drive(
+pub(crate) fn read_mkb_from_drive(
     session: &mut dyn crate::scsi::ScsiTransport,
 ) -> crate::error::Result<Vec<u8>> {
     let (num_packs, first) = read_mkb_pack(session, 0)?;
@@ -356,7 +356,7 @@ pub fn read_mkb_from_drive(
 
 /// AACS Content Certificate — identifies disc AACS version and features.
 #[derive(Debug)]
-pub struct ContentCert {
+pub(crate) struct ContentCert {
     /// Bus encryption enabled flag
     pub bus_encryption: bool,
     /// Content Certificate ID (6 bytes)

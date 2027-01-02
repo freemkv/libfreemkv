@@ -14,9 +14,9 @@
 //! ```
 
 /// Fixed size of one `IndividualSegment.tbl` record.
-pub const SEGMENT_RECORD_LEN: usize = 16;
+pub(crate) const SEGMENT_RECORD_LEN: usize = 16;
 /// Bytes per BDAV source packet (188-byte TS + 4-byte arrival-time header).
-pub const SOURCE_PACKET_LEN: u64 = crate::consts::BD_SOURCE_PACKET_BYTES as u64;
+pub(crate) const SOURCE_PACKET_LEN: u64 = crate::consts::BD_SOURCE_PACKET_BYTES as u64;
 
 /// One forensic segment: the inclusive source-packet range it occupies in the
 /// FMTS clip.
@@ -35,44 +35,44 @@ pub struct Segment {
 
 impl Segment {
     /// Source-packet count in this (inclusive) segment.
-    pub fn packet_count(&self) -> u32 {
+    pub(crate) fn packet_count(&self) -> u32 {
         self.end_spn
             .saturating_sub(self.start_spn)
             .saturating_add(1)
     }
 
     /// Byte offset of the segment start within the clip (`start_spn * 192`).
-    pub fn start_byte(&self) -> u64 {
+    pub(crate) fn start_byte(&self) -> u64 {
         self.start_spn as u64 * SOURCE_PACKET_LEN
     }
 
     /// Byte length of the segment (`packet_count * 192`).
-    pub fn byte_len(&self) -> u64 {
+    pub(crate) fn byte_len(&self) -> u64 {
         self.packet_count() as u64 * SOURCE_PACKET_LEN
     }
 
     /// True when source packet `spn` falls inside this segment.
-    pub fn contains_spn(&self, spn: u32) -> bool {
+    pub(crate) fn contains_spn(&self, spn: u32) -> bool {
         spn >= self.start_spn && spn <= self.end_spn
     }
 
     /// True when the inclusive source-packet span `[first, last]` overlaps this
     /// segment. Used to decide whether an aligned unit (which spans several
     /// packets) touches the segment at all, not just whether one packet does.
-    pub fn overlaps_spn(&self, first: u32, last: u32) -> bool {
+    pub(crate) fn overlaps_spn(&self, first: u32, last: u32) -> bool {
         first <= self.end_spn && last >= self.start_spn
     }
 }
 
 /// Source packets spanned by one AACS aligned unit: `6144 / 192 = 32`.
-pub const PACKETS_PER_UNIT: u32 =
+pub(crate) const PACKETS_PER_UNIT: u32 =
     (crate::aacs::content::ALIGNED_UNIT_LEN as u64 / SOURCE_PACKET_LEN) as u32;
 
 /// Byte offset within the clip of a clip-relative 2048-byte sector `lba`. The
 /// FMTS decode reads the clip file directly, so `lba` 0 is the clip's first
 /// byte and this offset lines up with the source-packet grid the segment map
 /// uses.
-pub fn lba_byte_offset(lba: u32) -> u64 {
+pub(crate) fn lba_byte_offset(lba: u32) -> u64 {
     lba as u64 * crate::consts::SECTOR_BYTES_U64
 }
 
@@ -84,7 +84,7 @@ pub fn lba_byte_offset(lba: u32) -> u64 {
 ///
 /// Tested as a packet *span* (`[off/192, (off+6144-1)/192]`) so a unit that
 /// only partly overlaps a segment edge still counts as forensic.
-pub fn segment_for_unit(segments: &[Segment], unit_offset: u64) -> Option<&Segment> {
+pub(crate) fn segment_for_unit(segments: &[Segment], unit_offset: u64) -> Option<&Segment> {
     let unit_len = crate::aacs::content::ALIGNED_UNIT_LEN as u64;
     let first = (unit_offset / SOURCE_PACKET_LEN) as u32;
     let last = ((unit_offset + unit_len - 1) / SOURCE_PACKET_LEN) as u32;
@@ -96,7 +96,7 @@ pub fn segment_for_unit(segments: &[Segment], unit_offset: u64) -> Option<&Segme
 /// [`SEGMENT_RECORD_LEN`], or the declared record count overruns the buffer —
 /// so a truncated / foreign table degrades to "no segment map" rather than
 /// yielding bogus ranges.
-pub fn parse_individual_segments(tbl: &[u8]) -> Option<Vec<Segment>> {
+pub(crate) fn parse_individual_segments(tbl: &[u8]) -> Option<Vec<Segment>> {
     if tbl.len() < 8 {
         return None;
     }
@@ -152,7 +152,7 @@ pub fn clip_byte_to_lba(extents: &[crate::disc::Extent], clip_byte: u64) -> Opti
 /// Not used by the live FMTS path (`keys::fmts` + `mux::resolve`); kept as a public
 /// helper for callers that build their own key map from the segment table.
 #[doc(hidden)]
-pub fn fmts_key_ranges(
+pub(crate) fn fmts_key_ranges(
     segments: &[Segment],
     extents: &[crate::disc::Extent],
     index_to_key_idx: &dyn Fn(u16) -> usize,

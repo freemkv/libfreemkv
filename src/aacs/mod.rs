@@ -27,12 +27,12 @@ pub mod variant;
 pub const PATH_UNIT_KEY_RO: &str = "/AACS/Unit_Key_RO.inf";
 pub const PATH_UNIT_KEY_RO_DECRYPTED: &str = "/AACS/Unit_Key_RO.bak";
 pub const PATH_UNIT_KEY_RO_DUPLICATE: &str = "/AACS/DUPLICATE/Unit_Key_RO.inf";
-pub const PATH_MKB_RO: &str = "/AACS/MKB_RO.inf";
-pub const PATH_MKB_RO_DUPLICATE: &str = "/AACS/DUPLICATE/MKB_RO.inf";
+pub(crate) const PATH_MKB_RO: &str = "/AACS/MKB_RO.inf";
+pub(crate) const PATH_MKB_RO_DUPLICATE: &str = "/AACS/DUPLICATE/MKB_RO.inf";
 /// The recordable-media MKB — a DIFFERENT MKB, never a fallback for `MKB_RO`.
-pub const PATH_MKB_RW: &str = "/AACS/MKB_RW.inf";
-pub const PATH_CONTENT_CERT: &str = "/AACS/Content000.cer";
-pub const PATH_CONTENT_CERT_ALT: &str = "/AACS/Content001.cer";
+pub(crate) const PATH_MKB_RW: &str = "/AACS/MKB_RW.inf";
+pub(crate) const PATH_CONTENT_CERT: &str = "/AACS/Content000.cer";
+pub(crate) const PATH_CONTENT_CERT_ALT: &str = "/AACS/Content001.cer";
 const PATH_CONTENT_CERT_DUPLICATE: &str = "/AACS/DUPLICATE/Content000.cer";
 const PATH_CONTENT_CERT_ALT_DUPLICATE: &str = "/AACS/DUPLICATE/Content001.cer";
 // A Title Key File is a fixed 2480 bytes (AACS HD DVD Book, Table 3-8): one past this is none.
@@ -41,7 +41,7 @@ const MAX_TITLE_KEY_FILE: u64 = 16 * 1024;
 /// An AACS key-input role. `role_paths` maps it to an ordered candidate path
 /// list (BD/UHD constants, then the discovered HD DVD files).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AacsRole {
+pub(crate) enum AacsRole {
     /// Title-key file: BD/UHD `Unit_Key_RO.inf`, HD DVD `VTKF*.AACS`
     /// (magic `DVD_HD_V_TKF`). The disc_hash is `SHA1` of this file.
     UnitKey,
@@ -313,8 +313,8 @@ where
 // The module structure IS the public API — consumers import from the owning module
 // (e.g. `aacs::content::is_clean`). A small set of flat re-exports below is kept
 // for the unit length, the VUK derivation and the typed key primitives downstream crates name.
-pub use content::ALIGNED_UNIT_LEN;
-pub use derive::derive_vuk;
+pub use content::{ALIGNED_UNIT_LEN};
+pub use derive::{derive_vuk};
 pub use types::{DeviceKey, HostCert, MediaKey, ProcessingKey, UnitKey, Vid, Vuk};
 
 #[cfg(test)]

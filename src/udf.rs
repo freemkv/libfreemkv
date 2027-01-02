@@ -191,7 +191,7 @@ impl UdfFs {
     }
 
     /// Metadata partition start sector.
-    pub fn metadata_start(&self) -> u32 {
+    pub(crate) fn metadata_start(&self) -> u32 {
         self.meta.start()
     }
 

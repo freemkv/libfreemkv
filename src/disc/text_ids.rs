@@ -4,7 +4,7 @@
 /// naming the clip shares one allocation. Reads as a `str` and compares with string
 /// types as the `String` it replaces did.
 #[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ClipId(std::sync::Arc<str>);
+pub(crate) struct ClipId(std::sync::Arc<str>);
 
 impl ClipId {
     /// The id as a string slice.

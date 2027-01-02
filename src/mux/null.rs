@@ -4,7 +4,7 @@ use crate::disc::DiscTitle;
 use std::io;
 
 /// Null stream — accepts PES writes, discards data. For benchmarking rip speed.
-pub struct NullStream {
+pub(crate) struct NullStream {
     disc_title: DiscTitle,
 }
 

@@ -25,7 +25,8 @@ mod resolve;
 mod tests;
 
 pub(crate) use arrival::Arrival;
-pub use evidence::{KeyEvidence, MediaId, Piece, Sampler};
+#[allow(unused_imports)]
+pub(crate) use evidence::{KeyEvidence, MediaId, Piece, Sampler};
 #[cfg(test)]
 pub(crate) use resolve::whole_disc_pieces;
 
@@ -126,7 +127,7 @@ pub(crate) enum Proof {
 /// every clone of the set and handed to each reader the set builds, so later passes and
 /// the mux reuse a proof instead of side-reading again.
 #[derive(Clone, Default)]
-pub struct ProofCache(Arc<Mutex<HashMap<u32, Proof>>>);
+pub(crate) struct ProofCache(Arc<Mutex<HashMap<u32, Proof>>>);
 
 impl ProofCache {
     /// Pieces with a recorded proof.
@@ -532,7 +533,7 @@ impl KeyRing {
     }
 
     /// Key-source requests [`acquire`](Self::acquire) made.
-    pub fn source_requests(&self) -> u32 {
+    pub(crate) fn source_requests(&self) -> u32 {
         self.0.requests
     }
 

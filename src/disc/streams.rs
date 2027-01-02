@@ -64,7 +64,7 @@ impl VideoStream {
 /// Measured CICP colour signalling read directly from a video elementary stream
 /// (ITU-T H.273). Preferred over the coarse [`ColorSpace`] enum when present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MeasuredCicp {
+pub(crate) struct MeasuredCicp {
     /// MatrixCoefficients (ITU-T H.273 Table 4).
     pub matrix: u8,
     /// TransferCharacteristics (ITU-T H.273 Table 3).
@@ -400,7 +400,7 @@ impl Codec {
 
 /// Broad category of a [`Codec`] — video / audio / subtitle / unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodecKind {
+pub(crate) enum CodecKind {
     Video,
     Audio,
     Subtitle,
@@ -415,7 +415,7 @@ impl std::fmt::Display for Codec {
 
 impl Resolution {
     /// Parse from MPLS video_format byte.
-    pub fn from_video_format(vf: u8) -> Self {
+    pub(crate) fn from_video_format(vf: u8) -> Self {
         match vf {
             1 => Resolution::R480i,
             2 => Resolution::R576i,
@@ -458,7 +458,7 @@ impl Resolution {
     }
 
     /// True if this is an interlaced resolution (the `R*i` variants).
-    pub fn is_interlaced(&self) -> bool {
+    pub(crate) fn is_interlaced(&self) -> bool {
         matches!(
             self,
             Resolution::R480i | Resolution::R576i | Resolution::R1080i
@@ -466,12 +466,12 @@ impl Resolution {
     }
 
     /// True if this is an HD (720p+) resolution.
-    pub fn is_hd(&self) -> bool {
+    pub(crate) fn is_hd(&self) -> bool {
         !self.is_sd() && *self != Resolution::Unknown
     }
 
     /// True if this is an SD (480/576) resolution.
-    pub fn is_sd(&self) -> bool {
+    pub(crate) fn is_sd(&self) -> bool {
         matches!(
             self,
             Resolution::R480i | Resolution::R480p | Resolution::R576i | Resolution::R576p
@@ -480,7 +480,7 @@ impl Resolution {
 
     /// Parse from pixel height, displayed or coded (e.g. from an MKV track or a sequence
     /// header).
-    pub fn from_height(h: u32) -> Self {
+    pub(crate) fn from_height(h: u32) -> Self {
         match h {
             0..=480 => Resolution::R480p,
             481..=576 => Resolution::R576p,
@@ -497,7 +497,7 @@ impl Resolution {
 
 impl FrameRate {
     /// Parse from MPLS video_rate byte.
-    pub fn from_video_rate(vr: u8) -> Self {
+    pub(crate) fn from_video_rate(vr: u8) -> Self {
         match vr {
             1 => FrameRate::F23_976,
             2 => FrameRate::F24,
@@ -515,7 +515,7 @@ impl FrameRate {
     }
 
     /// Frame rate as (numerator, denominator) for precise representation.
-    pub fn as_fraction(&self) -> (u32, u32) {
+    pub(crate) fn as_fraction(&self) -> (u32, u32) {
         match self {
             FrameRate::F23_976 => (24000, 1001),
             FrameRate::F24 => (24, 1),
@@ -534,7 +534,7 @@ impl FrameRate {
 
 impl AudioChannels {
     /// Parse from MPLS audio_format byte.
-    pub fn from_audio_format(af: u8) -> Self {
+    pub(crate) fn from_audio_format(af: u8) -> Self {
         match af {
             1 => AudioChannels::Mono,
             3 => AudioChannels::Stereo,
@@ -567,7 +567,7 @@ impl AudioChannels {
     }
 
     /// Parse from channel count number.
-    pub fn from_count(n: u8) -> Self {
+    pub(crate) fn from_count(n: u8) -> Self {
         match n {
             1 => AudioChannels::Mono,
             2 => AudioChannels::Stereo,
@@ -607,7 +607,7 @@ impl AudioChannels {
 
 impl SampleRate {
     /// Parse from MPLS audio_rate byte.
-    pub fn from_audio_rate(ar: u8) -> Self {
+    pub(crate) fn from_audio_rate(ar: u8) -> Self {
         match ar {
             1 => SampleRate::S48,
             4 => SampleRate::S96,
@@ -637,7 +637,7 @@ impl SampleRate {
     }
 
     /// Parse from Hz value.
-    pub fn from_hz(hz: u32) -> Self {
+    pub(crate) fn from_hz(hz: u32) -> Self {
         match hz {
             44100 => SampleRate::S44_1,
             48000 => SampleRate::S48,

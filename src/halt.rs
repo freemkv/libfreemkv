@@ -141,7 +141,7 @@ impl Halt {
     /// `Err(Halted(v))` on cancel, checked before each slice (`?` turns it into
     /// `Error::Halted`). The item always comes back. At least one attempt is always
     /// made, so a zero `d` still sends into room.
-    pub fn send_timeout<C: TimedSend>(
+    pub(crate) fn send_timeout<C: TimedSend>(
         &self,
         tx: &C,
         v: C::Item,
@@ -194,7 +194,7 @@ pub enum Recv<T> {
 /// How [`Halt::send_timeout`] ended short of a stop; unsent items come back.
 /// (Not named `Send`: that would shadow the marker trait for glob importers.)
 #[derive(Debug, PartialEq, Eq)]
-pub enum SendOutcome<T> {
+pub(crate) enum SendOutcome<T> {
     Sent,
     /// No room within the budget.
     TimedOut(T),
@@ -214,20 +214,20 @@ impl<T> From<Halted<T>> for Error {
 
 /// A failed bounded send attempt ([`TimedSend::send_slice`]); the item comes back.
 #[derive(Debug)]
-pub enum SendFail<T> {
+pub(crate) enum SendFail<T> {
     Timeout(T),
     Disconnected(T),
 }
 
 /// A channel receiver [`Halt::recv_timeout`] can wait on in slices.
-pub trait TimedRecv {
+pub(crate) trait TimedRecv {
     type Item;
     /// Block for at most `d` waiting for one item; a zero `d` is one non-blocking try.
     fn recv_slice(&self, d: Duration) -> Recv<Self::Item>;
 }
 
 /// A channel sender [`Halt::send_timeout`] can wait on in slices.
-pub trait TimedSend {
+pub(crate) trait TimedSend {
     type Item;
     /// Block for at most `d` waiting for room for `v`; a zero `d` is one non-blocking try.
     fn send_slice(
@@ -491,7 +491,7 @@ impl StallTimer {
 
 /// How [`join_within`] ended. `Halted` and `Pending` hand the handle back.
 #[derive(Debug)]
-pub enum Joined<R> {
+pub(crate) enum Joined<R> {
     /// The thread finished; its result, or its panic payload.
     Done(thread::Result<R>),
     /// The token was cancelled while the thread still ran.
@@ -502,7 +502,7 @@ pub enum Joined<R> {
 
 /// Wait up to `d` for `h` to finish, checking `halt` every [`WAIT_SLICE`]; never
 /// blocks past `d` plus one slice. Replaces `is_finished` spins.
-pub fn join_within<R>(h: JoinHandle<R>, d: Duration, halt: Option<&Halt>) -> Joined<R> {
+pub(crate) fn join_within<R>(h: JoinHandle<R>, d: Duration, halt: Option<&Halt>) -> Joined<R> {
     if h.is_finished() {
         return Joined::Done(join_finished(h));
     }
@@ -524,7 +524,7 @@ pub fn join_within<R>(h: JoinHandle<R>, d: Duration, halt: Option<&Halt>) -> Joi
 
 /// Join a thread that has already finished: never blocks, so it is allowed under
 /// [`diag::NoBlockingScope`].
-pub fn join_finished<R>(h: JoinHandle<R>) -> thread::Result<R> {
+pub(crate) fn join_finished<R>(h: JoinHandle<R>) -> thread::Result<R> {
     debug_assert!(h.is_finished(), "join_finished on a running thread");
     h.join()
 }
@@ -532,7 +532,7 @@ pub fn join_finished<R>(h: JoinHandle<R>) -> thread::Result<R> {
 static LIVE_DRIVE_HOLDERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Threads started by [`spawn_drive_holder`] whose body is still running.
-pub fn live_drive_holders() -> usize {
+pub(crate) fn live_drive_holders() -> usize {
     LIVE_DRIVE_HOLDERS.load(Ordering::SeqCst)
 }
 
@@ -544,13 +544,13 @@ pub(crate) static DRIVE_HOLDER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mute
 /// A thread that holds the Drive (§2.5): the op joins it before returning. In debug
 /// builds, dropping it unjoined panics.
 #[derive(Debug)]
-pub struct DriveHolder<R> {
+pub(crate) struct DriveHolder<R> {
     role: &'static str,
     handle: Option<JoinHandle<R>>,
 }
 
 /// Spawn `f` on a thread named `freemkv-<role>` as a [`DriveHolder`].
-pub fn spawn_drive_holder<F, R>(role: &'static str, f: F) -> std::io::Result<DriveHolder<R>>
+pub(crate) fn spawn_drive_holder<F, R>(role: &'static str, f: F) -> std::io::Result<DriveHolder<R>>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -631,7 +631,7 @@ pub mod diag {
     /// [`join_finished`]: super::join_finished
     #[must_use = "the scope ends when the guard drops"]
     #[derive(Debug)]
-    pub struct NoBlockingScope {
+    pub(crate) struct NoBlockingScope {
         _not_send: PhantomData<*const ()>,
     }
 

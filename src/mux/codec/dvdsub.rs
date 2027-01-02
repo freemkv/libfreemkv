@@ -57,7 +57,7 @@ fn cap(declared: usize) -> usize {
     declared.max(MAX_SPU_BYTES)
 }
 
-pub struct DvdSubParser {
+pub(crate) struct DvdSubParser {
     /// Pre-formatted VobSub .idx palette header for codec_private.
     codec_data: Option<Vec<u8>>,
     /// In-progress SPU reassembly: (facts of the PES that STARTED it, declared SPU_size once its
@@ -261,7 +261,7 @@ impl CodecParser for DvdSubParser {
 /// The DVD CLUT is studio-range (Y 16..=235, chroma 16..=240), so this applies
 /// the limited-range BT.601 expansion: Y=16 maps to black, Y=235 to white. The
 /// result is the full-range RGB a VobSub `.idx` palette carries.
-pub fn ycbcr_to_rgb(color: &[u8; 4]) -> [u8; 3] {
+pub(crate) fn ycbcr_to_rgb(color: &[u8; 4]) -> [u8; 3] {
     let y = 1.164 * (color[1] as f64 - 16.0);
     let cr = color[2] as f64 - 128.0;
     let cb = color[3] as f64 - 128.0;
@@ -300,7 +300,7 @@ fn clamp_u8(v: f64) -> u8 {
 /// (unknown) the `size:` line is omitted rather than emitting a `0x0` frame.
 ///
 /// Returns the formatted bytes suitable for MKV codec_private.
-pub fn format_palette(palette: &[[u8; 4]], width: u32, height: u32) -> Vec<u8> {
+pub(crate) fn format_palette(palette: &[[u8; 4]], width: u32, height: u32) -> Vec<u8> {
     let mut parts: Vec<String> = Vec::with_capacity(palette.len());
     for color in palette {
         let [r, g, b] = ycbcr_to_rgb(color);

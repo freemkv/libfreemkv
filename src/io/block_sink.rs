@@ -23,7 +23,7 @@ pub fn null_device() -> &'static Path {
 }
 
 /// Whether `path` is the platform's null device (see [`null_device`]).
-pub fn is_null_device(path: &Path) -> bool {
+pub(crate) fn is_null_device(path: &Path) -> bool {
     path == null_device()
         || path.as_os_str() == "/dev/null"
         || (cfg!(windows) && path.as_os_str().eq_ignore_ascii_case("NUL"))
@@ -40,7 +40,7 @@ pub enum Finish {
 }
 
 /// A sector-addressed output: `iso://` or `null://`.
-pub trait BlockSink: Send {
+pub(crate) trait BlockSink: Send {
     /// Write whole sectors at sector `lba`.
     fn write_at(&mut self, lba: u64, bytes: &[u8]) -> Result<()>;
     /// End the output; returns the bytes written.
@@ -49,7 +49,7 @@ pub trait BlockSink: Send {
 
 /// A sector-exact image file, written unbuffered: a whole-disc copy hands over whole batches.
 /// A write at another sector than the next seeks there first.
-pub struct IsoSink {
+pub(crate) struct IsoSink {
     out: WritebackFile,
     path: PathBuf,
     // The sector the file position is at; `None` after a failed write.
@@ -119,7 +119,7 @@ impl BlockSink for IsoSink {
 
 /// `null://`: discards every sector, counting them.
 #[derive(Default)]
-pub struct NullBlockSink {
+pub(crate) struct NullBlockSink {
     written: u64,
 }
 
@@ -137,7 +137,7 @@ impl BlockSink for NullBlockSink {
 /// Open the block output `url`: `iso://<path>` (an image, created now) or `null://`.
 /// `dir://` is the folder output of a whole-disc extraction ([`crate::Disc::extract_tree`])
 /// and is refused here, as is a PES output scheme, with [`Error::StreamUrlInvalid`].
-pub fn open_block_sink(url: &str) -> Result<Box<dyn BlockSink>> {
+pub(crate) fn open_block_sink(url: &str) -> Result<Box<dyn BlockSink>> {
     match crate::mux::parse_url(url) {
         crate::mux::StreamUrl::Iso { path } => {
             crate::mux::resolve::validate_path(&path, "iso")?;

@@ -225,7 +225,7 @@ enum Mode {
 }
 
 /// TCP network stream for distributed rip/remux.
-pub struct NetworkStream {
+pub(crate) struct NetworkStream {
     disc_title: DiscTitle,
     mode: Mode,
 }
@@ -309,13 +309,13 @@ impl NetworkStream {
     /// Accepts exactly one connection; the listening socket is dropped after
     /// `accept`, so the bound port is freed and any subsequent connection
     /// attempt to the same address is refused.
-    pub fn listen(addr: &str) -> io::Result<Self> {
+    pub(crate) fn listen(addr: &str) -> io::Result<Self> {
         Self::listen_with_halt(addr, None)
     }
 
     /// [`listen`](Self::listen) that a [`Halt`] can interrupt, while waiting for
     /// the sender to connect and while blocked on a stalled sender.
-    pub fn listen_with_halt(addr: &str, halt: Option<Halt>) -> io::Result<Self> {
+    pub(crate) fn listen_with_halt(addr: &str, halt: Option<Halt>) -> io::Result<Self> {
         Self::listen_staged(addr, halt, false)
     }
 
@@ -328,12 +328,12 @@ impl NetworkStream {
     /// Lets a caller bind first (learning the actual port for an ephemeral
     /// `:0` bind) and hand the listener in, closing the bind/drop/re-bind race
     /// that `listen(addr)` would otherwise have.
-    pub fn accept_from(listener: TcpListener) -> io::Result<Self> {
+    pub(crate) fn accept_from(listener: TcpListener) -> io::Result<Self> {
         Self::accept_from_with_halt(listener, None)
     }
 
     /// [`accept_from`](Self::accept_from) that a [`Halt`] can interrupt.
-    pub fn accept_from_with_halt(listener: TcpListener, halt: Option<Halt>) -> io::Result<Self> {
+    pub(crate) fn accept_from_with_halt(listener: TcpListener, halt: Option<Halt>) -> io::Result<Self> {
         Self::accept_staged(listener, halt, false)
     }
 

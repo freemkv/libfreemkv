@@ -87,7 +87,7 @@ pub(crate) struct PlayItem {
 
 /// A stream entry from the STN table.
 #[derive(Debug, Clone, Default)]
-pub struct StreamEntry {
+pub(crate) struct StreamEntry {
     /// Stream category: 1=video, 2=audio, 3=PG subtitle, 5=secondary audio,
     /// 6=secondary video, 7=DV EL. IG (4) is consumed during parsing to keep
     /// the STN cursor aligned but is never retained as a StreamEntry.
@@ -503,7 +503,7 @@ fn merge_play_item_stns(
 
 impl Playlist {
     /// Clip ID of the play item whose STN table supplied the primary stream list.
-    pub fn primary_clip_id(&self) -> Option<&str> {
+    pub(crate) fn primary_clip_id(&self) -> Option<&str> {
         self.play_items
             .get(self.primary_play_item)
             .or_else(|| self.play_items.first())
@@ -513,7 +513,7 @@ impl Playlist {
     /// Clip ID of the play item whose STN table supplied `streams[index]`: the clip that
     /// carries that PID. A PID names a stream only within one clip.
     /// A stream of a sub-path clip (entry type 2) is reported under its play item's clip.
-    pub fn stream_clip_id(&self, index: usize) -> Option<&str> {
+    pub(crate) fn stream_clip_id(&self, index: usize) -> Option<&str> {
         self.stream_items
             .get(index)
             .and_then(|&item| self.play_items.get(item))
@@ -522,12 +522,12 @@ impl Playlist {
     }
 
     /// The items play once each, in order, with none missing.
-    pub fn plays_in_order(&self) -> bool {
+    pub(crate) fn plays_in_order(&self) -> bool {
         self.playback_type == Some(1) && !self.truncated
     }
 
     /// Total play-item running time in 45 kHz ticks (out_time - in_time, summed).
-    pub fn duration_ticks(&self) -> u64 {
+    pub(crate) fn duration_ticks(&self) -> u64 {
         self.play_items
             .iter()
             .map(|pi| pi.out_time.saturating_sub(pi.in_time) as u64)

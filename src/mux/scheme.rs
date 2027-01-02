@@ -21,7 +21,7 @@ pub enum SourceKind {
 /// How a scheme opens as an output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum SinkKind {
+pub(crate) enum SinkKind {
     /// A PES sink, opened by [`super::output`].
     Pes,
     /// A sector image, opened by [`crate::io::open_block_sink`].

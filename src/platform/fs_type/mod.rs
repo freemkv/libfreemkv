@@ -9,7 +9,7 @@
 /// that need a binary local/non-local answer should treat `Unknown` as
 /// "probably local".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FsType {
+pub(crate) enum FsType {
     /// A local on-disk filesystem (ext4, xfs, btrfs, tmpfs).
     Local,
     /// A network filesystem with NFS semantics.
@@ -24,7 +24,7 @@ mod linux;
 ///
 /// Falls back to [`FsType::Unknown`] on any syscall error or unrecognised
 /// filesystem signature. Never panics.
-pub fn detect_fd(fd: std::os::unix::io::RawFd) -> FsType {
+pub(crate) fn detect_fd(fd: std::os::unix::io::RawFd) -> FsType {
     linux::detect_fd_impl(fd)
 }
 

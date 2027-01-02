@@ -20,7 +20,7 @@ pub mod stop;
 
 /// Where a quote's text comes from; binding on how a citing site may word it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuoteKind {
+pub(crate) enum QuoteKind {
     /// Normative text of a published specification.
     Normative,
     /// Informative text of a published specification (cite it as Informative).
@@ -33,7 +33,7 @@ pub enum QuoteKind {
 
 /// One quote. `kind` and `source` describe the document `text` was copied from.
 #[derive(Debug)]
-pub struct SpecQuote {
+pub(crate) struct SpecQuote {
     /// `"KS-5"`: unique, never reused; the const name's number agrees.
     pub id: &'static str,
     pub kind: QuoteKind,

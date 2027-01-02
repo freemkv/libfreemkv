@@ -5,7 +5,7 @@ use super::ebml;
 use crate::disc::{AudioStream, Codec, CodecKind, HdrFormat, SubtitleStream, VideoStream};
 
 /// MKV track definition (built from disc stream metadata).
-pub struct MkvTrack {
+pub(crate) struct MkvTrack {
     pub track_type: u64, // 1=video, 2=audio, 17=subtitle
     pub codec_id: &'static str,
     pub language: String,

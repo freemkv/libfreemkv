@@ -99,7 +99,7 @@ pub(crate) fn unmapped_error(unmapped: &[UnmappedStreamFile]) -> Result<()> {
 /// Whole-disc host-key de-bus map: each AACS stream file's extents in file
 /// order, so an LBA resolves to its aligned unit and that unit's first sector.
 #[derive(Debug, Default, Clone)]
-pub struct BusMap {
+pub(crate) struct BusMap {
     /// Sorted, disjoint LBA spans, each tagged with its file and file offset.
     spans: Vec<Span>,
     /// Per-file extents in file order; `None` start = unrecorded (a hole).
@@ -111,7 +111,7 @@ pub struct BusMap {
 impl BusMap {
     /// Build from per-file extent lists in file order. Where files overlap
     /// (SSIF re-lists m2ts extents), the earlier span keeps the sectors.
-    pub fn from_files(files: Vec<Vec<(u32, u32)>>) -> Self {
+    pub(crate) fn from_files(files: Vec<Vec<(u32, u32)>>) -> Self {
         let files = files
             .into_iter()
             .map(|f| f.into_iter().map(|(l, c)| (Some(l), c)).collect())
@@ -189,7 +189,7 @@ impl BusMap {
     }
 
     /// Merged `(start_lba, sector_count)` coverage.
-    pub fn covered_ranges(&self) -> Vec<(u32, u32)> {
+    pub(crate) fn covered_ranges(&self) -> Vec<(u32, u32)> {
         let r: Vec<(u32, u32)> = self.spans.iter().map(|s| (s.lba, s.count)).collect();
         crate::udf::merge_ranges(&r)
     }
@@ -410,7 +410,7 @@ impl BusStage {
     /// removed at the drive by a firmware/vendor unlock, or the disc never had it
     /// ([`BusStage::Passthrough`]). This is the SINGLE decision point that wires
     /// [`crate::disc::Disc::scan`]'s handshake to the drive's de-bus.
-    pub fn from_read_data_key(read_data_key: Option<[u8; 16]>) -> Self {
+    pub(crate) fn from_read_data_key(read_data_key: Option<[u8; 16]>) -> Self {
         match read_data_key {
             Some(rdk) => BusStage::AacsHostKey(rdk),
             None => BusStage::Passthrough,

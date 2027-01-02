@@ -49,7 +49,7 @@ pub struct DiscProfile {
 /// One title's normalized profile: identity, duration/size, chapter count, the
 /// main-feature flag, and its streams split into typed per-kind vectors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TitleProfile {
+pub(crate) struct TitleProfile {
     /// Position of this title within [`DiscProfile::titles`].
     pub index: usize,
     /// Playlist / program identifier (e.g. `"00800.mpls"`).
@@ -186,7 +186,7 @@ impl TitleProfile {
     /// Build a title's profile. `index` / `is_main` are disc-level facts the
     /// caller supplies (see [`DiscProfile::from_disc`]); the streams are split
     /// and the per-kind default track is hoisted here.
-    pub fn from_title(title: &DiscTitle, index: usize, is_main: bool) -> Self {
+    pub(crate) fn from_title(title: &DiscTitle, index: usize, is_main: bool) -> Self {
         let mut video = Vec::new();
         let mut audio = Vec::new();
         let mut subtitles = Vec::new();
@@ -246,7 +246,7 @@ impl TitleProfile {
 
 impl DiscProfile {
     /// Build the normalized profile from a scanned [`Disc`].
-    pub fn from_disc(disc: &Disc) -> Self {
+    pub(crate) fn from_disc(disc: &Disc) -> Self {
         // The scan pre-sorts titles so `titles[0]` is the selected main feature
         // (`sort_titles_by_main_feature`), so the main title is index 0 whenever
         // any title exists.

@@ -128,7 +128,7 @@ pub enum AacsVersion {
 /// AACS major version as the small integer threaded through the scan / key paths
 /// (`AacsState.version`, `DiscInputs.version`): 1 = AACS 1.0 (BD), 2 = AACS 2.x (UHD).
 /// Compare with these names or [`AacsVersion::from_major`], not with a literal.
-pub const AACS_MAJOR_BD: u8 = 1;
+pub(crate) const AACS_MAJOR_BD: u8 = 1;
 
 /// AACS major version 2 (UHD-BD, 2.0 / 2.1): see [`AACS_MAJOR_BD`].
 pub const AACS_MAJOR_UHD: u8 = 2;
@@ -153,7 +153,7 @@ impl AacsVersion {
 
     /// The version a bare major integer selects for stride purposes: only the
     /// BD major is V10; every other value takes the V20/V21 64-byte stride.
-    pub fn from_major(major: u8) -> Self {
+    pub(crate) fn from_major(major: u8) -> Self {
         if major == AACS_MAJOR_BD {
             AacsVersion::V10
         } else {
@@ -166,7 +166,7 @@ impl AacsVersion {
 /// present: the content certificate's major version, then a pre-recorded MKB's type, then
 /// `index.bdmv` (`INDX0300` is UHD). With none of them, UHD's 64-byte stride. The one
 /// resolver for every path that parses the unit-key file, so they cannot disagree.
-pub fn resolve_aacs_version(
+pub(crate) fn resolve_aacs_version(
     cert_major: Option<u8>,
     mkb: &[u8],
     index_is_uhd: Option<bool>,
@@ -285,7 +285,7 @@ pub(crate) fn host_is_revoked(mkb: &[u8], host_id: &[u8; 6]) -> bool {
 /// at the first padding byte (`type == 0` / zero-length / overrun) gives the
 /// actual size so callers can trim off megabytes of zeros before sending or
 /// archiving. Returns `mkb.len()` only if the whole buffer parsed as records.
-pub fn mkb_content_len(mkb: &[u8]) -> usize {
+pub(crate) fn mkb_content_len(mkb: &[u8]) -> usize {
     // End of the last framed record = where the fixed-region zero padding begins.
     // (The `00 000000` terminator / overrun stops the walk; real MKBs pad with
     // zeros, so this matches the prior "stop at the first padding byte".)
@@ -346,19 +346,19 @@ pub fn mkb_version(mkb: &[u8]) -> Option<u32> {
 }
 
 /// `0x00031003` — recordable media MKB (Class I & II compute Km directly).
-pub const MKB_TYPE_3_RECORDABLE: u32 = 0x0003_1003;
+pub(crate) const MKB_TYPE_3_RECORDABLE: u32 = 0x0003_1003;
 
 /// `0x00041003` — AACS 1.0 pre-recorded content MKB (KCD-based). Standard BD.
-pub const MKB_TYPE_4_PRERECORDED: u32 = 0x0004_1003;
+pub(crate) const MKB_TYPE_4_PRERECORDED: u32 = 0x0004_1003;
 
 /// `0x000A1003` — Class II / Unified MKB (Sequence-Key-Block functionality).
-pub const MKB_TYPE_10_CLASS_II: u32 = 0x000A_1003;
+pub(crate) const MKB_TYPE_10_CLASS_II: u32 = 0x000A_1003;
 
 /// `0x48141003` — AACS 2.0 Category C (UHD content) MKB type value.
-pub const MKB_20_CATEGORY_C: u32 = 0x4814_1003;
+pub(crate) const MKB_20_CATEGORY_C: u32 = 0x4814_1003;
 
 /// `0x48151003` — AACS 2.1 Category C (UHD content) MKB type value.
-pub const MKB_21_CATEGORY_C: u32 = 0x4815_1003;
+pub(crate) const MKB_21_CATEGORY_C: u32 = 0x4815_1003;
 
 /// The AACS MKB Type field, decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,7 +406,7 @@ impl MkbType {
 
 /// The raw 32-bit MKBType field from the Type-and-Version record (0x10), bytes
 /// 4-7. `None` if no 0x10 record is present. `[C]` §3.2.5.1.1 Table 3-2.
-pub fn mkb_type_raw(mkb: &[u8]) -> Option<u32> {
+pub(crate) fn mkb_type_raw(mkb: &[u8]) -> Option<u32> {
     // Type-and-Version record (0x10): the 32-bit MKBType is bytes 4-7 (body
     // offset 0). Needs rec_len >= 8 (4 header + 4 type).
     mkb_records(mkb)
@@ -421,7 +421,7 @@ pub fn mkb_type(mkb: &[u8]) -> Option<MkbType> {
 
 /// `Some(true)` if this MKB is a UHD (AACS 2.x Category C) block, `Some(false)`
 /// for Blu-ray (AACS 1.x), `None` if the Type record is absent.
-pub fn mkb_is_uhd(mkb: &[u8]) -> Option<bool> {
+pub(crate) fn mkb_is_uhd(mkb: &[u8]) -> Option<bool> {
     mkb_type(mkb).map(MkbType::is_uhd)
 }
 

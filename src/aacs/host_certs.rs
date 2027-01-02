@@ -10,7 +10,7 @@ use crate::halt::Halt;
 /// are keysource-served, never compiled in. Pass `None` for `mkb`: the
 /// argument is reserved and will be removed at the next breaking window.
 /// [`Error::Halted`] once `halt` is cancelled, however many certificates were gathered.
-pub fn collect_host_certs_with_halt(
+pub(crate) fn collect_host_certs_with_halt(
     opts: &crate::disc::ScanOptions,
     mkb: Option<u32>,
     halt: Option<&Halt>,

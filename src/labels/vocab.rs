@@ -44,7 +44,7 @@ pub fn codec(code: &str) -> &str {
 /// suitable for the [`StreamLabel::variant`](super::StreamLabel) field,
 /// to be surfaced verbatim by the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LangInfo {
+pub(crate) struct LangInfo {
     pub code: &'static str,
     pub variant: &'static str,
 }
@@ -147,7 +147,7 @@ const BARE_LANGS: &[(&str, &str)] = &[
 /// Accepts the ISO-639-2/B spellings some tools emit (`ger`, `fre`, `chi`)
 /// and normalizes to /T (`deu`, `fra`, `zho`). Case-insensitive. Returns
 /// `None` for anything not in the table — never guesses.
-pub fn menu_lang(token: &str) -> Option<&'static str> {
+pub(crate) fn menu_lang(token: &str) -> Option<&'static str> {
     let t = token.trim().to_ascii_lowercase();
     let code = match t.as_str() {
         "eng" | "en" => "eng",
@@ -386,7 +386,7 @@ const ISO_639_1_DEPRECATED: &[(&str, &str)] = &[
 /// Covers the WHOLE of ISO 639-1, unlike [`menu_lang`], whose table only spans the languages
 /// seen in Blu-ray menu-graphic filenames. Case-insensitive and trimmed. Returns `None` for
 /// anything that is not an ISO 639-1 code — callers decide the fallback.
-pub fn iso639_1_to_iso639_2(code: &str) -> Option<&'static str> {
+pub(crate) fn iso639_1_to_iso639_2(code: &str) -> Option<&'static str> {
     let c = code.trim().to_ascii_lowercase();
     let c = ISO_639_1_DEPRECATED
         .iter()

@@ -95,7 +95,7 @@ pub fn elements<'a>(xml: &'a str, tag: &'a str) -> impl Iterator<Item = &'a str>
 ///
 /// For self-closing elements, `element_end` points just past `/>` — there
 /// is no separate body range.
-pub fn find_element(xml: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
+pub(crate) fn find_element(xml: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
     let bytes = xml.as_bytes();
     let start = (from..bytes.len())
         .find(|&i| bytes[i] == b'<' && matches_tag_name_at(bytes, i + 1, tag))?;

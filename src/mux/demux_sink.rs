@@ -43,7 +43,7 @@ pub enum Naming {
 
 /// How (and whether) to record audio sync delay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DelayMode {
+pub(crate) enum DelayMode {
     /// Embed `DELAY <n>ms` in each audio filename (the filename-delay
     /// convention downstream muxers parse).
     #[default]
@@ -59,7 +59,7 @@ pub enum DelayMode {
 // `DemuxOptions::default()`); OGM/Both await the CLI `--chapters` flag.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ChaptersFmt {
+pub(crate) enum ChaptersFmt {
     /// Matroska chapter XML.
     #[default]
     Xml,
@@ -71,7 +71,7 @@ pub enum ChaptersFmt {
 
 /// Options controlling `demux://` output, assembled from CLI flags.
 #[derive(Debug, Clone)]
-pub struct DemuxOptions {
+pub(crate) struct DemuxOptions {
     /// Filename stem (e.g. the playlist or disc label).
     pub base: String,
     /// Naming strategy.
@@ -108,7 +108,7 @@ impl Default for DemuxOptions {
 /// [`DemuxOptions::kind_filter`], to restrict a demux to one class (the
 /// `audio://` / `sub://` sinks are a `demux://` filtered to Audio / Subtitle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackKind {
+pub(crate) enum TrackKind {
     Video,
     Audio,
     Subtitle,
@@ -1124,7 +1124,7 @@ impl TrackOut {
 }
 
 /// `demux://` sink: one file per selected track + chapters + delay metadata.
-pub struct DemuxSink {
+pub(crate) struct DemuxSink {
     dir: PathBuf,
     title: DiscTitle,
     opts: DemuxOptions,

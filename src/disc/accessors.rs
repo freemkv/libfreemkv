@@ -38,7 +38,7 @@ impl Disc {
     /// stream extents. Covers kept titles ONLY: stream files no title plays
     /// are absent, so this is not a whole-disc map (the live drive's bus gate
     /// also covers every `/BDMV/STREAM` file). Empty when no titles parsed.
-    pub fn encrypted_content_ranges(&self) -> Vec<(u32, u32)> {
+    pub(crate) fn encrypted_content_ranges(&self) -> Vec<(u32, u32)> {
         merged_extents(self.titles.iter().flat_map(|t| &t.extents))
     }
 

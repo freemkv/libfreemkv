@@ -243,7 +243,7 @@ impl CurrentNode {
     }
 }
 
-pub struct SgIoTransport {
+pub(crate) struct SgIoTransport {
     // Private: execute()/Drop close whatever these hold, so safe code outside
     // must never be able to plant a descriptor it does not own (I/O safety).
     fd: i32,

@@ -51,7 +51,7 @@ const MAX_TRUEHD_BUF: usize = 256 * 1024;
 // in a full buffer.
 const MAX_UNITS_PER_CALL: usize = 65_536;
 
-pub struct TrueHdParser {
+pub(crate) struct TrueHdParser {
     /// Bytes assembled across PES packets, each attributable to the packet
     /// that carried it, so an access unit takes the timestamp AND the source
     /// offset of the packet covering its first byte.
@@ -116,12 +116,12 @@ impl TrueHdParser {
     }
 
     /// Access units dropped as undecodable so far.
-    pub fn dropped_frames(&self) -> u64 {
+    pub(crate) fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }
 
     /// Total decoded duration (ns) of dropped access units.
-    pub fn dropped_duration_ns(&self) -> u64 {
+    pub(crate) fn dropped_duration_ns(&self) -> u64 {
         self.tally.dropped_duration_ns()
     }
 
@@ -757,7 +757,7 @@ fn presentation(format_info: u32) -> Option<(u32, bool)> {
 /// presentation's channel count — the 8-channel (e.g. 7.1) presentation when
 /// present, else the 6-channel (5.1) one. This is the real layout that the MPLS
 /// `audio_format` base field (often 5.1 even on a 7.1/Atmos track) understates.
-pub fn truehd_channels(format_info: u32) -> Option<u8> {
+pub(crate) fn truehd_channels(format_info: u32) -> Option<u8> {
     let (mask, eight) = presentation(format_info)?;
     let table: &[u8] = if eight { &THD_8CH } else { &THD_6CH };
     let counted = table
@@ -769,7 +769,7 @@ pub fn truehd_channels(format_info: u32) -> Option<u8> {
 
 /// LFE channels (bit 2 LFE, 8ch bit 12 LFE2) within the presentation
 /// `truehd_channels` counts, so the caller can split `N.M`.
-pub fn truehd_lfe(format_info: u32) -> u8 {
+pub(crate) fn truehd_lfe(format_info: u32) -> u8 {
     let Some((mask, eight)) = presentation(format_info) else {
         return 0;
     };
@@ -783,7 +783,7 @@ pub fn truehd_lfe(format_info: u32) -> u8 {
 /// rates that occur on real BD/UHD TrueHD; every other code returns `None` so a malformed field
 /// can never produce a wrong `SamplingFrequency` — the caller falls back to its
 /// container-derived rate.
-pub fn truehd_sample_rate_hz(format_info: u32) -> Option<u32> {
+pub(crate) fn truehd_sample_rate_hz(format_info: u32) -> Option<u32> {
     match (format_info >> 28) & 0xF {
         0x0 => Some(48000),
         0x1 => Some(96000),
@@ -802,7 +802,7 @@ pub fn truehd_sample_rate_hz(format_info: u32) -> Option<u32> {
 /// the entire 48 kHz family AND any unrecognised rate — keeps the exact current
 /// `833_333` default, so the common case and all unknown/garbage inputs are
 /// byte-identical to prior behaviour.
-pub fn truehd_au_duration_ns(format_info: u32) -> i64 {
+pub(crate) fn truehd_au_duration_ns(format_info: u32) -> i64 {
     match truehd_sample_rate_hz(format_info) {
         Some(44100) | Some(88200) | Some(176400) => AU_DURATION_NS_441,
         _ => AU_DURATION_NS,
@@ -811,7 +811,7 @@ pub fn truehd_au_duration_ns(format_info: u32) -> i64 {
 
 /// First TrueHD major sync found in a demuxed elementary-stream chunk: the `format_info`
 /// word plus the Atmos signal, so one scan answers channels, sample rate and Atmos.
-pub struct TrueHdSyncInfo {
+pub(crate) struct TrueHdSyncInfo {
     /// The 32-bit word immediately after the 0xF8726FBA sync (channel masks +
     /// rate nibble). Feed to `truehd_channels` / `truehd_sample_rate_hz`.
     pub format_info: u32,
@@ -824,7 +824,7 @@ pub struct TrueHdSyncInfo {
 /// Scan a demuxed TrueHD chunk for the first major sync and return its
 /// `format_info` and Atmos signal. The stream may interleave AC-3; the scan
 /// advances one byte at a time and matches the sync word anywhere.
-pub fn truehd_sync_info_from_stream(data: &[u8]) -> Option<TrueHdSyncInfo> {
+pub(crate) fn truehd_sync_info_from_stream(data: &[u8]) -> Option<TrueHdSyncInfo> {
     // 0xBA only: `format_info` (and the num_substreams/Atmos nibble) are the
     // TrueHD layout, not MLP's.
     let at = data.windows(8).position(|w| w.starts_with(&MAJOR_SYNC))?;

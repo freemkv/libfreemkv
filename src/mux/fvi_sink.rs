@@ -104,7 +104,7 @@ fn write_fvi_record(w: &mut dyn Write, r: &PictureRecord) -> io::Result<()> {
 
 /// `fvi://` sink: streams the title's primary-video per-picture index to a
 /// `.fvi` (or `.jsonl` / `.json`) file as JSON Lines.
-pub struct FviSink {
+pub(crate) struct FviSink {
     title: DiscTitle,
     /// Index of the title's primary video track — only frames on this track are
     /// indexed; audio / subtitle / secondary-video frames are ignored.

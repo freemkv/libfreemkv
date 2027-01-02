@@ -130,7 +130,7 @@ pub(crate) fn au_is_reference(au: &[u8], seq_header: &mut Option<Vec<u8>>) -> Op
     }
 }
 
-pub struct Vc1Parser {
+pub(crate) struct Vc1Parser {
     // A redefined header must be emitted IN-BAND at each occurrence, and at every keyframe
     // when it differs from codecPrivate (SMPTE 421M requirement).
     seq: ParamSet,

@@ -45,7 +45,7 @@ fn flac_frame_duration_ns(frame: &[u8]) -> Option<i64> {
     Some((blocksize as i64 * 1_000_000_000 + rate as i64 / 2) / rate as i64)
 }
 
-pub struct FlacParser {
+pub(crate) struct FlacParser {
     tally: DropTally,
     /// Last emitted PTS (ns), carried forward across a PES with no PTS rather than
     /// resetting the timeline to 0 (see the AC-3/DTS parsers) — preserves A/V sync.
@@ -67,12 +67,12 @@ impl FlacParser {
     }
 
     /// Access units dropped as undecodable so far.
-    pub fn dropped_frames(&self) -> u64 {
+    pub(crate) fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }
 
     /// Total decoded duration (ns) of dropped access units.
-    pub fn dropped_duration_ns(&self) -> u64 {
+    pub(crate) fn dropped_duration_ns(&self) -> u64 {
         self.tally.dropped_duration_ns()
     }
 }

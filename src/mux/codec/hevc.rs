@@ -115,7 +115,7 @@ fn hevc_first_slice_coding_type(
 /// HEVC (H.265) Annex B → MKV codec parser: extracts VPS/SPS/PPS for the hvcC
 /// codecPrivate, detects IRAP keyframes, and converts each PES access unit into
 /// length-prefixed NAL units. Implements [`CodecParser`].
-pub struct HevcParser {
+pub(crate) struct HevcParser {
     vps: ParamSet,
     sps: ParamSet,
     pps: ParamSet,

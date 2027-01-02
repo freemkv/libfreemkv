@@ -11,7 +11,7 @@ use super::types::UnitKey;
 
 /// What the decode should do with one AACS aligned unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnitDisposition {
+pub(crate) enum UnitDisposition {
     /// Outside every forensic segment: ordinary content, decrypt with the
     /// default (index-0) unit key.
     Default,
@@ -33,7 +33,7 @@ pub enum UnitDisposition {
 /// index. `None` when only default (index-0) keys are held — i.e. no
 /// index source answered, so forensic segments are not decodable. A disc has
 /// exactly one index; should keys of several be supplied, the lowest wins.
-pub fn resolve_disc_index(unit_keys: &[UnitKey]) -> Option<u8> {
+pub(crate) fn resolve_disc_index(unit_keys: &[UnitKey]) -> Option<u8> {
     unit_keys
         .iter()
         .map(|k| k.index_number)
@@ -44,7 +44,7 @@ pub fn resolve_disc_index(unit_keys: &[UnitKey]) -> Option<u8> {
 /// Classify the AACS aligned unit at `unit_offset` (clip-relative bytes) given
 /// the forensic segment map and the disc's resolved index (`None` if no
 /// index key is held).
-pub fn unit_disposition(
+pub(crate) fn unit_disposition(
     unit_offset: u64,
     segments: &[Segment],
     disc_index: Option<u8>,

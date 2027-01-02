@@ -83,7 +83,7 @@ const MAX_AC3_BUF: usize = 1024 * 1024;
 // Access units one call may return, as for TrueHD. In a full buffer that allows 256 bytes each.
 const MAX_UNITS_PER_CALL: usize = 65_536;
 
-pub struct Ac3Parser {
+pub(crate) struct Ac3Parser {
     /// Leftover bytes from previous PES (incomplete frame at end), each still
     /// attributable to the packet that carried it — so an access unit that
     /// began in an earlier packet takes THAT packet's source offset, not the
@@ -159,12 +159,12 @@ impl Ac3Parser {
     }
 
     /// Access units dropped as undecodable so far. `lost_units` is what reaches the run result.
-    pub fn dropped_frames(&self) -> u64 {
+    pub(crate) fn dropped_frames(&self) -> u64 {
         self.tally.dropped_frames()
     }
 
     /// Total decoded duration (ns) of dropped access units.
-    pub fn dropped_duration_ns(&self) -> u64 {
+    pub(crate) fn dropped_duration_ns(&self) -> u64 {
         self.tally.dropped_duration_ns()
     }
 

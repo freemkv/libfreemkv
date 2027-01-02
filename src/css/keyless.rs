@@ -148,7 +148,7 @@ fn recover_title_key_from_plain(
 /// Production cracks via [`crack_title_key`], which derives its own crib; only this module's
 /// unit tests call this. It stays `pub` because it is part of the published API.
 #[doc(hidden)]
-pub fn recover_title_key(sector: &[u8], plain: &[u8]) -> Option<[u8; 5]> {
+pub(crate) fn recover_title_key(sector: &[u8], plain: &[u8]) -> Option<[u8; 5]> {
     if sector.len() < SECTOR_BYTES || plain.len() < 10 {
         return None;
     }
@@ -187,7 +187,7 @@ fn descramble_matches(sector: &[u8], title: &[u8; 5], plain: &[u8]) -> bool {
 /// Crack the CSS title key from one scrambled sector with no external crib.
 /// The crib is the periodic cleartext run before 0x80 (see `attack_crib`),
 /// continued into the encrypted region and fed to `recover_title_key_from_plain`.
-pub fn crack_title_key(sector: &[u8]) -> Option<[u8; 5]> {
+pub(crate) fn crack_title_key(sector: &[u8]) -> Option<[u8; 5]> {
     if sector.len() < SECTOR_BYTES {
         return None;
     }

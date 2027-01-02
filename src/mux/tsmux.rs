@@ -161,7 +161,7 @@ impl Track {
 /// Constructed over an output writer and a slice of per-track PIDs. The `track` index passed to
 /// [`TsMuxer::write_frame`] and [`TsMuxer::set_codec_private`] is the position in that PID
 /// slice.
-pub struct TsMuxer<W: Write> {
+pub(crate) struct TsMuxer<W: Write> {
     writer: W,
     tracks: Vec<Track>,
     /// Global PTS origin in integer 90 kHz ticks, seeded by the FIRST frame of any
@@ -411,7 +411,7 @@ impl<W: Write> TsMuxer<W> {
     /// `track` is the index into the PID slice passed to [`TsMuxer::new`].
     /// Returns [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange)
     /// for an out-of-range index.
-    pub fn set_codec_private(&mut self, track: usize, data: Vec<u8>) -> io::Result<()> {
+    pub(crate) fn set_codec_private(&mut self, track: usize, data: Vec<u8>) -> io::Result<()> {
         let t = self.track_mut(track)?;
         t.codec_private = Some(data);
         t.param_sets.clear();
@@ -424,7 +424,7 @@ impl<W: Write> TsMuxer<W> {
     /// [`Track::codec`]. Ignored (harmlessly) for a non-video track.
     /// Returns [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange) for
     /// an out-of-range index.
-    pub fn set_video_codec(&mut self, track: usize, codec: Codec) -> io::Result<()> {
+    pub(crate) fn set_video_codec(&mut self, track: usize, codec: Codec) -> io::Result<()> {
         self.track_mut(track)?.codec = codec;
         Ok(())
     }
@@ -435,7 +435,7 @@ impl<W: Write> TsMuxer<W> {
     /// `track` is the index into the PID slice passed to [`TsMuxer::new`].
     /// Returns [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange)
     /// for an out-of-range index.
-    pub fn write_frame(
+    pub(crate) fn write_frame(
         &mut self,
         track: usize,
         pts_ns: i64,

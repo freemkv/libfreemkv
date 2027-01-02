@@ -180,7 +180,7 @@ impl WritebackFile {
     /// Share `flush`'s counters (§2.10 item 3): give it the pipeline consumer's
     /// [`Liveness`](crate::halt::Liveness) so a flushing `close()` counts as progress.
     /// Call before the first write.
-    pub fn set_flush_progress(&mut self, flush: FlushProgress) {
+    pub(crate) fn set_flush_progress(&mut self, flush: FlushProgress) {
         flush.note_total(self.flush.bytes_total());
         if self.flush.gave_up() {
             flush.note_gave_up();
@@ -193,7 +193,7 @@ impl WritebackFile {
     }
 
     /// This file's flush counters: accepted writes and completed flushes.
-    pub fn flush_progress(&self) -> &FlushProgress {
+    pub(crate) fn flush_progress(&self) -> &FlushProgress {
         &self.flush
     }
 
@@ -312,7 +312,7 @@ impl WritebackFile {
     /// extent-preallocation primitive (Linux `fallocate(KEEP_SIZE)`, macOS `F_PREALLOCATE`;
     /// no-op on platforms without one). The reported file size is unchanged — only the on-disk
     /// extent allocation is preallocated.
-    pub fn create_with_size_hint(path: &Path, size_bytes: u64) -> io::Result<Self> {
+    pub(crate) fn create_with_size_hint(path: &Path, size_bytes: u64) -> io::Result<Self> {
         let file = File::create(path)?;
         let reserved = platform::preallocate(&file, size_bytes);
         let mut w = Self::new(file)?;

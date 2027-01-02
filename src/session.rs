@@ -383,7 +383,7 @@ impl DiscSession {
     }
 
     /// Mutable access to the scanned disc, if [`Self::scan`] has run.
-    pub fn disc_mut(&mut self) -> Option<&mut Disc> {
+    pub(crate) fn disc_mut(&mut self) -> Option<&mut Disc> {
         self.disc.as_mut()
     }
 

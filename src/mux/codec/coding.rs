@@ -14,7 +14,7 @@
 /// - MPEG-2 `picture_coding_type` (ISO/IEC 13818-2 §6.3.8): 1→I, 2→P, 3→B.
 /// - H.264/HEVC: slice type / IDR detection → I for intra-coded keyframes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodingType {
+pub(crate) enum CodingType {
     /// Intra-coded (I / IDR) — independently decodable, a cue/keyframe point.
     I,
     /// Predicted (P) — references earlier pictures.
@@ -45,7 +45,7 @@ pub enum FieldOrder {
 /// struct is the raw record the agnostic accessors derive from. Consumers do
 /// NOT read these fields directly — they go through [`PictureInfo`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Mpeg2Coding {
+pub(crate) struct Mpeg2Coding {
     /// `top_field_first` (picture coding extension) for a frame picture; for a
     /// field picture (§6.3.10 forces it 0) the pair's field order, set by the parser.
     pub top_field_first: bool,
@@ -65,7 +65,7 @@ pub struct Mpeg2Coding {
 /// that have not yet had their field/pulldown signals wired carry `None` for
 /// `field_order` via the accessor (the arm exists, the bits do not).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodingDetail {
+pub(crate) enum CodingDetail {
     /// MPEG-2 Video (ISO/IEC 13818-2) picture coding extension signals.
     Mpeg2(Mpeg2Coding),
     /// A codec that reports coding type but no field/pulldown detail yet
@@ -80,7 +80,7 @@ pub enum CodingDetail {
 /// (never fabricated). Content light is optional: some UHD discs omit that SEI. Values are stored in raw SEI integer units, not yet
 /// scaled to the Matroska float domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Hdr10Metadata {
+pub(crate) struct Hdr10Metadata {
     /// `display_primaries_x[c]` / `display_primaries_y[c]` for c = 0,1,2.
     /// Per H.265 D.3.28 the SEI order is c=0 → Green, c=1 → Blue, c=2 → Red.
     /// Stored here in that SAME SEI order; the muxer maps to Matroska's R/G/B
@@ -106,7 +106,7 @@ pub struct Hdr10Metadata {
 /// muxer reads through the accessors below. Raw codec signals live in
 /// [`CodingDetail`]; consumers MUST use the accessors, never the inner fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PictureInfo {
+pub(crate) struct PictureInfo {
     /// Agnostic coding type (I/P/B). Set by every video parser that fills
     /// `coding`, derived from the codec's own picture/slice type.
     coding_type: CodingType,
@@ -136,7 +136,7 @@ impl PictureInfo {
 
     /// Build a `PictureInfo` for a codec that only reports its coding type
     /// (no field/pulldown detail decoded yet): H.264, HEVC, VC-1.
-    pub fn coding_type_only(coding_type: CodingType) -> Self {
+    pub(crate) fn coding_type_only(coding_type: CodingType) -> Self {
         Self {
             coding_type,
             detail: CodingDetail::CodingTypeOnly,
@@ -148,7 +148,7 @@ impl PictureInfo {
     /// Attach measured HDR10 static metadata (HEVC SEI) to this picture, for builder-style
     /// use. `None` until the mastering-display SEI has been seen, so an SDR track never
     /// carries fabricated colour-volume data.
-    pub fn with_hdr10(mut self, hdr10: Option<Hdr10Metadata>) -> Self {
+    pub(crate) fn with_hdr10(mut self, hdr10: Option<Hdr10Metadata>) -> Self {
         self.hdr10 = hdr10;
         self
     }
@@ -174,7 +174,7 @@ impl PictureInfo {
 
     /// Agnostic coding type (I/P/B). The single signal for cue/keyframe marking
     /// and B-frame display ordering.
-    pub fn coding_type(&self) -> CodingType {
+    pub(crate) fn coding_type(&self) -> CodingType {
         self.coding_type
     }
 
@@ -182,7 +182,7 @@ impl PictureInfo {
     /// determine it (signal absent / not yet wired). MPEG-2: derived from
     /// `top_field_first` (the pair's order for field pictures) and the progressive flags (ISO/IEC 13818-2 §6.3.10) —
     /// a progressive frame/sequence reports [`FieldOrder::Progressive`].
-    pub fn field_order(&self) -> Option<FieldOrder> {
+    pub(crate) fn field_order(&self) -> Option<FieldOrder> {
         match self.detail {
             CodingDetail::Mpeg2(m) => {
                 if !m.frame_picture {
@@ -212,7 +212,7 @@ impl PictureInfo {
     /// progressive sequence); an rff bit on a non-progressive interlaced frame is
     /// spec-forbidden (§6.3.10) and is treated as 2. Codecs without pulldown
     /// signalling report the normal 2 fields.
-    pub fn nb_fields(&self) -> u8 {
+    pub(crate) fn nb_fields(&self) -> u8 {
         match self.detail {
             CodingDetail::Mpeg2(m) => {
                 if !m.frame_picture {
@@ -235,7 +235,7 @@ impl PictureInfo {
 
     /// Whether this picture is progressive, or `None` when the codec did not
     /// signal it. MPEG-2: `progressive_sequence || progressive_frame`.
-    pub fn progressive(&self) -> Option<bool> {
+    pub(crate) fn progressive(&self) -> Option<bool> {
         match self.detail {
             CodingDetail::Mpeg2(m) => Some(m.progressive_sequence || m.progressive_frame),
             CodingDetail::CodingTypeOnly => None,

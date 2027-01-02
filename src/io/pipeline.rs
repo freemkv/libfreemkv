@@ -82,10 +82,10 @@ mod state {
     /// The consumer has committed to `close()` (finalising the output). The caller
     /// can no longer abandon it; it must wait for the result it is about to
     /// produce.
-    pub const CLOSING: u8 = 2;
+    pub(crate) const CLOSING: u8 = 2;
     /// The consumer committed to finalising after the op token was cancelled: it runs
     /// `Sink::close_stopped` (the output stays `*.partial`), and gets one grace (§2.5).
-    pub const CLOSING_STOPPED: u8 = 3;
+    pub(crate) const CLOSING_STOPPED: u8 = 3;
 }
 
 fn join_result<R>(r: thread::Result<Result<R, Error>>) -> Result<R, Error> {
@@ -201,7 +201,7 @@ pub const DEFAULT_PIPELINE_DEPTH: usize = 4;
 
 /// Write pipeline depth: deeper than the default (16 vs 4), so the producer keeps
 /// running while a slow flush (`sync_file_range`, NFS drain) blocks the consumer.
-pub const WRITE_PIPELINE_DEPTH: usize = 16;
+pub(crate) const WRITE_PIPELINE_DEPTH: usize = 16;
 
 /// Channel depth for write-through pipelines: the producer is never more than two items
 /// ahead. When `send` returns, every item before the last two sent has been applied; the
@@ -306,7 +306,7 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
     /// Like [`Pipeline::spawn_named`], with the consumer's [`Liveness`] supplied, so the
     /// sink's output (a [`WritebackFile`](crate::io::WritebackFile) given the same counter)
     /// shares it (stop design §2.10 item 3).
-    pub fn spawn_named_with_progress<S: Sink<I, Output = R>>(
+    pub(crate) fn spawn_named_with_progress<S: Sink<I, Output = R>>(
         name: &str,
         depth: usize,
         sink: S,
@@ -494,7 +494,7 @@ impl<I: Send + 'static, R: Send + 'static> Pipeline<I, R> {
     /// that close's own result; only a close leaked after its grace gives `Halted`. The
     /// first token set wins;
     /// [`finish_with_halt`](Self::finish_with_halt) sets its `halt` if none was.
-    pub fn set_op_token(&self, halt: &Halt) {
+    pub(crate) fn set_op_token(&self, halt: &Halt) {
         let _ = self.op.set(halt.clone());
     }
 

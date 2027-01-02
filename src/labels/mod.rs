@@ -34,7 +34,8 @@ use crate::udf::UdfFs;
 // Re-export bdmt's public type so callers can construct/inspect
 // disc-level metadata via `labels::DiscMetadata`. The module itself
 // stays private — analyze() drives the parse path.
-pub use bdmt::DiscMetadata;
+#[allow(unused_imports)]
+pub(crate) use bdmt::{DiscMetadata};
 pub(crate) use bdmt::{display_text, is_bdmt_filename, title_element};
 
 /// The one elementary stream a label describes, named the way the disc names
@@ -45,7 +46,7 @@ pub(crate) use bdmt::{display_text, is_bdmt_filename, title_element};
 /// This is the same key `apply_labels` already binds anchor facts through, so
 /// a label that carries one needs no ordinal, no sequence and no guess.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct StreamId {
+pub(crate) struct StreamId {
     /// Clip filename without extension (e.g. "00294"), matching
     /// [`crate::disc::Clip::clip_id`].
     pub clip_id: String,
@@ -55,7 +56,7 @@ pub struct StreamId {
 
 /// A stream label extracted from disc config files.
 #[derive(Debug, Clone)]
-pub struct StreamLabel {
+pub(crate) struct StreamLabel {
     /// Which elementary stream this label describes, when its source stated it.
     ///
     /// `Some` for MPLS-derived labels, and for Deluxe labels bound to the playlist
@@ -153,7 +154,7 @@ pub enum Confidence {
 /// the real feature on size/duration, but it can't forge the authoring id.
 /// Best-effort: an unknown field is `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FeaturePlaylistHint {
+pub(crate) struct FeaturePlaylistHint {
     /// Playlist number (e.g. 222 for `00222.mpls`) when the authoring id parses.
     pub playlist_id: Option<u16>,
     /// Playlist filename (e.g. "00222.mpls") when derivable.
@@ -240,7 +241,7 @@ pub(crate) fn stated_duration_secs(element: &str, keys: &[&str]) -> Option<u64> 
 /// `Authored` labels are read from authored metadata (menus, manifests, art).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum EvidenceKind {
+pub(crate) enum EvidenceKind {
     Structural,
     Authored,
 }
@@ -250,7 +251,7 @@ pub enum EvidenceKind {
 /// with `labels.is_empty()` is also a "no labels" case but reachable
 /// via the analyzer.
 #[derive(Debug, Clone)]
-pub struct ParseResult {
+pub(crate) struct ParseResult {
     pub labels: Vec<StreamLabel>,
     pub confidence: Confidence,
     /// Whether these labels come from disc structure or authored metadata.
@@ -880,7 +881,7 @@ pub(crate) fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
 /// Fill in default labels for any streams that don't have one.
 /// Runs after BD-J label extraction — fills gaps with codec + channel descriptions.
 /// This is the central place for all fallback label generation.
-pub fn fill_defaults(titles: &mut [crate::disc::DiscTitle]) {
+pub(crate) fn fill_defaults(titles: &mut [crate::disc::DiscTitle]) {
     use crate::disc::Stream;
 
     for title in titles.iter_mut() {
@@ -1463,7 +1464,7 @@ fn collect_chapter_summary(reader: &mut dyn SectorSource, udf: &UdfFs) -> Vec<Ch
 /// Result of [`analyze`].
 #[doc(hidden)]
 #[derive(Debug, Clone)]
-pub struct LabelAnalysis {
+pub(crate) struct LabelAnalysis {
     /// Which parser was SELECTED — the one whose `ParseResult` had
     /// the highest confidence among non-empty results (array order
     /// tiebreaker). `None` means either no parser recognized the
@@ -1507,7 +1508,7 @@ pub struct LabelAnalysis {
 /// One row of the per-playlist chapter summary in `LabelAnalysis`.
 #[doc(hidden)]
 #[derive(Debug, Clone)]
-pub struct ChapterSummary {
+pub(crate) struct ChapterSummary {
     pub playlist: String,
     pub chapter_count: usize,
     pub duration_secs: f64,

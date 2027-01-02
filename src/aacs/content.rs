@@ -28,7 +28,7 @@ pub const ALIGNED_UNIT_SECTORS: u32 = (ALIGNED_UNIT_LEN / SECTOR_BYTES) as u32;
 ///
 /// `saturating_sub` keeps `lba < unit_base` well-defined (clamped to 0, a unit boundary)
 /// instead of a `wrapping_sub` mod-3 underflow trap.
-pub fn is_unit_aligned(lba: u32, unit_base: u32) -> bool {
+pub(crate) fn is_unit_aligned(lba: u32, unit_base: u32) -> bool {
     lba.saturating_sub(unit_base)
         .is_multiple_of(ALIGNED_UNIT_SECTORS)
 }
@@ -73,7 +73,7 @@ fn any_pack_scrambled(buf: &[u8]) -> bool {
 /// encrypted unit truncated across a buffer/extent boundary — a fragment we cannot
 /// CBC-decrypt and must not emit as clear. `false` for a slice too short to hold
 /// the flag byte. Same clip-anchored-read caveat as [`aacs_unit_encrypted`].
-pub fn aacs_unit_seed_encrypted(unit: &[u8], format: crate::disc::ContentFormat) -> bool {
+pub(crate) fn aacs_unit_seed_encrypted(unit: &[u8], format: crate::disc::ContentFormat) -> bool {
     use crate::disc::ContentFormat;
     match format {
         ContentFormat::BdTs => unit.first().is_some_and(|b| b & 0xC0 != 0),
@@ -303,7 +303,7 @@ pub fn ts_sync_count(unit: &[u8]) -> usize {
 
 /// The most sync bytes [`ts_sync_count`] can find in `unit`: one per BD-TS packet, a trailing
 /// partial one included when its sync byte is there.
-pub fn ts_packet_total(unit: &[u8]) -> usize {
+pub(crate) fn ts_packet_total(unit: &[u8]) -> usize {
     // Offsets 4, 196, ... below the length.
     unit.len()
         .saturating_sub(4)

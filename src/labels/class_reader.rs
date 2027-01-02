@@ -47,7 +47,7 @@ pub type Result<T> = std::result::Result<T, Error>;
     dead_code,
     reason = "every JVMS 4.4 tag is decoded; label parsers read only some payloads"
 )]
-pub enum CpInfo {
+pub(crate) enum CpInfo {
     /// Index 0 is unused per spec; the slot after Long/Double is also unused.
     Empty,
     Utf8(String),
@@ -100,7 +100,7 @@ pub enum CpInfo {
     },
 }
 
-pub struct ConstantPool {
+pub(crate) struct ConstantPool {
     entries: Vec<CpInfo>,
 }
 
@@ -156,7 +156,7 @@ impl ConstantPool {
     /// For `ldc` / `ldc_w` operands: resolve a constant-pool index to a
     /// best-effort string. Supports Utf8, String, Integer, Float, Long,
     /// Double, and Class.
-    pub fn load_constant_display(&self, index: u16) -> Option<String> {
+    pub(crate) fn load_constant_display(&self, index: u16) -> Option<String> {
         Some(match self.get(index)? {
             CpInfo::Utf8(s) => format!("utf8:{:?}", s),
             CpInfo::String { string_index } => {
@@ -175,7 +175,7 @@ impl ConstantPool {
 
     /// Resolve a `CONSTANT_Fieldref` / `Methodref` / `InterfaceMethodref`
     /// to (owning_class_name, member_name, descriptor).
-    pub fn member_ref(&self, index: u16) -> Option<MemberRef<'_>> {
+    pub(crate) fn member_ref(&self, index: u16) -> Option<MemberRef<'_>> {
         let (class_index, nt_index) = match self.get(index)? {
             CpInfo::Fieldref {
                 class_index,
@@ -222,7 +222,7 @@ impl ConstantPool {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct MemberRef<'a> {
+pub(crate) struct MemberRef<'a> {
     pub class_name: &'a str,
     pub name: &'a str,
     pub descriptor: &'a str,
@@ -236,7 +236,7 @@ pub struct MemberRef<'a> {
     dead_code,
     reason = "walked in full per JVMS 4.1; label parsers read the pool and methods"
 )]
-pub struct ClassFile {
+pub(crate) struct ClassFile {
     pub minor_version: u16,
     pub major_version: u16,
     pub constant_pool: ConstantPool,
@@ -253,14 +253,14 @@ pub struct ClassFile {
     dead_code,
     reason = "walked in full per JVMS 4.5/4.6; of the attributes only `Code` is kept"
 )]
-pub struct Member {
+pub(crate) struct Member {
     pub access_flags: u16,
     pub name_index: u16,
     pub descriptor_index: u16,
     pub attributes: Vec<Attribute>,
 }
 
-pub struct Attribute {
+pub(crate) struct Attribute {
     pub name_index: u16,
     pub info: Vec<u8>,
 }
@@ -326,12 +326,12 @@ impl ClassFile {
             + attributes(&self.attributes)
     }
 
-    pub fn this_class_name(&self) -> Option<&str> {
+    pub(crate) fn this_class_name(&self) -> Option<&str> {
         self.constant_pool.class_name(self.this_class)
     }
 
     #[cfg(test)]
-    pub fn super_class_name(&self) -> Option<&str> {
+    pub(crate) fn super_class_name(&self) -> Option<&str> {
         self.constant_pool.class_name(self.super_class)
     }
 
@@ -341,7 +341,7 @@ impl ClassFile {
     }
 
     #[cfg(test)]
-    pub fn member_descriptor<'a>(&'a self, m: &Member) -> Option<&'a str> {
+    pub(crate) fn member_descriptor<'a>(&'a self, m: &Member) -> Option<&'a str> {
         self.constant_pool.utf8(m.descriptor_index)
     }
 }
@@ -359,7 +359,7 @@ impl Member {
     }
 }
 
-pub struct CodeAttribute<'a> {
+pub(crate) struct CodeAttribute<'a> {
     pub max_stack: u16,
     #[expect(
         dead_code,
@@ -570,13 +570,13 @@ fn read_attributes(r: &mut Reader<'_>, pool: &ConstantPool) -> Result<Vec<Attrib
 // Bytecode iterator
 // ---------------------------------------------------------------------------
 
-pub struct Instructions<'a> {
+pub(crate) struct Instructions<'a> {
     code: &'a [u8],
     pos: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Instruction<'a> {
+pub(crate) struct Instruction<'a> {
     pub pc: usize,
     pub opcode: u8,
     pub operands: &'a [u8],
@@ -590,13 +590,13 @@ impl Instruction<'_> {
     }
 
     /// Operand as a single u8 (e.g. ldc cp index, bipush value).
-    pub fn operand_u8(&self) -> Option<u8> {
+    pub(crate) fn operand_u8(&self) -> Option<u8> {
         self.operands.first().copied()
     }
 
     /// Operand as a big-endian u16 (e.g. ldc_w/new/getstatic cp index,
     /// branch offset for if*/goto).
-    pub fn operand_u16(&self) -> Option<u16> {
+    pub(crate) fn operand_u16(&self) -> Option<u16> {
         be16_at(self.operands, 0)
     }
 
@@ -606,7 +606,7 @@ impl Instruction<'_> {
     /// invokedynamic, checkcast, instanceof, anewarray, multianewarray,
     /// ldc with cp index in `operands[0]` — return the index. Returns
     /// None for opcodes whose operand is not a CP index.
-    pub fn cp_index(&self) -> Option<u16> {
+    pub(crate) fn cp_index(&self) -> Option<u16> {
         match self.opcode {
             // ldc: 1-byte cp index, zero-extended
             LDC => self.operand_u8().map(u16::from),
@@ -691,103 +691,103 @@ fn instruction_size(code: &[u8], pc: usize) -> Option<usize> {
 
 // Opcode table: named opcode constants for the ones we walk in the parser.
 pub const NOP: u8 = 0x00;
-pub const ACONST_NULL: u8 = 0x01;
-pub const ICONST_M1: u8 = 0x02;
-pub const ICONST_0: u8 = 0x03;
-pub const ICONST_1: u8 = 0x04;
-pub const ICONST_2: u8 = 0x05;
-pub const ICONST_3: u8 = 0x06;
-pub const ICONST_4: u8 = 0x07;
-pub const ICONST_5: u8 = 0x08;
-pub const BIPUSH: u8 = 0x10;
-pub const SIPUSH: u8 = 0x11;
-pub const LDC: u8 = 0x12;
-pub const LDC_W: u8 = 0x13;
-pub const LDC2_W: u8 = 0x14;
-pub const ILOAD: u8 = 0x15;
-pub const LLOAD: u8 = 0x16;
-pub const FLOAD: u8 = 0x17;
-pub const DLOAD: u8 = 0x18;
-pub const ALOAD: u8 = 0x19;
-pub const ISTORE: u8 = 0x36;
-pub const ASTORE: u8 = 0x3A;
-pub const IASTORE: u8 = 0x4F;
-pub const AASTORE: u8 = 0x53;
-pub const SASTORE: u8 = 0x56;
-pub const FCONST_0: u8 = 0x0B;
-pub const FCONST_2: u8 = 0x0D;
-pub const DCONST_1: u8 = 0x0F;
+pub(crate) const ACONST_NULL: u8 = 0x01;
+pub(crate) const ICONST_M1: u8 = 0x02;
+pub(crate) const ICONST_0: u8 = 0x03;
+pub(crate) const ICONST_1: u8 = 0x04;
+pub(crate) const ICONST_2: u8 = 0x05;
+pub(crate) const ICONST_3: u8 = 0x06;
+pub(crate) const ICONST_4: u8 = 0x07;
+pub(crate) const ICONST_5: u8 = 0x08;
+pub(crate) const BIPUSH: u8 = 0x10;
+pub(crate) const SIPUSH: u8 = 0x11;
+pub(crate) const LDC: u8 = 0x12;
+pub(crate) const LDC_W: u8 = 0x13;
+pub(crate) const LDC2_W: u8 = 0x14;
+pub(crate) const ILOAD: u8 = 0x15;
+pub(crate) const LLOAD: u8 = 0x16;
+pub(crate) const FLOAD: u8 = 0x17;
+pub(crate) const DLOAD: u8 = 0x18;
+pub(crate) const ALOAD: u8 = 0x19;
+pub(crate) const ISTORE: u8 = 0x36;
+pub(crate) const ASTORE: u8 = 0x3A;
+pub(crate) const IASTORE: u8 = 0x4F;
+pub(crate) const AASTORE: u8 = 0x53;
+pub(crate) const SASTORE: u8 = 0x56;
+pub(crate) const FCONST_0: u8 = 0x0B;
+pub(crate) const FCONST_2: u8 = 0x0D;
+pub(crate) const DCONST_1: u8 = 0x0F;
 pub const POP: u8 = 0x57;
-pub const POP2: u8 = 0x58;
+pub(crate) const POP2: u8 = 0x58;
 pub const DUP: u8 = 0x59;
-pub const GOTO: u8 = 0xA7;
+pub(crate) const GOTO: u8 = 0xA7;
 pub const RETURN: u8 = 0xB1;
-pub const IINC: u8 = 0x84;
-pub const RET: u8 = 0xA9;
-pub const TABLESWITCH: u8 = 0xAA;
-pub const LOOKUPSWITCH: u8 = 0xAB;
-pub const GETSTATIC: u8 = 0xB2;
-pub const PUTSTATIC: u8 = 0xB3;
-pub const GETFIELD: u8 = 0xB4;
-pub const PUTFIELD: u8 = 0xB5;
-pub const INVOKEVIRTUAL: u8 = 0xB6;
-pub const INVOKESPECIAL: u8 = 0xB7;
-pub const INVOKESTATIC: u8 = 0xB8;
-pub const INVOKEINTERFACE: u8 = 0xB9;
-pub const INVOKEDYNAMIC: u8 = 0xBA;
+pub(crate) const IINC: u8 = 0x84;
+pub(crate) const RET: u8 = 0xA9;
+pub(crate) const TABLESWITCH: u8 = 0xAA;
+pub(crate) const LOOKUPSWITCH: u8 = 0xAB;
+pub(crate) const GETSTATIC: u8 = 0xB2;
+pub(crate) const PUTSTATIC: u8 = 0xB3;
+pub(crate) const GETFIELD: u8 = 0xB4;
+pub(crate) const PUTFIELD: u8 = 0xB5;
+pub(crate) const INVOKEVIRTUAL: u8 = 0xB6;
+pub(crate) const INVOKESPECIAL: u8 = 0xB7;
+pub(crate) const INVOKESTATIC: u8 = 0xB8;
+pub(crate) const INVOKEINTERFACE: u8 = 0xB9;
+pub(crate) const INVOKEDYNAMIC: u8 = 0xBA;
 pub const NEW: u8 = 0xBB;
-pub const NEWARRAY: u8 = 0xBC;
-pub const ANEWARRAY: u8 = 0xBD;
-pub const CHECKCAST: u8 = 0xC0;
-pub const INSTANCEOF: u8 = 0xC1;
-pub const WIDE: u8 = 0xC4;
-pub const MULTIANEWARRAY: u8 = 0xC5;
-pub const LCONST_0: u8 = 0x09;
-pub const LCONST_1: u8 = 0x0A;
-pub const DCONST_0: u8 = 0x0E;
-pub const LLOAD_0: u8 = 0x1E;
-pub const LLOAD_3: u8 = 0x21;
-pub const DLOAD_0: u8 = 0x26;
-pub const DLOAD_3: u8 = 0x29;
-pub const ALOAD_3: u8 = 0x2D;
-pub const IALOAD: u8 = 0x2E;
-pub const LALOAD: u8 = 0x2F;
-pub const DALOAD: u8 = 0x31;
-pub const SALOAD: u8 = 0x35;
-pub const ASTORE_3: u8 = 0x4E;
-pub const DUP_X1: u8 = 0x5A;
-pub const DUP_X2: u8 = 0x5B;
-pub const DUP2: u8 = 0x5C;
-pub const DUP2_X1: u8 = 0x5D;
-pub const DUP2_X2: u8 = 0x5E;
-pub const SWAP: u8 = 0x5F;
-pub const IADD: u8 = 0x60;
-pub const DREM: u8 = 0x73;
-pub const INEG: u8 = 0x74;
-pub const DNEG: u8 = 0x77;
-pub const ISHL: u8 = 0x78;
-pub const LXOR: u8 = 0x83;
-pub const I2L: u8 = 0x85;
-pub const I2D: u8 = 0x87;
-pub const L2D: u8 = 0x8A;
-pub const F2L: u8 = 0x8C;
-pub const F2D: u8 = 0x8D;
-pub const D2L: u8 = 0x8F;
-pub const I2S: u8 = 0x93;
-pub const LCMP: u8 = 0x94;
-pub const DCMPG: u8 = 0x98;
-pub const IFEQ: u8 = 0x99;
-pub const IFLE: u8 = 0x9E;
-pub const IF_ICMPEQ: u8 = 0x9F;
-pub const IF_ACMPNE: u8 = 0xA6;
-pub const IRETURN: u8 = 0xAC;
-pub const ARRAYLENGTH: u8 = 0xBE;
-pub const ATHROW: u8 = 0xBF;
-pub const MONITORENTER: u8 = 0xC2;
-pub const MONITOREXIT: u8 = 0xC3;
-pub const IFNULL: u8 = 0xC6;
-pub const IFNONNULL: u8 = 0xC7;
-pub const GOTO_W: u8 = 0xC8;
+pub(crate) const NEWARRAY: u8 = 0xBC;
+pub(crate) const ANEWARRAY: u8 = 0xBD;
+pub(crate) const CHECKCAST: u8 = 0xC0;
+pub(crate) const INSTANCEOF: u8 = 0xC1;
+pub(crate) const WIDE: u8 = 0xC4;
+pub(crate) const MULTIANEWARRAY: u8 = 0xC5;
+pub(crate) const LCONST_0: u8 = 0x09;
+pub(crate) const LCONST_1: u8 = 0x0A;
+pub(crate) const DCONST_0: u8 = 0x0E;
+pub(crate) const LLOAD_0: u8 = 0x1E;
+pub(crate) const LLOAD_3: u8 = 0x21;
+pub(crate) const DLOAD_0: u8 = 0x26;
+pub(crate) const DLOAD_3: u8 = 0x29;
+pub(crate) const ALOAD_3: u8 = 0x2D;
+pub(crate) const IALOAD: u8 = 0x2E;
+pub(crate) const LALOAD: u8 = 0x2F;
+pub(crate) const DALOAD: u8 = 0x31;
+pub(crate) const SALOAD: u8 = 0x35;
+pub(crate) const ASTORE_3: u8 = 0x4E;
+pub(crate) const DUP_X1: u8 = 0x5A;
+pub(crate) const DUP_X2: u8 = 0x5B;
+pub(crate) const DUP2: u8 = 0x5C;
+pub(crate) const DUP2_X1: u8 = 0x5D;
+pub(crate) const DUP2_X2: u8 = 0x5E;
+pub(crate) const SWAP: u8 = 0x5F;
+pub(crate) const IADD: u8 = 0x60;
+pub(crate) const DREM: u8 = 0x73;
+pub(crate) const INEG: u8 = 0x74;
+pub(crate) const DNEG: u8 = 0x77;
+pub(crate) const ISHL: u8 = 0x78;
+pub(crate) const LXOR: u8 = 0x83;
+pub(crate) const I2L: u8 = 0x85;
+pub(crate) const I2D: u8 = 0x87;
+pub(crate) const L2D: u8 = 0x8A;
+pub(crate) const F2L: u8 = 0x8C;
+pub(crate) const F2D: u8 = 0x8D;
+pub(crate) const D2L: u8 = 0x8F;
+pub(crate) const I2S: u8 = 0x93;
+pub(crate) const LCMP: u8 = 0x94;
+pub(crate) const DCMPG: u8 = 0x98;
+pub(crate) const IFEQ: u8 = 0x99;
+pub(crate) const IFLE: u8 = 0x9E;
+pub(crate) const IF_ICMPEQ: u8 = 0x9F;
+pub(crate) const IF_ACMPNE: u8 = 0xA6;
+pub(crate) const IRETURN: u8 = 0xAC;
+pub(crate) const ARRAYLENGTH: u8 = 0xBE;
+pub(crate) const ATHROW: u8 = 0xBF;
+pub(crate) const MONITORENTER: u8 = 0xC2;
+pub(crate) const MONITOREXIT: u8 = 0xC3;
+pub(crate) const IFNULL: u8 = 0xC6;
+pub(crate) const IFNONNULL: u8 = 0xC7;
+pub(crate) const GOTO_W: u8 = 0xC8;
 
 #[cfg(test)]
 fn opcode_name(op: u8) -> &'static str {

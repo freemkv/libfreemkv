@@ -107,7 +107,7 @@ impl Disc {
     /// Same as [`Disc::read_aacs_inputs`] but over an extracted disc FOLDER.
     ///
     /// `dirimage` builds a UDF volume over the folder, so the files are read exactly as from an ISO.
-    pub fn read_aacs_inputs_from_dir(dir: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>, u8)> {
+    pub(crate) fn read_aacs_inputs_from_dir(dir: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>, u8)> {
         let mut reader = crate::dirimage::DirImage::open(dir)?;
         let udf_fs = udf::read_filesystem(&mut reader)?;
         Self::read_aacs_inputs_from_reader(&mut reader, &udf_fs)
@@ -118,7 +118,7 @@ impl Disc {
     /// resolves a key from them however it likes, through
     /// [`KeyRing`](crate::keys::KeyRing). These files are plaintext UDF metadata — no
     /// AACS handshake or keys are required to read them.
-    pub fn read_aacs_inputs_from_drive(drive: &mut Drive) -> Result<(Vec<u8>, Vec<u8>, u8)> {
+    pub(crate) fn read_aacs_inputs_from_drive(drive: &mut Drive) -> Result<(Vec<u8>, Vec<u8>, u8)> {
         // The wired key may be another disc's, and key files are never bus-encrypted.
         let wired = drive.take_bus_stage();
         let inputs = Self::key_inputs_live(drive);

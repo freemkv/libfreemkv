@@ -57,7 +57,7 @@ pub(crate) fn variant_data_record(records: &[MkbRecord]) -> Option<&[u8]> {
 /// is only truly pinned by running the full chain against the `0x86` verify with
 /// a covering key. Until then a wrong nonce can only fail that final gate, never
 /// emit a bad key.
-pub fn variant_nonce(records: &[MkbRecord]) -> Option<[u8; 16]> {
+pub(crate) fn variant_nonce(records: &[MkbRecord]) -> Option<[u8; 16]> {
     let body = variant_data_record(records)?;
     if body.len() < 16 {
         return None;
@@ -84,7 +84,7 @@ use super::derive::{VERIFY_MAGIC, decrypt_xor_uv, slots, validate_processing_key
 /// processing key and the matching `uv` slot — both needed as inputs
 /// to the variant chain.
 #[derive(Clone, Copy)]
-pub struct ProcessingKeyMatch {
+pub(crate) struct ProcessingKeyMatch {
     /// Processing Key.
     pub kp: [u8; 16],
     /// Subset-difference node number that matched.
@@ -162,7 +162,7 @@ pub fn walk_processing_key(
 /// produce a Media Key. Every variant is a classification only — no
 /// strings, no Display impl beyond the error code.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum MediaKeyVariantError {
+pub(crate) enum MediaKeyVariantError {
     /// MKB carries no Variant records. Caller should fall back to the
     /// classical single-stage derivation.
     NotVariantMkb,

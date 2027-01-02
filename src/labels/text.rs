@@ -20,7 +20,7 @@ pub(super) const PRINTABLE: std::ops::RangeInclusive<u8> = 0x20..=0x7E;
 /// current run. Output strings are guaranteed valid UTF-8 (they're
 /// pure 7-bit ASCII). Strings shorter than `min_len` are dropped; at most
 /// `MAX_STRINGS` are returned, and a cut is logged.
-pub fn extract_ascii_strings(data: &[u8], min_len: usize) -> Vec<String> {
+pub(crate) fn extract_ascii_strings(data: &[u8], min_len: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     for &b in data {
