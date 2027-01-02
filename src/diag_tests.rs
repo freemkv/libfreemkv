@@ -122,10 +122,8 @@ fn opening_capture_new_is_none_when_diag_is_off() {
 }
 
 #[test]
-fn fps_and_tv_system() {
-    assert_eq!(fps_str(FrameRate::F25), "25");
+fn tv_system() {
     assert_eq!(tv_system_str(FrameRate::F25), "PAL");
-    assert_eq!(fps_str(FrameRate::F29_97), "29.97");
     assert_eq!(tv_system_str(FrameRate::F29_97), "NTSC");
     assert_eq!(tv_system_str(FrameRate::F50), "PAL");
     assert_eq!(tv_system_str(FrameRate::F23_976), "NTSC");

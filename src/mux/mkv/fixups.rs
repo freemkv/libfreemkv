@@ -112,7 +112,7 @@ fn layout_text((channels, lfe): Layout) -> Option<String> {
         AudioChannels::Unknown => AudioChannels::from_count(channels),
         named => named,
     };
-    let label = crate::labels::generate_audio_label(&Codec::TrueHd, &layout, false);
+    let label = titles::names::generate_audio_label(&Codec::TrueHd, &layout, false);
     let (_, text) = label.rsplit_once(' ')?;
     is_layout_text(text).then(|| text.to_string())
 }
@@ -131,7 +131,7 @@ fn is_layout_text(text: &str) -> bool {
 // Whether `name` is the label this crate generates for a TrueHD track of a known layout, so
 // its last 3 bytes may be rewritten. Any other name is the disc's or the user's.
 pub(super) fn is_generated_truehd_name(name: &str) -> bool {
-    use crate::labels::{generate_audio_label, generate_audio_label_atmos};
+    use titles::names::{generate_audio_label, generate_audio_label_atmos};
     let unknown = crate::disc::AudioChannels::Unknown;
     name.rsplit_once(' ').is_some_and(|(brand, layout)| {
         is_layout_text(layout)

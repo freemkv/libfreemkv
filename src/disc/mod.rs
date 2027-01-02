@@ -40,7 +40,6 @@ pub use locate::{bytes_bad_in_title, chapter_at_offset, locate_ranges};
 mod mapfile_path;
 #[cfg(test)]
 use mapfile_path::mapfile_path_for;
-mod meta_title;
 mod mount;
 pub(crate) mod pgs_forced_probe;
 mod prefetch;
@@ -73,6 +72,7 @@ use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 use crate::udf;
 
+pub(crate) use titles::DeclaredTrack;
 pub(crate) use titles::mpls::MPLS_TICKS_PER_SEC;
 pub use titles::{
     AudioChannels, AudioStream, BdRegion, Chapter, Clip, ClipId, Codec, CodecKind, ColorSpace,
@@ -80,7 +80,6 @@ pub use titles::{
     HdrFormat, Lang, MP2_EXTENSION_LABEL, MVC_DEPENDENT_LABEL, MeasuredCicp, Resolution,
     SampleRate, Stream, SubtitleStream, TitleRank, TitleSelectionEvidence, VideoStream,
 };
-pub(crate) use titles::{DeclaredTrack, xml_text};
 
 // Re-export label classification enums alongside AudioStream / SubtitleStream
 // so the public surface keeps the structured metadata together. Callers map
@@ -671,7 +670,7 @@ impl Disc {
         titles::sort_canonical(&mut titles, capacity_bytes);
 
         // 4. Metadata + labels
-        let meta_title = Self::read_meta_title(reader, &udf_fs);
+        let meta_title = titles::disc_name(reader, &udf_fs);
         let feature_hint = crate::labels::apply_with(reader, &udf_fs, &mut titles, &scan.playlists);
         drop(scan.playlists);
 
@@ -704,7 +703,7 @@ impl Disc {
                 h.check()?;
             }
         }
-        crate::labels::fill_defaults(&mut titles);
+        titles::fill_defaults(&mut titles);
 
         // 5. Format (AACS MKB generation → BD/UHD/FMTS; tree → HD-DVD/DVD), layers and
         //    region: the DVD's VMG mask, region-free UHD, otherwise not statically recorded.

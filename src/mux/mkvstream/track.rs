@@ -31,12 +31,14 @@ pub(super) fn canonical_audio_lang(raw: &str) -> String {
     if trimmed.is_empty() || trimmed == "und" {
         return String::new();
     }
-    let iso = crate::labels::vocab::iso639_1_to_iso639_2(&trimmed).unwrap_or(&trimmed);
-    if crate::labels::is_specific_language(iso) {
+    let iso = titles::language::iso639_1_to_iso639_2(&trimmed).unwrap_or(&trimmed);
+    if titles::language::is_specific_language(iso) {
         return iso.to_string();
     }
     // The table label matching uses, so both agree on what is one language.
-    crate::labels::iso639_b_to_t(iso).unwrap_or(iso).to_string()
+    titles::language::iso639_b_to_t(iso)
+        .unwrap_or(iso)
+        .to_string()
 }
 
 /// Largest valid 13-bit MPEG-TS PID.
@@ -123,7 +125,7 @@ fn dts_codec_from_name(name: &str) -> (Codec, bool) {
     ]
     .into_iter()
     .find(|(c, secondary)| {
-        let brand = crate::labels::generate_audio_label(c, &AudioChannels::Unknown, *secondary);
+        let brand = titles::names::generate_audio_label(c, &AudioChannels::Unknown, *secondary);
         name.strip_prefix(&*brand)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
     })
@@ -156,7 +158,7 @@ pub(in crate::mux) fn vfw_is_wmv3(codec_private: Option<&[u8]>) -> bool {
 fn iso639_2_from_bcp47(tag: &str) -> String {
     let primary = tag.split('-').next().unwrap_or_default();
     match primary.len() {
-        2 => crate::labels::vocab::iso639_1_to_iso639_2(primary).map(str::to_string),
+        2 => titles::language::iso639_1_to_iso639_2(primary).map(str::to_string),
         3 if primary.bytes().all(|b| b.is_ascii_alphabetic()) => Some(primary.to_ascii_lowercase()),
         _ => None,
     }

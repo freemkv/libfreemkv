@@ -316,7 +316,7 @@ fn truehd_labels_complete_from_the_stream_for_every_sink() {
         let mut s = FakeStream::new(0);
         s.info.streams = vec![Stream::Audio(AudioStream {
             channels: AudioChannels::Surround51,
-            label: crate::labels::generate_audio_label(
+            label: titles::names::generate_audio_label(
                 &Codec::TrueHd,
                 &AudioChannels::Surround51,
                 false,
@@ -342,7 +342,7 @@ fn truehd_labels_complete_from_the_stream_for_every_sink() {
     };
     let dir = tempfile::tempdir().unwrap();
     let json = format!("json://{}", dir.path().join("t.json").display());
-    let atmos = crate::labels::generate_audio_label_atmos(
+    let atmos = titles::names::generate_audio_label_atmos(
         &Codec::TrueHd,
         &AudioChannels::Surround71,
         false,
@@ -370,7 +370,7 @@ fn a_truehd_track_name_describes_the_feature_not_the_bumper() {
     let mut s = FakeStream::new(0);
     s.info.streams = vec![Stream::Audio(AudioStream {
         channels: AudioChannels::Surround51,
-        label: crate::labels::generate_audio_label(
+        label: titles::names::generate_audio_label(
             &Codec::TrueHd,
             &AudioChannels::Surround51,
             false,
@@ -1409,7 +1409,7 @@ impl LpcmSource {
         info.streams = vec![crate::disc::Stream::Audio(crate::disc::AudioStream {
             channels,
             sample_rate: rate,
-            label: crate::labels::generate_audio_label(&lpcm, &channels, false),
+            label: titles::names::generate_audio_label(&lpcm, &channels, false),
             ..parts::audio_stream(0x1100, lpcm)
         })];
         LpcmSource {
@@ -1501,7 +1501,7 @@ fn drive_mux_corrects_lpcm_channels_from_the_parser_layout() {
     };
     assert_eq!(a.channels, AudioChannels::Surround71);
     assert_eq!(a.sample_rate, SampleRate::S96);
-    let want = crate::labels::generate_audio_label(&a.codec, &AudioChannels::Surround71, false);
+    let want = titles::names::generate_audio_label(&a.codec, &AudioChannels::Surround71, false);
     assert_eq!(a.label, want);
 }
 

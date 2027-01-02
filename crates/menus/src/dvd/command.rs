@@ -18,7 +18,7 @@ use crate::bytes::be16;
 /// tests need it. Command types 4-7 are [`Instr::Other`]; unknown special, link and jump
 /// sub-commands are [`Instr::Nop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Instr {
+pub enum Instr {
     Nop,
     /// Stop executing the current command list (resume cell playback).
     Break,
@@ -107,7 +107,7 @@ pub(crate) enum Instr {
 
 /// A compare predicate carried by a command (`byte1` bits 6-4). `None` = always.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Compare {
+pub struct Compare {
     /// Compare op: 1=&,2===,3=!=,4=>=,5=>,6=<=,7=<.
     pub op: u8,
     /// Left register index (GPRM 0-15, SPRM 128+).
@@ -120,7 +120,7 @@ pub(crate) struct Compare {
 
 /// A fully decoded command: its predicate (if any) and the instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Command {
+pub struct Command {
     pub compare: Option<Compare>,
     pub instr: Instr,
     /// Type 2/3 only: a trailing link sub-instruction transfers control
@@ -129,32 +129,32 @@ pub(crate) struct Command {
 }
 
 // Command types — `byte0` bits 7-5.
-pub(crate) const TYPE_SPECIAL: u8 = 0;
-pub(crate) const TYPE_LINK_JUMP: u8 = 1;
-pub(crate) const TYPE_SET_SYSTEM: u8 = 2;
-pub(crate) const TYPE_SET_GPRM: u8 = 3;
+pub const TYPE_SPECIAL: u8 = 0;
+pub const TYPE_LINK_JUMP: u8 = 1;
+pub const TYPE_SET_SYSTEM: u8 = 2;
+pub const TYPE_SET_GPRM: u8 = 3;
 
 // Special (type 0) sub-commands — `byte1` bits 3-0.
-pub(crate) const SP_GOTO: u8 = 1;
-pub(crate) const SP_BREAK: u8 = 2;
+pub const SP_GOTO: u8 = 1;
+pub const SP_BREAK: u8 = 2;
 // SetTmpPML: sets SPRM13 (parental level), then gotos like SP_GOTO when cond holds.
-pub(crate) const SP_SET_TMP_PML: u8 = 3;
+pub const SP_SET_TMP_PML: u8 = 3;
 
 // Jump/Call (type 1, direct=1) sub-commands.
-pub(crate) const JP_EXIT: u8 = 1;
+pub const JP_EXIT: u8 = 1;
 const JP_JUMP_TT: u8 = 2;
 const JP_JUMP_VTS_TT: u8 = 3;
 const JP_JUMP_VTS_PTT: u8 = 5;
-pub(crate) const JP_JUMP_SS: u8 = 6;
-pub(crate) const JP_CALL_SS: u8 = 8;
+pub const JP_JUMP_SS: u8 = 6;
+pub const JP_CALL_SS: u8 = 8;
 
 // Link (type 1, direct=0) sub-commands. NOTE: sub-op 0 is NOP/no-link and 1 is
 // the LinkSub form (the DVD-Video VM link instruction).
-pub(crate) const LK_SUB: u8 = 1;
+pub const LK_SUB: u8 = 1;
 const LK_PGCN: u8 = 4;
-pub(crate) const LK_PTTN: u8 = 5;
-pub(crate) const LK_PGN: u8 = 6;
-pub(crate) const LK_CN: u8 = 7;
+pub const LK_PTTN: u8 = 5;
+pub const LK_PGN: u8 = 6;
+pub const LK_CN: u8 = 7;
 
 // SetSystem (type 2) op code — `byte0` bits 3-0.
 const SS_SET_GPRMMD: u8 = 3;
@@ -211,7 +211,7 @@ fn if_v3(b: &[u8; 8]) -> Option<Compare> {
 }
 
 /// Decode an 8-byte VM command.
-pub(crate) fn decode(b: &[u8; 8]) -> Command {
+pub fn decode(b: &[u8; 8]) -> Command {
     let typ = b[0] >> 5;
     let direct = (b[0] >> 4) & 1;
     let setop = b[0] & 0x0F;
@@ -318,5 +318,5 @@ pub(crate) fn decode(b: &[u8; 8]) -> Command {
 }
 
 #[cfg(test)]
-#[path = "vmcmd_tests.rs"]
+#[path = "command_tests.rs"]
 mod tests;

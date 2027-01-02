@@ -22,6 +22,7 @@ exclude = ["fuzz"]
 [workspace.dependencies]
 aacs = { package = "freemkv-aacs", path = "crates/aacs" }
 css = { package = "freemkv-css", path = "crates/css" }
+menus = { package = "freemkv-menus", path = "crates/menus" }
 titles = { package = "freemkv-titles", path = "crates/titles" }
 udf = { package = "freemkv-udf", path = "crates/udf" }
 

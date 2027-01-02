@@ -92,7 +92,7 @@ fn bcd_to_secs_basic() {
     let bcd = [0x01, 0x23, 0x45, 0b01_000000];
     let secs = bcd_to_secs(&bcd);
     let expected = 1.0 * 3600.0 + 23.0 * 60.0 + 45.0;
-    assert!((secs - expected).abs() < 0.01, "got {}", secs);
+    assert!((secs - expected).abs() < 0.01, "got {secs}");
 }
 
 #[test]
@@ -103,8 +103,8 @@ fn bcd_to_secs_with_frames() {
     // 0b010101 = 0x15 BCD = 15 frames. Timecode 00:01:30:15 = 2715 frames at
     // 1001/30000 s each = 90.5905 s (NOT 90.5 s — NTSC runs 0.1% slow).
     let expected = 2715.0 * 1001.0 / 30000.0;
-    assert!((secs - expected).abs() < 1e-9, "got {}", secs);
-    assert!((secs - 90.5905).abs() < 1e-9, "got {}", secs);
+    assert!((secs - expected).abs() < 1e-9, "got {secs}");
+    assert!((secs - 90.5905).abs() < 1e-9, "got {secs}");
 }
 
 /// The NTSC 0.1% pull-down must be applied to the whole timecode, not just
@@ -170,7 +170,7 @@ fn bcd_to_secs_invalid_bcd_digits() {
     let secs = bcd_to_secs(&bcd);
     // hours=0 (invalid), minutes=1, seconds=2
     let expected = 0.0 + 60.0 + 2.0;
-    assert!((secs - expected).abs() < 0.01, "got {}", secs);
+    assert!((secs - expected).abs() < 0.01, "got {secs}");
 }
 
 #[test]

@@ -246,7 +246,7 @@ impl MkvStream {
                 };
                 // The code asked for wins; else its general language, or a member of it.
                 first(&|lang| lang == pref)
-                    .or_else(|| first(&|lang| crate::labels::same_language(lang, &pref)))
+                    .or_else(|| first(&|lang| titles::language::same_language(lang, &pref)))
             })
             // Else the first audio track the source container itself flags as default.
             .or_else(|| {

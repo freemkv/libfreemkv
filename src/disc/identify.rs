@@ -46,7 +46,7 @@ impl Disc {
         udf_fs: &udf::UdfFs,
         capacity: u32,
     ) -> Result<(Option<String>, DiscFormat, bool)> {
-        let meta_title = Self::read_meta_title(reader, udf_fs);
+        let meta_title = titles::disc_name(reader, udf_fs);
         // The full scan's detector, with no titles to go by: the MKB decides BD, UHD or FMTS,
         // and a BD tree with no readable MKB is BluRay here even when the full scan finds UHD
         // titles.

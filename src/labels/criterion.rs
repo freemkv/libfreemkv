@@ -86,8 +86,8 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
     if lost[0] || lost[1] {
         let key = |l: &StreamLabel| {
             let code = super::stated(&l.language);
-            let code = super::iso639_b_to_t(code).unwrap_or(code);
-            let code = super::general_language(code).unwrap_or(code);
+            let code = titles::language::iso639_b_to_t(code).unwrap_or(code);
+            let code = titles::language::general_language(code).unwrap_or(code);
             (l.stream_type, code.to_ascii_lowercase())
         };
         let mut seen: HashMap<(StreamLabelType, String), usize> = HashMap::new();

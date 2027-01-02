@@ -7,7 +7,6 @@
 //! the search for a device key's place in an MKB uses more threads ([`decrypt_threads`]).
 
 use crate::aacs;
-use crate::css;
 use std::cell::OnceCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -890,7 +889,7 @@ pub(crate) fn blank_damaged_units(
 /// CSS is descrambled per 2048-byte sector, cracking the title key again from the data where it
 /// changes; `None` is a no-op. AACS keys **always** fail with `DecryptFailed`: AACS decrypts
 /// only through the resolved key map, so they mean a reader was built without one.
-pub fn decrypt_sectors(
+pub(crate) fn decrypt_sectors(
     buf: &mut [u8],
     keys: &mut DecryptKeys,
 ) -> Result<usize, crate::error::Error> {
@@ -898,8 +897,11 @@ pub fn decrypt_sectors(
         DecryptKeys::None => Ok(0),
         DecryptKeys::Aacs { .. } => Err(crate::error::Error::DecryptFailed),
         // CSS self-recovers: the title key changes per VOB region and is re-cracked from the
-        // data itself (see `css::descramble_region`).
-        DecryptKeys::Css { title_key } => css::descramble_region(buf, title_key),
+        // data itself (see `::css::descramble_region`).
+        DecryptKeys::Css { title_key } => {
+            ::css::descramble_region(buf, title_key);
+            Ok(0)
+        }
     }
 }
 

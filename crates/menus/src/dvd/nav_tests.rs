@@ -149,7 +149,7 @@ fn compare_ops_decide_on_ordering() {
 fn set_with_link_subinstruction_abstains() {
     for set in ["7101000000010002", "4001000000000002", "7104000000000005"] {
         let vmgi = build_vmgi(&[h(set), h("3002000000020000")], 1, &[(2, 1), (3, 1)]);
-        assert_eq!(resolve_from_vmg(&vmgi), None, "{set}");
+        assert_eq!(first_play(&vmgi), None, "{set}");
     }
     // LinkNoLink (sub-op 0) still ends the command list (libdvdnav
     // eval_link_subins returns cond), so the next line never runs.
@@ -158,7 +158,7 @@ fn set_with_link_subinstruction_abstains() {
         1,
         &[(2, 1), (3, 1)],
     );
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 // SetGPRMMD counter mode makes a GPRM time-dependent: a compare on it must abstain,
@@ -169,11 +169,11 @@ fn counter_mode_gprm_makes_a_later_compare_abstain() {
     let cmp = h("3022000000010303");
     for set in ["5300000500830000", "5330000500830000"] {
         let vmgi = build_vmgi(&[h(set), cmp], 1, &[(2, 1)]);
-        assert_eq!(resolve_from_vmg(&vmgi), None, "{set}");
+        assert_eq!(first_play(&vmgi), None, "{set}");
     }
     // Counter bit clear: the compare is decidable.
     let vmgi = build_vmgi(&[h("5300000500030000"), cmp], 1, &[(2, 1)]);
-    assert!(resolve_from_vmg(&vmgi).is_some());
+    assert!(first_play(&vmgi).is_some());
 }
 
 // SetGPRMMD stores like a mov: the immediate (bytes 2-3) and source register (byte 3)
@@ -184,7 +184,7 @@ fn setgprmmd_stores_its_immediate_and_source_register() {
     let jump = h("3022000000010201");
     for md in ["5300000900020000", "4300000100020000"] {
         let vmgi = build_vmgi(&[h("7100000100090000"), h(md), jump], 1, &[(2, 1)]);
-        assert!(resolve_from_vmg(&vmgi).is_some(), "{md}");
+        assert!(first_play(&vmgi).is_some(), "{md}");
     }
 }
 
@@ -201,7 +201,7 @@ fn rnd_and_guarded_swap_taint_their_registers() {
         1,
         &[(2, 1)],
     );
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 // A SetSystem (SPRM write, type 2) in the First-Play list is a no-op FOR
@@ -215,8 +215,8 @@ fn first_play_setsystem_is_a_noop_and_resolution_continues() {
         &[(2, 1), (3, 1)],
     );
     assert_eq!(
-        resolve_from_vmg(&vmgi),
-        Some(ResolvedTitle {
+        first_play(&vmgi),
+        Some(FirstPlay {
             title: 1,
             vtsn: 2,
             vts_ttn: 1
@@ -233,8 +233,8 @@ fn first_play_jumptt_1_resolves_to_its_title_set() {
     // 3002...0001 = JumpTT ttn=1.
     let vmgi = build_vmgi(&[h("3002000000010000")], 1, &[(2, 1), (3, 1)]);
     assert_eq!(
-        resolve_from_vmg(&vmgi),
-        Some(ResolvedTitle {
+        first_play(&vmgi),
+        Some(FirstPlay {
             title: 1,
             vtsn: 2,
             vts_ttn: 1
@@ -252,8 +252,8 @@ fn setgprm_then_jumptt_resolves() {
         &[(1, 1), (4, 1)],
     );
     assert_eq!(
-        resolve_from_vmg(&vmgi),
-        Some(ResolvedTitle {
+        first_play(&vmgi),
+        Some(FirstPlay {
             title: 2,
             vtsn: 4,
             vts_ttn: 1
@@ -269,8 +269,8 @@ fn conditional_jumptt_true_on_cold_machine_is_taken() {
     // 0 (g0 == g0) → true; JumpTT ttn=b5=1.
     let vmgi = build_vmgi(&[h("3022000000010000")], 1, &[(5, 1)]);
     assert_eq!(
-        resolve_from_vmg(&vmgi),
-        Some(ResolvedTitle {
+        first_play(&vmgi),
+        Some(FirstPlay {
             title: 1,
             vtsn: 5,
             vts_ttn: 1
@@ -291,8 +291,8 @@ fn false_conditional_falls_through_to_next_dispatch() {
         &[(7, 1)],
     );
     assert_eq!(
-        resolve_from_vmg(&vmgi),
-        Some(ResolvedTitle {
+        first_play(&vmgi),
+        Some(FirstPlay {
             title: 1,
             vtsn: 7,
             vts_ttn: 1
@@ -309,7 +309,7 @@ fn false_conditional_falls_through_to_next_dispatch() {
 fn first_play_into_menu_abstains() {
     // 3006...0183 = JumpSS VTSM root.
     let vmgi = build_vmgi(&[h("3006000101830000")], 1, &[(3, 1)]);
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 // SPRM-gated dispatch is undecidable at scan time and must abstain.
@@ -318,7 +318,7 @@ fn sprm_gated_dispatch_abstains() {
     // 30 22: jump with EQ compare (op=2); if_v2 operands are registers
     // b6/b7. b6=0x80 = SPRM0 (session-specific), b7=0x00 = g0. ttn=b5=1.
     let vmgi = build_vmgi(&[h("3022000000018000")], 1, &[(2, 1)]);
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 /// The mirror of the SPRM case: a compare that reads only GPRMs is decidable
@@ -330,8 +330,8 @@ fn gprm_only_compare_does_not_taint() {
     // machine → equal). ttn=b5=1.
     let vmgi = build_vmgi(&[h("3022000000010001")], 1, &[(6, 1)]);
     assert_eq!(
-        resolve_from_vmg(&vmgi),
-        Some(ResolvedTitle {
+        first_play(&vmgi),
+        Some(FirstPlay {
             title: 1,
             vtsn: 6,
             vts_ttn: 1
@@ -352,8 +352,8 @@ fn sprm_guarded_store_then_unconditional_dispatch_resolves() {
         &[(2, 1)],
     );
     assert_eq!(
-        resolve_from_vmg(&vmgi),
-        Some(ResolvedTitle {
+        first_play(&vmgi),
+        Some(FirstPlay {
             title: 1,
             vtsn: 2,
             vts_ttn: 1
@@ -372,7 +372,7 @@ fn sprm_laundered_through_gprm_abstains() {
         1,
         &[(2, 1)],
     );
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 /// Guard: an unconditional immediate store CLEARS a prior taint (no sticky
@@ -393,8 +393,8 @@ fn unconditional_immediate_store_clears_taint() {
         &[(2, 1)],
     );
     assert_eq!(
-        resolve_from_vmg(&vmgi),
-        Some(ResolvedTitle {
+        first_play(&vmgi),
+        Some(FirstPlay {
             title: 1,
             vtsn: 2,
             vts_ttn: 1
@@ -415,8 +415,8 @@ fn gprm_copy_of_untainted_gprm_does_not_taint() {
         &[(2, 1)],
     );
     assert_eq!(
-        resolve_from_vmg(&vmgi),
-        Some(ResolvedTitle {
+        first_play(&vmgi),
+        Some(FirstPlay {
             title: 1,
             vtsn: 2,
             vts_ttn: 1
@@ -428,7 +428,7 @@ fn gprm_copy_of_untainted_gprm_does_not_taint() {
 #[test]
 fn empty_first_play_abstains() {
     let vmgi = build_vmgi(&[], 1, &[(2, 1)]);
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 /// A JumpTT whose title number is past the TT_SRPT table resolves to no
@@ -437,7 +437,7 @@ fn empty_first_play_abstains() {
 fn jumptt_past_tt_srpt_abstains() {
     // JumpTT ttn=9 but TT_SRPT declares only 1 title.
     let vmgi = build_vmgi(&[h("3002000000090000")], 1, &[(2, 1)]);
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 /// A `Goto` lands on its 1-based target line, skipping the lines between.
@@ -454,8 +454,8 @@ fn goto_skips_to_the_target_line() {
         &[(2, 1)],
     );
     assert_eq!(
-        resolve_from_vmg(&vmgi),
-        Some(ResolvedTitle {
+        first_play(&vmgi),
+        Some(FirstPlay {
             title: 1,
             vtsn: 2,
             vts_ttn: 1
@@ -467,9 +467,9 @@ fn goto_skips_to_the_target_line() {
 #[test]
 fn jumptt_zero_and_vtsn_zero_abstain() {
     let vmgi = build_vmgi(&[h("3002000000000000")], 1, &[(2, 1)]);
-    assert_eq!(resolve_from_vmg(&vmgi), None, "title 0");
+    assert_eq!(first_play(&vmgi), None, "title 0");
     let vmgi = build_vmgi(&[h("3002000000010000")], 1, &[(0, 1)]);
-    assert_eq!(resolve_from_vmg(&vmgi), None, "vtsn 0");
+    assert_eq!(first_play(&vmgi), None, "vtsn 0");
 }
 
 /// A self-referential `Goto` cannot spin forever — the step budget stops it
@@ -478,7 +478,7 @@ fn jumptt_zero_and_vtsn_zero_abstain() {
 fn self_goto_hits_budget_and_abstains() {
     // Goto line 1 (0-special sub 1), byte7 = 01.
     let vmgi = build_vmgi(&[h("0001000000000001")], 1, &[(2, 1)]);
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 // ── Robustness ──────────────────────────────────────────────────────────
@@ -487,17 +487,17 @@ fn self_goto_hits_budget_and_abstains() {
 fn bad_magic_abstains() {
     let mut vmgi = build_vmgi(&[h("3002000000010000")], 1, &[(2, 1)]);
     vmgi[0] = b'X';
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 #[test]
 fn truncated_and_short_inputs_never_panic() {
     // Below the header minimum, and a valid header truncated at every length.
-    assert_eq!(resolve_from_vmg(&[]), None);
-    assert_eq!(resolve_from_vmg(VMG_MAGIC), None);
+    assert_eq!(first_play(&[]), None);
+    assert_eq!(first_play(VMG_MAGIC), None);
     let full = build_vmgi(&[h("3002000000010000")], 1, &[(2, 1)]);
     for len in 0..full.len() {
-        let _ = resolve_from_vmg(&full[..len]);
+        let _ = first_play(&full[..len]);
     }
 }
 
@@ -507,21 +507,21 @@ fn truncated_and_short_inputs_never_panic() {
 fn overflowing_tt_srpt_sector_abstains() {
     let mut vmgi = build_vmgi(&[h("3002000000010000")], 1, &[(2, 1)]);
     vmgi[VMG_TT_SRPT_PTR..VMG_TT_SRPT_PTR + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 #[test]
 fn goto_line_zero_goes_on_with_the_next_command() {
     let pre = [h("0001000000000000"), h("3002000000010000")];
     let vmgi = build_vmgi(&pre, 1, &[(2, 1)]);
-    assert_eq!(resolve_from_vmg(&vmgi).map(|r| r.title), Some(1));
+    assert_eq!(first_play(&vmgi).map(|r| r.title), Some(1));
 }
 
 #[test]
 fn goto_past_the_list_abstains() {
     let pre = [h("0001000000000009"), h("3002000000010000")];
     let vmgi = build_vmgi(&pre, 1, &[(2, 1)]);
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 // Break, Exit, JumpSS and LinkPGCN leave the pre list: the JumpTT after them never runs.
@@ -535,7 +535,7 @@ fn a_command_that_leaves_the_pre_list_abstains() {
     ] {
         let pre = [h(leave), h("3002000000010000")];
         let vmgi = build_vmgi(&pre, 1, &[(2, 1)]);
-        assert_eq!(resolve_from_vmg(&vmgi), None, "{leave}");
+        assert_eq!(first_play(&vmgi), None, "{leave}");
     }
 }
 
@@ -543,7 +543,7 @@ fn a_command_that_leaves_the_pre_list_abstains() {
 fn a_goto_guarded_by_a_system_register_abstains() {
     let pre = [h("0021008000000002"), h("3002000000010000")];
     let vmgi = build_vmgi(&pre, 1, &[(2, 1)]);
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }
 
 // Only a mov replaces a register's value: every accumulating op keeps its taint.
@@ -560,5 +560,5 @@ fn accumulating_ops_keep_a_registers_taint() {
 #[test]
 fn a_title_entry_without_a_title_number_abstains() {
     let vmgi = build_vmgi(&[h("3002000000010000")], 1, &[(1, 0)]);
-    assert_eq!(resolve_from_vmg(&vmgi), None);
+    assert_eq!(first_play(&vmgi), None);
 }

@@ -1,5 +1,5 @@
 use super::*;
-use titles::text::ISO_639_1_TO_2;
+use titles::language::ISO_639_1_TO_2;
 
 #[test]
 fn mandarin_chinese_compound_keeps_its_variant() {

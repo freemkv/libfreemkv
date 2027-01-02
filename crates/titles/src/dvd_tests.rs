@@ -1192,9 +1192,12 @@ fn scan_dvd_titles_nav_promotes_first_play_target() {
     let (titles, nav_feature, _) = scan_dvd_titles(&mut disc, &udf).expect("scan");
     assert_eq!(titles.len(), 2);
     // Sanity: the resolver reached the branch with the VTS-2 target.
+    let vmg = udf
+        .read_file(&mut disc, "/VIDEO_TS/VIDEO_TS.IFO")
+        .expect("vmg");
     assert_eq!(
-        crate::dvdnav::resolve_main_title(&mut disc, &udf, None),
-        Some(crate::dvdnav::nav::ResolvedTitle {
+        menus::dvd::first_play(&vmg),
+        Some(menus::dvd::FirstPlay {
             title: 2,
             vtsn: 2,
             vts_ttn: 1,

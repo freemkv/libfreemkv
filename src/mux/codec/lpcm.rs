@@ -644,14 +644,14 @@ pub(crate) fn correct_title_layout(title: &mut crate::disc::DiscTitle) {
             continue;
         };
         // AudioChannels has no 3.0 / 7.0 variant: 3ch (3/0, 2/1) reads "2.1", 7ch "6.1".
-        let basic = crate::labels::generate_audio_label(&a.codec, &a.channels, a.secondary);
+        let basic = titles::names::generate_audio_label(&a.codec, &a.channels, a.secondary);
         a.channels = AudioChannels::from_count(count as u8);
         let stated_rate = SampleRate::from_hz(hz);
         if !matches!(stated_rate, SampleRate::Unknown) {
             a.sample_rate = stated_rate;
         }
         if a.label == basic {
-            a.label = crate::labels::generate_audio_label(&a.codec, &a.channels, a.secondary);
+            a.label = titles::names::generate_audio_label(&a.codec, &a.channels, a.secondary);
         }
     }
 }

@@ -10,7 +10,6 @@
 //!      playlists of the title scan takes `&Playlists` too, as `deluxe` does
 
 mod bdj_feature;
-mod bdmt;
 pub(crate) mod class_reader;
 pub mod clpi_audit;
 mod criterion;
@@ -25,20 +24,17 @@ mod pixelogic;
 mod png_filenames;
 pub(crate) mod text;
 pub mod vocab;
-pub(crate) mod xml;
 
 use crate::disc::{AudioChannels, Codec, DiscTitle, Stream};
 use crate::mpls::Playlists;
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 
-// Re-export bdmt's public type so callers can construct/inspect
-// disc-level metadata via `labels::DiscMetadata`. The module itself
-// stays private — analyze() drives the parse path.
-pub use bdmt::DiscMetadata;
-pub(crate) use bdmt::{is_bdmt_filename, title_element};
-pub(crate) use titles::text::truncate_str;
-pub use titles::{LabelPurpose, LabelQualifier};
+use titles::language::{same_code, same_language};
+use titles::names::generate_audio_label;
+use titles::text::truncate_str;
+use titles::xml;
+pub use titles::{LabelPurpose, LabelQualifier, audio_codec_label, fill_defaults};
 
 /// The one elementary stream a label describes, named the way the disc names
 /// it: a PID inside a clip. A PID is only unique within one clip — two
@@ -315,7 +311,7 @@ fn apply_with_jar_cache(
         apply_labels(&labels, titles, playlists);
     }
     // The feature hint rides its own pass, independent of whether any parser
-    // produced labels (like bdmt): a jar-only disc still yields a hint. Wrapped
+    // produced labels: a jar-only disc still yields a hint. Wrapped
     // separately so a menu-walk fault can't lose an already-extracted hint.
     or_default_on_panic("feature-hint resolution panicked; no hint", || {
         resolve_feature_hint(reader, udf, winner_hint, titles, playlists)
@@ -406,85 +402,6 @@ fn stated(code: &str) -> &str {
 fn languages_compatible(a: &str, b: &str) -> bool {
     let (a, b) = (stated(a), stated(b));
     a.is_empty() || b.is_empty() || same_language(a, b)
-}
-
-// Two codes of one language: ISO 639-2/B -> /T for the twenty languages that differ (MPLS keeps
-// the raw /B code, vendor labels go through vocab::lang, /T), then withdrawn codes discs carry.
-const ISO639_B_TO_T: [(&str, &str); 23] = [
-    ("alb", "sqi"),
-    ("arm", "hye"),
-    ("baq", "eus"),
-    ("bur", "mya"),
-    ("chi", "zho"),
-    ("cze", "ces"),
-    ("dut", "nld"),
-    ("fre", "fra"),
-    ("geo", "kat"),
-    ("ger", "deu"),
-    ("gre", "ell"),
-    ("ice", "isl"),
-    ("mac", "mkd"),
-    ("mao", "mri"),
-    ("may", "msa"),
-    ("per", "fas"),
-    ("rum", "ron"),
-    ("slo", "slk"),
-    ("tib", "bod"),
-    ("wel", "cym"),
-    ("mol", "ron"),
-    ("scc", "srp"),
-    ("scr", "hrv"),
-];
-
-// One language of several that a general code covers, and that code: Mandarin and Cantonese of
-// Chinese, Bokmal and Nynorsk of Norwegian. No synonyms: each is a language of its own.
-const SPECIFIC_LANGUAGES: [(&str, &str); 4] = [
-    ("cmn", "zho"),
-    ("yue", "zho"),
-    ("nob", "nor"),
-    ("nno", "nor"),
-];
-
-fn lookup(table: &[(&str, &'static str)], code: &str) -> Option<&'static str> {
-    table
-        .iter()
-        .find(|(from, _)| from.eq_ignore_ascii_case(code))
-        .map(|&(_, to)| to)
-}
-
-// The /T code for a /B `code` (ASCII-case-insensitive), or `None` when the two agree.
-pub(crate) fn iso639_b_to_t(code: &str) -> Option<&'static str> {
-    lookup(&ISO639_B_TO_T, code)
-}
-
-#[cfg(test)]
-fn to_iso639_t(code: &str) -> String {
-    iso639_b_to_t(code).map_or_else(|| code.to_ascii_lowercase(), str::to_string)
-}
-
-// The general code of a language named by its own specific one (`yue` -> `zho`), else `None`.
-fn general_language(code: &str) -> Option<&'static str> {
-    lookup(&SPECIFIC_LANGUAGES, code)
-}
-
-// Whether `code` names one language of a general code's several, see [`SPECIFIC_LANGUAGES`].
-pub(crate) fn is_specific_language(code: &str) -> bool {
-    general_language(code).is_some()
-}
-
-// The same code, or two spellings of it. Allocation-free, as are the ones below (they run per
-// slot per title).
-fn same_code(a: &str, b: &str) -> bool {
-    let (a, b) = (iso639_b_to_t(a).unwrap_or(a), iso639_b_to_t(b).unwrap_or(b));
-    a.eq_ignore_ascii_case(b)
-}
-
-// The same code, or a specific language and its general code. Two specific languages of one
-// general code never match.
-pub(crate) fn same_language(a: &str, b: &str) -> bool {
-    same_code(a, b)
-        || general_language(a).is_some_and(|general| same_code(general, b))
-        || general_language(b).is_some_and(|general| same_code(a, general))
 }
 
 /// Stricter form of [`languages_compatible`]: both sides actually state a
@@ -691,7 +608,7 @@ pub(crate) fn apply_labels(
         for idx in tables_of(&vendor, titles, stream_type) {
             tables[type_tag(stream_type) as usize].insert(idx);
             let title = &titles[idx];
-            let clips = mpls_universal::title_clips(title, playlists);
+            let clips = titles::title_clips(title, playlists);
             for (i, (pid, _)) in slots_of(title, stream_type).enumerate() {
                 let Some(pos) = vendor.position(stream_type, slot_number(i + 1)) else {
                     continue;
@@ -728,7 +645,7 @@ pub(crate) fn apply_labels(
         let mut sub_idx = 0usize;
         // The clip that carries each of this title's streams. Unknown, no PID fact applies:
         // the stream falls to the language-checked ordinal.
-        let clips = mpls_universal::title_clips(title, playlists);
+        let clips = titles::title_clips(title, playlists);
 
         // Resolve one stream to (label, authoritative). Authoritative means the
         // label is known to belong to THIS stream rather than guessed onto it
@@ -847,121 +764,6 @@ pub(crate) fn apply_labels(
     }
 }
 
-/// Fill in default labels for any streams that don't have one.
-/// Runs after BD-J label extraction — fills gaps with codec + channel descriptions.
-/// This is the central place for all fallback label generation.
-pub fn fill_defaults(titles: &mut [crate::disc::DiscTitle]) {
-    use crate::disc::Stream;
-
-    for title in titles.iter_mut() {
-        for stream in &mut title.streams {
-            match stream {
-                Stream::Audio(a) if a.label.is_empty() => {
-                    a.label = generate_audio_label(&a.codec, &a.channels, a.secondary);
-                }
-                Stream::Video(v) if v.label.is_empty() => {
-                    // Unknown resolution: pass (0, 0) so the label omits the
-                    // resolution token rather than tagging it a fabricated
-                    // 1080p.
-                    let px = v.resolution.pixels().unwrap_or((0, 0));
-                    v.label = generate_video_label(
-                        &v.codec,
-                        px,
-                        v.resolution.is_interlaced(),
-                        &v.hdr,
-                        v.secondary,
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-// Generated labels come from finite codec × layout × resolution × HDR tables, so each
-// distinct text is leaked once into this table and shared by every stream naming it.
-fn static_label(text: String) -> std::borrow::Cow<'static, str> {
-    use std::collections::HashSet;
-    use std::sync::{LazyLock, Mutex};
-    static TABLE: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
-    if text.is_empty() {
-        return std::borrow::Cow::Borrowed("");
-    }
-    let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&known) = table.get(text.as_str()) {
-        return std::borrow::Cow::Borrowed(known);
-    }
-    let leaked: &'static str = Box::leak(text.into_boxed_str());
-    table.insert(leaked);
-    std::borrow::Cow::Borrowed(leaked)
-}
-
-fn generate_video_label(
-    codec: &crate::disc::Codec,
-    pixels: (u32, u32),
-    interlaced: bool,
-    hdr: &crate::disc::HdrFormat,
-    secondary: bool,
-) -> std::borrow::Cow<'static, str> {
-    static_label(video_label_text(codec, pixels, interlaced, hdr, secondary))
-}
-
-fn video_label_text(
-    codec: &crate::disc::Codec,
-    pixels: (u32, u32),
-    interlaced: bool,
-    hdr: &crate::disc::HdrFormat,
-    secondary: bool,
-) -> String {
-    use crate::disc::HdrFormat;
-
-    if secondary {
-        // "Dolby Vision EL" is a brand identifier, not English prose, so the
-        // library may emit it. Other "secondary video" wording is a CLI
-        // concern — the library just leaves the label empty.
-        return match hdr {
-            HdrFormat::DolbyVision => "Dolby Vision EL".to_string(),
-            _ => String::new(),
-        };
-    }
-
-    let mut parts = Vec::new();
-
-    // Codec
-    parts.push(codec.name().to_string());
-
-    // Resolution. Scan type (i/p) is honored for heights that can be
-    // interlaced on disc (1080 and SD 576/480); 720/4K/8K are always
-    // progressive.
-    let (w, h) = pixels;
-    let res = if w >= 7680 {
-        "8K"
-    } else if w >= 3840 {
-        "4K"
-    } else if w >= 1920 {
-        if interlaced { "1080i" } else { "1080p" }
-    } else if w >= 1280 {
-        "720p"
-    } else if h >= 576 {
-        if interlaced { "576i" } else { "576p" }
-    } else if h >= 480 {
-        if interlaced { "480i" } else { "480p" }
-    } else {
-        ""
-    };
-    if !res.is_empty() {
-        parts.push(res.into());
-    }
-
-    // HDR
-    match hdr {
-        HdrFormat::Sdr => {}
-        _ => parts.push(hdr.name().to_string()),
-    }
-
-    parts.join(" ")
-}
-
 // A string searched ASCII-case-insensitively for lowercase needles, without a lowercased copy.
 struct AsciiFolded<'a>(&'a str);
 
@@ -1034,105 +836,6 @@ fn codec_hint_consistent(hint: &str, codec: &crate::disc::Codec) -> bool {
 fn codec_hint_adds_detail(hint: &str) -> bool {
     let h = AsciiFolded(hint);
     h.contains("atmos") || h.contains("dts:x") || h.contains("dts-x") || h.contains("dtsx")
-}
-
-/// The friendly name of an audio track's codec and channels ("Dolby Digital 5.1", "DTS-HD
-/// Master Audio 7.1"), as the library names a primary track whose disc gives no label of its own.
-///
-/// It is not told whether the track is secondary. A secondary [`Codec::DtsHdHr`] track is DTS
-/// Express and is named so in [`AudioStream::label`](crate::disc::AudioStream::label); here it
-/// gets the name of DTS-HD High Resolution.
-pub fn audio_codec_label(
-    codec: &crate::disc::Codec,
-    channels: &crate::disc::AudioChannels,
-) -> String {
-    generate_audio_label(codec, channels, false).into_owned()
-}
-
-// The generated label, from the static label table: streams naming the same text share one
-// copy. `secondary` only tells DTS Express (coding type 0xA2) from DTS-HD HR, whose codec it
-// shares; that a track is secondary callers show from `AudioStream::secondary`.
-pub(crate) fn generate_audio_label(
-    codec: &crate::disc::Codec,
-    channels: &crate::disc::AudioChannels,
-    secondary: bool,
-) -> std::borrow::Cow<'static, str> {
-    static_label(generate_audio_label_inner(
-        codec, channels, secondary, false,
-    ))
-}
-
-// Atmos-aware variant of generate_audio_label: folds the object-audio marker into the codec
-// brand (e.g. "Dolby TrueHD Atmos 7.1").
-pub(crate) fn generate_audio_label_atmos(
-    codec: &crate::disc::Codec,
-    channels: &crate::disc::AudioChannels,
-    secondary: bool,
-) -> std::borrow::Cow<'static, str> {
-    static_label(generate_audio_label_inner(codec, channels, secondary, true))
-}
-
-fn generate_audio_label_inner(
-    codec: &crate::disc::Codec,
-    channels: &crate::disc::AudioChannels,
-    secondary: bool,
-    atmos: bool,
-) -> String {
-    use crate::disc::{AudioChannels, Codec};
-
-    // Full marketing names for disc audio codecs.
-    // These are codec brand identifiers, not user-facing English prose.
-    let base_name = match codec {
-        Codec::TrueHd => "Dolby TrueHD",
-        Codec::Ac3 => "Dolby Digital",
-        Codec::Ac3Plus => "Dolby Digital Plus",
-        Codec::DtsHdMa => "DTS-HD Master Audio",
-        Codec::DtsHdHr if secondary => "DTS Express",
-        Codec::DtsHdHr => "DTS-HD High Resolution",
-        Codec::Dts => "DTS",
-        Codec::Lpcm => "LPCM",
-        Codec::Aac => "AAC",
-        Codec::Mp2 => "MPEG Audio",
-        Codec::Mp3 => "MP3",
-        Codec::Flac => "FLAC",
-        Codec::Opus => "Opus",
-        _ => return String::new(),
-    };
-
-    // Atmos is an object-audio extension riding a lossless carrier (TrueHD or
-    // DD+). Fold the marker into the brand name; "Atmos" is a label-layer
-    // string, never asserted by the core parser.
-    let codec_name = if atmos && matches!(codec, Codec::TrueHd | Codec::Ac3Plus) {
-        std::borrow::Cow::Owned(format!("{base_name} Atmos"))
-    } else {
-        std::borrow::Cow::Borrowed(base_name)
-    };
-
-    // Channel layout
-    let channel_str = match channels {
-        AudioChannels::Mono => "1.0",
-        AudioChannels::Stereo => "2.0",
-        AudioChannels::Stereo21 => "2.1",
-        AudioChannels::Surround30 => "3.0",
-        AudioChannels::Surround31 => "3.1",
-        AudioChannels::Quad => "4.0",
-        AudioChannels::Surround41 => "4.1",
-        AudioChannels::Surround50 => "5.0",
-        AudioChannels::Surround51 => "5.1",
-        AudioChannels::Surround60 => "6.0",
-        AudioChannels::Surround61 => "6.1",
-        AudioChannels::Surround70 => "7.0",
-        AudioChannels::Surround71 => "7.1",
-        AudioChannels::Unknown => "",
-    };
-
-    // The "(Secondary)" suffix is a CLI/UI concern — callers display it from
-    // the AudioStream::secondary bool, not the library.
-    if channel_str.is_empty() {
-        codec_name.to_string()
-    } else {
-        format!("{} {}", codec_name, channel_str)
-    }
 }
 
 // Longest text kept in one label field, in bytes: a real one is a few words.
@@ -1370,15 +1073,6 @@ fn analyze_cached(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
     let inventory = jar_inventory(udf);
     let run = run_registry(reader, udf, &Playlists::default());
 
-    // bdmt runs independently of the parser registry: it's disc-level metadata
-    // (localized titles, box-set position), not per-stream labels, so "highest
-    // confidence wins" doesn't apply. Always run if detected, as a separate field.
-    let disc_metadata = if bdmt::detect(udf) {
-        bdmt::parse(reader, udf)
-    } else {
-        None
-    };
-
     let chapter_summary = collect_chapter_summary(reader, udf);
 
     LabelAnalysis {
@@ -1387,7 +1081,6 @@ fn analyze_cached(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
         confidence: run.selected.map(|(_, confidence)| confidence),
         jar_inventory: inventory,
         labels: run.labels,
-        disc_metadata,
         gap_fill_added: run.gap_fill_added,
         chapter_summary,
     }
@@ -1453,11 +1146,6 @@ pub struct LabelAnalysis {
     /// Raw labels emitted by the selected parser (empty if `parser`
     /// is `None`).
     pub labels: Vec<StreamLabel>,
-    /// Disc-level metadata from `/BDMV/META/DL/bdmt_*.xml` if present.
-    /// Localized title names, descriptions, box-set position. Orthogonal
-    /// to per-stream labels; populated independently from the parser
-    /// registry.
-    pub disc_metadata: Option<bdmt::DiscMetadata>,
     /// Number of MPLS-derived floor labels merged on top of the framework parser's output: one
     /// per `(clip, PID)` a playlist lists and no framework label names by its `stream_id`. A
     /// label that names only an STN slot names no stream, so its stream is counted too. 0 when

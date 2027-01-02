@@ -1,5 +1,5 @@
 use super::*;
-use crate::disc::{AudioChannels, Codec, HdrFormat, Stream, SubtitleStream};
+use crate::disc::{Codec, Stream, SubtitleStream};
 use crate::test_util::parts::subtitle_stream;
 use crate::udf::fixture::*;
 
@@ -39,114 +39,6 @@ fn derived(clip: &str, pid: u16, n: u16) -> StreamLabel {
 fn panic_message_escapes_control_characters() {
     let p = std::panic::catch_unwind(|| panic!("bad \x1b[31m disc")).unwrap_err();
     assert_eq!(panic_message(p.as_ref()), "bad \\u{1b}[31m disc");
-}
-
-#[test]
-fn iso639_b_codes_map_to_their_t_codes() {
-    for (b, t) in [
-        ("alb", "sqi"),
-        ("arm", "hye"),
-        ("baq", "eus"),
-        ("bur", "mya"),
-        ("chi", "zho"),
-        ("cze", "ces"),
-        ("dut", "nld"),
-        ("fre", "fra"),
-        ("geo", "kat"),
-        ("ger", "deu"),
-        ("gre", "ell"),
-        ("ice", "isl"),
-        ("mac", "mkd"),
-        ("mao", "mri"),
-        ("may", "msa"),
-        ("per", "fas"),
-        ("rum", "ron"),
-        ("slo", "slk"),
-        ("tib", "bod"),
-        ("wel", "cym"),
-    ] {
-        assert_eq!(to_iso639_t(b), t, "{b}");
-        assert_eq!(to_iso639_t(&b.to_ascii_uppercase()), t, "{b}");
-        assert!(same_language(b, t), "{b}");
-    }
-    assert_eq!(to_iso639_t("eng"), "eng");
-}
-
-// The withdrawn and more specific codes the default-audio choice maps match here too.
-#[test]
-fn withdrawn_and_specific_language_codes_match_their_language() {
-    for (code, t) in [
-        ("cmn", "zho"),
-        ("yue", "zho"),
-        ("mol", "ron"),
-        ("nob", "nor"),
-        ("nno", "nor"),
-        ("scc", "srp"),
-        ("scr", "hrv"),
-    ] {
-        assert!(same_language(code, t), "{code}");
-        assert!(same_language(code, code), "{code}");
-    }
-    assert!(same_language("mol", "rum"));
-    assert!(!same_language("scc", "scr"));
-}
-
-#[test]
-fn audio_channel_layouts_have_their_own_text() {
-    for (ch, want) in [
-        (AudioChannels::Mono, "1.0"),
-        (AudioChannels::Stereo, "2.0"),
-        (AudioChannels::Stereo21, "2.1"),
-        (AudioChannels::Surround30, "3.0"),
-        (AudioChannels::Surround31, "3.1"),
-        (AudioChannels::Quad, "4.0"),
-        (AudioChannels::Surround41, "4.1"),
-        (AudioChannels::Surround50, "5.0"),
-        (AudioChannels::Surround51, "5.1"),
-        (AudioChannels::Surround60, "6.0"),
-        (AudioChannels::Surround61, "6.1"),
-        (AudioChannels::Surround70, "7.0"),
-        (AudioChannels::Surround71, "7.1"),
-    ] {
-        assert_eq!(
-            generate_audio_label(&Codec::Ac3, &ch, false),
-            format!("Dolby Digital {want}")
-        );
-    }
-}
-
-#[test]
-fn video_resolution_token_boundaries() {
-    let tok = |w, h, i| generate_video_label(&Codec::Hevc, (w, h), i, &HdrFormat::Sdr, false);
-    let name = Codec::Hevc.name();
-    for (w, h, interlaced, want) in [
-        (7680, 4320, false, "8K"),
-        (7679, 4320, false, "4K"),
-        (3840, 2160, false, "4K"),
-        (1920, 1080, false, "1080p"),
-        (1920, 1080, true, "1080i"),
-        (1280, 720, false, "720p"),
-        (720, 576, false, "576p"),
-        (720, 576, true, "576i"),
-        (720, 480, false, "480p"),
-        (720, 480, true, "480i"),
-        (640, 479, false, ""),
-    ] {
-        let want = if want.is_empty() {
-            name.to_string()
-        } else {
-            format!("{name} {want}")
-        };
-        assert_eq!(tok(w, h, interlaced), want, "{w}x{h} i={interlaced}");
-    }
-}
-
-#[test]
-fn atmos_marker_only_rides_a_dolby_carrier() {
-    let l = |c| generate_audio_label_atmos(&c, &AudioChannels::Surround71, false);
-    assert_eq!(l(Codec::DtsHdMa), "DTS-HD Master Audio 7.1");
-    assert_eq!(l(Codec::Dts), "DTS 7.1");
-    assert_eq!(l(Codec::Ac3), "Dolby Digital 7.1");
 }
 
 #[test]
@@ -415,18 +307,6 @@ fn read_jar_file_skips_empty_copies_and_matches_names_without_case() {
 }
 
 #[test]
-fn the_public_audio_codec_label_names_codec_and_channels() {
-    assert_eq!(
-        audio_codec_label(&Codec::Ac3, &AudioChannels::Surround51),
-        "Dolby Digital 5.1"
-    );
-    assert_eq!(
-        audio_codec_label(&Codec::DtsHdMa, &AudioChannels::Surround71),
-        "DTS-HD Master Audio 7.1"
-    );
-}
-
-#[test]
 fn a_playlist_hint_is_empty_only_without_id_and_filename() {
     assert!(FeaturePlaylistHint::default().is_empty());
     let id = FeaturePlaylistHint {
@@ -462,19 +342,9 @@ fn two_specific_codes_of_one_general_language_never_match() {
     assert!(same_language("mol", "ron") && same_language("mol", "rum"));
 }
 
-// The allocation-free comparisons answer as the lowercasing forms they replaced: language
-// equality across /B and /T codes and case, and codec-hint substring checks.
+// The allocation-free substring check of a codec hint answers as the lowercasing form it replaced.
 #[test]
-fn allocation_free_label_compares_match_the_lowercasing_forms() {
-    let lowered = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || to_iso639_t(a) == to_iso639_t(b);
-    let codes = [
-        "ger", "DEU", "Ger", "fre", "fra", "eng", "ENG", "", "x", "zho", "CHI", "gér",
-    ];
-    for a in codes {
-        for b in codes {
-            assert_eq!(same_language(a, b), lowered(a, b), "{a:?} vs {b:?}");
-        }
-    }
+fn allocation_free_hint_search_matches_the_lowercasing_form() {
     for hint in [
         "Dolby TrueHD Atmos",
         "DTS:X",
@@ -489,50 +359,6 @@ fn allocation_free_label_compares_match_the_lowercasing_forms() {
                 hint.to_ascii_lowercase().contains(needle),
                 "{hint:?} / {needle:?}"
             );
-        }
-    }
-}
-
-// Generated labels come from the static table: the same text is one shared &'static str,
-// never an allocation per stream, and the text is what the generators always produced.
-#[test]
-fn generated_labels_are_shared_static_text() {
-    let a = generate_audio_label(&Codec::TrueHd, &AudioChannels::Surround71, false);
-    let b = generate_audio_label(&Codec::TrueHd, &AudioChannels::Surround71, false);
-    assert_eq!(a, "Dolby TrueHD 7.1");
-    assert!(matches!(a, std::borrow::Cow::Borrowed(_)));
-    assert!(
-        std::ptr::eq(a.as_ref(), b.as_ref()),
-        "label allocated per call"
-    );
-    let v1 = generate_video_label(&Codec::Hevc, (3840, 2160), false, &HdrFormat::Hdr10, false);
-    let v2 = generate_video_label(&Codec::Hevc, (3840, 2160), false, &HdrFormat::Hdr10, false);
-    assert!(std::ptr::eq(v1.as_ref(), v2.as_ref()));
-    assert_eq!(
-        v1,
-        video_label_text(&Codec::Hevc, (3840, 2160), false, &HdrFormat::Hdr10, false)
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::Pgs, &AudioChannels::Stereo, false),
-        ""
-    );
-}
-
-// The /B -> /T table holds spellings of one language only; a specific language is no spelling
-// of its general code, so normalising one must leave it alone.
-#[test]
-fn the_synonym_table_names_no_specific_language() {
-    for (from, to) in ISO639_B_TO_T {
-        assert!(!is_specific_language(from) && !is_specific_language(to));
-        assert_eq!(iso639_b_to_t(to), None, "{to} is the end of its chain");
-    }
-    for (code, general) in SPECIFIC_LANGUAGES {
-        assert!(is_specific_language(code) && is_specific_language(&code.to_uppercase()));
-        assert!(!is_specific_language(general));
-        assert_eq!(iso639_b_to_t(code), None);
-        assert!(same_language(code, general) && !same_code(code, general));
-        for (other, _) in SPECIFIC_LANGUAGES {
-            assert_eq!(same_language(code, other), code == other, "{code}, {other}");
         }
     }
 }

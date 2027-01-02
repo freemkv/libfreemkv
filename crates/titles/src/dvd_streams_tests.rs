@@ -61,9 +61,9 @@ fn ycbcr_to_rgb_red() {
     // Approximate red: Y=82, Cr=240, Cb=90 — on disc as [pad, Y, Cr, Cb].
     let color = [0x00, 82, 240, 90];
     let [r, g, b] = ycbcr_to_rgb(&color);
-    assert!(r > 200, "R should be high for red, got {}", r);
-    assert!(g < 30, "G should be low for red, got {}", g);
-    assert!(b < 30, "B should be low for red, got {}", b);
+    assert!(r > 200, "R should be high for red, got {r}");
+    assert!(g < 30, "G should be low for red, got {g}");
+    assert!(b < 30, "B should be low for red, got {b}");
 }
 
 // Real on-disc red entry (byte 2=Cr, byte 3=Cb); catches a chroma-byte swap.
@@ -109,14 +109,12 @@ fn format_palette_basic() {
     // First color: 000000
     assert!(
         text.contains("000000"),
-        "black should be 000000, got: {}",
-        text
+        "black should be 000000, got: {text}"
     );
     // Second color: ffffff
     assert!(
         text.contains("ffffff"),
-        "white should be ffffff, got: {}",
-        text
+        "white should be ffffff, got: {text}"
     );
 }
 
@@ -129,8 +127,7 @@ fn format_palette_16_colors() {
     let comma_count = text.matches(", ").count();
     assert_eq!(
         comma_count, 15,
-        "16 colors should have 15 separators, got {}",
-        comma_count
+        "16 colors should have 15 separators, got {comma_count}"
     );
 }
 
