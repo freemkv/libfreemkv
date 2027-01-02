@@ -4,6 +4,8 @@
 //! names each clip by its `.MAP` sidecar; the `.EVO` of the same stem is read, and no `.MAP` file.
 //! When no playlist parses, the clip table in `HVA*.VTI` and the clips' names decide.
 
+use crate::bluray::usable_extents;
+use crate::bytes::be32;
 use crate::error::Result;
 use crate::mpls::MPLS_TICKS_PER_SEC;
 use crate::text::display_text;
@@ -11,133 +13,109 @@ use crate::{
     Clip, ClipId, ContentFormat, ContentSegment, DiscTitle, Extent, TitleSelectionEvidence,
     dvd::extents_bytes, numbered_chapters, xml_text,
 };
-use std::collections::BTreeMap;
-use udf::SectorRead;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use udf::{SectorRead, UdfFs};
 
-/// Clip stream-file extension in the HD-DVD `HVDVD_TS/` tree. HD-DVD is a
-/// separate tree from BD, so this is a separate constant — deliberately NOT an
-/// entry in `bluray`'s `CLIP_STREAM_EXTS`.
+/// Extension of the clips in `HVDVD_TS/`.
 pub const HDDVD_CLIP_EXT: &str = ".evo";
 
-/// HD-DVD Advanced VTS information file magic (`HVDVD_TS/HVA00001.VTI`). The VTI
-/// is the Advanced Content's DVD-IFO analogue: it holds a fixed-stride clip table
-/// naming every `.evo` in authored order.
+// Magic of the Advanced VTS information file (`HVDVD_TS/HVA00001.VTI`).
 const HDDVD_VTI_MAGIC: &[u8] = b"ADVANCED-VTS";
 
-/// Byte stride between clip-table entries in the VTI. Each entry holds a
-/// NUL-terminated `<name>.EVO` at a constant sub-offset, so every clip name
-/// shares one residue modulo this stride — the signal used to isolate the table.
+// Bytes between the entries of its clip table. Each holds a NUL-terminated `<name>.EVO` at one
+// offset, so all names share one residue modulo this stride, which finds the table.
 const VTI_CLIP_ENTRY_STRIDE: usize = 0x140;
 
-/// Cap on clip-name hits collected from a VTI. A real clip table holds a few
-/// dozen entries; this bounds the scan so a crafted VTI packed with millions of
-/// `.EVO` tokens (up to the 64 MiB UDF read cap) can't burn CPU/memory.
+// Most clip names read from a VTI: a real table holds a few dozen, a crafted file of 64 MiB
+// millions.
 const MAX_VTI_HITS: usize = 8192;
 
-// Parses the ADVANCED-VTS VTI clip-name table (authored order): collects every NUL-terminated
-// `*.EVO` name and keeps the largest group sharing one residue mod the stride (the clip table).
+// The clip names of a VTI in authored order: of the NUL-terminated `*.EVO` names, the largest
+// group sharing one residue modulo the stride; of equal groups, the one that starts first.
 fn parse_vti_clip_order(vti: &[u8]) -> Vec<String> {
     if !vti.starts_with(HDDVD_VTI_MAGIC) {
         return Vec::new();
     }
-    let is_name_byte = |b: u8| b.is_ascii_graphic();
-    // Bucket hits by residue-mod-stride in a SINGLE pass — the clip table shares
-    // one residue, so the largest bucket is it (avoids an O(stride*hits) rescan).
-    let mut buckets: std::collections::HashMap<usize, Vec<(usize, String)>> =
-        std::collections::HashMap::new();
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < vti.len() && count < MAX_VTI_HITS {
-        if !is_name_byte(vti[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < vti.len() && is_name_byte(vti[i]) {
-            i += 1;
-        }
-        let name = &vti[start..i];
-        let nul_terminated = i < vti.len() && vti[i] == 0;
-        if nul_terminated && name.len() >= 5 && name[name.len() - 4..].eq_ignore_ascii_case(b".EVO")
+    // By residue: the offset of the first name, and the names.
+    let mut groups: HashMap<usize, (usize, Vec<String>)> = HashMap::new();
+    let mut hits = 0;
+    let mut next = 0;
+    for word in vti.split_inclusive(|b| !b.is_ascii_graphic()) {
+        let start = next;
+        next += word.len();
+        if let Some((&0, name)) = word.split_last()
+            && name.len() >= 5
+            && name[name.len() - 4..].eq_ignore_ascii_case(b".EVO")
         {
-            buckets
-                .entry(start % VTI_CLIP_ENTRY_STRIDE)
-                .or_default()
-                .push((start, String::from_utf8_lossy(name).into_owned()));
-            count += 1;
+            let group = groups.entry(start % VTI_CLIP_ENTRY_STRIDE);
+            let (_, names) = group.or_insert_with(|| (start, Vec::new()));
+            names.push(String::from_utf8_lossy(name).into_owned());
+            hits += 1;
+            if hits == MAX_VTI_HITS {
+                break;
+            }
         }
     }
-    // Pick the largest residue bucket (the clip table). On a size tie, break by the
-    // bucket's smallest offset, since `HashMap` iteration order is randomized and
-    // `max_by_key` alone could pick a different bucket run-to-run on identical bytes.
-    let Some(mut best) = buckets
+    let largest = groups
         .into_values()
-        .max_by_key(|g| (g.len(), std::cmp::Reverse(g.iter().map(|(o, _)| *o).min())))
-    else {
-        return Vec::new();
-    };
-    best.sort_by_key(|(o, _)| *o);
-    best.into_iter().map(|(_, n)| n).collect()
+        .max_by_key(|(first, names)| (names.len(), Reverse(*first)));
+    largest.map(|(_, names)| names).unwrap_or_default()
 }
 
-// Whether a clip is a part of the split feature (case-insensitive): a name beginning `feature`
+// Whether a clip is a part of the split feature, in any case: a name beginning `feature`
 // (`FEATURE_1`/`_2`, `feature_Divide`) but not `featurette`, or a primary-EVOB part `PEVOB_<n>`.
 fn is_feature_clip(name: &str) -> bool {
-    let base = name.rsplit_once('.').map(|(b, _)| b).unwrap_or(name);
-    let lower = base.to_ascii_lowercase();
-    lower
-        .strip_prefix("feature")
-        .is_some_and(|rest| !rest.starts_with("tte"))
-        || lower
-            .strip_prefix("pevob_")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    let lower = file_stem(name).to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("feature") {
+        return !rest.starts_with("tte");
+    }
+    let part = lower.strip_prefix("pevob_");
+    part.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-// ─── Advanced-Content playlist (XPL) ───
-// `ADV_OBJ/VPLST<n>.XPL` (see `playlist_name`) is the real player playlist: `<Title>`s naming clips
-// in order with in/out points, duration, name, chapters — parsed as real XML.
+// `name` without its extension.
+fn file_stem(name: &str) -> &str {
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
 
-/// One clip reference inside an XPL `<Title>`: the resolved `.evo` name (lower
-/// case) and the clip's placement on the title timeline, in seconds.
+// A clip named by a `<Title>` of the playlist, with its place on the title's timeline.
+#[derive(Debug, PartialEq)]
 struct XplClip {
+    // File name, in lower case.
     evo: String,
     begin_secs: f64,
     end_secs: f64,
-    /// `clipTimeBegin`: where the clip's own media starts, in seconds.
+    // Where the clip's own media starts (`clipTimeBegin`).
     clip_begin_secs: Option<f64>,
 }
 
-/// One `<Title>` from the XPL: number, display name, total duration, its clips
-/// in playback order, and chapter start times (seconds).
+// A `<Title>` of the playlist. The clips are in playback order.
+#[derive(Debug, PartialEq)]
 struct XplTitle {
     number: u16,
     name: String,
     duration_secs: f64,
     clips: Vec<XplClip>,
+    // Start times in seconds.
     chapters: Vec<f64>,
-    /// Every clip element was kept whole: none past the per-title cap, naming no `.evo`
-    /// or lacking a title time.
+    // False once a clip element is cut by the cap, names no `.evo`, or lacks a title time (or
+    // ends at or before its begin).
     complete: bool,
 }
 
-/// Parse an `HH:MM:SS:FF` (or `MM:SS:FF`) title timecode, `FF` in `time_base`
-/// frames/sec (the `<TitleSet timeBase>`), into seconds. `None` on a malformed field.
-/// A 60fps timeBase is scaled by 1001/1000: measured, not from a spec (a real disc's
-/// second feature clip starts at 2951.604 s where 60 exact puts it at 2948.667 s).
-/// Other timeBases (24/30/50) are unverified on real media and taken at face value.
+// The seconds of an `HH:MM:SS:FF` or `MM:SS:FF` timecode, `FF` counting `time_base` frames a
+// second. 60 is scaled by 1001/1000: measured on a disc, not from a spec. The other bases are
+// taken at face value, unproven.
 fn parse_timecode(s: &str, time_base: u32) -> Option<f64> {
-    let n: Vec<u32> = s
-        .split(':')
-        .map(|p| p.trim().parse::<u32>())
-        .collect::<std::result::Result<Vec<u32>, _>>()
-        .ok()?;
-    let tb = time_base.max(1) as f64;
-    let (h, m, sec, f) = match n.as_slice() {
-        [h, m, s, f] => (*h, *m, *s, *f),
-        [m, s, f] => (0, *m, *s, *f),
+    let number = |p: &str| p.trim().parse::<u32>().ok().map(f64::from);
+    let fields: Vec<f64> = s.split(':').map(number).collect::<Option<_>>()?;
+    let (h, m, s, f) = match fields[..] {
+        [h, m, s, f] => (h, m, s, f),
+        [m, s, f] => (0.0, m, s, f),
         _ => return None,
     };
-    let nominal = h as f64 * 3600.0 + m as f64 * 60.0 + sec as f64 + f as f64 / tb;
+    let nominal = h * 3600.0 + m * 60.0 + s + f / f64::from(time_base.max(1));
     Some(if time_base == 60 {
         nominal * 1.001
     } else {
@@ -145,48 +123,37 @@ fn parse_timecode(s: &str, time_base: u32) -> Option<f64> {
     })
 }
 
-/// `timeBase="60fps"` → 60. Defaults to 60 when unparseable.
+// `60fps` → 60, which an unreadable rate is taken for too.
 fn parse_frame_rate(s: &str) -> u32 {
-    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().unwrap_or(60)
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    s[..end].parse().unwrap_or(60)
 }
 
-/// `<PrimaryAudioVideoClip src="file:///.../FEATURE_1.MAP">` → `feature_1.evo`:
-/// take the basename, drop the extension, normalise to a lower-case `.evo` name
-/// (the playlist references the `.MAP` sidecar; the A/V is the same-stem `.EVO`).
+// The clip a `src` means: `file:///.../FEATURE_1.MAP` → `feature_1.evo`.
 fn evo_from_src(src: &str) -> Option<String> {
-    let base = src.rsplit(['/', '\\']).next().unwrap_or(src);
-    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base);
-    if stem.is_empty() {
-        return None;
-    }
-    Some(format!("{}.evo", stem.to_ascii_lowercase()))
+    let stem = file_stem(src.rsplit(['/', '\\']).next()?);
+    (!stem.is_empty()).then(|| format!("{}{HDDVD_CLIP_EXT}", stem.to_ascii_lowercase()))
 }
 
-// Max XPL element nesting depth. A real playlist is ~6 deep; 32 gives a
-// 5x margin for extra wrapper layers while staying trivially stack-safe.
+// Deepest nesting of XPL elements: a real playlist is about 6 deep.
 const MAX_XPL_DEPTH: usize = 32;
 // Most attributes on one XPL element, and namespace declarations in the whole file: the parser
 // compares each with all before it. A real playlist has about ten and one.
 const MAX_XPL_ATTRS_PER_TAG: usize = 256;
 const MAX_XPL_NAMESPACES: usize = 256;
 
-// Amplification bounds: cap declared titles/clips/chapters against a crafted playlist turning a
-// small file into huge probe/memory cost.
-pub const MAX_XPL_TITLES: usize = 512;
-
-// Max XPL file size. A real playlist is KBs; 1 MiB bounds the DOM roxmltree builds from
-// disc-supplied XML.
+// The largest playlist parsed: a real one is some KB, and the parser builds a tree of it all.
 const MAX_XPL_BYTES: usize = 1024 * 1024;
 
-// Max `.evo` clips resolved per scan (each costs an ICB read and a probe).
-pub const MAX_HDDVD_CLIPS: usize = 512;
-
+/// Most titles one playlist gives: a small crafted file can name many.
+pub const MAX_XPL_TITLES: usize = 512;
 const MAX_XPL_CLIPS_PER_TITLE: usize = 256;
-
 const MAX_XPL_CHAPTERS_PER_TITLE: usize = 1024;
 
-// Most extents held over all clips, and again over all titles, of one scan.
+/// Most `.evo` clips a scan resolves: each costs reads.
+pub const MAX_HDDVD_CLIPS: usize = 512;
+
+/// Most extents held over all clips, and again over all titles, of one scan.
 pub const MAX_HDDVD_EXTENTS: usize = if cfg!(test) { 1 << 12 } else { 1 << 22 };
 
 // Rejects XML the recursive-descent parser cannot take safely: nesting past MAX_XPL_DEPTH can
@@ -217,13 +184,10 @@ fn xpl_within_limits(text: &str) -> bool {
             Some(b'?') => i = after(i + 2, b"?>"),
             Some(b'!') if b[i..].starts_with(b"<!--") => i = after(i + 4, b"-->"),
             Some(b'!') if b[i..].starts_with(b"<![CDATA[") => i = after(i + 9, b"]]>"),
-            // `<!DOCTYPE …>` and friends. An internal subset is not tracked;
-            // `allow_dtd` is off by default, so such a document is rejected by
-            // the parser anyway.
+            // The parser refuses a DOCTYPE, so its inner structure does not matter.
             Some(b'!') => i = after(i, b">"),
             _ => {
-                // Element start tag: walk to its `>`, ignoring `>` inside
-                // quoted attribute values, and note whether it self-closes.
+                // A start tag, up to its `>`: one in a quoted value is text.
                 let mut j = i + 1;
                 let mut quote = 0u8;
                 let mut attrs = 0usize;
@@ -274,19 +238,13 @@ fn arf_resource(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() < ARF_HEADER_LEN || !bytes.starts_with(ARF_FILE_ID) {
         return Some(bytes);
     }
-    match bytes[4] {
-        0x02 | 0x12 | 0x21 => {
-            let nfs = u32::from_be_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]) as usize;
-            let end = ARF_HEADER_LEN.saturating_add(nfs).min(bytes.len());
-            Some(&bytes[ARF_HEADER_LEN..end])
-        }
-        _ => None,
-    }
+    let size = be32(bytes, 7) as usize;
+    let end = ARF_HEADER_LEN.saturating_add(size).min(bytes.len());
+    matches!(bytes[4], 0x02 | 0x12 | 0x21).then(|| &bytes[ARF_HEADER_LEN..end])
 }
 
-// Parses the Advanced-Content playlist into its titles, matching elements by
-// LOCAL name (default `HDDVDVideo/Playlist` namespace). Empty for a non-playlist or
-// non-XML blob or one over the caps of `xpl_within_limits` (falls back to clip-name).
+// The titles of a playlist. Elements match by local name, in any namespace. None when it is no
+// XML or over the caps of `xpl_within_limits`.
 fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
     let Some(xpl) = arf_resource(xpl) else {
         tracing::warn!(target: "titles", "playlist is an encrypted AACS ARF: not parsed");
@@ -307,54 +265,39 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
     };
     let local = |n: &roxmltree::Node, name: &str| n.tag_name().name() == name;
 
-    // Title timecodes count frames in <TitleSet timeBase>; tickBase is the markup
-    // clock and only a fallback when timeBase is absent (default 60fps).
-    let title_set = doc.descendants().find(|n| local(n, "TitleSet"));
-    let time_base = title_set
+    // Timecodes count frames of timeBase; tickBase, the clock of the markup, stands in for it.
+    let time_base = doc
+        .descendants()
+        .find(|n| local(n, "TitleSet"))
         .and_then(|n| n.attribute("timeBase").or_else(|| n.attribute("tickBase")))
-        .map(parse_frame_rate)
-        .unwrap_or(60);
-    let time = |n: &roxmltree::Node, name: &str| {
-        n.attribute(name).and_then(|s| parse_timecode(s, time_base))
-    };
+        .map_or(60, parse_frame_rate);
+    let time = |n: &roxmltree::Node, name: &str| parse_timecode(n.attribute(name)?, time_base);
 
     let mut titles = Vec::new();
-    for tnode in doc
-        .descendants()
-        .filter(|n| local(n, "Title"))
-        .take(MAX_XPL_TITLES)
-    {
-        let number = tnode
+    let nodes = doc.descendants().filter(|n| local(n, "Title"));
+    for title in nodes.take(MAX_XPL_TITLES) {
+        let number = title
             .attribute("titleNumber")
             .and_then(|s| s.trim().parse::<u16>().ok())
             .unwrap_or(0);
-        let name = display_text(
-            tnode
-                .attribute("displayName")
-                .or_else(|| tnode.attribute("id"))
-                .unwrap_or(""),
-        );
-        let duration_secs = time(&tnode, "titleDuration").unwrap_or(0.0);
+        let name = title
+            .attribute("displayName")
+            .or_else(|| title.attribute("id"));
 
         let mut clips = Vec::new();
-        // False once a clip element is cut by the cap, names no `.evo` or lacks a title time
-        // (or ends at or before its begin).
         let mut complete = true;
         let (mut nameless, mut capped) = (0usize, false);
-        for c in tnode
+        // Descendants, as a clip may be wrapped. Titles nested in titles then multiply the clips
+        // and chapters, hence the caps.
+        for c in title
             .descendants()
             .filter(|n| local(n, "PrimaryAudioVideoClip"))
         {
-            // Bounded by MAX_XPL_CLIPS_PER_TITLE. `descendants()`, not
-            // `children()`, is needed to reach wrapped clips, but that also
-            // means nested `<Title>`s multiply hits, so `break` bounds the walk.
             if clips.len() >= MAX_XPL_CLIPS_PER_TITLE {
-                complete = false;
                 capped = true;
                 break;
             }
             let Some(evo) = c.attribute("src").and_then(evo_from_src) else {
-                complete = false;
                 nameless += 1;
                 continue;
             };
@@ -371,49 +314,35 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
             });
         }
         if nameless > 0 || capped {
+            complete = false;
             tracing::warn!(target: "titles", title = number, nameless, capped,
                 "playlist title lists clips that are left out");
         }
         if clips.is_empty() {
             continue;
         }
-
-        // Bounded by MAX_XPL_CHAPTERS_PER_TITLE — the same `descendants()`
-        // amplification as the clip loop above, on the same crafted playlist.
-        let chapters = tnode
-            .descendants()
-            .filter(|n| local(n, "Chapter"))
-            .filter_map(|ch| time(&ch, "titleTimeBegin"))
-            .take(MAX_XPL_CHAPTERS_PER_TITLE)
-            .collect();
-
         titles.push(XplTitle {
             number,
-            name,
-            duration_secs,
+            name: display_text(name.unwrap_or("")),
+            duration_secs: time(&title, "titleDuration").unwrap_or(0.0),
             clips,
-            chapters,
+            chapters: title
+                .descendants()
+                .filter(|n| local(n, "Chapter"))
+                .filter_map(|ch| time(&ch, "titleTimeBegin"))
+                .take(MAX_XPL_CHAPTERS_PER_TITLE)
+                .collect(),
             complete,
         });
     }
     titles
 }
 
-// Reads `path`; `Ok(None)` when it exceeds MAX_XPL_BYTES (no over-read).
-fn read_xpl_capped(
-    reader: &mut dyn SectorRead,
-    udf_fs: &udf::UdfFs,
-    path: &str,
-) -> udf::Result<Option<Vec<u8>>> {
-    let bytes = udf_fs.read_file_prefix(reader, path, MAX_XPL_BYTES + 1)?;
-    Ok((bytes.len() <= MAX_XPL_BYTES).then_some(bytes))
-}
-
 /// The name of the Advanced-Content playlist the titles are composed from: the
 /// `ADV_OBJ/VPLST<n>.XPL` of the highest number, the first listed of equals (the startup
 /// sequence in US 2007/0098359, Fig. 50 step 3-4; `DISCID.DAT` only adds persistent
 /// storage to the search). Its number names its Title Key File too.
-pub fn playlist_name(fs: &udf::UdfFs) -> Option<&str> {
+pub fn playlist_name(fs: &UdfFs) -> Option<&str> {
     let mut best: Option<(Option<u32>, &str)> = None;
     for e in &fs.find_dir("/ADV_OBJ")?.entries {
         let lower = e.name.to_ascii_lowercase();
@@ -432,55 +361,74 @@ pub fn playlist_name(fs: &udf::UdfFs) -> Option<&str> {
     best.map(|(_, name)| name)
 }
 
-/// Read the Advanced-Content playlist `ADV_OBJ/VPLST*.XPL`, if present. `Err` only
-/// when reading is over; an unreadable or oversized playlist is logged and reads as absent.
-fn read_adv_obj_xpl(reader: &mut dyn SectorRead, udf_fs: &udf::UdfFs) -> Result<Option<Vec<u8>>> {
-    let Some(name) = playlist_name(udf_fs) else {
+// The bytes of that playlist; `None` when there is none, or it is logged as unreadable or too
+// large. `Err` when reading is over.
+fn read_adv_obj_xpl(reader: &mut dyn SectorRead, fs: &UdfFs) -> Result<Option<Vec<u8>>> {
+    let Some(name) = playlist_name(fs) else {
         return Ok(None);
     };
-    // The name came from the directory listing, so a failure is a real error.
-    match read_xpl_capped(reader, udf_fs, &format!("/ADV_OBJ/{name}")) {
-        Ok(Some(b)) => Ok(Some(b)),
-        Ok(None) => {
-            tracing::warn!(
-                target: "titles",
-                xpl = ?name,
-                "playlist exceeds the parser cap; falling back to the per-clip heuristic"
-            );
-            Ok(None)
+    match fs.read_file_prefix(reader, &format!("/ADV_OBJ/{name}"), MAX_XPL_BYTES + 1) {
+        Ok(bytes) if bytes.len() <= MAX_XPL_BYTES => return Ok(Some(bytes)),
+        Ok(_) => tracing::warn!(
+            target: "titles",
+            xpl = ?name,
+            "playlist exceeds the parser cap; falling back to the per-clip heuristic"
+        ),
+        Err(e) if e.ends(reader) => return Err(e.into()),
+        Err(e) => tracing::warn!(
+            target: "titles",
+            xpl = ?name,
+            error = %e,
+            "playlist unreadable; falling back to the per-clip heuristic"
+        ),
+    }
+    Ok(None)
+}
+
+// The authored clip order, from the VTI called `name`; empty when that is logged as unusable.
+// `Err` when reading is over.
+fn read_vti_order(reader: &mut dyn SectorRead, fs: &UdfFs, name: &str) -> Result<Vec<String>> {
+    match fs.read_file(reader, &format!("/HVDVD_TS/{name}")) {
+        Ok(bytes) => {
+            let order = parse_vti_clip_order(&bytes);
+            if order.is_empty() {
+                tracing::warn!(
+                    target: "titles",
+                    vti = ?name,
+                    "no clip table in the VTI; without a playlist each clip is its own title"
+                );
+            }
+            Ok(order)
         }
         Err(e) if e.ends(reader) => Err(e.into()),
         Err(e) => {
             tracing::warn!(
                 target: "titles",
-                xpl = ?name,
+                vti = ?name,
                 error = %e,
-                "playlist unreadable; falling back to the per-clip heuristic"
+                "authored clip order unreadable; falling back to the per-clip heuristic"
             );
-            Ok(None)
+            Ok(Vec::new())
         }
     }
 }
 
-// Filters a file's (lba, sectors) list to readable extents. The flag is set when a non-empty
-// extent at lba 0 was dropped, so the plan is short of the declared size.
-fn usable_extents(file_exts: &[(u32, u32)]) -> (Vec<Extent>, bool) {
-    let (usable, unusable): (Vec<Extent>, Vec<Extent>) = (file_exts.iter())
-        .filter(|e| e.1 > 0)
-        .map(|&(start_lba, sector_count)| Extent {
-            start_lba,
-            sector_count,
-        })
-        .partition(|e| e.start_lba > 0);
-    (usable, !unusable.is_empty())
+// A clip on the disc with its read plan, under the name the disc lists.
+struct EvoClip<'a> {
+    name: &'a str,
+    bytes: u64,
+    extents: Vec<Extent>,
 }
 
-// A clip resolved on the disc: its listed name, its bytes and its extents.
-type EvoClip = (String, u64, Vec<Extent>);
+// The clips by lower-case name; `None` for one without a read plan, which was logged.
+type EvoClips<'a> = HashMap<&'a str, Option<EvoClip<'a>>>;
 
-// The id of a clip listed as `name`.
-fn evo_id(name: &str) -> ClipId {
-    name.rsplit_once('.').map_or(name, |(base, _)| base).into()
+// The readable extents of a file; `None` when it has none, or has data at LBA 0 and would be
+// short of that.
+fn whole_extents(file_exts: &[(u32, u32)]) -> Option<Vec<Extent>> {
+    let extents: Vec<Extent> = usable_extents(file_exts).collect();
+    let listed = file_exts.iter().filter(|e| e.1 > 0).count();
+    (!extents.is_empty() && extents.len() == listed).then_some(extents)
 }
 
 // A clip played from `begin` to `end` seconds.
@@ -501,80 +449,70 @@ fn evo_part(clip_id: ClipId, begin: f64, end: f64, duration_secs: f64) -> Clip {
 // An untimed clip has no exact content segments.
 fn joined_title(clips: &[&EvoClip]) -> DiscTitle {
     DiscTitle {
-        size_bytes: clips.iter().fold(0, |sum: u64, c| sum.saturating_add(c.1)),
-        clips: (clips.iter())
-            .map(|c| evo_part(evo_id(&c.0), 0.0, 0.0, 0.0))
+        size_bytes: clips
+            .iter()
+            .fold(0, |sum: u64, c| sum.saturating_add(c.bytes)),
+        clips: clips
+            .iter()
+            .map(|c| evo_part(file_stem(c.name).into(), 0.0, 0.0, 0.0))
             .collect(),
-        extents: clips.iter().flat_map(|c| &c.2).copied().collect(),
+        extents: clips.iter().flat_map(|c| &c.extents).copied().collect(),
         content_format: ContentFormat::MpegPs,
         ..DiscTitle::empty()
     }
 }
 
-// Composes DiscTitles from parsed XPL titles: resolves clips to extents,
-// concatenates in playback order, carries title-time in/out points (45 kHz
-// ticks) onto each Clip, and attaches duration/name/chapters.
-fn compose_xpl_titles(
-    xpl_titles: &[XplTitle],
-    clip_extents: &BTreeMap<String, EvoClip>,
-    unusable: &std::collections::HashSet<String>,
-) -> Vec<DiscTitle> {
+// The titles of the playlist whose clips are all readable: composed around a missing one, a
+// title would lack its bytes while the durations and chapters still count them.
+fn compose_xpl_titles(xpl_titles: &[XplTitle], evos: &EvoClips) -> Vec<DiscTitle> {
     let mut titles = Vec::new();
     let mut room = MAX_HDDVD_EXTENTS;
     for t in xpl_titles {
-        // A clip with no truthful read plan poisons every title naming it:
-        // composing around it emits a title short by that clip's bytes while
-        // its durations and chapter offsets still assume them.
-        if t.clips.iter().any(|c| unusable.contains(&c.evo)) {
+        let listed = |c: &XplClip| evos.get(c.evo.as_str());
+        if t.clips.iter().any(|c| matches!(listed(c), Some(None))) {
             continue;
         }
-        // A clip absent from the disc (or dropped by MAX_HDDVD_CLIPS) is equally
-        // unrenderable: drop the title rather than emit it short.
-        if let Some(gone) = t.clips.iter().find(|c| !clip_extents.contains_key(&c.evo)) {
+        if let Some(gone) = t.clips.iter().find(|c| listed(c).is_none()) {
             tracing::warn!(target: "titles", title = t.number, clip = ?gone.evo,
                 "playlist title names a clip that is not on the disc; title dropped");
             continue;
         }
-        if t.clips.is_empty() {
-            continue;
-        }
-        let evo = |c: &XplClip| &clip_extents[&c.evo];
-        // A crafted clip list can name the same `.evo` any number of times: each distinct clip's
-        // extents and size count once per title, as in bluray.rs.
-        let mut seen_evos: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let distinct: Vec<&EvoClip> = (t.clips.iter())
-            .filter(|c| seen_evos.insert(c.evo.as_str()))
-            .map(evo)
-            .collect();
-        let held: usize = distinct.iter().map(|c| c.2.len()).sum();
+        let played: Vec<&EvoClip> = t.clips.iter().filter_map(|c| listed(c)?.as_ref()).collect();
+        // A list can name one clip many times: its extents and size count once per title.
+        let mut seen = HashSet::new();
+        let mut distinct = played.clone();
+        distinct.retain(|c| seen.insert(c.name));
+        let held: usize = distinct.iter().map(|c| c.extents.len()).sum();
         let Some(left) = room.checked_sub(held) else {
             tracing::warn!(target: "titles", title = t.number,
                 "title list too large; title dropped");
             continue;
         };
         room = left;
-        let parts: Vec<Clip> = (t.clips.iter())
-            .map(|c| {
+        let clips: Vec<Clip> = t
+            .clips
+            .iter()
+            .zip(&played)
+            .map(|(c, evo)| {
                 let secs = (c.end_secs - c.begin_secs).max(0.0);
-                evo_part(evo_id(&evo(c).0), c.begin_secs, c.end_secs, secs)
+                evo_part(file_stem(evo.name).into(), c.begin_secs, c.end_secs, secs)
             })
             .collect();
-        // The clip's own range, not the title timeline; None if any clip lacks it or the
-        // playlist's clip list for this title was not kept whole.
-        let own = t.clips.iter().zip(&parts).map(|(c, part)| {
+        // The segments need each clip's own range, not its place on the title's timeline.
+        let own = t.clips.iter().zip(&clips).map(|(c, clip)| {
             let begin = c.clip_begin_secs?;
-            let end = begin + part.duration_secs;
-            Some(evo_part(part.clip_id.clone(), begin, end, 0.0))
+            let end = begin + clip.duration_secs;
+            Some(evo_part(clip.clip_id.clone(), begin, end, 0.0))
         });
-        let own_range: Option<Vec<Clip>> = if t.complete { own.collect() } else { None };
         let mut selection_evidence = TitleSelectionEvidence::default();
-        if let Some(own) = &own_range {
-            selection_evidence.segments = ContentSegment::from_clips(own);
+        if t.complete
+            && let Some(own) = own.collect::<Option<Vec<Clip>>>()
+        {
+            selection_evidence.segments = ContentSegment::from_clips(&own);
         }
         titles.push(DiscTitle {
             selection_evidence,
-            // Language-neutral identifier (no user-facing English in the library):
-            // matches the UDF `TITLE_*` volume-label style. Apps localize display.
+            // An identifier, not English text: apps localize what they show.
             playlist: if t.name.is_empty() {
                 format!("TITLE_{}", t.number)
             } else {
@@ -582,7 +520,7 @@ fn compose_xpl_titles(
             },
             playlist_id: t.number,
             duration_secs: t.duration_secs,
-            clips: parts,
+            clips,
             chapters: numbered_chapters(t.chapters.iter().copied()),
             ..joined_title(&distinct)
         });
@@ -590,38 +528,77 @@ fn compose_xpl_titles(
     titles
 }
 
-// HD DVD titles from the ADV_OBJ playlist (XPL); without a usable one, from the HVDVD_TS
-// clips, the feature's joined in the VTI's order, else one title per clip. `Err` for a Stop
-// or a dead bus, everything else best-effort.
-pub(crate) fn scan_hddvd_titles(
+// The read plan of every clip in `listed` (lower-case name, entry). `Err` when reading is over.
+fn resolve_clips<'a>(
     reader: &mut dyn SectorRead,
-    udf_fs: &udf::UdfFs,
-) -> Result<Vec<DiscTitle>> {
-    let Some(ts_dir) = udf_fs.find_dir("/HVDVD_TS") else {
+    fs: &UdfFs,
+    listed: &'a [(String, &udf::DirEntry)],
+) -> Result<EvoClips<'a>> {
+    let mut evos = EvoClips::new();
+    let mut room = MAX_HDDVD_EXTENTS;
+    for (key, entry) in listed {
+        let name = entry.name.as_str();
+        let plan = match fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) {
+            Ok(file_exts) => whole_extents(&file_exts)
+                .filter(|extents| extents.len() <= room)
+                .ok_or_else(|| "no usable extent".to_string()),
+            Err(e) if e.ends(reader) => return Err(e.into()),
+            Err(e) => Err(e.to_string()),
+        };
+        let clip = match plan {
+            Ok(extents) => {
+                room -= extents.len();
+                // A size not read at the mount is what the extents hold.
+                let bytes = match entry.size {
+                    0 => extents_bytes(&extents),
+                    n => n,
+                };
+                Some(EvoClip {
+                    name,
+                    bytes,
+                    extents,
+                })
+            }
+            Err(cause) => {
+                tracing::warn!(
+                    target: "titles",
+                    clip = ?name,
+                    cause,
+                    "clip without a read plan; dropping every title that names it"
+                );
+                None
+            }
+        };
+        evos.insert(key, clip);
+    }
+    Ok(evos)
+}
+
+/// The HD DVD titles of a disc, from its playlist; without a usable one, from the clips: the
+/// feature's joined in the VTI's order, each other one a title. `Err` when reading is over.
+pub(crate) fn scan_hddvd_titles(reader: &mut dyn SectorRead, fs: &UdfFs) -> Result<Vec<DiscTitle>> {
+    let Some(ts_dir) = fs.find_dir("/HVDVD_TS") else {
         return Ok(Vec::new());
     };
-    // Snapshot the clips (name, size) and the VTI navigation file's name.
-    let mut clips: Vec<(String, u64)> = Vec::new();
-    let mut vti_name: Option<String> = None;
-    let mut listed = std::collections::HashSet::new();
+    let mut clips: Vec<(String, &udf::DirEntry)> = Vec::new();
+    let mut vti_name: Option<&str> = None;
+    let mut names = HashSet::new();
     let mut surplus = 0usize;
-    for e in &ts_dir.entries {
-        if e.is_dir {
-            continue;
-        }
+    for e in ts_dir.entries.iter().filter(|e| !e.is_dir) {
         let lower = e.name.to_ascii_lowercase();
         if lower.ends_with(HDDVD_CLIP_EXT) {
-            // Entries past MAX_HDDVD_CLIPS are dropped, not `break`ed on, so a wall of
-            // `.evo` names (each costs an ICB read + probe) can't hide the `.vti`.
             // A name listed twice is one clip: a lookup by path finds the first.
-            let first = listed.insert(lower);
-            if first && clips.len() < MAX_HDDVD_CLIPS {
-                clips.push((e.name.clone(), e.size));
-            } else if first {
+            if !names.insert(lower.clone()) {
+                continue;
+            }
+            // Counted to the end, as the `.vti` may be listed behind any number of clips.
+            if clips.len() < MAX_HDDVD_CLIPS {
+                clips.push((lower, e));
+            } else {
                 surplus += 1;
             }
-        } else if lower.ends_with(".vti") && vti_name.is_none() {
-            vti_name = Some(e.name.clone());
+        } else if lower.ends_with(".vti") {
+            vti_name = vti_name.or(Some(e.name.as_str()));
         }
     }
     if surplus > 0 {
@@ -633,134 +610,54 @@ pub(crate) fn scan_hddvd_titles(
         );
     }
 
-    // Authored clip order from the VTI clip table (empty if no VTI). The
-    // name came from `ts_dir.entries`, so a failed read is a real I/O
-    // error, not an absent file — log it rather than silently falling back.
-    let order: Vec<String> = match vti_name {
+    let order = match vti_name {
+        Some(name) => read_vti_order(reader, fs, name)?,
         None => Vec::new(),
-        Some(n) => match udf_fs.read_file(reader, &format!("/HVDVD_TS/{n}")) {
-            Ok(bytes) => {
-                let order = parse_vti_clip_order(&bytes);
-                if order.is_empty() {
-                    tracing::warn!(
-                        target: "titles",
-                        vti = ?n,
-                        "no clip table in the VTI; without a playlist each clip is its own title"
-                    );
-                }
-                order
-            }
-            Err(e) if e.ends(reader) => return Err(e.into()),
-            Err(e) => {
-                tracing::warn!(
-                    target: "titles",
-                    vti = ?n,
-                    error = %e,
-                    "authored clip order unreadable; falling back to the per-clip heuristic"
-                );
-                Vec::new()
-            }
-        },
     };
-
-    // Resolve each clip's physical extents once, keyed by lower-case name.
-    let mut clip_extents: BTreeMap<String, EvoClip> = BTreeMap::new();
-    // Clips that EXIST but have no truthful read plan (unrecorded extent,
-    // see `UdfFs::file_extents`). Composing around one silently shorts a
-    // title's runtime, so any title naming one is dropped instead.
-    let mut unusable: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut room = MAX_HDDVD_EXTENTS;
-    for (name, size) in &clips {
-        let cause = match udf_fs.file_extents(reader, &format!("/HVDVD_TS/{name}")) {
-            // `Ok` with NO usable extent (empty/filtered AD list) is unusable
-            // too: else a zero-byte `FEATURE_2.EVO` beside a healthy part one
-            // silently composed a whole-runtime title missing half the movie.
-            Ok(file_exts) => match usable_extents(&file_exts) {
-                (extents, false) if !extents.is_empty() && extents.len() <= room => {
-                    room -= extents.len();
-                    // A size not read at the mount: what its extents hold, as for Blu-ray
-                    // and DVD.
-                    let size = match *size {
-                        0 => extents_bytes(&extents),
-                        n => n,
-                    };
-                    clip_extents.insert(name.to_ascii_lowercase(), (name.clone(), size, extents));
-                    continue;
-                }
-                // Not an unrecorded extent: that would account a zero-byte file as an
-                // authoring hole.
-                _ => "no usable extent".to_string(),
-            },
-            Err(e) if e.ends(reader) => return Err(e.into()),
-            // EVERY other failure (unrecorded extent, scratched ICB, dead AD chain,
-            // embedded data, ...) means no truthful read plan.
-            Err(e) => e.to_string(),
-        };
-        // Marking unusable drops every title naming this clip; silently composing
-        // without it would present half a movie as a whole one.
-        tracing::warn!(
-            target: "titles",
-            clip = ?name,
-            cause,
-            "clip without a read plan; dropping every title that names it"
-        );
-        unusable.insert(name.to_ascii_lowercase());
-    }
-
-    // Authoritative composition from `ADV_OBJ/VPLST*.XPL`, if present and
-    // parseable. The clip-name heuristic below is the fallback when it's
-    // absent, unparseable, or resolves to no on-disc clips.
-    if let Some(xpl) = read_adv_obj_xpl(reader, udf_fs)? {
-        let composed = compose_xpl_titles(&parse_xpl_titles(&xpl), &clip_extents, &unusable);
+    let evos = resolve_clips(reader, fs, &clips)?;
+    if let Some(xpl) = read_adv_obj_xpl(reader, fs)? {
+        let composed = compose_xpl_titles(&parse_xpl_titles(&xpl), &evos);
         if !composed.is_empty() {
             return Ok(composed);
         }
     }
 
-    // The authored feature parts, each once. With any part missing from the disc or
-    // unreadable there is no composed feature: it would be short by that part.
-    let mut feature_set: std::collections::HashSet<String> = Default::default();
-    let mut feature: Vec<String> = order
-        .iter()
-        .filter(|n| is_feature_clip(n))
-        .map(|n| n.to_ascii_lowercase())
-        .filter(|n| feature_set.insert(n.clone()))
-        .collect();
-    if let Some(gone) = feature.iter().find(|n| !clip_extents.contains_key(*n)) {
-        tracing::warn!(target: "titles", clip = ?gone,
+    // The authored parts of the feature, each once. With one missing or unreadable there is no
+    // feature: it would be short by that part.
+    let mut parts: Vec<&EvoClip> = Vec::new();
+    let mut in_feature: HashSet<&str> = HashSet::new();
+    for name in order.iter().filter(|n| is_feature_clip(n)) {
+        let gone = name.to_ascii_lowercase();
+        let Some((&key, Some(clip))) = evos.get_key_value(gone.as_str()) else {
+            tracing::warn!(target: "titles", clip = ?gone,
                 "authored feature part missing or unusable; feature not composed");
-        feature.clear();
-        feature_set.clear();
+            parts.clear();
+            in_feature.clear();
+            break;
+        };
+        if in_feature.insert(key) {
+            parts.push(clip);
+        }
     }
 
     let mut titles = Vec::new();
-    // The composed feature title: concatenate its parts' extents in authored
-    // order. One `Clip` per part records the composition. A title's number is its place in the list.
-    let parts: Vec<&EvoClip> = (feature.iter())
-        .filter_map(|n| clip_extents.get(n))
-        .collect();
     if !parts.is_empty() {
         titles.push(DiscTitle {
             playlist: "FEATURE".to_string(),
             ..joined_title(&parts)
         });
     }
-
-    // Every remaining clip is its own title (unchanged behaviour). Iterated in
-    // directory order; when there is no VTI/feature this emits ALL clips.
-    for (name, _size) in &clips {
-        let key = name.to_ascii_lowercase();
-        if feature_set.contains(&key) {
-            continue;
+    // Every other clip, as the directory lists them. A title's number is its place in the list.
+    for (key, _) in &clips {
+        if let Some(Some(clip)) = evos.get(key.as_str())
+            && !in_feature.contains(key.as_str())
+        {
+            titles.push(DiscTitle {
+                playlist: clip.name.to_string(),
+                playlist_id: titles.len() as u16,
+                ..joined_title(&[clip])
+            });
         }
-        let Some(clip) = clip_extents.get(&key) else {
-            continue;
-        };
-        titles.push(DiscTitle {
-            playlist: clip.0.clone(),
-            playlist_id: titles.len() as u16,
-            ..joined_title(&[clip])
-        });
     }
     Ok(titles)
 }

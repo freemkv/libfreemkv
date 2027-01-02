@@ -1,11 +1,10 @@
-//! Resolve a feature playlist from BD-J resources when framework parsers have no hint.
+//! The feature playlist as the BD-J resources in the jars name it, for a disc whose label parser
+//! gave no hint.
 //!
-//! Embedded XML/properties manifests take precedence. Otherwise, scan autostart
-//! Xlet jars for playlist string constants and intersect them with actual playlists.
-//! Emit a hint only for one dominant-duration candidate with multiple audio streams;
-//! integer constants alone are insufficient evidence. Return `None` on ambiguity
-//! (including unreadable evidence or a spent work budget) so the caller can use its
-//! chapter-based fallback. Heuristic over application-defined space, not a spec.
+//! Tier 1: a manifest embedded in a jar. Tier 2: the string constants of the autostart Xlets
+//! that name a playlist of the disc; one counts only when it runs much longer than the next and
+//! has several audio streams. What a menu means by its constants is a guess, so any doubt (an
+//! unreadable file, a spent budget) gives no hint, and the caller ranks by chapters.
 
 use super::class_reader::CpInfo;
 use super::{FeaturePlaylistHint, fox, jar, paramount};
@@ -13,22 +12,20 @@ use crate::bdjo;
 use std::collections::{HashMap, HashSet};
 use udf::{SectorRead, UdfFs};
 
-/// A playlist's (duration, primary-audio count) as already scanned by the caller.
+/// What the scan knows of a playlist it parsed.
 pub(crate) struct PlaylistStat {
     pub id: u16,
     pub secs: u64,
     /// Its file was cut short, so that `secs` is only its least length.
     pub cut: bool,
+    /// Its primary audio streams.
     pub audio: usize,
 }
 
-// Total bytes the menu-walk may inflate across every jar (both tiers). A hostile
-// jar (decompression bomb, overlapping entries) spends it and the walk abstains.
+// Most bytes inflated of all jars together. A hostile jar spends them, and no hint is given.
 const INFLATE_BUDGET: u64 = 256 * 1024 * 1024;
 
-/// Resolve the disc's feature playlist by walking the BD-J jar space. Returns a
-/// hint only when one is unambiguously recoverable; `None` otherwise (defer to
-/// the failsafe). `known` supplies stats for playlists the scan already parsed.
+/// The feature playlist, when the jars leave no doubt of it.
 pub(crate) fn resolve(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
@@ -51,11 +48,9 @@ fn resolve_with_budget(
 ) -> Option<FeaturePlaylistHint> {
     let jar_dir = udf.find_dir("/BDMV/JAR")?;
     let real = real_playlist_ids(udf);
-    // AUTOSTART app's jar(s) from the BDJO AMT. Empty → Tier 2 harvests every jar.
+    // The jars Tier 2 searches; empty for all.
     let targets = autostart_jar_ids(reader, udf);
 
-    // One pass: each jar is read once, swept for a Tier-1 manifest, then (when it
-    // is a Tier-2 target) harvested for playlist locators.
     let mut candidates = HashSet::new();
     // A cut list may hide the jar that names the feature, or the playlist it names.
     let mut complete = !["/BDMV/JAR", "/BDMV/BDJO", "/BDMV/PLAYLIST"]
@@ -71,7 +66,8 @@ fn resolve_with_budget(
         complete = false;
     }
     let stop = jar::visit_jars(reader, udf, |name, archive| {
-        let is_target = targets.is_empty() || targets.contains(jar_stem(name));
+        let id = name.rsplit_once('.').map_or(name, |(id, _)| id);
+        let is_target = targets.is_empty() || targets.contains(id);
         let Some(archive) = archive else {
             complete &= !is_target; // an unreadable target hides candidates
             return None;
@@ -103,10 +99,7 @@ fn resolve_with_budget(
     }
 }
 
-// ── Tier 1 ───────────────────────────────────────────────────────────────────
-
-// Cap on bytes decoded from a single embedded manifest. Manifests are
-// small; a hostile jar entry can't force an unbounded scan.
+// Most bytes of one embedded manifest: a real one is small.
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
 // The first embedded manifest in this jar that names a real playlist. Clears `complete` when
@@ -117,13 +110,15 @@ fn tier1_manifest_sweep(
     budget: &mut u64,
     complete: &mut bool,
 ) -> Option<FeaturePlaylistHint> {
-    // Read one byte past the cap so an oversized manifest is recognised and skipped.
+    // One byte past the cap tells an oversized manifest.
     let cap = MAX_MANIFEST_BYTES as u64 + 1;
-    jar::try_each_resource_checked(archive, is_manifest_name, cap, budget, |name, bytes| {
+    let is_manifest = |name: &str| manifest_kind(name).is_some();
+    jar::try_each_resource_checked(archive, is_manifest, cap, budget, |name, bytes| {
+        let kind = manifest_kind(name)?;
         let Some(bytes) = bytes.filter(|b| b.len() <= MAX_MANIFEST_BYTES) else {
             // A manifest by its name may state the feature: Tier 2 must not answer in its
             // place. Any other `.properties` or `.version` says nothing of one.
-            let names_feature = manifest_kind(name) != Some(Manifest::Properties);
+            let names_feature = kind != Manifest::Properties;
             if names_feature && *complete {
                 tracing::warn!(entry = ?name, "bdj menu-walk: an embedded manifest cannot be read or is too large; the feature is not guessed");
             } else {
@@ -134,11 +129,15 @@ fn tier1_manifest_sweep(
         };
         let text = super::manifest_text(bytes.to_vec(), name);
         let exists = |id: u16| real.contains(&id);
-        hint_from_manifest(name, &text, &exists).filter(|h| h.playlist_id.is_some_and(exists))
+        let hint = match kind {
+            Manifest::FoxDcx => fox::feature_hint(&text),
+            Manifest::ParamountPlaylists => paramount::feature_hint(&text),
+            Manifest::Properties => props_hint(&text, &exists),
+        };
+        hint.filter(|h| h.playlist_id.is_some_and(exists))
     })
 }
 
-// Manifest kinds, by filename suffix (lower-case).
 #[derive(PartialEq)]
 enum Manifest {
     FoxDcx,
@@ -159,30 +158,13 @@ fn manifest_kind(name: &str) -> Option<Manifest> {
     }
 }
 
-fn is_manifest_name(name: &str) -> bool {
-    manifest_kind(name).is_some()
-}
-
-// Derive a feature hint from one embedded manifest, dispatched by filename.
-fn hint_from_manifest(
-    name: &str,
-    text: &str,
-    exists: &dyn Fn(u16) -> bool,
-) -> Option<FeaturePlaylistHint> {
-    match manifest_kind(name)? {
-        Manifest::FoxDcx => fox::feature_hint(text),
-        Manifest::ParamountPlaylists => paramount::feature_hint(text),
-        Manifest::Properties => props_hint(text, exists),
-    }
-}
-
 // Feature-playlist id from a `key=value` manifest: the key is only identity words and
 // names the feature plus a playlist (`featurePlaylistId`), unless the value itself is a
 // locator (`00800.mpls`, `bd://0.PLAYLIST:00800`). First line naming a real playlist wins.
 fn props_hint(text: &str, exists: &dyn Fn(u16) -> bool) -> Option<FeaturePlaylistHint> {
     text.lines().find_map(|line| {
         let line = line.trim();
-        if line.starts_with('#') || line.starts_with('!') {
+        if line.starts_with(['#', '!']) {
             return None;
         }
         let (key, val) = line.split_once('=')?;
@@ -211,44 +193,32 @@ fn props_hint(text: &str, exists: &dyn Fn(u16) -> bool) -> Option<FeaturePlaylis
 // `PLAYLIST:` locator (which may continue, e.g. `.MARK:00001`). `.1` is true when
 // the value itself names a playlist.
 fn playlist_number(v: &str) -> Option<(u16, bool)> {
-    let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
-    if let Some(at) = v.to_ascii_lowercase().rfind("playlist:") {
-        let rest = &v[at + "playlist:".len()..];
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let tail = &rest[digits..];
-        if !(1..=5).contains(&digits) || !(tail.is_empty() || tail.starts_with('.')) {
-            return None;
-        }
-        return Some((rest[..digits].parse().ok()?, true));
-    }
-    let (v, mpls) = match v.len().checked_sub(".mpls".len()) {
-        Some(at) if v.is_char_boundary(at) && v[at..].eq_ignore_ascii_case(".mpls") => {
-            (&v[..at], true)
-        }
-        _ => (v, false),
+    let v = v.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    let (number, locator) = if let Some((_, rest)) = v.rsplit_once("playlist:") {
+        (
+            rest.split_once('.').map_or(rest, |(number, _)| number),
+            true,
+        )
+    } else if let Some(number) = v.strip_suffix(".mpls") {
+        (number, true)
+    } else {
+        (v.as_str(), false)
     };
-    if v.is_empty() || v.len() > 5 || !v.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((v.parse().ok()?, mpls))
+    let is_number = (1..=5).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit());
+    Some((number.parse::<u16>().ok().filter(|_| is_number)?, locator))
 }
 
-// ── Tier 2 ───────────────────────────────────────────────────────────────────
-
-// Cap on distinct harvested playlist-id candidates — bounds work on a hostile
-// jar. Real menus reference a handful.
+// Most candidates: a real menu names a handful.
 const MAX_CANDIDATES: usize = 1024;
 
-// Cap on candidate playlists re-read from disc for scoring (those missing from the
-// scan's stats); past it, Tier 2 abstains.
+// Most candidates read from disc because the scan knows nothing of them.
 const MAX_STAT_READS: usize = 32;
 
-// The feature must run at least this many times longer than the runner-up to be
-// unambiguous; a closer field is not resolvable here and defers to the failsafe.
+// How many times longer than the runner-up the feature must run.
 const DOMINANCE_RATIO: f64 = 1.5;
 
-// Score the harvested candidates that are real playlists and pick a dominant one.
-// A candidate missing from the scan's stats is re-read; an unreadable one → abstain.
+// The candidate that dominates the others, of those on the disc. None when one that the scan
+// does not know cannot be read.
 fn tier2_score(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
@@ -267,9 +237,7 @@ fn tier2_score(
     for id in hits {
         let (secs, aud, cut) = match stats.get(&id) {
             Some(s) => (s.secs, s.audio, s.cut),
-            // Past the read budget the field is not resolvable.
             None if reads >= MAX_STAT_READS => return None,
-            // The scan may have dropped it for a read failure: confirm by re-reading.
             None => {
                 reads += 1;
                 mpls_stats(reader, udf, &files, &mut budget, id)?
@@ -280,7 +248,7 @@ fn tier2_score(
         }
         scored.push((id, secs, aud));
     }
-    // Longest first; lowest id breaks a duration tie (deterministic).
+    // Longest first; the lowest id first of two that run as long.
     scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let top = choose_dominant(&scored)?;
     // A cut playlist's length is only its least: one that lost to the winner may be the longer.
@@ -294,28 +262,19 @@ fn tier2_score(
     Some(FeaturePlaylistHint::for_playlist(top))
 }
 
-// The dominant feature id, or None when the field is ambiguous. Requires the top
-// candidate to carry multiple audio streams and (when a runner-up exists) to run
-// at least DOMINANCE_RATIO times longer than it.
+// The first of `(id, seconds, audio streams)`, sorted longest first, when it has several audio
+// streams and runs DOMINANCE_RATIO times as long as the next.
 fn choose_dominant(scored: &[(u16, u64, usize)]) -> Option<u16> {
-    let (top_id, top_secs, top_aud) = *scored.first()?;
-    if top_aud < 2 {
-        return None;
-    }
-    match scored.get(1) {
-        None => Some(top_id), // single candidate: unambiguous
-        Some(&(_, runner_secs, _)) => {
-            (top_secs as f64 >= DOMINANCE_RATIO * runner_secs as f64).then_some(top_id)
-        }
-    }
+    let &(top, secs, audio) = scored.first()?;
+    let runner_up = scored.get(1).map_or(0, |s| s.1);
+    (audio >= 2 && secs as f64 >= DOMINANCE_RATIO * runner_up as f64).then_some(top)
 }
 
 // Cap on distinct autostart jar ids: real discs name a few.
 const MAX_AUTOSTART_JARS: usize = if cfg!(test) { 64 } else { 4096 };
 
-// The jar ids of every AUTOSTART application across all `.bdjo` files. Empty when any BDJO is
-// unreadable, or they are too much to read or name too many jars (a partial set would hide
-// jars) — Tier 2 then scans all.
+// The jar ids of every AUTOSTART application in the `.bdjo` files. Empty, for all jars, when a
+// file cannot be read or they name too many: a part of the ids would hide jars.
 fn autostart_jar_ids(reader: &mut dyn SectorRead, udf: &UdfFs) -> HashSet<String> {
     let mut out = HashSet::new();
     let mut budget = super::ReadBudget::new();
@@ -342,9 +301,8 @@ fn autostart_jar_ids(reader: &mut dyn SectorRead, udf: &UdfFs) -> HashSet<String
     out
 }
 
-// Harvest playlist-id candidates from one jar's `.class` constant pools, stopping at
-// MAX_CANDIDATES, when the inflation budget is spent, or at a class that could not be read,
-// which returns false.
+// Takes the playlist ids in the string constants of one jar's classes, up to MAX_CANDIDATES or
+// the end of the budget. False when a class could not be read, which ends the walk.
 fn harvest_candidates(
     archive: &mut jar::DiscJar<'_>,
     ids: &mut HashSet<u16>,
@@ -366,15 +324,6 @@ fn harvest_candidates(
     complete
 }
 
-// The jar id of a `/BDMV/JAR/*.jar` entry name ("00000.jar" -> "00000").
-fn jar_stem(entry_name: &str) -> &str {
-    if super::has_extension(entry_name, ".jar") {
-        &entry_name[..entry_name.len() - 4]
-    } else {
-        entry_name
-    }
-}
-
 // Byte offsets of ASCII-case-insensitive matches of `needle_lower` in `hay`.
 fn find_ci<'a>(hay: &'a [u8], needle_lower: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
     hay.windows(needle_lower.len())
@@ -383,39 +332,25 @@ fn find_ci<'a>(hay: &'a [u8], needle_lower: &'a [u8]) -> impl Iterator<Item = us
         .map(|(i, _)| i)
 }
 
-// Harvest playlist ids from one string: `NNNNN.mpls` filenames and
-// `PLAYLIST:NNNNN` locator constants. Integer-only evidence is intentionally NOT
-// harvested here — the design leaves bare integers to the failsafe.
+// Takes the playlist ids one string names, as `NNNNN.mpls` or `PLAYLIST:NNNNN`. A bare number
+// is no evidence of a playlist.
 fn scan_locator_ids(s: &str, out: &mut HashSet<u16>) {
     let bytes = s.as_bytes();
-    // `NNNNN.mpls`: digits immediately preceding a ".mpls".
-    for at in find_ci(bytes, b".mpls") {
-        let start = bytes[..at]
-            .iter()
-            .rposition(|b| !b.is_ascii_digit())
-            .map_or(0, |p| p + 1);
+    let no_digit = |b: &u8| !b.is_ascii_digit();
+    let before = find_ci(bytes, b".mpls").map(|at| {
+        let other = bytes[..at].iter().rposition(no_digit);
+        other.map_or(0, |i| i + 1)..at
+    });
+    let after = find_ci(bytes, b"playlist:").map(|at| {
+        let start = at + "playlist:".len();
+        let digits = bytes[start..].iter().position(no_digit);
+        start..digits.map_or(bytes.len(), |n| start + n)
+    });
+    for number in before.chain(after) {
         if out.len() >= MAX_CANDIDATES {
             return;
         }
-        if start < at
-            && let Ok(id) = s[start..at].parse::<u16>()
-        {
-            out.insert(id);
-        }
-    }
-    // `PLAYLIST:NNNNN`: digits immediately following a "playlist:" token.
-    for at in find_ci(bytes, b"playlist:") {
-        let at = at + "playlist:".len();
-        let end = bytes[at..]
-            .iter()
-            .position(|b| !b.is_ascii_digit())
-            .map_or(bytes.len(), |p| at + p);
-        if out.len() >= MAX_CANDIDATES {
-            return;
-        }
-        if end > at
-            && let Ok(id) = s[at..end].parse::<u16>()
-        {
+        if let Ok(id) = s[number].parse::<u16>() {
             out.insert(id);
         }
     }
@@ -430,8 +365,8 @@ fn real_playlist_ids(udf: &UdfFs) -> HashSet<u16> {
         .collect()
 }
 
-// (duration_secs, primary-audio-stream count, cut short) for one playlist id, or None if it
-// cannot be read/parsed.
+// The seconds and primary audio streams of a playlist, and whether its file is cut short; None
+// when it cannot be read.
 fn mpls_stats(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
@@ -453,4 +388,4 @@ fn mpls_stats(
 
 #[cfg(test)]
 #[path = "bdj_feature_tests.rs"]
-mod tests;
+pub(super) mod tests;

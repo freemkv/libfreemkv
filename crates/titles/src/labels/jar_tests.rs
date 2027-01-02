@@ -1,353 +1,188 @@
+use super::super::{dbp, deluxe, fox};
 use super::*;
 use crate::test_util::bluray::{disc_with_jar, stored_zip_of};
+use crate::testlog::{CapturedEvent, capture};
+use udf::Fault;
+use udf::fixture::{FaultyDisc, MemDisc, PART_START, build_file_icb_ads, dir, file_with, mount};
+use zip::CompressionMethod::{Deflated, Stored};
 
-// A budget no test fixture can exhaust.
-fn unbounded() -> u64 {
-    u64::MAX
+// Magic, versions, an empty constant pool and an empty body: the smallest class that parses.
+const MINIMAL_CLASS: &[u8] = &[
+    0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const MINIMAL_LEN: u64 = MINIMAL_CLASS.len() as u64;
+
+fn zip_of(method: zip::CompressionMethod, entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+    for (name, body) in entries {
+        if name.ends_with('/') {
+            w.add_directory(*name, opts).expect("add_directory");
+        } else {
+            w.start_file(*name, opts).expect("start_file");
+            w.write_all(body).expect("write");
+        }
+    }
+    w.finish().expect("finish").into_inner()
 }
 
-/// Smallest constant-pool-empty `.class`: magic, versions, cp_count=1
-/// (zero real entries), then empty access/this/super/interfaces/
-/// fields/methods/attributes.
-const MINIMAL_CLASS: &[u8] = &[
-    0xCA, 0xFE, 0xBA, 0xBE, // magic
-    0x00, 0x00, // minor
-    0x00, 0x00, // major
-    0x00, 0x01, // constant_pool_count = 1 -> no entries
-    0x00, 0x00, // access_flags
-    0x00, 0x00, // this_class
-    0x00, 0x00, // super_class
-    0x00, 0x00, // interfaces_count
-    0x00, 0x00, // fields_count
-    0x00, 0x00, // methods_count
-    0x00, 0x00, // attributes_count
-];
+// A picture of `len` bytes, then a class of the dbp framework.
+fn dbp_jar(len: usize) -> Vec<u8> {
+    let picture = vec![0x5A; len];
+    zip_of(
+        Stored,
+        &[
+            ("assets/bg.png", &picture),
+            ("com/dbp/B.class", MINIMAL_CLASS),
+        ],
+    )
+}
 
-// Build a raw, single-entry, Stored ZIP whose header declares
-// `declared_size` as the uncompressed size while the actual stored
-// payload is `payload` — forges an attacker-controlled size field.
-fn build_stored_zip(name: &str, payload: &[u8], declared_size: u32) -> Vec<u8> {
-    let name_bytes = name.as_bytes();
-    let crc: u32 = {
-        // CRC-32 (IEEE) over payload.
-        let mut crc = 0xFFFF_FFFFu32;
-        for &b in payload {
-            crc ^= b as u32;
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        !crc
-    };
-    let mut out = Vec::new();
-    // ----- Local file header -----
-    let lfh_offset = out.len() as u32;
-    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes()); // signature
-    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-    out.extend_from_slice(&0u16.to_le_bytes()); // flags
-    out.extend_from_slice(&0u16.to_le_bytes()); // method = Stored
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-    out.extend_from_slice(&crc.to_le_bytes()); // crc-32
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // compressed size
-    out.extend_from_slice(&declared_size.to_le_bytes()); // uncompressed size (forged)
-    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-    out.extend_from_slice(name_bytes);
-    out.extend_from_slice(payload);
-    // ----- Central directory header -----
-    let cd_offset = out.len() as u32;
-    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes()); // signature
-    out.extend_from_slice(&20u16.to_le_bytes()); // version made by
-    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-    out.extend_from_slice(&0u16.to_le_bytes()); // flags
-    out.extend_from_slice(&0u16.to_le_bytes()); // method = Stored
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // compressed size
-    out.extend_from_slice(&declared_size.to_le_bytes()); // uncompressed size (forged)
-    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk number start
-    out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-    out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-    out.extend_from_slice(&lfh_offset.to_le_bytes()); // local header offset
-    out.extend_from_slice(name_bytes);
-    let cd_size = out.len() as u32 - cd_offset;
-    // ----- End of central directory -----
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes()); // signature
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
-    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
-    out.extend_from_slice(&1u16.to_le_bytes()); // entries on this disk
-    out.extend_from_slice(&1u16.to_le_bytes()); // total entries
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-    out
+// Overwrites a field of both headers of a one-entry zip; `at` is its place in the local one.
+fn forge(zip: &mut [u8], at: usize, field: &[u8]) {
+    let central = memchr::memmem::find(zip, CDFH_SIG).expect("directory");
+    for at in [at, central + at + 2] {
+        zip[at..at + field.len()].copy_from_slice(field);
+    }
 }
 
 fn open(bytes: Vec<u8>) -> Jar {
     ZipArchive::new(Cursor::new(bytes.into())).expect("valid zip")
 }
 
-// Pins the exact 64 MiB value as a literal (not derived from the
-// same expression under test) so an arithmetic mutation is caught
-// even though no test builds a full 64 MiB buffer.
-#[test]
-fn max_class_bytes_is_64_mebibytes() {
-    assert_eq!(MAX_CLASS_BYTES, 67_108_864);
+// Names of the classes a sweep of `jar` offers.
+fn swept(jar: &mut Jar, budget: &mut u64) -> Vec<String> {
+    let mut names = Vec::new();
+    for_each_class_budgeted(jar, budget, |name, _| names.push(name.to_string()));
+    names
 }
 
-#[test]
-fn has_path_prefix_matches_only_declared_prefix() {
-    let jar = open(build_stored_zip(
-        "com/dbp/Loader.class",
-        MINIMAL_CLASS,
-        MINIMAL_CLASS.len() as u32,
-    ));
-    assert!(has_path_prefix(&jar, "com/dbp/"));
-    assert!(!has_path_prefix(&jar, "com/bydeluxe/"));
-}
-
-#[test]
-fn try_each_class_reads_minimal_class() {
-    let mut jar = open(build_stored_zip(
-        "Foo.class",
-        MINIMAL_CLASS,
-        MINIMAL_CLASS.len() as u32,
-    ));
-    let mut seen = Vec::new();
-    let r: Option<()> = try_each_class_budgeted(&mut jar, &mut unbounded(), |name, _class| {
-        seen.push(name.to_string());
-        None
-    });
-    assert!(r.is_none());
-    assert_eq!(seen, vec!["Foo.class".to_string()]);
-}
-
-#[test]
-fn for_each_class_visits_every_class() {
-    let mut jar = open(build_stored_zip(
-        "Bar.class",
-        MINIMAL_CLASS,
-        MINIMAL_CLASS.len() as u32,
-    ));
-    let mut count = 0usize;
-    for_each_class_budgeted(&mut jar, &mut unbounded(), |_, _| count += 1);
-    assert_eq!(count, 1);
+fn warned(events: &[CapturedEvent], text: &str) -> bool {
+    events
+        .iter()
+        .any(|e| e.level == tracing::Level::WARN && e.message().contains(text))
 }
 
 // The declared size (4 GiB) is not trusted: the real bytes are read and parsed.
 #[test]
 fn a_forged_huge_uncompressed_size_still_parses() {
-    let mut jar = open(build_stored_zip("Evil.class", MINIMAL_CLASS, 0xFFFF_FFFF));
-    let mut parsed = false;
-    for_each_class_budgeted(&mut jar, &mut unbounded(), |name, _class| {
-        assert_eq!(name, "Evil.class");
-        parsed = true;
-    });
-    assert!(parsed);
+    let mut zip = zip_of(Stored, &[("Evil.class", MINIMAL_CLASS)]);
+    forge(&mut zip, 22, &[0xFF; 4]);
+    let mut budget = u64::MAX;
+    assert_eq!(swept(&mut open(zip), &mut budget), ["Evil.class"]);
 }
 
 #[test]
 fn a_class_is_inflated_only_up_to_the_class_cap() {
-    use std::io::Write as _;
-    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    w.start_file("Big.class", opts).expect("start_file");
-    w.write_all(MINIMAL_CLASS).expect("write");
-    let zeros = vec![0u8; 1 << 20];
-    for _ in 0..65 {
-        w.write_all(&zeros).expect("write");
-    }
-    let mut jar = open(w.finish().expect("finish").into_inner());
-
+    let mut class = MINIMAL_CLASS.to_vec();
+    class.resize(65 << 20, 0);
+    let mut jar = open(zip_of(Deflated, &[("Big.class", &class)]));
     let mut budget = u64::MAX;
-    for_each_class_budgeted(&mut jar, &mut budget, |_, _| {});
-    assert_eq!(u64::MAX - budget, MAX_CLASS_BYTES);
-
-    let mut budget = u64::MAX;
-    let _: Option<()> = try_class_budgeted(&mut jar, "Big.class", &mut budget, |_| None);
-    assert_eq!(u64::MAX - budget, MAX_CLASS_BYTES);
+    swept(&mut jar, &mut budget);
+    assert_eq!(u64::MAX - budget, 64 << 20);
 }
 
 // A Deflated entry far larger than the cap must stop inflating at the cap.
 // The post-read budget check alone would return the same visible result.
 #[test]
 fn deflated_entry_is_inflated_only_up_to_the_cap() {
-    use std::io::Write as _;
-    let mut buf = Vec::new();
-    {
-        let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        w.start_file("big.xml", opts).unwrap();
-        w.write_all(&vec![7u8; 1 << 20]).unwrap();
-        w.finish().unwrap();
-    }
-    let mut jar = open(buf);
+    let mut jar = open(zip_of(Deflated, &[("big.xml", &[7; 1 << 20])]));
     let mut budget = u64::MAX;
-    let got = try_each_resource(
+    let got = try_each_resource_checked(
         &mut jar,
         |_| true,
         1000,
         &mut budget,
-        |_, bytes| Some(bytes.len()),
+        |_, bytes| Some(bytes?.len()),
     );
     assert_eq!(got, Some(1000));
     assert!((1000..8192).contains(&(u64::MAX - budget)));
 }
 
+// Only the entry asked for is offered and charged: no class in any case, no directory, nothing
+// the name filter rejects.
 #[test]
-fn try_each_resource_reads_non_class_entries_and_skips_classes() {
+fn a_resource_walk_offers_and_charges_only_what_is_wanted() {
     let xml = b"<dcx><disc/></dcx>";
-    // A .class entry must be skipped; the .xml resource must be surfaced.
-    let mut jar = {
-        use std::io::{Cursor, Write as _};
-        let mut buf = Vec::new();
-        {
-            let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            w.start_file("com/x/Menu.class", opts).unwrap();
-            w.write_all(MINIMAL_CLASS).unwrap();
-            w.start_file("00000/dcx.xml", opts).unwrap();
-            w.write_all(xml).unwrap();
-            w.finish().unwrap();
-        }
-        ZipArchive::new(Cursor::new(buf)).expect("valid zip")
-    };
-
-    let mut seen: Vec<String> = Vec::new();
-    let mut budget = u64::MAX;
-    let found: Option<Vec<u8>> = try_each_resource(
+    let mut jar = open(zip_of(
+        Stored,
+        &[
+            ("com/x/Menu.class", MINIMAL_CLASS),
+            ("com/x/Menu.CLASS", MINIMAL_CLASS),
+            ("assets/", b""),
+            ("menu/bg.png", &[0; 64 * 1024]),
+            ("00000/dcx.xml", xml),
+        ],
+    ));
+    let mut seen = Vec::new();
+    let mut budget = 1_000_000u64;
+    let _: Option<()> = try_each_resource_checked(
         &mut jar,
-        |_| true,
+        |n| !n.ends_with(".png"),
         1024,
         &mut budget,
         |name, bytes| {
-            seen.push(name.to_string());
-            name.ends_with("dcx.xml").then(|| bytes.to_vec())
+            seen.push((name.to_string(), bytes?.to_vec()));
+            None
         },
     );
-    assert_eq!(found.as_deref(), Some(&xml[..]));
-    assert!(
-        !seen.iter().any(|n| n.ends_with(".class")),
-        "a .class entry must never be offered as a resource"
-    );
+    assert_eq!(seen, [("00000/dcx.xml".to_string(), xml.to_vec())]);
+    assert_eq!(budget, 1_000_000 - xml.len() as u64);
 }
 
 #[test]
 fn is_jar_matches_files_with_a_case_insensitive_extension() {
-    let is_jar = |e: &udf::DirEntry| crate::labels::is_file(e, ".jar");
-    let entry = |name: &str, is_dir| udf::DirEntry {
-        name: name.to_string(),
-        is_dir,
-        meta_lba: 0,
-        size: 0,
-        entries: Vec::new(),
-    };
-    assert!(is_jar(&entry("00000.jar", false)));
-    assert!(is_jar(&entry("00000.JAR", false)));
-    assert!(!is_jar(&entry("00000.jar", true)));
-    assert!(!is_jar(&entry("00000.xml", false)));
-}
-
-// Directory entries and upper-case `.CLASS` bytecode are never offered as resources.
-#[test]
-fn try_each_resource_skips_directory_entries_and_upper_case_class() {
-    use std::io::{Cursor, Write as _};
-    let mut buf = Vec::new();
-    {
-        let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        w.add_directory("assets/", opts).unwrap();
-        w.start_file("com/x/Menu.CLASS", opts).unwrap();
-        w.write_all(MINIMAL_CLASS).unwrap();
-        w.start_file("assets/a.xml", opts).unwrap();
-        w.write_all(b"<a/>").unwrap();
-        w.finish().unwrap();
+    for (name, is_dir, want) in [
+        ("00000.jar", false, true),
+        ("00000.JAR", false, true),
+        ("00000.jar", true, false),
+        ("00000.xml", false, false),
+    ] {
+        let entry = udf::DirEntry {
+            name: name.to_string(),
+            is_dir,
+            meta_lba: 0,
+            size: 0,
+            entries: Vec::new(),
+        };
+        assert_eq!(super::super::is_file(&entry, ".jar"), want, "{name}");
     }
-    let mut jar = open(buf);
-    let mut seen: Vec<String> = Vec::new();
-    let mut budget = u64::MAX;
-    let _: Option<()> = try_each_resource(
-        &mut jar,
-        |_| true,
-        1024,
-        &mut budget,
-        |name, _| {
-            seen.push(name.to_string());
-            None
-        },
-    );
-    assert_eq!(seen, ["assets/a.xml"]);
 }
 
-// An entry the name filter rejects is never inflated: it costs no budget.
-#[test]
-fn unwanted_resources_are_not_inflated() {
-    let payload = vec![0u8; 64 * 1024];
-    let mut jar = open(build_stored_zip(
-        "menu/bg.png",
-        &payload,
-        payload.len() as u32,
-    ));
-    let mut budget = 1_000_000u64;
-    let r: Option<()> = try_each_resource(
-        &mut jar,
-        |n| n.ends_with(".xml"),
-        1024,
-        &mut budget,
-        |_, _| Some(()),
-    );
-    assert!(r.is_none());
-    assert_eq!(budget, 1_000_000, "a filtered-out entry must not be read");
-}
-
-// Inflated bytes are charged to the shared budget; once it is spent the walk
-// stops and the truncated entry is not offered.
+// Inflated bytes are charged to the shared budget; once it is spent the walk stops and the
+// entry it cannot cover is not offered. One that exactly fills it is complete.
 #[test]
 fn budget_bounds_total_inflation() {
-    let mut payload = MINIMAL_CLASS.to_vec();
-    payload.extend(std::iter::repeat_n(0u8, 4096));
-    let mut jar = open(build_stored_zip(
-        "Big.class",
-        &payload,
-        payload.len() as u32,
-    ));
-    let mut budget = 100u64;
-    let mut visited = 0usize;
-    let _: Option<()> = try_each_class_budgeted(&mut jar, &mut budget, |_, _| {
-        visited += 1;
-        None
-    });
-    assert_eq!((visited, budget), (0, 0));
+    let mut class = MINIMAL_CLASS.to_vec();
+    class.resize(4096, 0);
+    let mut jar = open(zip_of(Stored, &[("A.class", &class), ("B.class", &class)]));
+    for (start, visited, left) in [
+        (100, 0, 0),
+        (4096, 1, 0),
+        (8191, 1, 0),
+        (8192, 2, 0),
+        (1_000_000, 2, 1_000_000 - 8192),
+    ] {
+        let mut budget = start;
+        let names = swept(&mut jar, &mut budget);
+        assert_eq!((names.len(), budget), (visited, left), "{start}");
+    }
+}
 
-    // An entry that exactly fills the remaining budget is complete: offered.
-    let mut budget = payload.len() as u64;
-    let _: Option<()> = try_each_class_budgeted(&mut jar, &mut budget, |_, _| {
-        visited += 1;
-        None
-    });
-    assert_eq!((visited, budget), (1, 0));
-
-    let mut budget = 1_000_000u64;
-    let _: Option<()> = try_each_class_budgeted(&mut jar, &mut budget, |_, _| {
-        visited += 1;
-        None
-    });
-    assert_eq!(visited, 2);
-    assert_eq!(budget, 1_000_000 - payload.len() as u64);
+// Three classes of 50 MiB each: the third is past the 128 MiB of one parse.
+#[test]
+fn one_parse_inflates_at_most_its_budget() {
+    let mut class = MINIMAL_CLASS.to_vec();
+    class.resize(50 << 20, 0);
+    let names = ["A.class", "B.class", "C.class"];
+    let mut jar = open(zip_of(Deflated, &names.map(|name| (name, &class[..]))));
+    let mut budget = PARSE_INFLATE_BUDGET;
+    assert_eq!(swept(&mut jar, &mut budget).len(), 2);
 }
 
 // Counts sectors read through it.
-struct Counting<'a>(&'a mut udf::fixture::MemDisc, u64);
+struct Counting<'a>(&'a mut MemDisc, u64);
 
 impl SectorRead for Counting<'_> {
     fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> std::io::Result<usize> {
@@ -360,242 +195,119 @@ impl SectorRead for Counting<'_> {
     }
 }
 
-// Framework detection answers from each jar's central directory: a large jar's
-// entry data is never read.
+const DETECTORS: [fn(&mut dyn SectorRead, &UdfFs) -> bool; 3] =
+    [dbp::detect, deluxe::detect, fox::detect];
+
+// Framework detection answers from each jar's central directory: a large jar's entry data is
+// never read, also when bytes before the zip shift the offsets its end record states.
 #[test]
 fn framework_detect_reads_only_the_central_directory() {
-    use std::io::Write as _;
-    use udf::fixture::{dir, file_with, mount};
-    let mut buf = Vec::new();
-    {
-        let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        w.start_file("assets/bg.png", opts).expect("start_file");
-        w.write_all(&vec![0x5Au8; 1024 * 1024]).expect("write");
-        for n in [
-            "com/bydeluxe/A.class",
-            "com/dbp/B.class",
-            "com/foxbd/C.class",
-        ] {
-            w.start_file(n, opts).expect("start_file");
-            w.write_all(MINIMAL_CLASS).expect("write");
+    let zip = zip_of(
+        Stored,
+        &[
+            ("assets/bg.png", &[0x5A; 1 << 20]),
+            ("com/bydeluxe/A.class", MINIMAL_CLASS),
+            ("com/dbp/B.class", MINIMAL_CLASS),
+            ("com/foxbd/C.class", MINIMAL_CLASS),
+        ],
+    );
+    for prepended in [0, 1000] {
+        let jar = [vec![0xA5; prepended], zip.clone()].concat();
+        let (mut disc, udf) = disc_with_jar(jar);
+        for detect in DETECTORS {
+            let mut counting = Counting(&mut disc, 0);
+            assert!(detect(&mut counting, &udf));
+            assert!(counting.1 < 128, "{} of 512 sectors read", counting.1);
         }
-        w.finish().expect("finish");
-    }
-    let jar_dir = dir(
-        "JAR",
-        30,
-        vec![file_with("00000.jar", 32, 4000, buf, true)],
-        vec![],
-    );
-    let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let (mut disc, udf) = mount(&root);
-    let detects: [fn(&mut dyn SectorRead, &UdfFs) -> bool; 3] = [
-        super::super::deluxe::detect,
-        super::super::dbp::detect,
-        super::super::fox::detect,
-    ];
-    for detect in detects {
-        let mut counting = Counting(&mut disc, 0);
-        assert!(detect(&mut counting, &udf));
-        assert!(
-            counting.1 < 128,
-            "read {} sectors of a 512-sector jar",
-            counting.1
-        );
     }
 }
 
-// A jar with bytes prepended still detects in place: the EOCD gives the archive offset.
-#[test]
-fn framework_detect_reads_only_the_central_directory_of_a_jar_with_prepended_bytes() {
-    use std::io::Write as _;
-    use udf::fixture::{dir, file_with, mount};
-    let mut zipped = Vec::new();
-    {
-        let mut w = zip::ZipWriter::new(Cursor::new(&mut zipped));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        w.start_file("assets/bg.png", opts).expect("start_file");
-        w.write_all(&vec![0x5Au8; 1024 * 1024]).expect("write");
-        w.start_file("com/dbp/B.class", opts).expect("start_file");
-        w.write_all(MINIMAL_CLASS).expect("write");
-        w.finish().expect("finish");
-    }
-    let mut buf = vec![0xA5u8; 1000];
-    buf.extend_from_slice(&zipped);
-    let jar_dir = dir(
-        "JAR",
-        30,
-        vec![file_with("00000.jar", 32, 4000, buf, true)],
-        vec![],
-    );
-    let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let (mut disc, udf) = mount(&root);
-    let mut counting = Counting(&mut disc, 0);
-    assert!(super::super::dbp::detect(&mut counting, &udf));
-    assert!(
-        counting.1 < 128,
-        "read {} sectors of a 512-sector jar",
-        counting.1
-    );
-}
-
-// A large jar whose tail the in-place check rejects (EOCD comment length overruns
-// the file's ZIP64 sizes) but the zip reader opens still detects, as via `for_each_jar`.
+// A large jar the in-place check rejects (its real sizes are in a ZIP64 record) but the zip
+// reader opens still detects, from a whole read.
 #[test]
 fn framework_detect_falls_back_when_in_place_open_fails() {
-    use std::io::Write as _;
-    use udf::fixture::{dir, file_with, mount};
-    let mut buf = Vec::new();
-    {
-        let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        w.start_file("assets/bg.png", opts).expect("start_file");
-        w.write_all(&vec![0x5Au8; 100 * 1024]).expect("write");
-        w.start_file("com/dbp/B.class", opts).expect("start_file");
-        w.write_all(MINIMAL_CLASS).expect("write");
-        w.finish().expect("finish");
-    }
-    // Rewrite the tail as ZIP64: real sizes move to a ZIP64 EOCD + locator.
+    let mut buf = dbp_jar(100 * 1024);
+    // Move the sizes to a ZIP64 end record and its locator.
     let eocd = buf.len() - 22;
-    let le32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-    let (cd_size, cd_offset) = (le32(eocd + 12) as u64, le32(eocd + 16) as u64);
-    let entries = u16::from_le_bytes([buf[eocd + 10], buf[eocd + 11]]) as u64;
-    let mut z64 = Vec::new();
-    z64.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
-    z64.extend_from_slice(&44u64.to_le_bytes());
-    z64.extend_from_slice(&45u16.to_le_bytes());
-    z64.extend_from_slice(&45u16.to_le_bytes());
-    z64.extend_from_slice(&[0u8; 8]); // disk numbers
-    for v in [entries, entries, cd_size, cd_offset] {
-        z64.extend_from_slice(&v.to_le_bytes());
+    let le32 = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().expect("4 bytes"));
+    let (cd_size, cd_offset) = (le32(eocd + 12).into(), le32(eocd + 16).into());
+    let mut z64 = b"PK\x06\x06".to_vec();
+    z64.extend(44u64.to_le_bytes());
+    z64.extend([45, 0, 45, 0]); // versions
+    z64.extend([0u8; 8]); // disk numbers
+    for v in [2, 2, cd_size, cd_offset] {
+        z64.extend(u64::to_le_bytes(v));
     }
-    z64.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
-    z64.extend_from_slice(&0u32.to_le_bytes());
-    z64.extend_from_slice(&(eocd as u64).to_le_bytes());
-    z64.extend_from_slice(&1u32.to_le_bytes());
+    z64.extend(ZIP64_LOCATOR_SIG);
+    z64.extend([0u8; 4]);
+    z64.extend((eocd as u64).to_le_bytes());
+    z64.extend(1u32.to_le_bytes());
     buf[eocd + 12..eocd + 20].fill(0xFF);
     buf.splice(eocd..eocd, z64);
     assert!(ZipArchive::new(Cursor::new(buf.clone())).is_ok());
-    let jar_dir = dir(
-        "JAR",
-        30,
-        vec![file_with("00000.jar", 32, 4000, buf, true)],
-        vec![],
-    );
-    let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let (mut disc, udf) = mount(&root);
-    assert!(super::super::dbp::detect(&mut disc, &udf));
+    let (mut disc, udf) = disc_with_jar(buf);
+    assert!(any_jar_has_prefix(&mut disc, &udf, DBP_PREFIX));
 }
 
-// High-ratio deflate entries (each under the per-entry cap) stop being offered
-// past the per-parse cap.
-#[test]
-fn try_each_class_bounds_total_inflation() {
-    use std::io::Write as _;
-    let mut payload = MINIMAL_CLASS.to_vec();
-    payload.extend(std::iter::repeat_n(0u8, 50 * 1024 * 1024));
-    let mut buf = Vec::new();
-    {
-        let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for n in ["A.class", "B.class", "C.class"] {
-            w.start_file(n, opts).expect("start_file");
-            w.write_all(&payload).expect("write");
-        }
-        w.finish().expect("finish");
-    }
-    let mut jar = open(buf);
-    let mut visited = 0usize;
-    let mut budget = PARSE_INFLATE_BUDGET;
-    for_each_class_budgeted(&mut jar, &mut budget, |_, _| visited += 1);
-    assert_eq!(visited, 2, "3 x 50 MiB exceeds the 128 MiB inflate budget");
+// Sectors read to visit the one jar of a disc, a dbp one.
+fn visit_cost(disc: &mut MemDisc, udf: &UdfFs) -> u64 {
+    let mut counting = Counting(disc, 0);
+    let held = visit_jars(&mut counting, udf, |_, jar| {
+        Some(has_path_prefix(jar?, DBP_PREFIX))
+    });
+    assert_eq!(held, Some(true));
+    counting.1
 }
 
 // Inside one jar cache, every parser that opens a jar shares one read of it: a second
 // whole-jar visit and a detect read nothing more; outside the cache each visit reads.
 #[test]
 fn jar_cache_reads_each_jar_once_per_scan() {
-    use std::io::Write as _;
-    use udf::fixture::{MemDisc, dir, file_with, mount};
-    let mut buf = Vec::new();
-    {
-        let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        w.start_file("assets/bg.png", opts).expect("start_file");
-        w.write_all(&vec![0x5Au8; 256 * 1024]).expect("write");
-        w.start_file("com/dbp/B.class", opts).expect("start_file");
-        w.write_all(MINIMAL_CLASS).expect("write");
-        w.finish().expect("finish");
-    }
-    let jar_dir = dir(
-        "JAR",
-        30,
-        vec![file_with("00000.jar", 32, 4000, buf, true)],
-        vec![],
-    );
-    let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let (mut disc, udf) = mount(&root);
-    let visit = |disc: &mut MemDisc| {
-        let mut counting = Counting(disc, 0);
-        let names = for_each_jar(&mut counting, &udf, |_, j| {
-            Some(has_path_prefix(j, "com/dbp/"))
-        });
-        assert_eq!(names, Some(true));
-        counting.1
-    };
-    let uncached = (visit(&mut disc), visit(&mut disc));
-    assert!(uncached.0 > 0 && uncached.1 == uncached.0, "{uncached:?}");
+    let (mut disc, udf) = disc_with_jar(dbp_jar(256 * 1024));
+    let uncached = visit_cost(&mut disc, &udf);
+    assert!(uncached > 0);
+    assert_eq!(visit_cost(&mut disc, &udf), uncached);
     with_jar_cache(|| {
-        assert_eq!(
-            visit(&mut disc),
-            uncached.0,
-            "the first visit reads the jar"
-        );
-        assert_eq!(visit(&mut disc), 0, "a second visit re-read the jar");
+        assert_eq!(visit_cost(&mut disc, &udf), uncached, "the first visit");
+        assert_eq!(visit_cost(&mut disc, &udf), 0, "a second visit");
         let mut counting = Counting(&mut disc, 0);
-        assert!(any_jar_has_prefix(&mut counting, &udf, "com/dbp/"));
-        assert!(!any_jar_has_prefix(&mut counting, &udf, "com/foxbd/"));
+        assert!(any_jar_has_prefix(&mut counting, &udf, DBP_PREFIX));
+        assert!(!any_jar_has_prefix(&mut counting, &udf, FOX_PREFIX));
         assert_eq!(counting.1, 0, "a detect re-read a cached jar");
     });
-    assert_eq!(visit(&mut disc), uncached.0, "the cache outlived its scope");
+    assert_eq!(
+        visit_cost(&mut disc, &udf),
+        uncached,
+        "the cache outlived its scope"
+    );
+    with_jar_cache(|| {
+        scan_cache(|cache| cache.bytes = MAX_CACHED_JAR_BYTES);
+        assert_eq!(visit_cost(&mut disc, &udf), uncached);
+        assert_eq!(visit_cost(&mut disc, &udf), uncached, "past the cache cap");
+    });
 }
 
 // A kept sweep replays exactly as a fresh sweep of the jar: same classes offered in the
 // same order, same budget left, the same stopping point when the budget runs out.
 #[test]
 fn kept_class_sweep_replays_like_a_fresh_sweep() {
-    use std::io::Write as _;
-    let mut buf = Vec::new();
-    {
-        let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        for n in ["a/A.class", "b/B.class", "notes.txt", "c/C.class"] {
-            w.start_file(n, opts).expect("start_file");
-            w.write_all(MINIMAL_CLASS).expect("write");
-        }
-        w.finish().expect("finish");
-    }
-    let len = MINIMAL_CLASS.len() as u64;
+    let names = ["a/A.class", "b/B.class", "notes.txt", "c/C.class"];
+    let mut jar = open(zip_of(Stored, &names.map(|n| (n, MINIMAL_CLASS))));
     let parsed = ClassFile::parse(MINIMAL_CLASS).expect("class").heap_bytes();
-    let starts = [u64::MAX, 2 * len, 2 * len + 1, len - 1, 0];
+    let starts = [
+        u64::MAX,
+        2 * MINIMAL_LEN,
+        2 * MINIMAL_LEN + 1,
+        MINIMAL_LEN - 1,
+        0,
+    ];
     // Every class held parsed, the first alone, and none: the replay is the same.
     let rooms = [MAX_SWEEP_PARSED_BYTES, parsed, 0];
     for (start, room) in starts.into_iter().flat_map(|s| rooms.map(|r| (s, r))) {
         let mut fresh_budget = start;
-        let mut fresh = Vec::new();
-        for_each_class_budgeted(&mut open(buf.clone()), &mut fresh_budget, |n, _| {
-            fresh.push(n.to_string())
-        });
+        let fresh = swept(&mut jar, &mut fresh_budget);
         let mut kept_budget = start;
         let mut first = Vec::new();
-        let mut jar = open(buf.clone());
         let sweep = ClassSweep::record_within(&mut jar, &mut kept_budget, room, |n, _| {
             first.push(n.to_string())
         });
@@ -606,27 +318,26 @@ fn kept_class_sweep_replays_like_a_fresh_sweep() {
             "parsed classes held at {start} in {room}"
         );
         assert_eq!(
-            (&first, kept_budget),
-            (&fresh, fresh_budget),
+            (first, kept_budget),
+            (fresh, fresh_budget),
             "record at {start}"
         );
         // A second pass charges the budget the first one left, as a fresh re-sweep would.
-        let mut again = Vec::new();
-        for_each_class_budgeted(&mut open(buf.clone()), &mut fresh_budget, |n, _| {
-            again.push(n.to_string())
-        });
+        let again = swept(&mut jar, &mut fresh_budget);
         let mut replayed = Vec::new();
         sweep.for_each(&mut kept_budget, |n, _| replayed.push(n.to_string()));
         assert_eq!(
-            (&replayed, kept_budget),
-            (&again, fresh_budget),
+            (replayed, kept_budget),
+            (again, fresh_budget),
             "replay at {start}"
         );
-        let fresh_hit = try_class_budgeted(
-            &mut open(buf.clone()),
-            "b/B.class",
+        let is_b = |n: &str| n == "b/B.class";
+        let fresh_hit = walk_entries(
+            &mut jar,
+            is_b,
+            MAX_CLASS_BYTES,
             &mut fresh_budget,
-            |_| Some(()),
+            |_, _, bytes, _| ClassFile::parse(bytes?).map(|_| ()),
         );
         let kept_hit = sweep.try_class("b/B.class", &mut kept_budget, |_| Some(()));
         assert_eq!(
@@ -641,28 +352,17 @@ fn kept_class_sweep_replays_like_a_fresh_sweep() {
 // holds parsed classes up to its cap and the bytes of the rest, and still replays them all.
 #[test]
 fn a_kept_sweep_bounds_the_parsed_classes_it_holds() {
-    use std::io::Write as _;
     // 65534 CONSTANT_Class entries of 3 bytes each, then an empty class body.
     let mut class = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0xFF, 0xFF];
     class.extend([7u8, 0, 1].repeat(65_534));
     class.extend([0u8; 14]);
     let parsed = ClassFile::parse(&class).expect("class").heap_bytes();
     assert!(parsed > 4 * class.len(), "{parsed} of {}", class.len());
-    let mut buf = Vec::new();
-    {
-        let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for i in 0..5 {
-            w.start_file(format!("{i}.class"), opts)
-                .expect("start_file");
-            w.write_all(&class).expect("write");
-        }
-        w.finish().expect("finish");
-    }
+    let names = ["0.class", "1.class", "2.class", "3.class", "4.class"];
+    let mut jar = open(zip_of(Deflated, &names.map(|n| (n, &class[..]))));
     let room = 2 * parsed + parsed / 2;
     let mut budget = PARSE_INFLATE_BUDGET;
-    let sweep = ClassSweep::record_within(&mut open(buf), &mut budget, room, |_, _| {});
+    let sweep = ClassSweep::record_within(&mut jar, &mut budget, room, |_, _| {});
     let held: usize = sweep
         .entries
         .iter()
@@ -674,7 +374,7 @@ fn a_kept_sweep_bounds_the_parsed_classes_it_holds() {
     assert_eq!(held, 2 * parsed, "two fit in {room}");
     let mut replayed = 0;
     sweep.for_each(&mut budget, |_, c| {
-        assert_eq!(c.constant_pool.len(), 65_535);
+        assert_eq!(c.constant_pool.iter().count(), 65_535);
         replayed += 1;
     });
     assert_eq!(replayed, 5);
@@ -711,8 +411,7 @@ impl Seek for TwoPieces {
 
 #[test]
 fn a_tail_split_over_two_extents_opens() {
-    let payload = vec![0x5Au8; 4096];
-    let jar = build_stored_zip("a.bin", &payload, payload.len() as u32);
+    let jar = zip_of(Stored, &[("a.bin", &[0x5A; 4096])]);
     let size = jar.len() as u64;
     let pieces = TwoPieces {
         file: Cursor::new(jar),
@@ -812,90 +511,48 @@ fn a_short_read_is_not_file_data() {
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
+// Empty stored deflate blocks: input that yields no output.
 #[test]
 fn an_entry_that_inflates_to_nothing_is_still_charged() {
-    // Empty stored deflate blocks: input that yields no output.
     let mut payload = [0u8, 0, 0, 0xFF, 0xFF].repeat(2000);
     payload.extend([1, 0, 0, 0xFF, 0xFF]);
-    let name = "menu.xml";
-    let mut zip = build_stored_zip(name, &payload, 0);
-    let central = 30 + name.len() + payload.len();
-    zip[8] = 8; // method: deflate
-    zip[14..18].fill(0); // CRC of the empty output
-    zip[central + 10] = 8;
-    zip[central + 16..central + 20].fill(0);
-    let mut jar = open(zip);
-    let mut budget = 1u64 << 20;
-    let _: Option<()> = try_each_resource(&mut jar, |_| true, 1024, &mut budget, |_, _| None);
-    assert!(
-        (1u64 << 20) - budget >= payload.len() as u64,
-        "charged {}",
-        (1u64 << 20) - budget
-    );
-}
-
-#[test]
-fn a_jar_past_the_cache_cap_is_read_each_time() {
-    use udf::fixture::{MemDisc, dir, file_with, mount};
-    let jar = build_stored_zip("com/dbp/B.class", MINIMAL_CLASS, MINIMAL_CLASS.len() as u32);
-    let jar_dir = dir(
-        "JAR",
-        30,
-        vec![file_with("00000.jar", 32, 4000, jar, true)],
-        vec![],
-    );
-    let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
-    let (mut disc, udf) = mount(&root);
-    let visit = |disc: &mut MemDisc| {
-        let mut counting = Counting(disc, 0);
-        let names = for_each_jar(&mut counting, &udf, |_, j| {
-            Some(has_path_prefix(j, "com/dbp/"))
-        });
-        assert_eq!(names, Some(true));
-        counting.1
-    };
-    with_jar_cache(|| {
-        JAR_CACHE.with(|c| {
-            c.borrow_mut().as_mut().expect("cache").bytes = MAX_CACHED_JAR_BYTES;
-        });
-        let first = visit(&mut disc);
-        assert!(first > 0);
-        assert_eq!(visit(&mut disc), first);
-    });
+    let mut zip = zip_of(Stored, &[("menu.xml", &payload)]);
+    forge(&mut zip, 8, &[8]); // method: deflate
+    forge(&mut zip, 14, &[0; 4]); // CRC of the empty output
+    forge(&mut zip, 22, &[0; 4]); // and its size
+    let start = 1u64 << 20;
+    let mut budget = start;
+    let _: Option<()> =
+        try_each_resource_checked(&mut open(zip), |_| true, 1024, &mut budget, |_, _| None);
+    let charged = start - budget;
+    assert!(charged >= payload.len() as u64, "charged {charged}");
 }
 
 #[test]
 fn detectors_share_one_read_of_a_large_jar() {
-    let jar = stored_zip_of(&[
-        ("assets/bg.png".to_string(), vec![0x5A; 100 * 1024]),
-        ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
-    ]);
-    let (mut disc, udf) = disc_with_jar(jar);
+    let (mut disc, udf) = disc_with_jar(dbp_jar(100 * 1024));
     with_jar_cache(|| {
-        assert!(super::super::dbp::detect(&mut disc, &udf));
+        assert!(dbp::detect(&mut disc, &udf));
         let mut counting = Counting(&mut disc, 0);
-        assert!(!super::super::deluxe::detect(&mut counting, &udf));
-        assert!(!super::super::fox::detect(&mut counting, &udf));
+        assert!(!deluxe::detect(&mut counting, &udf));
+        assert!(!fox::detect(&mut counting, &udf));
         assert_eq!(counting.1, 0);
     });
 }
 
 #[test]
 fn jar_reads_are_bounded_per_scan() {
-    let body = vec![0x5A; (32 << 20) - (64 << 10)];
-    let (mut disc, udf) = disc_with_jar(stored_zip_of(&[("assets/bg.png".to_string(), body)]));
+    let (mut disc, udf) = disc_with_jar(dbp_jar((32 << 20) - (64 << 10)));
     let budget: u64 = 64 << 20;
     with_jar_cache(|| {
-        JAR_CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            let cache = c.as_mut().expect("cache");
+        scan_cache(|cache| {
             // Nothing is kept, so every use reads the jar again.
             cache.bytes = MAX_CACHED_JAR_BYTES;
             cache.reads_left = budget;
         });
         let mut counting = Counting(&mut disc, 0);
         for _ in 0..4 {
-            let _: Option<()> = for_each_jar(&mut counting, &udf, |_, _| None);
+            let _: Option<()> = visit_jars(&mut counting, &udf, |_, _| None);
         }
         assert!(counting.1 > 0);
         assert!(counting.1 <= budget / 2048, "read {} sectors", counting.1);
@@ -904,8 +561,7 @@ fn jar_reads_are_bounded_per_scan() {
 
 #[test]
 fn a_jar_costs_no_more_than_its_stated_size() {
-    use udf::fixture::{PART_START, build_file_icb_ads};
-    let jar = stored_zip_of(&[("a/b".to_string(), vec![0x5A; 5000])]);
+    let jar = zip_of(Stored, &[("a/b", &[0x5A; 5000])]);
     let size = jar.len();
     let (mut disc, udf) = disc_with_jar(jar);
     // The File Entry now allocates 4 MiB; the listing keeps the stated size.
@@ -915,18 +571,12 @@ fn a_jar_costs_no_more_than_its_stated_size() {
     );
     with_jar_cache(|| {
         let mut counting = Counting(&mut disc, 0);
-        let seen: Option<()> = for_each_jar(&mut counting, &udf, |_, _| Some(()));
-        assert!(seen.is_some());
-        assert!(
-            counting.1 <= size.div_ceil(2048) as u64 + 8,
-            "read {} sectors",
-            counting.1
-        );
-        let held: usize = JAR_CACHE.with(|c| {
-            let c = c.borrow();
-            let jars = &c.as_ref().expect("cache").jars;
-            jars.values().map(|b| b.0.capacity()).sum()
-        });
+        let opened = visit_jars(&mut counting, &udf, |_, jar| Some(jar.is_some()));
+        assert_eq!(opened, Some(true));
+        let most = size.div_ceil(2048) as u64 + 8;
+        assert!(counting.1 <= most, "read {} sectors", counting.1);
+        let held = scan_cache(|cache| cache.jars.values().map(|b| b.0.capacity()).sum());
+        let held: usize = held.expect("cache");
         assert!(
             held <= size.next_multiple_of(2048),
             "held {held} for {size}"
@@ -936,13 +586,10 @@ fn a_jar_costs_no_more_than_its_stated_size() {
 
 #[test]
 fn in_place_jar_reads_are_bounded_per_scan() {
-    let body = vec![0x5A; 1 << 20];
-    let (mut disc, udf) = disc_with_jar(stored_zip_of(&[("assets/bg.png".to_string(), body)]));
+    let (mut disc, udf) = disc_with_jar(dbp_jar(1 << 20));
     let budget: u64 = 1 << 20;
     with_jar_cache(|| {
-        JAR_CACHE.with(|c| {
-            c.borrow_mut().as_mut().expect("cache").reads_left = budget;
-        });
+        scan_cache(|cache| cache.reads_left = budget);
         let mut counting = Counting(&mut disc, 0);
         for _ in 0..4 {
             let _: Option<()> = visit_jars_limited(&mut counting, &udf, 0, |_, jar| {
@@ -954,34 +601,40 @@ fn in_place_jar_reads_are_bounded_per_scan() {
         }
         assert!(read_budget_spent());
         // The File Entry reads are not charged.
-        assert!(
-            counting.1 <= budget / 2048 + 64,
-            "read {} sectors",
-            counting.1
-        );
+        let most = budget / 2048 + 64;
+        assert!(counting.1 <= most, "read {} sectors", counting.1);
     });
 }
 
+// Also one that is no archive, and by every framework's detector.
 #[test]
-fn a_jar_is_parsed_once_when_first_visited() {
-    let jar = stored_zip_of(&[("a/b".to_string(), vec![0x5A; 16])]);
-    let (mut disc, udf) = disc_with_jar(jar);
-    with_jar_cache(|| {
+fn a_jar_is_parsed_once_per_scan() {
+    let parsed = |jar: Vec<u8>, use_it: &dyn Fn(&mut MemDisc, &UdfFs)| {
+        let (mut disc, udf) = disc_with_jar(jar);
         ZIPS_PARSED.with(|n| n.set(0));
-        let seen: Option<()> = for_each_jar(&mut disc, &udf, |_, _| Some(()));
-        assert!(seen.is_some());
-        assert_eq!(ZIPS_PARSED.with(|n| n.get()), 1);
+        with_jar_cache(|| use_it(&mut disc, &udf));
+        ZIPS_PARSED.with(|n| n.get())
+    };
+    let visited = parsed(dbp_jar(16), &|disc, udf| {
+        let opened = visit_jars(disc, udf, |_, jar| Some(jar.is_some()));
+        assert_eq!(opened, Some(true));
     });
+    assert_eq!(visited, 1);
+    let searched = parsed(vec![0u8; 4096], &|disc, udf| {
+        for prefix in FRAMEWORKS {
+            assert!(!any_jar_has_prefix(disc, udf, prefix));
+        }
+    });
+    assert_eq!(searched, 1);
 }
 
 #[test]
 fn a_jar_that_is_no_zip_is_reported() {
     for size in [4096, 100 * 1024] {
         let (mut disc, udf) = disc_with_jar(vec![0u8; size]);
-        let (hit, events) =
-            crate::testlog::capture(|| any_jar_has_prefix(&mut disc, &udf, "com/dbp/"));
+        let (hit, events) = capture(|| any_jar_has_prefix(&mut disc, &udf, DBP_PREFIX));
         assert!(!hit);
-        let told = |e: &crate::testlog::CapturedEvent| {
+        let told = |e: &CapturedEvent| {
             e.level == tracing::Level::WARN
                 && e.field("jar").is_some_and(|j| j.contains("00000.jar"))
         };
@@ -992,28 +645,21 @@ fn a_jar_that_is_no_zip_is_reported() {
 // On a drive every request costs time: the directory at the end of a jar is read with one.
 #[test]
 fn a_detect_in_place_reads_the_end_of_the_jar_with_one_request() {
-    use udf::Fault;
-    use udf::fixture::{FaultyDisc, PART_START};
-    let jar = stored_zip_of(&[
-        ("assets/bg.png".to_string(), vec![0x5A; 200 * 1024]),
-        ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
-    ]);
+    let jar = dbp_jar(200 * 1024);
     assert_ne!(jar.len() % 2048, 0);
     let (disc, udf) = disc_with_jar(jar);
     let mut disc = FaultyDisc::new(disc, &[], Fault::Sector, 0);
-    assert!(any_jar_has_prefix(&mut disc, &udf, "com/dbp/"));
+    assert!(any_jar_has_prefix(&mut disc, &udf, DBP_PREFIX));
     let data = disc.reads.iter().filter(|&&l| l >= PART_START + 4000);
     assert_eq!(data.count(), 1);
 }
 
 #[test]
 fn a_small_jar_that_cannot_be_read_is_asked_for_once() {
-    use udf::Fault;
-    use udf::fixture::{FaultyDisc, PART_START};
-    let (disc, udf) = disc_with_jar(stored_zip_of(&[("a/b".to_string(), vec![0x5A; 16])]));
+    let (disc, udf) = disc_with_jar(dbp_jar(16));
     let bad = PART_START + 4000;
     let mut disc = FaultyDisc::new(disc, &[bad], Fault::Sector, 0);
-    assert!(!any_jar_has_prefix(&mut disc, &udf, "com/dbp/"));
+    assert!(!any_jar_has_prefix(&mut disc, &udf, DBP_PREFIX));
     assert_eq!(disc.reads.iter().filter(|&&l| l == bad).count(), 1);
 }
 
@@ -1024,18 +670,14 @@ fn a_jar_with_too_many_entries_is_not_opened() {
             (1..count).map(|n| (format!("a/{n}"), Vec::new())).collect();
         entries.push(("com/dbp/x.class".to_string(), Vec::new()));
         let (mut disc, udf) = disc_with_jar(stored_zip_of(&entries));
-        let (hit, events) =
-            crate::testlog::capture(|| any_jar_has_prefix(&mut disc, &udf, "com/dbp/"));
+        let (hit, events) = capture(|| any_jar_has_prefix(&mut disc, &udf, DBP_PREFIX));
         assert_eq!(hit, want, "{count}");
-        let warned = events
-            .iter()
-            .any(|e| e.level == tracing::Level::WARN && e.message().contains("too many entries"));
-        assert_eq!(warned, !want, "{count}");
+        assert_eq!(warned(&events, "too many entries"), !want, "{count}");
     }
 }
 
 // A jar in memory that counts the bytes read from it.
-struct Tallied(Cursor<Vec<u8>>, std::rc::Rc<std::cell::Cell<u64>>);
+struct Tallied(Cursor<Vec<u8>>, Rc<Cell<u64>>);
 
 impl Read for Tallied {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
@@ -1094,7 +736,7 @@ fn opening_a_crafted_jar_reads_a_bounded_amount() {
         jar_of_zip64_records(4096),
     ] {
         let most = 2 * jar.len() as u64 + (33 << 20);
-        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let read = Rc::new(Cell::new(0));
         assert!(open_zip(Tallied(Cursor::new(jar), read.clone())).is_none());
         assert!(read.get() <= most, "read {} of {most}", read.get());
     }
@@ -1103,21 +745,15 @@ fn opening_a_crafted_jar_reads_a_bounded_amount() {
 #[test]
 fn opening_a_crafted_jar_in_place_is_bounded_too() {
     let (mut disc, udf) = disc_with_jar(jar_of_failing_records(2500, 800));
-    let (opened, events) = crate::testlog::capture(|| {
-        visit_jars_limited(&mut disc, &udf, 0, |_, jar| Some(jar.is_some()))
-    });
+    let (opened, events) =
+        capture(|| visit_jars_limited(&mut disc, &udf, 0, |_, jar| Some(jar.is_some())));
     assert_eq!(opened, Some(false));
-    assert!(
-        events
-            .iter()
-            .any(|e| e.message().contains("costs too much"))
-    );
+    assert!(warned(&events, "costs too much"));
 }
 
 #[test]
 fn an_open_jar_is_read_without_the_opening_limit() {
-    let zip = stored_zip_of(&[("a".to_string(), vec![0x5A; 1 << 20])]);
-    let mut jar = open_zip(Cursor::new(zip)).expect("jar");
+    let mut jar = open_zip(Cursor::new(dbp_jar(1 << 20))).expect("jar");
     for _ in 0..40 {
         let mut entry = jar.by_index(0).expect("entry");
         let n = std::io::copy(&mut entry, &mut std::io::sink()).expect("read");
@@ -1125,22 +761,9 @@ fn an_open_jar_is_read_without_the_opening_limit() {
     }
 }
 
-#[test]
-fn a_jar_that_does_not_open_is_tried_once_per_scan() {
-    let (mut disc, udf) = disc_with_jar(vec![0u8; 4096]);
-    with_jar_cache(|| {
-        ZIPS_PARSED.with(|n| n.set(0));
-        for prefix in FRAMEWORKS {
-            assert!(!any_jar_has_prefix(&mut disc, &udf, prefix));
-        }
-        assert_eq!(ZIPS_PARSED.with(|n| n.get()), 1);
-    });
-}
-
 // Eight jars that each cost the whole per-open cap: the scan stops opening them.
 #[test]
 fn opening_jars_is_bounded_per_scan() {
-    use udf::fixture::{dir, file_with, mount};
     let jar = jar_of_failing_records(2500, 800);
     let files = (0..8u32)
         .map(|n| {
@@ -1151,9 +774,8 @@ fn opening_jars_is_bounded_per_scan() {
     let jar_dir = dir("JAR", 30, files, vec![]);
     let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar_dir])]);
     let (mut disc, udf) = mount(&root);
-    let (hit, events) = crate::testlog::capture(|| {
-        with_jar_cache(|| any_jar_has_prefix(&mut disc, &udf, DBP_PREFIX))
-    });
+    let (hit, events) =
+        capture(|| with_jar_cache(|| any_jar_has_prefix(&mut disc, &udf, DBP_PREFIX)));
     assert!(!hit);
     let costly = events
         .iter()
@@ -1165,33 +787,13 @@ fn opening_jars_is_bounded_per_scan() {
 // A jar a parser claimed and found nothing in is not "no parser matched".
 #[test]
 fn a_detected_jar_without_labels_is_reported_as_detected() {
-    let len = MINIMAL_CLASS.len() as u32;
-    let jar = build_stored_zip("com/dbp/B.class", MINIMAL_CLASS, len);
-    let (mut disc, udf) = disc_with_jar(jar);
+    let (mut disc, udf) = disc_with_jar(dbp_jar(0));
     let ((labels, _), events) =
-        crate::testlog::capture(|| super::super::extract(&mut disc, &udf, &Default::default()));
+        capture(|| super::super::extract(&mut disc, &udf, &Default::default()));
     assert!(labels.is_empty());
     let logged = |text: &str| events.iter().any(|e| e.message().contains(text));
     assert!(logged("produced no labels"), "{events:?}");
     assert!(!logged("no label parser matched"), "{events:?}");
-}
-
-#[test]
-fn a_bad_sector_in_a_picture_costs_only_the_picture() {
-    use udf::Fault;
-    use udf::fixture::{FaultyDisc, PART_START};
-    let jar = stored_zip_of(&[
-        ("assets/bg.png".to_string(), vec![7; 200 * 1024]),
-        ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
-    ]);
-    let (disc, udf) = disc_with_jar(jar);
-    let mut disc = FaultyDisc::new(disc, &[PART_START + 4000 + 40], Fault::Sector, 0);
-    let classes = visit_jars(&mut disc, &udf, |_, jar| {
-        let mut n = 0;
-        for_each_class_budgeted(jar?, &mut unbounded(), |_, _| n += 1);
-        Some(n)
-    });
-    assert_eq!(classes, Some(1));
 }
 
 // A stored zip of one empty entry whose directory lists it `headers` times, each with `extra`
@@ -1221,51 +823,33 @@ fn zip_with_extra_fields(headers: u16, extra: u16) -> Vec<u8> {
     jar
 }
 
-// The zip reader holds a value for every extra field: too many of their bytes are refused.
+// The zip reader holds a value for every extra field: too many of their bytes are refused, from
+// a jar read whole and from one opened in place.
 #[test]
 fn a_jar_with_huge_extra_fields_is_not_opened() {
-    let (mut disc, udf) = disc_with_jar(zip_with_extra_fields(70, 65_532));
-    let (opened, events) =
-        crate::testlog::capture(|| visit_jars(&mut disc, &udf, |_, jar| Some(jar.is_some())));
-    assert_eq!(opened, Some(false));
-    assert!(
-        events
-            .iter()
-            .any(|e| e.message().contains("too many extra fields"))
-    );
-}
-
-// A Stop ends the jar at once: no open in place after it.
-#[test]
-fn a_stop_while_reading_a_jar_is_not_tried_in_place() {
-    use udf::Fault;
-    use udf::fixture::{FaultyDisc, PART_START};
-    let jar = stored_zip_of(&[("assets/bg.png".to_string(), vec![7; 200 * 1024])]);
-    let (disc, udf) = disc_with_jar(jar);
-    let bad = PART_START + 4000 + 40;
-    let mut disc = FaultyDisc::new(disc, &[bad], Fault::Ended, 0);
-    let opened = visit_jars(&mut disc, &udf, |_, jar| Some(jar.is_some()));
-    assert_eq!(opened, Some(false));
-    assert_eq!(disc.failed_at, Some(disc.reads.len()));
+    for (headers, extra, opens) in [(70, 65_532, false), (1000, 36, true)] {
+        for in_memory_max in [IN_MEMORY_JAR_BYTES, 0] {
+            let (mut disc, udf) = disc_with_jar(zip_with_extra_fields(headers, extra));
+            let (opened, events) = capture(|| {
+                visit_jars_limited(&mut disc, &udf, in_memory_max, |_, jar| Some(jar.is_some()))
+            });
+            assert_eq!(opened, Some(opens), "{headers} up to {in_memory_max}");
+            assert_eq!(warned(&events, "too many extra fields"), !opens);
+        }
+    }
 }
 
 // Only the end of all reading keeps a jar from a second try in place: a damaged one still gives its
 // classes, and a source that is gone is not asked again.
 #[test]
 fn a_failed_jar_is_tried_in_place_unless_the_source_is_gone() {
-    use udf::Fault;
-    use udf::fixture::{FaultyDisc, PART_START};
-    let jar = stored_zip_of(&[
-        ("assets/bg.png".to_string(), vec![7; 200 * 1024]),
-        ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
-    ]);
     for (fault, opens) in [
         (Fault::Sector, true),
         (Fault::NoAnswer, true),
         (Fault::Source, true),
         (Fault::Ended, false),
     ] {
-        let (disc, udf) = disc_with_jar(jar.clone());
+        let (disc, udf) = disc_with_jar(dbp_jar(200 * 1024));
         let mut disc = FaultyDisc::new(disc, &[PART_START + 4000 + 40], fault, 0);
         let opened = visit_jars(&mut disc, &udf, |_, jar| Some(jar.is_some()));
         assert_eq!(opened, Some(opens), "{fault:?}");
@@ -1277,66 +861,34 @@ fn a_failed_jar_is_tried_in_place_unless_the_source_is_gone() {
 // classes lie beside the bad sector.
 #[test]
 fn a_jar_beside_a_bad_sector_costs_a_few_failed_reads() {
-    use udf::Fault;
-    use udf::fixture::{FaultyDisc, PART_START};
-    let mut entries: Vec<(String, Vec<u8>)> = (0..200)
-        .map(|n| (format!("com/dbp/C{n}.class"), MINIMAL_CLASS.to_vec()))
-        .collect();
-    entries.push(("assets/bg.png".to_string(), vec![7; 200 * 1024]));
-    let jar = stored_zip_of(&entries);
-    let read_around = |jar: &[u8], sectors: &[u32]| {
-        let (disc, udf) = disc_with_jar(jar.to_vec());
+    // How many of the jar's classes are read, and how many reads fail.
+    let read_around = |classes: u32, sectors: &[u32]| {
+        let mut entries: Vec<(String, Vec<u8>)> = (0..classes)
+            .map(|n| (format!("com/dbp/C{n}.class"), MINIMAL_CLASS.to_vec()))
+            .collect();
+        entries.push(("assets/bg.png".to_string(), vec![7; 200 * 1024]));
+        let (disc, udf) = disc_with_jar(stored_zip_of(&entries));
         let at: Vec<u32> = sectors.iter().map(|s| PART_START + 4000 + s).collect();
         let mut disc = FaultyDisc::new(disc, &at, Fault::Sector, 0);
-        let mut classes = 0;
+        let (mut read, mut budget) = (0, PARSE_INFLATE_BUDGET);
         let _: Option<()> = visit_jars(&mut disc, &udf, |_, jar| {
-            for_each_class_budgeted(jar?, &mut unbounded(), |_, _| classes += 1);
+            for_each_class_budgeted(jar?, &mut budget, |_, _| read += 1);
             None
         });
-        (classes, disc.failures)
+        (read, disc.failures)
     };
-    let (classes, failed) = read_around(&jar, &[20]);
+    // In the picture.
+    let (read, failed) = read_around(200, &[20]);
     assert!(failed <= 5, "{failed}");
-    assert_eq!(classes, 200);
+    assert_eq!(read, 200);
     // Under the classes: those on the sector are lost, no more.
-    let (classes, failed) = read_around(&jar, &[3]);
+    let (read, failed) = read_around(200, &[3]);
     assert!(failed <= 5, "{failed}");
-    assert!((100..200).contains(&classes), "{classes}");
+    assert!((100..200).contains(&read), "{read}");
 
-    let mut entries: Vec<(String, Vec<u8>)> = (0..2000)
-        .map(|n| (format!("com/dbp/C{n}.class"), MINIMAL_CLASS.to_vec()))
-        .collect();
-    entries.push(("assets/bg.png".to_string(), vec![7; 200 * 1024]));
     let bad: Vec<u32> = (0..20).map(|n| 2 * n + 1).collect();
-    let (classes, failed) = read_around(&stored_zip_of(&entries), &bad);
+    let (read, failed) = read_around(2000, &bad);
     // The whole read, then the jar's own cap.
     assert_eq!(failed, 5);
-    assert!(classes > 0, "{classes}");
-}
-
-#[test]
-fn a_jar_with_ordinary_extra_fields_opens() {
-    let (mut disc, udf) = disc_with_jar(zip_with_extra_fields(1000, 36));
-    let opened = visit_jars(&mut disc, &udf, |_, jar| Some(jar.is_some()));
-    assert_eq!(opened, Some(true));
-}
-
-// As a jar read whole: a jar opened in place is refused for its extra fields too.
-#[test]
-fn a_jar_with_huge_extra_fields_is_not_opened_in_place() {
-    let opened = |jar: Vec<u8>| {
-        let (mut disc, udf) = disc_with_jar(jar);
-        crate::testlog::capture(|| {
-            visit_jars_limited(&mut disc, &udf, 0, |_, jar| Some(jar.is_some()))
-        })
-    };
-    let (got, events) = opened(zip_with_extra_fields(70, 65_532));
-    assert_eq!(got, Some(false));
-    assert!(
-        events
-            .iter()
-            .any(|e| e.message().contains("too many extra fields")),
-        "{events:?}"
-    );
-    assert_eq!(opened(zip_with_extra_fields(1000, 36)).0, Some(true));
+    assert!(read > 0, "{read}");
 }

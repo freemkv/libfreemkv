@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-/// `labels` uses the rest of the crate, never the other way round.
+/// `labels` uses the rest of the crate, never the other way round: outside it, no code but the line
+/// that declares the module has the word.
 #[test]
 fn nothing_outside_labels_names_it() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -17,14 +18,12 @@ fn nothing_outside_labels_names_it() {
                 }
                 continue;
             }
-            if path == src.join("lib.rs") {
-                continue;
-            }
             read += 1;
             let text = std::fs::read_to_string(&path).expect("a source file");
             for (n, line) in text.lines().enumerate() {
                 let code = line.split("//").next().unwrap_or_default();
-                let named = code.contains("labels::") || code.contains("::labels");
+                let mut words = code.split(|c: char| !c.is_alphanumeric() && c != '_');
+                let named = words.any(|w| w == "labels") && code != "pub mod labels;";
                 assert!(!named, "{}:{}: {line}", path.display(), n + 1);
             }
         }

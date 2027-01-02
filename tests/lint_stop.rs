@@ -577,31 +577,6 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
         r#"allow(clippy::too_many_arguments)"#,
         1,
     ),
-    (
-        "crates/titles/src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="everyJVMS4.4tagisdecoded;labelparsersreadonlysomepayloads")"#,
-        1,
-    ),
-    (
-        "crates/titles/src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="walkedinfullperJVMS4.1;labelparsersreadthepoolandmethods")"#,
-        1,
-    ),
-    (
-        "crates/titles/src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="walkedinfullperJVMS4.5/4.6;oftheattributesonly`Code`iskept")"#,
-        1,
-    ),
-    (
-        "crates/titles/src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="parsedperJVMS4.7.3;thedecodertracksonlythestack")"#,
-        1,
-    ),
-    (
-        "crates/titles/src/labels/class_reader.rs",
-        r#"expect(dead_code,reason="payloadsarefaultdetailforDebug;callersmatchthevariant")"#,
-        1,
-    ),
     ("src/mux/demux_sink.rs", r#"allow(dead_code)"#, 2),
     (
         "crates/mkv/src/muxer.rs",

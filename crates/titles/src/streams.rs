@@ -9,9 +9,7 @@ pub enum LabelPurpose {
     Commentary,
     Descriptive,
     Score,
-    /// Alternate music track (e.g. an alternate end-credits / closing-
-    /// theme music stream), tagged by the `ime` token some BD-J
-    /// authoring tools emit on the secondary music audio.
+    /// Another music track, such as that of other end credits.
     Ime,
 }
 
@@ -58,44 +56,32 @@ pub struct VideoStream {
     pub hdr: HdrFormat,
     /// Color space
     pub color_space: ColorSpace,
-    /// Intended display aspect ratio as `(num, den)` when the coded pixels are
-    /// **anamorphic** (display shape ≠ pixel grid) — e.g. DVD 720x576 shown as
-    /// 16:9 → `Some((16, 9))`. `None` means square pixels for HD/UHD, and unknown for
-    /// Blu-ray SD, whose aspect the playlist does not give; the coded size is then
-    /// used. Consumed by the MKV muxer to write DisplayWidth/DisplayHeight;
-    /// passthrough muxers (TS/M2TS) ignore it: the elementary stream carries it.
+    /// The shape the picture is shown in, as `(num, den)`, where the coded pixels are not square:
+    /// `Some((16, 9))` for a 720x576 DVD shown as 16:9. `None` is square pixels for HD and UHD,
+    /// and unknown for SD on a Blu-ray, whose playlist does not give it.
     pub display_aspect: Option<(u32, u32)>,
     /// Whether this is a secondary stream (PiP, Dolby Vision EL)
     pub secondary: bool,
     /// Extra label (e.g. "Dolby Vision EL")
     pub label: std::borrow::Cow<'static, str>,
-    /// CICP colour signalling (matrix, transfer, primaries, full_range) MEASURED
-    /// from the bitstream — HEVC/H.264 VUI `colour_description` or MPEG-2
-    /// `sequence_display_extension`. `Some(...)` takes precedence over the
-    /// coarse `color_space` enum (a playlist nibble / PAL-NTSC guess); `None`
-    /// means the bitstream did not state it, so the enum-derived triplet is used.
-    /// Codes are ITU-T H.273 (CICP); `range` is 1 = limited/TV, 2 = full.
+    /// The colour the bitstream itself states, where it does. It comes before `color_space`,
+    /// which is only what the playlist or the TV system suggests.
     pub measured_cicp: Option<MeasuredCicp>,
 }
 
-/// Label marking a video stream as the Blu-ray 3D **MVC dependent (right-eye)
-/// view** — the paired substream of the AVC base view. Set by the BD scan
-/// (`bluray.rs`) and recognised by the mux path (`resolve.rs` builds its parser
-/// in param-set-preserving mode; the MKV writer folds it into the base track as
-/// per-frame `BlockAdditional`). Single source of truth for the contract.
+/// The label that marks a video stream as the dependent (right-eye) MVC view of a Blu-ray 3D,
+/// which goes with the AVC base view.
 pub const MVC_DEPENDENT_LABEL: &str = "MVC dependent view (3D right eye)";
 
 impl VideoStream {
-    /// Whether this video stream is the MVC dependent (right-eye) view — the
-    /// 3D substream that the muxer merges into the base track as a per-frame
-    /// `BlockAdditional` rather than emitting as an independent track.
+    /// Whether this is the dependent (right-eye) MVC view, which a muxer puts into the base track
+    /// instead of a track of its own.
     pub fn is_mvc_dependent(&self) -> bool {
         self.label == MVC_DEPENDENT_LABEL
     }
 }
 
-/// Measured CICP colour signalling read directly from a video elementary stream
-/// (ITU-T H.273). Preferred over the coarse [`ColorSpace`] enum when present.
+/// Colour as a video elementary stream states it, in the numbers of ITU-T H.273.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeasuredCicp {
     /// MatrixCoefficients (ITU-T H.273 Table 4).
@@ -314,17 +300,102 @@ pub enum HdrFormat {
 pub enum ColorSpace {
     Bt709,
     Bt2020,
-    /// SD PAL/576-line colorimetry (ITU-R BT.470 System B/G — primaries 5,
-    /// transfer 5, matrix 5). DVDs are SD, not HD: stamping BT.709 mis-tags
-    /// their colour.
+    /// 576-line SD (ITU-R BT.470 System B/G)
     Bt470bg,
-    /// SD NTSC/480-line colorimetry (SMPTE 170M / BT.601-525 — primaries 6,
-    /// transfer 6, matrix 6).
+    /// 480-line SD (SMPTE 170M, BT.601-525)
     Smpte170m,
     Unknown,
 }
 
-// ─── Display helpers ────────────────────────────────────────────────────────
+// The text of each variant, and after a `/` its compact id. `Display` writes the text, `FromStr`
+// reads either and makes `$other` of anything else. A variant left out does not compile.
+macro_rules! texts {
+    ($type:ident, $other:expr; $($variant:ident $text:literal $(/ $id:literal)?),+ $(,)?) => {
+        impl $type {
+            pub(crate) const ALL: &[$type] = &[$($type::$variant),+];
+
+            pub(crate) fn texts(&self) -> &'static [&'static str] {
+                match self {
+                    $($type::$variant => &[$text $(, $id)?],)+
+                }
+            }
+        }
+        impl std::fmt::Display for $type {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.texts()[0])
+            }
+        }
+        impl std::str::FromStr for $type {
+            type Err = ();
+            fn from_str(s: &str) -> std::result::Result<Self, ()> {
+                let known = Self::ALL.iter().find(|v| v.texts().contains(&s));
+                known.map_or($other, |v| Ok(*v))
+            }
+        }
+    };
+}
+
+texts! {
+    Resolution, Ok(Resolution::Unknown);
+    R480i "480i", R480p "480p", R576i "576i", R576p "576p", R720p "720p", R1080i "1080i",
+    R1080p "1080p", R2160p "2160p", R4320p "4320p", Unknown "unknown",
+}
+
+texts! {
+    FrameRate, Ok(FrameRate::Unknown);
+    F23_976 "23.976", F24 "24", F25 "25", F29_97 "29.97", F30 "30", F50 "50", F59_94 "59.94",
+    F60 "60", Unknown "unknown",
+}
+
+texts! {
+    AudioChannels, Ok(AudioChannels::Unknown);
+    Mono "mono", Stereo "stereo", Stereo21 "2.1", Surround30 "3.0", Surround31 "3.1", Quad "4.0",
+    Surround41 "4.1", Surround50 "5.0", Surround51 "5.1", Surround60 "6.0", Surround61 "6.1",
+    Surround70 "7.0", Surround71 "7.1", Unknown "unknown",
+}
+
+texts! {
+    SampleRate, Ok(SampleRate::Unknown);
+    S44_1 "44.1kHz", S48 "48kHz", S88_2 "88.2kHz", S96 "96kHz", S176_4 "176.4kHz", S192 "192kHz",
+    S48_96 "48/96kHz", S48_192 "48/192kHz", Unknown "unknown",
+}
+
+// No variant is "unknown", so a text that is none of these is an error, never silently SDR.
+texts! {
+    HdrFormat, Err(());
+    Sdr "SDR" / "sdr", Hdr10 "HDR10" / "hdr10", Hdr10Plus "HDR10+" / "hdr10+",
+    DolbyVision "Dolby Vision" / "dv", Hlg "HLG" / "hlg",
+}
+
+texts! {
+    ColorSpace, Ok(ColorSpace::Unknown);
+    Bt709 "BT.709" / "bt709", Bt2020 "BT.2020" / "bt2020", Bt470bg "BT.470BG" / "bt470bg",
+    Smpte170m "SMPTE 170M" / "smpte170m", Unknown "" / "unknown",
+}
+
+impl HdrFormat {
+    /// Human-readable display name.
+    pub fn name(&self) -> &'static str {
+        self.texts()[0]
+    }
+
+    /// Compact identifier for serialization.
+    pub fn id(&self) -> &'static str {
+        self.texts()[1]
+    }
+}
+
+impl ColorSpace {
+    /// Human-readable display name; empty for `Unknown`.
+    pub fn name(&self) -> &'static str {
+        self.texts()[0]
+    }
+
+    /// Compact identifier for serialization.
+    pub fn id(&self) -> &'static str {
+        self.texts()[1]
+    }
+}
 
 impl Codec {
     // Display name, compact identifier and category.
@@ -370,39 +441,20 @@ impl Codec {
     // Every variant but `Unknown`, which `FromStr` falls back to. Add a new one here too: the
     // compiler does not check this list.
     #[doc(hidden)]
-    pub const ALL_CODECS: &[Codec] = &[
-        Codec::Hevc,
-        Codec::H264,
-        Codec::Vc1,
-        Codec::Mpeg2,
-        Codec::Mpeg1,
-        Codec::Av1,
-        Codec::TrueHd,
-        Codec::DtsHdMa,
-        Codec::DtsHdHr,
-        Codec::Dts,
-        Codec::Ac3,
-        Codec::Ac3Plus,
-        Codec::Lpcm,
-        Codec::Aac,
-        Codec::Mp2,
-        Codec::Mp3,
-        Codec::Flac,
-        Codec::Opus,
-        Codec::Pgs,
-        Codec::DvdSub,
-        Codec::Srt,
-        Codec::Ssa,
-    ];
+    pub const ALL_CODECS: &[Codec] = {
+        use Codec::*;
+        &[
+            Hevc, H264, Vc1, Mpeg2, Mpeg1, Av1, TrueHd, DtsHdMa, DtsHdHr, Dts, Ac3, Ac3Plus, Lpcm,
+            Aac, Mp2, Mp3, Flac, Opus, Pgs, DvdSub, Srt, Ssa,
+        ]
+    };
 
     #[doc(hidden)]
     pub fn from_coding_type(ct: u8) -> Self {
         use crate::coding_type as c;
         match ct {
             c::HEVC => Codec::Hevc,
-            // 0x1B base-view AVC and 0x20 MVC dependent-view (Blu-ray 3D right
-            // eye) are both H.264; mapping 0x20 to video lets the PMT scan
-            // enumerate the dependent view as its own SSIF stream — the basis of 3D.
+            // The dependent view of a Blu-ray 3D (0x20) is H.264 too, and a stream of its own.
             c::H264 | c::H264_MVC => Codec::H264,
             c::VC1 => Codec::Vc1,
             c::MPEG2_VIDEO => Codec::Mpeg2,
@@ -413,21 +465,15 @@ impl Codec {
             c::AC3 => Codec::Ac3,
             c::AC3_PLUS | c::AC3_PLUS_SECONDARY => Codec::Ac3Plus,
             c::LPCM => Codec::Lpcm,
-            // 0xA2 is the SECONDARY DTS-HD stream: DTS Express / DTS-HD LBR, a
-            // LOSSY low-bitrate extension (parallel to 0xA1 secondary E-AC-3), NOT
-            // DTS-HD MA (0x86); mapping it as lossless would misreport quality.
+            // Secondary DTS-HD is DTS Express, which is lossy: never Master Audio.
             c::DTS_HD_SECONDARY => Codec::DtsHdHr,
-            // PG (0x90) = Presentation Graphics (subtitles). IG (0x91, menus) and
-            // TEXT_SUBTITLE (0x92) are distinct types and fall through to Unknown
-            // so the PMT/STN walker drops them instead of faking a PGS track.
+            // Menus (0x91) and text subtitles (0x92) are no PGS track: they stay unknown.
             c::PG => Codec::Pgs,
             ct => Codec::Unknown(ct),
         }
     }
 
-    /// Broad stream category for a codec. Used by demuxers to decide
-    /// whether a PMT/STN entry becomes a video, audio, or subtitle
-    /// `Stream` without duplicating per-codec knowledge.
+    /// Whether the codec is one of video, audio or subtitles.
     pub fn kind(&self) -> CodecKind {
         self.row().2
     }
@@ -445,6 +491,16 @@ pub enum CodecKind {
 impl std::fmt::Display for Codec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for Codec {
+    type Err = ();
+    fn from_str(s: &str) -> std::result::Result<Self, ()> {
+        let known = Self::ALL_CODECS
+            .iter()
+            .find(|c| c.id() == s || c.name() == s);
+        Ok(known.copied().unwrap_or(Codec::Unknown(0)))
     }
 }
 
@@ -467,14 +523,8 @@ impl Resolution {
         }
     }
 
-    /// Pixel dimensions (width, height). `None` when the resolution is
-    /// [`Resolution::Unknown`] — "no dimensions", not a guess. SD frames are
-    /// the DVD-Video coded pictures (BT.601 525/60, 625/50 active area); HD
-    /// frames are the BD-ROM part 3 video formats; 3840x2160 is UHD BD.
-    /// `Unknown` deliberately does NOT fabricate a plausible 1920x1080 or
-    /// `(0, 0)`: every caller must positively check the variant, and each
-    /// makes a DIFFERENT decision on `None` (Matroska/VobSub omit the field,
-    /// MP4 must refuse per ISO/IEC 14496-12's mandatory width/height).
+    /// Width and height of the coded picture. `None` for [`Resolution::Unknown`]: never a
+    /// plausible guess, nor a zero size that reads as one.
     pub fn pixels(&self) -> Option<(u32, u32)> {
         match self {
             Resolution::R480i | Resolution::R480p => Some((720, 480)),
@@ -513,8 +563,7 @@ impl Resolution {
         )
     }
 
-    /// Parse from pixel height, displayed or coded (e.g. from an MKV track or a sequence
-    /// header).
+    /// The progressive resolution of a picture this high, as displayed or as coded.
     pub fn from_height(h: u32) -> Self {
         match h {
             0..=480 => Resolution::R480p,
@@ -528,8 +577,6 @@ impl Resolution {
     }
 }
 
-// Display for Resolution is generated by enum_str! macro
-
 impl FrameRate {
     /// Parse from MPLS video_rate byte.
     pub fn from_video_rate(vr: u8) -> Self {
@@ -540,8 +587,7 @@ impl FrameRate {
             4 => FrameRate::F29_97,
             6 => FrameRate::F50,
             7 => FrameRate::F59_94,
-            // 5 and 8 are unassigned (libbluray, MediaInfo, tsMuxer); a UHD menu clip
-            // carries 8, which is not a statement of 60 fps.
+            // 5 and 8 are unassigned. The menu clip of a UHD disc carries 8, which is not 60 fps.
             other => {
                 tracing::warn!(video_rate = other, "unknown MPLS video_rate byte");
                 FrameRate::Unknown
@@ -565,8 +611,6 @@ impl FrameRate {
     }
 }
 
-// Display for FrameRate is generated by enum_str! macro
-
 impl AudioChannels {
     /// Parse from MPLS audio_format byte.
     pub fn from_audio_format(af: u8) -> Self {
@@ -583,22 +627,31 @@ impl AudioChannels {
         }
     }
 
-    /// Channel count as a number.
-    pub fn count(&self) -> u8 {
+    // Full-range and LFE channels, the `N.M` of a layout. None for `Unknown`: a plausible guess
+    // could not be told from a real layout.
+    pub(crate) fn layout(&self) -> (u8, u8) {
         match self {
-            AudioChannels::Mono => 1,
-            AudioChannels::Stereo => 2,
-            AudioChannels::Stereo21 | AudioChannels::Surround30 => 3,
-            AudioChannels::Quad | AudioChannels::Surround31 => 4,
-            AudioChannels::Surround50 | AudioChannels::Surround41 => 5,
-            AudioChannels::Surround51 | AudioChannels::Surround60 => 6,
-            AudioChannels::Surround61 | AudioChannels::Surround70 => 7,
-            AudioChannels::Surround71 => 8,
-            // 0, not a plausible guess like 6 — a fake count once let the json://
-            // sink report a confident 5.1 for audio its own fields called "unknown".
-            // 0 is what Matroska/sinks already coerce Unknown to, and is obviously wrong.
-            AudioChannels::Unknown => 0,
+            AudioChannels::Mono => (1, 0),
+            AudioChannels::Stereo => (2, 0),
+            AudioChannels::Stereo21 => (2, 1),
+            AudioChannels::Surround30 => (3, 0),
+            AudioChannels::Surround31 => (3, 1),
+            AudioChannels::Quad => (4, 0),
+            AudioChannels::Surround41 => (4, 1),
+            AudioChannels::Surround50 => (5, 0),
+            AudioChannels::Surround51 => (5, 1),
+            AudioChannels::Surround60 => (6, 0),
+            AudioChannels::Surround61 => (6, 1),
+            AudioChannels::Surround70 => (7, 0),
+            AudioChannels::Surround71 => (7, 1),
+            AudioChannels::Unknown => (0, 0),
         }
+    }
+
+    /// Channel count as a number, 0 if unknown.
+    pub fn count(&self) -> u8 {
+        let (full, lfe) = self.layout();
+        full + lfe
     }
 
     /// Parse from channel count number.
@@ -616,30 +669,14 @@ impl AudioChannels {
         }
     }
 
-    /// Exact layout from full-range (heights included) and LFE channel counts,
-    /// the `N.M` label; `Unknown` when no variant names it.
+    /// The layout with this many full-range (heights included) and LFE channels; `Unknown` when
+    /// no variant names it.
     #[doc(hidden)]
     pub fn from_layout(full: u8, lfe: u8) -> Self {
-        match (full, lfe) {
-            (1, 0) => AudioChannels::Mono,
-            (2, 0) => AudioChannels::Stereo,
-            (2, 1) => AudioChannels::Stereo21,
-            (3, 0) => AudioChannels::Surround30,
-            (3, 1) => AudioChannels::Surround31,
-            (4, 0) => AudioChannels::Quad,
-            (4, 1) => AudioChannels::Surround41,
-            (5, 0) => AudioChannels::Surround50,
-            (5, 1) => AudioChannels::Surround51,
-            (6, 0) => AudioChannels::Surround60,
-            (6, 1) => AudioChannels::Surround61,
-            (7, 0) => AudioChannels::Surround70,
-            (7, 1) => AudioChannels::Surround71,
-            _ => AudioChannels::Unknown,
-        }
+        let named = Self::ALL.iter().find(|c| c.layout() == (full, lfe));
+        named.copied().unwrap_or(AudioChannels::Unknown)
     }
 }
-
-// Display for AudioChannels is generated by enum_str! macro
 
 impl SampleRate {
     /// Parse from MPLS audio_rate byte.
@@ -657,7 +694,8 @@ impl SampleRate {
         }
     }
 
-    /// Sample rate in Hz. For a combo, the extension's: the rate the whole stream plays at.
+    /// Sample rate in Hz, 0 if unknown. For a combo, the extension's: the rate the whole stream
+    /// plays at.
     pub fn hz(&self) -> f64 {
         match self {
             SampleRate::S44_1 => 44100.0,
@@ -666,8 +704,6 @@ impl SampleRate {
             SampleRate::S96 | SampleRate::S48_96 => 96000.0,
             SampleRate::S176_4 => 176400.0,
             SampleRate::S192 | SampleRate::S48_192 => 192000.0,
-            // 0.0, not 48000.0 — see AudioChannels::count. A fabricated rate is
-            // indistinguishable from a real one; a zero is not.
             SampleRate::Unknown => 0.0,
         }
     }
@@ -683,218 +719,5 @@ impl SampleRate {
             192000 => SampleRate::S192,
             _ => SampleRate::Unknown,
         }
-    }
-}
-
-// Display for SampleRate is generated by enum_str! macro
-
-impl HdrFormat {
-    pub fn name(&self) -> &'static str {
-        match self {
-            HdrFormat::Sdr => "SDR",
-            HdrFormat::Hdr10 => "HDR10",
-            HdrFormat::Hdr10Plus => "HDR10+",
-            HdrFormat::DolbyVision => "Dolby Vision",
-            HdrFormat::Hlg => "HLG",
-        }
-    }
-
-    // Every variant: `FromStr` searches this list. Add a new one here too: the compiler does not
-    // check it.
-    const ALL_HDR: &[HdrFormat] = &[
-        HdrFormat::Sdr,
-        HdrFormat::Hdr10,
-        HdrFormat::Hdr10Plus,
-        HdrFormat::DolbyVision,
-        HdrFormat::Hlg,
-    ];
-
-    /// Compact identifier for serialization.
-    pub fn id(&self) -> &'static str {
-        match self {
-            HdrFormat::Sdr => "sdr",
-            HdrFormat::Hdr10 => "hdr10",
-            HdrFormat::Hdr10Plus => "hdr10+",
-            HdrFormat::DolbyVision => "dv",
-            HdrFormat::Hlg => "hlg",
-        }
-    }
-}
-
-impl std::fmt::Display for HdrFormat {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-impl ColorSpace {
-    pub fn name(&self) -> &'static str {
-        match self {
-            ColorSpace::Bt709 => "BT.709",
-            ColorSpace::Bt2020 => "BT.2020",
-            ColorSpace::Bt470bg => "BT.470BG",
-            ColorSpace::Smpte170m => "SMPTE 170M",
-            ColorSpace::Unknown => "",
-        }
-    }
-
-    // Every variant: `FromStr` searches this list. Add a new one here too: the compiler does not
-    // check it.
-    const ALL_CS: &[ColorSpace] = &[
-        ColorSpace::Bt709,
-        ColorSpace::Bt2020,
-        ColorSpace::Bt470bg,
-        ColorSpace::Smpte170m,
-        ColorSpace::Unknown,
-    ];
-
-    /// Compact identifier for serialization (round-trips via `FromStr`).
-    pub fn id(&self) -> &'static str {
-        match self {
-            ColorSpace::Bt709 => "bt709",
-            ColorSpace::Bt2020 => "bt2020",
-            ColorSpace::Bt470bg => "bt470bg",
-            ColorSpace::Smpte170m => "smpte170m",
-            ColorSpace::Unknown => "unknown",
-        }
-    }
-}
-
-impl std::fmt::Display for ColorSpace {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-impl std::str::FromStr for ColorSpace {
-    type Err = ();
-    fn from_str(s: &str) -> std::result::Result<Self, ()> {
-        let known = by_id_or_name(Self::ALL_CS, s, Self::id, Self::name);
-        Ok(known.unwrap_or(ColorSpace::Unknown))
-    }
-}
-
-// Each `enum_str!` type has one (string, variant) table behind its Display and FromStr. Codec,
-// HdrFormat and ColorSpace write `name()` and `id()` by hand; their FromStr reads those back.
-
-// The variant of `all` whose id is `s`, else the one whose display name is (e.g. "BT.2020").
-fn by_id_or_name<T: Copy>(
-    all: &[T],
-    s: &str,
-    id: fn(&T) -> &'static str,
-    name: fn(&T) -> &'static str,
-) -> Option<T> {
-    let find = |text: fn(&T) -> &'static str| all.iter().copied().find(|v| text(v) == s);
-    find(id).or_else(|| find(name))
-}
-
-macro_rules! enum_str {
-    ($name:ident, $default:expr, [ $( ($s:expr, $v:expr) ),* $(,)? ]) => {
-        impl $name {
-            const ALL: &[(&'static str, $name)] = &[ $( ($s, $v), )* ];
-        }
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                for (s, v) in $name::ALL {
-                    if v == self { return f.write_str(s); }
-                }
-                // Unknown is kept out of ALL so FromStr("unknown") round-trips via
-                // $default without a duplicate key; display it visibly rather than
-                // an empty string, which produced blank metadata in labels/logs.
-                f.write_str("unknown")
-            }
-        }
-        impl std::str::FromStr for $name {
-            type Err = ();
-            fn from_str(s: &str) -> std::result::Result<Self, ()> {
-                for (k, v) in $name::ALL {
-                    if *k == s { return Ok(*v); }
-                }
-                Ok($default)
-            }
-        }
-    };
-}
-
-enum_str!(
-    Resolution,
-    Resolution::Unknown,
-    [
-        ("480i", Resolution::R480i),
-        ("480p", Resolution::R480p),
-        ("576i", Resolution::R576i),
-        ("576p", Resolution::R576p),
-        ("720p", Resolution::R720p),
-        ("1080i", Resolution::R1080i),
-        ("1080p", Resolution::R1080p),
-        ("2160p", Resolution::R2160p),
-        ("4320p", Resolution::R4320p),
-    ]
-);
-
-enum_str!(
-    FrameRate,
-    FrameRate::Unknown,
-    [
-        ("23.976", FrameRate::F23_976),
-        ("24", FrameRate::F24),
-        ("25", FrameRate::F25),
-        ("29.97", FrameRate::F29_97),
-        ("30", FrameRate::F30),
-        ("50", FrameRate::F50),
-        ("59.94", FrameRate::F59_94),
-        ("60", FrameRate::F60),
-    ]
-);
-
-enum_str!(
-    AudioChannels,
-    AudioChannels::Unknown,
-    [
-        ("mono", AudioChannels::Mono),
-        ("stereo", AudioChannels::Stereo),
-        ("2.1", AudioChannels::Stereo21),
-        ("3.0", AudioChannels::Surround30),
-        ("3.1", AudioChannels::Surround31),
-        ("4.0", AudioChannels::Quad),
-        ("4.1", AudioChannels::Surround41),
-        ("5.0", AudioChannels::Surround50),
-        ("5.1", AudioChannels::Surround51),
-        ("6.0", AudioChannels::Surround60),
-        ("6.1", AudioChannels::Surround61),
-        ("7.0", AudioChannels::Surround70),
-        ("7.1", AudioChannels::Surround71),
-    ]
-);
-
-enum_str!(
-    SampleRate,
-    SampleRate::Unknown,
-    [
-        ("44.1kHz", SampleRate::S44_1),
-        ("48kHz", SampleRate::S48),
-        ("88.2kHz", SampleRate::S88_2),
-        ("96kHz", SampleRate::S96),
-        ("176.4kHz", SampleRate::S176_4),
-        ("192kHz", SampleRate::S192),
-        ("48/96kHz", SampleRate::S48_96),
-        ("48/192kHz", SampleRate::S48_192),
-    ]
-);
-
-impl std::str::FromStr for Codec {
-    type Err = ();
-    fn from_str(s: &str) -> std::result::Result<Self, ()> {
-        let known = by_id_or_name(Self::ALL_CODECS, s, Self::id, Self::name);
-        Ok(known.unwrap_or(Codec::Unknown(0)))
-    }
-}
-
-impl std::str::FromStr for HdrFormat {
-    type Err = ();
-    fn from_str(s: &str) -> std::result::Result<Self, ()> {
-        // An unrecognised string is an error, not silently SDR. Callers that want SDR-on-unknown
-        // opt in explicitly with `.unwrap_or(HdrFormat::Sdr)` (e.g. mux/meta.rs).
-        by_id_or_name(Self::ALL_HDR, s, Self::id, Self::name).ok_or(())
     }
 }

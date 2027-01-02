@@ -1,126 +1,219 @@
-//! The IFO files of a DVD.
+//! The IFO files of a DVD, and small discs made of them.
 
-// IFO builders (DVD-Video spec, offsets per ifo.rs). VIDEO_TS.IFO layout.
-pub fn build_vmg(
-    titles: &[(
-        u16, /*chapters*/
-        u8,  /*vts*/
-        u8,  /*vts_title*/
-    )],
-) -> Vec<u8> {
-    // Put TT_SRPT at sector 1 (offset 2048).
-    let tt_srpt_sector = 1u32;
-    let mut d = vec![0u8; 2 * 2048];
-    d[0..12].copy_from_slice(b"DVDVIDEO-VMG");
-    d[0xC4..0xC8].copy_from_slice(&tt_srpt_sector.to_be_bytes());
-    let base = tt_srpt_sector as usize * 2048;
-    d[base..base + 2].copy_from_slice(&(titles.len() as u16).to_be_bytes());
-    for (i, (chapters, vts, vts_title)) in titles.iter().enumerate() {
-        let e = base + 8 + i * 12;
-        d[e + 2..e + 4].copy_from_slice(&chapters.to_be_bytes());
-        d[e + 6] = *vts;
-        d[e + 7] = *vts_title;
+use udf::fixture::{MemDisc, PART_START, dir, file_with, mount};
+use udf::{SECTOR_BYTES, UdfFs};
+
+pub fn put16(data: &mut [u8], at: usize, value: u16) {
+    data[at..at + 2].copy_from_slice(&value.to_be_bytes());
+}
+
+pub fn put32(data: &mut [u8], at: usize, value: u32) {
+    data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+/// Where file `i` of a [`video_ts_disc`] is.
+pub const fn file_lba(i: u32) -> u32 {
+    PART_START + 6000 + 1000 * i
+}
+
+/// A disc whose VIDEO_TS has `files`.
+pub fn video_ts_disc(files: &[(&str, &[u8])]) -> (MemDisc, UdfFs) {
+    let files = (0..).zip(files).map(|(i, (name, data))| {
+        let lba = file_lba(i) - PART_START;
+        file_with(name, 60 + i, lba, data.to_vec(), false)
+    });
+    let video_ts = dir("VIDEO_TS", 50, files.collect(), vec![]);
+    mount(&dir("", 10, vec![], vec![video_ts]))
+}
+
+// ── VIDEO_TS.IFO ────────────────────────────────────────────────────────────
+
+/// A title table of (chapters, title set, title in the set).
+pub fn build_tt_srpt(titles: &[(u16, u8, u8)]) -> Vec<u8> {
+    let mut d = vec![0; 8];
+    put16(&mut d, 0, titles.len() as u16);
+    for &(chapters, vts, title) in titles {
+        let [hi, lo] = chapters.to_be_bytes();
+        d.extend_from_slice(&[0, 0, hi, lo, 0, 0, vts, title, 0, 0, 0, 0]);
     }
     d
 }
 
-/// Cell playback info entry (24 bytes): category byte@0, BCD time@4..8,
-/// first_sector(u32 BE)@8, last_sector(u32 BE)@20.
-pub fn write_cell(buf: &mut [u8], off: usize, first_sector: u32, last_sector: u32) {
-    buf[off + 8..off + 12].copy_from_slice(&first_sector.to_be_bytes());
-    buf[off + 20..off + 24].copy_from_slice(&last_sector.to_be_bytes());
+/// A VIDEO_TS.IFO with a [`build_tt_srpt`] of `titles` at sector 1.
+pub fn build_vmg(titles: &[(u16, u8, u8)]) -> Vec<u8> {
+    let mut d = b"DVDVIDEO-VMG".to_vec();
+    d.resize(SECTOR_BYTES, 0);
+    put32(&mut d, 0xC4, 1);
+    d.extend(build_tt_srpt(titles));
+    d.resize(d.len().max(2 * SECTOR_BYTES), 0);
+    d
 }
 
-// VTS_XX_0.IFO + PGCIT + PGC layout (offsets, vtstt_vobs vs vtsm_vobs).
-#[allow(clippy::too_many_arguments)]
+/// Text data in one language, of (kind, text) items.
+pub fn build_txtdt_mg(charset: u8, items: &[(u8, &[u8])]) -> Vec<u8> {
+    let unit = 0x1C;
+    let base = unit + 204;
+    let mut d = vec![0; base + 4 + items.len() * 8];
+    put16(&mut d, 0x0E, 1); // units
+    d[0x17] = charset;
+    put32(&mut d, 0x18, unit as u32);
+    put16(&mut d, base, items.len() as u16 * 2);
+    for (i, (kind, text)) in items.iter().enumerate() {
+        let item = base + 4 + i * 8;
+        let offset = d.len() - base;
+        d[item] = *kind;
+        put16(&mut d, item + 6, offset as u16);
+        d.extend_from_slice(text);
+        d.push(b'\t');
+    }
+    let last = d.len() - 1;
+    put32(&mut d, 0x10, last as u32);
+    d
+}
+
+/// `vmg` with text data after it.
+pub fn with_txtdt(mut vmg: Vec<u8>, txtdt: &[u8]) -> Vec<u8> {
+    let sector = vmg.len().div_ceil(SECTOR_BYTES);
+    vmg.resize(sector * SECTOR_BYTES, 0);
+    put32(&mut vmg, 0xD4, sector as u32);
+    vmg.extend_from_slice(txtdt);
+    vmg
+}
+
+// ── VTS_xx_0.IFO ────────────────────────────────────────────────────────────
+
+/// A cell: its category, BCD playing time, first and last sector.
+pub type Cell = (u8, [u8; 4], u32, u32);
+
+/// Where [`build_pgc`] puts the cells, 24 bytes each, for up to 4 programs.
+pub const PGC_CELLS: usize = 0xF0;
+
+/// A program chain. `programs` are the cells, from 1, that its programs start at.
+pub fn build_pgc(time: [u8; 4], cells: &[Cell], programs: &[u8]) -> Vec<u8> {
+    let mut d = vec![0; 0xEC];
+    d[0x02] = programs.len() as u8;
+    d[0x03] = cells.len() as u8;
+    d[0x04..0x08].copy_from_slice(&time);
+    put16(&mut d, 0xE6, 0xEC);
+    d.extend_from_slice(programs);
+    d.resize(d.len().max(PGC_CELLS), 0);
+    let table = d.len();
+    put16(&mut d, 0xE8, table as u16);
+    for &(category, time, first, last) in cells {
+        let at = d.len();
+        d.resize(at + 24, 0);
+        d[at] = category;
+        d[at + 4..at + 8].copy_from_slice(&time);
+        put32(&mut d, at + 8, first);
+        put32(&mut d, at + 20, last);
+    }
+    d
+}
+
+/// A table of program chains.
+pub fn build_pgcit(pgcs: &[Vec<u8>]) -> Vec<u8> {
+    let mut d = vec![0; 8 + pgcs.len() * 8];
+    put16(&mut d, 0, pgcs.len() as u16);
+    for (i, pgc) in pgcs.iter().enumerate() {
+        let at = d.len() as u32;
+        put32(&mut d, 12 + i * 8, at);
+        d.extend_from_slice(pgc);
+    }
+    d
+}
+
+/// A part table: the parts of each title as (PGC, program), both from 1.
+pub fn build_ptt_srpt(titles: &[&[(u16, u16)]]) -> Vec<u8> {
+    let mut d = vec![0; 8 + titles.len() * 4];
+    put16(&mut d, 0, titles.len() as u16);
+    for (i, parts) in titles.iter().enumerate() {
+        let at = d.len() as u32;
+        put32(&mut d, 8 + i * 4, at);
+        for (pgc, program) in *parts {
+            d.extend_from_slice(&pgc.to_be_bytes());
+            d.extend_from_slice(&program.to_be_bytes());
+        }
+    }
+    let last = d.len() as u32 - 1;
+    put32(&mut d, 4, last);
+    d
+}
+
+/// Where [`with_ptt`] puts the part table and [`build_vts_ifo`] the PGC table.
+pub const PTT_SRPT: usize = SECTOR_BYTES;
+pub const PGCIT: usize = 2 * SECTOR_BYTES;
+
+/// A VTS_xx_0.IFO of `pgcs`, whose titles' video starts `vob_start` sectors after it.
+pub fn build_vts_ifo(vob_start: u32, pgcs: &[Vec<u8>]) -> Vec<u8> {
+    let mut d = b"DVDVIDEO-VTS".to_vec();
+    d.resize(PGCIT, 0);
+    put32(&mut d, 0xC4, vob_start);
+    put32(&mut d, 0xCC, 2);
+    d.extend(build_pgcit(pgcs));
+    d.resize(d.len().max(5 * SECTOR_BYTES), 0);
+    d
+}
+
+/// `vts` with a [`build_ptt_srpt`] of `titles`.
+pub fn with_ptt(mut vts: Vec<u8>, titles: &[&[(u16, u16)]]) -> Vec<u8> {
+    let table = build_ptt_srpt(titles);
+    put32(&mut vts, 0xC8, 1);
+    vts[PTT_SRPT..PTT_SRPT + table.len()].copy_from_slice(&table);
+    vts
+}
+
+/// Where PGC `i`, from 0, of a [`build_vts_ifo`] is.
+pub fn pgc_at(vts: &[u8], i: usize) -> usize {
+    let entry = PGCIT + 12 + i * 8;
+    let offset: [u8; 4] = vts[entry..entry + 4].try_into().unwrap();
+    PGCIT + u32::from_be_bytes(offset) as usize
+}
+
+/// A title set of one title of 30 seconds and one program. `audio` is the first two attribute
+/// bytes and the language of each stream, `subs` the languages; each stream plays at its place.
+/// `palette` says whether the palette has a colour.
 pub fn build_vts(
     vob_start: u32,
     video_b0: u8,
-    audio: &[(
-        u8,      /*b0 coding/sr*/
-        u8,      /*b1 channels*/
-        [u8; 2], /*lang*/
-    )],
+    audio: &[(u8, u8, [u8; 2])],
     subs: &[[u8; 2]],
     cells: &[(u32, u32)],
-    palette_nonzero: bool,
+    palette: bool,
 ) -> Vec<u8> {
-    // Total file: header sector(s) + PGCIT at sector 2.
-    let pgcit_sector = 2u32;
-    let mut d = vec![0u8; 4 * 2048];
-    d[0..12].copy_from_slice(b"DVDVIDEO-VTS");
-    d[0xC4..0xC8].copy_from_slice(&vob_start.to_be_bytes()); // vtstt_vobs (Title VOBS)
-    d[0xCC..0xD0].copy_from_slice(&pgcit_sector.to_be_bytes());
+    let cells: Vec<Cell> = cells.iter().map(|&(a, b)| (0, [0; 4], a, b)).collect();
+    let mut pgc = build_pgc([0, 0, 0x30, 0x40], &cells, &[1]);
+    pgc[0xA5] = if palette { 0x40 } else { 0 };
+    let mut d = build_vts_ifo(vob_start, &[pgc]);
     d[0x200] = video_b0;
-    d[0x202..0x204].copy_from_slice(&(audio.len() as u16).to_be_bytes());
-    for (i, (b0, b1, lang)) in audio.iter().enumerate() {
-        let a = 0x204 + i * 8;
-        d[a] = *b0;
-        d[a + 1] = *b1;
-        d[a + 2] = lang[0];
-        d[a + 3] = lang[1];
+    put16(&mut d, 0x202, audio.len() as u16);
+    for (i, &(b0, b1, [l0, l1])) in audio.iter().enumerate() {
+        d[0x204 + i * 8..0x208 + i * 8].copy_from_slice(&[b0, b1, l0, l1]);
     }
-    d[0x254..0x256].copy_from_slice(&(subs.len() as u16).to_be_bytes());
-    for (i, lang) in subs.iter().enumerate() {
-        let s = 0x256 + i * 6;
-        d[s + 2] = lang[0];
-        d[s + 3] = lang[1];
+    put16(&mut d, 0x254, subs.len() as u16);
+    for (i, language) in subs.iter().enumerate() {
+        d[0x258 + i * 6..0x25A + i * 6].copy_from_slice(language);
     }
-
-    // PGCIT: one PGC.
-    let pg = pgcit_sector as usize * 2048;
-    d[pg..pg + 2].copy_from_slice(&1u16.to_be_bytes()); // num_pgcs = 1
-    // PGC info entry 0 at pg+8; PGC byte offset (rel to PGCIT) at +4.
-    let pgc_rel: u32 = 0x100; // PGC body 256 bytes into the PGCIT
-    d[pg + 8 + 4..pg + 8 + 8].copy_from_slice(&pgc_rel.to_be_bytes());
-    let pgc = pg + pgc_rel as usize;
-    // Ensure room for PGC (needs >= 0xEA past pgc, plus cell table).
-    d[pgc + 0x02] = 1; // nr_of_programs
-    d[pgc + 0x03] = cells.len() as u8; // nr_of_cells
-    // BCD playback time 00:00:30:00 → 30 s, frame-rate bits 0b01 (25fps)
-    // not needed; keep simple 30s. BCD: hh,mm,ss,frame|rate.
-    d[pgc + 0x04] = 0x00;
-    d[pgc + 0x05] = 0x00;
-    d[pgc + 0x06] = 0x30; // 30 seconds BCD
-    d[pgc + 0x07] = 0b0100_0000; // rate bits = 01 (25fps); 0 frames
-    // pgm map ptr @0xE6, cell playback ptr @0xE8 (rel to PGC start).
-    let cell_tbl_rel: u16 = 0xF0;
-    let pgm_map_rel: u16 = 0xEC;
-    d[pgc + 0xE6..pgc + 0xE8].copy_from_slice(&pgm_map_rel.to_be_bytes());
-    d[pgc + 0xE8..pgc + 0xEA].copy_from_slice(&cell_tbl_rel.to_be_bytes());
-    // Program map: program 0 → first cell 1.
-    d[pgc + pgm_map_rel as usize] = 1;
-    // Cell playback table.
-    let cell_base = pgc + cell_tbl_rel as usize;
-    for (i, (first, last)) in cells.iter().enumerate() {
-        write_cell(&mut d, cell_base + i * 24, *first, *last);
-    }
-    // Palette at PGC+0xA4: 16 × [pad,Y,Cb,Cr]. Non-zero if requested.
-    if palette_nonzero {
-        d[pgc + 0xA4 + 1] = 0x40; // Y of color 0
-    }
-    // SPST_CTL: every declared subpicture present, all four ids = its ordinal.
-    let ordinal: Vec<u32> = (0..subs.len() as u32)
-        .map(|i| 0x8000_0000 | (i << 24) | (i << 16) | (i << 8) | i)
-        .collect();
-    set_spst(&mut d, &ordinal);
     let ast: Vec<u16> = (0..audio.len() as u16).map(|i| 0x8000 | (i << 8)).collect();
     set_ast(&mut d, &ast);
+    let spst: Vec<u32> = (0..subs.len() as u32)
+        .map(|i| 0x8000_0000 | (i * 0x0101_0101))
+        .collect();
+    set_spst(&mut d, &spst);
     d
 }
 
-// Overwrites build_vts's PGC_AST_CTL (PGC+0x0C, 8 x u16 BE).
+/// Sets which physical streams the first PGC plays as its audio streams.
 pub fn set_ast(vts: &mut [u8], ctl: &[u16]) {
-    let at = 2 * 2048 + 0x100 + 0x0C;
-    for (i, c) in ctl.iter().enumerate() {
-        vts[at + i * 2..at + i * 2 + 2].copy_from_slice(&c.to_be_bytes());
+    let at = pgc_at(vts, 0) + 0x0C;
+    for (i, &c) in ctl.iter().enumerate() {
+        put16(vts, at + i * 2, c);
     }
 }
 
-// Overwrites build_vts's PGC_SPST_CTL (PGC+0x1C, 32 x u32 BE).
+/// Sets which physical streams the first PGC plays as its subpictures.
 pub fn set_spst(vts: &mut [u8], ctl: &[u32]) {
-    let at = 2 * 2048 + 0x100 + 0x1C;
-    for (i, c) in ctl.iter().enumerate() {
-        vts[at + i * 4..at + i * 4 + 4].copy_from_slice(&c.to_be_bytes());
+    let at = pgc_at(vts, 0) + 0x1C;
+    for (i, &c) in ctl.iter().enumerate() {
+        put32(vts, at + i * 4, c);
     }
 }

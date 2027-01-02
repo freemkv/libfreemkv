@@ -2017,3 +2017,185 @@ fn a_damaged_time_below_the_in_mark_ends_the_gop() {
     let cursors = &tc.seams.as_ref().expect("plan").cursors;
     assert_eq!(cursors.iter().map(|c| c.damaged).sum::<u64>(), 3);
 }
+
+// The short way: a frame near the one before, with nothing open, is only shifted. Each test
+// below leaves it for one reason and comes back to it. Frames are `(track, raw ms, output ms)`,
+// where track 0 is the video.
+fn placed(tc: &mut TimelineContinuity, frames: &[(usize, i64, i64)]) {
+    const MS: i64 = 1_000_000;
+    for (i, &(track, raw, want)) in frames.iter().enumerate() {
+        let out = tc.adjust(raw * MS, track == 0, track);
+        assert_eq!(out, want * MS, "frame {i}: track {track} at {raw} ms");
+    }
+}
+
+// Eleven pictures and frames of two other tracks, 0 to 400 ms: enough to call the clock steady.
+fn steady_start(tc: &mut TimelineContinuity) {
+    for t in (0..=400).step_by(40) {
+        placed(tc, &[(0, t, t), (1, t, t), (2, t, t)]);
+    }
+}
+
+#[test]
+fn short_way_first_frames() {
+    let mut tc = TimelineContinuity::new();
+    placed(
+        &mut tc,
+        &[
+            (1, 90_000, 90_000), // no video yet: as it is, and no step either
+            (1, 0, 0),
+            (0, 50, 50),
+            (1, 60, 60),
+            (0, 90, 90),
+        ],
+    );
+}
+
+#[test]
+fn short_way_new_clip() {
+    let mut tc = TimelineContinuity::new();
+    placed(
+        &mut tc,
+        &[
+            (0, 10_000, 10_000),
+            (0, 10_120, 10_120),
+            (0, 10_040, 10_040), // B pictures, 80 ms below the highest
+            (0, 10_080, 10_080),
+            (1, 10_160, 10_160),
+            (0, 10_240, 10_240),
+            (0, 100, 10_321), // the clock restarts: 10,240 + 1 + 80 for the next B pictures
+            (0, 140, 10_361),
+            (1, 10_200, 10_200), // the old clip's last sound
+            (1, 130, 10_351),
+            (0, 180, 10_401),
+            (1, 170, 10_391),
+        ],
+    );
+}
+
+#[test]
+fn short_way_sound_of_the_new_clip_comes_first() {
+    let mut tc = TimelineContinuity::new();
+    placed(
+        &mut tc,
+        &[
+            (0, 10_000, 10_000),
+            (1, 10_000, 10_000),
+            (1, 6_999, 10_001), // 3,001 ms back: after the video
+            (1, 7_030, 10_032), // near the video as it is, but the track has its own offset
+            (0, 6_999, 10_001),
+            (1, 7_060, 10_062),
+            (0, 7_039, 10_041),
+        ],
+    );
+}
+
+#[test]
+fn short_way_limits_of_a_step_back() {
+    // Up to 3 s back is kept, and up to 1 s of it is the depth of the B pictures, for which the
+    // next clip leaves room.
+    for (back, next_clip) in [(9_000, 11_001), (8_999, 10_001), (7_000, 10_001)] {
+        let mut tc = TimelineContinuity::new();
+        let frames = [(0, 10_000, 10_000), (0, back, back), (0, 0, next_clip)];
+        placed(&mut tc, &frames);
+    }
+    let mut tc = TimelineContinuity::new();
+    placed(&mut tc, &[(0, 10_000, 10_000), (0, 6_999, 10_001)]);
+    // Another track: 3 s back is kept.
+    let mut tc = TimelineContinuity::new();
+    let frames = [(0, 10_000, 10_000), (1, 10_000, 10_000), (1, 7_000, 7_000)];
+    placed(&mut tc, &frames);
+}
+
+#[test]
+fn short_way_damaged_pictures() {
+    let mut tc = TimelineContinuity::new();
+    steady_start(&mut tc);
+    placed(
+        &mut tc,
+        &[
+            (0, 5_440, 5_440), // two pictures 5 s late
+            (1, 440, 440),     // the sound goes on: it was damage
+            (0, 5_480, 5_480),
+            (0, 480, 480), // no new clip
+            (1, 480, 480),
+            (0, 520, 520),
+        ],
+    );
+    assert_eq!(tc.take_damaged_above(), Some(400_000_000));
+}
+
+#[test]
+fn short_way_real_gap() {
+    let mut tc = TimelineContinuity::new();
+    steady_start(&mut tc);
+    placed(
+        &mut tc,
+        &[
+            (0, 5_400, 5_400),
+            (1, 5_400, 5_400), // the sound has the gap too: it is real
+            (2, 440, 440),
+            (0, 480, 5_401), // so this is a new clip, not a return
+            (0, 520, 5_441),
+        ],
+    );
+    assert_eq!(tc.take_damaged_above(), None);
+}
+
+#[test]
+fn short_way_after_a_long_gap() {
+    let mut tc = TimelineContinuity::new();
+    steady_start(&mut tc);
+    for t in (20_400..22_000).step_by(40) {
+        placed(&mut tc, &[(0, t, t)]);
+    }
+    // Forty pictures later the gap is no damage any more: a new clip, after 21,960.
+    placed(&mut tc, &[(0, 480, 21_961), (0, 520, 22_001)]);
+}
+
+#[test]
+fn short_way_damaged_sound() {
+    let mut tc = TimelineContinuity::new();
+    placed(
+        &mut tc,
+        &[
+            (0, 10_000, 10_000),
+            (1, 10_000, 10_000),
+            (1, 14_000, 14_000), // one frame 4 s late
+            (1, 10_040, 10_040),
+            (0, 12_500, 12_500),
+            (0, 15_000, 15_000),
+            (0, 17_500, 17_500),
+            (0, 20_000, 20_000),
+            (1, 20_000, 20_000),
+            (1, 15_000, 20_001), // 5 s back: after the video
+            (1, 18_500, 23_501), // not back at 20 s, so the offset stays
+            (1, 19_500, 24_501),
+            (1, 22_600, 22_600), // back: the offset of its own goes
+            (1, 20_040, 20_040),
+        ],
+    );
+}
+
+#[test]
+fn short_way_wrap_of_the_clock() {
+    const MS: i64 = 1_000_000;
+    const WRAP: i64 = 95_443_717_688_888; // 2^33 ticks of 90 kHz
+    let mut tc = TimelineContinuity::new();
+    for (i, (track, raw, want)) in [
+        (0, WRAP - 80 * MS, 95_443_637_688_888),
+        (0, WRAP - 40 * MS, 95_443_677_688_888),
+        (1, 10 * MS, 95_443_727_688_888), // the sound wraps first
+        (0, 0, 95_443_717_688_888),
+        (0, 40 * MS, 95_443_757_688_888),
+        (0, WRAP - 20 * MS, 95_443_697_688_888), // a B picture from before
+        (1, WRAP - 30 * MS, 95_443_687_688_888),
+        (1, 42 * MS, 95_443_759_688_888),
+        (0, 80 * MS, 95_443_797_688_888),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(tc.adjust(raw, track == 0, track), want, "frame {i}");
+    }
+}

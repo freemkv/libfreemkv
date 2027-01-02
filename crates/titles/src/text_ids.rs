@@ -1,46 +1,76 @@
 //! Text values the disc model holds: clip ids, language codes, and XML file text.
 
-/// A clip's id (e.g. "00001"), interned by the scan: every title and content segment
-/// naming the clip shares one allocation. Reads as a `str` and compares with string
-/// types as the `String` it replaces did.
+// What lets a type be read, compared, printed and stored as the `str` it holds. It brings its own
+// `as_str` and `From<&str>`.
+macro_rules! like_str {
+    ($type:ident, $($text:ty),+) => {
+        impl std::ops::Deref for $type {
+            type Target = str;
+            fn deref(&self) -> &str {
+                self.as_str()
+            }
+        }
+        impl AsRef<str> for $type {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+        impl std::fmt::Debug for $type {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Debug::fmt(self.as_str(), f)
+            }
+        }
+        impl std::fmt::Display for $type {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.pad(self.as_str())
+            }
+        }
+        impl serde::Serialize for $type {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+        impl From<String> for $type {
+            fn from(s: String) -> Self {
+                Self::from(s.as_str())
+            }
+        }
+        impl From<&String> for $type {
+            fn from(s: &String) -> Self {
+                Self::from(s.as_str())
+            }
+        }
+        impl From<$type> for String {
+            fn from(s: $type) -> Self {
+                s.as_str().to_string()
+            }
+        }
+        $(
+            impl PartialEq<$text> for $type {
+                fn eq(&self, other: &$text) -> bool {
+                    *self.as_str() == other[..]
+                }
+            }
+            impl PartialEq<$type> for $text {
+                fn eq(&self, other: &$type) -> bool {
+                    self[..] == *other.as_str()
+                }
+            }
+        )+
+    };
+}
+
+/// A clip's id (e.g. "00001"). Every title and content segment of a scan that names the clip
+/// shares one allocation.
 #[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClipId(std::sync::Arc<str>);
+
+like_str!(ClipId, str, &str, String);
 
 impl ClipId {
     /// The id as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-impl std::ops::Deref for ClipId {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for ClipId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::borrow::Borrow<str> for ClipId {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for ClipId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&*self.0, f)
-    }
-}
-
-impl std::fmt::Display for ClipId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad(&self.0)
     }
 }
 
@@ -50,86 +80,26 @@ impl From<&str> for ClipId {
     }
 }
 
-impl From<String> for ClipId {
-    fn from(s: String) -> Self {
-        ClipId(s.into())
+impl std::borrow::Borrow<str> for ClipId {
+    fn borrow(&self) -> &str {
+        &self.0
     }
 }
-
-impl From<&String> for ClipId {
-    fn from(s: &String) -> Self {
-        ClipId(s.as_str().into())
-    }
-}
-
-impl From<std::sync::Arc<str>> for ClipId {
-    fn from(s: std::sync::Arc<str>) -> Self {
-        ClipId(s)
-    }
-}
-
-impl From<ClipId> for String {
-    fn from(id: ClipId) -> Self {
-        id.0.to_string()
-    }
-}
-
-impl PartialEq<str> for ClipId {
-    fn eq(&self, other: &str) -> bool {
-        &*self.0 == other
-    }
-}
-
-impl PartialEq<&str> for ClipId {
-    fn eq(&self, other: &&str) -> bool {
-        &*self.0 == *other
-    }
-}
-
-impl PartialEq<String> for ClipId {
-    fn eq(&self, other: &String) -> bool {
-        &*self.0 == other.as_str()
-    }
-}
-
-impl PartialEq<ClipId> for str {
-    fn eq(&self, other: &ClipId) -> bool {
-        self == &*other.0
-    }
-}
-
-impl PartialEq<ClipId> for &str {
-    fn eq(&self, other: &ClipId) -> bool {
-        *self == &*other.0
-    }
-}
-
-impl PartialEq<ClipId> for String {
-    fn eq(&self, other: &ClipId) -> bool {
-        self.as_str() == &*other.0
-    }
-}
-
-impl serde::Serialize for ClipId {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&self.0)
-    }
-}
-
-const LANG_CAPACITY: usize = 15;
 
 /// A stream's language code (ISO 639-2, e.g. "eng"), held inline with no heap allocation.
 /// Up to [`Lang::CAPACITY`] bytes: a 3-byte code, or its lossy decode, always fits; a longer
-/// value is cut at a char boundary. Reads as a `str` and compares with string types.
+/// value is cut at a char boundary.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Lang {
     len: u8,
-    bytes: [u8; LANG_CAPACITY],
+    bytes: [u8; Lang::CAPACITY],
 }
+
+like_str!(Lang, str, &str, String);
 
 impl Lang {
     /// Bytes a `Lang` holds.
-    pub const CAPACITY: usize = LANG_CAPACITY;
+    pub const CAPACITY: usize = 15;
 
     /// The code as a string slice.
     pub fn as_str(&self) -> &str {
@@ -150,37 +120,6 @@ impl From<&str> for Lang {
     }
 }
 
-impl From<String> for Lang {
-    fn from(s: String) -> Self {
-        Lang::from(s.as_str())
-    }
-}
-
-impl From<&String> for Lang {
-    fn from(s: &String) -> Self {
-        Lang::from(s.as_str())
-    }
-}
-
-impl From<Lang> for String {
-    fn from(l: Lang) -> Self {
-        l.as_str().to_string()
-    }
-}
-
-impl std::ops::Deref for Lang {
-    type Target = str;
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl AsRef<str> for Lang {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
 impl PartialOrd for Lang {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
@@ -190,60 +129,6 @@ impl PartialOrd for Lang {
 impl Ord for Lang {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.as_str().cmp(other.as_str())
-    }
-}
-
-impl std::fmt::Debug for Lang {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self.as_str(), f)
-    }
-}
-
-impl std::fmt::Display for Lang {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad(self.as_str())
-    }
-}
-
-impl PartialEq<str> for Lang {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl PartialEq<&str> for Lang {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl PartialEq<String> for Lang {
-    fn eq(&self, other: &String) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl PartialEq<Lang> for str {
-    fn eq(&self, other: &Lang) -> bool {
-        self == other.as_str()
-    }
-}
-
-impl PartialEq<Lang> for &str {
-    fn eq(&self, other: &Lang) -> bool {
-        *self == other.as_str()
-    }
-}
-
-impl PartialEq<Lang> for String {
-    fn eq(&self, other: &Lang) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl serde::Serialize for Lang {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(self.as_str())
     }
 }
 
