@@ -1,0 +1,246 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "The key service protocol",
+    "version": "1",
+    "description": "The requests a freemkv client sends to a key service, and the answers it accepts. The order of the steps, what the client does afterwards and how it reads each status are in PROTOCOL.md, and PROTOCOL.md wins if the two differ.",
+    "license": { "name": "MIT", "identifier": "MIT" }
+  },
+  "externalDocs": {
+    "description": "PROTOCOL.md",
+    "url": "https://github.com/freemkv/libfreemkv/blob/main/crates/keysources/PROTOCOL.md"
+  },
+  "servers": [
+    { "url": "https://keys.example", "description": "A placeholder for the address the user enters" }
+  ],
+  "security": [{}, { "token": [] }],
+  "paths": {
+    "/v1/status": {
+      "get": {
+        "operationId": "testConnection",
+        "summary": "Test the address and the token",
+        "responses": {
+          "204": { "description": "The address and the token are good" },
+          "401": { "$ref": "#/components/responses/NotAccepted" },
+          "403": { "$ref": "#/components/responses/NotAccepted" },
+          "404": { "$ref": "#/components/responses/No" },
+          "408": { "$ref": "#/components/responses/Fault" },
+          "425": { "$ref": "#/components/responses/Fault" },
+          "429": { "$ref": "#/components/responses/TooMany" },
+          "5XX": { "$ref": "#/components/responses/Fault" }
+        }
+      }
+    },
+    "/v1/disc": {
+      "post": {
+        "operationId": "openDisc",
+        "summary": "What the service needs for a disc",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Disc" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "What the service needs",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Needs" } } }
+          },
+          "401": { "$ref": "#/components/responses/NotAccepted" },
+          "403": { "$ref": "#/components/responses/NotAccepted" },
+          "404": { "description": "The token is not accepted, or the service does not serve keys" },
+          "408": { "$ref": "#/components/responses/Fault" },
+          "425": { "$ref": "#/components/responses/Fault" },
+          "429": { "$ref": "#/components/responses/TooMany" },
+          "5XX": { "$ref": "#/components/responses/Fault" }
+        }
+      }
+    },
+    "/v1/disc/{id}/{name}": {
+      "put": {
+        "operationId": "giveToDisc",
+        "summary": "Give the service what it needs",
+        "parameters": [
+          { "$ref": "#/components/parameters/Id" },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "What the body is: samples, key_file, mkb, volume_id, bdplus, or another name the service asked for",
+            "schema": { "$ref": "#/components/schemas/Name" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "The bytes themselves. samples: 8 to 64 pieces of 6,144 bytes. mkb: at most 64 MiB. volume_id: 16 bytes. bdplus: a tar of at most 256 MiB. Empty for what the client does not have or does not know.",
+          "content": { "application/octet-stream": {} }
+        },
+        "responses": {
+          "204": { "description": "Taken" },
+          "401": { "$ref": "#/components/responses/NotAccepted" },
+          "403": { "$ref": "#/components/responses/NotAccepted" },
+          "404": { "description": "Not taken" },
+          "408": { "$ref": "#/components/responses/Fault" },
+          "425": { "$ref": "#/components/responses/Fault" },
+          "429": { "$ref": "#/components/responses/TooMany" },
+          "5XX": { "$ref": "#/components/responses/Fault" }
+        }
+      }
+    },
+    "/v1/disc/{id}/keys": {
+      "get": {
+        "operationId": "getKeys",
+        "summary": "The keys of the disc",
+        "parameters": [{ "$ref": "#/components/parameters/Id" }],
+        "responses": {
+          "200": {
+            "description": "The keys, in at most 1 MiB",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Keys" } } }
+          },
+          "401": { "$ref": "#/components/responses/NotAccepted" },
+          "403": { "$ref": "#/components/responses/NotAccepted" },
+          "404": { "description": "The service has no key for this disc" },
+          "408": { "$ref": "#/components/responses/Fault" },
+          "409": {
+            "description": "Something the service needs was not sent",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Missing" } } }
+          },
+          "425": { "$ref": "#/components/responses/Fault" },
+          "429": { "$ref": "#/components/responses/TooMany" },
+          "5XX": { "$ref": "#/components/responses/Fault" }
+        }
+      }
+    },
+    "/v1/host-cert": {
+      "get": {
+        "operationId": "getHostCertificate",
+        "summary": "A host certificate (optional)",
+        "responses": {
+          "200": {
+            "description": "A host certificate, in at most 4 KiB",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HostCertificate" } } }
+          },
+          "401": { "$ref": "#/components/responses/NotAccepted" },
+          "403": { "$ref": "#/components/responses/NotAccepted" },
+          "404": { "$ref": "#/components/responses/No" },
+          "408": { "$ref": "#/components/responses/Fault" },
+          "425": { "$ref": "#/components/responses/Fault" },
+          "429": { "$ref": "#/components/responses/TooMany" },
+          "5XX": { "$ref": "#/components/responses/Fault" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "token": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The token the user entered, if the service wants one"
+      }
+    },
+    "parameters": {
+      "Id": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "The id from the answer to POST /v1/disc",
+        "schema": { "$ref": "#/components/schemas/Id" }
+      }
+    },
+    "responses": {
+      "No": { "description": "No. The answer to everything the service does not serve" },
+      "NotAccepted": { "description": "The token is not accepted" },
+      "TooMany": { "description": "Too many requests" },
+      "Fault": { "description": "The service has a fault, which may pass" }
+    },
+    "schemas": {
+      "Disc": {
+        "type": "object",
+        "required": ["disc_hash", "type"],
+        "properties": {
+          "disc_hash": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "description": "The SHA-1 of the disc's key file"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["unit", "segment"],
+            "description": "The keys of the disc, or those of its AACS 2.1 forensic segments"
+          }
+        }
+      },
+      "Needs": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/Id" },
+          "need": {
+            "$ref": "#/components/schemas/Names",
+            "description": "What the service wants before it gives a key"
+          },
+          "later": {
+            "$ref": "#/components/schemas/Names",
+            "description": "What it would like afterwards"
+          }
+        }
+      },
+      "Id": { "type": "string", "pattern": "^[0-9A-Za-z]{16,64}$" },
+      "Name": { "type": "string", "pattern": "^[0-9A-Za-z_-][0-9A-Za-z._-]{0,63}$" },
+      "Names": {
+        "type": ["array", "null"],
+        "description": "null is the same as no list",
+        "maxItems": 32,
+        "items": { "$ref": "#/components/schemas/Name" }
+      },
+      "Missing": {
+        "type": "object",
+        "required": ["need"],
+        "properties": {
+          "need": { "$ref": "#/components/schemas/Names", "type": "array", "minItems": 1 }
+        }
+      },
+      "Keys": {
+        "type": "object",
+        "required": ["keys"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["key"],
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "pattern": "^[0-9a-fA-F]{32}$",
+                  "description": "A Unit Key"
+                },
+                "index": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 32,
+                  "description": "For type segment only, where it is required: the index of the key's segments"
+                }
+              }
+            }
+          }
+        }
+      },
+      "HostCertificate": {
+        "type": "object",
+        "required": ["certificate", "private_key"],
+        "properties": {
+          "certificate": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{184}$",
+            "description": "An AACS 1.0 host certificate of 92 bytes"
+          },
+          "private_key": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "description": "Its private key of 20 bytes"
+          }
+        }
+      }
+    }
+  }
+}

@@ -19,6 +19,10 @@ packetizer = { package = "freemkv-packetizer", path = "crates/packetizer" }
 titles = { package = "freemkv-titles", path = "crates/titles" }
 udf = { package = "freemkv-udf", path = "crates/udf" }
 
+# The mock key service and its test hash more than 100 MB.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
