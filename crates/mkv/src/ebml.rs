@@ -96,7 +96,7 @@ pub fn write_uint(w: &mut impl Write, id: u32, val: u64) -> io::Result<()> {
 /// Write a complete EBML signed-integer element (two's-complement, big-endian,
 /// minimal width). Used for `ReferenceBlock` (0xFB), whose value is a signed
 /// tick offset relative to the current block's timestamp.
-pub fn write_int(w: &mut impl Write, id: u32, val: i64) -> io::Result<()> {
+pub(crate) fn write_int(w: &mut impl Write, id: u32, val: i64) -> io::Result<()> {
     write_id(w, id)?;
     // Minimal two's-complement width: shrink while the top byte is pure sign
     // extension of the next byte's MSB.
@@ -200,7 +200,7 @@ pub(crate) fn end_master<W: Write + Seek>(w: &mut W, size_pos: u64) -> io::Resul
 ///
 /// This is the seek-free twin of [`start_master`]/[`end_master`], producing byte-for-byte
 /// identical output.
-pub fn start_master_buf(buf: &mut Vec<u8>, id: u32) -> io::Result<usize> {
+pub(crate) fn start_master_buf(buf: &mut Vec<u8>, id: u32) -> io::Result<usize> {
     write_id(buf, id)?;
     let size_pos = buf.len();
     // 8-byte size placeholder (overwritten by end_master_buf_with)

@@ -1,6 +1,5 @@
 //! Holding, timing and writing blocks and clusters.
 
-use super::fixups::{ChannelSource, truehd_layout};
 use super::state::{CuePoint, Tally};
 use super::{BLOCK_ADD_ID_VALUE_MVC, DtsDeriver, MkvMuxer, TIMESTAMP_SCALE_NS, ebml};
 use std::io::{self, Seek, Write};
@@ -29,8 +28,7 @@ pub(super) fn vobsub_display_ns(spu: &[u8]) -> Option<u64> {
         )))
     };
     let mut dcsq = be16(2)?;
-    // The chain only runs forward, and a DCSQ's commands end where the next one starts: each
-    // byte is looked at once, whatever the offsets say.
+    // Forward only, and a DCSQ ends where the next one starts: each byte is looked at once.
     loop {
         let delay = be16(dcsq)? as u64;
         let next = be16(dcsq + 2)?;
@@ -207,27 +205,37 @@ pub(super) fn block_ts(reordered: bool, prev: Option<i64>, pts_ticks: i64) -> i6
     }
 }
 
-// Encode a Matroska track number as an EBML VINT into a stack buffer (no heap alloc; hot path).
-// 1/2/3-byte widths per VINT marker bit; handled in RELEASE (not just debug_assert).
+// A track number as an EBML VINT of 1 to 3 bytes, without an allocation.
 pub(super) fn track_vint(track_num: usize) -> ([u8; 3], usize) {
+    let [.., high, mid, low] = track_num.to_be_bytes();
     if track_num < 0x80 {
-        ([(track_num as u8) | 0x80, 0, 0], 1)
+        ([0x80 | low, 0, 0], 1)
     } else if track_num < 0x4000 {
-        ([0x40 | ((track_num >> 8) as u8), track_num as u8, 0], 2)
+        ([0x40 | mid, low, 0], 2)
     } else {
         debug_assert!(
             track_num < 0x20_0000,
             "track number {track_num} exceeds the 21-bit 3-byte EBML VINT range"
         );
-        (
-            [
-                0x20 | ((track_num >> 16) as u8),
-                (track_num >> 8) as u8,
-                track_num as u8,
-            ],
-            3,
-        )
+        ([0x20 | high, mid, low], 3)
     }
+}
+
+// The head of a SimpleBlock or Block (`id`) whose `data_len` bytes of frame follow.
+fn block_head(
+    w: &mut impl Write,
+    id: u32,
+    track_num: usize,
+    relative_ts: i16,
+    flags: u8,
+    data_len: usize,
+) -> io::Result<()> {
+    let (number, number_len) = track_vint(track_num);
+    ebml::write_id(w, id)?;
+    ebml::write_size(w, (number_len + 2 + 1 + data_len) as u64)?;
+    w.write_all(&number[..number_len])?;
+    w.write_all(&relative_ts.to_be_bytes())?;
+    w.write_all(&[flags])
 }
 
 impl<W: Write + Seek> MkvMuxer<W> {
@@ -252,9 +260,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     pub(super) fn dts_hold_over_cap(&self) -> bool {
-        let span = self
-            .dts_hold_span
-            .map_or(0, |(lo, hi)| hi.saturating_sub(lo));
+        let span = (self.dts_hold_span).map_or(0, |(lo, hi)| hi.saturating_sub(lo));
         span > DTS_HOLD_CAP_NS
             || self.dts_hold_bytes > DTS_HOLD_CAP_BYTES
             || self.dts_hold.len() > DTS_HOLD_CAP_FRAMES
@@ -403,9 +409,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // IDR. For an audio/subtitle-only title the sound driver's keyframes do.
         let is_video_key = keyframe && track_idx == self.cluster_driver();
 
-        // Base is the first *kept* keyframe, NOT the first frame seen: with B-frame
-        // reordering the first frame seen can have a higher PTS, which would make
-        // later timestamps negative and wrap to ~u64::MAX on the `as u64` cast.
+        // The first kept keyframe, not the first frame seen: B-frames may come before it.
         let base = match self.base_pts_ticks {
             Some(b) => b,
             None => {
@@ -436,9 +440,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 base
             }
         };
-        // Floor at 0: a frame earlier than base (pre-keyframe audio, or a stream
-        // discontinuity back-jump) would compute negative and wrap to ~u64::MAX on
-        // the `as u64` write; clamp to t=0 instead of corrupting the timeline.
+        // A frame ahead of the base (early sound, a jump back) goes to 0: times are unsigned.
         let pts_ticks = (raw_ticks - base).max(0);
 
         // Nudge a truncated/backward tick to prev+1, from the last GOOD one. PTS-stamped video
@@ -446,7 +448,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // damage must not set the runtime.
         let is_vfw = matches!(self.vfw_dts.get(track_idx), Some(Some(_)));
         let reordered = is_video && !is_vfw;
-        let mut prev = self.last_pts_ticks.get(&track_idx).copied();
+        let mut prev = self.last_pts_ticks.get(track_idx).copied();
         let primary = Some(track_idx) == self.primary_video_track;
         if !(reordered && primary)
             && let Some((_, blocks)) = self.jumps.get_mut(track_idx)
@@ -489,9 +491,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         } else {
             let rel = pts_ticks - self.cluster_ts_ticks;
             if !(MIN_BLOCK_REL..=MAX_BLOCK_REL).contains(&rel) {
-                // Block-relative timestamp is signed 16-bit (~±3.27s at 0.1ms scale); a
-                // long GOP/audio stretch or PTS back-jump can wrap it, so force a fresh
-                // cluster, with a Cue entry if this is a keyframe.
+                // Out of the 16-bit field's reach (3.27 s): a long GOP, or a jump.
                 self.start_cluster(pts_ticks)?;
                 if keyframe {
                     self.push_cue(track_idx, pts_ticks);
@@ -502,8 +502,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
         if is_video_key {
             // A keyframe inside a cluster that a long GOP forced open is a seek point too.
-            let due = self
-                .last_key_cue_ticks
+            let due = (self.last_key_cue_ticks)
                 .is_none_or(|last| pts_ticks.saturating_sub(last) >= CLUSTER_DURATION_TICKS);
             if !cued && due {
                 self.push_cue(track_idx, pts_ticks);
@@ -514,29 +513,23 @@ impl<W: Write + Seek> MkvMuxer<W> {
             }
         }
 
-        // Committed to writing this frame — record its (monotonic) timestamp so
-        // the next block on this track is forced strictly later.
         self.last_pts_ticks.insert(track_idx, pts_ticks);
-        // Track the highest block END (start + duration when known), not just start,
-        // so a back-patched Segment Duration (for a missing source duration) covers
-        // the final frame's full presentation instead of understating the runtime.
-        let block_end_ticks = pts_ticks + duration_ns.map_or(0, |d| ns_to_ticks(d) as i64);
+        let duration_ticks = duration_ns.map(ns_to_ticks);
+        // The end, not the start: the runtime covers the last frame's display.
         if let Some(end) = self.max_block_ticks.get_mut(track_idx) {
-            *end = (*end).max(block_end_ticks);
+            *end = (*end).max(pts_ticks + duration_ticks.unwrap_or(0) as i64);
         }
 
         let relative_ts = (pts_ticks - self.cluster_ts_ticks) as i16;
-        let duration_ticks = duration_ns.map(ns_to_ticks);
-        // Defense in depth (issue #52): a SUBTITLE block must never be a bare
-        // SimpleBlock (no DefaultDuration => unbounded cue, ffmpeg "Timestamps are
-        // unset"). An unknown end gets a cap; the next block shows the end, for `finish`.
+        // A subtitle block always states a duration (issue #52, see `TrackTraits`). An unknown
+        // end gets a cap; the next block shows the end, for `finish`.
         let (is_subtitle, is_vobsub) = (traits.is_subtitle, traits.is_vobsub);
         let open_end_ticks = if is_vobsub {
             VOBSUB_OPEN_END_TICKS
         } else {
             PGS_OPEN_END_TICKS
         };
-        if is_subtitle && let Some((pos, start)) = self.subtitle_open_end.remove(&track_idx) {
+        if is_subtitle && let Some((pos, start)) = self.subtitle_open_end.remove(track_idx) {
             let ticks = (pts_ticks - start).max(1) as u64;
             // The block already carries the cap.
             if ticks < open_end_ticks {
@@ -546,26 +539,17 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 }
             }
         }
-        let duration_ticks = match duration_ticks {
-            Some(dt) => Some(dt),
-            None if is_vobsub => vobsub_display_ns(data)
-                .filter(|&ns| ns > 0)
-                .map(ns_to_ticks),
-            None => None,
+        let spu_ticks = || {
+            let ns = is_vobsub.then(|| vobsub_display_ns(data)).flatten();
+            ns.filter(|&ns| ns > 0).map(ns_to_ticks)
         };
+        let duration_ticks = duration_ticks.or_else(spu_ticks);
         let open_end = is_subtitle && duration_ticks.is_none();
         let duration_ticks = duration_ticks.or(open_end.then_some(open_end_ticks));
-        // A BlockAdditional with BlockAddID=2 conforms only when the track declared
-        // the matching mvcC mapping; if not (dependent-view params never captured
-        // before the header was written), drop it and emit a plain block instead.
-        let block_additional = match block_additional {
-            Some(a) if traits.has_mvc_mapping => Some(a),
-            Some(_) => {
-                self.additionals_dropped += 1;
-                None
-            }
-            None => None,
-        };
+        // A dependent view needs the track's mvcC mapping: without it, a plain block.
+        self.additionals_dropped +=
+            u64::from(block_additional.is_some() && !traits.has_mvc_mapping);
+        let block_additional = block_additional.filter(|_| traits.has_mvc_mapping);
         // RFC 9559 5.1.3.5.3: a BlockGroup states its duration where the track has a default one.
         let grouped = discard_padding_ns != 0 || block_additional.is_some();
         let default_ns = traits.default_duration_ns;
@@ -576,22 +560,13 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // (RFC 9559 5.1.3.5.5). Subtitles never need one.
         let reference = if keyframe || is_subtitle {
             None
-        } else if is_video {
-            Some(
-                self.last_video_keyframe_ticks
-                    .get(track_idx)
-                    .copied()
-                    .flatten()
-                    .map(|kf| kf - pts_ticks)
-                    .unwrap_or(0),
-            )
         } else {
-            Some(0)
+            // `None` for sound, which has no slot filled.
+            let key = self.last_video_keyframe_ticks.get(track_idx).copied();
+            Some(key.flatten().map_or(0, |key| key - pts_ticks))
         };
-        // A BlockGroup carries DiscardPadding, BlockDuration (PGS, AC-3, every MPEG-2
-        // picture) or an MVC dependent view (a non-key base frame also gets its
-        // ReferenceBlock, so a player never seeks to a P/B frame); else a SimpleBlock.
-        if discard_padding_ns != 0 || block_additional.is_some() || duration_ticks.is_some() {
+        // All but a plain frame needs a BlockGroup.
+        if grouped || duration_ticks.is_some() {
             let extras = BlockExtras {
                 reference,
                 duration_ticks,
@@ -606,9 +581,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
             self.subtitle_open_end
                 .insert(track_idx, (self.pos - 3, pts_ticks));
         }
-        // Recorded per track (not a single global slot) so a later non-keyframe
-        // references a keyframe on its OWN track — a shared slot produced cross-track
-        // references on a multi-video-track title (MVC base+EL, or a two-angle disc).
         if keyframe
             && is_video
             && let Some(slot) = self.last_video_keyframe_ticks.get_mut(track_idx)
@@ -616,55 +588,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
             *slot = Some(pts_ticks);
         }
         self.frame_count += 1;
-
-        // Per-track byte total for the finalize-time BPS statistics tag.
         if let Some(b) = self.track_bytes.get_mut(track_idx) {
             *b += data.len() as u64;
         }
-
-        // Read the channel count this frame states (see `ChannelFixup` for the rule).
-        if let Some(fixup) = self.channel_fixups.get_mut(&track_idx)
-            && !fixup.settled
-        {
-            let actual = match &mut fixup.source {
-                ChannelSource::Ac3 => packetizer::codec::ac3::acmod_channels(data).map(|c| (c, 0)),
-                ChannelSource::MpegLayerII(t) => t.observe(data).map(|c| (c, 0)),
-                ChannelSource::Dts => packetizer::codec::dts::au_channels(data).map(|c| (c, 0)),
-                ChannelSource::Eac3 => {
-                    packetizer::codec::dolby::dolby_channels(data).map(|c| (c, 0))
-                }
-                // Every access unit is looked at but few hold a major sync: find it with the
-                // vectorised search, then parse from there.
-                ChannelSource::TrueHd => {
-                    memchr::memmem::find(data, &packetizer::codec::truehd::MAJOR_SYNC)
-                        .and_then(|at| truehd_layout(&data[at..]))
-                }
-            };
-            if let Some(actual) = actual.filter(|&(channels, _)| channels > 0) {
-                if matches!(fixup.source, ChannelSource::MpegLayerII(_)) {
-                    fixup.settled = true;
-                    self.settle_channels(track_idx, actual)?;
-                } else {
-                    let core_only = matches!(fixup.source, ChannelSource::Dts)
-                        && packetizer::codec::dts::lacks_channel_total(data);
-                    // A core's count is written only while nothing else was read.
-                    let is_first = fixup.tally.first.is_none()
-                        && !(core_only && fixup.core_tally.first.is_some());
-                    if core_only {
-                        fixup.core_tally.add(actual);
-                    } else {
-                        fixup.tally.add(actual);
-                    }
-                    if is_first {
-                        self.write_channels(track_idx, actual.0)?;
-                    }
-                }
-            }
-        }
-
-        // Accumulate PGS forced-subtitle state; `finish()` promotes FlagForced only
-        // for a track that displayed subtitles and had every one forced.
-        if let Some(fixup) = self.pgs_forced_fixups.get_mut(&track_idx) {
+        self.observe_channels(track_idx, data)?;
+        if let Some(fixup) = self.pgs_forced_fixups.get_mut(track_idx) {
             fixup.tracker.observe(data);
         }
 
@@ -703,10 +631,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     fn start_cluster(&mut self, ts_ticks: i64) -> io::Result<()> {
-        // Close previous cluster if open
-        if self.cluster_open {
-            self.end_cluster()?;
-        }
+        self.end_cluster()?;
         self.cluster_pos = self.pos;
         ebml::write_id(&mut self.out(), ebml::CLUSTER)?;
         self.cluster_size_pos = self.pos;
@@ -740,20 +665,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
         keyframe: bool,
         data: &[u8],
     ) -> io::Result<()> {
-        // SimpleBlock: [track_number VINT] [relative_ts i16] [flags u8] [data]
-        let (tv, tv_len) = track_vint(track_num);
-        let track_vint = &tv[..tv_len];
-
-        let flags: u8 = if keyframe { 0x80 } else { 0x00 };
-
-        let block_size = track_vint.len() + 2 + 1 + data.len(); // vint + ts(2) + flags(1) + data
-        // The header (at most 1 + 8 + 3 + 2 + 1 bytes) goes out in one write, not five.
+        // The head (at most 1 + 8 + 3 + 2 + 1 bytes) goes out in one write, not five.
         let mut head = io::Cursor::new([0u8; 16]);
-        ebml::write_id(&mut head, ebml::SIMPLE_BLOCK)?;
-        ebml::write_size(&mut head, block_size as u64)?;
-        head.write_all(track_vint)?;
-        head.write_all(&relative_ts.to_be_bytes())?;
-        head.write_all(&[flags])?;
+        let flags = if keyframe { 0x80 } else { 0 };
+        let id = ebml::SIMPLE_BLOCK;
+        block_head(&mut head, id, track_num, relative_ts, flags, data.len())?;
         let head_len = head.position() as usize;
         let mut out = self.out();
         out.write_all(&head.get_ref()[..head_len])?;
@@ -807,34 +723,18 @@ impl<W: Write + Seek> MkvMuxer<W> {
         extras: BlockExtras,
         additional_len: Option<usize>,
     ) -> io::Result<usize> {
-        let BlockExtras {
-            reference,
-            duration_ticks,
-            discard_padding_ns,
-        } = extras;
-        let (tv, tv_len) = track_vint(track_num);
-        let track_vint = &tv[..tv_len];
-        // The 0x80 Keyframe flag is SimpleBlock-only; inside a BlockGroup Block
-        // it is reserved and MUST be 0 — keyframe-ness is signalled by the
-        // presence/absence of ReferenceBlock.
-        let flags: u8 = 0x00;
-        let block_size = track_vint.len() + 2 + 1 + data_len;
-
         let bg_pos = ebml::start_master_buf(buf, ebml::BLOCK_GROUP)?;
-        ebml::write_id(buf, ebml::BLOCK)?;
-        ebml::write_size(buf, block_size as u64)?;
-        buf.extend_from_slice(track_vint);
-        buf.extend_from_slice(&relative_ts.to_be_bytes());
-        buf.push(flags);
+        // No keyframe flag: here it is reserved, and a ReferenceBlock says it.
+        block_head(buf, ebml::BLOCK, track_num, relative_ts, 0, data_len)?;
         let head = buf.len();
-        if discard_padding_ns != 0 {
-            ebml::write_int(buf, ebml::DISCARD_PADDING, discard_padding_ns)?;
+        if extras.discard_padding_ns != 0 {
+            ebml::write_int(buf, ebml::DISCARD_PADDING, extras.discard_padding_ns)?;
         }
-        if let Some(dt) = duration_ticks {
-            ebml::write_uint(buf, ebml::BLOCK_DURATION, dt)?;
+        if let Some(ticks) = extras.duration_ticks {
+            ebml::write_uint(buf, ebml::BLOCK_DURATION, ticks)?;
         }
-        if let Some(ref_off) = reference {
-            ebml::write_int(buf, ebml::REFERENCE_BLOCK, ref_off)?;
+        if let Some(offset) = extras.reference {
+            ebml::write_int(buf, ebml::REFERENCE_BLOCK, offset)?;
         }
         let outside = additional_len.unwrap_or(0) as u64;
         if let Some(len) = additional_len {

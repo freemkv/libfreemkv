@@ -450,7 +450,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     /// Fill a CodecPrivate reserved at header time. `Ok(false)` when the track
     /// had no reservation (already set, or not AAC) or `cp` does not fit.
     pub(crate) fn set_codec_private(&mut self, track: usize, cp: &[u8]) -> io::Result<bool> {
-        let Some(&pos) = self.codec_private_reserves.get(&track) else {
+        let Some(&pos) = self.codec_private_reserves.get(track) else {
             return Ok(false);
         };
         let mut rest = match CODEC_PRIVATE_RESERVE.checked_sub(3 + cp.len()) {
@@ -481,7 +481,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.writer.seek(std::io::SeekFrom::Start(pos))?;
         self.writer.write_all(&el)?;
         self.writer.seek(std::io::SeekFrom::Start(self.pos))?;
-        self.codec_private_reserves.remove(&track);
+        self.codec_private_reserves.remove(track);
         Ok(true)
     }
 
@@ -640,14 +640,14 @@ impl<W: Write + Seek> MkvMuxer<W> {
             if let Some(end) = self.max_block_ticks.get_mut(track_idx) {
                 *end = (*end).min(limit);
             }
-            if let Some(last) = self.last_pts_ticks.get_mut(&track_idx) {
+            if let Some(last) = self.last_pts_ticks.get_mut(track_idx) {
                 *last = (*last).min(limit);
             }
             self.drop_damaged_cues(track_idx, limit);
         }
         // Only kept pictures count.
         if let Some(scan) = scan
-            && let Some(fixup) = self.flag_interlaced_fixups.get_mut(&track_idx)
+            && let Some(fixup) = self.flag_interlaced_fixups.get_mut(track_idx)
         {
             use packetizer::codec::FieldOrder;
             match scan {
@@ -662,7 +662,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 }
             }
         }
-        if let Some(f) = self.frame_rate_fixups.get_mut(&track_idx) {
+        if let Some(f) = self.frame_rate_fixups.get_mut(track_idx) {
             f.frames += 1;
             f.min_pts_ns = f.min_pts_ns.min(pts_ns);
             f.max_pts_ns = f.max_pts_ns.max(pts_ns);
