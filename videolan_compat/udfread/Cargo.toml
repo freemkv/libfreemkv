@@ -1,0 +1,23 @@
+[package]
+name = "freemkv-compat-udfread"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "The C functions of libudfread on top of the crate udf"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "udfread"
+crate-type = ["cdylib", "staticlib"]
+# Its documentation is the C header.
+doc = false
+doctest = false
+
+[dependencies]
+udf = { workspace = true }
+
+[dev-dependencies]
+udf = { workspace = true, features = ["test-util"] }
+tempfile = "3"
