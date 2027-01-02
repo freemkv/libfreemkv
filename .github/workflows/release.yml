@@ -37,7 +37,7 @@ jobs:
   # Tests run as a PARALLEL TRIPWIRE: they fail the run if they fail, but the
   # release job does NOT `needs:` this job. The tag decision was already
   # gated by CI (ci.yml and qa.yml on qa). Binary consumers
-  # (freemkv/autorip/bdemu) git-tag-pin libfreemkv and therefore start building
+  # (freemkv/autorip) git-tag-pin libfreemkv and therefore start building
   # the instant this tag exists — so this test job must NOT sit on their
   # critical path.
   test:
