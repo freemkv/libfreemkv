@@ -495,6 +495,20 @@ pub fn prefetch_scan_files(src: &mut dyn SectorSource, batch: u16) -> Result<(us
     Ok((ranges.len(), bytes))
 }
 
+// Sectors `0..sectors` of `reader`, in the batches a whole-disc copy reads.
+#[cfg(test)]
+pub(crate) fn read_image(reader: &mut dyn SectorSource, sectors: u32) -> Result<Vec<u8>> {
+    let batch = crate::sector::read_stage::READ_BATCH_SECTORS as usize * SECTOR_BYTES;
+    let mut image = vec![0u8; sectors as usize * SECTOR_BYTES];
+    let mut lba = 0;
+    for chunk in image.chunks_mut(batch) {
+        let count = (chunk.len() / SECTOR_BYTES) as u16;
+        assert_eq!(reader.read_sectors(lba, count, chunk, false)?, chunk.len());
+        lba += u32::from(count);
+    }
+    Ok(image)
+}
+
 #[path = "test_util_golden.rs"]
 mod golden;
 pub use golden::{BLESS_ENV, Golden};

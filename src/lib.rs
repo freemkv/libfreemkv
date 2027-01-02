@@ -171,12 +171,6 @@ pub use io::pipeline::{
 // sweep, patch); drains dirty pages continuously. `pub` for freemkv-engine reuse.
 #[cfg(feature = "rip")]
 pub use io::WritebackFile;
-/// Write an image-level source out as a sector image — what an `iso://`
-/// DESTINATION means for any source that is not a physical drive. Drive sources
-/// go through `freemkv_engine::copy`, which is the recovery path; see
-/// [`io::image_writer`] for why the two are deliberately separate.
-#[cfg(feature = "rip")]
-pub use io::image_writer::write_image;
 
 // ─── Run context: halt, events, loss counters (pipeline design §2.5) ────────
 #[cfg(feature = "rip")]

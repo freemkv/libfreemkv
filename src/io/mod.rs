@@ -7,12 +7,11 @@
 //! channel + consumer thread.
 
 pub mod artifact_lock;
-pub mod block_sink;
 pub(crate) mod bounded;
 pub mod file_sector_source;
 mod flush;
 pub mod fsync;
-pub mod image_writer;
+mod null_device;
 pub mod publish;
 mod writeback;
 mod writeback_file;
@@ -24,13 +23,11 @@ pub mod pipeline;
 pub mod tree_sink;
 
 pub use artifact_lock::ArtifactLock;
-pub use block_sink::{
-    BlockSink, IsoSink, NullBlockSink, is_null_device, null_device, open_block_sink,
-};
 #[cfg(test)]
 pub(crate) use flush::{FlushOps, FlushTiming};
 pub use flush::{FlushProgress, durable_sync_file};
-pub use tree_sink::{TreeSink, open_tree_sink};
+pub use null_device::{is_null_device, null_device};
+pub use tree_sink::TreeSink;
 pub use writeback_file::WritebackFile;
 
 pub use pipeline::{

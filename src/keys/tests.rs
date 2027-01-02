@@ -3358,11 +3358,7 @@ fn decrypt_clears_cpi_on_every_source_packet() {
     let calls = Calls::default();
     let set = resolve(&fx, KeyScope::WholeDisc, &[Spec::keydb(&[K1, K2], &calls)]).unwrap();
     let mut w = set.whole_disc_reader(&fx.disc, fx.source(), None).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let dest = dir.path().join("out.iso");
-    let cap = fx.disc.capacity_sectors;
-    crate::write_image(&mut w, &dest, cap, &crate::ctx::Ctx::default()).unwrap();
-    let bytes = std::fs::read(&dest).unwrap();
+    let bytes = crate::test_util::read_image(&mut w, fx.disc.capacity_sectors).unwrap();
     for i in 0..2 {
         let (start, n) = fx.file(i);
         for lba in (start..start + n).step_by(3) {
@@ -4075,7 +4071,8 @@ fn direct_folder_matches_decrypted_iso_to_folder_and_raw_is_unchanged() {
     let mut reader = set
         .whole_disc_reader(&disc, MemSource::new(img.image.clone()), None)
         .unwrap();
-    crate::write_image(&mut reader, &iso, disc.capacity_sectors, &ctx).unwrap();
+    let clear = crate::test_util::read_image(&mut reader, disc.capacity_sectors).unwrap();
+    std::fs::write(&iso, clear).unwrap();
     let asked = calls.len();
     let (clear_disc, mut reader) =
         crate::session::scan_iso(&iso, crate::disc::ScanOptions::default()).unwrap();
@@ -4105,10 +4102,9 @@ fn direct_folder_matches_decrypted_iso_to_folder_and_raw_is_unchanged() {
     assert!(result.complete);
     assert_eq!(result.bytes_lost(), 0);
     assert_eq!(tree(&direct), tree(&chained));
-    let raw = dir.path().join("raw.iso");
     let mut reader = crate::whole_disc::raw_whole_disc_reader(MemSource::new(img.image.clone()));
-    crate::write_image(&mut reader, &raw, disc.capacity_sectors, &ctx).unwrap();
-    assert_eq!(std::fs::read(raw).unwrap(), img.image);
+    let raw = crate::test_util::read_image(&mut reader, disc.capacity_sectors).unwrap();
+    assert_eq!(raw, img.image);
 }
 
 /// KU §2.3 step 9.2 on a one-unit disc: read errors that leave the main title's sampling short

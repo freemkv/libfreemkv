@@ -46,14 +46,10 @@ fn write_iso(fx: &Fx, dir: &std::path::Path) -> std::path::PathBuf {
 // One whole-disc ISO copy through `reader`: the image bytes (or the failure) and the
 // reader's blanked-unit count.
 fn copy_image(g: &mut Golden, tag: &str, fx: &Fx, reader: &mut dyn SectorSource) {
-    let dir = tempfile::tempdir().unwrap();
-    let dest = dir.path().join("out.iso");
-    let cap = fx.disc.capacity_sectors;
-    let r = crate::io::image_writer::write_image(reader, &dest, cap, &crate::ctx::Ctx::default());
-    match r {
-        Ok(n) => {
-            g.kv(&format!("{tag} written"), n);
-            g.bytes(&format!("{tag} image"), &std::fs::read(&dest).unwrap());
+    match crate::test_util::read_image(reader, fx.disc.capacity_sectors) {
+        Ok(image) => {
+            g.kv(&format!("{tag} written"), image.len());
+            g.bytes(&format!("{tag} image"), &image);
         }
         Err(e) => {
             g.kv(&format!("{tag} failed"), format_args!("E{}", e.code()));

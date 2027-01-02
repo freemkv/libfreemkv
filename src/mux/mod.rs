@@ -13,7 +13,8 @@
 //! A caller pumping frames itself holds them until `headers_ready()`, then copies each
 //! `codec_private(i)` into `title.codec_privates` before it opens the output.
 //!
-//! A whole-disc copy (`iso://`, `dir://`) is a block chain: see [`crate::io::open_block_sink`].
+//! A whole-disc copy (`iso://`, `dir://`) has no PES output; `freemkv_engine` and
+//! [`crate::Disc::extract_tree`] do those.
 
 // Public modules — types here are intentionally part of the consumable API.
 pub mod driver;
