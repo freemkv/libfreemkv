@@ -407,24 +407,6 @@ pub mod probe {
         super::mkb_find_mk_dv(mkb)
     }
 
-    /// Body of the MKB's Explicit Subset-Difference record (type 0x04).
-    pub fn mkb_subdiff(mkb: &[u8]) -> Option<Vec<u8>> {
-        super::mkb_find_subdiff_records(mkb)
-    }
-
-    /// Body of the MKB's Media-Key-Data (cvalues) record `0x05` (1:1 with the
-    /// `0x04` Explicit Subset-Difference list). `0x07` is an index, never read.
-    pub fn mkb_cvalues(mkb: &[u8]) -> Option<Vec<u8>> {
-        super::mkb_find_cvalues(mkb)
-    }
-
-    /// Body (header stripped) of the first MKB record of `rec_type`. Lets a
-    /// harness pin an exact record type for cross-checking the production
-    /// cvalue selection (e.g. compare record `0x05` vs `0x07` sizes).
-    pub fn mkb_record_body(mkb: &[u8], rec_type: u8) -> Option<Vec<u8>> {
-        super::find_record_body(mkb, rec_type)
-    }
-
     /// AES-128-ECB single-block decrypt (the AACS verify primitive).
     pub fn aes_dec(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
         aes_ecb_decrypt(key, block)

@@ -7,7 +7,20 @@ fn crack_key(
     extents: &[Extent],
     batch_sectors: u16,
 ) -> Option<CssState> {
-    crack_key_outcome(reader, extents, batch_sectors, None).into_state()
+    match crack_key_outcome(reader, extents, batch_sectors, None) {
+        CrackOutcome::Cracked(state) => Some(state),
+        _ => None,
+    }
+}
+
+// How a whole crack scan ends.
+fn crack_key_outcome(
+    reader: &mut dyn SectorSource,
+    extents: &[Extent],
+    batch_sectors: u16,
+    halt: Option<&crate::halt::Halt>,
+) -> CrackOutcome {
+    crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES).outcome
 }
 
 // A crib mismatch whose re-crack fails keeps the CACHED key and descrambles with it — it
@@ -52,7 +65,7 @@ fn a_crib_false_positive_keeps_the_cached_key_rather_than_failing() {
     let mut seam_sector = ciphertext;
     let mut seam_keys = crate::decrypt::DecryptKeys::Css { title_key: key };
     assert_eq!(
-        crate::decrypt::decrypt_sectors(&mut seam_sector, &mut seam_keys, 0)
+        crate::decrypt::decrypt_sectors(&mut seam_sector, &mut seam_keys)
             .expect("a crib false positive must NOT fail the rip at the seam either"),
         0,
         "CSS reports no loss term of its own through decrypt_sectors"
@@ -187,8 +200,6 @@ fn css_state_debug_is_redacted() {
     );
 }
 
-// ── has_scramble_flag_bits ─────────────────────────────────────────────
-
 // Length guards on untrusted regions: a short buffer or trailing partial chunk must be
 // skipped, never indexed (a panic here would abort the rip).
 #[test]
@@ -218,49 +229,6 @@ fn descramble_region_leaves_a_trailing_partial_chunk_alone() {
     let before = short.clone();
     descramble_region(&mut short, &mut key).expect("never fails");
     assert_eq!(short, before);
-}
-
-// A buffer shorter than one sector reports false WITHOUT indexing 0x14
-// (short-circuited before the flag read).
-#[test]
-fn has_scramble_flag_bits_short_buffer_is_false_no_panic() {
-    assert!(!has_scramble_flag_bits(&[]));
-    assert!(!has_scramble_flag_bits(&[0u8; 20])); // shorter than 0x14+1 even
-    assert!(!has_scramble_flag_bits(&[0xFFu8; 2047])); // one byte short of a sector
-}
-
-// Keys on bits 4-5 of byte 0x14 only: 0x10/0x20/0x30 is scrambled, 0x00/0x40/0x80 is clear.
-#[test]
-fn has_scramble_flag_bits_uses_bits_4_5_only() {
-    let mut s = vec![0u8; 2048];
-    for (flag, expected) in [
-        (0x00u8, false),
-        (0x10, true),
-        (0x20, true),
-        (0x30, true),
-        (0x40, false),
-        (0x80, false),
-        (0xC0, false),
-        (0xFF, true), // bits 4-5 set within 0xFF
-    ] {
-        s[0x14] = flag;
-        assert_eq!(
-            has_scramble_flag_bits(&s),
-            expected,
-            "flag byte {flag:#04x} scramble detection"
-        );
-    }
-}
-
-// Accepts exactly 2048 bytes as the minimum (inclusive boundary).
-#[test]
-fn has_scramble_flag_bits_exact_sector_length_accepted() {
-    let mut s = vec![0u8; 2048];
-    s[0x14] = 0x30;
-    assert!(
-        has_scramble_flag_bits(&s),
-        "exactly 2048 bytes must be eligible"
-    );
 }
 
 // B2: an 11172-1 pack (12 bytes, '0010') puts a packet's length and PTS at 0x11/0x14,
@@ -362,11 +330,6 @@ fn is_scrambled_pack_requires_pack_start_signature() {
     assert!(
         !is_scrambled_pack(&s),
         "0x14 bits without the MPEG-PS pack-start must NOT count as a scrambled pack"
-    );
-    // The looser descramble-gate check still sees the raw flag.
-    assert!(
-        has_scramble_flag_bits(&s),
-        "has_scramble_flag_bits keys on the 0x14 flag alone"
     );
     // A near-miss pack-start (wrong final byte) is still rejected.
     s[0x00..0x04].copy_from_slice(&[0x00, 0x00, 0x01, 0xBB]);
@@ -660,7 +623,7 @@ fn descramble_sector_refuses_a_non_pack_sector() {
     }
     ifo_like[0x00..0x04].copy_from_slice(&[0x00, 0x26, 0x00, 0x00]); // not a pack
     ifo_like[0x14] = 0x15; // flag bits set — the trap
-    assert!(has_scramble_flag_bits(&ifo_like) && !is_scrambled_pack(&ifo_like));
+    assert!(!is_scrambled_pack(&ifo_like));
 
     let pristine = ifo_like.clone();
     let state = CssState {
@@ -682,10 +645,7 @@ fn descramble_region_leaves_a_non_pack_sector_alone_even_with_the_flag_set() {
     }
     ifo_like[0x00..0x04].copy_from_slice(&[0x00, 0x26, 0x00, 0x00]); // not a pack
     ifo_like[0x14] = 0x15; // bits 4-5 set: reads as "scrambled" to the raw test
-    assert!(
-        has_scramble_flag_bits(&ifo_like) && !is_scrambled_pack(&ifo_like),
-        "fixture must be exactly the case the two predicates disagree on"
-    );
+    assert!(!is_scrambled_pack(&ifo_like));
 
     let pristine = ifo_like.clone();
     let mut key = [0x42, 0x13, 0x37, 0xBE, 0xEF];

@@ -370,7 +370,7 @@ pub(crate) fn decrypt_sectors_mapped_in_content(
         // CSS re-cracks into its title key, so it needs its own mutable copy.
         _ => {
             let mut keys = keys.clone();
-            decrypt_span(buf, &mut keys).map(|_| 0)
+            decrypt_sectors(buf, &mut keys).map(|_| 0)
         }
     }
 }
@@ -884,39 +884,16 @@ pub(crate) fn blank_damaged_units(
     damaged.len()
 }
 
-/// Decrypt a buffer of sectors in-place — the CSS / clear path only.
+/// Decrypt a buffer of sectors in place: the CSS and clear paths only. Returns the units lost,
+/// always 0.
 ///
-/// For CSS: descrambles per 2048-byte sector, self-cracking the title key from the data. For
-/// `None`: a no-op. For AACS: **always** returns `Err(DecryptFailed)` — AACS decrypts
-/// exclusively through the resolved key map (the mapped decrypt); reaching this arm with
-/// AACS keys means a reader was built without installing its map (a bug). `unit_key_idx` is a
-/// legacy parameter, ignored.
+/// CSS is descrambled per 2048-byte sector, cracking the title key again from the data where it
+/// changes; `None` is a no-op. AACS keys **always** fail with `DecryptFailed`: AACS decrypts
+/// only through the resolved key map, so they mean a reader was built without one.
 pub fn decrypt_sectors(
     buf: &mut [u8],
     keys: &mut DecryptKeys,
-    unit_key_idx: usize,
 ) -> Result<usize, crate::error::Error> {
-    let _ = unit_key_idx;
-    decrypt_span(buf, keys)
-}
-
-/// [`decrypt_sectors`] under its old signature. `unit_key_idx`, `base_lba` and `content_ranges`
-/// have no effect: AACS keys always fail here, and CSS goes by each sector's scramble flag,
-/// inside the ranges or not. Prefer [`decrypt_sectors`].
-pub fn decrypt_sectors_in_content(
-    buf: &mut [u8],
-    keys: &mut DecryptKeys,
-    unit_key_idx: usize,
-    base_lba: u32,
-    content_ranges: &[(u32, u32)],
-) -> Result<usize, crate::error::Error> {
-    let _ = (unit_key_idx, base_lba, content_ranges);
-    decrypt_span(buf, keys)
-}
-
-// The CSS and clear decrypt behind `decrypt_sectors`. AACS keys always fail here: they
-// decrypt only through the key map (`apply_aacs_map`, `decrypt_hddvd_packs_judged`).
-fn decrypt_span(buf: &mut [u8], keys: &mut DecryptKeys) -> Result<usize, crate::error::Error> {
     match keys {
         DecryptKeys::None => Ok(0),
         DecryptKeys::Aacs { .. } => Err(crate::error::Error::DecryptFailed),

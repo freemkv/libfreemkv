@@ -7,10 +7,6 @@ pub mod crypto;
 pub mod derive;
 // HD DVD per-pack content encryption (`[HD]` §4.3).
 pub(crate) mod hddvd;
-pub mod host_certs;
-// No production caller; not the live FMTS path.
-#[doc(hidden)]
-pub mod index_select;
 pub mod inf;
 pub mod mkb;
 pub mod segment;
@@ -29,8 +25,6 @@ pub const PATH_UNIT_KEY_RO_DECRYPTED: &str = "/AACS/Unit_Key_RO.bak";
 pub const PATH_UNIT_KEY_RO_DUPLICATE: &str = "/AACS/DUPLICATE/Unit_Key_RO.inf";
 pub const PATH_MKB_RO: &str = "/AACS/MKB_RO.inf";
 pub const PATH_MKB_RO_DUPLICATE: &str = "/AACS/DUPLICATE/MKB_RO.inf";
-/// The recordable-media MKB — a DIFFERENT MKB, never a fallback for `MKB_RO`.
-pub const PATH_MKB_RW: &str = "/AACS/MKB_RW.inf";
 pub const PATH_CONTENT_CERT: &str = "/AACS/Content000.cer";
 pub const PATH_CONTENT_CERT_ALT: &str = "/AACS/Content001.cer";
 const PATH_CONTENT_CERT_DUPLICATE: &str = "/AACS/DUPLICATE/Content000.cer";

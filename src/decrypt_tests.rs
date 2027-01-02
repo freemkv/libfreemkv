@@ -137,9 +137,7 @@ fn scrambled_region(len: usize) -> Vec<u8> {
     v
 }
 
-// ── `decrypt_sectors_in_content` (now a legacy alias of `decrypt_sectors`) ──
-
-// `DecryptKeys::None` is a no-op; a forensic read plan is NOT the extents it was given —
+// A forensic read plan is NOT the extents it was given —
 // the mux's provenance guard's precondition.
 #[test]
 fn a_forensic_read_plan_drops_units_the_full_extents_include() {
@@ -174,31 +172,8 @@ fn a_forensic_read_plan_drops_units_the_full_extents_include() {
     );
 }
 
-#[test]
-fn content_gate_none_keys_is_noop() {
-    let mut keys = DecryptKeys::None;
-    let original = scrambled_region(aacs::content::ALIGNED_UNIT_LEN);
-    let mut buf = original.clone();
-    let dropped = decrypt_sectors_in_content(&mut buf, &mut keys, 0, 0, &[(0, 3)]).unwrap();
-    assert_eq!(dropped, 0);
-    assert_eq!(buf, original);
-}
-
-// CSS ignores the content gate (it lives in the AACS arm) and always reports `0` — the read
-// stays scheme-agnostic.
-#[test]
-fn content_gate_css_keys_is_noop() {
-    let mut keys = DecryptKeys::Css { title_key: [0; 5] };
-    let mut buf = vec![0u8; 2048];
-    let dropped = decrypt_sectors_in_content(&mut buf, &mut keys, 0, 0, &[(0, 3)]).unwrap();
-    assert_eq!(
-        dropped, 0,
-        "CSS arm returns 0; content gate is a no-op for CSS"
-    );
-}
-
-// `decrypt_sectors_in_content` is the live read path for every mapped rip and must actually
-// DECRYPT — the `_is_noop` tests above only pin `0`, which an `Ok(0)` stub also returns.
+// `decrypt_sectors` must actually DECRYPT: the `_is_noop` tests only pin `0`, which an `Ok(0)`
+// stub also returns.
 #[test]
 fn content_gate_css_actually_descrambles_the_buffer() {
     const RUN_START: usize = 0x59;
@@ -229,8 +204,7 @@ fn content_gate_css_actually_descrambles_the_buffer() {
     );
 
     let mut keys = DecryptKeys::Css { title_key };
-    decrypt_sectors_in_content(&mut buf, &mut keys, 0, 0, &[(0, 1)])
-        .expect("CSS descramble must not fail");
+    decrypt_sectors(&mut buf, &mut keys).expect("CSS descramble must not fail");
 
     // Report the first differing offset rather than dumping 1.9 KB.
     let mismatch = (0x80..2048).find(|&i| buf[i] != plaintext[i]);
@@ -256,7 +230,7 @@ fn content_gate_aacs_keys_fail_loud_not_ok_zero() {
     };
     let original = scrambled_region(aacs::content::ALIGNED_UNIT_LEN);
     let mut buf = original.clone();
-    let r = decrypt_sectors_in_content(&mut buf, &mut keys, 0, 0, &[(0, 3)]);
+    let r = decrypt_sectors(&mut buf, &mut keys);
     assert!(
         matches!(r, Err(crate::error::Error::DecryptFailed)),
         "AACS without an installed key map must be DecryptFailed, got {r:?}"
@@ -391,7 +365,7 @@ fn aacs_clear_trailing_partial_passes_through() {
 fn none_keys_is_noop() {
     let mut buf: Vec<u8> = (0..4096u32).map(|i| (i % 256) as u8).collect();
     let snapshot = buf.clone();
-    decrypt_sectors(&mut buf, &mut DecryptKeys::None, 0).expect("None is always Ok");
+    decrypt_sectors(&mut buf, &mut DecryptKeys::None).expect("None is always Ok");
     assert_eq!(buf, snapshot, "None must not touch the buffer");
 }
 
@@ -562,7 +536,7 @@ fn css_leaves_clear_sector_unchanged() {
     sector[0x14] = 0x00; // not scrambled
     let snapshot = sector.clone();
     let mut keys = DecryptKeys::Css { title_key };
-    decrypt_sectors(&mut sector, &mut keys, 0).unwrap();
+    decrypt_sectors(&mut sector, &mut keys).unwrap();
     assert_eq!(sector, snapshot, "clear CSS sector must be left untouched");
 }
 
@@ -572,7 +546,7 @@ fn css_leaves_clear_sector_unchanged() {
 fn css_empty_buffer_is_ok() {
     let mut buf: Vec<u8> = Vec::new();
     let mut keys = DecryptKeys::Css { title_key: [0; 5] };
-    assert!(decrypt_sectors(&mut buf, &mut keys, 0).is_ok());
+    assert!(decrypt_sectors(&mut buf, &mut keys).is_ok());
 }
 
 // ── AACS unit-key index selection ──────────────────────────────────────
@@ -608,21 +582,6 @@ fn aacs_mapped_empty_unit_keys_errors() {
     let map = AacsKeyMap::from_ranges(vec![(0, u32::MAX, 0)]);
     let err = decrypt_sectors_mapped(&mut buf, &keys, 0, &map)
         .expect_err("empty unit_keys cannot satisfy map idx 0");
-    assert_eq!(err.code(), crate::error::Error::DecryptFailed.code());
-}
-
-/// SAFETY NET: reaching the CSS/`None` wrapper (`decrypt_sectors`) with AACS
-/// keys means a reader was built with no map — a bug. It must fail loud, never
-/// apply a guessed key. (AACS decrypts exclusively via `decrypt_sectors_mapped`.)
-#[test]
-fn aacs_via_unmapped_decrypt_sectors_fails_loud() {
-    let mut keys = DecryptKeys::Aacs {
-        unit_keys: vec![(0, [0xAB; 16])],
-        format: crate::disc::ContentFormat::BdTs,
-    };
-    let mut buf = clear_ts_region(aacs::content::ALIGNED_UNIT_LEN);
-    let err = decrypt_sectors(&mut buf, &mut keys, 0)
-        .expect_err("AACS through the unmapped path must fail loud");
     assert_eq!(err.code(), crate::error::Error::DecryptFailed.code());
 }
 
@@ -969,7 +928,7 @@ fn read_plan_gates_the_last_whole_unit_of_an_extent_not_just_the_remnant() {
     );
 }
 
-// Every scheme that CANNOT prove a key answers the same way — the property `decrypt_span`
+// Every scheme that CANNOT prove a key answers the same way — the property `decrypt_sectors`
 // exists to hold. CSS is deliberately excluded (self-recovers heuristically; cannot PROVE a
 // key wrong).
 #[test]
@@ -983,7 +942,7 @@ fn every_scheme_gives_the_same_verdict_when_no_key_can_be_proven() {
         format: ContentFormat::BdTs,
     };
     let mut buf = vec![0u8; ul];
-    let aacs_no_map = decrypt_span(&mut buf, &mut aacs_keys)
+    let aacs_no_map = decrypt_sectors(&mut buf, &mut aacs_keys)
         .expect_err("an AACS reader with no key map cannot prove any key");
 
     // AACS, encrypted, mapped but the unit falls outside every range.
@@ -1012,7 +971,7 @@ fn every_scheme_gives_the_same_verdict_when_no_key_can_be_proven() {
     let mut none_keys = DecryptKeys::None;
     let mut buf = vec![0u8; 2048];
     assert!(
-        decrypt_span(&mut buf, &mut none_keys).is_ok(),
+        decrypt_sectors(&mut buf, &mut none_keys).is_ok(),
         "clear media has no key to prove and must pass through"
     );
 }

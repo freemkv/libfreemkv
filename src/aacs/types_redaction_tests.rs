@@ -50,16 +50,3 @@ fn newtype_keys_debug_is_redacted() {
 fn unit_key_debug_is_redacted() {
     assert_redacted("UnitKey", &format!("{:?}", UnitKey::new(0, [S; 16])));
 }
-
-#[test]
-fn disc_entry_debug_is_redacted() {
-    let e = DiscEntry {
-        disc_hash: "0xAA".into(),
-        title: "T".into(),
-        media_key: Some([S; 16]),
-        disc_id: Some([S; 16]),
-        vuk: Some([S; 16]),
-        unit_keys: vec![(1, [S; 16])],
-    };
-    assert_redacted("DiscEntry", &format!("{e:?}"));
-}

@@ -995,8 +995,6 @@ fn aacs_verdict_policy() {
     assert!(verdict(false, &B::Failed(Error::AacsHostCertRejected)).is_none());
 }
 
-// Tests: read_vid_oem and collect_host_certs coverage notes.
-
 fn fake_cert(tag: u8) -> aacs::types::HostCert {
     aacs::types::HostCert {
         private_key: [tag; 20],
@@ -1018,16 +1016,6 @@ impl crate::KeySource for CertSource {
     fn host_certs(&self, _mkb: Option<u32>) -> Vec<aacs::types::HostCert> {
         self.0.clone()
     }
-}
-
-#[test]
-fn collect_host_certs_empty_when_no_credentials_no_sources() {
-    let opts = ScanOptions::default();
-    assert!(
-        crate::aacs::host_certs::collect_host_certs_with_halt(&opts, None, None)
-            .unwrap()
-            .is_empty()
-    );
 }
 
 /// A transport that counts every SCSI command issued (via a shared counter
@@ -1077,55 +1065,6 @@ fn firmware_claimed_no_vid_skips_cert_handshake_and_issues_no_scsi() {
         matches!(r, Ok(CertRoute::FirmwareUnlocked)),
         "a firmware unlocker with no VID is a claim, not an error — a key source may still supply the key"
     );
-}
-
-#[test]
-fn collect_host_certs_from_credentials_only() {
-    let opts = ScanOptions {
-        credentials: Some(crate::DriveCredentials {
-            host_certs: vec![fake_cert(1)],
-        }),
-        ..Default::default()
-    };
-    let certs = crate::aacs::host_certs::collect_host_certs_with_halt(&opts, None, None).unwrap();
-    assert_eq!(certs.len(), 1);
-    assert_eq!(certs[0].private_key, [1u8; 20]);
-}
-
-#[test]
-fn collect_host_certs_from_key_source_only() {
-    let opts = ScanOptions {
-        key_sources: vec![Box::new(CertSource(vec![fake_cert(2)]))],
-        ..Default::default()
-    };
-    let certs = crate::aacs::host_certs::collect_host_certs_with_halt(&opts, None, None).unwrap();
-    assert_eq!(certs.len(), 1);
-    assert_eq!(certs[0].private_key, [2u8; 20]);
-}
-
-/// The two routes union: a cert in credentials AND one in a key source both
-/// reach the handshake.
-#[test]
-fn collect_host_certs_unions_credentials_and_sources() {
-    let opts = ScanOptions {
-        credentials: Some(crate::DriveCredentials {
-            host_certs: vec![fake_cert(1)],
-        }),
-        key_sources: vec![
-            Box::new(CertSource(vec![fake_cert(2)])),
-            Box::new(CertSource(vec![])), // a source with no cert (e.g. online stub)
-            Box::new(CertSource(vec![fake_cert(3)])),
-        ],
-        ..Default::default()
-    };
-    let mut tags: Vec<u8> =
-        crate::aacs::host_certs::collect_host_certs_with_halt(&opts, None, None)
-            .unwrap()
-            .iter()
-            .map(|c| c.private_key[0])
-            .collect();
-    tags.sort_unstable();
-    assert_eq!(tags, vec![1, 2, 3]);
 }
 
 // One error per reason of the cert route.
@@ -1406,42 +1345,6 @@ fn a_source_reporting_a_stop_ends_the_cert_route_as_stopped() {
     };
     let r = Disc::do_handshake_cert(&mut drive, &opts, &[]);
     assert!(matches!(r, Err(CertRouteFailure::Stopped)));
-}
-
-/// A key source that fails to give its certificates costs only its own: those from the
-/// credentials and the other sources still reach the handshake.
-#[test]
-fn a_source_that_cannot_give_host_certs_costs_only_its_own() {
-    struct Unreadable;
-    impl crate::KeySource for Unreadable {
-        fn get_unit_keys(
-            &self,
-            _ctx: &dyn crate::keysource::ResolveCtx,
-        ) -> Result<Vec<crate::aacs::types::UnitKey>> {
-            Ok(Vec::new())
-        }
-        fn host_certs_with_halt(
-            &self,
-            _mkb: Option<u32>,
-            _halt: Option<&crate::halt::Halt>,
-        ) -> Result<Vec<aacs::types::HostCert>> {
-            Err(Error::KeyServiceUnavailable)
-        }
-    }
-    let opts = ScanOptions {
-        credentials: Some(crate::DriveCredentials {
-            host_certs: vec![fake_cert(1)],
-        }),
-        key_sources: vec![
-            Box::new(Unreadable),
-            Box::new(CertSource(vec![fake_cert(2)])),
-        ],
-        ..Default::default()
-    };
-    let certs = crate::aacs::host_certs::collect_host_certs_with_halt(&opts, None, None)
-        .expect("one bad source is no error");
-    let tags: Vec<u8> = certs.iter().map(|c| c.private_key[0]).collect();
-    assert_eq!(tags, [1, 2]);
 }
 
 // The disc's own flag is logged while its files are read, before any unlock or login counts.

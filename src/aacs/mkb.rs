@@ -2,9 +2,8 @@
 //!
 //! The MKB record format (framing walker, the `MkbRecord` view, record-body
 //! finders), the MKBType / AACS-generation classification, and MKB-file
-//! utilities (content length, trimming, version). Consolidated here so the one
-//! place that understands MKB bytes is `mkb`. Some duplicate record finders
-//! still live side by side pending a follow-up that collapses them.
+//! utilities (content length, trimming, version). The one
+//! place that understands MKB bytes.
 
 // ── MKB record types ([C] Chapter 3) ──────────────────────────────────────
 // The ONE canonical set; every record-type comparison in `aacs` references these
@@ -222,26 +221,8 @@ pub(crate) fn mkb_find_mk_dv(mkb: &[u8]) -> Option<[u8; 16]> {
     }
 }
 
-/// Find Subset-Difference records (type 0x04) in MKB. `[C]` §3.2.5.1.5.
-pub(crate) fn mkb_find_subdiff_records(mkb: &[u8]) -> Option<Vec<u8>> {
-    find_record_body(mkb, REC_SUBSET_DIFFERENCE)
-}
-
-// Find the Media Key Data Record (cvalues table) in an MKB. `[C]` §3.2.4 / §3.2.5.1.7. 0x05 is
-// the pre-recorded / Category C table (libaacs `mkb_cvalues`); a Class II MKB carries 0x0c
-// instead (see `check_mkb_class`). 0x07 is the Subset-Difference Index.
-pub(crate) fn mkb_find_cvalues(mkb: &[u8]) -> Option<Vec<u8>> {
-    find_record_body(mkb, REC_MEDIA_KEY_DATA)
-}
-
-/// Walk an MKB and return the payload (header stripped) of the first
-/// record matching `rec_type`. Returns `None` if no such record exists or
-/// the record is empty.
-pub(crate) fn find_record_body(mkb: &[u8], rec_type_wanted: u8) -> Option<Vec<u8>> {
-    find_record_slice(mkb, rec_type_wanted).map(<[u8]>::to_vec)
-}
-
-// Borrowing form of [`find_record_body`]: the body in place, no copy.
+// The body (header stripped) of the first record of `rec_type_wanted`; `None` when it is absent or
+// empty.
 pub(crate) fn find_record_slice(mkb: &[u8], rec_type_wanted: u8) -> Option<&[u8]> {
     mkb_records(mkb)
         .find(|&(_, rt, len)| rt == rec_type_wanted && len > 4)
@@ -417,12 +398,6 @@ pub fn mkb_type_raw(mkb: &[u8]) -> Option<u32> {
 /// Decode an MKB's Type field. `None` if no Type-and-Version record is present.
 pub fn mkb_type(mkb: &[u8]) -> Option<MkbType> {
     mkb_type_raw(mkb).map(MkbType::from_raw)
-}
-
-/// `Some(true)` if this MKB is a UHD (AACS 2.x Category C) block, `Some(false)`
-/// for Blu-ray (AACS 1.x), `None` if the Type record is absent.
-pub fn mkb_is_uhd(mkb: &[u8]) -> Option<bool> {
-    mkb_type(mkb).map(MkbType::is_uhd)
 }
 
 #[cfg(test)]

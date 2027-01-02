@@ -656,7 +656,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
                 crate::css::descramble_checked(&mut buf[..n], title_key)?
             }
             keys => {
-                decrypt_sectors(&mut buf[..n], keys, 0)?;
+                decrypt_sectors(&mut buf[..n], keys)?;
                 0
             }
         };

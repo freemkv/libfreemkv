@@ -301,15 +301,6 @@ pub fn ts_sync_count(unit: &[u8]) -> usize {
     count
 }
 
-/// The most sync bytes [`ts_sync_count`] can find in `unit`: one per BD-TS packet, a trailing
-/// partial one included when its sync byte is there.
-pub fn ts_packet_total(unit: &[u8]) -> usize {
-    // Offsets 4, 196, ... below the length.
-    unit.len()
-        .saturating_sub(4)
-        .div_ceil(BD_SOURCE_PACKET_BYTES)
-}
-
 // The Program-Stream arm of [`is_clean`] (HD-DVD `.evo`): no pack still flagged scrambled and
 // none failing its payload check past the clear head (`hddvd::payload_check`). The pack start
 // code proves nothing: an encrypted pack keeps it in its clear 128-byte head (`[HD]` §4.3.2).

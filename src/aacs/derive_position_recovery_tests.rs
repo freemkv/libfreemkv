@@ -1,6 +1,14 @@
 use super::*;
 use crate::aacs::crypto::aes_ecb_encrypt;
 
+fn mkb_find_subdiff_records(mkb: &[u8]) -> Option<Vec<u8>> {
+    find_record_slice(mkb, REC_SUBSET_DIFFERENCE).map(<[u8]>::to_vec)
+}
+
+fn mkb_find_cvalues(mkb: &[u8]) -> Option<Vec<u8>> {
+    find_record_slice(mkb, REC_MEDIA_KEY_DATA).map(<[u8]>::to_vec)
+}
+
 /// An MKB record: 1-byte type + BE24 total length (header included) + body.
 fn rec(t: u8, body: &[u8]) -> Vec<u8> {
     let total = 4 + body.len();
@@ -929,35 +937,6 @@ fn probe_aes_dec_reproduces_the_verify_relation_for_the_planted_key() {
         probe::aes_dec(&p.mk, &aes_ecb_encrypt(&p.mk, &block)),
         block,
         "aes_dec must be the exact inverse of AES-128-ECB encrypt"
-    );
-}
-
-/// `probe::mkb_cvalues` is the Media-Key-Data table the whole PK×cvalue
-/// scan iterates. An empty or one-byte table makes every scan find nothing,
-/// so a harness would report a good key as non-working.
-#[test]
-fn probe_mkb_cvalues_returns_the_records_actual_bytes() {
-    let p = plant_mkb();
-    let cvalues = probe::mkb_cvalues(&p.mkb).expect("the 0x05 record is present");
-    assert_eq!(
-        cvalues.len(),
-        16,
-        "one 16-byte cvalue was planted; the table must be that long"
-    );
-    assert_eq!(
-        &cvalues[..],
-        &p.cv[..],
-        "cvalue bytes must be the planted ones"
-    );
-
-    // The table is what the terminal-PK scan consumes; prove it drives the
-    // real scan to the planted Media Key.
-    let uvs = probe::mkb_subdiff(&p.mkb).expect("subdiff record present");
-    let pk = aesg3(&p.dkey, 1);
-    assert_eq!(
-        try_pk_against_tables(&[pk], &uvs, &cvalues, &p.mk_dv),
-        Some(p.mk),
-        "the probe's cvalue table must be the one the PK scan can use"
     );
 }
 
