@@ -1,19 +1,22 @@
-use crate::sector::SectorSource;
+//! Discs made in memory, for tests: a [`DirSpec`] tree laid out on a [`MemDisc`].
+
+use crate::{Fault, SectorRead};
 use std::collections::HashMap;
 
 /// PART_START == META_START: file LBAs (partition-relative) and ICB/dir LBAs
 /// (metadata-relative) share one address space (abs = PART_START + lba), so
 /// `read_filesystem` takes the single-partition path.
-pub(crate) const PART_START: u32 = 2000;
+pub const PART_START: u32 = 2000;
 
-/// In-memory `SectorSource` (absolute-LBA → 2048-byte sector map); unmapped
+/// In-memory [`SectorRead`] (absolute-LBA → 2048-byte sector map); unmapped
 /// sectors read as zeroes.
-pub(crate) struct MemDisc {
+#[derive(Default)]
+pub struct MemDisc {
     sectors: HashMap<u32, [u8; 2048]>,
 }
 
 impl MemDisc {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             sectors: HashMap::new(),
         }
@@ -23,7 +26,7 @@ impl MemDisc {
     }
     /// A copy holding only the sectors inside `ranges` (`(lba, sectors)`): what an image
     /// staged with that scope holds, everything else reading as zeroes.
-    pub(crate) fn scoped(&self, ranges: &[(u32, u32)]) -> Self {
+    pub fn scoped(&self, ranges: &[(u32, u32)]) -> Self {
         let inside = |lba: u32| ranges.iter().any(|&(s, n)| lba >= s && lba - s < n);
         Self {
             sectors: self
@@ -35,7 +38,7 @@ impl MemDisc {
         }
     }
     /// Write arbitrary-length bytes at `lba`, split across 2048-byte sectors.
-    pub(crate) fn put_bytes(&mut self, lba: u32, bytes: &[u8]) {
+    pub fn put_bytes(&mut self, lba: u32, bytes: &[u8]) {
         for (i, chunk) in bytes.chunks(2048).enumerate() {
             let mut s = [0u8; 2048];
             s[..chunk.len()].copy_from_slice(chunk);
@@ -44,59 +47,55 @@ impl MemDisc {
     }
 }
 
-impl SectorSource for MemDisc {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> crate::error::Result<usize> {
-        let need = count as usize * 2048;
-        for i in 0..count as u32 {
-            let off = i as usize * 2048;
-            let s = self.sectors.get(&(lba + i)).copied().unwrap_or([0u8; 2048]);
-            buf[off..off + 2048].copy_from_slice(&s);
+impl SectorRead for MemDisc {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], _retry: bool) -> std::io::Result<usize> {
+        let (sectors, _) = buf.as_chunks_mut::<2048>();
+        for (i, s) in sectors.iter_mut().enumerate() {
+            *s = self
+                .sectors
+                .get(&(lba + i as u32))
+                .copied()
+                .unwrap_or([0u8; 2048]);
         }
-        Ok(need)
+        Ok(sectors.len() * 2048)
+    }
+
+    /// Not known.
+    fn capacity_sectors(&self) -> u32 {
+        0
     }
 }
 
 /// One file's placement: ICB metadata LBA, data-extent LBA, byte length,
 /// Long-AD (16-byte, real BD-ROM layout) vs Short-AD, optional contents.
-pub(crate) struct FileSpec {
-    pub(crate) name: String,
-    pub(crate) icb_lba: u32,
-    pub(crate) data_lba: u32,
-    pub(crate) size: u64,
-    pub(crate) long_ad: bool,
-    pub(crate) contents: Vec<u8>,
+pub struct FileSpec {
+    pub name: String,
+    pub icb_lba: u32,
+    pub data_lba: u32,
+    pub size: u64,
+    pub long_ad: bool,
+    pub contents: Vec<u8>,
     /// When non-empty, the file's ICB carries exactly these `(partition-relative
     /// LBA, byte length)` allocation descriptors (in order) instead of the single
     /// `data_lba`/`size` one. A zero length terminates the list, as on a real disc.
-    pub(crate) ads: Vec<(u32, u32)>,
+    pub ads: Vec<(u32, u32)>,
 }
 
 /// A directory node: ICB LBA, FID-list LBA, child files and subdirectories.
-pub(crate) struct DirSpec {
-    pub(crate) name: String,
-    pub(crate) icb_lba: u32,
-    pub(crate) dir_data_lba: u32,
-    pub(crate) files: Vec<FileSpec>,
-    pub(crate) subdirs: Vec<DirSpec>,
+pub struct DirSpec {
+    pub name: String,
+    pub icb_lba: u32,
+    pub dir_data_lba: u32,
+    pub files: Vec<FileSpec>,
+    pub subdirs: Vec<DirSpec>,
 }
 
 /// Directory `name`, its FID list in the block after its ICB.
-pub(crate) fn dir(
-    name: &str,
-    icb_lba: u32,
-    files: Vec<FileSpec>,
-    subdirs: Vec<DirSpec>,
-) -> DirSpec {
+pub fn dir(name: &str, icb_lba: u32, files: Vec<FileSpec>, subdirs: Vec<DirSpec>) -> DirSpec {
     dir_at(name, icb_lba, icb_lba + 1, files, subdirs)
 }
 
-pub(crate) fn dir_at(
+pub fn dir_at(
     name: &str,
     icb_lba: u32,
     dir_data_lba: u32,
@@ -113,7 +112,7 @@ pub(crate) fn dir_at(
 }
 
 /// Build an Extended File Entry ICB (tag 266) with one allocation descriptor.
-pub(crate) fn build_file_icb(size: u64, data_lba: u32, long_ad: bool) -> [u8; 2048] {
+pub fn build_file_icb(size: u64, data_lba: u32, long_ad: bool) -> [u8; 2048] {
     let mut s = [0u8; 2048];
     s[0..2].copy_from_slice(&266u16.to_le_bytes()); // Extended File Entry
     if long_ad {
@@ -132,7 +131,7 @@ pub(crate) fn build_file_icb(size: u64, data_lba: u32, long_ad: bool) -> [u8; 20
 }
 
 /// Extended File Entry ICB carrying every `(lba, byte_len)` in `ads` as a recorded AD.
-pub(crate) fn build_file_icb_ads(ads: &[(u32, u32)], long_ad: bool) -> [u8; 2048] {
+pub fn build_file_icb_ads(ads: &[(u32, u32)], long_ad: bool) -> [u8; 2048] {
     let mut s = [0u8; 2048];
     s[0..2].copy_from_slice(&266u16.to_le_bytes());
     if long_ad {
@@ -187,7 +186,7 @@ fn push_fid(buf: &mut Vec<u8>, name: &str, icb_lba: u32, is_dir: bool, is_parent
 }
 
 /// Recursively lay a [`DirSpec`] into the [`MemDisc`].
-pub(crate) fn lay_dir(disc: &mut MemDisc, dir: &DirSpec) {
+pub fn lay_dir(disc: &mut MemDisc, dir: &DirSpec) {
     let mut fids = Vec::new();
     push_fid(&mut fids, "", dir.icb_lba, true, true);
     for f in &dir.files {
@@ -219,7 +218,7 @@ pub(crate) fn lay_dir(disc: &mut MemDisc, dir: &DirSpec) {
 
 /// Build the static UDF anchor/VDS/FSD so `read_filesystem` reaches
 /// `root_icb_lba` (single partition map → metadata_start == PART_START).
-pub(crate) fn build_udf_skeleton(disc: &mut MemDisc, root_icb_lba: u32) {
+pub fn build_udf_skeleton(disc: &mut MemDisc, root_icb_lba: u32) {
     let mut avdp = [0u8; 2048];
     avdp[0..2].copy_from_slice(&2u16.to_le_bytes());
     disc.put(256, avdp);
@@ -245,7 +244,7 @@ pub(crate) fn build_udf_skeleton(disc: &mut MemDisc, root_icb_lba: u32) {
 }
 
 /// A disc holding only the tree under `root`.
-pub(crate) fn volume(root: &DirSpec) -> MemDisc {
+pub fn volume(root: &DirSpec) -> MemDisc {
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, root.icb_lba);
     lay_dir(&mut disc, root);
@@ -253,13 +252,13 @@ pub(crate) fn volume(root: &DirSpec) -> MemDisc {
 }
 
 /// [`volume`], and the filesystem read back from it.
-pub(crate) fn mount(root: &DirSpec) -> (MemDisc, super::UdfFs) {
+pub fn mount(root: &DirSpec) -> (MemDisc, crate::UdfFs) {
     let mut disc = volume(root);
-    let fs = super::read_filesystem(&mut disc).expect("fs");
+    let fs = crate::read_filesystem(&mut disc).expect("fs");
     (disc, fs)
 }
 
-pub(crate) fn file(name: &str, icb_lba: u32, data_lba: u32, size: u64, long_ad: bool) -> FileSpec {
+pub fn file(name: &str, icb_lba: u32, data_lba: u32, size: u64, long_ad: bool) -> FileSpec {
     FileSpec {
         name: name.to_string(),
         icb_lba,
@@ -271,7 +270,7 @@ pub(crate) fn file(name: &str, icb_lba: u32, data_lba: u32, size: u64, long_ad: 
     }
 }
 
-pub(crate) fn file_with(
+pub fn file_with(
     name: &str,
     icb_lba: u32,
     data_lba: u32,
@@ -290,7 +289,7 @@ pub(crate) fn file_with(
 }
 
 /// A file whose ICB lists exactly `ads` as `(partition-relative LBA, byte length)`.
-pub(crate) fn file_ads(name: &str, icb_lba: u32, ads: &[(u32, u32)], long_ad: bool) -> FileSpec {
+pub fn file_ads(name: &str, icb_lba: u32, ads: &[(u32, u32)], long_ad: bool) -> FileSpec {
     FileSpec {
         name: name.to_string(),
         icb_lba,
@@ -302,43 +301,168 @@ pub(crate) fn file_ads(name: &str, icb_lba: u32, ads: &[(u32, u32)], long_ad: bo
     }
 }
 
-/// How a [`FaultyDisc`] goes on after a read of its bad sectors failed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AfterFault {
-    /// Every read of those sectors fails, every other one works: a sector that hangs the drive.
-    SameSectors,
-    /// Nothing fails any more: one command timed out.
-    Clears,
-    /// Every read fails: the bus is dead.
-    Dead,
-    /// As `SameSectors`, but the first read after it gets the report of a reset.
-    Reset,
+/// Serves a generated File Entry for every LBA (`ads` short ADs at LBAs derived from the
+/// ICB's own LBA, so distinct ICBs never overlap); `over` replaces chosen sectors.
+pub struct GenReader {
+    pub ads: usize,
+    pub reads: HashMap<u32, usize>,
+    pub over: HashMap<u32, [u8; 2048]>,
+    pub halt_from: Option<u32>,
 }
 
-/// `inner`, except that a read covering a sector in `at` fails with `fault`.
-pub(crate) struct FaultyDisc<S> {
+impl GenReader {
+    pub fn new(ads: usize) -> Self {
+        Self {
+            ads,
+            reads: HashMap::new(),
+            over: HashMap::new(),
+            halt_from: None,
+        }
+    }
+}
+
+pub fn efe(l_ad: usize) -> [u8; 2048] {
+    let mut s = [0u8; 2048];
+    s[0..2].copy_from_slice(&266u16.to_le_bytes());
+    s[212..216].copy_from_slice(&(l_ad as u32).to_le_bytes());
+    s
+}
+
+pub fn put_ad(s: &mut [u8; 2048], i: usize, len: u32, lba: u32) {
+    let o = 216 + i * 8;
+    s[o..o + 4].copy_from_slice(&len.to_le_bytes());
+    s[o + 4..o + 8].copy_from_slice(&lba.to_le_bytes());
+}
+
+impl SectorRead for GenReader {
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+    fn fault(&self, _: &std::io::Error) -> Fault {
+        Fault::Ended
+    }
+
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        buf: &mut [u8],
+        _recovery: bool,
+    ) -> std::io::Result<usize> {
+        let count = (buf.len() / 2048) as u32;
+        if self.halt_from.is_some_and(|h| lba >= h) {
+            return Err(std::io::Error::other("stopped"));
+        }
+        for i in 0..count {
+            *self.reads.entry(lba + i).or_default() += 1;
+            let s = match self.over.get(&(lba + i)) {
+                Some(s) => *s,
+                None => {
+                    let mut s = efe(self.ads * 8);
+                    for k in 0..self.ads {
+                        put_ad(&mut s, k, 2048, (lba + i) * 1000 + k as u32 * 2);
+                    }
+                    s
+                }
+            };
+            let off = i as usize * 2048;
+            buf[off..off + 2048].copy_from_slice(&s);
+        }
+        Ok(count as usize * 2048)
+    }
+}
+
+/// A file of one sector, as a mount lists it.
+pub fn listed_file(name: &str, meta_lba: u32) -> crate::DirEntry {
+    crate::DirEntry {
+        name: name.to_string(),
+        is_dir: false,
+        meta_lba,
+        size: 2048,
+        entries: Vec::new(),
+    }
+}
+
+/// A mounted file system of these `entries`, in partition 0.
+pub fn fs_of(
+    meta_start: u32,
+    metadata_sectors: u32,
+    entries: Vec<crate::DirEntry>,
+) -> crate::UdfFs {
+    crate::UdfFs {
+        root: crate::DirEntry {
+            name: String::new(),
+            is_dir: true,
+            meta_lba: 0,
+            size: 0,
+            entries,
+        },
+        volume_id: String::new(),
+        partition_start: 0,
+        meta: crate::MetaMap::contiguous(meta_start),
+        metadata_sectors,
+        meta_file_lba: None,
+        meta_mirror: None,
+        mount_ranges: Vec::new(),
+        incomplete: Vec::new(),
+    }
+}
+
+/// A chain of 255 Allocation Extent Descriptors from block 2000.
+pub fn lay_aed_chain(r: &mut GenReader) {
+    for lba in 2000..2255u32 {
+        let mut s = [0u8; 2048];
+        s[0..2].copy_from_slice(&258u16.to_le_bytes());
+        if lba < 2254 {
+            s[20..24].copy_from_slice(&8u32.to_le_bytes());
+            s[24..28].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
+            s[28..32].copy_from_slice(&(lba + 1).to_le_bytes());
+        }
+        r.over.insert(lba, s);
+    }
+}
+
+/// One with `files` in `/BDMV/STREAM`.
+pub fn stream_fs(files: Vec<crate::DirEntry>) -> crate::UdfFs {
+    let dir = |name: &str, meta_lba, entries| crate::DirEntry {
+        name: name.into(),
+        is_dir: true,
+        meta_lba,
+        size: 0,
+        entries,
+    };
+    let stream = dir("STREAM", 51, files);
+    fs_of(0, 1, vec![dir("BDMV", 50, vec![stream])])
+}
+
+/// How a [`FaultyDisc`] goes on after a read of its bad sectors failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AfterFault {
+    /// Every read of those sectors fails, every other one works.
+    SameSectors,
+    /// Nothing fails any more.
+    Clears,
+    /// Every read fails.
+    Dead,
+}
+
+/// `inner`, except that a read covering a sector in `at` fails, which means `fault`.
+pub struct FaultyDisc<S> {
     after: AfterFault,
-    /// `reads` before the first failed one, that one included.
-    pub(crate) failed_at: Option<usize>,
-    pub(crate) inner: S,
-    pub(crate) at: Vec<u32>,
-    pub(crate) fault: fn() -> crate::error::Error,
-    /// The size it states; 0 is a live drive.
-    pub(crate) sectors: u32,
+    failed: bool,
+    pub inner: S,
+    pub at: Vec<u32>,
+    pub fault: Fault,
+    /// The size it states.
+    pub sectors: u32,
     /// The first sector of every read.
-    pub(crate) reads: Vec<u32>,
+    pub reads: Vec<u32>,
 }
 
 impl<S> FaultyDisc<S> {
-    pub(crate) fn new(
-        inner: S,
-        at: &[u32],
-        fault: fn() -> crate::error::Error,
-        sectors: u32,
-    ) -> Self {
+    pub fn new(inner: S, at: &[u32], fault: Fault, sectors: u32) -> Self {
         FaultyDisc {
             after: AfterFault::SameSectors,
-            failed_at: None,
+            failed: false,
             inner,
             at: at.to_vec(),
             fault,
@@ -347,82 +471,47 @@ impl<S> FaultyDisc<S> {
         }
     }
 
-    pub(crate) fn after(mut self, after: AfterFault) -> Self {
+    pub fn after(mut self, after: AfterFault) -> Self {
         self.after = after;
         self
     }
 }
 
-impl<S: SectorSource> SectorSource for FaultyDisc<S> {
+impl<S: SectorRead> SectorRead for FaultyDisc<S> {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> std::io::Result<usize> {
+        self.reads.push(lba);
+        let covered = lba..lba.saturating_add((buf.len() / 2048) as u32);
+        let hit = self.at.iter().any(|at| covered.contains(at));
+        let fails = match self.after {
+            AfterFault::SameSectors => hit,
+            AfterFault::Clears => hit && !self.failed,
+            AfterFault::Dead => hit || self.failed,
+        };
+        if fails {
+            self.failed = true;
+            return Err(std::io::Error::other(Meant(self.fault)));
+        }
+        self.inner.read_sectors(lba, buf, retry)
+    }
+
     fn capacity_sectors(&self) -> u32 {
         self.sectors
     }
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> crate::error::Result<usize> {
-        self.reads.push(lba);
-        let covered = lba..lba.saturating_add(u32::from(count));
-        let hit = self.at.iter().any(|at| covered.contains(at));
-        let fails = match self.after {
-            AfterFault::SameSectors | AfterFault::Reset => hit,
-            AfterFault::Clears => hit && self.failed_at.is_none(),
-            AfterFault::Dead => hit || self.failed_at.is_some(),
-        };
-        if fails {
-            self.failed_at.get_or_insert(self.reads.len());
-            return Err((self.fault)());
-        }
-        if self.after == AfterFault::Reset && self.failed_at == Some(self.reads.len() - 1) {
-            return Err(crate::error::Error::DiscRead {
-                sector: u64::from(lba),
-                status: Some(0x02),
-                sense: Some(crate::scsi::ScsiSense {
-                    sense_key: 6,
-                    asc: 0x29,
-                    ascq: 0,
-                }),
-            });
-        }
-        self.inner.read_sectors(lba, count, buf, recovery)
+
+    // The error says what it means, so a disc inside another one is heard too.
+    fn fault(&self, error: &std::io::Error) -> Fault {
+        let meant = error.get_ref().and_then(|e| e.downcast_ref::<Meant>());
+        meant.map_or(Fault::Sector, |m| m.0)
     }
 }
 
-/// A command that timed out, as every backend reports it.
-pub(crate) fn timed_out() -> crate::error::Error {
-    crate::error::Error::ScsiError {
-        opcode: 0x28,
-        status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-        sense: None,
+#[derive(Debug)]
+struct Meant(Fault);
+
+impl std::fmt::Display for Meant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
     }
 }
 
-/// A failed ioctl on a drive, or a failed read of an image file.
-pub(crate) fn failed_read_call() -> crate::error::Error {
-    crate::error::Error::IoError {
-        source: std::io::Error::from(std::io::ErrorKind::Other),
-    }
-}
-
-/// An unplugged drive.
-pub(crate) fn unplugged() -> crate::error::Error {
-    crate::error::Error::DeviceNotFound {
-        path: String::new(),
-    }
-}
-
-/// A sector the drive could not read.
-pub(crate) fn bad_sector() -> crate::error::Error {
-    crate::error::Error::DiscRead {
-        sector: 0,
-        status: Some(0x02),
-        sense: None,
-    }
-}
-
-/// The ways a drive's bus fails.
-pub(crate) const BUS_FAULTS: [fn() -> crate::error::Error; 3] =
-    [timed_out, failed_read_call, unplugged];
+impl std::error::Error for Meant {}

@@ -73,7 +73,9 @@ impl Disc {
         if udf_fs.find_dir("/BDMV").is_some() {
             // Only the Type-and-Version record (first record) is needed.
             let mkb_paths = crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::Mkb);
-            match crate::aacs::read_first(&mkb_paths, |p| udf_fs.read_file_prefix(reader, p, 64)) {
+            match crate::aacs::read_first(&mkb_paths, |p| {
+                Ok(udf_fs.read_file_prefix(reader, p, 64)?)
+            }) {
                 Ok(mkb) => match mkb_type(&mkb).map(|t| t.generation()) {
                     Some(AacsVersion::V21) => return Ok(DiscFormat::Fmts),
                     Some(AacsVersion::V20) => return Ok(DiscFormat::Uhd),

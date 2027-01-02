@@ -1,12 +1,12 @@
 //! What each way a read fails costs a mount. A wrong row changes how long a damaged disc takes,
 //! or ends the scan of a good one.
 
-use super::fixture::{
-    FaultyDisc, MemDisc, PART_START, dir, failed_read_call, file, timed_out, unplugged, volume,
-};
-use super::read_filesystem_sized;
 use crate::error::Error;
 use crate::scsi::{SCSI_STATUS_TRANSPORT_FAILURE, ScsiSense};
+use crate::udf::fixture::{
+    FaultyDisc, MemDisc, PART_START, dir, failed_read_call, file, timed_out, unplugged, volume,
+};
+use crate::udf::read_filesystem_sized;
 
 #[derive(Debug, PartialEq)]
 enum Cost {

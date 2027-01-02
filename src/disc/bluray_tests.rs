@@ -648,7 +648,7 @@ fn parse_playlist_unrecorded_extent_yields_no_title() {
     assert!(
         matches!(
             udf.file_extents(&mut disc, "/BDMV/STREAM/00001.m2ts"),
-            Err(Error::UdfUnrecordedExtent { .. })
+            Err(::udf::Error::Unrecorded { .. })
         ),
         "a read plan over an unrecorded extent must be refused"
     );
@@ -708,9 +708,9 @@ fn parse_playlist_unreadable_clip_icb_yields_no_title() {
     assert!(
         matches!(
             udf.file_extents(&mut disc, "/BDMV/STREAM/00001.m2ts"),
-            Err(Error::DiscRead { .. })
+            Err(::udf::Error::Damaged { .. })
         ),
-        "fixture must fail with DiscRead, not UdfUnrecordedExtent"
+        "fixture must fail as damaged, not as unrecorded"
     );
     let mpls = build_mpls(
         &[PiSpec {
@@ -758,9 +758,9 @@ fn parse_playlist_logs_a_non_absence_ssif_failure_the_m2ts_fallback_hid() {
     assert!(
         matches!(
             udf.file_extents(&mut disc, "/BDMV/STREAM/SSIF/00001.ssif"),
-            Err(Error::DiscRead { .. })
+            Err(::udf::Error::Damaged { .. })
         ),
-        "fixture must fail the SSIF with DiscRead, not UdfNotFound"
+        "fixture must fail the SSIF as damaged, not as absent"
     );
     assert!(
         udf.file_extents(&mut disc, "/BDMV/STREAM/00001.m2ts")

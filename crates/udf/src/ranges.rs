@@ -3,12 +3,11 @@
 use super::directory::charge_dir_sectors;
 use super::extents::AbsExtent;
 use super::{
-    DirEntry, MAX_CACHED_FILE_BYTES, MAX_DIR_BYTES, MAX_STRUCT_SECTORS, MAX_WALK_RANGES, UdfFs,
-    WHOLE_FILE,
+    DirEntry, MAX_CACHED_FILE_BYTES, MAX_STRUCT_SECTORS, MAX_WALK_RANGES, UdfFs, WHOLE_FILE,
 };
-use crate::consts::SECTOR_BYTES_U64;
 use crate::error::{Error, Result};
-use crate::sector::SectorSource;
+use crate::image::MAX_DIR_BYTES;
+use crate::{SECTOR_BYTES_U64, SectorRead};
 use std::collections::HashSet;
 
 // What a walk for the prefetch plan has collected so far.
@@ -25,17 +24,17 @@ impl UdfFs {
     /// the UDF structures, the metadata partition, and every file up to 50 MB with its File Entry.
     /// Files in a `STREAM` folder (any case) are left out; of a larger file only the File Entry
     /// is listed. Without a metadata partition, the list and File Entry of every folder and the
-    /// File Entry of every file are added, `STREAM` included. `Err` for a Stop, a drive that no
-    /// longer answers, or a list too long for a real disc.
-    pub fn metadata_sector_ranges(&self, reader: &mut dyn SectorSource) -> Result<Vec<(u32, u32)>> {
-        // A drive that is gone is not a list with fewer ranges.
-        let mut reads = crate::disc::ScanReads::new(reader);
-        let ranges = self.all_metadata_ranges(&mut reads);
-        reads.verdict(ranges)
+    /// File Entry of every file are added, `STREAM` included. `Err` once reading is over
+    /// ([`Fault::Ended`](crate::Fault::Ended)), or for a list too long for a real disc.
+    pub fn metadata_sector_ranges<R: SectorRead + ?Sized>(
+        &self,
+        mut reader: &mut R,
+    ) -> Result<Vec<(u32, u32)>> {
+        self.all_metadata_ranges(&mut reader)
     }
 
-    fn all_metadata_ranges(&self, reader: &mut dyn SectorSource) -> Result<Vec<(u32, u32)>> {
-        let mut ranges = self.metadata_sector_ranges_for(reader, &|_| Some(WHOLE_FILE))?;
+    fn all_metadata_ranges(&self, reader: &mut dyn SectorRead) -> Result<Vec<(u32, u32)>> {
+        let mut ranges = self.wanted_ranges(reader, &|_| Some(WHOLE_FILE))?;
         // The structures the mount read may lie anywhere.
         ranges.extend(self.structures());
         if self.metadata_sectors == 0 {
@@ -54,7 +53,7 @@ impl UdfFs {
     // Without a metadata partition the structures, folders and File Entries lie anywhere.
     fn push_tree_ranges(
         &self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         ranges: &mut Vec<(u32, u32)>,
     ) -> Result<()> {
         let mut stack = vec![&self.root];
@@ -73,12 +72,12 @@ impl UdfFs {
             match self.data_extents_abs(reader, e, &mut aeds) {
                 Ok(exts) => ranges.extend(folder_ranges(e.meta_lba, &exts)),
                 // Embedded data lives in the File Entry pushed above.
-                Err(Error::UdfEmbeddedData) => {}
-                Err(e) if crate::keys::evidence::fatal_read_of(reader, &e) => return Err(e),
+                Err(Error::EmbeddedData) => {}
+                Err(e) if e.ends(reader) => return Err(e),
                 Err(err) => tracing::warn!(
-                    target: "freemkv::udf",
+                    target: "udf",
                     icb_lba = e.meta_lba,
-                    error_code = err.code(),
+                    error = %err,
                     "folder's extent list cannot be read; left out of the ranges"
                 ),
             }
@@ -91,9 +90,18 @@ impl UdfFs {
     /// (e.g. `/BDMV/PLAYLIST/00000.mpls`): `wanted` returns how many bytes of the file to
     /// prefetch ([`WHOLE_FILE`] for all of it), or `None` to leave it out, File Entry
     /// unread. The live scan's prefetch plan.
-    pub(crate) fn metadata_sector_ranges_for(
+    #[doc(hidden)]
+    pub fn metadata_sector_ranges_for<R: SectorRead + ?Sized>(
         &self,
-        reader: &mut dyn SectorSource,
+        mut reader: &mut R,
+        wanted: &dyn Fn(&str) -> Option<u64>,
+    ) -> Result<Vec<(u32, u32)>> {
+        self.wanted_ranges(&mut reader, wanted)
+    }
+
+    fn wanted_ranges(
+        &self,
+        reader: &mut dyn SectorRead,
         wanted: &dyn Fn(&str) -> Option<u64>,
     ) -> Result<Vec<(u32, u32)>> {
         let mut ranges = Vec::new();
@@ -139,10 +147,15 @@ impl UdfFs {
     /// AACS BD Pre-recorded Book 0.953 §3.7: "the BEF shall be set to 0b for the sectors that
     /// do not correspond to Clip AV stream files under \BDMV\STREAM directory." A file outside
     /// it whose File Entry cannot be read fails the walk: a staged image would lack its data.
-    pub(crate) fn non_stream_ranges(
+    #[doc(hidden)]
+    pub fn non_stream_ranges<R: SectorRead + ?Sized>(
         &self,
-        reader: &mut dyn SectorSource,
+        mut reader: &mut R,
     ) -> Result<Vec<(u32, u32)>> {
+        self.ranges_outside_streams(&mut reader)
+    }
+
+    fn ranges_outside_streams(&self, reader: &mut dyn SectorRead) -> Result<Vec<(u32, u32)>> {
         let mut ranges = vec![(0, self.partition_start)];
         ranges.extend(self.structures());
         ranges.push((self.meta.start(), self.metadata_sectors.max(1)));
@@ -170,7 +183,7 @@ impl UdfFs {
             if !e.is_dir && in_stream {
                 // Only its descriptors are staged; an unmappable stream file is no obstacle.
                 if let Err(e) = self.extents_abs_noting(reader, e.meta_lba, &mut aeds)
-                    && crate::keys::evidence::fatal_read_of(reader, &e)
+                    && e.ends(reader)
                 {
                     return Err(e);
                 }
@@ -182,11 +195,11 @@ impl UdfFs {
                 Ok(exts) if e.is_dir => ranges.extend(folder_ranges(e.meta_lba, &exts)),
                 Ok(exts) => ranges.extend(recorded_ranges(&exts)),
                 // Embedded data lives in the File Entry already staged above.
-                Err(Error::UdfEmbeddedData) => {}
+                Err(Error::EmbeddedData) => {}
                 // The mount lists such a folder empty, and so will a mount of the staged image.
-                Err(Error::UdfAdChainTooLong) if e.is_dir && self.cut_short(e).is_some() => {
+                Err(Error::TooManyDescriptors) if e.is_dir && self.cut_short(e).is_some() => {
                     tracing::warn!(
-                        target: "freemkv::udf",
+                        target: "udf",
                         icb_lba = e.meta_lba,
                         "folder's extent list cannot be followed; staged as the mount lists it, empty"
                     )
@@ -206,15 +219,16 @@ impl UdfFs {
         compact_ranges(ranges, self.meta.start())
     }
 
-    // Charges `n` continuation blocks to a walk's cap, MAX_TOTAL_DIR_SECTORS.
-    pub(crate) fn charge_aeds(&self, spent: &mut u32, n: usize) -> Result<()> {
+    /// Charges `n` continuation blocks to a walk's cap, MAX_TOTAL_DIR_SECTORS.
+    #[doc(hidden)]
+    pub fn charge_aeds(&self, spent: &mut u32, n: usize) -> Result<()> {
         charge_dir_sectors(spent, n as u32, &self.meta)
     }
 
     // A directory's FID data is metadata-partition-relative, a file's physical-partition-relative.
     fn data_extents_abs(
         &self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         e: &DirEntry,
         aeds: &mut Vec<u32>,
     ) -> Result<Vec<AbsExtent>> {
@@ -236,7 +250,7 @@ impl UdfFs {
     // `path` is `entry`'s absolute path ("" for the root), restored on return.
     fn collect_file_ranges(
         &self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         entry: &DirEntry,
         path: &mut String,
         wanted: &dyn Fn(&str) -> Option<u64>,
@@ -255,7 +269,7 @@ impl UdfFs {
 
     fn collect_child_ranges(
         &self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         child: &DirEntry,
         path: &mut String,
         wanted: &dyn Fn(&str) -> Option<u64>,
@@ -286,18 +300,20 @@ impl UdfFs {
         let mut aeds = Vec::new();
         let read = self.read_icb_extents_noting(reader, child.meta_lba, &mut aeds);
         // A Stop or a gone source is no damage to one file.
-        if let Err(e @ (Error::Halted | Error::SourceTerminated)) = read {
-            return Err(e);
+        if let Err(e) = read.as_ref()
+            && e.ends(reader)
+        {
+            return read.map(|_| ());
         }
         self.charge_aeds(&mut walk.aed_sectors, aeds.len())?;
         walk.ranges.extend(aeds.iter().map(|&a| (a, 1)));
         match read {
-            Err(Error::UdfEmbeddedData) => {}
+            Err(Error::EmbeddedData) => {}
             Err(e) => tracing::warn!(
-                target: "freemkv::udf",
+                target: "udf",
                 path = ?path,
                 icb_lba = child.meta_lba,
-                code = e.code(),
+                error = %e,
                 "a file's extents cannot be read; its data is left out of the ranges"
             ),
             Ok(extents) => {
@@ -306,7 +322,7 @@ impl UdfFs {
                     0 if !extents.is_empty() => match self.file_size_at(reader, child.meta_lba) {
                         Ok(n) if n.min(limit) > MAX_CACHED_FILE_BYTES => return Ok(()),
                         Ok(n) => n,
-                        Err(e @ (Error::Halted | Error::SourceTerminated)) => return Err(e),
+                        Err(e) if e.ends(reader) => return Err(e),
                         Err(_) => 0,
                     },
                     n => n,
@@ -349,7 +365,7 @@ fn folder_ranges(icb_lba: u32, exts: &[AbsExtent]) -> Vec<(u32, u32)> {
     let ranges: Vec<(u32, u32)> = recorded_ranges(exts).collect();
     let sectors: u64 = ranges.iter().map(|r| u64::from(r.1)).sum();
     if sectors > u64::from(MAX_DIR_BYTES) / SECTOR_BYTES_U64 {
-        tracing::warn!(target: "freemkv::udf", icb_lba, sectors, "folder's list is longer than a mount reads; left out of the ranges");
+        tracing::warn!(target: "udf", icb_lba, sectors, "folder's list is longer than a mount reads; left out of the ranges");
         return Vec::new();
     }
     ranges
@@ -375,10 +391,8 @@ fn sort_and_merge(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 }
 
 /// Merge overlapping or adjacent (start, count) ranges. Caller sorts by start
-/// first; zero-length ranges are kept (unlike `whole_disc::merge_ranges`, which sorts and
-/// drops them). Shared range utility — also used to build the disc's encrypted-content
-/// extent map (see `Disc::encrypted_content_ranges`).
-pub(crate) fn merge_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+/// first; zero-length ranges are kept.
+pub fn merge_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut result: Vec<(u32, u32)> = Vec::new();
     for &(start, count) in ranges {
         let Some(last) = result.last_mut() else {
@@ -391,7 +405,7 @@ pub(crate) fn merge_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
         let last_end = last.0.saturating_add(last.1);
         // Half-open ranges touch exactly when `start == last_end`; accepting
         // `last_end + 1` too merged across a genuine one-sector hole, falsely
-        // reporting coverage `Disc::encrypted_content_ranges` treats as real content.
+        // reporting coverage a caller treats as real content.
         if start <= last_end {
             // Overlapping or adjacent — extend
             let new_end = start.saturating_add(count).max(last_end);

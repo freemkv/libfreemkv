@@ -2614,7 +2614,7 @@ fn structure_image(
     clipinf: Vec<udf::fixture::FileSpec>,
     bdjo: Vec<udf::fixture::FileSpec>,
 ) -> udf::fixture::MemDisc {
-    use udf::fixture::{MemDisc, build_udf_skeleton, lay_dir};
+    use crate::udf::fixture::{MemDisc, build_udf_skeleton, lay_dir};
     let sub = |name: &str, icb: u32, files| dir(name, icb, files, vec![]);
     let root = dir(
         "",
@@ -2652,7 +2652,7 @@ impl SectorSource for CountingSource<'_> {
 // A 64-sector CLPI must not cost 64 single-sector commands.
 #[test]
 fn read_structure_files_batches_file_reads() {
-    use udf::fixture::file_with;
+    use crate::udf::fixture::file_with;
     let mut disc = structure_image(
         vec![],
         vec![],
@@ -2688,7 +2688,7 @@ fn read_structure_files_batches_file_reads() {
 // are essence (possibly scrambled) and must never be requested.
 #[test]
 fn read_structure_files_read_ahead_stays_inside_the_file() {
-    use udf::fixture::{PART_START, file_with};
+    use crate::udf::fixture::{PART_START, file_with};
     struct Fenced<'a> {
         inner: &'a mut udf::fixture::MemDisc,
         touched_fence: usize,
@@ -2729,7 +2729,7 @@ fn read_structure_files_read_ahead_stays_inside_the_file() {
 // The read-ahead forwards the caller's recovery flag, batched or one sector at a time.
 #[test]
 fn file_read_ahead_forwards_recovery_flag() {
-    use udf::fixture::{PART_START, file_with};
+    use crate::udf::fixture::{PART_START, file_with};
     struct Flags<'a> {
         inner: &'a mut udf::fixture::MemDisc,
         seen: Vec<(u16, bool)>,
@@ -2783,7 +2783,7 @@ fn file_read_ahead_forwards_recovery_flag() {
 // An ICB-embedded (AD type 3) structure file is bundled like any other.
 #[test]
 fn read_structure_files_keeps_embedded_data_files() {
-    use udf::fixture::{PART_START, file_with};
+    use crate::udf::fixture::{PART_START, file_with};
     let payload = b"INDX0200-embedded".to_vec();
     let mut disc = structure_image(
         vec![file_with("index.bdmv", 100, 1000, payload.clone(), false)],
@@ -2807,7 +2807,7 @@ fn read_structure_files_keeps_embedded_data_files() {
 // sector: no repeated multi-sector reads over the bad area.
 #[test]
 fn read_structure_files_stops_batching_after_a_failed_batch() {
-    use udf::fixture::{PART_START, file_with};
+    use crate::udf::fixture::{PART_START, file_with};
     struct BadSector<'a> {
         inner: &'a mut udf::fixture::MemDisc,
         failed_batches: usize,
@@ -2855,7 +2855,7 @@ fn read_structure_files_stops_batching_after_a_failed_batch() {
 // Each file's ICB is read from the source once, not once per UDF lookup.
 #[test]
 fn read_structure_files_reads_each_icb_once() {
-    use udf::fixture::{PART_START, file_with};
+    use crate::udf::fixture::{PART_START, file_with};
     struct IcbCount<'a> {
         inner: &'a mut udf::fixture::MemDisc,
         icb_reads: usize,
@@ -2901,7 +2901,7 @@ fn structure_names(disc: &mut udf::fixture::MemDisc) -> Vec<String> {
 // Disc FID names are untrusted; the caller joins them under a profile dir.
 #[test]
 fn read_structure_files_drops_unsafe_names() {
-    use udf::fixture::file_with;
+    use crate::udf::fixture::file_with;
     let mut disc = structure_image(
         vec![],
         vec![
@@ -2970,7 +2970,7 @@ fn plain_file_name_rejects_windows_invalid_names() {
 // Hitting the byte budget skips that file only; later, smaller files survive.
 #[test]
 fn read_structure_files_byte_cap_skips_only_the_oversized_file() {
-    use udf::fixture::{file, file_with};
+    use crate::udf::fixture::{file, file_with};
     const MIB: u64 = 1024 * 1024;
     let mut disc = structure_image(
         vec![],
@@ -2995,7 +2995,7 @@ fn read_structure_files_byte_cap_skips_only_the_oversized_file() {
 // order), with that variant's own size — not a sibling's.
 #[test]
 fn read_structure_files_case_variants_use_the_read_variants_size() {
-    use udf::fixture::file_with;
+    use crate::udf::fixture::file_with;
     let mut disc = structure_image(
         vec![
             file_with("index.bdmv", 100, 1000, vec![1; 20], false),
@@ -3020,7 +3020,7 @@ fn read_structure_files_case_variants_use_the_read_variants_size() {
 // (which collide on case-insensitive hosts) are bundled once.
 #[test]
 fn read_structure_files_canonical_nav_names_and_case_dedupe() {
-    use udf::fixture::file_with;
+    use crate::udf::fixture::file_with;
     let mut disc = structure_image(
         vec![
             file_with("INDEX.BDMV", 100, 1000, vec![1; 10], false),
@@ -6356,7 +6356,7 @@ fn a_drive_lost_in_the_stream_walk_is_a_drive_error() {
 
 #[test]
 fn read_structure_files_stops_after_too_many_failed_bytes() {
-    use udf::fixture::{PART_START, build_file_icb, file};
+    use crate::udf::fixture::{PART_START, build_file_icb, file};
     const DECLARED: u64 = 40 << 20;
     let playlists = (0..10)
         .map(|i| file(&format!("{i:05}.mpls"), 100 + i, 1000 + i, DECLARED, false))
@@ -6379,7 +6379,7 @@ fn read_structure_files_stops_after_too_many_failed_bytes() {
 
 #[test]
 fn read_structure_files_reports_a_lost_drive() {
-    use udf::fixture::{AfterFault, FaultyDisc, PART_START, file_with, timed_out};
+    use crate::udf::fixture::{AfterFault, FaultyDisc, PART_START, file_with, timed_out};
     let playlists = vec![
         file_with("00000.mpls", 100, 1000, vec![1; 100], false),
         file_with("00001.mpls", 101, 1001, vec![2; 100], false),
@@ -6432,7 +6432,7 @@ fn a_staged_image_mounts_with_a_moved_file_set_and_descriptor_chain() {
 
 #[test]
 fn mkv_staging_ranges_reads_in_batches() {
-    use udf::fixture::file_with;
+    use crate::udf::fixture::file_with;
     let playlists = (0..200)
         .map(|i| {
             file_with(
@@ -6546,7 +6546,7 @@ fn aacs_disc_hash_is_derived_when_none_was_captured() {
 // The 200 File Entries and their data, mounted and read in batches.
 #[test]
 fn read_structure_files_reads_file_entries_in_batches() {
-    use udf::fixture::file_with;
+    use crate::udf::fixture::file_with;
     let playlists = (0..200u32)
         .map(|i| {
             let name = format!("{i:05}.mpls");
@@ -6565,7 +6565,7 @@ fn read_structure_files_reads_file_entries_in_batches() {
 
 // A chain of 255 Allocation Extent Descriptors at partition blocks 2000..2255.
 fn lay_chain(disc: &mut udf::fixture::MemDisc) {
-    use udf::fixture::PART_START;
+    use crate::udf::fixture::PART_START;
     for lba in 2000..2255u32 {
         let mut s = [0u8; 2048];
         s[0..2].copy_from_slice(&258u16.to_le_bytes());
@@ -6594,7 +6594,7 @@ fn stream_folder(files: Vec<udf::fixture::FileSpec>) -> (udf::fixture::MemDisc, 
 
 #[test]
 fn stream_file_extents_caps_shared_descriptor_chains() {
-    use udf::fixture::{FaultyDisc, PART_START, bad_sector, file};
+    use crate::udf::fixture::{FaultyDisc, PART_START, bad_sector, file};
     let files = (0..100u32)
         .map(|i| file(&format!("{i:05}.m2ts"), 200 + i, 1000 + i, 2048, true))
         .collect();
@@ -6613,7 +6613,7 @@ fn stream_file_extents_caps_shared_descriptor_chains() {
 
 #[test]
 fn read_structure_files_caps_shared_descriptor_chains() {
-    use udf::fixture::{PART_START, file_with};
+    use crate::udf::fixture::{PART_START, file_with};
     let playlists = (0..100u32)
         .map(|i| file_with(&format!("{i:05}.mpls"), 100 + i, 1000, vec![1], false))
         .collect();
@@ -6633,7 +6633,7 @@ fn read_structure_files_caps_shared_descriptor_chains() {
 
 #[test]
 fn unmapped_stream_files_past_the_cap_share_one_name() {
-    use udf::fixture::{PART_START, file};
+    use crate::udf::fixture::{PART_START, file};
     let files = (0..1200u32)
         .map(|i| file(&format!("{i:05}.m2ts"), 10_000 + i, 50_000, 2048, false))
         .collect();
@@ -6775,7 +6775,7 @@ fn a_bad_range_in_a_title_without_chapters_has_a_time() {
 // A sector that hangs the drive under the BDMV folder is damage, not a lost drive.
 #[test]
 fn a_hanging_sector_under_the_structure_mount_is_damage() {
-    use udf::fixture::{FaultyDisc, PART_START, timed_out};
+    use crate::udf::fixture::{FaultyDisc, PART_START, timed_out};
     let disc = structure_image(vec![], vec![], vec![], vec![]);
     let mut src = FaultyDisc::new(disc, &[PART_START + 20], timed_out, 0);
     let got = Disc::read_structure_files(&mut src);

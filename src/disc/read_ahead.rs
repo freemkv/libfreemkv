@@ -96,7 +96,8 @@ impl Disc {
             // descriptor chain is walked twice: here and by the read.
             let read = FileReadAhead::new(&mut reads, &udf_fs, icb).and_then(|mut ra| {
                 descriptors = descriptors.saturating_add(ra.aeds.saturating_mul(2));
-                udf_fs.read_file_prefix(&mut ra, &format!("/{rel}"), size as usize)
+                let source = &mut ra as &mut dyn SectorSource;
+                Ok(udf_fs.read_file_prefix(source, &format!("/{rel}"), size as usize)?)
             });
             match read {
                 Ok(bytes) => {
@@ -152,9 +153,9 @@ impl<'a> FileReadAhead<'a> {
         };
         // No extent list (e.g. ICB-embedded data) just means no read-ahead.
         let mut aeds = Vec::new();
-        let read = fs.extents_abs_noting(&mut ra, icb, &mut aeds);
+        let read = fs.extents_abs_noting(&mut ra as &mut dyn SectorSource, icb, &mut aeds);
         ra.aeds = aeds.len() as u32;
-        ra.extents = match read {
+        ra.extents = match read.map_err(Error::from) {
             Ok(v) => v
                 .into_iter()
                 .filter(|e| e.recorded)

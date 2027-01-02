@@ -22,6 +22,7 @@ exclude = ["fuzz"]
 [workspace.dependencies]
 aacs = { package = "freemkv-aacs", path = "crates/aacs" }
 css = { package = "freemkv-css", path = "crates/css" }
+udf = { package = "freemkv-udf", path = "crates/udf" }
 
 [profile.release]
 lto = "thin"
@@ -36,7 +37,7 @@ codegen-units = 1
 #           none of the ripping dependency tree.
 # `rip`   — the full ripping tree (drive lifecycle, disc/UDF/MPLS/CLPI parsing,
 #           AACS/CSS decrypt, PES/mux pipeline, freemkv-unlock seam). All
-#           heavy deps (aacs, css, serde, zip, flate2, roxmltree, crossbeam, memchr,
+#           heavy deps (aacs, css, udf, serde, zip, flate2, roxmltree, crossbeam, memchr,
 #           sha2, base64, socket2, rustix, freemkv-unlock, serde_json) live here.
 # `default = ["rip", "scsi"]` preserves today's full build byte-for-byte;
 # consumers wanting transport only use `default-features = false, features =
@@ -49,6 +50,7 @@ rip = [
     "scsi",
     "dep:aacs",
     "dep:css",
+    "dep:udf",
     "dep:serde",
     "dep:serde_json",
     "dep:sha2",
@@ -65,7 +67,7 @@ rip = [
 # `test-util`: `libfreemkv::test_util` fixtures for consumers' tests (dev-dependency
 # only; never in a release build). Implies the rip tree the fixtures build on.
 # Mux sinks use a fixed application stamp so parity goldens survive version bumps.
-test-util = ["rip", "aacs/test-util", "css/test-util"]
+test-util = ["rip", "aacs/test-util", "css/test-util", "udf/test-util"]
 # `keyproof`: exposes `aacs::content::unit_key_opens` — a data-free key→content
 # ORACLE (one bit, never plaintext) for a PRIVATE offline key-resolver (kdb).
 # NOT in `default`, so the open public API still cannot decrypt AACS (KU §2.2;
@@ -79,6 +81,7 @@ bench-internals = ["rip"]
 [dependencies]
 aacs = { workspace = true, optional = true }
 css = { workspace = true, optional = true }
+udf = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 # SHA-256 for the key-set fingerprints (VID and legacy key identity, keys-upfront §4.1, J18).

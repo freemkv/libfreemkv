@@ -2099,9 +2099,9 @@ fn scan_hddvd_titles_drops_a_split_feature_whose_part_cannot_be_read() {
     assert!(
         matches!(
             udf.file_extents(&mut disc, "/HVDVD_TS/FEATURE_2.EVO"),
-            Err(crate::error::Error::DiscRead { .. })
+            Err(::udf::Error::Damaged { .. })
         ),
-        "fixture must fail with DiscRead, not UdfUnrecordedExtent"
+        "fixture must fail as damaged, not as unrecorded"
     );
     // Guard the guard: if the VTI ever stopped parsing, `order` would be
     // empty and the assertion below would hold for the wrong reason.

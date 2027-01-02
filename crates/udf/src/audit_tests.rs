@@ -1,102 +1,12 @@
 use super::fixture::{
-    AfterFault, DirSpec, FaultyDisc, MemDisc, PART_START, build_udf_skeleton, dir, file_with,
-    lay_dir, mount, timed_out, volume,
+    AfterFault, DirSpec, FaultyDisc, GenReader, MemDisc, PART_START, build_udf_skeleton, dir, efe,
+    file_with, fs_of, lay_aed_chain, lay_dir, listed_file as file, mount, put_ad, stream_fs,
+    volume,
 };
 use super::*;
-use std::collections::HashMap;
-
-// Serves a generated File Entry for every LBA (`ads` short ADs at LBAs derived from the
-// ICB's own LBA, so distinct ICBs never overlap); `over` replaces chosen sectors.
-struct GenReader {
-    ads: usize,
-    reads: HashMap<u32, usize>,
-    over: HashMap<u32, [u8; 2048]>,
-    halt_from: Option<u32>,
-}
-
-impl GenReader {
-    fn new(ads: usize) -> Self {
-        Self {
-            ads,
-            reads: HashMap::new(),
-            over: HashMap::new(),
-            halt_from: None,
-        }
-    }
-}
-
-fn efe(l_ad: usize) -> [u8; 2048] {
-    let mut s = [0u8; 2048];
-    s[0..2].copy_from_slice(&266u16.to_le_bytes());
-    s[212..216].copy_from_slice(&(l_ad as u32).to_le_bytes());
-    s
-}
-
-fn put_ad(s: &mut [u8; 2048], i: usize, len: u32, lba: u32) {
-    let o = 216 + i * 8;
-    s[o..o + 4].copy_from_slice(&len.to_le_bytes());
-    s[o + 4..o + 8].copy_from_slice(&lba.to_le_bytes());
-}
-
-impl SectorSource for GenReader {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        if self.halt_from.is_some_and(|h| lba >= h) {
-            return Err(Error::Halted);
-        }
-        for i in 0..count as u32 {
-            *self.reads.entry(lba + i).or_default() += 1;
-            let s = match self.over.get(&(lba + i)) {
-                Some(s) => *s,
-                None => {
-                    let mut s = efe(self.ads * 8);
-                    for k in 0..self.ads {
-                        put_ad(&mut s, k, 2048, (lba + i) * 1000 + k as u32 * 2);
-                    }
-                    s
-                }
-            };
-            let off = i as usize * 2048;
-            buf[off..off + 2048].copy_from_slice(&s);
-        }
-        Ok(count as usize * 2048)
-    }
-}
-
-fn file(name: &str, meta_lba: u32) -> DirEntry {
-    DirEntry {
-        name: name.to_string(),
-        is_dir: false,
-        meta_lba,
-        size: 2048,
-        entries: Vec::new(),
-    }
-}
-
-fn fs_of(meta_start: u32, metadata_sectors: u32, entries: Vec<DirEntry>) -> UdfFs {
-    UdfFs {
-        root: DirEntry {
-            name: String::new(),
-            is_dir: true,
-            meta_lba: 0,
-            size: 0,
-            entries,
-        },
-        volume_id: String::new(),
-        partition_start: 0,
-        meta: MetaMap::contiguous(meta_start),
-        metadata_sectors,
-        meta_file_lba: None,
-        meta_mirror: None,
-        mount_ranges: Vec::new(),
-        incomplete: Vec::new(),
-    }
-}
+use crate::directory::{read_directory, walk_directory};
+use crate::image::{MAX_DIR_BYTES, MAX_FILE_BYTES, MAX_TOTAL_DIR_SECTORS, descriptor_crc16};
+use std::collections::HashSet;
 
 #[test]
 fn metadata_ranges_clamp_a_hostile_metadata_size() {
@@ -147,25 +57,11 @@ fn range_walks_read_a_shared_icb_once() {
 // already being in the staged File Entry.
 #[test]
 fn non_stream_ranges_fail_on_an_unread_entry_but_skip_embedded_data() {
-    struct FailAt(GenReader, u32);
-    impl SectorSource for FailAt {
-        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
-            if lba == self.1 {
-                return Err(Error::DiscRead {
-                    sector: lba as u64,
-                    status: None,
-                    sense: None,
-                });
-            }
-            self.0.read_sectors(lba, n, buf, r)
-        }
-    }
     let fs = fs_of(0, 1, vec![file("A", 5), file("B", 6)]);
-    let err = fs.non_stream_ranges(&mut FailAt(GenReader::new(1), 6));
-    assert!(
-        matches!(err, Err(Error::DiscRead { sector: 6, .. })),
-        "{err:?}"
-    );
+    let mut src = FaultyDisc::new(GenReader::new(1), &[6], Fault::NoAnswer, 0);
+    let err = fs.non_stream_ranges(&mut src);
+    assert!(matches!(err, Err(Error::Read(_))), "{err:?}");
+    assert_eq!(src.reads.last(), Some(&6));
 
     let mut r = GenReader::new(1);
     let mut embedded = efe(0);
@@ -182,7 +78,7 @@ fn metadata_ranges_propagate_a_stop() {
     r.halt_from = Some(1);
     assert!(matches!(
         fs.metadata_sector_ranges(&mut r),
-        Err(Error::Halted)
+        Err(Error::Read(_))
     ));
 }
 
@@ -199,45 +95,20 @@ fn file_extents_refuse_an_extent_that_ends_past_the_lba_space() {
 
 #[test]
 fn vds_fault_after_the_partition_descriptor_is_not_a_verdict() {
-    struct Fault(MemDisc);
-    impl SectorSource for Fault {
-        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
-            if lba == 33 {
-                return Err(Error::DiscRead {
-                    sector: 33,
-                    status: None,
-                    sense: None,
-                });
-            }
-            self.0.read_sectors(lba, count, buf, r)
-        }
-    }
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);
     // Block 0 of the partition is a File Entry, as on a metadata-partition disc.
     disc.put_bytes(PART_START, &266u16.to_le_bytes());
-    let err = read_filesystem(&mut Fault(disc)).expect_err("fault must surface");
-    assert!(matches!(err, Error::DiscRead { .. }), "{err:?}");
-}
-
-struct FaultAt(MemDisc, u32);
-impl SectorSource for FaultAt {
-    fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8], r: bool) -> Result<usize> {
-        if lba == self.1 {
-            return Err(Error::DiscRead {
-                sector: lba as u64,
-                status: None,
-                sense: None,
-            });
-        }
-        self.0.read_sectors(lba, count, buf, r)
-    }
+    let mut src = FaultyDisc::new(disc, &[33], Fault::NoAnswer, 0);
+    let err = read_filesystem(&mut src).expect_err("fault must surface");
+    assert!(matches!(err, Error::Read(_)), "{err:?}");
 }
 
 #[test]
 fn single_partition_disc_with_an_unreadable_lvd_still_mounts() {
     let disc = fixture::volume(&dir("", 10, vec![], vec![]));
-    let fs = read_filesystem(&mut FaultAt(disc, 33)).expect("must still mount");
+    let mut src = FaultyDisc::new(disc, &[33], Fault::NoAnswer, 0);
+    let fs = read_filesystem(&mut src).expect("must still mount");
     assert_eq!(fs.partition_start, PART_START);
 }
 
@@ -334,60 +205,6 @@ fn directory_walk_caps_sectors_read_across_subdirectories() {
     );
 }
 
-// Marks sector data by which entry point served it; forwards the trait's extras.
-struct Probe {
-    unmapped: Vec<crate::sector::bus_removal::UnmappedStreamFile>,
-}
-
-impl SectorSource for Probe {
-    fn read_sectors(&mut self, _: u32, count: u16, buf: &mut [u8], _: bool) -> Result<usize> {
-        buf[..count as usize * 2048].fill(0x11);
-        Ok(count as usize * 2048)
-    }
-    fn read_sectors_fua(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-        fua: bool,
-    ) -> Result<usize> {
-        if fua {
-            buf[..count as usize * 2048].fill(0x22);
-            return Ok(count as usize * 2048);
-        }
-        self.read_sectors(lba, count, buf, recovery)
-    }
-    fn unmapped_stream_files(&self) -> &[crate::sector::bus_removal::UnmappedStreamFile] {
-        &self.unmapped
-    }
-    fn random_access(&self) -> bool {
-        false
-    }
-}
-
-#[test]
-fn buffered_reader_sends_a_fua_read_to_the_medium_and_forwards_the_source_traits() {
-    let mut inner = Probe {
-        unmapped: vec![crate::sector::bus_removal::UnmappedStreamFile::new(
-            "/BDMV/STREAM/00001.m2ts".into(),
-            7,
-            &Error::Halted,
-        )],
-    };
-    let mut br = BufferedSectorReader::new(&mut inner, 8);
-    let mut buf = [0u8; 2048];
-    br.read_sectors(100, 1, &mut buf, true).unwrap();
-    assert_eq!(buf[0], 0x11);
-    br.read_sectors_fua(100, 1, &mut buf, true, true).unwrap();
-    assert_eq!(
-        buf[0], 0x22,
-        "a FUA read must not be answered from the cache"
-    );
-    assert!(!br.random_access());
-    assert_eq!(br.unmapped_stream_files().len(), 1);
-}
-
 #[test]
 fn non_stream_ranges_cover_structures_and_non_stream_data_only() {
     let mut r = GenReader::new(0);
@@ -445,7 +262,7 @@ fn read_file_fails_when_extents_cover_less_than_the_declared_size() {
     let fs = fs_of(0, 1, vec![f]);
     assert!(matches!(
         fs.read_file(&mut r, "/F"),
-        Err(Error::DiscRead { .. })
+        Err(Error::Damaged { .. })
     ));
 }
 
@@ -516,20 +333,6 @@ fn walk_root(r: &mut GenReader) -> Result<DirEntry> {
     )
 }
 
-// A chain of 255 Allocation Extent Descriptors from block 2000.
-fn lay_aed_chain(r: &mut GenReader) {
-    for lba in 2000..2255u32 {
-        let mut s = [0u8; 2048];
-        s[0..2].copy_from_slice(&258u16.to_le_bytes());
-        if lba < 2254 {
-            s[20..24].copy_from_slice(&8u32.to_le_bytes());
-            s[24..28].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
-            s[28..32].copy_from_slice(&(lba + 1).to_le_bytes());
-        }
-        r.over.insert(lba, s);
-    }
-}
-
 #[test]
 fn directory_walk_caps_allocation_blocks_across_subdirectories() {
     let fids: Vec<u8> = (0..100u32)
@@ -570,57 +373,6 @@ fn a_file_entry_with_a_bad_tag_is_warned_about() {
 }
 
 // `/BDMV/STREAM` holding `files`, over a contiguous metadata partition at 0.
-fn stream_fs(files: Vec<DirEntry>) -> UdfFs {
-    let dir = |name: &str, meta_lba, entries| DirEntry {
-        name: name.into(),
-        is_dir: true,
-        meta_lba,
-        size: 0,
-        entries,
-    };
-    let stream = dir("STREAM", 51, files);
-    fs_of(0, 1, vec![dir("BDMV", 50, vec![stream])])
-}
-
-#[test]
-fn content_files_share_one_file_entry_and_keep_same_named_files_apart() {
-    let fs = stream_fs(vec![
-        file("00001.m2ts", 100),
-        file("00001.M2TS", 101),
-        file("00002.m2ts", 100),
-    ]);
-    let mut r = GenReader::new(3);
-    let files = crate::whole_disc::content_files_in(&fs, &mut r).expect("content files");
-    assert_eq!(files.len(), 2, "{files:?}");
-    assert_ne!(files[0], files[1]);
-    assert_eq!(r.reads[&100], 1);
-}
-
-#[test]
-fn an_embedded_content_file_is_skipped() {
-    let fs = stream_fs(vec![file("00001.m2ts", 100), file("00002.m2ts", 101)]);
-    let mut r = GenReader::new(1);
-    let mut embedded = efe(4);
-    embedded[34..36].copy_from_slice(&3u16.to_le_bytes());
-    r.over.insert(100, embedded);
-    let files = crate::whole_disc::content_files_in(&fs, &mut r).expect("content files");
-    assert_eq!(files.len(), 1);
-}
-
-#[test]
-fn content_files_cap_their_total_extents() {
-    let files = (0..1200)
-        .map(|i| file(&format!("{i:05}.m2ts"), 100 + i))
-        .collect();
-    let fs = stream_fs(files);
-    let got = crate::whole_disc::content_files_in(&fs, &mut GenReader::new(228));
-    assert!(
-        matches!(got, Err(Error::DiscRead { .. })),
-        "{:?}",
-        got.map(|f| f.len())
-    );
-}
-
 #[test]
 fn an_unrecorded_tail_past_the_file_length_is_not_a_hole() {
     let mut r = GenReader::new(0);
@@ -636,19 +388,24 @@ fn an_unrecorded_tail_past_the_file_length_is_not_a_hole() {
     fs.root.entries[0].size = 8192;
     assert!(matches!(
         fs.file_extents(&mut r, "/F"),
-        Err(Error::UdfUnrecordedExtent { .. })
+        Err(Error::Unrecorded { .. })
     ));
 }
 
 #[test]
 fn a_short_read_is_an_error_not_zeros() {
     struct Short(GenReader, u32);
-    impl SectorSource for Short {
-        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
+    impl SectorRead for Short {
+        fn capacity_sectors(&self) -> u32 {
+            0
+        }
+
+        fn read_sectors(&mut self, lba: u32, buf: &mut [u8], r: bool) -> std::io::Result<usize> {
+            let n = (buf.len() / 2048) as u32;
             if lba == self.1 {
                 return Ok(0);
             }
-            self.0.read_sectors(lba, n, buf, r)
+            self.0.read_sectors(lba, buf, r)
         }
     }
     let mut r = GenReader::new(0);
@@ -658,10 +415,7 @@ fn a_short_read_is_an_error_not_zeros() {
     let fs = fs_of(0, 1, vec![file("F", 5)]);
     let mut src = Short(r, 10);
     let got = fs.read_file(&mut src, "/F");
-    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
-    let mut buffered = BufferedSectorReader::new(&mut src, 4);
-    let got = fs.read_file(&mut buffered, "/F");
-    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
+    assert!(matches!(got, Err(Error::Damaged { .. })), "{got:?}");
 }
 
 // `/BDMV/STREAM` with `n` files; its FID list starts at partition block 31.
@@ -689,7 +443,7 @@ fn break_off_events(disc: &mut MemDisc) -> usize {
         .iter()
         .filter(|e| {
             e.level == tracing::Level::WARN
-                && e.target == "freemkv::udf"
+                && e.target == "udf"
                 && e.message().contains("breaks off")
         })
         .count()
@@ -727,30 +481,28 @@ fn empty_root_disc() -> MemDisc {
 
 #[test]
 fn a_backup_anchor_mounts_a_disc_with_sector_256_unreadable() {
-    use fixture::{FaultyDisc, bad_sector};
     let mount = |at: u32, tagged: u32| {
         let mut disc = empty_root_disc();
         disc.put_bytes(at, &anchor(tagged, None, None));
-        read_filesystem(&mut FaultyDisc::new(disc, &[256], bad_sector, 5_000))
+        read_filesystem(&mut FaultyDisc::new(disc, &[256], Fault::Sector, 5_000))
     };
     for at in [4_999, 4_743] {
         mount(at, at).unwrap_or_else(|e| panic!("anchor at {at}: {e:?}"));
     }
     let got = mount(4_999, 0);
-    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
+    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
 }
 
 #[test]
 fn the_reserve_descriptor_sequence_is_used() {
-    use fixture::{FaultyDisc, bad_sector};
     let mut disc = empty_root_disc();
     disc.put_bytes(256, &anchor(256, Some(32), Some(1_000)));
     for (i, lba) in (32..35).enumerate() {
         let mut s = [0u8; 2048];
-        disc.read_sectors(lba, 1, &mut s, false).expect("copy");
+        disc.read_sectors(lba, &mut s, false).expect("copy");
         disc.put_bytes(1_000 + i as u32, &s);
     }
-    let fs = read_filesystem(&mut FaultyDisc::new(disc, &[32], bad_sector, 0)).expect("mount");
+    let fs = read_filesystem(&mut FaultyDisc::new(disc, &[32], Fault::Sector, 0)).expect("mount");
     assert_eq!(fs.partition_start, PART_START);
 }
 
@@ -781,7 +533,7 @@ fn read_file_rejects_oversized_info_length() {
     f.size = MAX_FILE_BYTES + 1;
     let fs = fs_of(0, 1, vec![f]);
     let got = fs.read_file(&mut r, "/F");
-    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
+    assert!(matches!(got, Err(Error::Damaged { .. })), "{got:?}");
     assert!(!r.reads.contains_key(&10));
 }
 
@@ -801,15 +553,6 @@ fn a_name_overrun_in_a_subdirectory_lists_it_empty() {
     r.over.insert(7, data);
     let root = walk_root(&mut r).expect("a damaged subdirectory must not fail the walk");
     assert!(root.entries[0].entries.is_empty());
-}
-
-#[test]
-fn content_files_in_keeps_what_a_damaged_directory_still_lists() {
-    let mut disc = damaged_stream_disc(80);
-    disc.put_bytes(PART_START + 32, &[0u8; 2048]);
-    let fs = read_filesystem(&mut disc).expect("mount");
-    let files = crate::whole_disc::content_files_in(&fs, &mut disc).expect("content files");
-    assert!(!files.is_empty() && files.len() < 80, "{}", files.len());
 }
 
 #[test]
@@ -880,7 +623,7 @@ fn bytes_past_the_information_length_are_not_damage() {
     icb[56..64].copy_from_slice(&196u64.to_le_bytes());
     disc.put_bytes(PART_START + 30, &icb);
     let mut list = [0u8; 2048];
-    disc.read_sectors(PART_START + 31, 1, &mut list, false)
+    disc.read_sectors(PART_START + 31, &mut list, false)
         .expect("list");
     list[196..].fill(0xEE);
     disc.put_bytes(PART_START + 31, &list);
@@ -1003,33 +746,9 @@ fn another_partitions_descriptor_supersedes_nothing() {
 }
 
 #[test]
-fn content_files_cap_shared_descriptor_chains() {
-    let files = (0..100)
-        .map(|k| file(&format!("{k:05}.m2ts"), 1000 + k))
-        .collect();
-    let fs = stream_fs(files);
-    let mut r = GenReader::new(0);
-    lay_aed_chain(&mut r);
-    for k in 0..100u32 {
-        let mut d = efe(8);
-        put_ad(&mut d, 0, (3 << 30) | 2048, 2000);
-        r.over.insert(1000 + k, d);
-    }
-    let got = crate::whole_disc::content_files_in(&fs, &mut r);
-    assert!(got.is_err(), "{:?}", got.map(|f| f.len()));
-    let aed_reads: usize = (2000..2255u32)
-        .map(|s| r.reads.get(&s).copied().unwrap_or(0))
-        .sum();
-    assert!(
-        aed_reads <= MAX_TOTAL_DIR_SECTORS as usize + 255,
-        "{aed_reads}"
-    );
-}
-
-#[test]
 fn non_stream_ranges_go_on_past_a_folder_the_mount_lists_empty() {
     use fixture::volume;
-    let dir = |name: &str, icb, subdirs| crate::udf::fixture::dir(name, icb, vec![], subdirs);
+    let dir = |name: &str, icb, subdirs| crate::fixture::dir(name, icb, vec![], subdirs);
     let jar = dir("JAR", 40, Vec::new());
     let bdmv = dir("BDMV", 20, vec![jar]);
     let mut disc = volume(&dir("", 10, vec![bdmv]));
@@ -1074,33 +793,6 @@ fn a_directory_shorter_than_its_information_length_is_incomplete() {
     let stream = fs.find_dir("/BDMV/STREAM").expect("STREAM");
     assert_eq!(stream.entries.len(), 3);
     assert!(fs.listing_incomplete());
-    assert!(crate::whole_disc::hidden_streams(&fs).is_some());
-}
-
-#[test]
-fn a_backup_mount_that_fails_is_reported_as_failed() {
-    use fixture::{FaultyDisc, bad_sector};
-    let mut disc = empty_root_disc();
-    disc.put_bytes(256, &[0u8; 2048]);
-    disc.put_bytes(4_999, &anchor(4_999, None, None));
-    let src = FaultyDisc::new(disc, &[PART_START + 10], bad_sector, 5_000);
-    let reader = crate::whole_disc::raw_whole_disc_reader(src);
-    let (got, events) = crate::testlog::capture(|| {
-        crate::whole_disc::prepare_decrypted_names(reader, true, 5_000, None)
-    });
-    assert!(got.is_ok());
-    assert!(
-        events
-            .iter()
-            .any(|e| e.level == tracing::Level::WARN && e.field("code").is_some()),
-        "{events:?}"
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|e| e.message().contains("mounts only by")),
-        "{events:?}"
-    );
 }
 
 #[test]
@@ -1110,7 +802,7 @@ fn the_partition_the_logical_volume_names_is_used() {
         partition_descriptor(1, 1, 9_000),
     );
     let mut lvd = [0u8; 2048];
-    disc.read_sectors(33, 1, &mut lvd, false).expect("lvd");
+    disc.read_sectors(33, &mut lvd, false).expect("lvd");
     // A type-1 partition map naming partition 0.
     lvd[440..446].copy_from_slice(&[1, 6, 1, 0, 0, 0]);
     disc.put_bytes(33, &lvd);
@@ -1125,13 +817,12 @@ fn a_lost_volume_descriptor_is_read_from_the_reserve() {
     let mut disc = empty_root_disc();
     disc.put_bytes(256, &anchor(256, Some(32), Some(1_000)));
     let mut sequence = vec![0u8; 3 * 2048];
-    disc.read_sectors(32, 3, &mut sequence, false).unwrap();
+    disc.read_sectors(32, &mut sequence, false).unwrap();
     sequence[2048 + 252..2048 + 256].copy_from_slice(&5u32.to_le_bytes());
     disc.put_bytes(1_000, &sequence);
     disc.put_bytes(33, &[0; 2048]);
     let mut file_set = [0u8; 2048];
-    disc.read_sectors(PART_START, 1, &mut file_set, false)
-        .unwrap();
+    disc.read_sectors(PART_START, &mut file_set, false).unwrap();
     disc.put_bytes(PART_START + 5, &file_set);
     disc.put_bytes(PART_START, &[0; 2048]);
     let fs = read_filesystem(&mut disc).expect("the reserve sequence mounts");
@@ -1159,26 +850,9 @@ fn a_folders_size_is_its_information_length() {
 }
 
 #[test]
-fn an_image_with_a_bad_anchor_is_copied_without_the_rename() {
-    use fixture::{FaultyDisc, failed_read_call};
-    let disc = FaultyDisc::new(empty_root_disc(), &[256], failed_read_call, 5_000);
-    let reader = crate::whole_disc::raw_whole_disc_reader(disc);
-    let (got, events) = crate::testlog::capture(|| {
-        crate::whole_disc::prepare_decrypted_names(reader, true, 5_000, None)
-    });
-    let err = got.err();
-    assert!(err.is_none(), "{err:?}");
-    assert!(
-        events.iter().any(|e| e.level == tracing::Level::WARN),
-        "{events:?}"
-    );
-}
-
-#[test]
 fn an_unreadable_stream_entry_of_an_image_is_no_obstacle() {
-    use fixture::{FaultyDisc, failed_read_call};
     let fs = stream_fs(vec![file("00001.m2ts", 100)]);
-    let mut src = FaultyDisc::new(GenReader::new(1), &[100], failed_read_call, 5_000);
+    let mut src = FaultyDisc::new(GenReader::new(1), &[100], Fault::Source, 5_000);
     fs.non_stream_ranges(&mut src).expect("ranges");
 }
 
@@ -1196,7 +870,6 @@ fn a_far_metadata_partition_does_not_load_the_start_of_the_disc() {
 
 #[test]
 fn a_fault_past_a_file_s_length_does_not_cost_the_file() {
-    use fixture::{FaultyDisc, bad_sector};
     let mut r = GenReader::new(0);
     let mut icb = efe(8);
     put_ad(&mut icb, 0, 8192, 900);
@@ -1204,45 +877,29 @@ fn a_fault_past_a_file_s_length_does_not_cost_the_file() {
     let mut f = file("F", 5);
     f.size = 3000;
     let fs = fs_of(0, 1, vec![f]);
-    let mut src = FaultyDisc::new(r, &[903], bad_sector, 0);
+    let mut src = FaultyDisc::new(r, &[903], Fault::Sector, 0);
     let got = fs.read_file(&mut src, "/F").expect("the data is whole");
     assert_eq!(got.len(), 3000);
 }
 
 #[test]
 fn a_backup_anchor_mounts_an_image_whose_sector_256_fails() {
-    use fixture::{FaultyDisc, failed_read_call};
     for at in [4_999, 4_743] {
         let mut disc = empty_root_disc();
         disc.put_bytes(at, &anchor(at, None, None));
-        let mut src = FaultyDisc::new(disc, &[256], failed_read_call, 5_000);
+        let mut src = FaultyDisc::new(disc, &[256], Fault::Source, 5_000);
         read_filesystem(&mut src).unwrap_or_else(|e| panic!("anchor at {at}: {e:?}"));
     }
-}
-
-#[test]
-fn content_files_keep_their_order_when_entries_are_shared() {
-    let ssif = DirEntry {
-        name: "SSIF".into(),
-        is_dir: true,
-        meta_lba: 52,
-        size: 0,
-        entries: vec![file("00001.ssif", 100)],
-    };
-    let fs = stream_fs(vec![file("00002.m2ts", 100), file("00001.m2ts", 101), ssif]);
-    let files = crate::whole_disc::content_files_in(&fs, &mut GenReader::new(1)).expect("files");
-    assert_eq!(files, vec![vec![(101_000, 1)], vec![(100_000, 1)]]);
 }
 
 // A source that states no size is a live drive: its failed read ends the mount.
 #[test]
 fn a_failed_anchor_read_of_a_drive_ends_the_mount() {
-    use fixture::{FaultyDisc, failed_read_call};
     let mut disc = empty_root_disc();
     disc.put_bytes(4_999, &anchor(4_999, None, None));
-    let mut src = FaultyDisc::new(disc, &[256], failed_read_call, 0);
+    let mut src = FaultyDisc::new(disc, &[256], Fault::Ended, 0);
     let got = read_filesystem_sized(&mut src, 5_000).map(|_| ());
-    assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
+    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
     assert_eq!(src.reads, [256]);
 }
 
@@ -1267,7 +924,7 @@ fn the_ranges_hold_a_file_s_continuation_blocks() {
     let mut disc = volume(&root);
     // The file's descriptors continue in a block of their own.
     let mut icb = [0u8; 2048];
-    disc.read_sectors(PART_START + 30, 1, &mut icb, false)
+    disc.read_sectors(PART_START + 30, &mut icb, false)
         .expect("read");
     icb[216..220].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
     icb[220..224].copy_from_slice(&900u32.to_le_bytes());
@@ -1327,12 +984,9 @@ fn the_ranges_hold_what_the_mount_read_outside_the_partition() {
 #[test]
 fn a_dead_drive_gives_no_metadata_ranges() {
     let fs = fs_of(0, 1, vec![file("F", 5)]);
-    let mut r = FaultyDisc::new(GenReader::new(1), &[5], timed_out, 0).after(AfterFault::Dead);
+    let mut r = FaultyDisc::new(GenReader::new(1), &[5], Fault::Ended, 0).after(AfterFault::Dead);
     let got = fs.metadata_sector_ranges(&mut r);
-    assert!(
-        matches!(&got, Err(e) if e.is_scsi_transport_failure()),
-        "{got:?}"
-    );
+    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
 }
 
 #[test]
@@ -1346,17 +1000,9 @@ fn extents_shorter_than_the_file_are_reported() {
     assert!(
         events
             .iter()
-            .any(|e| e.level == tracing::Level::WARN && e.target == "freemkv::udf"),
+            .any(|e| e.level == tracing::Level::WARN && e.target == "udf"),
         "{events:?}"
     );
-}
-
-#[test]
-fn a_hanging_entry_of_a_live_drive_leaves_the_ranges_ok() {
-    let fs = fs_of(0, 1, vec![file("F", 5)]);
-    let mut r = FaultyDisc::new(GenReader::new(1), &[5], timed_out, 0);
-    let got = fs.metadata_sector_ranges(&mut r);
-    assert!(got.is_ok(), "{got:?}");
 }
 
 // A last entry crossing into the next sector may hold nothing but zeros there. Its CRC proves
@@ -1423,17 +1069,17 @@ fn a_last_entry_ending_in_zeros_is_not_a_lost_sector() {
 #[test]
 fn a_folder_that_cannot_be_read_is_listed_empty() {
     for bad in [30, 31] {
-        let mount = |fault: fn() -> Error| {
+        let mount = |fault: Fault| {
             let mut src = FaultyDisc::new(damaged_stream_disc(3), &[PART_START + bad], fault, 0);
             read_filesystem(&mut src)
         };
-        let fs = mount(fixture::bad_sector).expect("one damaged folder");
+        let fs = mount(Fault::Sector).expect("one damaged folder");
         let stream = fs.find_dir("/BDMV/STREAM").expect("still listed");
         assert!(stream.entries.is_empty(), "{bad}");
         assert!(fs.cut_short(stream).is_some(), "{bad}");
 
-        assert!(matches!(mount(|| Error::Halted), Err(Error::Halted)));
-        assert!(mount(timed_out).is_err());
+        assert!(matches!(mount(Fault::Ended), Err(Error::Read(_))));
+        assert!(mount(Fault::Source).is_err());
     }
 }
 
@@ -1457,7 +1103,7 @@ fn a_file_listed_without_its_size_is_read_whole() {
     assert_eq!(fs.read_file(&mut r, "/F").expect("read").len(), 2048);
     // A caller reading the listed size would take the file for an empty one.
     let got = fs.read_entry_limited(&mut r, &listed, Some(0));
-    assert!(matches!(got, Err(Error::DiscRead { .. })), "{got:?}");
+    assert!(matches!(got, Err(Error::Damaged { .. })), "{got:?}");
 
     // A file that is empty stays empty.
     let mut r = lay(0);
@@ -1471,7 +1117,7 @@ fn a_file_listed_without_its_size_is_read_whole() {
 fn a_walk_survives_one_lost_block_of_file_entries_and_no_failing_drive() {
     let mount = |bad: u32| {
         let at: Vec<u32> = (0..bad).map(|i| PART_START + 100 + i).collect();
-        let mut src = FaultyDisc::new(damaged_stream_disc(80), &at, fixture::bad_sector, 0);
+        let mut src = FaultyDisc::new(damaged_stream_disc(80), &at, Fault::Sector, 0);
         let fs = read_filesystem(&mut src);
         let mut failed: Vec<u32> = src.reads.clone();
         failed.retain(|lba| at.contains(lba));
@@ -1492,16 +1138,9 @@ fn a_walk_survives_one_lost_block_of_file_entries_and_no_failing_drive() {
 // Each File Entry the drive gives no answer for may cost a minute: a few end the walk.
 #[test]
 fn a_drive_that_hangs_on_file_entries_ends_the_walk_soon() {
-    fn no_answer() -> Error {
-        Error::DiscRead {
-            sector: 0,
-            status: None,
-            sense: None,
-        }
-    }
     let mount = |bad: u32| {
         let at: Vec<u32> = (0..bad).map(|i| PART_START + 100 + i).collect();
-        let mut src = FaultyDisc::new(damaged_stream_disc(40), &at, no_answer, 0);
+        let mut src = FaultyDisc::new(damaged_stream_disc(40), &at, Fault::NoAnswer, 0);
         let fs = read_filesystem(&mut src);
         let mut failed: Vec<u32> = src.reads.clone();
         failed.retain(|lba| at.contains(lba));
@@ -1582,12 +1221,12 @@ fn a_lost_block_of_folder_entries_costs_those_folders_only() {
 // The size of a file whose File Entry failed once at the mount is asked again for the ranges.
 #[test]
 fn the_ranges_hold_a_file_whose_size_came_late() {
-    use fixture::{bad_sector, dir, volume};
+    use fixture::{dir, volume};
     let ifo = file_with("VIDEO_TS.IFO", 30, 500, vec![7u8; 2048], false);
     let video_ts = dir("VIDEO_TS", 20, vec![ifo], Vec::new());
     let disc = volume(&dir("", 10, Vec::new(), vec![video_ts]));
     let mut src =
-        FaultyDisc::new(disc, &[PART_START + 30], bad_sector, 0).after(AfterFault::Clears);
+        FaultyDisc::new(disc, &[PART_START + 30], Fault::Sector, 0).after(AfterFault::Clears);
     let fs = read_filesystem(&mut src).expect("mount");
     let ranges = fs.metadata_sector_ranges(&mut src).expect("ranges");
     let at = PART_START + 500;
@@ -1600,14 +1239,13 @@ fn the_ranges_hold_a_file_whose_size_came_late() {
 // A file left out of the ranges because its extents cannot be read is said.
 #[test]
 fn a_file_left_out_of_the_ranges_is_said() {
-    use fixture::bad_sector;
     let fs = fs_of(0, 1, vec![file("F", 5)]);
-    let mut src = FaultyDisc::new(MemDisc::new(), &[5], bad_sector, 0);
+    let mut src = FaultyDisc::new(MemDisc::new(), &[5], Fault::Sector, 0);
     let (ranges, events) = crate::testlog::capture(|| fs.metadata_sector_ranges(&mut src));
     ranges.expect("ranges");
     let warns = events
         .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::udf")
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "udf")
         .count();
     assert_eq!(warns, 1, "{events:?}");
 }
@@ -1615,25 +1253,13 @@ fn a_file_left_out_of_the_ranges_is_said() {
 // A drive that is not ready, or was reset, is no damage to one folder: the mount ends.
 #[test]
 fn a_drive_that_is_not_ready_ends_the_walk() {
-    fn sense(sense_key: u8, asc: u8) -> Error {
-        Error::DiscRead {
-            sector: 0,
-            status: Some(2),
-            sense: Some(crate::scsi::ScsiSense {
-                sense_key,
-                asc,
-                ascq: 0,
-            }),
-        }
-    }
-    let mount = |fault: fn() -> Error| {
+    let mount = |fault: Fault| {
         let mut src = FaultyDisc::new(damaged_stream_disc(3), &[PART_START + 30], fault, 0);
         read_filesystem(&mut src)
     };
-    assert!(mount(|| sense(2, 0x3A)).is_err());
-    assert!(mount(|| sense(6, 0x28)).is_err());
+    assert!(mount(Fault::Source).is_err());
     // A medium error costs the folder alone.
-    assert!(mount(|| sense(3, 0x11)).is_ok());
+    assert!(mount(Fault::Sector).is_ok());
 }
 
 #[test]
@@ -1648,15 +1274,14 @@ fn a_gone_source_ends_the_range_walk() {
         })
         .collect();
     let fs = fs_of(0, 1, files);
-    let mut src = FaultyDisc::new(MemDisc::new(), &[1000], || Error::SourceTerminated, 0)
-        .after(AfterFault::Dead);
+    let mut src = FaultyDisc::new(MemDisc::new(), &[1000], Fault::Ended, 0).after(AfterFault::Dead);
     let (got, events) = crate::testlog::capture(|| fs.metadata_sector_ranges(&mut src));
-    assert!(matches!(got, Err(Error::SourceTerminated)), "{got:?}");
+    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
     assert_eq!(src.reads.len(), 1);
     assert!(
         !events
             .iter()
-            .any(|e| e.level == tracing::Level::WARN && e.target == "freemkv::udf"),
+            .any(|e| e.level == tracing::Level::WARN && e.target == "udf"),
         "{events:?}"
     );
 }

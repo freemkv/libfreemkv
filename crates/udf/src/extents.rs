@@ -3,9 +3,8 @@
 
 use super::{UdfFs, read_sector};
 use crate::bytes::{le16, le32, le64};
-use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
-use crate::sector::SectorSource;
+use crate::{SECTOR_BYTES, SectorRead};
 
 /// Metadata-partition block → absolute sector, through the Metadata File's extents
 /// `(abs_start, sectors)` in file order; the last extent is open-ended.
@@ -42,7 +41,7 @@ impl MetaMap {
             }
             rel -= n;
         }
-        Err(Error::unread(0u64))
+        Err(Error::unread(0))
     }
 }
 
@@ -65,18 +64,15 @@ pub(super) struct IcbExtent {
     pub(super) recorded: bool,
 }
 
-// [`IcbExtent`] with the partition offset applied to an absolute disc LBA.
-// `recorded` travels with it: unrecorded means emit `len` zeros, don't read.
+/// An extent of a file, by its place on the disc. An unrecorded one stands for `len` zeros and
+/// is not to be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// pub(crate): only reached via internal `extents_abs_at`; the crate's public
-// surface is Drive/Disc/ScanOptions/input()/output()/numeric errors.
-pub(crate) struct AbsExtent {
+pub struct AbsExtent {
     /// Absolute disc LBA of the extent.
     pub lba: u32,
     /// Declared length of the extent in bytes.
     pub len: u32,
-    /// `false` for an ECMA-167 4/14.14.1.1 type-1 (allocated, not recorded)
-    /// extent — see [`IcbExtent::recorded`].
+    /// `false` for an ECMA-167 4/14.14.1.1 type-1 (allocated, not recorded) extent.
     pub recorded: bool,
 }
 
@@ -91,7 +87,7 @@ pub(super) struct FileEntry {
 }
 
 impl FileEntry {
-    pub(super) fn read(reader: &mut dyn SectorSource, abs: u32) -> Result<Self> {
+    pub(super) fn read(reader: &mut dyn SectorRead, abs: u32) -> Result<Self> {
         let mut icb = [0u8; SECTOR_BYTES];
         read_sector(reader, abs, &mut icb)?;
         Ok(Self { abs, icb })
@@ -173,7 +169,7 @@ impl AdChain<'_> {
     // `continues` turns it into a sector, or refuses it, before it is read.
     pub(super) fn next_extent(
         &mut self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         mut continues: impl FnMut(u32) -> Result<u32>,
     ) -> Result<Option<IcbExtent>> {
         loop {
@@ -207,7 +203,7 @@ impl AdChain<'_> {
             // failing: see the error's own documentation.
             self.blocks += 1;
             if self.blocks > MAX_AD_BLOCKS {
-                return Err(Error::UdfAdChainTooLong);
+                return Err(Error::TooManyDescriptors);
             }
         }
     }
@@ -218,7 +214,7 @@ impl UdfFs {
     // type-1 hole).
     pub(super) fn read_icb_extent(
         &self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         meta_lba: u32,
     ) -> Result<IcbExtent> {
         let extents = self.read_icb_extents(reader, meta_lba)?;
@@ -234,7 +230,7 @@ impl UdfFs {
     // `Ok(None)` for the normal extent-backed case.
     pub(super) fn read_inline_data(
         &self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         meta_lba: u32,
     ) -> Result<Option<Vec<u8>>> {
         let entry = FileEntry::read(reader, self.meta_to_abs(meta_lba)?)?;
@@ -250,7 +246,7 @@ impl UdfFs {
     // Unrecorded (type-1) extents are returned too — see [`IcbExtent`].
     pub(super) fn read_icb_extents(
         &self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         meta_lba: u32,
     ) -> Result<Vec<IcbExtent>> {
         self.read_icb_extents_noting(reader, meta_lba, &mut Vec::new())
@@ -260,7 +256,7 @@ impl UdfFs {
     // which must come in empty: it is the chain's loop guard.
     pub(super) fn read_icb_extents_noting(
         &self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         meta_lba: u32,
         seen_aeds: &mut Vec<u32>,
     ) -> Result<Vec<IcbExtent>> {
@@ -274,7 +270,7 @@ impl UdfFs {
             // no extents and no content, so the empty list.
             return match field {
                 [] => Ok(Vec::new()),
-                _ => Err(Error::UdfEmbeddedData),
+                _ => Err(Error::EmbeddedData),
             };
         }
         let mut chain = entry.chain(seen_aeds);
@@ -287,45 +283,51 @@ impl UdfFs {
 
     /// If the ICB at `meta_lba` stores its data inline (embedded, AD type 3),
     /// return the embedded bytes; `Ok(None)` for the normal extent-backed case.
-    /// Public wrapper over `read_inline_data` so the
-    /// per-file tree extractor can honor inline nav files without re-walking a
-    /// path. The caller trims to the entry's declared `size`.
-    pub fn inline_data_at(
+    /// The caller trims to the entry's declared `size`.
+    #[doc(hidden)]
+    pub fn inline_data_at<R: SectorRead + ?Sized>(
         &self,
-        reader: &mut dyn SectorSource,
+        mut reader: &mut R,
         meta_lba: u32,
     ) -> Result<Option<Vec<u8>>> {
-        self.read_inline_data(reader, meta_lba)
+        self.read_inline_data(&mut reader, meta_lba)
     }
 
-    // The size the File Entry at `meta_lba` states. `Err` for a bad tag, which the listing
-    // shows as size 0.
-    pub(crate) fn file_size_at(&self, reader: &mut dyn SectorSource, meta_lba: u32) -> Result<u64> {
-        let entry = FileEntry::read(reader, self.meta_to_abs(meta_lba)?)?;
+    /// The size the File Entry at `meta_lba` states. `Err` for a bad tag, which the listing
+    /// shows as size 0.
+    #[doc(hidden)]
+    pub fn file_size_at<R: SectorRead + ?Sized>(
+        &self,
+        mut reader: &mut R,
+        meta_lba: u32,
+    ) -> Result<u64> {
+        let entry = FileEntry::read(&mut reader, self.meta_to_abs(meta_lba)?)?;
         match entry.is_entry() {
             true => Ok(entry.info_length()),
             false => Err(Error::unread(entry.abs)),
         }
     }
 
-    // Absolute disc extents (absolute_lba, byte_length) for the ICB at meta_lba, keyed by ICB
-    // LBA rather than path. Unrecorded extents are kept but flagged.
-    pub(crate) fn extents_abs_at(
+    /// The extents of the file whose File Entry is at `meta_lba`, unrecorded ones flagged.
+    #[doc(hidden)]
+    pub fn extents_abs_at<R: SectorRead + ?Sized>(
         &self,
-        reader: &mut dyn SectorSource,
+        reader: &mut R,
         meta_lba: u32,
     ) -> Result<Vec<AbsExtent>> {
         self.extents_abs_noting(reader, meta_lba, &mut Vec::new())
     }
 
-    // [`Self::extents_abs_at`], also listing the continuation blocks it read.
-    pub(crate) fn extents_abs_noting(
+    /// [`Self::extents_abs_at`], also listing the continuation blocks it read in `aeds` (empty
+    /// on entry).
+    #[doc(hidden)]
+    pub fn extents_abs_noting<R: SectorRead + ?Sized>(
         &self,
-        reader: &mut dyn SectorSource,
+        mut reader: &mut R,
         meta_lba: u32,
         aeds: &mut Vec<u32>,
     ) -> Result<Vec<AbsExtent>> {
-        let alloc = self.read_icb_extents_noting(reader, meta_lba, aeds)?;
+        let alloc = self.read_icb_extents_noting(&mut reader, meta_lba, aeds)?;
         let mut out = Vec::with_capacity(alloc.len());
         for ext in alloc {
             let abs = self
@@ -344,21 +346,21 @@ impl UdfFs {
 
 // Load the continuation block a type-3 AD points at: an Allocation Extent Descriptor
 // (ECMA-167 4/14.5, tag 258, L_AD @20, ADs from 24). Returns (ad_start, ad_bytes).
-// A revisited, non-AED or overrunning block is an unfollowable chain (UdfAdChainTooLong).
+// A revisited, non-AED or overrunning block is an unfollowable chain (`TooManyDescriptors`).
 fn read_aed(
-    reader: &mut dyn SectorSource,
+    reader: &mut dyn SectorRead,
     abs: u32,
     block: &mut [u8; SECTOR_BYTES],
     seen: &mut Vec<u32>,
 ) -> Result<(usize, usize)> {
     if seen.contains(&abs) {
-        return Err(Error::UdfAdChainTooLong);
+        return Err(Error::TooManyDescriptors);
     }
     seen.push(abs);
     read_sector(reader, abs, block)?;
     let l_ad = le32(block, 20) as usize;
     if le16(block, 0) != 258 || l_ad > block.len() - 24 {
-        return Err(Error::UdfAdChainTooLong);
+        return Err(Error::TooManyDescriptors);
     }
     Ok((24, l_ad))
 }

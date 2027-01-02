@@ -1,7 +1,6 @@
 //! The buffered sector reader a scan reads through: a sliding read-ahead window and a
 //! permanent prefetch cache.
 
-use super::{MAX_PREFETCH_RUN_SECTORS, PREFETCH_GAP_SECTORS};
 use crate::consts::SECTOR_BYTES;
 use crate::error::Result;
 use crate::sector::SectorSource;
@@ -21,15 +20,23 @@ pub(crate) struct BufferedSectorReader<'a, S: SectorSource + ?Sized = dyn Sector
     /// Pre-fetched sector runs from bulk reads (AACS, MPLS, CLPI, etc.): one contiguous
     /// buffer per run, sorted by start LBA and disjoint, so a lookup is a binary search
     /// and the cache costs no per-sector allocation.
-    pub(super) prefetched: Vec<PrefetchRun>,
+    prefetched: Vec<PrefetchRun>,
     /// The last batch that failed, as (start, sectors): inside it sectors are read one by one.
     failed: Option<(u32, u32)>,
     // Repeats of a single sector that failed at the bus again, in this step.
     pub(crate) failed_repeats: u8,
 }
 
+// Prefetch ranges at most this far apart (16 KiB) are read as one: passing over a few sectors
+// costs a drive far less than another command, and a scan wants only the first sector of each
+// `.clpi`, which lie back to back.
+const PREFETCH_GAP_SECTORS: u32 = 8;
+
+// Cap on one contiguous `prefetch` (16 MiB), so a disc-controlled length can't drive a huge alloc.
+const MAX_PREFETCH_RUN_SECTORS: u32 = 8192;
+
 // 2048 bytes/sector → 128 Ki sectors ≈ 256 MiB of permanent prefetch cache.
-pub(super) const MAX_PREFETCH_SECTORS: u64 = 128 * 1024;
+const MAX_PREFETCH_SECTORS: u64 = 128 * 1024;
 
 // What one prefetch (`prefetch` or `prefetch_ranges`) has cached, counted against
 // MAX_PREFETCH_SECTORS, and read so far.
@@ -67,13 +74,13 @@ fn clamped_end(start: u32, count: u32) -> u32 {
 }
 
 /// One prefetched run: `data` holds whole sectors starting at `start`.
-pub(super) struct PrefetchRun {
-    pub(super) start: u32,
+struct PrefetchRun {
+    start: u32,
     data: Vec<u8>,
 }
 
 impl PrefetchRun {
-    pub(super) fn sectors(&self) -> u32 {
+    fn sectors(&self) -> u32 {
         (self.data.len() / SECTOR_BYTES) as u32
     }
 }
@@ -352,7 +359,7 @@ impl<S: SectorSource + ?Sized> BufferedSectorReader<'_, S> {
     }
 
     /// The prefetched bytes of sector `lba`, borrowed from its run.
-    pub(super) fn prefetched_sector(&self, lba: u32) -> Option<&[u8]> {
+    fn prefetched_sector(&self, lba: u32) -> Option<&[u8]> {
         self.prefetched_span(lba, 1)
     }
 
@@ -487,3 +494,7 @@ impl<S: SectorSource + ?Sized> SectorSource for BufferedSectorReader<'_, S> {
 fn hangs(source: &dyn SectorSource, got: &Result<usize>) -> bool {
     matches!(got, Err(e) if crate::keys::evidence::fatal_read_of(source, e))
 }
+
+#[cfg(test)]
+#[path = "buffered_tests.rs"]
+mod tests;

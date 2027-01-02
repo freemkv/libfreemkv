@@ -349,6 +349,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "freemkv-udf"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
 name = "freemkv-unlock"
 version = "1.8.15"
 source = "git+https://github.com/freemkv/freemkv-unlock?tag=v1.8.15#0ea4b4fde17f2172697b67dde88d46523eac76e5"
@@ -485,6 +492,7 @@ dependencies = [
  "flate2",
  "freemkv-aacs",
  "freemkv-css",
+ "freemkv-udf",
  "freemkv-unlock",
  "libc",
  "libfreemkv",

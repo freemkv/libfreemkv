@@ -23,7 +23,7 @@ impl Disc {
     ) -> Result<(Vec<u8>, Vec<u8>, u8)> {
         let inf = crate::aacs::read_first(
             &crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::UnitKey),
-            |p| udf_fs.read_file(reader, p),
+            |p| Ok(udf_fs.read_file(reader, p)?),
         )?;
         let mkb = encrypt::mkb_or_empty(reader, udf_fs)?;
         let version = Self::read_aacs_version(reader, udf_fs, &mkb)?;
@@ -40,7 +40,7 @@ impl Disc {
     ) -> Result<u8> {
         let cert = crate::aacs::read_first(
             &crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::ContentCert),
-            |p| udf_fs.read_file(reader, p),
+            |p| Ok(udf_fs.read_file(reader, p)?),
         );
         let cert = crate::keys::evidence::survivable(cert, reader)?;
         let cert_major = cert
@@ -72,7 +72,7 @@ impl Disc {
         loop {
             let buf = crate::aacs::read_first(
                 &crate::aacs::role_paths(udf_fs, crate::aacs::AacsRole::Mkb),
-                |p| udf_fs.read_file_prefix(reader, p, want),
+                |p| Ok(udf_fs.read_file_prefix(reader, p, want)?),
             )?;
             // Done when the walk ended inside `buf`, `buf` is the whole file, or the cap is
             // reached. A first record that frames nothing ends it too: more bytes do not
@@ -102,3 +102,7 @@ impl Disc {
         Self::read_aacs_inputs_from_reader(&mut reader, &udf_fs)
     }
 }
+
+#[cfg(test)]
+#[path = "aacs_inputs_tests.rs"]
+mod tests;

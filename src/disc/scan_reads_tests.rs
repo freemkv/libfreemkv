@@ -253,3 +253,15 @@ fn each_step_over_the_buffered_reader_has_its_own_repeats() {
     let sent = |lba: u32| src.reads.iter().filter(|&&l| l == lba).count();
     assert_eq!((sent(BAD + 3), sent(BAD + 4)), (1, 2));
 }
+
+// `udf` ends a walk where reading is over; over these reads one hanging sector is not that.
+#[test]
+fn a_hanging_entry_of_a_live_drive_leaves_the_ranges_ok() {
+    use crate::udf::fixture::{GenReader, fs_of, listed_file};
+    let fs = fs_of(0, 1, vec![listed_file("F", 5)]);
+    let mut r = FaultyDisc::new(GenReader::new(1), &[5], timed_out, 0);
+    let got = fs.metadata_sector_ranges(&mut ScanReads::new(&mut r));
+    assert!(got.is_ok(), "{got:?}");
+    let got = fs.metadata_sector_ranges(&mut r);
+    assert!(got.is_err(), "{got:?}");
+}

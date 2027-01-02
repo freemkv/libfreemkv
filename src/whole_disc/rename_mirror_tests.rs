@@ -1,5 +1,8 @@
+use super::rename_tests::{OverSectorSource, read_sector};
 use super::*;
+use crate::udf::NameRule;
 use crate::udf::fixture::{self, MemDisc, PART_START, dir, dir_at};
+use ::udf::image::NamePlan;
 use std::collections::BTreeSet;
 
 const MAIN: u32 = PART_START + 512;
@@ -329,7 +332,7 @@ fn planned(plan: &NamePlan, disc: &mut Disc, lba: u32) -> [u8; SECTOR_BYTES] {
 fn assert_mirror_filled(mut disc: Disc) {
     let main = sector(&mut disc.inner, MAIN_TARGET);
     let fs = crate::udf::read_filesystem(&mut disc).unwrap();
-    let plan = fs.name_plan(&mut disc, RULES).unwrap();
+    let plan = fs.rename_plan(&mut disc, RULES).unwrap();
     assert_eq!(plan.fills.len(), 1);
     assert_eq!(plan.fills[0].0, MIRROR_TARGET);
     assert_eq!(*plan.fills[0].1, main);
@@ -374,7 +377,7 @@ fn unreadable_main_directory_refuses() {
     let fs = crate::udf::read_filesystem(&mut disc).unwrap();
     disc.denied.insert(MAIN_TARGET);
     assert!(matches!(
-        fs.name_plan(&mut disc, RULES),
+        fs.rename_plan(&mut disc, RULES),
         Err(Error::DiscRead { .. })
     ));
 }
@@ -546,7 +549,7 @@ fn a_mirror_host_io_error_refuses_instead_of_filling() {
         let fs = crate::udf::read_filesystem(&mut disc).unwrap();
         disc.denied.insert(MIRROR_TARGET);
         disc.deny_with = deny_with;
-        assert!(fs.name_plan(&mut disc, RULES).is_err());
+        assert!(fs.rename_plan(&mut disc, RULES).is_err());
     }
 }
 
@@ -586,7 +589,7 @@ fn root_folder_rename_projects_to_the_duplicate_mirror() {
     assert!(renamed.find_dir("/AACS").is_none());
     assert_eq!(
         renamed
-            .read_file(&mut output, "/SCAA/Unit_Key_RO.inf")
+            .contents(&mut output, "/SCAA/Unit_Key_RO.inf")
             .unwrap(),
         b"payload"
     );
@@ -595,7 +598,7 @@ fn root_folder_rename_projects_to_the_duplicate_mirror() {
 fn assert_root_mirror_filled(mut disc: Disc) {
     let main = sector(&mut disc.inner, ROOT_MAIN);
     let fs = crate::udf::read_filesystem(&mut disc).unwrap();
-    let plan = fs.name_plan(&mut disc, FOLDER).unwrap();
+    let plan = fs.rename_plan(&mut disc, FOLDER).unwrap();
     assert_eq!(plan.fills.len(), 1);
     assert_eq!(plan.fills[0].0, ROOT_MIRROR);
     assert_eq!(*plan.fills[0].1, main);
@@ -628,7 +631,7 @@ fn a_root_mirror_that_differs_from_main_refuses() {
     disc.inner.put_bytes(ROOT_MIRROR, &bytes);
     let fs = crate::udf::read_filesystem(&mut disc).unwrap();
     assert!(matches!(
-        fs.name_plan(&mut disc, FOLDER),
+        fs.rename_plan(&mut disc, FOLDER),
         Err(Error::DiscRead { .. })
     ));
 }
@@ -657,7 +660,10 @@ fn a_root_fid_with_a_bad_crc_or_checksum_is_refused() {
         disc.inner.put_bytes(ROOT_MIRROR, &dir);
         let fs = crate::udf::read_filesystem(&mut disc).unwrap();
         assert!(
-            matches!(fs.name_plan(&mut disc, FOLDER), Err(Error::DiscRead { .. })),
+            matches!(
+                fs.rename_plan(&mut disc, FOLDER),
+                Err(Error::DiscRead { .. })
+            ),
             "{fault}"
         );
     }

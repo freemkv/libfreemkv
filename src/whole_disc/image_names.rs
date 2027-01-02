@@ -187,7 +187,8 @@ pub fn check_image_names(
         };
     };
     let mut src = Masked::new(file, unreadable);
-    let Ok(fs) = crate::udf::read_filesystem_inner(&mut src) else {
+    let src: &mut dyn SectorSource = &mut src;
+    let Ok(fs) = crate::udf::read_filesystem_inner(src) else {
         return if aacs { kept(NamesKept::Damaged) } else { None };
     };
     let rule = DECRYPTED_NAME_RULES[0];
@@ -195,7 +196,7 @@ pub fn check_image_names(
     let listed = |name: &str| entries.iter().any(|e| e.name.eq_ignore_ascii_case(name));
     match (listed(rule.from), listed(rule.to)) {
         // Re-plan to learn why the original name stayed.
-        (true, _) => match fs.name_plan(&mut src, DECRYPTED_NAME_RULES) {
+        (true, _) => match fs.name_plan(src, DECRYPTED_NAME_RULES).map_err(Error::from) {
             Err(e) => kept(NamesKept::from_plan_error(&e, unreadable)),
             Ok(_) => kept(NamesKept::Unexpected),
         },
@@ -207,7 +208,7 @@ pub fn check_image_names(
                 from: rule.to,
                 to: rule.from,
             };
-            match fs.name_plan(&mut src, &[back]) {
+            match fs.name_plan(src, &[back]).map_err(Error::from) {
                 Ok(_) => Some(DecryptedNames::Renamed {
                     mirror_sectors_restored: 0,
                 }),

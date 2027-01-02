@@ -1452,7 +1452,10 @@ fn a_locked_sets_sample_is_read_once() {
         reads: Vec::new(),
     };
     let fs = crate::udf::read_filesystem(&mut src).unwrap();
-    let lba = fs.file_extents(&mut src, "/VIDEO_TS/VTS_01_1.VOB").unwrap()[0].0;
+    let lba = fs
+        .file_extents(&mut src.image, "/VIDEO_TS/VTS_01_1.VOB")
+        .unwrap()[0]
+        .0;
     src.reads.clear();
     let css = DiscKeys::new(&fs, &mut src, None).unwrap();
     assert_eq!(css_key(&css.groups[0].keys), Some(A));
