@@ -199,7 +199,7 @@ fn a_search_leaves_a_title_that_was_selected_meanwhile() {
     test.keys(&format!("| V | {}", hex(&vuk())));
     let aacs = test.opened();
     unsafe { aacs_select_title(aacs.0, 1) };
-    let keys = UNITS.map(|key| UnitCipher::new(&key));
+    let keys = UNITS.map(|key| Some(UnitCipher::new(&key)));
     let (mut sealed, plain) = unit(&UNITS[1], 5);
     assert!(unsafe { &*aacs.0 }.search(&keys, &mut sealed));
     assert!(sealed == plain);
