@@ -4,7 +4,7 @@
 use super::{ParseResult, StreamLabel, StreamLabelType, vocab};
 use crate::CodecKind;
 use crate::language::iso639_b_to_t;
-use crate::mpls::{PlaylistStreams, Playlists, StreamEntry};
+use crate::mpls::{PlaylistStreams, Playlists, StreamEntry, numbered};
 use std::collections::HashSet;
 use udf::{SectorRead, UdfFs};
 
@@ -57,9 +57,9 @@ pub fn parse(
     (!labels.is_empty()).then(|| ParseResult::low(labels).structural())
 }
 
-/// The STN slots of playlist `{id:05}.mpls` that carry a label type, in table order, each with
-/// the stream it is and that stream's language; None when the disc has no readable one or
-/// `budget` has run out.
+/// The audio and subtitle slots of playlist `{id:05}.mpls` in table order, each with the stream it
+/// is (PID 0 when it is none of its list) and the language it states; None when the disc has no
+/// readable one or `budget` has run out.
 pub(super) fn playlist_slots(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
@@ -74,8 +74,17 @@ pub(super) fn playlist_slots(
         .iter()
         .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&file))?;
     let slots = |p: &PlaylistStreams| {
-        label_streams(p)
-            .map(|(kind, id, entry)| (kind, id, normalize_language(&entry.language)))
+        let Some(clips) = &p.clips else {
+            return Vec::new();
+        };
+        numbered(&p.streams)
+            .filter_map(|(list, _, entry)| {
+                let own = crate::stream_kind(entry) == Some(list);
+                let pid = if own { entry.pid } else { 0 };
+                let clip_id = clips.clip(pid).to_string();
+                let id = super::StreamId { clip_id, pid };
+                Some((label_type(list)?, id, normalize_language(&entry.language)))
+            })
             .collect()
     };
     if let Some(p) = playlists.streams(&entry.name) {
@@ -97,24 +106,30 @@ pub(super) fn playlist_slots(
     }
 }
 
-// The entries of a playlist that are audio or subtitles, each with its type and the stream it
-// is. None without a clip: only a clip makes a PID an identity.
+fn label_type(kind: CodecKind) -> Option<StreamLabelType> {
+    match kind {
+        CodecKind::Audio => Some(StreamLabelType::Audio),
+        CodecKind::Subtitle => Some(StreamLabelType::Subtitle),
+        CodecKind::Video | CodecKind::Unknown => None,
+    }
+}
+
+// The entries of a playlist that are audio or subtitles, each with its type, its slot and the
+// stream it is. None without a clip: only a clip makes a PID an identity.
 fn label_streams(
     playlist: &PlaylistStreams,
-) -> impl Iterator<Item = (StreamLabelType, super::StreamId, &StreamEntry)> {
+) -> impl Iterator<Item = (StreamLabelType, u16, super::StreamId, &StreamEntry)> {
     playlist.clips.iter().flat_map(move |clips| {
-        playlist.streams.iter().filter_map(move |entry| {
+        numbered(&playlist.streams).filter_map(move |(list, number, entry)| {
             // By the rule that gives the title its streams.
-            let kind = match crate::stream_kind(entry)? {
-                CodecKind::Audio => StreamLabelType::Audio,
-                CodecKind::Subtitle => StreamLabelType::Subtitle,
-                CodecKind::Video | CodecKind::Unknown => return None,
-            };
+            let kind = crate::stream_kind(entry)?;
+            // One that stands in the other list has no slot of its type.
+            let number = if kind == list { number } else { 0 };
             let id = super::StreamId {
                 clip_id: clips.clip(entry.pid).to_string(),
                 pid: entry.pid,
             };
-            Some((kind, id, entry))
+            Some((label_type(kind)?, super::slot_number(number), id, entry))
         })
     })
 }
@@ -125,12 +140,8 @@ fn add_stream_labels(
     labels: &mut Vec<StreamLabel>,
     seen: &mut HashSet<super::StreamId>,
 ) -> bool {
-    // The streams of each type so far, so the STN slot in this playlist. It is for show: these
-    // labels bind by their stream.
-    let mut slots = [0usize; 2];
-    for (kind, id, entry) in label_streams(playlist) {
-        let slot = &mut slots[kind as usize];
-        *slot += 1;
+    // The slot is for show: these labels bind by their stream.
+    for (kind, slot, id, entry) in label_streams(playlist) {
         if !seen.insert(id.clone()) {
             continue;
         }
@@ -142,7 +153,7 @@ fn add_stream_labels(
             stream_id: Some(id),
             name: language_display_name(&language),
             codec_hint: codec_name(entry.coding_type).to_string(),
-            ..StreamLabel::slot(kind, super::slot_number(*slot), language)
+            ..StreamLabel::slot(kind, slot, language)
         });
     }
     true
