@@ -85,6 +85,7 @@ impl DropCount {
 }
 
 /// Per-stream decodability state; see the module docs.
+#[derive(Default)]
 pub(crate) struct Decodable {
     /// Anchors the output holds, saturating at 2.
     held: u8,
@@ -128,23 +129,8 @@ pub(super) const WRAP_NS: i64 = crate::timeline::PTS_WRAP_NS;
 impl Decodable {
     pub(crate) fn new(strict: bool) -> Self {
         Self {
-            held: 0,
-            rap_closed: false,
-            rap_pts: None,
-            gap: false,
-            after_gap: false,
-            last_kept: false,
-            drops: DropCount::default(),
-            carry_discontinuity: false,
-            high: None,
-            last: None,
-            period: None,
-            seg_period: None,
-            seg_steps: 0,
-            last_decode: None,
-            wrap: 0,
-            unobserved: 0,
             strict,
+            ..Self::default()
         }
     }
 
@@ -390,23 +376,19 @@ impl PictureOut {
         need: Need,
     ) -> Vec<AccessUnit> {
         frame.discontinuity = std::mem::take(&mut self.gap);
-        // Reordering assigns its own times; without it a missing one must not read as 0.
-        frame.pts_ns = if self.reorders() {
-            explicit.unwrap_or(0)
-        } else {
-            pts_or_last(explicit, &mut self.last_pts_ns)
-        };
         match self.reorder.as_mut() {
+            // The reorderer assigns its own times.
             Some(r) => {
                 self.needs.push_back(need);
                 let out = r.push_ordered(explicit, order, frame);
                 self.decide(out)
             }
-            None => self
-                .decodable
-                .admit(frame, need, explicit, dts)
-                .into_iter()
-                .collect(),
+            None => {
+                // A missing time must not read as 0.
+                frame.pts_ns = pts_or_last(explicit, &mut self.last_pts_ns);
+                let kept = self.decodable.admit(frame, need, explicit, dts);
+                kept.into_iter().collect()
+            }
         }
     }
 

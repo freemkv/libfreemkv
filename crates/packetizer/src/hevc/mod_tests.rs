@@ -1,5 +1,11 @@
 use super::*;
 
+fn length_prefixed_to_annex_b(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_length_prefixed_as_annex_b_sized(&mut out, data, 4);
+    out
+}
+
 #[test]
 fn avcc_extracts_sps_and_pps() {
     // header(5) numSPS=1 spsLen=2 SPS=[0x67,0x42] numPPS=1 ppsLen=1
@@ -51,8 +57,18 @@ fn length_prefixed_converts_to_annex_b() {
 }
 
 #[test]
-fn fewer_bytes_than_a_prefix_give_nothing() {
-    assert!(length_prefixed_to_annex_b(&[0xAA, 0xBB, 0xCC]).is_empty());
+fn input_without_a_whole_nal_gives_nothing() {
+    for (name, data) in [
+        ("empty", &[][..]),
+        ("fewer bytes than a prefix", &[0xAA, 0xBB, 0xCC]),
+        ("only zero-length NALs", &[0; 8]),
+        (
+            "a length past the end",
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0x11, 0x22],
+        ),
+    ] {
+        assert!(length_prefixed_to_annex_b(data).is_empty(), "{name}");
+    }
 }
 
 #[test]
@@ -68,29 +84,6 @@ fn mid_nal_truncation_drops_trailing_nal_keeps_prefix() {
     let got = length_prefixed_to_annex_b(&raw);
     let want = [0x00, 0x00, 0x00, 0x01, 0x11, 0x22];
     assert_eq!(&got[..], &want[..]);
-}
-
-#[test]
-fn leading_annex_b_start_code_passes_through() {
-    // Genuine Annex B beginning with 00 00 00 01 must NOT be reframed:
-    // the start code would otherwise parse as a u32-BE length of 1.
-    let raw = [
-        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xDE, 0xAD, // NAL 1
-        0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xBE, 0xEF, // NAL 2
-    ];
-    let got = length_prefixed_to_annex_b(&raw);
-    assert_eq!(
-        &got[..],
-        &raw[..],
-        "Annex B input must pass through verbatim"
-    );
-}
-
-#[test]
-fn leading_three_byte_start_code_passes_through() {
-    let raw = [0x00, 0x00, 0x01, 0x26, 0x01, 0xDE, 0xAD];
-    let got = length_prefixed_to_annex_b(&raw);
-    assert_eq!(&got[..], &raw[..]);
 }
 
 #[test]
@@ -127,18 +120,6 @@ fn zero_length_nal_is_skipped_not_bare_start_code() {
         0x00, 0x00, 0x00, 0x01, 0xDD, 0xEE, // second NAL (zero-length skipped)
     ];
     assert_eq!(&got[..], &want[..]);
-}
-
-#[test]
-fn all_zero_length_nals_emit_nothing() {
-    // A buffer of only zero-length prefixes parses as length-prefixed
-    // but yields no NALs — output must be empty, not a pass-through of
-    // the raw zero bytes.
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&0u32.to_be_bytes());
-    buf.extend_from_slice(&0u32.to_be_bytes());
-    let got = length_prefixed_to_annex_b(&buf);
-    assert!(got.is_empty(), "expected empty output, got {got:?}");
 }
 
 #[test]
@@ -248,25 +229,10 @@ fn hvcc_truncated_length_field_itself_stops() {
     assert_eq!(&out[..], &[0x00, 0x00, 0x00, 0x01, 0x42, 0x01]);
 }
 
-#[test]
-fn hvcc_array_header_truncated_stops_outer_loop() {
-    // numArrays claims 3 but only one array's header fits (offset + 3 > len).
-    // The outer loop must break, not read out of bounds.
-    let mut hvcc = vec![0u8; 22];
-    hvcc.push(3); // numArrays = 3 (lie)
-    hvcc.push(32);
-    hvcc.extend_from_slice(&1u16.to_be_bytes());
-    hvcc.extend_from_slice(&2u16.to_be_bytes());
-    hvcc.extend_from_slice(&[0x40, 0x01]);
-    // No bytes for arrays 2 and 3 → outer loop's `offset + 3 > len` breaks.
-    let out = hvcc_to_annex_b(&hvcc).expect("the one present NAL");
-    assert_eq!(&out[..], &[0x00, 0x00, 0x00, 0x01, 0x40, 0x01]);
-}
-
 // An hvcC ending 1-2 bytes into the next array header is truncated, not read past its end.
 #[test]
 fn hvcc_cut_inside_an_array_header_is_truncated_not_out_of_bounds() {
-    for tail in [&[32u8][..], &[32, 0]] {
+    for tail in [&[][..], &[32], &[32, 0]] {
         let mut hvcc = vec![0u8; 22];
         hvcc.push(2); // numArrays = 2
         hvcc.push(32);
@@ -280,51 +246,24 @@ fn hvcc_cut_inside_an_array_header_is_truncated_not_out_of_bounds() {
     }
 }
 
-// --- length_prefixed_to_annex_b additional branches ---
-
-#[test]
-fn empty_input_yields_empty() {
-    // Empty input → empty output (no pass-through of nothing).
-    assert!(length_prefixed_to_annex_b(&[]).is_empty());
-}
-
-#[test]
-fn single_nal_length_prefix() {
-    // One NAL: 4-byte len + body → one Annex B NAL.
-    let mut buf = 5u32.to_be_bytes().to_vec();
-    buf.extend_from_slice(&[0x26, 0x01, 0xAA, 0xBB, 0xCC]);
-    let got = length_prefixed_to_annex_b(&buf);
-    let mut want = START_CODE.to_vec();
-    want.extend_from_slice(&[0x26, 0x01, 0xAA, 0xBB, 0xCC]);
-    assert_eq!(got, want);
-}
-
-#[test]
-fn a_length_past_the_end_gives_nothing() {
-    let raw = [0xFF, 0xFF, 0xFF, 0xFF, 0x11, 0x22];
-    assert!(length_prefixed_to_annex_b(&raw).is_empty());
-}
-
 #[test]
 fn append_into_caller_buffer_preserves_existing() {
-    // append_length_prefixed_as_annex_b writes into a caller buffer without
+    // append_length_prefixed_as_annex_b_sized writes into a caller buffer without
     // clobbering its existing contents (hot-path no-alloc API).
     let mut out = vec![0xDE, 0xAD];
     let mut nal = 2u32.to_be_bytes().to_vec();
     nal.extend_from_slice(&[0x11, 0x22]);
-    append_length_prefixed_as_annex_b(&mut out, &nal);
+    append_length_prefixed_as_annex_b_sized(&mut out, &nal, 4);
     let mut want = vec![0xDE, 0xAD];
     want.extend_from_slice(&START_CODE);
     want.extend_from_slice(&[0x11, 0x22]);
     assert_eq!(out, want);
 }
 
-/// ISO/IEC 14496-15 §5.3.3.1.2 (avcC byte 4) and §8.3.3.1.2 (hvcC byte 21)
-/// each carry `lengthSizeMinusOne` in the low 2 bits. Nothing in the crate
-/// read it, so every conversion assumed a 4-octet prefix.
+/// ISO/IEC 14496-15 §5.3.3.1.2 (avcC byte 4) and §8.3.3.1.2 (hvcC byte 21) each carry
+/// `lengthSizeMinusOne` in the low 2 bits.
 #[test]
 fn nal_length_size_is_read_from_the_configuration_record() {
-    use titles::Codec;
     // avcC: byte 4 = 0xFF → lengthSizeMinusOne 3 → 4-octet prefixes.
     let mut avcc = vec![0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1];
     assert_eq!(nal_length_size(Codec::H264, Some(&avcc)), 4);
@@ -354,9 +293,7 @@ fn nal_length_size_is_read_from_the_configuration_record() {
     );
 }
 
-// Regression (silent corruption): a source declaring 2-octet NAL lengths
-// was reframed by reading the first FOUR octets as one u32-BE length,
-// which passed the whole frame through verbatim with no start codes.
+// 2-octet NAL lengths must not be read as one 4-octet length.
 #[test]
 fn two_octet_length_prefixes_convert_instead_of_leaking_raw_bytes() {
     // Two NALs with 2-octet prefixes: [0x00 0x03][3 bytes][0x00 0x02][2 bytes]
@@ -375,7 +312,7 @@ fn two_octet_length_prefixes_convert_instead_of_leaking_raw_bytes() {
 
     // The 4-octet assumption reads a length past the end.
     let mut assumed_four = Vec::new();
-    append_length_prefixed_as_annex_b(&mut assumed_four, &data);
+    append_length_prefixed_as_annex_b_sized(&mut assumed_four, &data, 4);
     assert!(assumed_four.is_empty(), "a wrong width finds no NAL");
 }
 
@@ -413,21 +350,12 @@ fn one_octet_length_prefixes_and_out_of_range_width() {
 
     // width 0 and width 9 both clamp to DEFAULT_NAL_LENGTH_SIZE.
     let mut four = Vec::new();
-    append_length_prefixed_as_annex_b(&mut four, &data);
+    append_length_prefixed_as_annex_b_sized(&mut four, &data, 4);
     for bad in [0usize, 9] {
         let mut clamped = Vec::new();
         append_length_prefixed_as_annex_b_sized(&mut clamped, &data, bad);
         assert_eq!(clamped, four, "an impossible width clamps to 4");
     }
-}
-
-#[test]
-fn starts_with_start_code_detects_both_forms() {
-    assert!(starts_with_start_code(&[0x00, 0x00, 0x00, 0x01, 0x42]));
-    assert!(starts_with_start_code(&[0x00, 0x00, 0x01, 0x42]));
-    assert!(!starts_with_start_code(&[0x00, 0x00, 0x02, 0x42]));
-    assert!(!starts_with_start_code(&[0x42, 0x00, 0x00, 0x01]));
-    assert!(!starts_with_start_code(&[]));
 }
 
 #[test]
@@ -445,17 +373,6 @@ fn avcc_truncated_pps_keeps_sps() {
 fn avcc_missing_pps_count_is_truncated() {
     let avcc = [1, 0x42, 0x00, 0x1F, 0xFF, 0xE1, 0, 2, 0x67, 0x42];
     let (out, truncated) = avcc_parse(&avcc);
-    assert!(out.is_some());
-    assert!(truncated);
-}
-
-#[test]
-fn hvcc_cut_array_header_is_truncated() {
-    // Two arrays declared; the first (one 2-byte NAL) parses, the second header is absent.
-    let mut hvcc = vec![0u8; 22];
-    hvcc.push(2);
-    hvcc.extend_from_slice(&[0x20, 0, 1, 0, 2, 0x40, 0x01]);
-    let (out, truncated) = hvcc_parse(&hvcc);
     assert!(out.is_some());
     assert!(truncated);
 }

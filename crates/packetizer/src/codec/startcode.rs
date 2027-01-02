@@ -1,20 +1,11 @@
-//! Shared MPEG/Annex-B start-code scanning helpers, and the bitstream readers over them.
-//!
-//! H.264, HEVC, MPEG-2 and the MPEG-2 Program Stream demuxer all locate the
-//! 3-byte `00 00 01` start-code prefix to delimit NAL units / PES units. A
-//! single memchr-backed implementation lives here so every caller gets the
-//! same SIMD-accelerated scan instead of a hand-rolled byte-by-byte loop.
+//! Shared MPEG/Annex-B start-code (`00 00 01`) scanning, and the bitstream readers over it.
 
 use memchr::memmem::Finder;
 use std::sync::LazyLock;
 
 /// Find the position of the next start code (`00 00 01`) at or after `from`.
-///
-/// Backed by one prebuilt `memchr::memmem::Finder` for SIMD-accelerated bytestring search. On
-/// AVX2-capable x86_64 this runs several times faster than a byte-by-byte scan;
-/// on a 200 KB UHD HEVC frame the saving is in the hundreds of microseconds per
-/// call. The reported offset is the start of the `00 00 01` triple, so a 4-byte
-/// `00 00 00 01` start code is reported at the second `00`.
+/// The offset is that of the `00 00 01` triple, so a 4-byte `00 00 00 01` start code is
+/// reported at its second `00`.
 pub fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
     if data.len() < from + 3 {
         return None;
@@ -34,25 +25,6 @@ pub(crate) fn find_code(data: &[u8], from: usize, want: u8) -> Option<usize> {
             return Some(sc);
         }
         pos = sc + 4;
-    }
-    None
-}
-
-/// Skip past the start code at position `pos`, returning the first byte after
-/// it. Handles both the 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) forms.
-/// Returns `None` if `pos` does not begin a start code or the buffer is too
-/// short to contain one.
-pub fn skip_start_code(data: &[u8], pos: usize) -> Option<usize> {
-    if pos + 2 >= data.len() {
-        return None;
-    }
-    if data[pos] == 0x00 && data[pos + 1] == 0x00 {
-        if pos + 3 < data.len() && data[pos + 2] == 0x00 && data[pos + 3] == 0x01 {
-            return Some(pos + 4); // 4-byte start code
-        }
-        if data[pos + 2] == 0x01 {
-            return Some(pos + 3); // 3-byte start code
-        }
     }
     None
 }
@@ -190,8 +162,8 @@ impl<'a> Iterator for NalIterator<'a> {
                 return None;
             }
 
-            // Skip the start code at current position
-            let nal_start = skip_start_code(self.data, self.pos)?;
+            // `pos` is a found `00 00 01`.
+            let nal_start = self.pos + 3;
 
             // Find next start code (or end of data)
             let nal_end = find_start_code(self.data, nal_start).unwrap_or(self.data.len());

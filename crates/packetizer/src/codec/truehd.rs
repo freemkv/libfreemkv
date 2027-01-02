@@ -10,6 +10,7 @@
 //! AC-3 frames (interleaved, same PID) start with sync 0x0B77; skipped —
 //! only TrueHD access units are emitted.
 
+use super::ac3::MAX_UNITS_PER_CALL;
 use super::crc::crc16_mlp;
 use super::dropgate::DropTally;
 use super::{AccessUnit, CodecParser, Packet, pts_to_ns};
@@ -42,14 +43,9 @@ const AU_DURATION_NS: i64 = 833_333;
 // kHz constant would run ~8.95% fast on these (rare) streams.
 const AU_DURATION_NS_441: i64 = 907_029;
 
-// Backstop on the reassembly buffer, parity with the AC-3/DTS/PGS caps. The parse loop
-// already drains every complete AU, so the residue never exceeds one AU (8190 bytes) and
-// this does not fire today; it bounds memory if that loop changes.
+// Backstop on the reassembly buffer, parity with the AC-3/DTS/PGS caps. The parse loop can
+// wait with a run of zero headers still buffered, so the residue may pass one AU.
 const MAX_TRUEHD_BUF: usize = 256 * 1024;
-
-// Frames one call may return. Real units average far more than the 256 bytes this allows for
-// in a full buffer.
-const MAX_UNITS_PER_CALL: usize = 65_536;
 
 pub struct TrueHdParser {
     /// Bytes assembled across PES packets, each attributable to the packet
@@ -115,16 +111,6 @@ impl TrueHdParser {
         }
     }
 
-    /// Access units dropped as undecodable so far.
-    pub fn dropped_frames(&self) -> u64 {
-        self.tally.dropped_frames()
-    }
-
-    /// Total decoded duration (ns) of dropped access units.
-    pub fn dropped_duration_ns(&self) -> u64 {
-        self.tally.dropped_duration_ns()
-    }
-
     // Decide whether an AU is corrupt, updating `num_substreams` from a valid major sync.
     fn au_check(&mut self, au: &[u8], is_major_sync: bool) -> AuCheck {
         let mut header_size = 4;
@@ -164,20 +150,14 @@ impl TrueHdParser {
         }
     }
 
-    // Size (bytes) of the AC-3 frame at the buffer head: Unmappable/NeedMore/ Frame(n).
-    fn ac3_frame_at_head(&self) -> Ac3Size {
+    // Size of the AC-3 frame at the buffer head: `None` until it is all buffered, `Some(0)` for
+    // a reserved fscod or frmsizecod, which maps to no size.
+    fn ac3_frame_at_head(&self) -> Option<usize> {
         if self.acc.len() < 6 {
-            return Ac3Size::NeedMore;
+            return None;
         }
         let frame_bytes = super::ac3::ac3_frame_size(self.acc.as_slice());
-        if frame_bytes == 0 {
-            // Reserved fscod or out-of-range frmsizecod → unmappable header.
-            return Ac3Size::Unmappable;
-        }
-        if self.acc.len() < frame_bytes {
-            return Ac3Size::NeedMore;
-        }
-        Ac3Size::Frame(frame_bytes)
+        (self.acc.len() >= frame_bytes).then_some(frame_bytes)
     }
 
     // Whether the bytes at `off` read as a TrueHD unit: a major sync, or a header whose parity
@@ -266,7 +246,7 @@ impl TrueHdParser {
                 match self.ac3_frame_at_head() {
                     // Not AC-3: a TrueHD unit may start with these bytes. Otherwise drop
                     // the two and resync.
-                    Ac3Size::Unmappable => match self.truehd_at(0) {
+                    Some(0) => match self.truehd_at(0) {
                         Some(true) => {}
                         None if !eos => break,
                         _ => {
@@ -274,8 +254,8 @@ impl TrueHdParser {
                             continue;
                         }
                     },
-                    Ac3Size::NeedMore => break, // wait for the rest of the frame
-                    Ac3Size::Frame(skip) => {
+                    None => break, // wait for the rest of the frame
+                    Some(skip) => {
                         let buf = self.acc.as_slice();
                         let ac3_next = buf[skip..].starts_with(&AC3_SYNC);
                         let unit_next = self.truehd_at(skip);
@@ -430,7 +410,7 @@ impl TrueHdParser {
                         // Re-seed from the packet this unit starts in: early by the units
                         // before it there, never before the drop-forward began.
                         if std::mem::take(&mut self.misframed)
-                            && let Some(p) = self.acc.front().presentation_ns()
+                            && let Some(p) = self.acc.front().pts_ns
                         {
                             let reset = p < self.resync_from - DISCONTINUITY_BACKSTEP_NS;
                             pts = if reset { p } else { p.max(self.resync_from) };
@@ -569,16 +549,6 @@ enum AuCheck {
     Ok,
 }
 
-/// Outcome of sizing the AC-3 frame at the TrueHD buffer head.
-enum Ac3Size {
-    /// fscod/frmsizecod don't map to a real frame size — resync, don't wait.
-    Unmappable,
-    /// A valid size, but the frame is not fully buffered yet.
-    NeedMore,
-    /// A complete `n`-byte AC-3 frame is buffered.
-    Frame(usize),
-}
-
 // --- MLP/TrueHD access-unit integrity (per the MLP/TrueHD bitstream spec) ---
 
 // Major-sync header size: base 28, plus `2 + extensions*2` when a TrueHD sync sets the
@@ -591,10 +561,7 @@ fn mlp_major_sync_header_size(ms: &[u8]) -> Option<usize> {
     if ms.starts_with(&MAJOR_SYNC) && ms[25] & 1 != 0 {
         size += 2 + ((ms[26] >> 4) as usize) * 2;
     }
-    if ms.len() < size {
-        return None;
-    }
-    Some(size)
+    (ms.len() >= size).then_some(size)
 }
 
 // Validate the major-sync header checksum (CRC-16, poly 0x002D, byte- reversed vs standard).
@@ -646,7 +613,7 @@ impl CodecParser for TrueHdParser {
     }
 
     fn parse_into(&mut self, pes: Packet, frames: &mut Vec<AccessUnit>) {
-        // B1: a concealed/lost gap means the buffered TrueHD AU is TRUNCATED.
+        // A concealed/lost gap means the buffered TrueHD AU is TRUNCATED.
         // Splicing post-gap bytes onto it corrupts framing; drop the partial so
         // PTS re-seeds from the post-gap PES. Handled before the empty-data guard (defensive).
         if pes.discontinuity {
@@ -727,10 +694,6 @@ impl CodecParser for TrueHdParser {
         frames
     }
 
-    fn codec_private(&self) -> Option<Vec<u8>> {
-        None
-    }
-
     fn lost_units(&self) -> u64 {
         self.tally.lost_units()
     }
@@ -738,18 +701,15 @@ impl CodecParser for TrueHdParser {
 
 /// Per-bit channel counts for the TrueHD 8-channel and 6-channel presentation
 /// channel-assignment masks (per the MLP/TrueHD bitstream spec). Some
-/// bits denote a stereo pair (2), others a single channel (1).
+/// bits denote a stereo pair (2), others a single channel (1). The 6-channel mask's five bits
+/// mean what the first five of the 8-channel one do.
 const THD_8CH: [u8; 13] = [2, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 1, 1];
-const THD_6CH: [u8; 5] = [2, 1, 1, 2, 2];
 
-// The channel mask of the richest presentation, and whether it is the 8-channel one (13 bits)
-// or the 6-channel one (5 bits).
-fn presentation(format_info: u32) -> Option<(u32, bool)> {
-    match (format_info & 0x1FFF, (format_info >> 15) & 0x1F) {
-        (0, 0) => None,
-        (0, ch6) => Some((ch6, false)),
-        (ch8, _) => Some((ch8, true)),
-    }
+// The channel mask of the richest presentation: the 8-channel one (13 bits), else the
+// 6-channel one (5 bits).
+fn presentation(format_info: u32) -> Option<u32> {
+    let (ch8, ch6) = (format_info & 0x1FFF, (format_info >> 15) & 0x1F);
+    Some(if ch8 != 0 { ch8 } else { ch6 }).filter(|&mask| mask != 0)
 }
 
 /// Decode the true channel count from a TrueHD major-sync `format_info` word
@@ -758,9 +718,8 @@ fn presentation(format_info: u32) -> Option<(u32, bool)> {
 /// present, else the 6-channel (5.1) one. This is the real layout that the MPLS
 /// `audio_format` base field (often 5.1 even on a 7.1/Atmos track) understates.
 pub fn truehd_channels(format_info: u32) -> Option<u8> {
-    let (mask, eight) = presentation(format_info)?;
-    let table: &[u8] = if eight { &THD_8CH } else { &THD_6CH };
-    let counted = table
+    let mask = presentation(format_info)?;
+    let counted = THD_8CH
         .iter()
         .enumerate()
         .filter(|(i, _)| mask & (1 << i) != 0);
@@ -770,10 +729,9 @@ pub fn truehd_channels(format_info: u32) -> Option<u8> {
 /// LFE channels (bit 2 LFE, 8ch bit 12 LFE2) within the presentation
 /// `truehd_channels` counts, so the caller can split `N.M`.
 pub fn truehd_lfe(format_info: u32) -> u8 {
-    let Some((mask, eight)) = presentation(format_info) else {
-        return 0;
-    };
-    u8::from(mask & (1 << 2) != 0) + u8::from(eight && mask & (1 << 12) != 0)
+    presentation(format_info).map_or(0, |mask| {
+        u8::from(mask & (1 << 2) != 0) + u8::from(mask & (1 << 12) != 0)
+    })
 }
 
 /// Real sample rate (Hz) from a TrueHD major-sync `format_info` word.
@@ -799,9 +757,7 @@ pub fn truehd_sample_rate_hz(format_info: u32) -> Option<u32> {
 ///
 /// Derived from the same whitelisted rate as [`truehd_sample_rate_hz`]: the
 /// 44.1 kHz family (44.1 / 88.2 / 176.4 kHz) is `907_029` ns; everything else —
-/// the entire 48 kHz family AND any unrecognised rate — keeps the exact current
-/// `833_333` default, so the common case and all unknown/garbage inputs are
-/// byte-identical to prior behaviour.
+/// the entire 48 kHz family AND any unrecognised rate — is the `833_333` default.
 pub fn truehd_au_duration_ns(format_info: u32) -> i64 {
     match truehd_sample_rate_hz(format_info) {
         Some(44100) | Some(88200) | Some(176400) => AU_DURATION_NS_441,

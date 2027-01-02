@@ -32,3 +32,36 @@ pub fn pes_packet(pid: u16, pts: Option<i64>, data: Vec<u8>) -> Packet {
         discontinuity: false,
     }
 }
+
+// A PES of the audio tests' PID.
+pub fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
+    pes_packet(0x1100, pts, data)
+}
+
+// A xorshift for the property fuzzes; seed it through `mix`.
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next_u64() % n.max(1)
+    }
+    pub fn chance(&mut self, per_mille: u64) -> bool {
+        self.below(1000) < per_mille
+    }
+    pub fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.next_u64() as u8).collect()
+    }
+}
+
+// splitmix64's finaliser: distinct, well-mixed seeds for consecutive inputs (never 0).
+pub fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) | 1
+}

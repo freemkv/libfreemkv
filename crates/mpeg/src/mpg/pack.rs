@@ -41,7 +41,7 @@ pub fn pack_header(scr27: u64, mux_rate: u32, stuffing: usize) -> Vec<u8> {
     h.push((mux_rate >> 14) as u8);
     h.push((mux_rate >> 6) as u8);
     h.push((((mux_rate & 0x3F) << 2) | 0x03) as u8);
-    // Two marker bits are part of the byte above; reserved '11111', pack_stuffing_length.
+    // reserved '11111', pack_stuffing_length.
     h.push(0xF8 | stuffing as u8);
     h.extend(std::iter::repeat_n(0xFF, stuffing));
     h
@@ -52,7 +52,7 @@ pub(crate) use super::pstd::BufferSpec as Bound;
 
 /// `system_header()` (MS-5): every flag 0 (design §2.3, MPG2-9), `reserved_bits` all ones
 /// (MS-6), then each stream's bound exactly once (MS-7).
-pub(crate) fn system_header(audio_bound: u8, video_bound: u8, bounds: &[Bound]) -> Vec<u8> {
+pub(crate) fn system_header(audio_bound: u8, bounds: &[Bound]) -> Vec<u8> {
     // MS-5 syntax, MS-6 bounds and reserved_bits, MS-7 one bound per stream.
     let mut h = vec![0x00, 0x00, 0x01, 0xBB, 0, 0];
     h.push(0x80 | (RATE_BOUND >> 15) as u8);
@@ -60,8 +60,8 @@ pub(crate) fn system_header(audio_bound: u8, video_bound: u8, bounds: &[Bound]) 
     h.push((((RATE_BOUND & 0x7F) << 1) | 1) as u8);
     // audio_bound (6) | fixed_flag 0 | CSPS_flag 0.
     h.push(audio_bound.min(32) << 2);
-    // system_audio_lock_flag 0 | system_video_lock_flag 0 | marker | video_bound (5).
-    h.push(0x20 | video_bound.min(16));
+    // system_audio_lock_flag 0 | system_video_lock_flag 0 | marker | video_bound (5): one.
+    h.push(0x21);
     // packet_rate_restriction_flag 0 | reserved_bits '111 1111'.
     h.push(0x7F);
     for b in bounds {

@@ -36,22 +36,6 @@ impl PesFacts {
             discontinuity: pes.discontinuity,
         }
     }
-
-    // Same facts with the presentation time replaced by one the parser resolved
-    // itself, for a packet with no timestamp continuing an earlier base.
-    // Attribution is unchanged: still this packet's bytes and source offset.
-    pub(crate) fn with_pts_ns(self, pts_ns: i64) -> Self {
-        Self {
-            pts_ns: Some(pts_ns),
-            ..self
-        }
-    }
-
-    // This unit's presentation time in nanoseconds — the ONE derivation. PTS and DTS differ for
-    // reordering (B-frame) streams, so video derives display order itself.
-    pub(crate) fn presentation_ns(&self) -> Option<i64> {
-        self.pts_ns
-    }
 }
 
 // Test-only count of the marks visited or copied, pinning the work bounds of its users.
@@ -60,14 +44,9 @@ thread_local! {
     pub(crate) static MARK_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Internal hard cap on buffered bytes — defense-in-depth, mirroring
-/// reorder.rs's `MAX_GOP_BYTES`/`MAX_GOP_FRAMES`. Even a caller that never
-/// drains (a misbehaving or crafted-input codec) cannot grow this buffer
-/// without bound: a push past the cap first drops the OLDEST bytes, so attribution
-/// of the surviving bytes stays correct. Real
-/// callers cap their own access units far below this (DTS at 64 KiB), so this only ever
-/// fires on pathological input. Bounding the bytes also bounds the mark count, since
-/// every mark is anchored to at least one byte.
+/// Hard cap on buffered bytes, for a caller that never drains: a push past it drops the
+/// OLDEST bytes. Real access units are far smaller (DTS at 64 KiB). Every mark is anchored
+/// to a byte, so this bounds the marks too.
 pub(super) const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Bytes accumulated across PES packets, each byte attributable to the packet
@@ -143,7 +122,7 @@ impl PesBuf {
     fn add_mark(&mut self, facts: PesFacts) {
         let at = self.base + self.len() as u64;
         self.marks.push_back((at, facts));
-        if let Some(ns) = facts.presentation_ns() {
+        if let Some(ns) = facts.pts_ns {
             self.timed.push_back((at, ns));
         }
     }
@@ -237,11 +216,7 @@ impl PesBuf {
     // default to absent, which is what an unattributed byte honestly is.
     #[cfg(test)]
     pub(crate) fn seed(&mut self, data: &[u8]) {
-        self.buf.clear();
-        self.head = 0;
-        self.base = 0;
-        self.marks.clear();
-        self.timed.clear();
+        self.clear();
         self.buf.extend_from_slice(data);
     }
 

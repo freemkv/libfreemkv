@@ -1,10 +1,5 @@
 use super::*;
-use crate::Packet;
-use crate::test_util::{audio_stream, pes_packet};
-
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
-    pes_packet(0x1100, pts, data)
-}
+use crate::test_util::{audio_stream, make_pes};
 
 /// BD PES: payload_size(2), channel_assignment<<4 | 48 kHz, bits_code<<6.
 fn bd(ch_assign: u8, bits_code: u8, pcm: &[u8]) -> Vec<u8> {
@@ -20,21 +15,8 @@ fn dvd(quant_freq_ch: u8, pcm: &[u8]) -> Vec<u8> {
     v
 }
 
-/// One 16-bit sample per channel, each channel's bytes = its index.
-fn frame16(order: &[u8]) -> Vec<u8> {
-    order.iter().flat_map(|&c| [c, c]).collect()
-}
-
 fn all(frames: &[AccessUnit]) -> Vec<u8> {
     frames.iter().flat_map(|f| f.data.clone()).collect()
-}
-
-#[test]
-fn reserved_header_code_is_counted() {
-    let mut p = LpcmParser::new();
-    // bits_code 0 is reserved for BD LPCM.
-    assert!(p.parse(&make_pes(bd(3, 0, &[0; 8]), Some(0))).is_empty());
-    assert_eq!(p.dropped_frames(), 1);
 }
 
 #[test]
@@ -65,45 +47,6 @@ fn bd_stereo_24bit_passes_through() {
 }
 
 #[test]
-fn bd_mono_drops_the_pad_channel() {
-    // Mono is coded as 2 channels; the second is padding.
-    let mut p = LpcmParser::new();
-    let f = p.parse(&make_pes(
-        bd(1, 1, &[0x11, 0x12, 0, 0, 0x21, 0x22, 0, 0]),
-        Some(0),
-    ));
-    assert_eq!(f[0].data, &[0x11, 0x12, 0x21, 0x22]);
-}
-
-#[test]
-fn bd_odd_channel_24bit_drops_the_pad_channel() {
-    // 3/0 (L R C) at 24-bit: 4 coded channels, last is padding.
-    let mut p = LpcmParser::new();
-    let src = [1, 1, 1, 2, 2, 2, 3, 3, 3, 9, 9, 9];
-    let f = p.parse(&make_pes(bd(4, 3, &src), Some(0)));
-    assert_eq!(f[0].data, vec![1, 1, 1, 2, 2, 2, 3, 3, 3]);
-}
-
-#[test]
-fn bd_51_16bit_moves_lfe_to_wave_order() {
-    // BD L R C Ls Rs LFE -> L R C LFE Ls Rs (ffmpeg 5POINT1 mapping).
-    let mut p = LpcmParser::new();
-    let f = p.parse(&make_pes(bd(9, 1, &frame16(&[0, 1, 2, 3, 4, 5])), Some(0)));
-    assert_eq!(f[0].data, frame16(&[0, 1, 2, 5, 3, 4]));
-}
-
-#[test]
-fn bd_71_16bit_reorders_to_wave_order() {
-    // BD L R C Ls Lrs Rrs Rs LFE -> L R C LFE Lrs Rrs Ls Rs (ffmpeg 7POINT1).
-    let mut p = LpcmParser::new();
-    let f = p.parse(&make_pes(
-        bd(11, 1, &frame16(&[0, 1, 2, 3, 4, 5, 6, 7])),
-        Some(0),
-    ));
-    assert_eq!(f[0].data, frame16(&[0, 1, 2, 7, 4, 5, 3, 6]));
-}
-
-#[test]
 fn bd_71_24bit_reorders_to_wave_order() {
     let mut p = LpcmParser::new();
     let src: Vec<u8> = (0..8u8).flat_map(|c| [c; 3]).collect();
@@ -113,17 +56,6 @@ fn bd_71_24bit_reorders_to_wave_order() {
         .flat_map(|&c| [c; 3])
         .collect();
     assert_eq!(f[0].data, want);
-}
-
-#[test]
-fn bd_70_reorders_and_drops_pad() {
-    // BD L R C Ls Lrs Rrs Rs <pad> -> L R C Lrs Rrs Ls Rs (ffmpeg 7POINT0).
-    let mut p = LpcmParser::new();
-    let f = p.parse(&make_pes(
-        bd(10, 1, &frame16(&[0, 1, 2, 3, 4, 5, 6, 7])),
-        Some(0),
-    ));
-    assert_eq!(f[0].data, frame16(&[0, 1, 2, 4, 5, 3, 6]));
 }
 
 #[test]
@@ -139,7 +71,7 @@ fn bd_short_or_header_only_pes_dropped() {
 
 #[test]
 fn reserved_header_drops_the_packet() {
-    // ffmpeg rejects reserved channel/rate/depth codes (INVALIDDATA); so do we.
+    // Reserved channel, rate and depth codes are rejected.
     let mut p = LpcmParser::new();
     let pcm = [1, 2, 3, 4];
     assert!(
@@ -158,6 +90,8 @@ fn reserved_header_drops_the_packet() {
         d.parse(&make_pes(dvd(0xC1, &pcm), Some(0))).is_empty(),
         "quant 3"
     );
+    assert_eq!(p.tally.dropped_frames(), 3);
+    assert_eq!(d.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -185,16 +119,6 @@ fn pts_less_pes_carries_timeline_and_propagates_discontinuity() {
 }
 
 #[test]
-fn pts_less_pes_advances_by_previous_duration() {
-    // 480 stereo samples at 48 kHz = 10 ms.
-    let mut p = LpcmParser::new();
-    let pcm = vec![0u8; 480 * 4];
-    p.parse(&make_pes(bd(3, 1, &pcm), Some(90_000)));
-    let f = p.parse(&make_pes(bd(3, 1, &pcm), None));
-    assert_eq!(f[0].pts_ns, 1_010_000_000);
-}
-
-#[test]
 fn dvd_16bit_strips_audio_header() {
     let mut p = LpcmParser::new_dvd();
     let pcm = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0x01, 0x02];
@@ -210,51 +134,46 @@ fn dvd_header_only_pes_dropped() {
     assert!(p.parse(&make_pes(vec![0, 1, 0x80], Some(0))).is_empty());
 }
 
+// A group is the MSB16 of 4 (mono: 2 x 2) samples, then their low bytes (24-bit) or nibbles.
 #[test]
-fn dvd_24bit_stereo_unpacks_grouped_samples() {
-    // Group = MSB16 of L0 R0 L1 R1, then their low bytes.
-    let mut p = LpcmParser::new_dvd();
-    let src = [
+fn dvd_20_and_24bit_groups_unpack() {
+    let stereo = [
         0xA0, 0xA1, 0xB0, 0xB1, 0xC0, 0xC1, 0xD0, 0xD1, 0xA2, 0xB2, 0xC2, 0xD2,
     ];
-    let f = p.parse(&make_pes(dvd(0x81, &src), Some(0)));
-    assert_eq!(
-        f[0].data,
-        vec![
-            0xA0, 0xA1, 0xA2, 0xB0, 0xB1, 0xB2, 0xC0, 0xC1, 0xC2, 0xD0, 0xD1, 0xD2
-        ]
-    );
-}
-
-#[test]
-fn dvd_20bit_stereo_unpacks_nibbles() {
-    let mut p = LpcmParser::new_dvd();
-    let src = [0xA0, 0xA1, 0xB0, 0xB1, 0xC0, 0xC1, 0xD0, 0xD1, 0x12, 0x34];
-    let f = p.parse(&make_pes(dvd(0x41, &src), Some(0)));
-    assert_eq!(
-        f[0].data,
-        vec![
-            0xA0, 0xA1, 0x10, 0xB0, 0xB1, 0x20, 0xC0, 0xC1, 0x30, 0xD0, 0xD1, 0x40
-        ]
-    );
-}
-
-#[test]
-fn dvd_24bit_mono_block_is_two_groups_of_two() {
-    let mut p = LpcmParser::new_dvd();
-    let src = [1, 1, 2, 2, 0x10, 0x20, 3, 3, 4, 4, 0x30, 0x40];
-    let f = p.parse(&make_pes(dvd(0x80, &src), Some(0)));
-    let want = vec![1, 1, 0x10, 2, 2, 0x20, 3, 3, 0x30, 4, 4, 0x40];
-    assert_eq!(f[0].data, want);
-}
-
-#[test]
-fn dvd_20bit_mono_block_is_two_groups_of_two() {
-    let mut p = LpcmParser::new_dvd();
-    let src = [1, 1, 2, 2, 0x12, 3, 3, 4, 4, 0x34];
-    let f = p.parse(&make_pes(dvd(0x40, &src), Some(0)));
-    let want = vec![1, 1, 0x10, 2, 2, 0x20, 3, 3, 0x30, 4, 4, 0x40];
-    assert_eq!(f[0].data, want);
+    let cases: [(&str, u8, &[u8], [u8; 12]); 4] = [
+        (
+            "24-bit stereo",
+            0x81,
+            &stereo,
+            [
+                0xA0, 0xA1, 0xA2, 0xB0, 0xB1, 0xB2, 0xC0, 0xC1, 0xC2, 0xD0, 0xD1, 0xD2,
+            ],
+        ),
+        (
+            "20-bit stereo",
+            0x41,
+            &[0xA0, 0xA1, 0xB0, 0xB1, 0xC0, 0xC1, 0xD0, 0xD1, 0x12, 0x34],
+            [
+                0xA0, 0xA1, 0x10, 0xB0, 0xB1, 0x20, 0xC0, 0xC1, 0x30, 0xD0, 0xD1, 0x40,
+            ],
+        ),
+        (
+            "24-bit mono",
+            0x80,
+            &[1, 1, 2, 2, 0x10, 0x20, 3, 3, 4, 4, 0x30, 0x40],
+            [1, 1, 0x10, 2, 2, 0x20, 3, 3, 0x30, 4, 4, 0x40],
+        ),
+        (
+            "20-bit mono",
+            0x40,
+            &[1, 1, 2, 2, 0x12, 3, 3, 4, 4, 0x34],
+            [1, 1, 0x10, 2, 2, 0x20, 3, 3, 0x30, 4, 4, 0x40],
+        ),
+    ];
+    for (name, header, src, want) in cases {
+        let f = LpcmParser::new_dvd().parse(&make_pes(dvd(header, src), Some(0)));
+        assert_eq!(f[0].data, want, "{name}");
+    }
 }
 
 /// Build a DVD 20/24-bit block for `ch` channels: sample n (interleaved) has
@@ -438,7 +357,7 @@ fn bd_payloads_pad_odd_channel_counts_and_round_trip() {
 }
 
 #[test]
-fn bd_payloads_are_5ms_pes_like_ffmpeg_blurayenc() {
+fn bd_payloads_are_5ms_pes() {
     // 20000 stereo samples @ 48 kHz -> 83 full 240-sample PES + one of 80.
     let h = bd_header(2, 48_000, None, 24).unwrap();
     let parts = bd_payloads(&vec![0u8; 20_000 * 2 * 3], h);
@@ -613,7 +532,7 @@ fn a_ptsless_packet_advances_by_the_headers_sample_rate() {
     }
 }
 
-// The M2TS re-mux header, against the pcm-blurayenc.c tables: assignment for each count,
+// The M2TS re-mux header: assignment for each count,
 // rate nibble, and the bits field.
 #[test]
 fn bd_header_encodes_assignment_rate_and_depth() {
@@ -652,7 +571,7 @@ fn dvd_bits_needed_is_the_smallest_lossless_depth() {
 // MS-30: byte 0 is 0x0C, byte 1 holds the rate, the depth and the channel count less one, and
 // byte 2 is 0x80. The parser reads the same back.
 #[test]
-fn dvd_header_matches_the_parser_and_ffmpeg() {
+fn dvd_header_matches_the_parser() {
     assert_eq!(dvd_header(2, 48_000, 16), Some([0x0C, 0x01, 0x80]));
     assert_eq!(dvd_header(6, 96_000, 24), Some([0x0C, 0x95, 0x80]));
     assert_eq!(
@@ -664,16 +583,20 @@ fn dvd_header_matches_the_parser_and_ffmpeg() {
     assert_eq!(dvd_header(0, 48_000, 16), None);
 }
 
-// A dropped DVD packet still holds sample blocks: later ones stay on the block boundary.
+// A dropped DVD packet (0xC1: reserved depth; 0x80: a damaged, mono header) still holds
+// sample blocks: later ones stay on the block boundary.
 #[test]
 fn a_dropped_packet_keeps_the_block_phase() {
     let src: Vec<u8> = (0..60).collect(); // five 24-bit stereo blocks
     let want = all(&LpcmParser::new_dvd().parse(&make_pes(dvd(0x81, &src), None)));
-    let mut p = LpcmParser::new_dvd();
-    p.parse(&make_pes(dvd(0x81, &src[..20]), None));
-    p.parse(&make_pes(dvd(0xC1, &src[20..40]), None));
-    let got = p.parse(&make_pes(dvd(0x81, &src[40..]), None));
-    assert_eq!(all(&got), want[36..60]);
+    for bad in [0xC1, 0x80] {
+        let mut p = LpcmParser::new_dvd();
+        p.parse(&make_pes(dvd(0x81, &src[..20]), None));
+        p.parse(&make_pes(dvd(bad, &src[20..40]), None));
+        let got = p.parse(&make_pes(dvd(0x81, &src[40..]), None));
+        assert_eq!(all(&got), want[36..60], "header {bad:#04x}");
+        assert_eq!(p.tally.dropped_frames(), 1, "header {bad:#04x}");
+    }
 }
 
 #[test]
@@ -711,7 +634,7 @@ fn a_later_channel_count_is_dropped_and_counted() {
     p.parse(&make_pes(bd(3, 1, &[0; 4]), Some(0)));
     let got = p.parse(&make_pes(bd(9, 1, &[0; 12]), None));
     assert!(got.is_empty());
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.tally.dropped_frames(), 1);
     assert_eq!(p.config_changes(), 1);
 }
 
@@ -721,7 +644,7 @@ fn a_dvd_layout_change_is_dropped_and_counted() {
     p.parse(&make_pes(dvd(0x05, &[0; 12]), Some(0)));
     let got = p.parse(&make_pes(dvd(0x01, &[1, 2, 3, 4]), None));
     assert!(got.is_empty());
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.tally.dropped_frames(), 1);
     assert_eq!(p.config_changes(), 1);
 }
 
@@ -777,15 +700,6 @@ fn cutting_24_bits_to_16_is_reported_once() {
 }
 
 #[test]
-fn a_24_bit_packet_with_empty_low_bytes_loses_nothing() {
-    let mut p = LpcmParser::new();
-    p.parse(&make_pes(bd(3, 1, &[1, 2, 3, 4]), Some(0)));
-    let got = p.parse(&make_pes(bd(3, 3, &[1, 2, 0, 4, 5, 0]), None));
-    assert_eq!(all(&got), [1, 2, 4, 5]);
-    assert_eq!(p.config_changes(), 0);
-}
-
-#[test]
 fn a_gap_on_an_empty_packet_drops_the_carried_block() {
     let src: Vec<u8> = (0..20).collect();
     let want = all(&LpcmParser::new_dvd().parse(&make_pes(dvd(0x81, &src[..12]), None)));
@@ -796,18 +710,6 @@ fn a_gap_on_an_empty_packet_drops_the_carried_block() {
     p.parse(&gap);
     let got = p.parse(&make_pes(dvd(0x81, &src[..12]), None));
     assert_eq!(all(&got), want);
-}
-
-#[test]
-fn one_damaged_dvd_header_keeps_the_block_phase() {
-    let src: Vec<u8> = (0..60).collect(); // five 24-bit stereo blocks
-    let want = all(&LpcmParser::new_dvd().parse(&make_pes(dvd(0x81, &src), None)));
-    let mut p = LpcmParser::new_dvd();
-    p.parse(&make_pes(dvd(0x81, &src[..20]), None));
-    p.parse(&make_pes(dvd(0x80, &src[20..40]), None));
-    let got = p.parse(&make_pes(dvd(0x81, &src[40..]), None));
-    assert_eq!(all(&got), want[36..60]);
-    assert_eq!(p.dropped_frames(), 1);
 }
 
 // A DVD title whose tables declare one stereo 48 kHz LPCM track, and that track's parser.

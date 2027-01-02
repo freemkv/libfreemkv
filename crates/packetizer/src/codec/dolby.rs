@@ -1,7 +1,8 @@
 //! What a whole Dolby Digital or Dolby Digital Plus access unit says of itself: its channels,
 //! rate and dependent substreams, as a container describes them.
 
-use super::ac3::{ACMOD_CHANNELS, EAC3_REDUCED_RATES, ac3_frame_size, eac3_frame_size};
+use super::ac3::{ACMOD_CHANNELS, EAC3_REDUCED_RATES, acmod_lfeon, find_ac3_sync, syncframe_size};
+use super::startcode::BitReader;
 
 /// AC-3 / E-AC-3 sample rates indexed by `fscod` (byte-4 bits 7-6).
 const FSCOD_RATES: [u32; 3] = [48_000, 44_100, 32_000];
@@ -11,38 +12,6 @@ pub const EAC3_MIN_BSID: u8 = 11;
 pub const DEC3_DATA_RATE_BITS: u32 = 13;
 /// Largest data rate the 13-bit `dec3` `data_rate` field can express, in kbit/s.
 pub const DEC3_MAX_DATA_RATE_KBPS: u16 = (1 << DEC3_DATA_RATE_BITS) - 1;
-
-/// A big-endian MSB-first bit reader over a byte slice.
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, bit: 0 }
-    }
-    fn skip(&mut self, n: usize) {
-        self.bit += n;
-    }
-    // Skip an optional field: a flag bit, then `n` bits when it is set.
-    fn skip_if_set(&mut self, n: usize) {
-        if self.read(1) == 1 {
-            self.skip(n);
-        }
-    }
-    // Read `n` bits (n <= 32). Returns 0 past end of data (callers pre-check len).
-    fn read(&mut self, n: usize) -> u32 {
-        let mut v = 0u32;
-        for _ in 0..n {
-            let byte = self.data.get(self.bit / 8).copied().unwrap_or(0);
-            let shift = 7 - (self.bit % 8);
-            v = (v << 1) | ((byte >> shift) & 1) as u32;
-            self.bit += 1;
-        }
-        v
-    }
-}
 
 /// Decoded (E-)AC-3 stream parameters needed for the `dac3`/`dec3` config box
 /// and the audio sample entry.
@@ -73,9 +42,7 @@ impl DolbyConfig {
 /// Parse the first (E-)AC-3 frame starting at the 0x0B77 syncword. Returns
 /// `None` if the frame is too short or the syncword is absent.
 pub fn parse_dolby(frame: &[u8]) -> Option<DolbyConfig> {
-    let start =
-        (0..frame.len().saturating_sub(1)).find(|&i| frame[i] == 0x0B && frame[i + 1] == 0x77)?;
-    let f = &frame[start..];
+    let f = &frame[find_ac3_sync(frame)?..];
     if f.len() < 6 {
         return None;
     }
@@ -99,20 +66,7 @@ fn parse_ac3(f: &[u8]) -> Option<DolbyConfig> {
     let bsid = (f[5] >> 3) & 0x1F;
     let bsmod = f[5] & 0x07;
 
-    // acmod + trailing optional 2-bit fields, then lfeon (byte 6 onward).
-    let mut r = BitReader::new(f);
-    r.bit = 6 * 8;
-    let acmod = r.read(3) as u8;
-    if (acmod & 0x1) != 0 && acmod != 0x1 {
-        r.skip(2); // cmixlev
-    }
-    if (acmod & 0x4) != 0 {
-        r.skip(2); // surmixlev
-    }
-    if acmod == 0x2 {
-        r.skip(2); // dsurmod
-    }
-    let lfeon = r.read(1) == 1;
+    let (acmod, lfeon) = acmod_lfeon(f)?;
 
     Some(DolbyConfig {
         fscod,
@@ -132,9 +86,6 @@ fn parse_ac3(f: &[u8]) -> Option<DolbyConfig> {
 /// E-AC-3 (A/52 Annex E BSI): syncword | strmtyp(2) substreamid(3) frmsiz(11) |
 /// fscod(2) numblkscod(2) acmod(3) lfeon(1) | bsid(5) …
 fn parse_eac3(f: &[u8]) -> Option<DolbyConfig> {
-    if f.len() < 6 {
-        return None;
-    }
     let frmsiz = (((f[2] & 0x07) as u32) << 8) | f[3] as u32; // words minus one
     let fscod = (f[4] >> 6) & 0x03;
     let acmod = (f[4] >> 1) & 0x07;
@@ -146,9 +97,7 @@ fn parse_eac3(f: &[u8]) -> Option<DolbyConfig> {
     // samples at sample_rate. rate = bytes·8·sr / samples / 1000.
     let frame_bytes = (frmsiz as u64 + 1) * 2;
     let samples = blocks as u64 * 256;
-    let data_rate_kbps = (frame_bytes * 8 * sample_rate as u64)
-        .checked_div(samples)
-        .map_or(0, |r| (r / 1000) as u16);
+    let data_rate_kbps = (frame_bytes * 8 * sample_rate as u64 / samples / 1000) as u16;
 
     Some(DolbyConfig {
         fscod,
@@ -183,95 +132,113 @@ fn syncframe_bytes(f: &[u8]) -> usize {
     if f.len() < 6 || f[0] != 0x0B || f[1] != 0x77 {
         return 0;
     }
-    if (f[5] >> 3) & 0x1F >= EAC3_MIN_BSID {
-        eac3_frame_size(f)
-    } else {
-        ac3_frame_size(f)
-    }
+    syncframe_size(f, (f[5] >> 3) & 0x1F)
 }
 
 // `chan_loc` of a dependent substream: its `chanmap`, after bsid, dialnorm and compr
 // (A/52 E.1.2.2). 0 without one: no location beyond the base.
 fn dependent_chan_loc(f: &[u8]) -> u16 {
+    // The last bit read is the 90th; a cut frame reads as zeros.
+    let mut head = [0u8; 12];
+    let n = f.len().min(head.len());
+    head[..n].copy_from_slice(&f[..n]);
+    chanmap_loc(&head).unwrap_or(0)
+}
+
+fn chanmap_loc(f: &[u8]) -> Option<u16> {
     let mut r = BitReader::new(f);
-    r.bit = 45;
-    r.skip(5); // dialnorm
-    if r.read(1) == 1 {
-        r.skip(8); // compr
+    r.skip_bits(45 + 5)?; // dialnorm
+    if r.read_bit()? == 1 {
+        r.skip_bits(8)?; // compr
     }
     if (f[4] >> 1) & 0x07 == 0 {
-        r.skip(5); // dialnorm2
-        if r.read(1) == 1 {
-            r.skip(8); // compr2
+        r.skip_bits(5)?; // dialnorm2
+        if r.read_bit()? == 1 {
+            r.skip_bits(8)?; // compr2
         }
     }
-    if r.read(1) == 0 {
-        return 0;
+    if r.read_bit()? == 0 {
+        return None;
     }
-    let m = r.read(16);
+    let m = r.read_bits(16)?;
     // chanmap flags 5..=12 are chan_loc bits 0..=7; LFE2 (flag 14) is bit 8.
     let loc = (0..8u32).fold(0u32, |a, j| a | (((m >> (10 - j)) & 1) << j));
-    (loc | ((m & 2) << 7)) as u16
+    Some((loc | ((m & 2) << 7)) as u16)
 }
 
 // `bsmod` of an independent substream, behind the mixing metadata (ETSI TS 102 366 V1.4.1
 // E.1.2.2). 0 (complete main) without the informational metadata, or when the frame ends first.
 fn eac3_bsmod(f: &[u8]) -> u8 {
+    mixed_bsmod(f).unwrap_or(0)
+}
+
+// Skips an optional field: a flag bit, then `n` bits when it is set.
+fn skip_if_set(r: &mut BitReader, n: u32) -> Option<()> {
+    if r.read_bit()? == 1 {
+        r.skip_bits(n)?;
+    }
+    Some(())
+}
+
+fn mixed_bsmod(f: &[u8]) -> Option<u8> {
     let (strmtyp, acmod, lfeon) = (f[2] >> 6, (f[4] >> 1) & 7, f[4] & 1 == 1);
     if strmtyp == 1 {
-        return 0;
+        return None;
     }
     let blocks = eac3_rate_blocks(f).map_or(6, |(_, b)| b);
     let programs = if acmod == 0 { 2 } else { 1 };
     let mut r = BitReader::new(f);
-    r.bit = 45;
+    r.skip_bits(45)?;
     for _ in 0..programs {
-        r.skip(5); // dialnorm
-        r.skip_if_set(8); // compr
+        r.skip_bits(5)?; // dialnorm
+        skip_if_set(&mut r, 8)?; // compr
     }
-    if r.read(1) == 1 {
+    if r.read_bit()? == 1 {
         if acmod > 2 {
-            r.skip(2); // dmixmod
+            r.skip_bits(2)?; // dmixmod
             if acmod & 1 != 0 {
-                r.skip(6); // centre levels
+                r.skip_bits(6)?; // centre levels
             }
             if acmod & 4 != 0 {
-                r.skip(6); // surround levels
+                r.skip_bits(6)?; // surround levels
             }
         }
         if lfeon {
-            r.skip_if_set(5); // LFE level
+            skip_if_set(&mut r, 5)?; // LFE level
         }
         if strmtyp == 0 {
             for _ in 0..programs {
-                r.skip_if_set(6); // pgmscl
+                skip_if_set(&mut r, 6)?; // pgmscl
             }
-            r.skip_if_set(6); // extpgmscl
-            match r.read(2) {
-                1 => r.skip(5),
-                2 => r.skip(12),
+            skip_if_set(&mut r, 6)?; // extpgmscl
+            match r.read_bits(2)? {
+                1 => r.skip_bits(5)?,
+                2 => r.skip_bits(12)?,
                 // Sources disagree on this field's length: the default stands.
-                3 => return 0,
+                3 => return None,
                 _ => {}
             }
             if acmod < 2 {
                 for _ in 0..programs {
-                    r.skip_if_set(14); // pan
+                    skip_if_set(&mut r, 14)?; // pan
                 }
             }
-            if r.read(1) == 1 {
+            if r.read_bit()? == 1 {
                 if blocks == 1 {
-                    r.skip(5);
+                    r.skip_bits(5)?;
                 } else {
                     for _ in 0..blocks {
-                        r.skip_if_set(5);
+                        skip_if_set(&mut r, 5)?;
                     }
                 }
             }
         }
     }
-    let bsmod = if r.read(1) == 1 { r.read(3) as u8 } else { 0 };
-    if r.bit > f.len() * 8 { 0 } else { bsmod }
+    if r.read_bit()? == 1 {
+        Some(r.read_bits(3)? as u8)
+    } else {
+        None
+    }
 }
 
 /// Channels a `dec3` `chan_loc` adds: each pair bit 2, each single and LFE2 1.
@@ -289,8 +256,7 @@ pub fn dolby_channels(au: &[u8]) -> Option<u8> {
 // Describe a whole access unit: the first syncframe plus the dependent substreams after it.
 pub fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
     let mut c = parse_dolby(frame)?;
-    let start = frame.windows(2).position(|w| w == [0x0B, 0x77])?;
-    let first = &frame[start..];
+    let first = &frame[find_ac3_sync(frame)?..];
     let mut total = syncframe_bytes(first);
     if total == 0 {
         return Some(c);

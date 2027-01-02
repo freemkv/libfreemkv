@@ -41,11 +41,8 @@ pub(crate) fn is_video_pid(pid: u16) -> bool {
     VIDEO_PID_RANGE.contains(&pid)
 }
 
-// Headroom below the first frame's PTS for frames presented before it but emitted
-// after it. ISO/IEC 13818-1 §2.4.2.6 caps T-STD buffer delay at 1 s.
-#[cfg(test)]
-pub(crate) const ORIGIN_HEADROOM_NS: i64 = 1_000_000_000;
-// The same headroom in 90 kHz ticks: 1 s is exactly 90 000 ticks.
+// Headroom below the first frame's PTS for frames presented before it but emitted after it:
+// ISO/IEC 13818-1 §2.4.2.6 caps T-STD buffer delay at 1 s. In 90 kHz ticks.
 const ORIGIN_HEADROOM_TICKS: i64 = 90_000;
 
 // Start-up hold cap (design §2.3): "1 s of IR timeline or 64 MiB", then release in
@@ -164,23 +161,15 @@ impl Track {
 pub struct TsMuxer<W: Write> {
     writer: W,
     tracks: Vec<Track>,
-    /// Global PTS origin in integer 90 kHz ticks, seeded by the FIRST frame of any
-    /// kind (video or audio) so a single fixed origin rebases every frame and the
-    /// audio/video offset is preserved. It lies `ORIGIN_HEADROOM_TICKS` (1 s, 90 000 ticks)
-    /// before the seeding frame's tick; only a frame earlier than that saturates to 0.
+    /// PTS origin in 90 kHz ticks, `ORIGIN_HEADROOM_TICKS` before the FIRST frame of any kind,
+    /// so every track is rebased alike; only a frame earlier than that saturates to 0.
     origin_ticks: Option<i64>,
     /// PES frames emitted, without those dropped before the first keyframe and those of an MVC
     /// dependent view, which no player shows alone. Zero makes `finish()` return
-    /// [`Error::Empty`](crate::Error::Empty), as `MkvMuxer.frame_count` does.
+    /// [`Error::Empty`](crate::Error::Empty).
     frame_count: u64,
-    /// Reusable Annex-B conversion buffer for NAL video, kept across frames so
-    /// the conversion does not allocate (and free) a whole-frame buffer per
-    /// coded picture — the same reason `MkvMuxer` keeps its `block_group_buf`.
-    /// A UHD frame is ~310 KB, i.e. an mmap + first-touch page faults + munmap
-    /// per frame, ~200k times per feature. Cleared (never shrunk) per use, so it
-    /// settles at the largest frame's size. Taken out of `self` while in use, so
-    /// the borrow of the converted bytes does not conflict with the `&mut self`
-    /// the writer needs.
+    /// Annex-B conversion buffer for NAL video, kept so that no whole-frame buffer is
+    /// allocated per picture. Taken out of `self` while in use, as the writer needs `&mut self`.
     annex_b: Vec<u8>,
     /// Pictures left out because the keyframe they follow was, and keyframes left without a slice.
     behind_cut: u64,
@@ -243,18 +232,10 @@ impl<W: Write> TsMuxer<W> {
             .ok_or_else(|| crate::Error::TrackRange { track, tracks }.into())
     }
 
-    /// Declare each track's PMT stream_type: the output then carries a PAT and an HDMV
-    /// PMT (PID [`PMT_PID`]) before the first PES and every 100 ms of PTS after it.
-    pub(crate) fn set_program(&mut self, stream_types: Vec<u8>) -> io::Result<()> {
-        if stream_types.len() != self.tracks.len() {
-            return Err(crate::Error::TrackRange {
-                track: stream_types.len(),
-                tracks: self.tracks.len(),
-            }
-            .into());
-        }
+    /// Declare each track's PMT stream_type, one per track: the output then carries a PAT and an
+    /// HDMV PMT (PID [`PMT_PID`]) before the first PES and every 100 ms of PTS after it.
+    pub(crate) fn set_program(&mut self, stream_types: Vec<u8>) {
         self.stream_types = Some(stream_types);
-        Ok(())
     }
 
     // PES stream_id: video, MPEG audio for 11172-3/13818-3/13818-7 stream_types
@@ -397,12 +378,10 @@ impl<W: Write> TsMuxer<W> {
 
     /// Mark `track` as the MVC dependent view of `base` (design §2.3). Its own deriver
     /// takes the base's R and frame period; the PTS sequences match, so the DTS match
-    /// whichever view arrives first (SSIF reads deliver the dependent first). Returns
-    /// [`Error::TrackRange`](crate::Error::TrackRange) for a bad index.
-    pub(crate) fn set_mvc_base(&mut self, track: usize, base: usize) -> io::Result<()> {
-        self.track_mut(track.max(base))?;
+    /// whichever view arrives first (SSIF reads deliver the dependent first). Both are
+    /// indexes of tracks.
+    pub(crate) fn set_mvc_base(&mut self, track: usize, base: usize) {
         self.tracks[track].mvc_base = Some(base);
-        Ok(())
     }
 
     /// Set codec_private data for a track: its VPS/SPS/PPS go out as Annex B NALs before the
@@ -853,12 +832,8 @@ impl<W: Write> TsMuxer<W> {
     /// End the stream: resolve the DTS start-up windows, drain the hold and flush the
     /// writer. BD-TS needs no stream trailer. Call once, after the last frame.
     ///
-    /// Returns [`Error::Empty`](crate::Error::Empty) when not a
-    /// single frame was emitted: an `m2ts://` sink that wrote only the FMKV
-    /// header (e.g. undecryptable ciphertext yielded no demuxable frames, or
-    /// every frame was dropped before the first keyframe) would otherwise be a
-    /// header-only file reported as a successful rip. Mirrors the zero-frame
-    /// guard in `MkvMuxer::finish`.
+    /// Returns [`Error::Empty`](crate::Error::Empty) when not a single frame was emitted: a
+    /// header-only file must not pass as a successful rip.
     pub fn finish(&mut self) -> io::Result<()> {
         // EOF (design §2.3): resolve open start-up windows over the units that arrived and
         // drain the hold BEFORE the check for an empty output, so a short input is written, not failed.

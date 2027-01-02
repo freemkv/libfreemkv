@@ -1,9 +1,6 @@
 use super::*;
-use crate::test_util::pes_packet;
-
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
-    pes_packet(0x1100, pts, data)
-}
+use crate::codec::pts_to_ns;
+use crate::test_util::make_pes;
 
 /// A minimal FLAC-frame-shaped buffer: sync `0xFFF8`, a plausible header
 /// (block code 1 = 192 samples, rate code 9 = 44.1 kHz), some payload, and a
@@ -28,7 +25,7 @@ fn valid_frame_is_kept() {
     let f = p.parse(&make_pes(make_flac_frame(100), Some(90000)));
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].pts_ns, pts_to_ns(90000));
-    assert_eq!(p.dropped_frames(), 0);
+    assert_eq!(p.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -55,10 +52,10 @@ fn corrupt_frame_is_dropped() {
     assert!(crc16_ansi(&frame) != 0);
     let f = p.parse(&make_pes(frame, Some(90000)));
     assert!(f.is_empty(), "corrupt FLAC frame dropped");
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.tally.dropped_frames(), 1);
     // 192 samples @ 44.1 kHz ≈ 4.354 ms of silence accounted.
     assert_eq!(
-        p.dropped_duration_ns(),
+        p.tally.dropped_duration_ns(),
         (192u64 * 1_000_000_000 + 44_100 / 2) / 44_100
     );
 }
@@ -108,12 +105,12 @@ fn poisoned_track_drops_even_valid_frames() {
         assert!(p.parse(&make_pes(bad, Some(i * 90))).is_empty());
     }
     assert!(p.tally.is_poisoned());
-    let before = p.dropped_frames();
+    let before = p.tally.dropped_frames();
     assert!(
         p.parse(&make_pes(make_flac_frame(100), Some(1_000_000)))
             .is_empty()
     );
-    assert_eq!(p.dropped_frames(), before + 1);
+    assert_eq!(p.tally.dropped_frames(), before + 1);
 }
 
 // The blocking-strategy bit (0xFFF9 = variable blocksize) is masked off the sync test.
@@ -130,7 +127,7 @@ fn variable_blocksize_frames_are_validated_too() {
     let mut bad = good;
     bad[20] ^= 0xFF;
     assert!(p.parse(&make_pes(bad, Some(90_000))).is_empty());
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -140,7 +137,7 @@ fn a_set_reserved_bit_is_not_a_flac_sync() {
     f[1] = 0xFA; // the mandatory-0 reserved bit set
     f[20] ^= 0xFF;
     assert_eq!(p.parse(&make_pes(f, Some(0))).len(), 1, "passed through");
-    assert_eq!(p.dropped_frames(), 0);
+    assert_eq!(p.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -150,7 +147,7 @@ fn non_flac_packet_passes_through() {
     let mut p = FlacParser::new();
     let f = p.parse(&make_pes(vec![0x00, 0x01, 0x02, 0x03], Some(0)));
     assert_eq!(f.len(), 1, "unrecognized packet passed through");
-    assert_eq!(p.dropped_frames(), 0);
+    assert_eq!(p.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -174,7 +171,7 @@ fn flush_adds_no_phantom_frame_after_the_last_real_packet() {
     corrupt[last] ^= 0xFF;
     emitted.extend(p.parse(&make_pes(corrupt, Some(270_000))));
     assert_eq!(emitted.len(), 2, "two valid frames out, one dropped");
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.tally.dropped_frames(), 1);
 
     let tail = p.flush();
     assert!(
@@ -184,7 +181,6 @@ fn flush_adds_no_phantom_frame_after_the_last_real_packet() {
             .map(|f| (f.pts_ns, f.data.len()))
             .collect::<Vec<_>>()
     );
-    assert_eq!(emitted.len() + tail.len(), 2);
 }
 
 // The text guard in codec/mod.rs can't see `source: facts.source` writing a
