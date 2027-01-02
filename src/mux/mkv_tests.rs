@@ -1,4 +1,6 @@
 use super::*;
+use crate::test_util::parts;
+use crate::test_util::parts::{pes_frame, pes_packet, video_stream};
 use std::io::Cursor;
 
 // Keyframe flags must survive a write→read round-trip for frames that carry a per-frame
@@ -6,16 +8,10 @@ use std::io::Cursor;
 #[test]
 fn keyframe_survives_roundtrip_for_duration_bearing_frames() {
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: crate::disc::FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Bt470bg,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Mpeg2)
     };
     // ── BlockGroup path: every frame carries a duration (the MPEG-2 shape).
     let t = MkvTrack::video(&v);
@@ -97,16 +93,10 @@ fn keyframe_survives_roundtrip_for_duration_bearing_frames() {
 #[test]
 fn keyframe_survives_roundtrip_for_simple_blocks() {
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: crate::disc::FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Bt470bg,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Mpeg2)
     };
     let t = MkvTrack::video(&v);
     let mut muxer = MkvMuxer::new(Cursor::new(Vec::new()), &[t], None, 0.0, &[]).unwrap();
@@ -136,26 +126,14 @@ fn keyframe_survives_roundtrip_for_simple_blocks() {
 #[test]
 fn mkvstream_preserves_video_keyframe_after_audio_preroll() {
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: crate::disc::FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Bt470bg,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Mpeg2)
     };
     let a = crate::disc::AudioStream {
-        pid: 0xBD,
-        codec: Codec::Ac3,
-        channels: crate::disc::AudioChannels::Stereo,
         language: Default::default(),
-        sample_rate: crate::disc::SampleRate::S48,
-        secondary: false,
-        purpose: crate::disc::LabelPurpose::Normal,
-        label: Default::default(),
+        ..parts::audio_stream(0xBD, Codec::Ac3)
     };
     let mut title = crate::disc::DiscTitle::empty();
     title.streams.push(crate::disc::Stream::Video(v));
@@ -172,29 +150,14 @@ fn mkvstream_preserves_video_keyframe_after_audio_preroll() {
 
     // 5 audio frames arrive first (realistic pre-video buffering).
     for i in 0..5u32 {
-        let f = crate::pes::PesFrame {
-            discard_padding_ns: 0,
-            coding: None,
-            source: None,
-            track: 1,
-            pts: i as i64 * 32_000_000,
-            keyframe: false,
-            data: vec![0xCC; 768],
-            duration_ns: None,
-        };
+        let f = pes_frame(1, i as i64 * 32_000_000, false, vec![0xCC; 768]);
         crate::pes::PesSink::write(&mut s, &f).unwrap();
     }
     // Then the true video keyframe — duration-bearing, as MPEG-2 always is,
     // so it is written as a BlockGroup (where the keyframe bit is reserved).
     let vf = crate::pes::PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data: vec![0xAA; 188_459],
         duration_ns: Some(33_366_667),
+        ..pes_frame(0, 0, true, vec![0xAA; 188_459])
     };
     crate::pes::PesSink::write(&mut s, &vf).unwrap();
     crate::pes::PesSink::finish(&mut s).unwrap();
@@ -229,16 +192,10 @@ fn mkvstream_preserves_video_keyframe_after_audio_preroll() {
 #[test]
 fn video_track_anamorphic_display_aspect() {
     let base = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R576i,
         frame_rate: crate::disc::FrameRate::F25,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
         display_aspect: Some((16, 9)),
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Mpeg2)
     };
     let t = MkvTrack::video(&base);
     assert_eq!((t.pixel_width, t.pixel_height), (720, 576));
@@ -319,16 +276,9 @@ fn measured_cicp_overrides_color_space_enum() {
 #[test]
 fn unknown_color_space_emits_unspecified_cicp() {
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Hevc,
-        resolution: Resolution::R1080p,
         frame_rate: crate::disc::FrameRate::F24,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Unknown,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Hevc)
     };
     let t = MkvTrack::video(&v);
     assert_eq!(
@@ -427,16 +377,10 @@ fn make_audio_track() -> MkvTrack {
 }
 
 fn audio_stream(codec: Codec) -> AudioStream {
-    use crate::disc::{AudioChannels, LabelPurpose, SampleRate};
+    use crate::disc::AudioChannels;
     AudioStream {
-        pid: 0x1100,
-        codec,
         channels: AudioChannels::Surround51,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..parts::audio_stream(0x1100, codec)
     }
 }
 
@@ -535,16 +479,8 @@ fn every_video_codec_gets_its_own_registered_codec_id() {
         (Codec::Av1, "V_AV1"),
     ] {
         let v = VideoStream {
-            pid: 0xE0,
-            codec,
-            resolution: Resolution::R1080p,
             frame_rate: crate::disc::FrameRate::F24,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt709,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(0xE0, codec)
         };
         let got = MkvTrack::video(&v).codec_id;
         assert_eq!(got, want, "{codec:?} must declare {want}, got {got}");
@@ -1291,14 +1227,10 @@ fn dvd_two_letter_language_becomes_iso_639_2_in_language_element() {
     );
 
     let audio_stream = crate::disc::AudioStream {
-        pid: 0xBD80,
-        codec: attr.codec,
         channels: crate::disc::AudioChannels::from_count(attr.channels),
         language: attr.language.into(),
         sample_rate: crate::disc::SampleRate::from_hz(attr.sample_rate),
-        secondary: false,
-        purpose: crate::disc::LabelPurpose::Normal,
-        label: Default::default(),
+        ..parts::audio_stream(0xBD80, attr.codec)
     };
     let track = MkvTrack::audio(&audio_stream);
 
@@ -1321,22 +1253,13 @@ fn dvd_two_letter_language_becomes_iso_639_2_in_language_element() {
 fn a_source_with_no_language_emits_und_not_an_empty_language_element() {
     // Exactly what `disc::hddvd::probe_evo_streams` builds.
     let audio_stream = crate::disc::AudioStream {
-        pid: 0xBD80,
-        codec: Codec::Ac3Plus,
         channels: crate::disc::AudioChannels::Surround51,
         language: Default::default(),
-        sample_rate: crate::disc::SampleRate::S48,
-        secondary: false,
-        purpose: crate::disc::LabelPurpose::Normal,
-        label: Default::default(),
+        ..parts::audio_stream(0xBD80, Codec::Ac3Plus)
     };
     let subtitle_stream = crate::disc::SubtitleStream {
-        pid: 0x1200,
-        codec: Codec::Pgs,
         language: Default::default(),
-        forced: false,
-        qualifier: crate::disc::LabelQualifier::None,
-        codec_data: None,
+        ..parts::subtitle_stream(0x1200, Codec::Pgs)
     };
 
     for track in [
@@ -1388,14 +1311,10 @@ fn dvd_unmapped_or_empty_language_becomes_und_in_language_element() {
 
     for attr in [empty_attr, unmapped_attr] {
         let audio_stream = crate::disc::AudioStream {
-            pid: 0xBD80,
-            codec: attr.codec,
             channels: crate::disc::AudioChannels::from_count(attr.channels),
             language: attr.language.into(),
             sample_rate: crate::disc::SampleRate::from_hz(attr.sample_rate),
-            secondary: false,
-            purpose: crate::disc::LabelPurpose::Normal,
-            label: Default::default(),
+            ..parts::audio_stream(0xBD80, attr.codec)
         };
         let track = MkvTrack::audio(&audio_stream);
         let buf = Cursor::new(Vec::new());
@@ -1422,14 +1341,10 @@ fn emitted_language_for_dvd_code(code: &[u8; 2]) -> String {
     let attr = crate::ifo::parse_audio_attr(&attr_bytes, 0).unwrap();
 
     let audio_stream = crate::disc::AudioStream {
-        pid: 0xBD80,
-        codec: attr.codec,
         channels: crate::disc::AudioChannels::from_count(attr.channels),
         language: attr.language.into(),
         sample_rate: crate::disc::SampleRate::from_hz(attr.sample_rate),
-        secondary: false,
-        purpose: crate::disc::LabelPurpose::Normal,
-        label: Default::default(),
+        ..parts::audio_stream(0xBD80, attr.codec)
     };
     let track = MkvTrack::audio(&audio_stream);
     let buf = Cursor::new(Vec::new());
@@ -1515,12 +1430,8 @@ fn mkv_forced_flag_on_forced_subtitle() {
     // writes FlagForced=1 and an unforced one omits it.
     let sub = |codec, forced| {
         MkvTrack::subtitle(&SubtitleStream {
-            pid: 0x20,
-            codec,
-            language: "eng".into(),
             forced,
-            qualifier: crate::disc::LabelQualifier::None,
-            codec_data: None,
+            ..parts::subtitle_stream(0x20, codec)
         })
     };
     let tracks = [
@@ -1543,16 +1454,8 @@ fn mkv_forced_flag_on_forced_subtitle() {
 
 #[test]
 fn mkv_no_forced_flag_on_non_forced_subtitle() {
-    use crate::disc::SubtitleStream;
     let video = make_video_track();
-    let sub = MkvTrack::subtitle(&SubtitleStream {
-        pid: 0x1200,
-        codec: Codec::Pgs,
-        language: "eng".into(),
-        forced: false,
-        qualifier: crate::disc::LabelQualifier::None,
-        codec_data: None,
-    });
+    let sub = MkvTrack::subtitle(&parts::subtitle_stream(0x1200, Codec::Pgs));
     assert!(!sub.is_forced);
 
     let buf = Cursor::new(Vec::new());
@@ -1598,12 +1501,8 @@ fn all_flag_forced_values(data: &[u8]) -> Vec<u8> {
 /// A PGS subtitle track carrying the vendor/scan forced flag `forced`.
 fn pgs_subtitle_track(pid: u16, forced: bool) -> MkvTrack {
     MkvTrack::subtitle(&crate::disc::SubtitleStream {
-        pid,
-        codec: Codec::Pgs,
-        language: "eng".into(),
         forced,
-        qualifier: crate::disc::LabelQualifier::None,
-        codec_data: None,
+        ..parts::subtitle_stream(pid, Codec::Pgs)
     })
 }
 
@@ -1702,18 +1601,10 @@ fn mkv_pgs_forced_promoted_when_all_display_sets_forced() {
     // End-to-end: a PGS subtitle track whose every display set is forced is
     // promoted to FlagForced=1 at finish(), even though the scan flag was
     // false (no vendor metadata).
-    use crate::disc::SubtitleStream;
     use std::sync::{Arc, Mutex};
 
     let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
-    let sub = MkvTrack::subtitle(&SubtitleStream {
-        pid: 0x1200,
-        codec: Codec::Pgs,
-        language: "eng".into(),
-        forced: false,
-        qualifier: crate::disc::LabelQualifier::None,
-        codec_data: None,
-    });
+    let sub = MkvTrack::subtitle(&parts::subtitle_stream(0x1200, Codec::Pgs));
     let tracks = [make_video_track(), sub];
     let mut muxer = MkvMuxer::new(SharedWriter(shared.clone()), &tracks, None, 60.0, &[]).unwrap();
     muxer
@@ -1744,18 +1635,10 @@ fn mkv_pgs_forced_promoted_when_all_display_sets_forced() {
 fn mkv_pgs_not_promoted_when_a_display_set_is_not_forced() {
     // A track with ANY non-forced display set is a full track, not forced
     // narrative — FlagForced stays 0.
-    use crate::disc::SubtitleStream;
     use std::sync::{Arc, Mutex};
 
     let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
-    let sub = MkvTrack::subtitle(&SubtitleStream {
-        pid: 0x1200,
-        codec: Codec::Pgs,
-        language: "eng".into(),
-        forced: false,
-        qualifier: crate::disc::LabelQualifier::None,
-        codec_data: None,
-    });
+    let sub = MkvTrack::subtitle(&parts::subtitle_stream(0x1200, Codec::Pgs));
     let tracks = [make_video_track(), sub];
     let mut muxer = MkvMuxer::new(SharedWriter(shared.clone()), &tracks, None, 60.0, &[]).unwrap();
     muxer
@@ -2154,7 +2037,6 @@ fn cue_count_equals_cluster_count_blockgroup_vfr() {
     // or a DVD MKV scrubs nowhere. Driven by the REAL `Mpeg2Parser` end-to-end.
     use crate::mux::codec::CodecParser;
     use crate::mux::codec::mpeg2::Mpeg2Parser;
-    use crate::mux::ts::PesPacket;
 
     // Minimal MPEG-2 ES builders (mirroring the mpeg2 parser's own test
     // fixtures): a 720x480 / 29.97 sequence header, a GOP delimiter, and a
@@ -2200,14 +2082,7 @@ fn cue_count_equals_cluster_count_blockgroup_vfr() {
         }
         // One PES PTS anchor per GOP (90 kHz), as a real VOBU stamps.
         let gop_pts = g * gop_len as i64 * frame_ns * 90_000 / 1_000_000_000;
-        frames.extend(parser.parse(&PesPacket {
-            source: None,
-            pid: 0x1011,
-            pts: Some(gop_pts),
-            dts: None,
-            data: es,
-            discontinuity: false,
-        }));
+        frames.extend(parser.parse(&pes_packet(0x1011, Some(gop_pts), es)));
     }
     frames.extend(parser.flush());
 
@@ -2786,13 +2661,8 @@ fn no_track0_keyframe_yields_error_not_empty_file() {
 #[test]
 fn seam_plan_dropping_most_frames_fails_the_mux() {
     let clip = |id: &str, secs: u32| crate::disc::Clip {
-        marks_on_pes_clock: true,
-        feed_span: None,
-        clip_id: id.into(),
-        in_time: secs * 45_000,
-        out_time: (secs + 100) * 45_000,
         duration_secs: 100.0,
-        source_packets: 0,
+        ..parts::clip(id, secs * 45_000, (secs + 100) * 45_000)
     };
     let clips = [clip("00000", 100), clip("00001", 200)];
     let run = |kept: &[i64]| {
@@ -2842,24 +2712,8 @@ fn a_title_the_seam_plan_emptied_is_not_reported_as_a_skippable_stub() {
     // TWO clips (SeamPlan::from_clips requires >=2, strictly increasing IN marks);
     // every frame below sits far before the first IN, so the plan drops them all.
     let clips = [
-        crate::disc::Clip {
-            marks_on_pes_clock: true,
-            feed_span: None,
-            clip_id: "00000".into(),
-            in_time: 100 * 45_000,
-            out_time: 200 * 45_000,
-            duration_secs: 100.0,
-            source_packets: 0,
-        },
-        crate::disc::Clip {
-            marks_on_pes_clock: true,
-            feed_span: None,
-            clip_id: "00001".into(),
-            in_time: 200 * 45_000,
-            out_time: 300 * 45_000,
-            duration_secs: 100.0,
-            source_packets: 0,
-        },
+        parts::clip("00000", 100 * 45_000, 200 * 45_000),
+        parts::clip("00001", 200 * 45_000, 300 * 45_000),
     ];
     let mut muxer = MkvMuxer::new(Cursor::new(Vec::new()), &tracks, None, 100.0, &[]).unwrap();
     muxer.set_clips(&clips);
@@ -3856,16 +3710,11 @@ fn video_576i_field_order_undetermined_at_track_build() {
     // track is built UNDETERMINED — never a scan-time guess; the mux stream sets
     // the MEASURED value from the first coded picture (apply_coding_to_track).
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R576i,
         frame_rate: crate::disc::FrameRate::F25,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Bt470bg,
         display_aspect: Some((16, 9)),
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Mpeg2)
     };
     let t = MkvTrack::video(&v);
     assert!(t.interlaced, "576i is interlaced (FlagInterlaced=1)");
@@ -3882,16 +3731,10 @@ fn interlaced_576i_omits_default_decoded_field_duration_keeps_full_frame_duratio
     // (40ms -> 25fps) and NOT emit DefaultDecodedFieldDuration. rc.5.1's 20ms field
     // duration made Explorer report 12.5fps/VFR; a known-good rip omits it (25fps/CFR).
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R576i,
         frame_rate: crate::disc::FrameRate::F25,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Bt470bg,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Mpeg2)
     };
     let t = MkvTrack::video(&v);
     assert_eq!(t.default_duration_ns, 40_000_000, "frame duration is 40 ms");
@@ -3996,16 +3839,11 @@ fn pal_576i_emits_bt470bg_colour_codes() {
     // (ColorSpace::Bt470bg), not the actual CICP tuple emitted in the MKV, so
     // a swap with NTSC's (6,6,6) would go uncaught without this test.
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R576i,
         frame_rate: crate::disc::FrameRate::F25,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Bt470bg,
         display_aspect: Some((16, 9)),
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Mpeg2)
     };
     let t = MkvTrack::video(&v);
     assert_eq!(
@@ -4056,16 +3894,11 @@ fn ntsc_480i_emits_smpte170m_colour_codes() {
     // BT.601-525 — not BT.470BG's (5,5,5). Together the two tests pin the
     // PAL/NTSC colour split at the emitted-byte layer.
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: crate::disc::FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Smpte170m,
         display_aspect: Some((4, 3)),
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Mpeg2)
     };
     let t = MkvTrack::video(&v);
     assert_eq!(
@@ -4115,16 +3948,11 @@ fn ntsc_480i_duration_metadata_and_field_order_undetermined_at_build() {
     // track built without a measured picture carries FieldOrder=UNDETERMINED
     // (omitted), never a hardcoded TFF guess — see apply_coding_to_track.
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: crate::disc::FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Smpte170m,
         display_aspect: Some((4, 3)),
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Mpeg2)
     };
     let t = MkvTrack::video(&v);
     assert!(t.interlaced, "480i is interlaced");
@@ -4890,18 +4718,7 @@ fn mvc_track_codec_private_carries_avcc_plus_mvcc() {
 /// Build a representative video track for `codec` whose codecPrivate is set
 /// to `cp` (mirroring what the mux pipeline supplies up-front).
 fn video_track_with_codec_private(codec: Codec, cp: Vec<u8>) -> MkvTrack {
-    let v = VideoStream {
-        pid: 0xE0,
-        codec,
-        resolution: Resolution::R1080p,
-        frame_rate: crate::disc::FrameRate::F23_976,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
-    };
+    let v = video_stream(0xE0, codec);
     let mut t = MkvTrack::video(&v);
     t.codec_private = Some(cp);
     t
@@ -5023,16 +4840,8 @@ fn codec_private_omitted_when_none() {
 /// Read the DefaultDuration value (ns) emitted for a single-video-track mux.
 fn emitted_default_duration_ns(frame_rate: crate::disc::FrameRate) -> u64 {
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Hevc,
-        resolution: Resolution::R1080p,
         frame_rate,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Hevc)
     };
     let t = MkvTrack::video(&v);
     let muxer = MkvMuxer::new(Cursor::new(Vec::new()), &[t], None, 0.0, &[]).unwrap();
@@ -5144,16 +4953,9 @@ fn video_track_survives_a_zero_frame_rate_and_zero_aspect_denominator() {
 #[test]
 fn secondary_streams_are_never_the_default_track() {
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
         frame_rate: crate::disc::FrameRate::F24,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Hevc)
     };
     assert!(
         MkvTrack::video(&v).is_default,
@@ -5187,14 +4989,7 @@ fn secondary_streams_are_never_the_default_track() {
 // every DVD track as PGS.
 #[test]
 fn subtitle_codec_id_distinguishes_vobsub_from_pgs() {
-    let s = SubtitleStream {
-        pid: 0x20,
-        codec: Codec::DvdSub,
-        language: "eng".into(),
-        forced: false,
-        qualifier: crate::disc::LabelQualifier::None,
-        codec_data: None,
-    };
+    let s = parts::subtitle_stream(0x20, Codec::DvdSub);
     assert_eq!(
         MkvTrack::subtitle(&s).codec_id,
         ebml::CODEC_VOBSUB,
@@ -5216,16 +5011,10 @@ fn subtitle_codec_id_distinguishes_vobsub_from_pgs() {
 #[test]
 fn hdr_format_overrides_the_transfer_even_on_a_non_bt2020_color_space() {
     let v = VideoStream {
-        pid: 0xE0,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
         frame_rate: crate::disc::FrameRate::F24,
         hdr: HdrFormat::Hdr10,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Hevc)
     };
     let (m, t, p, _) = cicp_for_video(&v);
     assert_eq!(
@@ -5390,16 +5179,10 @@ fn forced_split_on_non_key_video_frame_adds_no_cue() {
 
 fn uhd_video(hdr: HdrFormat, color_space: ColorSpace) -> VideoStream {
     VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
-        frame_rate: crate::disc::FrameRate::F23_976,
         hdr,
         color_space,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     }
 }
 
@@ -5451,28 +5234,8 @@ impl Seek for SharedBuf {
 #[test]
 fn mkv_stream_leaves_out_unmappable_codecs() {
     use crate::pes::{PesSink as _, PesSource as _};
-    let audio = |codec| {
-        crate::disc::Stream::Audio(AudioStream {
-            pid: 0x1100,
-            codec,
-            channels: crate::disc::AudioChannels::Stereo,
-            language: "eng".into(),
-            sample_rate: crate::disc::SampleRate::S48,
-            secondary: false,
-            purpose: crate::disc::LabelPurpose::Normal,
-            label: Default::default(),
-        })
-    };
-    let sub = |codec| {
-        crate::disc::Stream::Subtitle(SubtitleStream {
-            pid: 0x1200,
-            codec,
-            language: "eng".into(),
-            forced: false,
-            qualifier: crate::disc::LabelQualifier::None,
-            codec_data: None,
-        })
-    };
+    let audio = |codec| crate::disc::Stream::Audio(parts::audio_stream(0x1100, codec));
+    let sub = |codec| crate::disc::Stream::Subtitle(parts::subtitle_stream(0x1200, codec));
     let mut v = uhd_video(HdrFormat::Sdr, ColorSpace::Bt709);
     v.codec = Codec::H264;
     let title = crate::disc::DiscTitle {
@@ -5491,17 +5254,8 @@ fn mkv_stream_leaves_out_unmappable_codecs() {
     let mut s = super::super::MkvStream::create(Box::new(out.clone()), &title, None).unwrap();
     s.set_track_timing(1, Default::default()).unwrap();
     for (track, keyframe) in [(0, true), (1, true), (2, true), (3, true)] {
-        s.write(&crate::pes::PesFrame {
-            discard_padding_ns: 0,
-            coding: None,
-            source: None,
-            track,
-            pts: 0,
-            keyframe,
-            data: vec![0x10 + track as u8; 8],
-            duration_ns: None,
-        })
-        .unwrap();
+        s.write(&pes_frame(track, 0, keyframe, vec![0x10 + track as u8; 8]))
+            .unwrap();
     }
     s.finish().unwrap();
     let bytes = out.0.lock().unwrap().get_ref().clone();
@@ -6260,18 +6014,12 @@ fn a_bumper_does_not_warn_about_a_correct_declared_count() {
 // requested track alone is the default one in the output; without it, the first is.
 #[test]
 fn the_default_audio_language_option_reaches_the_output_file() {
-    use crate::disc::{AudioChannels, LabelPurpose, SampleRate, Stream};
+    use crate::disc::Stream;
     let dir = tempfile::tempdir().unwrap();
     let audio = |pid: u16, lang: &str| {
         Stream::Audio(AudioStream {
-            pid,
-            codec: Codec::Ac3,
-            channels: AudioChannels::Stereo,
             language: lang.into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
-            label: Default::default(),
+            ..parts::audio_stream(pid, Codec::Ac3)
         })
     };
     let title = crate::disc::DiscTitle {
@@ -6284,16 +6032,7 @@ fn the_default_audio_language_option_reaches_the_output_file() {
     let mut s = crate::mux::mkvstream::MkvStream::create(Box::new(file), &title, None).unwrap();
     for i in 0..10i64 {
         for track in 0..2 {
-            let frame = crate::pes::PesFrame {
-                track,
-                pts: i * 32_000_000,
-                keyframe: true,
-                data: AC3_2_0.to_vec(),
-                duration_ns: None,
-                discard_padding_ns: 0,
-                source: None,
-                coding: None,
-            };
+            let frame = pes_frame(track, i * 32_000_000, true, AC3_2_0.to_vec());
             crate::pes::PesSink::write(&mut s, &frame).unwrap();
         }
     }
@@ -6368,13 +6107,8 @@ fn vc1_blocks_at_slots(slots: &[i64]) -> Vec<i64> {
 fn vc1_blocks(slots: &[i64], clips: bool, heard: &[i64]) -> Vec<i64> {
     const T: i64 = 41_666_667;
     let clip = crate::disc::Clip {
-        marks_on_pes_clock: true,
         feed_span: Some((0, 1 << 30)),
-        clip_id: "00000".into(),
-        in_time: 100 * 45_000,
-        out_time: 4000 * 45_000,
-        duration_secs: 3900.0,
-        source_packets: 0,
+        ..parts::clip("00000", 100 * 45_000, 4000 * 45_000)
     };
     let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
     let writer = SharedWriter(shared.clone());
@@ -7144,15 +6878,7 @@ fn a_flood_of_open_ended_subtitles_is_held_in_bounded_memory() {
 // clip's IN, and the sound from there on is kept.
 #[test]
 fn audio_between_the_in_mark_and_the_first_keyframe_keeps_its_time() {
-    let clip = crate::disc::Clip {
-        marks_on_pes_clock: true,
-        feed_span: None,
-        clip_id: "00000".into(),
-        in_time: 100 * 45_000,
-        out_time: 200 * 45_000,
-        duration_secs: 100.0,
-        source_packets: 0,
-    };
+    let clip = parts::clip("00000", 100 * 45_000, 200 * 45_000);
     let tracks = [make_video_track(), make_audio_track()];
     let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
     let writer = SharedWriter(shared.clone());
@@ -7204,13 +6930,9 @@ fn a_title_without_a_keyframe_is_skipped_and_reported() {
 
 fn seam_clip(id: &str, secs: (u32, u32), feed_span: Option<(u64, u64)>) -> crate::disc::Clip {
     crate::disc::Clip {
-        marks_on_pes_clock: true,
         feed_span,
-        clip_id: id.into(),
-        in_time: secs.0 * 45_000,
-        out_time: secs.1 * 45_000,
         duration_secs: f64::from(secs.1 - secs.0),
-        source_packets: 0,
+        ..parts::clip(id, secs.0 * 45_000, secs.1 * 45_000)
     }
 }
 

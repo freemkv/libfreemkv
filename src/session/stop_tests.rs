@@ -3,6 +3,7 @@
 //! path, so these drive its shared bring-up over a fake Drive under the op token.
 
 use super::*;
+use crate::test_util::parts::extent;
 use crate::test_util::{FakeHandle, FakeTransport};
 use std::time::Duration;
 
@@ -122,10 +123,7 @@ fn open_with_succeeds_after_stopped_op_drops() {
         .expect("brought up")
         .into_drive()
         .expect("drive");
-    let extents = vec![crate::disc::Extent {
-        start_lba: 0,
-        sector_count: 300,
-    }];
+    let extents = vec![extent(0, 300)];
     let ctx = crate::ctx::Ctx::new(h1.clone());
     let policy = crate::sector::read_stage::ReadPolicy::Image { batch: 3 };
     let walk = crate::sector::read_stage::ExtentWalk::new(extents, policy, 3, &ctx).expect("walk");

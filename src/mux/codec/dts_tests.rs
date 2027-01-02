@@ -1,16 +1,10 @@
 use super::*;
 use crate::mux::codec::pts_to_ns;
 use crate::mux::ts::PesPacket;
+use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1100, pts, data)
 }
 
 /// A PTS-less PES must continue the timeline from the most recent known base,
@@ -407,12 +401,8 @@ fn discontinuity_drops_truncated_partial() {
     // Concealed gap: a fresh whole core, marked discontinuity.
     let fresh = make_dts_core(512);
     let pes2 = PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts: Some(99000),
-        dts: None,
-        data: fresh.clone(),
         discontinuity: true,
+        ..pes_packet(0x1100, Some(99000), fresh.clone())
     };
     assert!(
         parser.parse(&pes2).is_empty(),
@@ -1700,14 +1690,7 @@ fn reparse_real_dts_file() {
     let mut pts: i64 = 90_000;
     const CHUNK: usize = 64 * 1024;
     for chunk in bytes.chunks(CHUNK) {
-        let pes = PesPacket {
-            source: None,
-            pid: 0x1100,
-            pts: Some(pts),
-            dts: None,
-            data: chunk.to_vec(),
-            discontinuity: false,
-        };
+        let pes = pes_packet(0x1100, Some(pts), chunk.to_vec());
         pts += 2_100; // ~one AU worth; value irrelevant to AU framing/bytes
         for f in parser.parse(&pes) {
             au_count += 1;

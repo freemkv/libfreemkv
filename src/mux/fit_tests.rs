@@ -1,45 +1,20 @@
 use super::*;
-use crate::disc::{
-    AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose,
-    LabelQualifier, Resolution, SampleRate, SubtitleStream, VideoStream,
-};
+use crate::disc::{AudioStream, Codec, SampleRate};
 use crate::mux::resolve::parse_url;
+use crate::test_util::parts::{audio_stream, subtitle_stream, video_stream};
 
 fn video(codec: Codec) -> Stream {
-    Stream::Video(VideoStream {
-        pid: 0x1011,
-        codec,
-        resolution: Resolution::R1080p,
-        frame_rate: FrameRate::F23_976,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
-    })
+    Stream::Video(video_stream(0x1011, codec))
 }
 fn audio(pid: u16, codec: Codec, rate: SampleRate, label: &str) -> Stream {
     Stream::Audio(AudioStream {
-        pid,
-        codec,
-        channels: AudioChannels::Stereo,
-        language: "eng".into(),
         sample_rate: rate,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
         label: label.to_string().into(),
+        ..audio_stream(pid, codec)
     })
 }
 fn pgs() -> Stream {
-    Stream::Subtitle(SubtitleStream {
-        pid: 0x1200,
-        codec: Codec::Pgs,
-        language: "eng".into(),
-        forced: false,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
-    })
+    Stream::Subtitle(subtitle_stream(0x1200, Codec::Pgs))
 }
 fn title(streams: Vec<Stream>) -> DiscTitle {
     DiscTitle {

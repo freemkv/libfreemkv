@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::pes_packet;
 
 // L044: once poisoned, later drops are collateral; they must not add to the verified count.
 #[test]
@@ -18,14 +19,7 @@ fn drops_after_poison_are_collateral() {
         af.tally.record_drop(0, 0, 1, "bad");
     }
     let verified = af.tally.verified_dropped();
-    let pes = PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts: Some(0),
-        dts: None,
-        data: vec![0xFF; 16],
-        discontinuity: false,
-    };
+    let pes = pes_packet(0x1100, Some(0), vec![0xFF; 16]);
     assert!(af.parse(&pes, 7, |_| None).is_empty());
     assert_eq!(
         af.dropped_frames(),
@@ -53,12 +47,8 @@ fn a_veto_does_not_outlive_its_buffer() {
     frame[..4].copy_from_slice(&[0xFF, 0xF1, 0x10, 0x00]);
     af.veto_end = Some(16);
     let pes = PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts: Some(0),
-        dts: None,
-        data: frame.repeat(2),
         discontinuity: true,
+        ..pes_packet(0x1100, Some(0), frame.repeat(2))
     };
     let frames = af.parse(&pes, 4, |d| {
         (d[..2] == [0xFF, 0xF1]).then_some(Header {
@@ -79,14 +69,7 @@ fn twin_search_work_is_bounded() {
     let len = data.len();
     let mut parser = crate::mux::codec::adts::AdtsParser::new();
     TWIN_BYTES.with(|c| c.set(0));
-    parser.parse(&PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts: Some(0),
-        dts: None,
-        data,
-        discontinuity: false,
-    });
+    parser.parse(&pes_packet(0x1100, Some(0), data));
     let searched = TWIN_BYTES.with(|c| c.get());
     assert!(searched > 0, "the fixture must reach the twin search");
     assert!(
@@ -111,14 +94,7 @@ fn adts(len: usize, rate: u8) -> Vec<u8> {
 }
 
 fn packet(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1100, pts, data)
 }
 
 // Work bound: a lock waiting for a timestamp is not searched again for each small packet.
@@ -277,14 +253,7 @@ fn search_within_budget(unframed: bool) {
             unframed,
         },
     );
-    let pes = PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts: Some(0),
-        dts: None,
-        data,
-        discontinuity: false,
-    };
+    let pes = pes_packet(0x1100, Some(0), data);
     LENGTH_BYTES.with(|c| c.set(0));
     af.parse(&pes, 6, |d| {
         (d.len() >= 6).then(|| Header {

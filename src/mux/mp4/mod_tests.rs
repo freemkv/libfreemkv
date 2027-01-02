@@ -1,47 +1,30 @@
 use super::*;
 use crate::disc::{
-    AudioChannels, AudioStream, Codec, ColorSpace, DiscTitle, FrameRate, HdrFormat, LabelPurpose,
-    Resolution, SampleRate, Stream as DiscStream, SubtitleStream, VideoStream,
+    AudioChannels, AudioStream, Codec, ColorSpace, DiscTitle, FrameRate, HdrFormat, Resolution,
+    SampleRate, Stream as DiscStream, VideoStream,
 };
-use crate::labels::LabelQualifier;
+use crate::test_util::parts;
+use crate::test_util::parts::{audio_stream, clip, pes_frame, subtitle_stream};
 
 fn hevc_video() -> DiscStream {
     DiscStream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
-        frame_rate: FrameRate::F23_976,
         hdr: HdrFormat::Hdr10,
         color_space: ColorSpace::Bt2020,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..parts::video_stream(0x1011, Codec::Hevc)
     })
 }
 
 fn audio(codec: Codec, lang: &str) -> DiscStream {
     DiscStream::Audio(AudioStream {
-        pid: 0x1100,
-        codec,
         channels: AudioChannels::Surround51,
         language: lang.into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1100, codec)
     })
 }
 
 fn subtitle() -> DiscStream {
-    DiscStream::Subtitle(SubtitleStream {
-        pid: 0x1200,
-        codec: Codec::Pgs,
-        language: "eng".into(),
-        forced: false,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
-    })
+    DiscStream::Subtitle(subtitle_stream(0x1200, Codec::Pgs))
 }
 
 fn title(streams: Vec<DiscStream>, cps: Vec<Option<Vec<u8>>>) -> DiscTitle {
@@ -152,16 +135,7 @@ fn no_video_track_is_an_error() {
 }
 
 fn frame(track: usize, pts_ns: i64, key: bool, data: Vec<u8>) -> PesFrame {
-    PesFrame {
-        discard_padding_ns: 0,
-        track,
-        pts: pts_ns,
-        keyframe: key,
-        data,
-        duration_ns: None,
-        source: None,
-        coding: None,
-    }
+    pes_frame(track, pts_ns, key, data)
 }
 
 // A `len`-byte unit holding one whole length-prefixed NAL of `fill` bytes.
@@ -1571,13 +1545,8 @@ fn two_clip_title() -> DiscTitle {
     t.clips = [(100u32, "00000"), (200, "00001")]
         .into_iter()
         .map(|(start, id)| crate::disc::Clip {
-            marks_on_pes_clock: true,
-            feed_span: None,
-            clip_id: id.into(),
-            in_time: start * 45_000,
-            out_time: (start + 100) * 45_000,
             duration_secs: 100.0,
-            source_packets: 0,
+            ..clip(id, start * 45_000, (start + 100) * 45_000)
         })
         .collect();
     t
@@ -1742,13 +1711,8 @@ fn a_damaged_picture_among_pulldown_steps_takes_its_own_slot() {
 fn a_damaged_picture_time_inside_the_clip_marks_takes_its_free_slot() {
     let mut t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
     t.clips = vec![crate::disc::Clip {
-        marks_on_pes_clock: true,
         feed_span: Some((0, 1 << 20)),
-        clip_id: "00000".into(),
-        in_time: 100 * 45_000,
-        out_time: 300 * 45_000,
-        duration_secs: 200.0,
-        source_packets: 0,
+        ..clip("00000", 100 * 45_000, 300 * 45_000)
     }];
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     for (byte, n) in DECODE_ORDER.into_iter().enumerate() {
@@ -1773,13 +1737,8 @@ fn audio_with_one_bad_time(start_ns: i64, bad_ns: i64) -> Mp4Sink<std::io::Curso
         vec![Some(vec![1, 2, 3, 4]), None],
     );
     t.clips = vec![crate::disc::Clip {
-        marks_on_pes_clock: true,
         feed_span: Some((0, 1 << 20)),
-        clip_id: "00000".into(),
-        in_time: 100 * 45_000,
-        out_time: 300 * 45_000,
-        duration_secs: 200.0,
-        source_packets: 0,
+        ..clip("00000", 100 * 45_000, 300 * 45_000)
     }];
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     let mut key = frame(0, 100_000_000_000, true, nal(8, 0xAB));

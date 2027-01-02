@@ -1,45 +1,32 @@
 use super::*;
 use crate::disc::{
-    AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, Resolution, SampleRate,
+    AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, Resolution,
     SubtitleStream, VideoStream,
 };
+use crate::test_util::parts;
+use crate::test_util::parts::{audio_stream, subtitle_stream, video_stream};
 
 fn audio(pid: u16, codec: Codec, channels: AudioChannels, language: &str) -> Stream {
     Stream::Audio(AudioStream {
-        pid,
-        codec,
         channels,
         language: language.into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(pid, codec)
     })
 }
 
 fn subtitle(pid: u16, language: &str) -> Stream {
     Stream::Subtitle(SubtitleStream {
-        pid,
-        codec: Codec::Pgs,
         language: language.into(),
-        forced: false,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
+        ..subtitle_stream(pid, Codec::Pgs)
     })
 }
 
 fn video() -> Stream {
     Stream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
-        frame_rate: FrameRate::F23_976,
         hdr: HdrFormat::Hdr10,
         color_space: ColorSpace::Bt2020,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     })
 }
 
@@ -66,13 +53,8 @@ fn title_on_clip(playlist: &str, clip_id: &str, streams: Vec<Stream>) -> DiscTit
         selection_evidence: Default::default(),
         playlist: playlist.into(),
         clips: vec![crate::disc::Clip {
-            marks_on_pes_clock: true,
-            feed_span: None,
-            clip_id: clip_id.into(),
-            in_time: 0,
-            out_time: 0,
             duration_secs: 7200.0,
-            source_packets: 0,
+            ..parts::clip(clip_id, 0, 0)
         }],
         ..title_with(streams)
     }
@@ -732,14 +714,9 @@ fn fill_defaults_generates_audio_label_when_empty() {
 #[test]
 fn fill_defaults_preserves_existing_audio_label() {
     let mut titles = vec![title_with(vec![Stream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::TrueHd,
         channels: AudioChannels::Surround71,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
         label: "Pre-set Atmos".into(),
+        ..audio_stream(0x1100, Codec::TrueHd)
     })])];
     fill_defaults(&mut titles);
     if let Stream::Audio(a) = &titles[0].streams[0] {
@@ -753,16 +730,11 @@ fn fill_defaults_preserves_existing_audio_label() {
 #[test]
 fn fill_defaults_preserves_existing_video_label() {
     let mut titles = vec![title_with(vec![Stream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
-        frame_rate: FrameRate::F23_976,
         hdr: HdrFormat::Hdr10,
         color_space: ColorSpace::Bt2020,
-        display_aspect: None,
-        secondary: false,
         label: "Pre-set 4K HDR".into(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     })])];
     fill_defaults(&mut titles);
     if let Stream::Video(v) = &titles[0].streams[0] {
@@ -788,16 +760,10 @@ fn fill_defaults_generates_video_label_with_hdr() {
 #[test]
 fn fill_defaults_video_label_honors_interlaced_scan_type() {
     let interlaced = Stream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R576i,
         frame_rate: FrameRate::F25,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Bt470bg,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Mpeg2)
     });
     let mut titles = vec![title_with(vec![interlaced])];
     fill_defaults(&mut titles);
@@ -811,16 +777,10 @@ fn fill_defaults_video_label_honors_interlaced_scan_type() {
     }
 
     let progressive = Stream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R576p,
         frame_rate: FrameRate::F25,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Bt470bg,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Mpeg2)
     });
     let mut titles = vec![title_with(vec![progressive])];
     fill_defaults(&mut titles);

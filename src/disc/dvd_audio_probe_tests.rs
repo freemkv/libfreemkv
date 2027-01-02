@@ -1,8 +1,7 @@
 use super::*;
-use crate::disc::{
-    AudioChannels, AudioStream, Codec, ContentFormat, DiscTitle, Extent, LabelPurpose, SampleRate,
-};
+use crate::disc::{AudioChannels, AudioStream, Codec, ContentFormat, DiscTitle};
 use crate::sector::SectorSource;
+use crate::test_util::parts::{audio_stream, extent};
 
 // Builds a correctly-SIZED AC-3 frame (128 bytes, matching frmsizecod=0) whose
 // `acmod`/`lfeon` encode a known channel count, via a bit writer so the test never
@@ -73,14 +72,9 @@ fn ps_ac3(sub_id: u8, acmod: u8, lfeon: bool) -> Vec<u8> {
 
 fn ac3_stream(pid: u16, channels: AudioChannels) -> Stream {
     Stream::Audio(AudioStream {
-        pid,
-        codec: Codec::Ac3,
         channels,
         language: "en".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(pid, Codec::Ac3)
     })
 }
 
@@ -212,10 +206,7 @@ fn probe_never_overrides_the_ast_ctl_route() {
         clips: Vec::new(),
         streams: vec![ac3_stream(0xBD81, AudioChannels::Surround51)],
         chapters: Vec::new(),
-        extents: vec![Extent {
-            start_lba: 0,
-            sector_count: 2,
-        }],
+        extents: vec![extent(0, 2)],
         content_format: ContentFormat::DvdPs,
         codec_privates: vec![None],
     };

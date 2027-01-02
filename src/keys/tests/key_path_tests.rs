@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::keysource::MIN_SAMPLE_UNITS;
+use crate::test_util::parts::extent;
 
 fn titles(t: &[usize]) -> KeyScope {
     KeyScope::Titles(t.to_vec())
@@ -864,10 +865,7 @@ fn a_source_without_the_forensic_set_is_asked_a_few_times() {
     let sectors = SEGMENTS * 48;
     let layout = crate::keys::fmts::Layout {
         segments,
-        clip: vec![Extent {
-            start_lba: 0,
-            sector_count: sectors,
-        }],
+        clip: vec![extent(0, sectors)],
         ranges: Vec::new(),
         unresolved: false,
         holed: false,
@@ -1172,10 +1170,7 @@ fn blank_segments_do_not_use_up_the_anchor_requests() {
     let sectors = 3 * 48u32;
     let layout = crate::keys::fmts::Layout {
         segments,
-        clip: vec![Extent {
-            start_lba: 0,
-            sector_count: sectors,
-        }],
+        clip: vec![extent(0, sectors)],
         ranges: Vec::new(),
         unresolved: false,
         holed: false,
@@ -1468,10 +1463,7 @@ fn anchor_layout(n: u32) -> crate::keys::fmts::Layout {
         .collect();
     crate::keys::fmts::Layout {
         segments,
-        clip: vec![Extent {
-            start_lba: 0,
-            sector_count: n * 48,
-        }],
+        clip: vec![extent(0, n * 48)],
         ranges: Vec::new(),
         unresolved: false,
         holed: false,

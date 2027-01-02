@@ -1,8 +1,9 @@
 use super::*;
 use crate::disc::{
-    AudioChannels, AudioStream, Codec, ColorSpace, ContentFormat, DiscRegion, DiscTitle, FrameRate,
-    HdrFormat, Resolution, SampleRate, Stream, SubtitleStream, VideoStream,
+    AudioStream, Codec, ColorSpace, ContentFormat, DiscRegion, DiscTitle, HdrFormat, Resolution,
+    Stream, SubtitleStream, VideoStream,
 };
+use crate::test_util::parts::{audio_stream, video_stream};
 
 /// A minimal titleless [`Disc`] for the disc-level tests.
 fn test_disc() -> Disc {
@@ -36,29 +37,21 @@ fn main_title_is_none_on_empty_disc() {
 
 fn video(codec: Codec, res: Resolution, secondary: bool) -> Stream {
     Stream::Video(VideoStream {
-        pid: 0x1011,
-        codec,
         resolution: res,
-        frame_rate: FrameRate::F23_976,
         hdr: HdrFormat::Hdr10,
         color_space: ColorSpace::Bt2020,
-        display_aspect: None,
         secondary,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, codec)
     })
 }
 
 fn audio(lang: &str, secondary: bool, purpose: LabelPurpose, label: &str) -> Stream {
     Stream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::TrueHd,
-        channels: AudioChannels::Stereo,
         language: lang.into(),
-        sample_rate: SampleRate::S48,
         secondary,
         purpose,
         label: label.to_string().into(),
+        ..audio_stream(0x1100, Codec::TrueHd)
     })
 }
 

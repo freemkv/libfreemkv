@@ -1,15 +1,9 @@
 use super::*;
 use crate::mux::ts::PesPacket;
+use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1200,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1200, pts, data)
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::extent;
 
 // ── layout decision helpers (behaviors flagged by audit) ──
 
@@ -8,10 +9,7 @@ use super::*;
 fn filter_addressable_segments_keeps_only_in_title_segments() {
     use crate::aacs::segment::Segment;
     // One extent covering clip bytes [0, 60*2048) = [0, 122880).
-    let extents = vec![Extent {
-        start_lba: 500,
-        sector_count: 60,
-    }];
+    let extents = vec![extent(500, 60)];
     // start_spn 100 → clip byte 19200 < 122880 → maps to an LBA → KEEP.
     let inside = Segment {
         index: 1,
@@ -81,10 +79,7 @@ fn fill_base_key_gaps_is_gapless_over_every_extent() {
     let base = 0usize;
 
     // No segments → the whole extent is base key.
-    let ext = vec![Extent {
-        start_lba: 100,
-        sector_count: 60,
-    }];
+    let ext = vec![extent(100, 60)];
     let forensic: Vec<(u32, u32, usize, crate::decrypt::Phase)> = vec![];
     let fills = super::fill_base_key_gaps(&ext, &forensic, base);
     assert_eq!(fills, vec![(100, 160, base, All)], "no segments → all base");
@@ -143,14 +138,8 @@ fn fill_base_key_gaps_is_gapless_over_every_extent() {
     // Multi-extent: a segment mid-first-extent and one at the start of the
     // second. Fills are per-extent and the union is gapless across both.
     let exts = vec![
-        Extent {
-            start_lba: 100,
-            sector_count: 60,
-        }, // [100, 160)
-        Extent {
-            start_lba: 1000,
-            sector_count: 40,
-        }, // [1000, 1040)
+        extent(100, 60),  // [100, 160)
+        extent(1000, 40), // [1000, 1040)
     ];
     let forensic = vec![(120, 130, 5, Even), (1000, 1010, 7, Odd)];
     let fills = super::fill_base_key_gaps(&exts, &forensic, base);
@@ -171,10 +160,7 @@ fn fill_base_key_gaps_is_gapless_over_every_extent() {
 #[test]
 fn fill_base_key_gaps_sorts_cuts_that_arrive_in_table_order_not_lba_order() {
     use crate::decrypt::Phase::{All, Even, Odd};
-    let ext = vec![Extent {
-        start_lba: 100,
-        sector_count: 60,
-    }];
+    let ext = vec![extent(100, 60)];
     // Table order: the HIGH segment recorded before the LOW one.
     let forensic = vec![(140, 150, 6, Odd), (110, 120, 5, Even)];
     let fills = super::fill_base_key_gaps(&ext, &forensic, 0);
@@ -192,12 +178,7 @@ fn fill_base_key_gaps_sorts_cuts_that_arrive_in_table_order_not_lba_order() {
 // extents of the clip that follow each other, never across a gap.
 #[test]
 fn a_segment_range_is_one_run_of_sectors() {
-    let clip = |second: u32| {
-        [100, second].map(|start_lba| Extent {
-            start_lba,
-            sector_count: 60,
-        })
-    };
+    let clip = |second: u32| [100, second].map(|start_lba| extent(start_lba, 60));
     let seg = |start_spn, end_spn| Segment {
         index: 1,
         start_spn,
@@ -230,12 +211,7 @@ fn a_segment_range_is_one_run_of_sectors() {
 #[test]
 fn segments_are_looked_up_in_the_clips_extents() {
     use crate::aacs::segment::Segment;
-    let extents: Vec<Extent> = (0..2000)
-        .map(|i| Extent {
-            start_lba: i * 10,
-            sector_count: 3,
-        })
-        .collect();
+    let extents: Vec<Extent> = (0..2000).map(|i| extent(i * 10, 3)).collect();
     let last = Segment {
         index: 1,
         start_spn: 1999 * 32,
@@ -253,12 +229,7 @@ fn segments_are_looked_up_in_the_clips_extents() {
 #[test]
 fn gap_filling_looks_only_at_the_cuts_of_an_extent() {
     use crate::decrypt::Phase::All;
-    let extents: Vec<Extent> = (0..2000)
-        .map(|i| Extent {
-            start_lba: i * 100,
-            sector_count: 50,
-        })
-        .collect();
+    let extents: Vec<Extent> = (0..2000).map(|i| extent(i * 100, 50)).collect();
     let forensic: Vec<_> = (0..2000u32)
         .map(|i| (i * 100 + 10, i * 100 + 20, 1, All))
         .collect();

@@ -1,5 +1,7 @@
 use super::super::LabelQualifier;
 use super::*;
+use crate::test_util::parts;
+use crate::test_util::parts::audio_stream;
 
 // A budget no test fixture can exhaust.
 fn unbounded() -> u64 {
@@ -3116,26 +3118,16 @@ fn bd_title(
     title.playlist_id = playlist_id;
     title.duration_secs = 7200.0;
     title.clips = vec![crate::disc::Clip {
-        marks_on_pes_clock: true,
-        feed_span: None,
-        clip_id: clip.into(),
-        in_time: 0,
-        out_time: 0,
         duration_secs: 7200.0,
-        source_packets: 0,
+        ..parts::clip(clip, 0, 0)
     }];
     title.streams = audio
         .iter()
         .map(|&(pid, codec, language)| {
             crate::disc::Stream::Audio(crate::disc::AudioStream {
-                pid,
-                codec,
                 channels: crate::disc::AudioChannels::Surround51,
                 language: language.into(),
-                sample_rate: crate::disc::SampleRate::S48,
-                secondary: false,
-                purpose: LabelPurpose::Normal,
-                label: Default::default(),
+                ..audio_stream(pid, codec)
             })
         })
         .collect();

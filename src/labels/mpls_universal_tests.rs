@@ -1,6 +1,7 @@
 use super::*;
 use crate::labels::{LabelPurpose, LabelQualifier};
 use crate::mpls::{Playlist, StreamEntry};
+use crate::test_util::parts;
 
 fn audio_entry(pid: u16, coding: u8, fmt: u8, rate: u8, lang: &str) -> StreamEntry {
     StreamEntry {
@@ -735,13 +736,8 @@ fn the_recorded_stream_clips_are_capped_per_scan() {
         pl
     };
     let clip = |id: &str| crate::disc::Clip {
-        clip_id: id.into(),
-        in_time: 0,
-        out_time: 0,
         duration_secs: 60.0,
-        source_packets: 0,
-        feed_span: None,
-        marks_on_pes_clock: true,
+        ..parts::clip(id, 0, 0)
     };
     let title = |name: &str| DiscTitle {
         playlist: name.into(),

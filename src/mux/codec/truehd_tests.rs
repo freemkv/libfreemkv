@@ -1,15 +1,9 @@
 use super::*;
 use crate::mux::ts::PesPacket;
+use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1100, pts, data)
 }
 
 // Non-degenerate substream count/directory size test.
@@ -173,12 +167,8 @@ fn discontinuity_resyncs_forward_to_next_major_sync() {
     post.extend_from_slice(&valid_major_sync());
     post.extend_from_slice(&valid_normal_au());
     let post_pes = PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts: Some(90000 + 4 * 900),
-        dts: None,
-        data: post,
         discontinuity: true,
+        ..pes_packet(0x1100, Some(90000 + 4 * 900), post)
     };
     let mut frames = parser.parse(&post_pes);
     frames.extend(parser.flush());
@@ -554,12 +544,8 @@ fn discontinuity_drops_truncated_partial() {
     // Concealed gap: a fresh 200-byte unit at a forward PTS jump.
     let fresh = make_truehd_unit(200);
     let pes2 = PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts: Some(180000),
-        dts: None,
-        data: fresh.clone(),
         discontinuity: true,
+        ..pes_packet(0x1100, Some(180000), fresh.clone())
     };
     let frames = parser.parse(&pes2);
     assert_eq!(frames.len(), 1, "exactly one clean unit across the gap");

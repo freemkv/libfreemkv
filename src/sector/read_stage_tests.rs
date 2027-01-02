@@ -3,6 +3,7 @@
 use super::*;
 use crate::disc::{ContentFormat, DiscTitle};
 use crate::halt::Halt;
+use crate::test_util::parts::extent;
 use std::io;
 
 // The live Read stage over a decrypting reader, one chunk per `fill_extents`, with the
@@ -200,12 +201,7 @@ fn short_read_with_skip_errors_is_zero_filled_and_accounted() {
 #[test]
 fn a_long_run_of_empty_extents_does_not_recurse_per_extent() {
     let title = DiscTitle {
-        extents: (0..50_000)
-            .map(|_| crate::disc::Extent {
-                start_lba: 0,
-                sector_count: 0,
-            })
-            .collect(),
+        extents: (0..50_000).map(|_| extent(0, 0)).collect(),
         ..DiscTitle::empty()
     };
     let handle = std::thread::Builder::new()
@@ -232,10 +228,7 @@ fn a_long_run_of_empty_extents_does_not_recurse_per_extent() {
 
 fn synthetic_title(sector_count: u32) -> DiscTitle {
     DiscTitle {
-        extents: vec![crate::disc::Extent {
-            start_lba: 0,
-            sector_count,
-        }],
+        extents: vec![extent(0, sector_count)],
         ..DiscTitle::empty()
     }
 }

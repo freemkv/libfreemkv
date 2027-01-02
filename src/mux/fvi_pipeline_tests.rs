@@ -8,11 +8,12 @@
 
 use crate::decrypt::DecryptKeys;
 use crate::disc::{
-    Codec, ColorSpace, ContentFormat, DiscTitle, Extent, FrameRate, HdrFormat, Resolution, Stream,
+    Codec, ColorSpace, ContentFormat, DiscTitle, FrameRate, HdrFormat, Resolution, Stream,
     VideoStream,
 };
 use crate::mux::resolve::build_iso_pipeline;
 use crate::pes::PesSource;
+use crate::test_util::parts::extent;
 use crate::{Medium, SectorSource, SourceInfo, output};
 use std::path::PathBuf;
 
@@ -134,10 +135,7 @@ fn mpeg2_dvd_title(extent_sectors: u32) -> DiscTitle {
         measured_cicp: None,
     }));
     title.content_format = ContentFormat::MpegPs;
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: extent_sectors,
-    }];
+    title.extents = vec![extent(0, extent_sectors)];
     title
 }
 

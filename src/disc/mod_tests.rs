@@ -1,15 +1,12 @@
 use super::*;
+use crate::test_util::parts;
+use crate::test_util::parts::{audio_stream, extent, subtitle_stream, video_stream};
 
 fn mp2_track(pid: u16, label: &str) -> AudioStream {
     AudioStream {
-        pid,
-        codec: Codec::Mp2,
         channels: AudioChannels::Unknown,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
         label: label.to_string().into(),
+        ..audio_stream(pid, Codec::Mp2)
     }
 }
 
@@ -503,18 +500,8 @@ fn scan_image_hddvd_never_enters_css_crack() {
 fn pgs_title(content_format: ContentFormat, start_lba: u32) -> DiscTitle {
     DiscTitle {
         content_format,
-        streams: vec![Stream::Subtitle(SubtitleStream {
-            pid: 0x1200,
-            codec: Codec::Pgs,
-            language: "eng".into(),
-            forced: false,
-            qualifier: LabelQualifier::None,
-            codec_data: None,
-        })],
-        extents: vec![Extent {
-            start_lba,
-            sector_count: 4,
-        }],
+        streams: vec![Stream::Subtitle(subtitle_stream(0x1200, Codec::Pgs))],
+        extents: vec![extent(start_lba, 4)],
         ..DiscTitle::empty()
     }
 }
@@ -569,18 +556,8 @@ fn probe_forced_subtitles_only_touches_bdts_titles() {
 fn probe_forced_subtitles_for_dvd_titles_skips_hddvd() {
     let vobsub = |content_format, start_lba| DiscTitle {
         content_format,
-        streams: vec![Stream::Subtitle(SubtitleStream {
-            pid: 0xBD20,
-            codec: Codec::DvdSub,
-            language: "eng".into(),
-            forced: false,
-            qualifier: LabelQualifier::None,
-            codec_data: None,
-        })],
-        extents: vec![Extent {
-            start_lba,
-            sector_count: 4,
-        }],
+        streams: vec![Stream::Subtitle(subtitle_stream(0xBD20, Codec::DvdSub))],
+        extents: vec![extent(start_lba, 4)],
         ..DiscTitle::empty()
     };
     let mut titles = vec![
@@ -1067,16 +1044,8 @@ fn title_with_video(codec: Codec, resolution: Resolution) -> DiscTitle {
         size_bytes: 0,
         clips: Vec::new(),
         streams: vec![Stream::Video(VideoStream {
-            pid: 0x1011,
-            codec,
             resolution,
-            frame_rate: FrameRate::F23_976,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt709,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(0x1011, codec)
         })],
         chapters: Vec::new(),
         extents: Vec::new(),
@@ -1094,10 +1063,7 @@ fn locate_ranges_at_risk_in_vs_out_of_feature() {
     title.duration_secs = 100.0;
     title.size_bytes = 409_600;
     // Feature extent = sectors [10,110) → bytes [20480, 225280).
-    title.extents = vec![Extent {
-        start_lba: 10,
-        sector_count: 100,
-    }];
+    title.extents = vec![extent(10, 100)];
 
     // In-feature pending range: 4096 B == 1000 ms of movie at risk.
     let in_feat = locate_ranges(&[(40_960, 4096)], &title);
@@ -1126,13 +1092,8 @@ fn title_with(playlist: &str, duration_secs: f64, size_bytes: u64, n_clips: usiz
     t.size_bytes = size_bytes;
     t.clips = (0..n_clips)
         .map(|i| Clip {
-            marks_on_pes_clock: true,
-            feed_span: None,
-            clip_id: format!("{i:05}").into(),
-            in_time: 0,
-            out_time: 1,
             duration_secs: 1.0,
-            source_packets: 0,
+            ..parts::clip(&format!("{i:05}"), 0, 1)
         })
         .collect();
     t
@@ -1584,15 +1545,7 @@ fn canonical_title_order_picks_largest_feature() {
             duration_secs,
             size_bytes,
             clips: (0..n_clips)
-                .map(|i| Clip {
-                    marks_on_pes_clock: true,
-                    feed_span: None,
-                    clip_id: format!("{i:05}").into(),
-                    in_time: 0,
-                    out_time: 0,
-                    duration_secs: 0.0,
-                    source_packets: 0,
-                })
+                .map(|i| parts::clip(&format!("{i:05}"), 0, 0))
                 .collect(),
             streams: Vec::new(),
             chapters: Vec::new(),
@@ -1628,16 +1581,8 @@ fn canonical_title_order_prefers_stream_richer_sibling_issue_45() {
     // Higher-id sibling carries an extra VIDEO stream (a Dolby Vision EL).
     let mut richer_v = base(801);
     richer_v.streams.push(Stream::Video(VideoStream {
-        pid: 0x1015,
-        codec: Codec::Hevc,
-        resolution: Resolution::R1080p,
-        frame_rate: FrameRate::F23_976,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
         secondary: true,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1015, Codec::Hevc)
     }));
     let mut vv = [base(40), richer_v];
     vv.sort_by(|a, b| Disc::canonical_title_order(a, b, cap));
@@ -1648,14 +1593,9 @@ fn canonical_title_order_prefers_stream_richer_sibling_issue_45() {
 
     // Higher-id sibling carries an extra SUBTITLE track.
     let mut richer_s = base(801);
-    richer_s.streams.push(Stream::Subtitle(SubtitleStream {
-        pid: 0x12a4,
-        codec: Codec::Pgs,
-        language: "eng".into(),
-        forced: false,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
-    }));
+    richer_s
+        .streams
+        .push(Stream::Subtitle(subtitle_stream(0x12a4, Codec::Pgs)));
     let mut ss = [base(40), richer_s];
     ss.sort_by(|a, b| Disc::canonical_title_order(a, b, cap));
     assert_eq!(
@@ -2447,19 +2387,13 @@ fn all_streamless_fallback_is_deterministic_and_consistent() {
     a.playlist_id = 10;
     a.duration_secs = 600.0;
     a.size_bytes = 500_000_000;
-    a.extents = vec![Extent {
-        start_lba: 10,
-        sector_count: 100,
-    }];
+    a.extents = vec![extent(10, 100)];
     let mut b = DiscTitle::empty();
     b.playlist = "00020.mpls".into();
     b.playlist_id = 20;
     b.duration_secs = 400.0;
     b.size_bytes = 300_000_000;
-    b.extents = vec![Extent {
-        start_lba: 200,
-        sector_count: 50,
-    }];
+    b.extents = vec![extent(200, 50)];
     let capacity = 50_000_000_000u64;
 
     let mut titles = vec![b, a];
@@ -3489,16 +3423,7 @@ fn crackable_css_sector(title_key: &[u8; 5]) -> [u8; 2048] {
 fn bytes_bad_in_title_ignores_inter_extent_gap() {
     let mut title = title_with_video(Codec::Hevc, Resolution::R2160p);
     // Two extents: sectors [0,10) and [100,110). Gap = [10,100).
-    title.extents = vec![
-        Extent {
-            start_lba: 0,
-            sector_count: 10,
-        },
-        Extent {
-            start_lba: 100,
-            sector_count: 10,
-        },
-    ];
+    title.extents = vec![extent(0, 10), extent(100, 10)];
     // A bad range entirely inside the gap (sector 50 == byte 50*2048).
     let gap = vec![(50 * 2048, 2048)];
     assert_eq!(
@@ -3656,14 +3581,10 @@ fn thd_major_sync_es(format_info: u32, num_substreams: u8) -> Vec<u8> {
 
 fn truehd_audio_stream(pid: u16, channels: AudioChannels, sample_rate: SampleRate) -> Stream {
     Stream::Audio(AudioStream {
-        pid,
-        codec: Codec::TrueHd,
         channels,
-        language: "eng".into(),
         sample_rate,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
         label: crate::labels::generate_audio_label(&Codec::TrueHd, &channels, false),
+        ..audio_stream(pid, Codec::TrueHd)
     })
 }
 
@@ -3674,19 +3595,10 @@ fn truehd_audio_stream(pid: u16, channels: AudioChannels, sample_rate: SampleRat
 fn correct_truehd_channels_skips_probe_when_no_truehd_stream() {
     let mut title = DiscTitle::empty();
     title.streams = vec![Stream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::Ac3,
         channels: AudioChannels::Surround51,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1100, Codec::Ac3)
     })];
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 10,
-    }];
+    title.extents = vec![extent(0, 10)];
     let mut reader = ThdSpyReader {
         calls: std::cell::RefCell::new(Vec::new()),
         data: Vec::new(),
@@ -3710,10 +3622,7 @@ fn correct_truehd_channels_reads_when_truehd_stream_present() {
         AudioChannels::Surround51,
         SampleRate::S48,
     )];
-    title.extents = vec![Extent {
-        start_lba: 7,
-        sector_count: 10,
-    }];
+    title.extents = vec![extent(7, 10)];
     let mut reader = ThdSpyReader {
         calls: std::cell::RefCell::new(Vec::new()),
         data: Vec::new(),
@@ -3736,10 +3645,7 @@ fn correct_truehd_channels_skips_read_on_zero_sector_extent() {
         AudioChannels::Surround51,
         SampleRate::S48,
     )];
-    title.extents = vec![Extent {
-        start_lba: 7,
-        sector_count: 0,
-    }];
+    title.extents = vec![extent(7, 0)];
     let mut reader = ThdSpyReader {
         calls: std::cell::RefCell::new(Vec::new()),
         data: Vec::new(),
@@ -3768,10 +3674,7 @@ fn correct_truehd_channels_full_correction_and_atmos_promotion() {
         AudioChannels::Surround51, // base 5.1 the MPLS descriptor understates
         SampleRate::S48,           // base 48 kHz the container guessed
     )];
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 1,
-    }];
+    title.extents = vec![extent(0, 1)];
     let mut reader = ThdSpyReader {
         calls: std::cell::RefCell::new(Vec::new()),
         data: ts,
@@ -3819,10 +3722,7 @@ fn correct_truehd_channels_leaves_channels_when_count_unmapped() {
         AudioChannels::Surround51,
         SampleRate::S48,
     )];
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 1,
-    }];
+    title.extents = vec![extent(0, 1)];
     let mut reader = ThdSpyReader {
         calls: std::cell::RefCell::new(Vec::new()),
         data: ts,
@@ -3853,10 +3753,7 @@ fn correct_truehd_channels_leaves_sample_rate_when_nibble_unrecognized() {
         AudioChannels::Surround51,
         SampleRate::S48,
     )];
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 1,
-    }];
+    title.extents = vec![extent(0, 1)];
     let mut reader = ThdSpyReader {
         calls: std::cell::RefCell::new(Vec::new()),
         data: ts,
@@ -3881,10 +3778,7 @@ fn truehd_corrected(format_info: u32) -> AudioStream {
         AudioChannels::Surround51,
         SampleRate::S48,
     )];
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 1,
-    }];
+    title.extents = vec![extent(0, 1)];
     let mut reader = ThdSpyReader {
         calls: std::cell::RefCell::new(Vec::new()),
         data: ts,
@@ -3946,14 +3840,8 @@ fn byte_offset_in_title_accumulates_across_extents() {
     let title = title_with_size(
         0,
         vec![
-            Extent {
-                start_lba: 100,
-                sector_count: 10,
-            }, // LBAs 100..110, 20_480 bytes
-            Extent {
-                start_lba: 200,
-                sector_count: 10,
-            }, // LBAs 200..210
+            extent(100, 10), // LBAs 100..110, 20_480 bytes
+            extent(200, 10), // LBAs 200..210
         ],
     );
     // lba 205 is 5 sectors into the SECOND extent.
@@ -4055,10 +3943,7 @@ fn title_for_range_chapter() -> DiscTitle {
         duration_secs: 100.0,
         size_bytes: 204_800, // 100 sectors * 2048
         chapters: three_chapters(),
-        extents: vec![Extent {
-            start_lba: 1_000,
-            sector_count: 100,
-        }],
+        extents: vec![extent(1_000, 100)],
         ..DiscTitle::empty()
     }
 }
@@ -4098,13 +3983,7 @@ fn locate_ranges_lba_and_count_are_sector_quotients() {
 // the title's only extent. Kills bps/size arithmetic mutants; see docs.
 #[test]
 fn locate_ranges_positive_bps_duration_and_at_risk() {
-    let title = title_with_size(
-        204_800,
-        vec![Extent {
-            start_lba: 0,
-            sector_count: 100,
-        }],
-    );
+    let title = title_with_size(204_800, vec![extent(0, 100)]);
     let mut title = title;
     title.duration_secs = 100.0;
     let result = locate_ranges(&[(0, 4096)], &title);
@@ -4149,13 +4028,7 @@ fn locate_ranges_sorts_largest_first_and_truncates_at_fifty() {
 // boundary exactly zero would wrongly take the division branch).
 #[test]
 fn locate_ranges_zero_bps_stays_zero_not_infinite() {
-    let title = title_with_size(
-        204_800,
-        vec![Extent {
-            start_lba: 0,
-            sector_count: 100,
-        }],
-    );
+    let title = title_with_size(204_800, vec![extent(0, 100)]);
     // duration_secs left at DiscTitle::empty()'s default 0.0.
     let result = locate_ranges(&[(0, 4096)], &title);
     assert_eq!(result.ranges[0].duration_ms, 0.0);
@@ -4372,58 +4245,27 @@ fn color_space_from_str_resolves_display_names() {
 fn disc_title_stream_filters_select_their_own_kind_in_order() {
     let mut title = DiscTitle::empty();
     title.streams = vec![
-        Stream::Subtitle(SubtitleStream {
-            pid: 0x1200,
-            codec: Codec::Pgs,
-            language: "eng".into(),
-            forced: false,
-            qualifier: LabelQualifier::None,
-            codec_data: None,
-        }),
+        Stream::Subtitle(subtitle_stream(0x1200, Codec::Pgs)),
         Stream::Video(VideoStream {
-            pid: 0x1011,
-            codec: Codec::Hevc,
             resolution: Resolution::R2160p,
-            frame_rate: FrameRate::F23_976,
             hdr: HdrFormat::Hdr10,
             color_space: ColorSpace::Bt2020,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(0x1011, Codec::Hevc)
         }),
         Stream::Audio(AudioStream {
-            pid: 0x1100,
-            codec: Codec::TrueHd,
             channels: AudioChannels::Surround71,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
-            label: Default::default(),
+            ..audio_stream(0x1100, Codec::TrueHd)
         }),
         Stream::Audio(AudioStream {
-            pid: 0x1101,
-            codec: Codec::Ac3,
-            channels: AudioChannels::Stereo,
             language: "fra".into(),
-            sample_rate: SampleRate::S48,
             secondary: true,
             purpose: LabelPurpose::Commentary,
-            label: Default::default(),
+            ..audio_stream(0x1101, Codec::Ac3)
         }),
         // Blu-ray 3D dependent view: a second video stream.
         Stream::Video(VideoStream {
-            pid: 0x1012,
-            codec: Codec::H264,
-            resolution: Resolution::R1080p,
-            frame_rate: FrameRate::F23_976,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt709,
-            display_aspect: None,
             secondary: true,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(0x1012, Codec::H264)
         }),
     ];
 
@@ -4567,14 +4409,8 @@ fn title_with_audio(audio: &[(Codec, AudioChannels)]) -> DiscTitle {
             .enumerate()
             .map(|(i, &(codec, channels))| {
                 Stream::Audio(AudioStream {
-                    pid: 0x1100 + i as u16,
-                    codec,
                     channels,
-                    language: "eng".into(),
-                    sample_rate: SampleRate::S48,
-                    secondary: false,
-                    purpose: LabelPurpose::Normal,
-                    label: Default::default(),
+                    ..audio_stream(0x1100 + i as u16, codec)
                 })
             })
             .collect(),
@@ -4642,14 +4478,9 @@ fn the_main_feature_sort_puts_the_richer_audio_first() {
     };
     let mut stereo = named(1, &[(Codec::Ac3, AudioChannels::Stereo)]);
     for pid in [0x1200, 0x1201] {
-        stereo.streams.push(Stream::Subtitle(SubtitleStream {
-            pid,
-            codec: Codec::Pgs,
-            language: "eng".into(),
-            forced: false,
-            qualifier: LabelQualifier::None,
-            codec_data: None,
-        }));
+        stereo
+            .streams
+            .push(Stream::Subtitle(subtitle_stream(pid, Codec::Pgs)));
     }
     let two_stereo = [(Codec::Ac3, AudioChannels::Stereo); 2];
     let mut titles = vec![
@@ -7010,13 +6841,7 @@ fn unmapped_stream_files_past_the_cap_share_one_name() {
 // Damage outside the title has no movie time: it neither fills the list nor sets the gap.
 #[test]
 fn damage_outside_the_title_has_no_movie_time() {
-    let mut title = title_with_size(
-        204_800,
-        vec![Extent {
-            start_lba: 0,
-            sector_count: 100,
-        }],
-    );
+    let mut title = title_with_size(204_800, vec![extent(0, 100)]);
     title.duration_secs = 100.0;
     let mut raw: Vec<(u64, u64)> = (0..50u64)
         .map(|i| ((10_000 + i * 512) * 2048, 1 << 20))

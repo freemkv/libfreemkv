@@ -1,5 +1,6 @@
 use super::*;
 use crate::error::Result;
+use crate::test_util::parts::extent;
 
 /// Synthetic SectorSource that yields a deterministic byte
 /// pattern keyed by LBA. Used to verify the decorator's
@@ -1602,10 +1603,7 @@ fn a_scan_that_found_no_key_is_repeated_past_what_it_tried() {
     );
     let mut reader = crate::whole_disc::prepare_title(
         src,
-        &[crate::disc::Extent {
-            start_lba: 0,
-            sector_count: 200_000,
-        }],
+        &[extent(0, 200_000)],
         DecryptKeys::None,
         crate::sector::read_stage::ReadPolicy::Image { batch: 64 },
         crate::disc::ContentFormat::DvdPs,
@@ -1747,10 +1745,7 @@ fn packs_of_a_hidden_vob_no_key_opens_are_blanked_and_counted() {
 fn dvd_title_reader(src: SparseSource) -> crate::whole_disc::PreparedReader<SparseSource> {
     crate::whole_disc::prepare_title(
         src,
-        &[crate::disc::Extent {
-            start_lba: 0,
-            sector_count: 200_000,
-        }],
+        &[extent(0, 200_000)],
         DecryptKeys::None,
         crate::sector::read_stage::ReadPolicy::Image { batch: 64 },
         crate::disc::ContentFormat::DvdPs,

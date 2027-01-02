@@ -4,9 +4,10 @@ use super::parse_url;
 use super::validate_network_addr;
 use super::{build_demux_state, build_iso_pipeline, input, output};
 use crate::decrypt::DecryptKeys;
-use crate::disc::{ContentFormat, DiscTitle, Extent};
+use crate::disc::{ContentFormat, DiscTitle};
 use crate::pes::PesSource as _;
 use crate::sector::SectorSource;
+use crate::test_util::parts::{audio_stream, extent, subtitle_stream, video_stream};
 use std::path::PathBuf;
 
 // parse_url must never panic on ANY input (the front door for caller URLs). Feeds
@@ -133,20 +134,15 @@ fn fvi_tempdir() -> PathBuf {
 /// header row.
 fn fvi_title() -> DiscTitle {
     use crate::disc::{
-        Codec, ColorSpace, FrameRate, HdrFormat, Resolution, Stream as DiscStream, VideoStream,
+        Codec, ColorSpace, FrameRate, Resolution, Stream as DiscStream, VideoStream,
     };
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Smpte170m,
         display_aspect: Some((16, 9)),
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Mpeg2)
     })];
     t.content_format = ContentFormat::MpegPs;
     t
@@ -475,14 +471,10 @@ fn pg_pes(pid: u16, cc: u8, es: &[u8], declared: usize) -> Vec<Vec<u8>> {
 fn pgs_title(pid: u16) -> DiscTitle {
     let mut t = DiscTitle::empty();
     t.streams
-        .push(crate::disc::Stream::Subtitle(crate::disc::SubtitleStream {
+        .push(crate::disc::Stream::Subtitle(subtitle_stream(
             pid,
-            codec: crate::disc::Codec::Pgs,
-            language: "eng".into(),
-            forced: false,
-            qualifier: crate::labels::LabelQualifier::None,
-            codec_data: None,
-        }));
+            crate::disc::Codec::Pgs,
+        )));
     t
 }
 
@@ -625,10 +617,7 @@ fn build_iso_pipeline_delivers_one_frame_then_eof() {
     data[..192].copy_from_slice(&pkt);
 
     let mut title = aac_audio_title(0x1100);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 3,
-    }];
+    title.extents = vec![extent(0, 3)];
 
     let mut stream = build_iso_pipeline(
         MemSource { data },
@@ -679,7 +668,7 @@ fn build_iso_pipeline_delivers_one_frame_then_eof() {
 fn build_iso_pipeline_pruned_title_drops_unselected_pid_frames() {
     // Spawns the prefetch producer, a Drive holder.
     let _serial = crate::sector::prefetched::holder_test_lock();
-    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    use crate::disc::{AudioStream, Codec, Stream};
     use crate::mux::select::{PidFilter, StreamSelection};
 
     let es_keep = [0xDE, 0xAD, 0xBE, 0xEF];
@@ -694,19 +683,10 @@ fn build_iso_pipeline_pruned_title_drops_unselected_pid_frames() {
     // Title declares BOTH audio streams (eng 0x1100, spa 0x1101).
     let mut title = aac_audio_title(0x1100);
     title.streams.push(Stream::Audio(AudioStream {
-        pid: 0x1101,
-        codec: Codec::Aac,
-        channels: AudioChannels::Stereo,
         language: "spa".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1101, Codec::Aac)
     }));
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 3,
-    }];
+    title.extents = vec![extent(0, 3)];
 
     // Prune to keep only PID 0x1100 (the eng audio) — exactly what a
     // `-a eng` selection resolves to.
@@ -795,10 +775,7 @@ fn build_iso_pipeline_dvd_none_keys_scrambled_hard_fails() {
     crate::css::lfsr::scramble_sector(&key, &mut sec);
 
     let mut title = aac_audio_title(0x1100);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 4,
-    }];
+    title.extents = vec![extent(0, 4)];
 
     let res = build_iso_pipeline(
         MemSource {
@@ -942,14 +919,8 @@ fn the_ac3_probe_does_not_count_what_the_mux_counts() {
         let ctx = crate::ctx::Ctx::default();
         let policy = crate::sector::read_stage::ReadPolicy::Image { batch: 64 };
         let sealed = crate::css::checkable_sectors(&[0x07, 0x5A, 0xC3, 0x10, 0x88], 1, 1).0;
-        let whole = [Extent {
-            start_lba: 0,
-            sector_count: 200_000,
-        }];
-        let one = vec![Extent {
-            start_lba: 60_000,
-            sector_count: 1,
-        }];
+        let whole = [extent(0, 200_000)];
+        let one = vec![extent(60_000, 1)];
         let mut title = aac_audio_title(0xBD80);
         if let crate::disc::Stream::Audio(a) = &mut title.streams[0] {
             a.codec = crate::disc::Codec::Ac3;

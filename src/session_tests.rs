@@ -1,6 +1,8 @@
 use super::*;
 use crate::aacs::types::{HostCert, UnitKey};
 use crate::keysource::ResolveCtx;
+use crate::test_util::parts;
+use crate::test_util::parts::clip;
 
 fn creds_with(n: usize) -> DriveCredentials {
     DriveCredentials {
@@ -128,7 +130,7 @@ fn aacs_disc() -> Disc {
 // a source's key is validated at disc open (bare `inputs()` has none).
 #[test]
 fn inputs_with_samples_fills_encrypted_units_from_the_main_title() {
-    use crate::disc::{DiscTitle, Extent};
+    use crate::disc::DiscTitle;
     struct Encrypted;
     impl SectorSource for Encrypted {
         fn read_sectors(&mut self, _l: u32, c: u16, b: &mut [u8], _: bool) -> Result<usize> {
@@ -140,10 +142,7 @@ fn inputs_with_samples_fills_encrypted_units_from_the_main_title() {
     let mut disc = aacs_disc();
     let mut t = DiscTitle::empty();
     t.size_bytes = 1;
-    t.extents = vec![Extent {
-        start_lba: 3_000,
-        sector_count: 3_000,
-    }];
+    t.extents = vec![parts::extent(3_000, 3_000)];
     disc.titles = vec![t];
     assert!(disc.inputs().expect("aacs").samples.is_empty());
     let inputs = disc
@@ -154,7 +153,7 @@ fn inputs_with_samples_fills_encrypted_units_from_the_main_title() {
 
 #[test]
 fn folder_verdict_keeps_aacs_when_the_first_extent_has_no_complete_unit() {
-    use crate::disc::{DiscTitle, Extent};
+    use crate::disc::DiscTitle;
 
     struct RejectReads {
         calls: usize,
@@ -174,10 +173,7 @@ fn folder_verdict_keeps_aacs_when_the_first_extent_has_no_complete_unit() {
         let mut disc = aacs_disc();
         let mut title = DiscTitle::empty();
         title.size_bytes = u64::from(sector_count) * 2048;
-        title.extents = vec![Extent {
-            start_lba: 3_000,
-            sector_count,
-        }];
+        title.extents = vec![parts::extent(3_000, sector_count)];
         disc.titles = vec![title];
         disc.aacs_error = Some(Error::AacsNoHostCert {
             path: "<no host cert>".into(),
@@ -600,13 +596,9 @@ fn set_clips(title: &mut crate::disc::DiscTitle, spans: &[(u64, u64)]) {
     title.clips = spans
         .iter()
         .map(|&(start, end)| crate::disc::Clip {
-            marks_on_pes_clock: true,
             feed_span: Some((start * 2048, end * 2048)),
-            clip_id: "00001".into(),
-            in_time: 0,
-            out_time: 1,
             duration_secs: 1.0,
-            source_packets: 0,
+            ..clip("00001", 0, 1)
         })
         .collect();
 }

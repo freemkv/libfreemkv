@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::pes_packet;
 
 const AUD: &[u8] = &[0x00, 0x00, 0x01, 0x09]; // H.264 access-unit delimiter
 
@@ -812,14 +813,7 @@ fn only_the_opposite_field_of_the_same_frame_is_merged() {
             data.extend_from_slice(&[0x00, 0x00, 0x01]);
             data.extend_from_slice(nal);
         }
-        crate::mux::ts::PesPacket {
-            source: None,
-            pid: 0x1011,
-            pts,
-            dts: None,
-            data,
-            discontinuity: false,
-        }
+        pes_packet(0x1011, pts, data)
     };
     let first = || {
         let slice = h264_slice(&sps, true, 0, 0, Some(false));
@@ -923,12 +917,8 @@ fn a_merged_second_field_keeps_its_gap_flag() {
             data.extend(n);
         }
         crate::mux::ts::PesPacket {
-            source: None,
-            pid: 0x1011,
-            pts,
-            dts: None,
-            data,
             discontinuity,
+            ..pes_packet(0x1011, pts, data)
         }
     };
     let mut m = SecondFieldMerge::default();

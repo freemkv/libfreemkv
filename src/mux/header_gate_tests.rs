@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::{audio_stream, pes_frame, subtitle_stream, video_stream};
 
 const S: i64 = 1_000_000_000;
 
@@ -9,14 +10,8 @@ fn aac_title() -> DiscTitle {
 fn aac_title_with(secondary: bool) -> DiscTitle {
     let mut t = DiscTitle::empty();
     t.streams.push(Stream::Audio(crate::disc::AudioStream {
-        pid: 0x1100,
-        codec: Codec::Aac,
-        channels: crate::disc::AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: crate::disc::SampleRate::S48,
         secondary,
-        purpose: crate::disc::LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1100, Codec::Aac)
     }));
     t
 }
@@ -95,14 +90,7 @@ fn the_clock_runs_again_after_a_forward_pts_jump() {
 fn subtitle_tracks_never_gate() {
     let mut t = DiscTitle::empty();
     t.streams
-        .push(Stream::Subtitle(crate::disc::SubtitleStream {
-            pid: 0x1200,
-            codec: Codec::Pgs,
-            language: "eng".into(),
-            forced: false,
-            qualifier: crate::disc::LabelQualifier::None,
-            codec_data: None,
-        }));
+        .push(Stream::Subtitle(subtitle_stream(0x1200, Codec::Pgs)));
     assert!(HeaderGate::default().ready(&t, |_| None));
 }
 
@@ -175,16 +163,10 @@ fn video_gate_is_never_expired() {
     g.expire();
     let mut t = DiscTitle::empty();
     t.streams.push(Stream::Video(crate::disc::VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: crate::disc::Resolution::R2160p,
-        frame_rate: crate::disc::FrameRate::F23_976,
         hdr: crate::disc::HdrFormat::Hdr10,
         color_space: crate::disc::ColorSpace::Bt2020,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     }));
     assert!(!g.ready(&t, |_| None));
 }
@@ -193,16 +175,11 @@ fn two_video_title(second_pid: u16) -> DiscTitle {
     let mut t = DiscTitle::empty();
     for (pid, secondary) in [(0x1011, false), (second_pid, true)] {
         t.streams.push(Stream::Video(crate::disc::VideoStream {
-            pid,
-            codec: Codec::Hevc,
             resolution: crate::disc::Resolution::R2160p,
-            frame_rate: crate::disc::FrameRate::F23_976,
             hdr: crate::disc::HdrFormat::Hdr10,
             color_space: crate::disc::ColorSpace::Bt2020,
-            display_aspect: None,
             secondary,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(pid, Codec::Hevc)
         }));
     }
     t
@@ -233,16 +210,12 @@ fn a_picture_in_picture_config_is_waited_for_until_expiry() {
 fn the_gate_counts_the_memory_frames_hold() {
     let mut g = HeaderGate::default();
     for _ in 0..4 {
-        g.observe(&PesFrame {
-            discard_padding_ns: 0,
-            track: 0,
-            pts: 0,
-            keyframe: true,
-            data: Vec::with_capacity(CONFIG_WAIT_BYTES / 4),
-            duration_ns: None,
-            source: None,
-            coding: None,
-        });
+        g.observe(&pes_frame(
+            0,
+            0,
+            true,
+            Vec::with_capacity(CONFIG_WAIT_BYTES / 4),
+        ));
     }
     assert!(g.expired);
 }

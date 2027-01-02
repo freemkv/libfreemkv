@@ -1,5 +1,6 @@
 use super::*;
 use crate::pes::{PesSink as _, PesSource as _};
+use crate::test_util::parts::{pes_frame, video_stream};
 
 // The pub type keeps the auto traits it had when it held Stdin/Stdout.
 #[test]
@@ -13,16 +14,10 @@ fn title_with_codec_privates() -> DiscTitle {
     let mut t = DiscTitle::empty();
     t.playlist = "StdioTitle".into();
     t.streams.push(Stream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: crate::disc::Resolution::R2160p,
-        frame_rate: crate::disc::FrameRate::F23_976,
         hdr: crate::disc::HdrFormat::Hdr10,
         color_space: crate::disc::ColorSpace::Bt2020,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     }));
     // Index 0 = the video stream's codec init data.
     t.codec_privates = vec![Some(vec![0xDE, 0xAD, 0xBE, 0xEF])];
@@ -35,16 +30,7 @@ fn title_with_codec_privates() -> DiscTitle {
 #[test]
 fn write_on_input_stream_is_read_only_error() {
     let mut s = StdioStream::from_reader(Box::new(io::empty()));
-    let frame = crate::pes::PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data: vec![1, 2, 3],
-        duration_ns: None,
-    };
+    let frame = pes_frame(0, 0, true, vec![1, 2, 3]);
     let err = s.write(&frame).expect_err("write on input must error");
     // E_STREAM_READ_ONLY (9000) maps to Unsupported.
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
@@ -106,16 +92,7 @@ fn input_default_title_is_empty() {
 }
 
 fn frame(data: &[u8]) -> crate::pes::PesFrame {
-    crate::pes::PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 7,
-        keyframe: true,
-        data: data.to_vec(),
-        duration_ns: None,
-    }
+    pes_frame(0, 7, true, data.to_vec())
 }
 
 fn reader(bytes: Vec<u8>) -> StdioStream {

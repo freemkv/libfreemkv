@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts;
 use crate::udf::fixture::*;
 
 /// Build a UDF with an `HVDVD_TS/` tree holding the listed `.evo` clips
@@ -1495,14 +1496,7 @@ fn usable_extents_flags_a_dropped_lba0_data_extent() {
 fn compose_xpl_titles_drops_a_title_naming_an_absent_clip() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [(
         "a.evo".to_string(),
-        (
-            "A.EVO".to_string(),
-            1000u64,
-            vec![Extent {
-                start_lba: 1,
-                sector_count: 1,
-            }],
-        ),
+        ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
     )]
     .into_iter()
     .collect();
@@ -1537,10 +1531,7 @@ fn compose_xpl_titles_drops_a_title_naming_an_absent_clip() {
 
 #[test]
 fn probe_cache_shares_titles_with_the_same_probed_head() {
-    let ext = |l, n| Extent {
-        start_lba: l,
-        sector_count: n,
-    };
+    let ext = |l, n| parts::extent(l, n);
     let mut counter = ProbeCounter::new(MemDisc::new(), vec![1000]);
     let mut cache = EvoProbeCache::default();
     // Both extent lists are identical over the first EVO_PROBE_SECTORS.
@@ -1654,10 +1645,7 @@ fn read_adv_obj_xpl_propagates_halted() {
 #[test]
 fn probe_evo_streams_logs_a_read_failure_and_keeps_going_without_streams() {
     let mut bad = FailReader(disc_read_err);
-    let ext = Extent {
-        start_lba: 777,
-        sector_count: 4,
-    };
+    let ext = parts::extent(777, 4);
     let (streams, events) = crate::testlog::capture(|| {
         probe_evo_streams(&mut bad, std::slice::from_ref(&ext), None).expect("probe")
     });
@@ -1678,10 +1666,7 @@ fn probe_evo_streams_logs_a_read_failure_and_keeps_going_without_streams() {
 // token is already raised.
 #[test]
 fn probe_evo_streams_surfaces_a_stop() {
-    let ext = Extent {
-        start_lba: 777,
-        sector_count: 4,
-    };
+    let ext = parts::extent(777, 4);
     let mut halted = FailReader(|| crate::error::Error::Halted);
     assert!(matches!(
         probe_evo_streams(&mut halted, std::slice::from_ref(&ext), None),
@@ -1701,10 +1686,7 @@ fn probe_evo_streams_surfaces_a_stop() {
 // extents probes again.
 #[test]
 fn probe_cache_does_not_memoise_a_stop() {
-    let ext = [Extent {
-        start_lba: 777,
-        sector_count: 4,
-    }];
+    let ext = [parts::extent(777, 4)];
     let mut cache = EvoProbeCache::default();
     let mut halted = FailReader(|| crate::error::Error::Halted);
     assert!(matches!(
@@ -1753,14 +1735,7 @@ fn scan_hddvd_titles_surfaces_a_stop_resolving_extents() {
 fn compose_xpl_titles_clamps_a_reversed_clip_duration_and_names_by_number() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [(
         "a.evo".to_string(),
-        (
-            "A.EVO".to_string(),
-            1000u64,
-            vec![Extent {
-                start_lba: 1,
-                sector_count: 1,
-            }],
-        ),
+        ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
     )]
     .into_iter()
     .collect();
@@ -1847,14 +1822,7 @@ fn read_adv_obj_xpl_requires_both_vplst_prefix_and_xpl_suffix() {
 fn compose_xpl_titles_drops_a_title_naming_an_unusable_clip() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [(
         "a.evo".to_string(),
-        (
-            "A.EVO".to_string(),
-            1000u64,
-            vec![Extent {
-                start_lba: 1,
-                sector_count: 1,
-            }],
-        ),
+        ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
     )]
     .into_iter()
     .collect();
@@ -1904,25 +1872,11 @@ fn compose_xpl_titles_sums_sizes_and_computes_in_out_times() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [
         (
             "a.evo".to_string(),
-            (
-                "A.EVO".to_string(),
-                1000u64,
-                vec![Extent {
-                    start_lba: 1,
-                    sector_count: 1,
-                }],
-            ),
+            ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
         ),
         (
             "b.evo".to_string(),
-            (
-                "B.EVO".to_string(),
-                2000u64,
-                vec![Extent {
-                    start_lba: 2,
-                    sector_count: 1,
-                }],
-            ),
+            ("B.EVO".to_string(), 2000u64, vec![parts::extent(2, 1)]),
         ),
     ]
     .into_iter()
@@ -1999,14 +1953,7 @@ fn compose_xpl_titles_sums_sizes_and_computes_in_out_times() {
 fn compose_xpl_titles_leaves_segments_empty_without_clip_time_begin() {
     let clip_extents: std::collections::BTreeMap<String, (String, u64, Vec<Extent>)> = [(
         "a.evo".to_string(),
-        (
-            "A.EVO".to_string(),
-            1000u64,
-            vec![Extent {
-                start_lba: 1,
-                sector_count: 1,
-            }],
-        ),
+        ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
     )]
     .into_iter()
     .collect();
@@ -2055,25 +2002,11 @@ fn compose_xpl_titles_saturates_absurd_disc_declared_clip_sizes() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [
         (
             "a.evo".to_string(),
-            (
-                "A.EVO".to_string(),
-                u64::MAX,
-                vec![Extent {
-                    start_lba: 1,
-                    sector_count: 1,
-                }],
-            ),
+            ("A.EVO".to_string(), u64::MAX, vec![parts::extent(1, 1)]),
         ),
         (
             "b.evo".to_string(),
-            (
-                "B.EVO".to_string(),
-                u64::MAX,
-                vec![Extent {
-                    start_lba: 2,
-                    sector_count: 1,
-                }],
-            ),
+            ("B.EVO".to_string(), u64::MAX, vec![parts::extent(2, 1)]),
         ),
     ]
     .into_iter()
@@ -2127,18 +2060,9 @@ fn compose_xpl_titles_dedups_repeated_clip_references_by_evo() {
             "A.EVO".to_string(),
             1000u64,
             vec![
-                Extent {
-                    start_lba: 1,
-                    sector_count: 1,
-                },
-                Extent {
-                    start_lba: 2,
-                    sector_count: 1,
-                },
-                Extent {
-                    start_lba: 3,
-                    sector_count: 1,
-                },
+                parts::extent(1, 1),
+                parts::extent(2, 1),
+                parts::extent(3, 1),
             ],
         ),
     )]
@@ -2188,36 +2112,15 @@ fn compose_xpl_titles_resolves_all_distinct_clips_despite_dedup() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [
         (
             "a.evo".to_string(),
-            (
-                "A.EVO".to_string(),
-                1000u64,
-                vec![Extent {
-                    start_lba: 1,
-                    sector_count: 1,
-                }],
-            ),
+            ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
         ),
         (
             "b.evo".to_string(),
-            (
-                "B.EVO".to_string(),
-                2000u64,
-                vec![Extent {
-                    start_lba: 2,
-                    sector_count: 1,
-                }],
-            ),
+            ("B.EVO".to_string(), 2000u64, vec![parts::extent(2, 1)]),
         ),
         (
             "c.evo".to_string(),
-            (
-                "C.EVO".to_string(),
-                3000u64,
-                vec![Extent {
-                    start_lba: 3,
-                    sector_count: 1,
-                }],
-            ),
+            ("C.EVO".to_string(), 3000u64, vec![parts::extent(3, 1)]),
         ),
     ]
     .into_iter()
@@ -2414,10 +2317,7 @@ fn scan_hddvd_titles_excludes_a_clip_with_zero_sectors() {
 // loop (a `left >= 0` tautology would spin forever: nothing would advance).
 #[test]
 fn probe_evo_streams_skips_a_zero_sector_extent_without_reading() {
-    let extent = Extent {
-        start_lba: 500_000,
-        sector_count: 0,
-    };
+    let extent = parts::extent(500_000, 0);
     let mut src = ProbeCounter::new(MemDisc::new(), vec![500_000]);
     let streams = probe_evo_streams(&mut src, std::slice::from_ref(&extent), None).expect("probe");
     assert!(streams.is_empty(), "a zero-sector extent yields no streams");
@@ -2436,10 +2336,7 @@ fn probe_evo_streams_advances_lba_forward_across_chunk_reads() {
     // Second chunk: the real EVO content (H.264 video PES).
     let evo = synthetic_evo();
     disc.put_bytes(start_lba + 512, &evo);
-    let extent = Extent {
-        start_lba,
-        sector_count: 512 + (evo.len() as u32).div_ceil(2048),
-    };
+    let extent = parts::extent(start_lba, 512 + (evo.len() as u32).div_ceil(2048));
 
     let streams = probe_evo_streams(&mut disc, std::slice::from_ref(&extent), None).expect("probe");
     let has_h264 = streams
@@ -2464,10 +2361,7 @@ fn probe_evo_streams_stops_reading_at_the_extents_declared_sector_count() {
     // never be read.
     let evo = synthetic_evo();
     disc.put_bytes(start_lba + declared_sectors, &evo);
-    let extent = Extent {
-        start_lba,
-        sector_count: declared_sectors,
-    };
+    let extent = parts::extent(start_lba, declared_sectors);
 
     let streams = probe_evo_streams(&mut disc, std::slice::from_ref(&extent), None).expect("probe");
     let has_h264 = streams
@@ -2495,14 +2389,8 @@ fn probe_evo_streams_caps_total_reads_across_extents_at_evo_probe_sectors() {
     disc.put_bytes(second_lba, &evo);
 
     let extents = vec![
-        Extent {
-            start_lba: first_lba,
-            sector_count: EVO_PROBE_SECTORS,
-        },
-        Extent {
-            start_lba: second_lba,
-            sector_count: 10,
-        },
+        parts::extent(first_lba, EVO_PROBE_SECTORS),
+        parts::extent(second_lba, 10),
     ];
     let streams = probe_evo_streams(&mut disc, &extents, None).expect("probe");
     let has_h264 = streams
@@ -2765,10 +2653,7 @@ fn two_clip_extents() -> BTreeMap<String, (String, u64, Vec<Extent>)> {
     [("a.evo", "A.EVO", 1), ("b.evo", "B.EVO", 2)]
         .into_iter()
         .map(|(key, name, lba)| {
-            let extent = Extent {
-                start_lba: lba,
-                sector_count: 1,
-            };
+            let extent = parts::extent(lba, 1);
             (key.to_string(), (name.to_string(), 1000u64, vec![extent]))
         })
         .collect()
@@ -3093,12 +2978,7 @@ fn a_feature_part_named_twice_is_used_once() {
 
 #[test]
 fn composed_titles_hold_a_bounded_number_of_extents() {
-    let extents: Vec<Extent> = (0..1000)
-        .map(|i| Extent {
-            start_lba: i + 1,
-            sector_count: 1,
-        })
-        .collect();
+    let extents: Vec<Extent> = (0..1000).map(|i| parts::extent(i + 1, 1)).collect();
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = BTreeMap::from([(
         "a.evo".to_string(),
         ("A.EVO".to_string(), 1000u64 * 2048, extents),
@@ -3127,10 +3007,7 @@ fn an_unreadable_chunk_does_not_end_the_evo_probe() {
     let mut disc = MemDisc::new();
     disc.put_bytes(100_000 + 512, &synthetic_evo());
     let mut src = FaultyDisc::new(disc, &[100_000], bad_sector, 0);
-    let ext = [Extent {
-        start_lba: 100_000,
-        sector_count: 1024,
-    }];
+    let ext = [parts::extent(100_000, 1024)];
     let streams = probe_evo_streams(&mut src, &ext, None).expect("probe");
     assert!(
         streams
@@ -3148,10 +3025,7 @@ fn an_unsupported_audio_stream_is_reported() {
     evo.extend_from_slice(&end);
     let mut disc = MemDisc::new();
     disc.put_bytes(100_000, &evo);
-    let ext = [Extent {
-        start_lba: 100_000,
-        sector_count: 1,
-    }];
+    let ext = [parts::extent(100_000, 1)];
     let (streams, events) =
         crate::testlog::capture(|| probe_evo_streams(&mut disc, &ext, None).expect("probe"));
     assert_eq!(streams.len(), 3, "{streams:?}");
@@ -3296,10 +3170,7 @@ fn streams_before_a_failing_chunk_are_kept() {
     disc.put_bytes(100_000, &synthetic_evo());
     let bad = [100_512, 101_024, 101_536];
     let mut src = FaultyDisc::new(disc, &bad, bad_sector, 0);
-    let ext = [Extent {
-        start_lba: 100_000,
-        sector_count: 2048,
-    }];
+    let ext = [parts::extent(100_000, 2048)];
     let streams = probe_evo_streams(&mut src, &ext, None).expect("probe");
     assert!(
         streams
@@ -3346,10 +3217,7 @@ fn a_video_header_after_an_unreadable_head_is_found() {
     let mut disc = MemDisc::new();
     disc.put_bytes(100_000 + 512, &evo);
     let mut src = FaultyDisc::new(disc, &[100_000], bad_sector, 0);
-    let ext = [Extent {
-        start_lba: 100_000,
-        sector_count: 1024,
-    }];
+    let ext = [parts::extent(100_000, 1024)];
     let streams = probe_evo_streams(&mut src, &ext, None).expect("probe");
     assert!(
         streams
@@ -3386,10 +3254,7 @@ fn the_video_with_the_most_data_is_the_main_one() {
         evo.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
         let mut disc = MemDisc::new();
         disc.put_bytes(100_000, &evo);
-        let ext = [Extent {
-            start_lba: 100_000,
-            sector_count: evo.len().div_ceil(2048) as u32,
-        }];
+        let ext = [parts::extent(100_000, evo.len().div_ceil(2048) as u32)];
         let (streams, events) =
             crate::testlog::capture(|| probe_evo_streams(&mut disc, &ext, None).expect("probe"));
         let videos: Vec<_> = streams
@@ -3551,10 +3416,7 @@ fn a_short_read_of_a_clip_head_skips_nothing() {
     let mut disc = MemDisc::new();
     disc.put_bytes(0, &vec![0x55; 4 * 2048]);
     disc.put_bytes(4, &synthetic_evo());
-    let ext = [Extent {
-        start_lba: 0,
-        sector_count: 8,
-    }];
+    let ext = [parts::extent(0, 8)];
     let streams = probe_evo_streams(&mut AtMostThree(disc), &ext, None).expect("probe");
     assert!(
         streams
@@ -3593,10 +3455,7 @@ fn an_unsupported_subpicture_is_reported() {
     evo.extend_from_slice(&end);
     let mut disc = MemDisc::new();
     disc.put_bytes(100_000, &evo);
-    let ext = [Extent {
-        start_lba: 100_000,
-        sector_count: 1,
-    }];
+    let ext = [parts::extent(100_000, 1)];
     let (_, events) =
         crate::testlog::capture(|| probe_evo_streams(&mut disc, &ext, None).expect("probe"));
     assert!(

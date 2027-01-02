@@ -1,5 +1,6 @@
 use super::*;
 use crate::disc::{AudioChannels, Codec, HdrFormat, Stream, SubtitleStream};
+use crate::test_util::parts::subtitle_stream;
 use crate::udf::fixture::*;
 
 fn vendor(t: StreamLabelType, n: u16) -> StreamLabel {
@@ -197,12 +198,8 @@ fn ordinal_binding_needs_a_stated_subtitle_language() {
         size_bytes: 0,
         clips: Vec::new(),
         streams: vec![Stream::Subtitle(SubtitleStream {
-            pid: 0x12A0,
-            codec: Codec::Pgs,
             language: Default::default(),
-            forced: false,
-            qualifier: LabelQualifier::None,
-            codec_data: None,
+            ..subtitle_stream(0x12A0, Codec::Pgs)
         })],
         chapters: Vec::new(),
         extents: Vec::new(),

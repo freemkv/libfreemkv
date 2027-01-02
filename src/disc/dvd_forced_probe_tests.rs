@@ -1,5 +1,6 @@
 use super::*;
 use crate::disc::SubtitleStream;
+use crate::test_util::parts::{extent, subtitle_stream};
 
 // An SPU: header, 4 pixel bytes, a first SP_DCSQ opening with `start` (plus the usual
 // SET_COLOR/SET_CONTR/SET_DAREA/SET_DSPXA), then a last, self-pointing STP_DSP SP_DCSQ.
@@ -85,12 +86,8 @@ impl SectorSource for Image {
 
 fn vobsub(pid: u16) -> Stream {
     Stream::Subtitle(SubtitleStream {
-        pid,
-        codec: Codec::DvdSub,
         language: "deu".into(),
-        forced: false,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
+        ..subtitle_stream(pid, Codec::DvdSub)
     })
 }
 
@@ -98,10 +95,7 @@ fn probed(sectors: &[Vec<u8>], pids: &[u16], halt: Option<&crate::halt::Halt>) -
     let mut title = DiscTitle {
         content_format: crate::disc::ContentFormat::DvdPs,
         streams: pids.iter().map(|&p| vobsub(p)).collect(),
-        extents: vec![Extent {
-            start_lba: 0,
-            sector_count: sectors.len() as u32,
-        }],
+        extents: vec![extent(0, sectors.len() as u32)],
         ..DiscTitle::empty()
     };
     let mut reader = Image(sectors.concat());
@@ -152,12 +146,7 @@ fn many_small_extents_are_sampled_across_the_title() {
             Ok(n)
         }
     }
-    let extents: Vec<Extent> = (0..5000)
-        .map(|i| Extent {
-            start_lba: i * 200,
-            sector_count: 100,
-        })
-        .collect();
+    let extents: Vec<Extent> = (0..5000).map(|i| extent(i * 200, 100)).collect();
     let mut reader = Spy(Vec::new());
     let (_, _, sampled, read) = read_evidence(
         &mut reader,
@@ -176,16 +165,7 @@ fn many_small_extents_are_sampled_across_the_title() {
 // A window's title sectors map onto the extents it crosses, in read order.
 #[test]
 fn title_runs_cross_extent_boundaries() {
-    let extents = [
-        Extent {
-            start_lba: 10,
-            sector_count: 5,
-        },
-        Extent {
-            start_lba: 100,
-            sector_count: 5,
-        },
-    ];
+    let extents = [extent(10, 5), extent(100, 5)];
     assert_eq!(title_runs(&extents, 3, 4), vec![(10, 13, 2), (100, 100, 2)]);
     assert_eq!(title_runs(&extents, 5, 5), vec![(100, 100, 5)]);
     assert!(title_runs(&extents, 10, 5).is_empty());
@@ -295,10 +275,7 @@ fn forced_after(
     let mut title = DiscTitle {
         content_format: crate::disc::ContentFormat::DvdPs,
         streams: vec![vobsub(0x20)],
-        extents: vec![Extent {
-            start_lba: 0,
-            sector_count: sectors,
-        }],
+        extents: vec![extent(0, sectors)],
         ..DiscTitle::empty()
     };
     probe_and_set_forced(reader, &mut title, cache, halt);

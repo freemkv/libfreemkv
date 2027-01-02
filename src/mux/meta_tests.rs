@@ -1,19 +1,14 @@
 use super::*;
 use crate::disc::{Codec, FrameRate, Resolution};
+use crate::test_util::parts::{audio_stream, subtitle_stream, video_stream};
 
 fn video_title(hdr: HdrFormat, cs: ColorSpace) -> DiscTitle {
     let mut t = DiscTitle::empty();
     t.streams.push(Stream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
-        frame_rate: FrameRate::F23_976,
         hdr,
         color_space: cs,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     }));
     t
 }
@@ -186,12 +181,8 @@ fn subtitle_title(n: usize) -> DiscTitle {
     for pid in 0..n {
         t.streams
             .push(Stream::Subtitle(crate::disc::SubtitleStream {
-                pid: pid as u16,
-                codec: Codec::Pgs,
                 language: Default::default(),
-                forced: false,
-                qualifier: crate::disc::LabelQualifier::None,
-                codec_data: None,
+                ..subtitle_stream(pid as u16, Codec::Pgs)
             }));
     }
     t
@@ -219,26 +210,14 @@ fn only_the_first_256_streams_are_written() {
 
 #[test]
 fn audio_and_subtitle_codec_private_round_trip() {
-    use crate::disc::{AudioChannels, AudioStream, LabelPurpose, SampleRate, SubtitleStream};
+    use crate::disc::{AudioChannels, AudioStream};
     let mut t = DiscTitle::empty();
     t.streams.push(Stream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::Dts,
         channels: AudioChannels::Surround51,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1100, Codec::Dts)
     }));
-    t.streams.push(Stream::Subtitle(SubtitleStream {
-        pid: 0x1200,
-        codec: Codec::DvdSub,
-        language: "eng".into(),
-        forced: false,
-        qualifier: crate::disc::LabelQualifier::None,
-        codec_data: None,
-    }));
+    t.streams
+        .push(Stream::Subtitle(subtitle_stream(0x1200, Codec::DvdSub)));
     // codec_privates: index 0 = audio init data, index 1 = subtitle init data.
     t.codec_privates = vec![Some(vec![0xAA, 0xBB, 0xCC]), Some(vec![0x01, 0x02])];
 
@@ -345,16 +324,11 @@ fn write_header_pads_to_192_byte_boundary() {
         let mut t = DiscTitle::empty();
         for _ in 0..n_streams {
             t.streams.push(Stream::Video(VideoStream {
-                pid: 0x1011,
-                codec: Codec::Hevc,
                 resolution: Resolution::R2160p,
-                frame_rate: FrameRate::F23_976,
                 hdr: HdrFormat::Hdr10,
                 color_space: ColorSpace::Bt2020,
-                display_aspect: None,
-                secondary: false,
                 label: "x".into(),
-                measured_cicp: None,
+                ..video_stream(0x1011, Codec::Hevc)
             }));
         }
         let meta = M2tsMeta::from_title(&t);
@@ -544,21 +518,16 @@ fn timing_round_trips_and_selects_the_header_version() {
 // Non-default pid / frame_rate / hdr / sample_rate must survive the header.
 #[test]
 fn pid_frame_rate_hdr_and_sample_rate_round_trip() {
-    use crate::disc::{AudioChannels, AudioStream, LabelPurpose, SampleRate};
+    use crate::disc::{AudioChannels, AudioStream, SampleRate};
     let mut t = video_title(HdrFormat::DolbyVision, ColorSpace::Bt2020);
     if let Stream::Video(v) = &mut t.streams[0] {
         v.pid = 0x1012;
         v.frame_rate = FrameRate::F59_94;
     }
     t.streams.push(Stream::Audio(AudioStream {
-        pid: 0x1101,
-        codec: Codec::Dts,
         channels: AudioChannels::Surround51,
-        language: "eng".into(),
         sample_rate: SampleRate::S96,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1101, Codec::Dts)
     }));
     let mut buf = Vec::new();
     write_header(&mut buf, &M2tsMeta::from_title(&t)).unwrap();
@@ -643,22 +612,12 @@ fn full_title() -> DiscTitle {
         });
     }
     t.streams.push(Stream::Audio(AudioStream {
-        pid: 0x80,
-        codec: Codec::Ac3,
-        channels: crate::disc::AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: crate::disc::SampleRate::S48,
-        secondary: false,
         purpose: crate::disc::LabelPurpose::Commentary,
-        label: Default::default(),
+        ..audio_stream(0x80, Codec::Ac3)
     }));
     t.streams.push(Stream::Subtitle(SubtitleStream {
-        pid: 0x20,
-        codec: Codec::DvdSub,
-        language: "eng".into(),
-        forced: false,
         qualifier: crate::disc::LabelQualifier::Sdh,
-        codec_data: None,
+        ..subtitle_stream(0x20, Codec::DvdSub)
     }));
     t.chapters = vec![
         crate::disc::Chapter {

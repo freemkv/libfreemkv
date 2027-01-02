@@ -1,11 +1,10 @@
 use super::*;
-use crate::disc::{
-    Codec, ColorSpace, ContentFormat, FrameRate, HdrFormat, Resolution, VideoStream,
-};
+use crate::disc::{Codec, ColorSpace, ContentFormat, FrameRate, Resolution, VideoStream};
 use crate::mux::codec::PictureInfo;
 use crate::mux::codec::coding::{CodingType, Mpeg2Coding};
 use crate::mux::videomap::Medium;
 use crate::pes::SourcePos;
+use crate::test_util::parts::{pes_frame, video_stream};
 use std::fs::File;
 
 fn fvi_at(path: &std::path::Path, title: &DiscTitle, source: SourceInfo) -> io::Result<FviSink> {
@@ -15,16 +14,11 @@ fn fvi_at(path: &std::path::Path, title: &DiscTitle, source: SourceInfo) -> io::
 fn mpeg2_title() -> DiscTitle {
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Smpte170m,
         display_aspect: Some((16, 9)),
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Mpeg2)
     })];
     t.content_format = ContentFormat::MpegPs;
     t
@@ -33,16 +27,9 @@ fn mpeg2_title() -> DiscTitle {
 fn hevc_title() -> DiscTitle {
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
-        frame_rate: FrameRate::F23_976,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Bt2020,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     })];
     t.content_format = ContentFormat::BdTs;
     t
@@ -74,14 +61,9 @@ fn vframe_kf(
     source: Option<SourcePos>,
 ) -> PesFrame {
     PesFrame {
-        discard_padding_ns: 0,
-        track,
-        pts: 0,
-        keyframe,
-        data: vec![0u8; 4],
-        duration_ns: None,
         source,
         coding,
+        ..pes_frame(track, 0, keyframe, vec![0u8; 4])
     }
 }
 

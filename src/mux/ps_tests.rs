@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::extent;
 
 // --- Pack header detection ---
 
@@ -437,16 +438,7 @@ const SECTOR: u64 = 2048;
 
 #[test]
 fn vobu_nav_keeps_only_the_cell_each_extent_opens_with() {
-    let extents = [
-        crate::disc::Extent {
-            start_lba: 0,
-            sector_count: 10,
-        },
-        crate::disc::Extent {
-            start_lba: 50,
-            sector_count: 10,
-        },
-    ];
+    let extents = [extent(0, 10), extent(50, 10)];
     let mut nav = VobuNav::new(&extents);
     let s = |n: u64| n * SECTOR;
     let mut packets = Vec::new();
@@ -473,16 +465,7 @@ fn vobu_nav_keeps_only_the_cell_each_extent_opens_with() {
 #[test]
 fn vobu_nav_joins_each_vob_clock_onto_the_last() {
     // One cell per extent, as a title is read: VOB 4's cell, then VOB 5's.
-    let cells = [
-        crate::disc::Extent {
-            start_lba: 0,
-            sector_count: 2,
-        },
-        crate::disc::Extent {
-            start_lba: 2,
-            sector_count: 10,
-        },
-    ];
+    let cells = [extent(0, 2), extent(2, 10)];
     let mut nav = VobuNav::new(&cells);
     let s = |n: u64| n * SECTOR;
     let mut packets = Vec::new();
@@ -1686,10 +1669,7 @@ fn nav_pack_ilvu(
 const UNIT_START: u16 = 0x6000;
 
 fn one_extent(sectors: u32) -> VobuNav {
-    VobuNav::new(&[crate::disc::Extent {
-        start_lba: 0,
-        sector_count: sectors,
-    }])
+    VobuNav::new(&[extent(0, sectors)])
 }
 
 #[test]
@@ -1858,16 +1838,7 @@ fn packets_behind_an_unfinished_header_at_the_end_are_reported() {
 // The pack lost where the title leaves a cell out does not keep that cell's time.
 #[test]
 fn a_lost_nav_pack_does_not_keep_a_cut_cells_time() {
-    let mut nav = VobuNav::new(&[
-        crate::disc::Extent {
-            start_lba: 0,
-            sector_count: 6,
-        },
-        crate::disc::Extent {
-            start_lba: 20,
-            sector_count: 3,
-        },
-    ]);
+    let mut nav = VobuNav::new(&[extent(0, 6), extent(20, 3)]);
     let mut packets = Vec::new();
     packets.extend(nav_pack_ilvu(0, (1, 1), (0, 900), 2, (0, 0, 0)));
     packets.push(video(SECTOR, 100));
@@ -1881,16 +1852,7 @@ fn a_lost_nav_pack_does_not_keep_a_cut_cells_time() {
 // A pack lost at a cell change between interleaved units cut nothing: its time is kept.
 #[test]
 fn a_lost_nav_pack_at_an_interleaved_cell_change_leaves_its_gap() {
-    let mut nav = VobuNav::new(&[
-        crate::disc::Extent {
-            start_lba: 0,
-            sector_count: 6,
-        },
-        crate::disc::Extent {
-            start_lba: 20,
-            sector_count: 3,
-        },
-    ]);
+    let mut nav = VobuNav::new(&[extent(0, 6), extent(20, 3)]);
     let mut packets = Vec::new();
     packets.extend(nav_pack_ilvu(0, (1, 1), (0, 900), 2, (0, 0, 0)));
     packets.push(video(SECTOR, 100));

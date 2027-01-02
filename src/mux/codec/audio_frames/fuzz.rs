@@ -15,6 +15,7 @@
 use super::super::adts::{AdtsParser, adts_frame_len};
 use super::super::mpegaudio::{MpegAudioParser, mpa_frame_len};
 use super::super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use crate::test_util::parts::pes_packet;
 
 struct Rng(u64);
 impl Rng {
@@ -277,12 +278,8 @@ pub(super) fn case(seed: u64) -> Outcome {
             named.push((i, from));
         }
         let pes = PesPacket {
-            source: None,
-            pid: 0x1100,
-            pts: pts.map(|i| times[i]),
-            dts: None,
-            data: stream[from..to].to_vec(),
             discontinuity: gap,
+            ..pes_packet(0x1100, pts.map(|i| times[i]), stream[from..to].to_vec())
         };
         out.extend(p.parse(&pes));
         from = to;

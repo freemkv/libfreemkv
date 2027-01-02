@@ -1,15 +1,9 @@
 use super::*;
 use crate::mux::ts::PesPacket;
+use crate::test_util::parts::{audio_stream, pes_packet};
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1100, pts, data)
 }
 
 /// BD PES: payload_size(2), channel_assignment<<4 | 48 kHz, bits_code<<6.
@@ -818,18 +812,11 @@ fn one_damaged_dvd_header_keeps_the_block_phase() {
 
 // A DVD title whose tables declare one stereo 48 kHz LPCM track, and that track's parser.
 fn dvd_title_and_parser() -> (crate::disc::DiscTitle, Box<dyn CodecParser>) {
-    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    use crate::disc::{Codec, Stream};
     let mut title = crate::disc::DiscTitle::empty();
-    title.streams.push(Stream::Audio(AudioStream {
-        pid: 0xBDA0,
-        codec: Codec::Lpcm,
-        channels: AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
-    }));
+    title
+        .streams
+        .push(Stream::Audio(audio_stream(0xBDA0, Codec::Lpcm)));
     let (mut parsers, ..) =
         crate::mux::resolve::build_demux_state(&title, crate::disc::ContentFormat::DvdPs);
     (title, parsers.remove(0).1)

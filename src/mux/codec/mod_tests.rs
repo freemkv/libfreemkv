@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::pes_packet;
 
 // Design §4 step 1: "MPEG-1 video is `Codec::Mpeg1`, which is routed to `Mpeg2Parser`
 // (the 11172-2 syntax is the 13818-2 syntax without extension start codes)"; the parser
@@ -10,14 +11,7 @@ fn mpeg1_video_is_framed_by_the_mpeg2_parser() {
     es.extend(mpeg2_pic(1, 3));
     es.extend(mpeg2_pic(2, 3));
     es.extend(mpeg2_pic(3, 3));
-    let pes = crate::mux::ts::PesPacket {
-        source: None,
-        pid: 0xE0,
-        pts: Some(9_000),
-        dts: None,
-        data: es,
-        discontinuity: false,
-    };
+    let pes = pes_packet(0xE0, Some(9_000), es);
     let mut p = parser_for_codec(Codec::Mpeg1, None, true);
     let mut frames = p.parse(&pes);
     frames.extend(p.flush());
@@ -66,14 +60,7 @@ fn ns_to_ticks_rounds_to_nearest_signed() {
 }
 
 fn pes(pts: Option<i64>, data: Vec<u8>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1011, pts, data)
 }
 
 #[test]
