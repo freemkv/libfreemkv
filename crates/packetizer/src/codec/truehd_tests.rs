@@ -1346,6 +1346,7 @@ fn drop_reason_labels_are_the_logged_names() {
     assert_eq!(DropReason::BufferLimit.as_str(), "buffer-limit");
     assert_eq!(DropReason::Truncated.as_str(), "truncated");
     assert_eq!(DropReason::Zeros.as_str(), "zeros");
+    assert_eq!(DropReason::NoFrame.as_str(), "no-frame");
 }
 
 // An MLP major sync has no extension flag: byte 25 belongs to the words its checksum covers.

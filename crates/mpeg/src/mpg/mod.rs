@@ -13,7 +13,7 @@ pub mod pack;
 mod pstd;
 #[cfg(test)]
 mod replay;
-mod scan;
+pub(crate) mod scan;
 #[cfg(test)]
 mod tests;
 
@@ -398,8 +398,14 @@ impl<W: Write + Send> MpgSink<W> {
         // Sink units are 24-bit; a 16-bit source's frames are widened (low byte 0), which
         // `dvd_bits_needed` packs back to 16-bit.
         let cp = self.title.codec_privates.get(self.outs[out].track);
+        let cp = cp.and_then(|c| c.as_deref());
+        let depth = packetizer::codec::lpcm::output_depth(cp);
+        // Only a tagged config states the source's depth: a track without one may be widened
+        // 16-bit sound. A reader keeps the first depth it sees, and cuts a later rise from 16.
+        let deep =
+            depth == 24 && cp.is_some_and(|c| c.starts_with(b"DVLP") || c.starts_with(b"BDLP"));
         let wide;
-        let data = if packetizer::codec::lpcm::output_depth(cp.and_then(|c| c.as_deref())) == 16 {
+        let data = if depth == 16 {
             wide = packetizer::codec::lpcm::widen_16(data);
             &wide
         } else {
@@ -415,7 +421,8 @@ impl<W: Write + Send> MpgSink<W> {
         st.carry.extend_from_slice(data);
         st.bits = st
             .bits
-            .max(packetizer::codec::lpcm::dvd_bits_needed(&st.carry));
+            .max(packetizer::codec::lpcm::dvd_bits_needed(&st.carry))
+            .max(if deep { 20 } else { 16 });
         let unit = packetizer::codec::lpcm::dvd_unit_frames(channels, st.bits) * frame;
         if flush && !st.carry.len().is_multiple_of(unit) {
             // EOF: pad the last partial unit (< 4 sample frames) with silence.
@@ -855,6 +862,10 @@ impl<W: Write + Send> MpgSink<W> {
                 far_dropped = c.pstd.far_dropped,
                 "mpg: program stream needed corrections (counted, not refused)"
             );
+        }
+        // The pictures of `report_damaged` are in it already.
+        if let Some(lost) = &self.lost {
+            lost.add(c.origin_dropped + c.pstd.far_dropped);
         }
         finished
     }

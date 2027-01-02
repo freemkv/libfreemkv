@@ -9,7 +9,7 @@
 //! slots, so every kept frame keeps its PTS.
 
 use super::reorder::{PicOrder, SparsePtsReorder};
-use super::{AccessUnit, Packet, pts_or_last, pts_to_ns};
+use super::{AccessUnit, MAX_REASSERT_BYTES, Packet, pts_or_last, pts_to_ns, push_length_prefixed};
 use std::collections::VecDeque;
 
 /// What a picture needs from the pictures before it in decode order.
@@ -45,6 +45,10 @@ const FALLBACK_PERIOD_NS: i64 = 1_000_000_000 / 24;
 // PTS steps below this are not a frame period (none is under 1/120 s).
 const MIN_PERIOD_NS: i64 = 5_000_000;
 
+// Most parameter sets carried from dropped pictures: as many as H.264 has ids for (256 PPS, 32
+// SPS, 32 subset SPS).
+const MAX_CARRIED_SETS: usize = 320;
+
 // Steps before a segment's own period may lengthen the one in force.
 const MIN_SEG_STEPS: u8 = 3;
 
@@ -68,15 +72,20 @@ impl DropCount {
         }
     }
 
-    /// Pictures a gap cost.
+    /// Pictures a gap cost: all of them when none was ever kept. So it can fall when the first
+    /// picture is kept.
     pub(crate) fn lost(&self) -> u64 {
-        self.lost
+        if self.kept == 0 {
+            self.dropped
+        } else {
+            self.lost
+        }
     }
 
     /// Report once, at end of stream.
     pub(crate) fn report(&self, codec: &'static str) {
-        let (kept, dropped, lost) = (self.kept, self.dropped, self.lost);
-        if lost > 0 || (kept == 0 && dropped > 0) {
+        let (kept, dropped, lost) = (self.kept, self.dropped, self.lost());
+        if lost > 0 {
             tracing::warn!(target: "packetizer", codec, kept, dropped, lost, "video pictures left out: the pictures they are predicted from are missing");
         } else if dropped > 0 {
             tracing::debug!(target: "packetizer", codec, kept, dropped, "leading pictures left out at a stream start or join");
@@ -121,6 +130,23 @@ pub(crate) struct Decodable {
     /// Whether a random-access picture always displays after every earlier picture (HEVC
     /// IRAP, VC-1 entry point), so any backward step at one is a join.
     strict: bool,
+    /// Whether a NAL with this first byte is a parameter set. `None`: the frames hold no
+    /// length-prefixed NALs, and nothing is carried.
+    is_param_set: Option<fn(u8) -> bool>,
+    /// In-band parameter sets of dropped pictures, oldest first, for the next kept frame: the
+    /// parser counts them as known to the decoder.
+    carried: Vec<Vec<u8>>,
+}
+
+// The parameter sets at the front of a length-prefixed access unit.
+fn leading_sets(mut data: &[u8], is_param_set: fn(u8) -> bool) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (len, rest) = data.split_first_chunk::<4>()?;
+        let (nal, rest) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+        data = rest;
+        Some(nal)
+    })
+    .take_while(move |nal| nal.first().is_some_and(|&b| is_param_set(b)))
 }
 
 // 2^33 90 kHz ticks in ns: the PTS wrap.
@@ -285,14 +311,55 @@ impl Decodable {
             self.last_kept = ok;
         }
         let after_gap = self.gap || self.after_gap;
-        self.drops.record(ok, after_gap);
+        if need != Need::Nothing {
+            self.drops.record(ok, after_gap);
+        }
         if ok {
             frame.discontinuity |= std::mem::take(&mut self.carry_discontinuity);
+            if !self.carried.is_empty() {
+                self.release_sets(&mut frame.data);
+            }
             Some(frame)
         } else {
             self.carry_discontinuity |= frame.discontinuity;
+            self.carry_sets(&frame.data);
             None
         }
+    }
+
+    // Keep the parameter sets of a dropped frame, each body once and where it came last, so the
+    // newest stays the active one. Over the cap the oldest go.
+    fn carry_sets(&mut self, data: &[u8]) {
+        let Some(is_param_set) = self.is_param_set else {
+            return;
+        };
+        for set in leading_sets(data, is_param_set) {
+            if set.len() > MAX_REASSERT_BYTES {
+                tracing::debug!(target: "packetizer", bytes = set.len(), "an oversized parameter set is left out with its picture");
+                continue;
+            }
+            self.carried.retain(|s| s != set);
+            self.carried.push(set.to_vec());
+            while self.carried.len() > MAX_CARRIED_SETS
+                || self.carried.iter().map(Vec::len).sum::<usize>() > MAX_REASSERT_BYTES
+            {
+                self.carried.remove(0);
+            }
+        }
+    }
+
+    // Put the carried parameter sets in front of a kept frame, but those it holds itself.
+    fn release_sets(&mut self, data: &mut Vec<u8>) {
+        let Some(is_param_set) = self.is_param_set else {
+            return;
+        };
+        let mut lead = Vec::new();
+        for set in std::mem::take(&mut self.carried) {
+            if leading_sets(data, is_param_set).all(|own| own != set) {
+                push_length_prefixed(&mut lead, &set);
+            }
+        }
+        data.splice(0..0, lead);
     }
 
     fn leading_need(&self) -> u8 {
@@ -335,6 +402,13 @@ impl PictureOut {
             // Reconstructed PTS are approximate: only a step past the leading window is a join.
             ..Self::new(false)
         }
+    }
+
+    /// For frames of length-prefixed NALs: the parameter sets of a dropped picture go to the next
+    /// kept one. `is_param_set` tells one by its first byte.
+    pub(crate) fn carrying_sets(mut self, is_param_set: fn(u8) -> bool) -> Self {
+        self.decodable.is_param_set = Some(is_param_set);
+        self
     }
 
     pub(crate) fn reorders(&self) -> bool {

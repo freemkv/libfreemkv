@@ -150,7 +150,7 @@ pub(crate) fn hierarchy_descriptor(kind: u8, layer: u8, embedded: u8) -> [u8; 6]
 }
 
 /// `ISO_639_language_descriptor()` (tag 10, MS-24) with `audio_type` 0 (undefined), or
-/// `None` when `lang` is not three ISO 8859-1 letters.
+/// `None` when `lang` is not three ASCII letters.
 pub(crate) fn iso639_descriptor(lang: &str) -> Option<[u8; 6]> {
     // MS-24: one 24-bit ISO_639_language_code and an 8-bit audio_type.
     let b = lang.as_bytes();

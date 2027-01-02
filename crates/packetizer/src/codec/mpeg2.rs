@@ -38,6 +38,9 @@ const PICTURE_TYPE_I: u8 = 1;
 /// flushed at its next anchor, or at twice the cap without one.
 const MAX_PENDING_FRAMES: usize = 600;
 
+// Most frames a GOP can miss by its temporal_references. Above it one of them is damaged.
+const MAX_MISSING_FRAMES: u64 = 32;
+
 // Byte cap on one buffered GOP; mirrors the AC-3/DTS/PGS byte caps.
 const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 
@@ -84,6 +87,9 @@ pub struct Mpeg2Parser {
     /// Total field-display periods of all frames already emitted, in display
     /// order — the running base for each new frame's display time.
     emitted_fields: u64,
+    /// Frames missing since the picture that last set `origin_pts_ns`. Each counts two fields in
+    /// `emitted_fields` and may have lasted three (2:3 pulldown).
+    missing_frames: u64,
     /// PTS (ns) that display-field 0 of the whole stream maps to. Re-locked from
     /// each GOP's first PES PTS so video stays in sync with the PES-timestamped
     /// audio. None until the first PES timestamp is seen.
@@ -169,6 +175,7 @@ impl Mpeg2Parser {
             gop_buf: Vec::new(),
             gop_bytes: 0,
             emitted_fields: 0,
+            missing_frames: 0,
             origin_pts_ns: None,
             last_tr: 0,
             last_unrated_pts: None,
@@ -430,36 +437,55 @@ impl Mpeg2Parser {
             return;
         }
         // Fields displayed BEFORE each picture within this GOP: order indices by
-        // temporal_reference (display order) and prefix-sum `nb_fields`.
+        // temporal_reference (display order) and prefix-sum `nb_fields`. A frame missing between
+        // two present ones keeps its slot, as two fields.
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&i| self.gop_buf[i].tr);
+        let holes = order.windows(2).map(|w| {
+            let step = self.gop_buf[w[1]].tr - self.gop_buf[w[0]].tr;
+            (step - 1).max(0) as u64
+        });
+        let plausible = holes.clone().sum::<u64>() <= MAX_MISSING_FRAMES;
         let mut cum_before = vec![0u64; n];
         let mut running = 0u64;
-        for &i in &order {
+        let mut missing = 0u64;
+        // The first PES PTS in display order, its picture, and the frames missing before it.
+        let mut clock = None;
+        for (&i, hole) in order.iter().zip(std::iter::once(0).chain(holes)) {
+            if plausible {
+                missing += hole;
+                running += 2 * hole;
+            }
             cum_before[i] = running;
             running += self.gop_buf[i].info.nb_fields() as u64;
+            if clock.is_none() {
+                clock = self.gop_buf[i].explicit_pts.map(|p| (p, i, missing));
+            }
         }
         let gop_fields = running;
         let base = self.emitted_fields;
         // (Re-)lock the timeline origin to the GOP's PES PTS. An origin that moves
-        // by more than half a field is a join: no earlier picture is a reference.
+        // by more than half a field is a join: no earlier picture is a reference. Each frame
+        // taken for missing can have lasted a field more, or never have been.
         let mut joined = false;
-        for &i in &order {
-            if let Some(p) = self.gop_buf[i].explicit_pts {
-                let origin = p - field_period * (base + cum_before[i]) as i64;
-                joined = self.origin_pts_ns.is_some_and(|prev| {
-                    // A 33-bit PTS wrap is not a join.
-                    let mut moved = origin - prev;
-                    if moved < -WRAP_NS / 2 {
-                        moved += WRAP_NS;
-                    } else if moved > WRAP_NS / 2 {
-                        moved -= WRAP_NS;
-                    }
-                    moved.abs() > field_period / 2
-                });
-                self.origin_pts_ns = Some(origin);
-                break;
-            }
+        self.missing_frames += missing;
+        if let Some((p, i, missing_before)) = clock {
+            let origin = p - field_period * (base + cum_before[i]) as i64;
+            let missing_after = missing - missing_before;
+            let unsure = (self.missing_frames - missing_after) as i64;
+            joined = self.origin_pts_ns.is_some_and(|prev| {
+                // A 33-bit PTS wrap is not a join.
+                let mut moved = origin - prev;
+                if moved < -WRAP_NS / 2 {
+                    moved += WRAP_NS;
+                } else if moved > WRAP_NS / 2 {
+                    moved -= WRAP_NS;
+                }
+                let slack = field_period / 2;
+                moved > slack + field_period * unsure || moved < -slack - 2 * field_period * unsure
+            });
+            self.origin_pts_ns = Some(origin);
+            self.missing_frames = missing_after;
         }
         // Without a clock yet, the pictures are held for the next GOP's.
         let known = self.origin_pts_ns.or(self.last_unrated_pts);
@@ -656,11 +682,17 @@ fn extract_seq_header(au: &[u8]) -> Option<Vec<u8>> {
     Some(au[b3..end].to_vec())
 }
 
-/// Parse frame rate code from sequence header.
+/// The frame rate of a sequence header: its frame_rate_code, times the sequence extension's
+/// (frame_rate_extension_n + 1) / (frame_rate_extension_d + 1) (ISO/IEC 13818-2 §6.3.5).
 fn parse_frame_rate(hdr: &[u8]) -> Option<(u32, u32)> {
     let frame_rate_code = usize::from(hdr.get(7)? & 0x0F);
     // Code 0 is forbidden: the table's zero rate.
-    (FRAME_RATES.get(frame_rate_code).copied()).filter(|&(n, _)| n != 0)
+    let (num, den) = (FRAME_RATES.get(frame_rate_code).copied()).filter(|&(n, _)| n != 0)?;
+    // low_delay (1 bit), then n (2) and d (5).
+    let b = find_extension(hdr, 0b0001)
+        .and_then(|ext| ext.get(5))
+        .map_or(0, |&b| u32::from(b));
+    Some((num * (((b >> 5) & 0x03) + 1), den * ((b & 0x1F) + 1)))
 }
 
 // The first extension whose id nibble is `id`, from that byte on.
@@ -695,7 +727,7 @@ fn picture_coding_flags(au: &[u8]) -> (bool, bool, bool, bool) {
     (tff, rff, progressive_frame, frame_picture)
 }
 
-/// Map MPEG-2 `picture_coding_type` (ISO/IEC 13818-2 §6.3.8) to the
+/// Map MPEG-2 `picture_coding_type` (ISO/IEC 13818-2 §6.3.9) to the
 /// codec-agnostic [`CodingType`]: 1 → I, 3 → B, else (2 = P, 4 = D) → P.
 fn coding_type_from_raw(raw: u8) -> CodingType {
     match raw {
