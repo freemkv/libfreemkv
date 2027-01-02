@@ -155,6 +155,9 @@ re-exports what it used to offer itself:
 | [`titles`](crates/titles) | Finds a disc's titles and its main film: the title model, and the parsers of IFO, MPLS, CLPI and XPL |
 | [`udf`](crates/udf) | Read the UDF file system of a disc or an image: the tree, files, and where they lie |
 
+C libraries with the functions of libdvdcss, libudfread and libaacs are in
+[`videolan_compat`](videolan_compat). They are independent implementations and not made by VideoLAN.
+
 Build API documentation with `cargo doc --workspace --no-deps --open`. The public
 [FVI format specification](https://freemkv.org/docs/fvi-format/) describes exported video indexes.
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) covers common drive problems, such as USB-SATA bridge issues.
