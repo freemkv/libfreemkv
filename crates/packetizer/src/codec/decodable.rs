@@ -9,6 +9,7 @@
 //! slots, so every kept frame keeps its PTS.
 
 use super::reorder::{PicOrder, SparsePtsReorder};
+use super::startcode::NalIterator;
 use super::{AccessUnit, MAX_REASSERT_BYTES, Packet, pts_or_last, pts_to_ns, push_length_prefixed};
 use std::collections::VecDeque;
 
@@ -489,6 +490,19 @@ impl PictureOut {
         };
         self.decodable.drops.report(codec);
         out
+    }
+
+    /// A PES that gave no frame. One of `data` without any NAL held a picture that is now
+    /// unreadable: lost, and a gap for the pictures after it.
+    #[cold]
+    pub(crate) fn left_out(&mut self, codec: &'static str, data: &[u8]) {
+        if NalIterator::new(data).next().is_some() {
+            return;
+        }
+        let (kept, bytes) = (self.decodable.drops.kept, data.len());
+        tracing::debug!(target: "packetizer", codec, kept, bytes, "a video packet without a start code: its picture is lost");
+        self.decodable.drops.record(false, true);
+        self.gap = true;
     }
 
     /// Pictures a gap cost.

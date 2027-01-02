@@ -128,57 +128,82 @@ impl ReassertCredit {
         sets: [Option<&'a [u8]>; N],
     ) -> [Option<&'a [u8]>; N] {
         let sets = sets.map(|s| s.filter(|s| s.len() <= MAX_REASSERT_BYTES));
-        let bytes: usize = sets.iter().flatten().map(|s| s.len()).sum();
+        if self.take(sets.iter().flatten().map(|s| s.len()).sum()) {
+            sets
+        } else {
+            [None; N]
+        }
+    }
+
+    // Whether the credit covers `bytes` more, which are then taken from it.
+    fn take(&mut self, bytes: usize) -> bool {
         let Some(left) = self.left.checked_sub(bytes) else {
             if !std::mem::replace(&mut self.warned, true) {
                 tracing::warn!(target: "packetizer", bytes, "keyframes smaller than their parameter sets: the sets are not repeated at each one");
             }
-            return [None; N];
+            return false;
         };
         self.left = left;
-        sets
+        true
     }
 }
 
-/// One kind of parameter set of a video stream: an H.264 or HEVC SPS, PPS or VPS, or a VC-1
-/// sequence or entry-point header.
+/// The body that a parameter set id stands for now.
+struct ActiveSet {
+    /// `None` when the id cannot be read or is out of range: one such set is kept.
+    id: Option<u32>,
+    body: Vec<u8>,
+    /// It goes in-band with the access unit in work.
+    in_band: bool,
+}
+
+/// One kind of parameter set of a video stream: the H.264 or HEVC SPS, PPS or VPS, or the VC-1
+/// sequence or entry-point headers.
 #[derive(Default)]
 pub(crate) struct ParamSet {
     /// First-seen body: it seeds the MKV codecPrivate, which a player re-applies at every
     /// keyframe, so a later body that differs must go in-band.
     first: Option<Vec<u8>>,
-    /// Currently-active body, repeated in-band at every keyframe that does not carry one.
-    cur: Option<Vec<u8>>,
+    /// The active body of each id, repeated in-band at every keyframe that does not carry it.
+    active: Vec<ActiveSet>,
+    /// Which of `active` came last.
+    last: usize,
     /// Whether `first` can seed codecPrivate.
     first_ok: bool,
 }
 
 impl ParamSet {
+    /// The set that came last.
+    pub fn cur(&self) -> Option<&[u8]> {
+        self.active.get(self.last).map(|s| s.body.as_slice())
+    }
+
     /// Take in `nal`; true when it must go in-band, as the decoder does not have it. Decided
-    /// against the ACTIVE body, not the codecPrivate one, so a switch back to the first-seen body
-    /// is still told to the decoder.
+    /// against the ACTIVE body of its id, not the codecPrivate one, so a switch back to the
+    /// first-seen body is still told to the decoder. `id` is asked only for a new body.
     pub fn handle(
         &mut self,
         codec: &'static str,
         nal: &[u8],
+        id: fn(&[u8]) -> Option<u32>,
         usable: fn(&[u8]) -> bool,
         warned: &mut bool,
     ) -> bool {
+        if let Some(at) = self.active.iter().position(|s| s.body == nal) {
+            self.last = at;
+            return false;
+        }
         let is_first = self.first.is_none();
-        let changed = self.cur.as_deref() != Some(nal);
         // A first set that cannot be used gives way to the first one that can.
-        if is_first || (changed && !self.first_ok) {
+        if is_first || !self.first_ok {
             let ok = usable(nal);
             if is_first || ok {
                 self.first = Some(kept_set(nal)); // seeds codecPrivate
                 self.first_ok = ok;
             }
         }
-        if changed {
-            self.cur = Some(kept_set(nal));
-        }
         let oversized = nal.len() > MAX_REASSERT_BYTES;
-        if changed && oversized {
+        if oversized {
             let bytes = nal.len();
             // A warning the first time, debug after that, so a hostile stream cannot flood the log.
             if std::mem::replace(warned, true) {
@@ -187,10 +212,30 @@ impl ParamSet {
                 tracing::warn!(target: "packetizer", codec, bytes, "oversized parameter set: not repeated at keyframes");
             }
         }
-        // Strip the seeding occurrence (the decoder gets it from codecPrivate) and any NAL that
-        // does not change the active set. An oversized first set is not re-asserted later, so it
-        // goes out once here.
-        changed && (!is_first || oversized)
+        // Strip the seeding occurrence: the decoder gets it from codecPrivate. An oversized first
+        // set is not re-asserted later, so it goes out once here.
+        let in_band = !is_first || oversized;
+        let set = ActiveSet {
+            id: id(nal),
+            body: kept_set(nal),
+            in_band,
+        };
+        let same_id = self.active.iter().position(|s| s.id == set.id);
+        self.last = same_id.unwrap_or(self.active.len());
+        match self.active.get_mut(self.last) {
+            Some(old) => *old = set,
+            None => self.active.push(set),
+        }
+        in_band
+    }
+
+    // The sets a keyframe repeats: those that do not go in-band with it anyway.
+    fn repeated(&self) -> impl Iterator<Item = &[u8]> {
+        let sets = self
+            .active
+            .iter()
+            .filter(|s| !s.in_band && s.body.len() <= MAX_REASSERT_BYTES);
+        sets.map(|s| s.body.as_slice())
     }
 }
 
@@ -228,22 +273,25 @@ thread_local! {
 }
 
 /// Put parameter sets in front of an access unit, in the order of `sets`: for each kind what
-/// the unit redefined in-band, else with `repeat` the active body, as far as `credit` covers
-/// them. The order matters: a PPS is parsed against the SPS before it.
+/// the unit redefined in-band, then with `repeat` the active body of every other id, if `credit`
+/// covers them all. The order matters: a PPS is parsed against the SPS before it.
 pub(crate) fn lead_with_param_sets<const N: usize>(
     frame_data: &mut Vec<u8>,
-    sets: [(&[u8], &ParamSet); N],
+    sets: [(&[u8], &mut ParamSet); N],
     repeat: bool,
     credit: &mut ReassertCredit,
 ) {
-    let active = credit.take_all(
-        sets.map(|(inband, set)| (set.cur.as_deref()).filter(|_| repeat && inband.is_empty())),
-    );
+    let bytes = |set: &ParamSet| set.repeated().map(<[u8]>::len).sum::<usize>();
+    let repeat = repeat && credit.take(sets.iter().map(|(_, set)| bytes(set)).sum());
     let mut prefix = Vec::new();
-    for ((inband, _), active) in sets.into_iter().zip(active) {
+    for (inband, set) in sets {
         prefix.extend_from_slice(inband);
-        if let Some(active) = active {
-            push_length_prefixed(&mut prefix, active);
+        if repeat {
+            set.repeated()
+                .for_each(|s| push_length_prefixed(&mut prefix, s));
+        }
+        if !inband.is_empty() {
+            set.active.iter_mut().for_each(|s| s.in_band = false);
         }
     }
     if !prefix.is_empty() {

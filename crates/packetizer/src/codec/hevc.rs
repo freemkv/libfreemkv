@@ -16,12 +16,16 @@ use super::{
     lead_with_param_sets, push_length_prefixed, push_u16_prefixed,
 };
 use crate::bytes::{be16, be32};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // HEVC NAL unit types
 const NAL_VPS: u8 = 32;
 const NAL_SPS: u8 = 33;
 const NAL_PPS: u8 = 34;
 const NAL_AUD: u8 = 35;
+// End of sequence and of bitstream: the picture after it is an IRAP that starts afresh.
+const NAL_EOS: u8 = 36;
+const NAL_EOB: u8 = 37;
 // SEI (H.265 Table 7-1): prefix (39) precedes its picture, suffix (40) follows.
 // HDR10 static metadata is carried in prefix SEI on UHD streams; both types are
 // scanned for the HDR10 payloads below but pass through to frame data unchanged.
@@ -81,7 +85,25 @@ const HEVC_MAX_PPS_COUNT: usize = 64;
 // The `pps_pic_parameter_set_id` (first ue(v)) of a PPS NAL — the key under which each PPS is
 // stored so a slice's referenced PPS is resolved by its own id. `None` if the PPS is too short.
 fn hevc_pps_id(pps_nal: &[u8]) -> Option<u32> {
-    BitReader::new(pps_nal.get(2..)?).read_ue()
+    let id = BitReader::new(pps_nal.get(2..)?).read_ue()?;
+    Some(id).filter(|&id| id < HEVC_MAX_PPS_COUNT as u32)
+}
+
+// The vps_video_parameter_set_id, 0..=15.
+fn vps_id(n: &[u8]) -> Option<u32> {
+    n.get(2).map(|&b| u32::from(b >> 4))
+}
+
+// The sps_seq_parameter_set_id, 0..=15.
+fn sps_id(n: &[u8]) -> Option<u32> {
+    // At most 1 + 12 + 2 + 7 * 12 bytes come before it.
+    let rbsp = unescape_ebsp(n.get(2..)?, 128);
+    let mut r = BitReader::new(&rbsp);
+    r.skip_bits(4)?; // sps_video_parameter_set_id
+    let sub_layers = r.read_bits(3)?;
+    r.skip_bits(1)?; // sps_temporal_id_nesting_flag
+    parse_profile_tier_level(&mut r, sub_layers)?;
+    Some(r.read_ue()?).filter(|&id| id < 16)
 }
 
 /// Measures the coding type from the FIRST coded slice of an access unit (H.265 §7.3.6.1).
@@ -125,6 +147,10 @@ pub struct HevcParser {
     pps_num_extra: [Option<u32>; HEVC_MAX_PPS_COUNT],
     /// An oversized parameter set was reported.
     oversized_warned: bool,
+    /// An SPS that cannot be read was reported.
+    sps_warned: AtomicBool,
+    /// An end of sequence came, and no IRAP since.
+    sequence_ended: bool,
     /// PTS reordering, and which pictures decode from the pictures this output holds; also
     /// detects a join (the PTS timeline moves at an IRAP).
     pictures: PictureOut,
@@ -152,6 +178,8 @@ impl HevcParser {
             pps: ParamSet::default(),
             pps_num_extra: [None; HEVC_MAX_PPS_COUNT],
             oversized_warned: false,
+            sps_warned: AtomicBool::new(false),
+            sequence_ended: false,
             pictures: PictureOut::new(true).carrying_sets(is_param_set),
             reassert: ReassertCredit::new(),
             sei_mastering: None,
@@ -258,6 +286,8 @@ impl CodecParser for HevcParser {
         let mut vcl_type: Option<u8> = None;
         // Set once the first CRA of a non-seamless join is seen in this AU.
         let mut bla_au = false;
+        // The IRAP here follows an end of sequence: no decoder shows its RASL.
+        let mut starts_sequence = false;
         // Picture coding type, MEASURED from the first coded slice's header.
         let mut coding_type: Option<CodingType> = None;
         // This AU's in-band redefinitions, held aside to lead the AU in VPS, SPS, PPS
@@ -292,12 +322,14 @@ impl CodecParser for HevcParser {
 
             match nal_type {
                 NAL_VPS => {
-                    if (self.vps).handle("hevc", nal, set_usable, &mut self.oversized_warned) {
+                    let warned = &mut self.oversized_warned;
+                    if (self.vps).handle("hevc", nal, vps_id, set_usable, warned) {
                         push_length_prefixed(&mut inband_vps, nal);
                     }
                 }
                 NAL_SPS => {
-                    if (self.sps).handle("hevc", nal, sps_usable, &mut self.oversized_warned) {
+                    let warned = &mut self.oversized_warned;
+                    if (self.sps).handle("hevc", nal, sps_id, sps_usable, warned) {
                         push_length_prefixed(&mut inband_sps, nal);
                     }
                 }
@@ -311,7 +343,8 @@ impl CodecParser for HevcParser {
                     {
                         *slot = hevc_num_extra_slice_header_bits(nal);
                     }
-                    if (self.pps).handle("hevc", nal, set_usable, &mut self.oversized_warned) {
+                    let warned = &mut self.oversized_warned;
+                    if (self.pps).handle("hevc", nal, hevc_pps_id, set_usable, warned) {
                         push_length_prefixed(&mut inband_pps, nal);
                     }
                 }
@@ -321,6 +354,7 @@ impl CodecParser for HevcParser {
                 NAL_AUD => {}
                 t if (NAL_BLA_W_LP..=NAL_RSV_IRAP_VCL23).contains(&t) => {
                     keyframe = true;
+                    starts_sequence |= std::mem::take(&mut self.sequence_ended);
                     vcl_type = Some(t);
                     // Where this NAL's first byte lands, behind its length.
                     let at = frame_data.len() + 4;
@@ -345,6 +379,7 @@ impl CodecParser for HevcParser {
                     push_length_prefixed(&mut frame_data, nal);
                 }
                 _ => {
+                    self.sequence_ended |= matches!(nal_type, NAL_EOS | NAL_EOB);
                     // All other NAL types (slices, DV RPU, etc.) pass through
                     push_length_prefixed(&mut frame_data, nal);
                 }
@@ -356,6 +391,7 @@ impl CodecParser for HevcParser {
             && inband_sps.is_empty()
             && inband_pps.is_empty()
         {
+            self.pictures.left_out("hevc", data);
             return Vec::new();
         }
 
@@ -365,9 +401,9 @@ impl CodecParser for HevcParser {
         lead_with_param_sets(
             &mut frame_data,
             [
-                (&inband_vps, &self.vps),
-                (&inband_sps, &self.sps),
-                (&inband_pps, &self.pps),
+                (&inband_vps, &mut self.vps),
+                (&inband_sps, &mut self.sps),
+                (&inband_pps, &mut self.pps),
             ],
             keyframe,
             &mut self.reassert,
@@ -387,7 +423,7 @@ impl CodecParser for HevcParser {
             },
             Some(NAL_CRA_NUT..=NAL_RSV_IRAP_VCL23) => Need::Rap {
                 closed: false,
-                broken: bla_au,
+                broken: bla_au || starts_sequence,
             },
             Some(NAL_RADL_N | NAL_RADL_R) => Need::Nothing,
             Some(NAL_RASL_N | NAL_RASL_R) => Need::Leading,
@@ -450,10 +486,12 @@ impl CodecParser for HevcParser {
         // hardcoded 8-bit 4:2:0 is wrong for 10-bit Main 10 UHD (nearly all UHD
         // content). Fall back to it only if the SPS can't be parsed.
         let chroma = parse_sps_chroma(sps).unwrap_or_else(|| {
-            tracing::warn!(
-                target: "packetizer",
-                "HEVC SPS unparseable; hvcC declares 8-bit 4:2:0"
-            );
+            if !self.sps_warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    target: "packetizer",
+                    "HEVC SPS unparseable; hvcC declares 8-bit 4:2:0"
+                );
+            }
             SpsChroma {
                 chroma_format_idc: 1,
                 ..SpsChroma::default()

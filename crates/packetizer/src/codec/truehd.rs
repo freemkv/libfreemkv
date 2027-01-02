@@ -72,6 +72,8 @@ pub struct TrueHdParser {
     /// Time of the last unit that went out. The next one is later, even where the clock steps
     /// back; a gap or a clip that starts at an earlier time is free of this.
     sent_ns: i64,
+    /// Units that went out later than the clock for that reason, and the most of it in ns.
+    closed_up: (u64, i64),
     /// Per-AU PTS increment. Defaults to the 48 kHz-family value (833_333) and
     /// is refined to the 44.1 kHz-family value once the first major sync reveals
     /// the actual rate. Stays at the default for streams whose major sync is not
@@ -129,6 +131,7 @@ impl TrueHdParser {
             clock_by_unit: None,
             pts_behind: false,
             sent_ns: i64::MIN,
+            closed_up: (0, 0),
             au_duration_ns: AU_DURATION_NS,
             tally: DropTally::new("truehd"),
             num_substreams: None,
@@ -606,7 +609,12 @@ impl TrueHdParser {
             let (dur, bytes) = (self.au_duration_ns, au.len());
             match verdict {
                 Ok(keyframe) => {
-                    self.sent_ns = pts.max(self.sent_ns.saturating_add(TICK_NS));
+                    let earliest = self.sent_ns.saturating_add(TICK_NS);
+                    if pts < earliest {
+                        let (units, most) = self.closed_up;
+                        self.closed_up = (units + 1, most.max(earliest - pts));
+                    }
+                    self.sent_ns = pts.max(earliest);
                     let unit = AccessUnit {
                         source: au_src,
                         pts_ns: self.sent_ns,
@@ -834,6 +842,10 @@ impl CodecParser for TrueHdParser {
         let mut frames = Vec::new();
         self.take_units(true, &mut frames);
         self.release_held(&mut frames);
+        let (units, most_ns) = self.closed_up;
+        if units > 0 {
+            tracing::debug!(target: "packetizer", units, most_ns, "truehd: access units moved closer together where the source clock stepped back");
+        }
         // A unit that never completed: cut short, or with a false length over others.
         if self.acc.len() >= 4 && !self.acc.as_slice().starts_with(&AC3_SYNC) {
             self.tally.record_edge_drop(

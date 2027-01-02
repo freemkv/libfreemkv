@@ -1912,7 +1912,7 @@ fn a_huge_parameter_set_is_not_kept_whole() {
     let mut parser = H264Parser::new();
     let frames = parser.parse(&make_pes(au, Some(0)));
     assert!(parser.pps.first.as_ref().is_some_and(|s| s.len() <= 65_536));
-    assert!(parser.pps.cur.as_ref().is_some_and(|s| s.len() <= 65_536));
+    assert!(parser.pps.cur().is_some_and(|s| s.len() <= 65_536));
     assert!(parser.codec_private().is_none());
     assert!(
         frames[0].data.len() > 1 << 20,
