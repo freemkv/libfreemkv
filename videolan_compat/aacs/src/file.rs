@@ -12,7 +12,7 @@ use crate::shared::{guard, path_of};
 /// `AACS_FILE_H` of the header.
 #[repr(C)]
 pub struct FileH {
-    pub internal: *mut c_void,
+    pub own: *mut c_void,
     pub close: Option<unsafe extern "C" fn(*mut FileH)>,
     pub seek: Option<unsafe extern "C" fn(*mut FileH, i64, i32) -> i64>,
     pub tell: Option<unsafe extern "C" fn(*mut FileH) -> i64>,
@@ -103,7 +103,7 @@ impl Drop for Handle {
 
 // ── A file of the system ────────────────────────────────────────────────────
 
-// Behind `internal`.
+// Behind `own`.
 struct Native {
     file: File,
     ended: bool,
@@ -125,7 +125,7 @@ pub unsafe extern "C" fn open_native(path: *const c_char, mode: *const c_char) -
         let Ok(file) = file else { return null_mut() };
         let native = Native { file, ended: false };
         Box::into_raw(Box::new(FileH {
-            internal: Box::into_raw(Box::new(native)).cast(),
+            own: Box::into_raw(Box::new(native)).cast(),
             close: Some(close_native),
             seek: Some(seek_native),
             tell: Some(tell_native),
@@ -142,7 +142,7 @@ pub unsafe extern "C" fn open_native(path: *const c_char, mode: *const c_char) -
 /// `file` comes from `open_native`, is open, and no other thread uses it.
 unsafe fn native<'a>(file: *mut FileH) -> &'a mut Native {
     // SAFETY: the caller's word; `open_native` put a `Native` there.
-    unsafe { &mut *(*file).internal.cast::<Native>() }
+    unsafe { &mut *(*file).own.cast::<Native>() }
 }
 
 unsafe extern "C" fn close_native(file: *mut FileH) {
@@ -150,7 +150,7 @@ unsafe extern "C" fn close_native(file: *mut FileH) {
         // SAFETY: `open_native` made both from a Box, and a file is closed once.
         unsafe {
             let file = Box::from_raw(file);
-            drop(Box::from_raw(file.internal.cast::<Native>()));
+            drop(Box::from_raw(file.own.cast::<Native>()));
         }
     })
 }

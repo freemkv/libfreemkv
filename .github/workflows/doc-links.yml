@@ -22,4 +22,5 @@ jobs:
       self: libfreemkv
       checkout: freemkv-unlock
       patch: freemkv-unlock
-      doc-args: --workspace --no-deps --document-private-items --lib --bins
+      # The C library is named `aacs` as the crate is, and both cannot be documented at once.
+      doc-args: --workspace --exclude freemkv-compat-aacs --no-deps --document-private-items --lib --bins

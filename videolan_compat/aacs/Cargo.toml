@@ -11,7 +11,7 @@ publish = false
 [lib]
 name = "aacs"
 crate-type = ["cdylib", "staticlib"]
-# Its documentation is the C header.
+# Its documentation is the C header, and the crate `aacs` has the same name.
 doc = false
 doctest = false
 
