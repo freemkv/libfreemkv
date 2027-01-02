@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 // How long after a release "no medium" is not believed. Longer than the wait for a faulted
 // drive, short enough that a disc taken out meanwhile is soon reported.
-const RELEASE_SETTLE: Duration = Duration::from_secs(10);
+pub(super) const RELEASE_SETTLE: Duration = Duration::from_secs(10);
 
 /// The drive this process holds or held last, and those it let go of shortly before.
 #[derive(Clone, Debug)]

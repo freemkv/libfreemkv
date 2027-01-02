@@ -1217,3 +1217,20 @@ fn the_disk_of_the_system_is_mounted_and_in_no_optical_drive() {
     assert!(!super::is_mounted("disk98765"));
     assert_eq!(super::drive_of_disk(volume), None);
 }
+
+/// A disc that went out of sight comes back with an event, not at a moment to be guessed: the
+/// system names the disks it has to whoever begins to listen, and a wait without news ends.
+#[test]
+fn disk_events_wake_the_wait_and_silence_ends_it() {
+    let events = super::DiskEvents::listen().expect("DiskArbitration");
+    assert!(
+        events.wait(Duration::from_secs(30)),
+        "this computer has a disk"
+    );
+    let limit = Duration::from_millis(100);
+    let quiet = (0..100).any(|_| {
+        let begun = Instant::now();
+        !events.wait(limit) && begun.elapsed() >= limit
+    });
+    assert!(quiet, "a wait without news ends at its limit");
+}

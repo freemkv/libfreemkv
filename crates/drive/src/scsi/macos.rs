@@ -12,6 +12,7 @@ use super::reopen::{ReopenTarget, SeenDrive, reopen_budget, reopen_within};
 use super::{DataDirection, ScsiResult, ScsiTransport};
 use crate::error::{Error, Result};
 use crate::halt::Halt;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -101,6 +102,9 @@ unsafe extern "C" {
     fn shim_drive_port(selector: *const u8, out: *mut u32) -> i32;
     fn shim_diskutil(verb: *const std::ffi::c_char, bsd_name: *const std::ffi::c_char);
     fn shim_is_mounted(bsd_name: *const std::ffi::c_char) -> i32;
+    fn shim_disk_events_begin() -> *mut c_void;
+    fn shim_disk_events_wait(events: *mut c_void, ms: u32) -> i32;
+    fn shim_disk_events_end(events: *mut c_void);
 }
 
 // Strip the /dev/ (or raw-device /dev/r) prefix off a device path,
@@ -701,12 +705,36 @@ pub(super) fn unmount(disk: &str) -> Result<()> {
     Ok(())
 }
 
+// What DiskArbitration tells about the disks of this computer, from its making on.
+struct DiskEvents(std::ptr::NonNull<c_void>);
+
+impl DiskEvents {
+    fn listen() -> Option<DiskEvents> {
+        // SAFETY: takes nothing; null is its failure.
+        std::ptr::NonNull::new(unsafe { shim_disk_events_begin() }).map(DiskEvents)
+    }
+
+    // Whether a disk came, went or was mounted since the last call, or does within `limit`.
+    fn wait(&self, limit: Duration) -> bool {
+        let ms = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: made by `shim_disk_events_begin` and not ended before the drop.
+        unsafe { shim_disk_events_wait(self.0.as_ptr(), ms) == 1 }
+    }
+}
+
+impl Drop for DiskEvents {
+    fn drop(&mut self) {
+        // SAFETY: as in `wait`, and nothing uses it after this.
+        unsafe { shim_disk_events_end(self.0.as_ptr()) }
+    }
+}
+
 // Mounts the disc in `drive` when the system shows it again, unless it was taken out.
 pub(super) fn mount_again(drive: &Path) {
     let end = Instant::now() + MOUNT_WAIT;
-    while Instant::now() < end
-        && disc_presence(drive).is_ok_and(|seen| seen != super::DiscPresence::Absent)
-    {
+    // Before the first look, so that nothing happens unseen between a look and a wait.
+    let events = DiskEvents::listen();
+    while disc_presence(drive).is_ok_and(|seen| seen != super::DiscPresence::Absent) {
         if let Some(disk) = disk_in(drive) {
             // The system may have mounted it by itself.
             if !is_mounted(&disk) {
@@ -716,7 +744,12 @@ pub(super) fn mount_again(drive: &Path) {
                 return;
             }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let left = end.saturating_duration_since(Instant::now());
+        let Some(events) = events.as_ref().filter(|_| !left.is_zero()) else {
+            break;
+        };
+        // No news of a disc taken out while the drive was held: its absence counts after this.
+        events.wait(left.min(RELEASE_SETTLE));
     }
     tracing::warn!(target: "drive::scsi::macos", "the disc is not mounted again");
 }

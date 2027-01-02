@@ -669,6 +669,68 @@ static void da_release(void) {
     if (queue) dispatch_release(queue);
 }
 
+// ── Disks that appear, go or are mounted ──────────────────────────────────
+
+// Waits for what DiskArbitration tells about any disk.
+typedef struct {
+    DASessionRef         session;
+    dispatch_queue_t     queue;
+    dispatch_semaphore_t sem;
+} DiskEvents;
+
+static void disk_came_or_went(DADiskRef disk, void *ctx) {
+    (void)disk;
+    dispatch_semaphore_signal(((DiskEvents *)ctx)->sem);
+}
+
+static void disk_mounted_or_not(DADiskRef disk, CFArrayRef keys, void *ctx) {
+    (void)disk; (void)keys;
+    dispatch_semaphore_signal(((DiskEvents *)ctx)->sem);
+}
+
+void shim_disk_events_end(DiskEvents *e) {
+    if (!e) return;
+    if (e->session) {
+        DAUnregisterCallback(e->session, (void *)disk_came_or_went, e);
+        DAUnregisterCallback(e->session, (void *)disk_mounted_or_not, e);
+        DASessionSetDispatchQueue(e->session, NULL);
+    }
+    // No callback is scheduled past this point; flush any already in flight.
+    if (e->queue) dispatch_sync_f(e->queue, NULL, da_noop);
+    if (e->session) CFRelease(e->session);
+    if (e->queue) dispatch_release(e->queue);
+    if (e->sem) dispatch_release(e->sem);
+    free(e);
+}
+
+// Listens from now on; NULL if DiskArbitration is not to be had. End it with shim_disk_events_end.
+DiskEvents *shim_disk_events_begin(void) {
+    DiskEvents *e = calloc(1, sizeof(*e));
+    if (!e) return NULL;
+    e->sem = dispatch_semaphore_create(0);
+    e->queue = dispatch_queue_create("io.freemkv.disks", DISPATCH_QUEUE_SERIAL);
+    e->session = DASessionCreate(kCFAllocatorDefault);
+    if (!e->sem || !e->queue || !e->session) {
+        shim_disk_events_end(e);
+        return NULL;
+    }
+    DARegisterDiskAppearedCallback(e->session, NULL, disk_came_or_went, e);
+    DARegisterDiskDisappearedCallback(e->session, NULL, disk_came_or_went, e);
+    DARegisterDiskDescriptionChangedCallback(e->session, NULL,
+        kDADiskDescriptionWatchVolumePath, disk_mounted_or_not, e);
+    DASessionSetDispatchQueue(e->session, e->queue);
+    return e;
+}
+
+// Waits up to `ms` for news. 1 if some came since the last call, 0 if the time is over.
+int shim_disk_events_wait(DiskEvents *e, uint32_t ms) {
+    dispatch_time_t end = dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * (int64_t)NSEC_PER_MSEC);
+    if (dispatch_semaphore_wait(e->sem, end) != 0) return 0;
+    // All that is known by now is one piece of news.
+    while (dispatch_semaphore_wait(e->sem, DISPATCH_TIME_NOW) == 0) {}
+    return 1;
+}
+
 // ── Public API ────────────────────────────────────────────────────────────
 
 // The IOReturn/HRESULT behind the last negative shim_open_exclusive result (0 if none).
