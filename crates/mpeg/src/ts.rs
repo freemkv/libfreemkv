@@ -649,10 +649,12 @@ impl TsDemuxer {
         if ts[1] & 0x80 != 0 {
             let asm = &mut self.assemblers[idx as usize];
             let ended = asm.ended;
-            completed.extend(asm.take_whole(ended));
-            if asm.active {
+            let whole = asm.take_whole(ended);
+            // Behind a whole PES a damaged start is the only loss.
+            if asm.active && !(pusi && whole.is_some()) {
                 asm.note_lost(asm.hole, "transport_error_indicator");
             }
+            completed.extend(whole);
             asm.drop_partial();
             // A damaged start is a PES more, whatever was lost ahead of it.
             if pusi {
@@ -816,7 +818,7 @@ impl TsDemuxer {
         self.assemblers
             .iter_mut()
             .filter_map(|a| {
-                let torn = has_base && a.hole > 0 && a.unfilled();
+                let torn = has_base && a.hole > 0 && a.unfilled() && !a.hole_at_end();
                 a.flush(torn || (judge && a.short_at_end()))
             })
             .collect()
