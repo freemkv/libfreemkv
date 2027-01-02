@@ -22,8 +22,6 @@ mod video;
 mod write;
 mod write_setup;
 
-#[cfg(test)]
-use block::split_lacing;
 pub use probe::{
     MkvProbe, MkvProbeTrack, MkvTrackKind, parse_freemkv_version, probe_mkv, probe_mkv_with_cues,
 };
@@ -32,35 +30,7 @@ use ebml_read::{Counted, MAX_REFUSED_INFLATE, cut_short};
 use header::{MkvHeader, parse_mkv_header};
 use read_state::{ReadState, WarnedOnce, vfw_pts_for};
 use track::canonical_audio_lang;
-use write_setup::{MvcMerge, PendingMux, apply_coded_size, apply_declared};
-
-// Names the test modules reach through `super::*`.
-#[cfg(test)]
-use block::{LACING_EBML, LACING_FIXED, block_vint, lace_svint, lace_vint};
-#[cfg(test)]
-use block::{parse_block, parse_block_counted};
-#[cfg(test)]
-use content_encoding::{
-    CONTENT_ENCODING_ORDER, Decode, Encodings, INFLATED_BYTES, MAX_CONTENT_ENCODINGS,
-    inflate_capped, parse_content_encodings,
-};
-#[cfg(test)]
-use ebml_read::{
-    MAX_BLOCK_SIZE, MAX_CODEC_PRIVATE, MAX_CODEC_PRIVATE_TOTAL, MAX_STRING_LEN, MAX_UINT_LEN,
-    checked_size, read_string_bounded, read_uint_bounded,
-};
-#[cfg(test)]
-use header::{MAX_CHAPTERS, MAX_CHAPTERS_BYTES, parse_chapters, read_chapters_buf};
-#[cfg(test)]
-use pcm_infer::{PCM_PROBE_BYTES, PROBE_MAX_FRAMES};
-#[cfg(test)]
-use track::{LANGUAGE_BCP47, MAX_TRACK_ENTRIES, TrackTable, parse_track, ts_pid_for_track};
-#[cfg(test)]
-use video::{
-    DISPLAY_UNIT_UNKNOWN, PIXEL_CROP_BOTTOM, PIXEL_CROP_TOP, VideoMeta, frame_rate_from_ns,
-};
-#[cfg(test)]
-use write_setup::{MAX_WAITING_DEPS, MVC_PAIR_WINDOW, apply_coding_to_track, extract_mvc_params};
+use write_setup::{MvcMerge, PendingMux, apply_coded_size, apply_declared, declared};
 
 // Most frames buffered before the first video frame builds the muxer: over 20 s of a UHD
 // title's sound (TrueHD is 1200 frames a second). Past it the header is built with a warning,
@@ -133,6 +103,16 @@ pub struct WriteOptions<'a> {
 }
 
 impl MkvStream {
+    // The muxer track of stream `i`: `None` for a stream the title does not have, `Some(None)`
+    // for one left out or folded into the 3D base.
+    fn track_of(&self, i: usize) -> Option<Option<usize>> {
+        let mvc = self.mvc.as_ref().map(|m| &m.stream_to_track);
+        match mvc.or(self.remap.as_ref()) {
+            Some(map) => map.get(i).copied(),
+            None => Some(Some(i)),
+        }
+    }
+
     /// Create for writing PES frames → MKV container. Codec privates come from
     /// `title.codec_privates` (populated by the input stream).
     pub fn create(
@@ -140,48 +120,22 @@ impl MkvStream {
         title: &DiscTitle,
         options: &WriteOptions,
     ) -> io::Result<Self> {
-        // Blu-ray 3D (MVC): a dependent (right-eye) view is NOT its own track — it's
-        // folded into the base track as per-frame BlockAdditional. Detect it here so
-        // we skip building a track for it and set up the merge.
-        let dep_stream_idx = title
-            .streams
-            .iter()
-            .position(|s| matches!(s, titles::Stream::Video(v) if v.is_mvc_dependent()));
-        // Base is the first NON-dependent video; excluding the dependent means a
-        // malformed title whose only video IS the dependent yields `None` (muxed
-        // as an ordinary track) instead of `base == dep` and a panic on the skipped slot.
-        let base_stream_idx = title
-            .streams
-            .iter()
-            .position(|s| matches!(s, titles::Stream::Video(v) if !v.is_mvc_dependent()));
-        // The merge is only active when BOTH a dependent and a distinct base exist;
-        // only then is the dependent's track skipped/folded.
-        let mvc_active = dep_stream_idx.is_some() && base_stream_idx.is_some();
-        let skip_stream_idx = if mvc_active { dep_stream_idx } else { None };
+        // Blu-ray 3D: the dependent view is no track of its own, its units go into the base
+        // track as BlockAdditionals. A title whose only video is the dependent one has no base.
+        let view = |dependent: bool| {
+            (title.streams.iter())
+                .position(|s| matches!(s, Stream::Video(v) if v.is_mvc_dependent() == dependent))
+        };
+        let views = view(true).zip(view(false));
 
-        let mut tracks = Vec::new();
+        let mut tracks: Vec<MkvTrack> = Vec::new();
         let mut track_primary_normal = Vec::new();
-        let mut has_default_video = false;
-        let mut has_default_audio = false;
-        // `title.streams` index → muxer track index (`None` = the dependent view,
-        // which has no track). Streams after the dependent shift down by one.
+        // `title.streams` index → muxer track index, `None` for one that gets no track.
         let mut stream_to_track: Vec<Option<usize>> = Vec::with_capacity(title.streams.len());
         let excluded = packetizer::UnstoredExtensions::new(title, "Matroska");
         let mut unmapped = false;
-        let declared = |s: &Stream| {
-            let pid = s.pid();
-            title
-                .selection_evidence
-                .declared
-                .iter()
-                .find(|d| d.pid == pid)
-        };
         for (idx, s) in title.streams.iter().enumerate() {
-            if Some(idx) == skip_stream_idx {
-                stream_to_track.push(None);
-                continue;
-            }
-            if excluded.contains(idx) {
+            if views.is_some_and(|(dep, _)| dep == idx) || excluded.contains(idx) {
                 stream_to_track.push(None);
                 continue;
             }
@@ -192,112 +146,79 @@ impl MkvStream {
                 stream_to_track.push(None);
                 continue;
             };
-            if let Some(d) = declared(s) {
+            if let Some(d) = declared(title, s) {
                 apply_declared(&mut track, s, d);
             }
-            // Only first video and first audio are default
-            if track.is_default {
-                match track.track_type {
-                    ebml::TRACK_TYPE_VIDEO if !has_default_video => has_default_video = true,
-                    ebml::TRACK_TYPE_AUDIO if !has_default_audio => has_default_audio = true,
-                    _ => track.is_default = false,
+            // Only the first video and the first audio track are default.
+            let first = |t: &MkvTrack| t.is_default && t.track_type == track.track_type;
+            track.is_default &= !tracks.iter().any(first);
+            let private = title.codec_privates.get(idx).and_then(|c| c.as_deref());
+            if let Some(private) = private {
+                track.codec_private = Some(private.to_vec());
+                apply_coded_size(&mut track, title, s, private);
+            }
+            let mut primary_normal = false;
+            if let Stream::Audio(a) = s {
+                primary_normal = !a.secondary && a.purpose == LabelPurpose::Normal;
+                if a.codec == Codec::Lpcm {
+                    track.bit_depth = packetizer::codec::lpcm::output_depth(private);
                 }
             }
-            if let Some(cp) = title.codec_privates.get(idx).and_then(|c| c.as_ref()) {
-                track.codec_private = Some(cp.clone());
-            }
-            if let Stream::Video(v) = s
-                && let Some(cp) = title.codec_privates.get(idx).and_then(|c| c.as_deref())
-            {
-                apply_coded_size(&mut track, title, s, v, cp);
-            }
-            if matches!(s, titles::Stream::Audio(a) if a.codec == Codec::Lpcm) {
-                let cp = title.codec_privates.get(idx).and_then(|c| c.as_deref());
-                track.bit_depth = packetizer::codec::lpcm::output_depth(cp);
-            }
-            let is_primary_normal = matches!(
-                s,
-                titles::Stream::Audio(a)
-                    if !a.secondary && a.purpose == titles::LabelPurpose::Normal
-            );
             stream_to_track.push(Some(tracks.len()));
             tracks.push(track);
-            track_primary_normal.push(is_primary_normal);
+            track_primary_normal.push(primary_normal);
         }
 
-        // Prefer a normal main audio track over commentary/descriptive when choosing the
-        // default audio track, and apply any caller-requested language override on top.
+        let is_audio = |t: &MkvTrack| t.track_type == ebml::TRACK_TYPE_AUDIO;
+        // The first normal main audio track that `wanted` takes.
+        let main_audio = |wanted: &dyn Fn(&MkvTrack) -> bool| {
+            (tracks.iter().zip(&track_primary_normal))
+                .position(|(t, &normal)| normal && is_audio(t) && wanted(t))
+        };
         let mut chosen_audio = options
             .default_audio_language
             .map(canonical_audio_lang)
             .filter(|s| !s.is_empty())
             .and_then(|pref| {
-                let first = |matches: &dyn Fn(&str) -> bool| {
-                    tracks.iter().enumerate().position(|(i, t)| {
-                        t.track_type == ebml::TRACK_TYPE_AUDIO
-                            && track_primary_normal[i]
-                            && matches(&canonical_audio_lang(&t.language))
-                    })
-                };
+                let lang = |t: &MkvTrack| canonical_audio_lang(&t.language);
                 // The code asked for wins; else its general language, or a member of it.
-                first(&|lang| lang == pref)
-                    .or_else(|| first(&|lang| titles::language::same_language(lang, &pref)))
+                main_audio(&|t| lang(t) == pref)
+                    .or_else(|| main_audio(&|t| titles::language::same_language(&lang(t), &pref)))
             })
             // Else the first audio track the source container itself flags as default.
             .or_else(|| {
-                title
-                    .streams
-                    .iter()
-                    .zip(&stream_to_track)
-                    .find_map(|(s, t)| {
-                        let flagged =
-                            matches!(s, Stream::Audio(_)) && declared(s).is_some_and(|d| d.default);
-                        t.filter(|_| flagged)
-                    })
+                let flagged = |s: &Stream| {
+                    matches!(s, Stream::Audio(_)) && declared(title, s).is_some_and(|d| d.default)
+                };
+                (title.streams.iter().zip(&stream_to_track))
+                    .find_map(|(s, t)| t.filter(|_| flagged(s)))
             });
+        // Else a normal track before a commentary or descriptive one.
         if chosen_audio.is_none()
-            && let Some(cur) = tracks
-                .iter()
-                .position(|t| t.track_type == ebml::TRACK_TYPE_AUDIO && t.is_default)
+            && let Some(cur) = tracks.iter().position(|t| is_audio(t) && t.is_default)
             && !track_primary_normal[cur]
         {
-            chosen_audio = tracks.iter().enumerate().position(|(i, t)| {
-                t.track_type == ebml::TRACK_TYPE_AUDIO && track_primary_normal[i]
-            });
+            chosen_audio = main_audio(&|_| true);
         }
         if let Some(chosen) = chosen_audio {
-            for (i, t) in tracks.iter_mut().enumerate() {
-                if t.track_type == ebml::TRACK_TYPE_AUDIO {
-                    t.is_default = i == chosen;
-                }
+            for (i, t) in tracks.iter_mut().enumerate().filter(|(_, t)| is_audio(t)) {
+                t.is_default = i == chosen;
             }
         }
 
-        // The MVC merge needs a dependent, a distinct base and a built base track (an unmapped
-        // base yields no merge). An unmapped stream forces the remap even under MVC.
-        let remap =
-            (unmapped || (!mvc_active && !excluded.is_empty())).then(|| stream_to_track.clone());
-        let mvc = match (mvc_active, dep_stream_idx, base_stream_idx) {
-            (true, Some(dep_stream_idx), Some(base_stream_idx)) => stream_to_track
-                .get(base_stream_idx)
-                .copied()
-                .flatten()
-                .map(|base_track_idx| MvcMerge {
-                    base_stream_idx,
-                    dep_stream_idx,
-                    base_track_idx,
-                    stream_to_track,
-                    pending_base: std::collections::VecDeque::new(),
-                    waiting: Default::default(),
-                    captured_params: None,
-                    orphan_deps: 0,
-                    deps_seen: 0,
-                    paired: 0,
-                    unpaired: 0,
-                    mapped: None,
-                }),
-            _ => None,
-        };
+        // An unmapped stream forces the remap even under MVC.
+        let remap = (unmapped || (views.is_none() && !excluded.is_empty()))
+            .then(|| stream_to_track.clone());
+        // An unmapped base yields no merge.
+        let mvc = views.and_then(|(dep_stream_idx, base_stream_idx)| {
+            Some(MvcMerge {
+                base_stream_idx,
+                dep_stream_idx,
+                base_track_idx: stream_to_track[base_stream_idx]?,
+                stream_to_track,
+                ..Default::default()
+            })
+        });
 
         // Defer muxer construction until the first coded picture arrives, so the
         // primary video track's FieldOrder is set from the parser's MEASURED value
@@ -427,9 +348,6 @@ impl packetizer::FrameSource for MkvStream {
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
         if let Mode::Read(ref rs) = self.mode {
-            // `track` is a stream index but `codec_privates` is keyed by Matroska
-            // TrackNumber (RFC 9559 §5.1.4.1.1 requires only non-zero) — translate
-            // through the real map instead of assuming `track + 1`.
             let track_num = rs.tracks.num_of(track)?;
             rs.codec_privates
                 .iter()
@@ -543,58 +461,35 @@ impl packetizer::FrameSink for MkvStream {
         track: usize,
         timing: packetizer::TrackTiming,
     ) -> io::Result<()> {
+        let mapped = self.track_of(track);
         let p = match &mut self.mode {
             Mode::Write(WriteMode::Pending(p)) => p,
             Mode::Read(_) => return Err(crate::Error::ReadOnly.into()),
             // The TrackEntry is already written: the timing can no longer be encoded.
             Mode::Write(_) => return Err(crate::Error::HeaderWritten.into()),
         };
-        let range = || -> io::Error {
-            crate::Error::TrackRange {
-                track,
-                tracks: self.disc_title.streams.len(),
-            }
-            .into()
+        if mapped == Some(None) {
+            return Ok(());
+        }
+        let Some(slot) = mapped.flatten().and_then(|t| p.timings.get_mut(t)) else {
+            let tracks = self.disc_title.streams.len();
+            return Err(crate::Error::TrackRange { track, tracks }.into());
         };
-        let map = self
-            .mvc
-            .as_ref()
-            .map(|m| &m.stream_to_track)
-            .or(self.remap.as_ref());
-        let mapped = match map {
-            Some(m) => match m.get(track) {
-                // Folded into the base (MVC) or left out: nothing to set.
-                Some(None) => return Ok(()),
-                Some(Some(t)) => *t,
-                None => return Err(range()),
-            },
-            None => track,
-        };
-        *p.timings.get_mut(mapped).ok_or_else(range)? = timing;
+        *slot = timing;
         Ok(())
     }
 
     fn set_codec_private(&mut self, track: usize, data: &[u8]) -> io::Result<bool> {
-        // The caller's stream index; `track` becomes the muxer's below.
-        let stream = track;
-        let map = self
-            .mvc
-            .as_ref()
-            .map(|m| &m.stream_to_track)
-            .or(self.remap.as_ref());
-        let track = match map {
-            Some(m) => match m.get(track).copied().flatten() {
-                Some(t) => t,
-                None => return Ok(false),
-            },
-            None => track,
+        let stream = self.disc_title.streams.get(track);
+        let Some(track) = self.track_of(track).flatten() else {
+            return Ok(false);
         };
         match &mut self.mode {
             Mode::Write(WriteMode::Pending(p)) => match p.tracks.get_mut(track) {
                 Some(t) if t.codec_private.is_none() => {
                     t.codec_private = Some(data.to_vec());
-                    if let Some(s @ Stream::Video(v)) = self.disc_title.streams.get(stream) {
-                        apply_coded_size(t, &self.disc_title, s, v, data);
+                    if let Some(s) = stream {
+                        apply_coded_size(t, &self.disc_title, s, data);
                     }
                     Ok(true)
                 }

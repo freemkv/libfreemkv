@@ -116,18 +116,11 @@ impl MkvStream {
     // Name the sound and video tracks of `empty` (muxer tracks without a block) whose frames
     // came and were all left out. One that never had a frame is only a declaration.
     pub(super) fn note_emptied(&mut self, empty: &[usize]) {
-        let map = (self.mvc.as_ref().map(|m| &m.stream_to_track)).or(self.remap.as_ref());
         for (i, s) in self.disc_title.streams.iter().enumerate() {
-            let track = match map {
-                Some(m) => m.get(i).copied().flatten(),
-                None => Some(i),
-            };
-            let Some(track) = track.filter(|t| empty.contains(t)) else {
+            let track = self.track_of(i).flatten().filter(|t| empty.contains(t));
+            let Some(track) = track.filter(|_| !matches!(s, Stream::Subtitle(_))) else {
                 continue;
             };
-            if matches!(s, Stream::Subtitle(_)) {
-                continue;
-            }
             if self.arrived.get(track) == Some(&true) {
                 tracing::warn!(
                     target: "mkv",
@@ -153,11 +146,10 @@ impl MkvStream {
         }
         // Non-3D fast path: emit the frame directly, no clone, no buffering.
         let Some(mvc) = self.mvc.as_mut() else {
-            return match self.remap.as_ref().map(|r| r.get(frame.track).copied()) {
-                // Left out at create (already warned): nothing to write.
-                Some(Some(None)) => Ok(()),
-                Some(Some(Some(t))) => self.emit(t, frame, None),
-                _ => self.emit(frame.track, frame, None),
+            // `None`: left out at create (already warned).
+            return match self.track_of(frame.track).unwrap_or(Some(frame.track)) {
+                Some(t) => self.emit(t, frame, None),
+                None => Ok(()),
             };
         };
         // 3D, but not a base/dependent video frame: remap and emit without a clone.
@@ -199,31 +191,23 @@ impl MkvStream {
         if let Some(arrived) = self.arrived.get_mut(track) {
             *arrived = true;
         }
-        match &mut self.mode {
+        // Pending: the first video frame, or the first of any without video, builds the muxer
+        // and its coding sets the field order; so does the cap. Other frames buffer until then.
+        let (activate_now, use_coding) = match &mut self.mode {
             Mode::Read(_) => return Err(crate::Error::ReadOnly.into()),
             Mode::Write(WriteMode::Active(m)) => {
                 let r = emit_to_muxer(m, track, &frame, additional.as_deref());
                 return self.fail_on_write_error(r);
             }
             Mode::Write(WriteMode::Building | WriteMode::Failed) => return Err(muxer_unusable()),
-            Mode::Write(WriteMode::Pending(_)) => {}
-        }
-        // Pending: the first video frame (or the safety cap) triggers muxer
-        // construction; that frame's coding sets the field order. Other frames
-        // buffer until then.
-        let (activate_now, use_coding) = match &self.mode {
             Mode::Write(WriteMode::Pending(p)) => {
-                let is_video = match p.video_track {
-                    Some(vt) => track == vt,
-                    // No video track: nothing to wait for — build on frame one.
-                    None => true,
-                };
+                let is_video = p.video_track.is_none_or(|vt| track == vt);
                 let capped =
                     p.buffered.len() >= MAX_PENDING_FRAMES || p.buffered_bytes >= MAX_PENDING_BYTES;
                 (is_video || capped, is_video)
             }
-            _ => unreachable!("guarded above"),
         };
+        let coding = frame.coding;
         if activate_now {
             if !use_coding {
                 tracing::warn!(
@@ -240,7 +224,6 @@ impl MkvStream {
                 let in_ns = (self.disc_title.clips.first())
                     .filter(|c| c.marks_on_pes_clock)
                     .map(|c| packetizer::timeline::mpls_ticks_to_ns(c.in_time));
-                let coding = frame.coding;
                 if let Mode::Write(WriteMode::Pending(p)) = &mut self.mode {
                     p.set_origin(frame.pts, in_ns);
                     let mut f = frame.into_owned();
@@ -249,10 +232,8 @@ impl MkvStream {
                 }
                 return self.activate(coding, true);
             }
-            // Pass the trigger frame's coding only when it IS the video frame; a
-            // cap-triggered build never saw the video frame, so nothing measured
-            // is passed (apply_coding_to_track then logs + leaves UNDETERMINED).
-            self.activate(if use_coding { frame.coding } else { None }, use_coding)?;
+            // A build at the cap never saw the video frame: nothing measured to pass.
+            self.activate(coding.filter(|_| use_coding), use_coding)?;
             if let Mode::Write(WriteMode::Active(m)) = &mut self.mode {
                 let r = emit_to_muxer(m, track, &frame, additional.as_deref());
                 return self.fail_on_write_error(r);
