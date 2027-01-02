@@ -63,11 +63,6 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// cut-short file still parses.
     cluster_sizes: Vec<(u64, u64)>,
     cluster_ts_ticks: i64,
-    /// Reusable scratch buffer for ONE BlockGroup's head and trailer, not its payloads: the
-    /// frame and an MVC dependent AU are written from their own slices (`write_block_group`).
-    /// Built in memory, the group's size is known before it reaches the file, so there is no
-    /// back-patch seek. Kept on the muxer so the allocation is made once, not per frame.
-    block_group_buf: Vec<u8>,
     base_pts_ticks: Option<i64>,
     /// Per track: the last block time written (ticks after `base_pts_ticks`). The next must be
     /// later: players reject a DTS that is not, and some sound PTS land on the same tick.
@@ -404,7 +399,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
             cluster_size_pos: 0,
             pos,
             cluster_sizes: Vec::new(),
-            block_group_buf: Vec::new(),
             cluster_ts_ticks: 0,
             base_pts_ticks: None,
             last_pts_ticks: TrackMap::new(),

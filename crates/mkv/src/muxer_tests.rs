@@ -1,6 +1,6 @@
 use super::block::{
-    BlockExtras, MAX_BLOCK_REL, PGS_OPEN_END_TICKS, SPU_DELAY_NS, VOBSUB_OPEN_END_TICKS, block_ts,
-    monotonic_ts, track_vint, vobsub_display_ns,
+    BlockExtras, GROUP_BYTES, MAX_BLOCK_REL, PGS_OPEN_END_TICKS, SPU_DELAY_NS,
+    VOBSUB_OPEN_END_TICKS, block_ts, monotonic_ts, track_vint, vobsub_display_ns,
 };
 use super::color::dolby_vision_config;
 use super::*;
@@ -2258,12 +2258,12 @@ fn scatter_block_group_matches_the_contiguous_build() {
                         discard_padding_ns,
                     };
                     let want = contiguous_block_group(track, -7, data, extras, add);
-                    let mut buf = Vec::new();
+                    let mut buf = Cursor::new([0u8; GROUP_BYTES]);
                     let head = MkvMuxer::<Cursor<Vec<u8>>>::build_block_group(
                         &mut buf, track, -7, len, extras, add_len,
                     )
                     .unwrap();
-                    let (head, tail) = buf.split_at(head);
+                    let (head, tail) = buf.get_ref()[..buf.position() as usize].split_at(head);
                     let got = [head, data, tail, add.unwrap_or(&[])].concat();
                     assert!(got == want, "len {len} add {add_len:?} track {track}");
                 }

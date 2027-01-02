@@ -684,9 +684,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
         out.write_all(data)
     }
 
-    // Write a BlockGroup with no seek and no payload copy: its small head and trailer are
-    // built in the reused scratch buffer, the frame and MVC dependent AU are written
-    // straight from their slices in between: the same bytes as one contiguous write.
+    // Write a BlockGroup with no seek and no payload copy: its small head and trailer are built
+    // on the stack, the frame and MVC dependent AU are written straight from their slices in
+    // between: the same bytes as one contiguous write.
     fn write_block_group(
         &mut self,
         track_num: usize,
@@ -695,46 +695,46 @@ impl<W: Write + Seek> MkvMuxer<W> {
         extras: BlockExtras,
         additional: Option<&[u8]>,
     ) -> io::Result<()> {
-        let mut buf = std::mem::take(&mut self.block_group_buf);
-        buf.clear();
-        let res = Self::build_block_group(
+        let mut buf = io::Cursor::new([0u8; GROUP_BYTES]);
+        let outside = additional.map(<[u8]>::len);
+        let head = Self::build_block_group(
             &mut buf,
             track_num,
             relative_ts,
             data.len(),
             extras,
-            additional.map(<[u8]>::len),
-        )
-        .and_then(|head| {
-            let mut out = self.out();
-            out.write_all(&buf[..head])?;
-            out.write_all(data)?;
-            out.write_all(&buf[head..])?;
-            match additional {
-                Some(a) => out.write_all(a),
-                None => Ok(()),
-            }
-        });
-        // Hand the scratch buffer back so the next frame reuses it, on error too.
-        self.block_group_buf = buf;
-        res
+            outside,
+        )?;
+        let end = buf.position() as usize;
+        let mut out = self.out();
+        out.write_all(&buf.get_ref()[..head])?;
+        out.write_all(data)?;
+        out.write_all(&buf.get_ref()[head..end])?;
+        match additional {
+            Some(a) => out.write_all(a),
+            None => Ok(()),
+        }
     }
 
     // Assemble a BlockGroup into `buf` minus its two payloads: the frame (`data_len`
     // bytes) goes at the returned split, the MVC dependent AU (`additional_len`, as
     // BlockAdditions > BlockMore { BlockAddID=2, BlockAdditional }) after the buffer.
     pub(super) fn build_block_group(
-        buf: &mut Vec<u8>,
+        buf: &mut io::Cursor<[u8; GROUP_BYTES]>,
         track_num: usize,
         relative_ts: i16,
         data_len: usize,
         extras: BlockExtras,
         additional_len: Option<usize>,
     ) -> io::Result<usize> {
-        let bg_pos = ebml::start_master_buf(buf, ebml::BLOCK_GROUP)?;
+        let end = |buf: &mut io::Cursor<[u8; GROUP_BYTES]>, at: u64, outside| {
+            let written = buf.position() as usize;
+            ebml::end_master_buf_with(&mut buf.get_mut()[..written], at as usize, outside)
+        };
+        let bg_pos = ebml::start_master(buf, ebml::BLOCK_GROUP)?;
         // No keyframe flag: here it is reserved, and a ReferenceBlock says it.
         block_head(buf, ebml::BLOCK, track_num, relative_ts, 0, data_len)?;
-        let head = buf.len();
+        let head = buf.position() as usize;
         if extras.discard_padding_ns != 0 {
             ebml::write_int(buf, ebml::DISCARD_PADDING, extras.discard_padding_ns)?;
         }
@@ -746,18 +746,21 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
         let outside = additional_len.unwrap_or(0) as u64;
         if let Some(len) = additional_len {
-            let adds_pos = ebml::start_master_buf(buf, ebml::BLOCK_ADDITIONS)?;
-            let more_pos = ebml::start_master_buf(buf, ebml::BLOCK_MORE)?;
+            let adds_pos = ebml::start_master(buf, ebml::BLOCK_ADDITIONS)?;
+            let more_pos = ebml::start_master(buf, ebml::BLOCK_MORE)?;
             ebml::write_uint(buf, ebml::BLOCK_ADD_ID, BLOCK_ADD_ID_VALUE_MVC)?;
             ebml::write_id(buf, ebml::BLOCK_ADDITIONAL)?;
             ebml::write_size(buf, len as u64)?;
-            ebml::end_master_buf_with(buf, more_pos, outside)?;
-            ebml::end_master_buf_with(buf, adds_pos, outside)?;
+            end(buf, more_pos, outside)?;
+            end(buf, adds_pos, outside)?;
         }
-        ebml::end_master_buf_with(buf, bg_pos, data_len as u64 + outside)?;
+        end(buf, bg_pos, data_len as u64 + outside)?;
         Ok(head)
     }
 }
+
+// The most a BlockGroup takes beside its payloads is 86 bytes: every size and value in 8.
+pub(super) const GROUP_BYTES: usize = 96;
 
 // The BlockGroup elements beside the Block: ReferenceBlock, BlockDuration, DiscardPadding.
 #[derive(Clone, Copy)]
