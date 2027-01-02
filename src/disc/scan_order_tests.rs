@@ -1070,6 +1070,37 @@ fn stop_between_prefetch_ranges_and_title_parses() {
     assert_eq!(at + 1, cdbs.len(), "no READ after the Stop: {cdbs:02x?}");
 }
 
+/// A Stop while the title files come from the prefetched sectors ends the reading. The drive,
+/// which refuses every command after a Stop, sees none of these reads.
+#[test]
+fn a_stop_ends_a_title_scan_that_reads_nothing_from_the_drive() {
+    let parsed = |stop: bool| {
+        let mut mem = bd_disc(None);
+        mem.put_bytes(PART_START + 700, &[0u8; 2048]);
+        let mut rig = Rig::new(mem, |_| {});
+        let (capacity, mut buffered, udf) = Disc::read_udf(&mut rig.drive).expect("udf");
+        let mut reads = ScanReads::buffered(&mut buffered);
+        let ranges = udf
+            .metadata_sector_ranges_for(&mut reads, &|p| scan_prefetch_bytes(true, p))
+            .expect("ranges");
+        buffered.prefetch_ranges(&ranges).expect("prefetch");
+        if stop {
+            buffered.inner_mut().halt();
+        }
+        let opts = ScanOptions::default();
+        let (got, events) = crate::testlog::capture(|| {
+            Disc::live_finish(buffered, capacity, udf, None, &opts).map(|d| d.titles.len())
+        });
+        // The damaged playlist is named when it is parsed.
+        (got, events.iter().any(|e| e.field("playlist").is_some()))
+    };
+    let (got, seen) = parsed(false);
+    assert!(got.is_ok() && seen, "{got:?}");
+    let (got, seen) = parsed(true);
+    assert!(matches!(got, Err(Error::Halted)), "{got:?}");
+    assert!(!seen, "a playlist was read after the Stop");
+}
+
 /// LS6: a Stop after the scan's last CDB, before it returns, still ends it `Halted`
 /// with no `Disc`.
 #[test]

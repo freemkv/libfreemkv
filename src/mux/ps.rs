@@ -500,7 +500,7 @@ pub fn hddvd_extended_pid(stream_id_extension: u8) -> u16 {
 
 impl PsPacket {
     /// Map this packet to the canonical DVD PID assigned by
-    /// `Disc::scan_dvd_titles` (`src/disc/dvd.rs`), so demux output can be
+    /// the title scan (`crates/titles/src/dvd.rs`), so demux output can be
     /// looked up in the title's `pid_to_track` map.
     ///
     /// Routes by the REAL on-wire `(stream_id, sub_stream_id)` via the

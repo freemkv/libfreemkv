@@ -89,7 +89,13 @@ fn resolve_feature_hint_returns_winner_hint_over_menu_walk() {
         playlist_id: Some(42),
         filename: Some("00042.mpls".to_string()),
     };
-    let got = resolve_feature_hint(&mut disc, &udf, Some(winner.clone()), &[]);
+    let got = resolve_feature_hint(
+        &mut disc,
+        &udf,
+        Some(winner.clone()),
+        &[],
+        &Playlists::default(),
+    );
     assert_eq!(
         got,
         Some(winner),

@@ -3,6 +3,19 @@ use super::*;
 use crate::test_util::parts;
 use crate::test_util::parts::audio_stream;
 
+// Both with no playlist kept from a scan.
+fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+    super::parse(reader, udf, &Playlists::default())
+}
+
+fn parse_with_budget(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+    budget: u64,
+) -> Option<ParseResult> {
+    super::parse_with_budget(reader, udf, &Playlists::default(), budget)
+}
+
 // A budget no test fixture can exhaust.
 fn unbounded() -> u64 {
     u64::MAX

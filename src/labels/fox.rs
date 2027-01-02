@@ -68,13 +68,13 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
 }
 
 /// The feature playlist hint for a `dcx.xml` doc: the selected feature's
-/// authoring id (see [`super::FeaturePlaylistHint::from_authoring_id`]).
+/// authoring id (see [`super::authored_hint`]).
 pub(crate) fn feature_hint(text: &str) -> Option<super::FeaturePlaylistHint> {
     element_hint(select_feature_playlist(text)?)
 }
 
 fn element_hint(feature: &str) -> Option<super::FeaturePlaylistHint> {
-    super::FeaturePlaylistHint::from_authoring_id(&xml::attr(feature, "id")?)
+    super::authored_hint(&xml::attr(feature, "id")?)
 }
 
 // Build stream labels from a `dcx.xml` doc (test/harness entry). Scoped to the

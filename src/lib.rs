@@ -125,7 +125,7 @@ pub(crate) mod unlock_bridge;
 pub mod whole_disc;
 
 #[cfg(feature = "rip")]
-pub(crate) use titles::{bdnav, clpi, dvdnav, ifo, mpls};
+pub(crate) use titles::{clpi, ifo, mpls};
 
 // ─── Drive lifecycle ────────────────────────────────────────────────────────
 // `Drive::open(path)` → `wait_ready()` → `init()` → `Disc::scan()`. `Drive` owns

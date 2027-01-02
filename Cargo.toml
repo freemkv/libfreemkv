@@ -38,7 +38,7 @@ codegen-units = 1
 #           none of the ripping dependency tree.
 # `rip`   — the full ripping tree (drive lifecycle, disc/UDF/MPLS/CLPI parsing,
 #           AACS/CSS decrypt, PES/mux pipeline, freemkv-unlock seam). All
-#           heavy deps (aacs, css, titles, udf, serde, zip, flate2, roxmltree, crossbeam, memchr,
+#           heavy deps (aacs, css, titles, udf, serde, zip, flate2, crossbeam, memchr,
 #           sha2, base64, socket2, rustix, freemkv-unlock, serde_json) live here.
 # `default = ["rip", "scsi"]` preserves today's full build byte-for-byte;
 # consumers wanting transport only use `default-features = false, features =
@@ -60,7 +60,6 @@ rip = [
     "dep:zip",
     "dep:flate2",
     "dep:base64",
-    "dep:roxmltree",
     "dep:crossbeam-channel",
     "dep:memchr",
     "dep:socket2",
@@ -103,12 +102,6 @@ socket2 = { version = "0.6", features = ["all"], optional = true }
 # Safe readiness poll (poll/WSAPoll) so a halt-aware `network://` receive never
 # arms SO_RCVTIMEO, which on Windows can drop data when it cancels a recv.
 rustix = { version = "1", default-features = false, features = ["std", "event"], optional = true }
-# Read-only XML DOM parser (pure Rust, forbid(unsafe_code), entity-expansion
-# bounded). Parses the HD-DVD Advanced-Content playlist `ADV_OBJ/VPLST000.XPL`
-# — untrusted disc bytes — into authoritative titles/clips/chapters. A real
-# parser, not a hand-rolled scanner: the XPL is genuine XML (comments, varied
-# attribute order, self-closing tags).
-roxmltree = { version = "0.21", optional = true }
 # Trace-level instrumentation for the read/transport path (SgIoTransport::execute
 # and friends). Part of the `scsi` feature — the transport layer traces here.
 # Debug/trace logging is the permitted string output. Consumers (autorip) wire a

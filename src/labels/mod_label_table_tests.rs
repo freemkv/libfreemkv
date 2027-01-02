@@ -3,6 +3,14 @@ use crate::disc::{AudioChannels, Codec, HdrFormat, Stream, SubtitleStream};
 use crate::test_util::parts::subtitle_stream;
 use crate::udf::fixture::*;
 
+// With no playlist kept from a scan.
+fn extract(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+) -> (Vec<StreamLabel>, Option<FeaturePlaylistHint>) {
+    super::extract(reader, udf, &Playlists::default())
+}
+
 fn vendor(t: StreamLabelType, n: u16) -> StreamLabel {
     StreamLabel {
         stream_id: None,
@@ -210,7 +218,11 @@ fn ordinal_binding_needs_a_stated_subtitle_language() {
         qualifier: LabelQualifier::Forced,
         ..vendor(StreamLabelType::Subtitle, 1)
     }];
-    apply_labels(&labels, std::slice::from_mut(&mut title));
+    apply_labels(
+        &labels,
+        std::slice::from_mut(&mut title),
+        &Playlists::default(),
+    );
     let Stream::Subtitle(s) = &title.streams[0] else {
         unreachable!()
     };

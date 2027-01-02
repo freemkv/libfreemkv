@@ -33,17 +33,14 @@ pub struct DvdInfo {
     /// title set or an unparseable PGC.
     pub complete: bool,
     /// VIDEO_TS.BUP's bytes when its title table replaced the IFO's.
-    #[doc(hidden)]
-    pub bup_vmg: Option<Vec<u8>>,
+    pub(crate) bup_vmg: Option<Vec<u8>>,
 }
 
 /// TT_SRPT title playback type bit 6, libdvdread ifo_types.h `playback_type_t`
 /// `multi_or_random_pgc_title` ("0: one sequential pgc title"), read MSB first.
-#[doc(hidden)]
-pub const TT_MULTI_OR_RANDOM_PGC: u8 = 0x40;
+pub(crate) const TT_MULTI_OR_RANDOM_PGC: u8 = 0x40;
 /// Bit 3, `jlc_exists_in_button_cmd`: the title's highlight buttons jump, link or call.
-#[doc(hidden)]
-pub const TT_BUTTON_JUMPS: u8 = 0x08;
+pub(crate) const TT_BUTTON_JUMPS: u8 = 0x08;
 
 /// One title set (VTS_XX_0.IFO).
 #[derive(Debug)]
@@ -214,8 +211,7 @@ impl DvdTitle {
         !self.truncated && !self.cells.is_empty() && !self.has_inverted_cell()
     }
 
-    #[doc(hidden)]
-    pub fn has_inverted_cell(&self) -> bool {
+    pub(crate) fn has_inverted_cell(&self) -> bool {
         self.cells.iter().any(|c| c.last_sector < c.first_sector)
     }
 }
@@ -264,8 +260,7 @@ pub struct DvdAudioAttr {
 /// The on-wire VobSub sub-stream id (0x20..=0x3F) of one PGC_SPST_CTL entry, or `None` when
 /// the stream is absent from the PGC. 16:9 takes the wide id (the rip keeps the anamorphic
 /// frame); 4:3 takes the 4:3 id. Letterbox/pan-scan variants are display-side downscales.
-#[doc(hidden)]
-pub fn subpicture_stream_id(ctl: u32, aspect: DvdAspect) -> Option<u8> {
+pub(crate) fn subpicture_stream_id(ctl: u32, aspect: DvdAspect) -> Option<u8> {
     // libdvdnav vm_get_subp_stream: "if((vm->state).pgc->subp_control[subpN] & (1u<<31))";
     // mpucoder PGC_SPST_CTL byte 0: "1 = stream available".
     if ctl & 0x8000_0000 == 0 {
@@ -283,8 +278,7 @@ pub fn subpicture_stream_id(ctl: u32, aspect: DvdAspect) -> Option<u8> {
 /// of one PGC. 4:3 uses the 4:3 field; 16:9 uses the `wide` field (0 is a valid id), falling
 /// back to letterbox/pan-scan/4:3 only for distinct entries that collide on wide 0, without
 /// breaking duplicate-`ctl` dedup or stealing a later stream's declared `wide` id.
-#[doc(hidden)]
-pub fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Option<u8>> {
+pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Option<u8>> {
     if aspect == DvdAspect::R4x3 {
         return ctls
             .iter()
@@ -532,8 +526,7 @@ pub fn parse_vmg(reader: &mut dyn SectorRead, udf: &UdfFs) -> Result<DvdInfo> {
 // Parses VIDEO_TS.IFO + all VTS_XX_0.IFO into a DvdInfo. `vmg_bytes`, if
 // `Some`, reuses already-read VIDEO_TS.IFO bytes instead of re-reading the
 // file; the parse is byte-for-byte identical either way.
-#[doc(hidden)]
-pub fn parse_vmg_with(
+pub(crate) fn parse_vmg_with(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
     vmg_bytes: Option<&[u8]>,

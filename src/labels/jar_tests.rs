@@ -1192,7 +1192,8 @@ fn a_detected_jar_without_labels_is_reported_as_detected() {
     let len = MINIMAL_CLASS.len() as u32;
     let jar = build_stored_zip("com/dbp/B.class", MINIMAL_CLASS, len);
     let (mut disc, udf) = disc_with_jar(jar);
-    let ((labels, _), events) = crate::testlog::capture(|| super::super::extract(&mut disc, &udf));
+    let ((labels, _), events) =
+        crate::testlog::capture(|| super::super::extract(&mut disc, &udf, &Default::default()));
     assert!(labels.is_empty());
     let logged = |text: &str| events.iter().any(|e| e.message().contains(text));
     assert!(logged("produced no labels"), "{events:?}");

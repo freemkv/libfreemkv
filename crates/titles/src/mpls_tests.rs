@@ -1912,3 +1912,62 @@ fn a_play_item_that_ends_before_it_starts_is_reported() {
         .count();
     assert_eq!(warns, 1, "{events:?}");
 }
+
+fn audio_entry(pid: u16) -> StreamEntry {
+    StreamEntry {
+        stream_type: 2,
+        pid,
+        coding_type: 0x81,
+        ..Default::default()
+    }
+}
+
+// A playlist over clip 00001, then 00002, whose `streams` all come from the play item `item`.
+fn two_clip_playlist(streams: Vec<StreamEntry>, item: usize) -> Playlist {
+    let play_item = |clip: &str| PlayItem {
+        clip_id: clip.to_string(),
+        in_time: 0,
+        out_time: 0,
+        connection_condition: 1,
+    };
+    Playlist {
+        version: "0200".to_string(),
+        play_items: vec![play_item("00001"), play_item("00002")],
+        primary_play_item: 0,
+        primary_len: if item == 0 { streams.len() } else { 0 },
+        stream_items: vec![item; streams.len()],
+        streams,
+        marks: Vec::new(),
+        playback_type: Some(1),
+        truncated: false,
+    }
+}
+
+/// The record of which clip carries each PID is bounded over the scan, like the kept streams:
+/// past the cap a title has none, and a title adding no PID is still recorded.
+#[test]
+fn the_recorded_stream_clips_are_capped_per_scan() {
+    // Clip 00002 supplies every one of `n` PIDs; the primary clip is 00001.
+    let adding = |n: u16| two_clip_playlist((1..=n).map(audio_entry).collect(), 1);
+    let mut kept = Playlists::default();
+    kept.keep_title("00001.mpls", &adding(40_000));
+    kept.keep_title("00002.mpls", &adding(40_000));
+    kept.keep_title("00003.mpls", &adding(0));
+    let first = kept.title_clips("00001.mpls").expect("within the cap");
+    assert_eq!((first.clip(40_000), first.clip(40_001)), ("00002", "00001"));
+    assert!(kept.title_clips("00002.mpls").is_none(), "past the cap");
+    let none_added = kept.title_clips("00003.mpls").expect("costs nothing");
+    assert_eq!(none_added.clip(7), "00001");
+}
+
+#[test]
+fn the_kept_playlists_stop_at_their_entry_cap() {
+    for (entries, kept) in [(MAX_KEPT_ENTRIES, false), (MAX_KEPT_ENTRIES - 1, true)] {
+        let mut playlists = Playlists {
+            entries,
+            ..Default::default()
+        };
+        playlists.keep("00800.mpls", two_clip_playlist(vec![audio_entry(1)], 0));
+        assert_eq!(playlists.streams("00800.mpls").is_some(), kept, "{entries}");
+    }
+}

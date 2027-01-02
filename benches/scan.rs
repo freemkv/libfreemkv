@@ -73,7 +73,7 @@ const SHAPES: [Shape; 2] = [
     },
 ];
 
-// One STN stream entry plus attributes (see src/disc/bluray_tests.rs).
+// One STN stream entry plus attributes (see crates/titles/src/bluray_tests.rs).
 fn stream_entry(pid: u16, attrs: &[u8]) -> Vec<u8> {
     let mut out = vec![3u8, 0x01];
     out.extend_from_slice(&pid.to_be_bytes());
