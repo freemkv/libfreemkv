@@ -82,6 +82,7 @@ const MAX_AC3_BUF: usize = 1024 * 1024;
 // that allows 256 bytes each.
 pub(super) const MAX_UNITS_PER_CALL: usize = 65_536;
 
+/// Cuts an AC-3 or E-AC-3 track into access units.
 pub struct Ac3Parser {
     /// Leftover bytes from previous PES (incomplete frame at end), each still
     /// attributable to the packet that carried it — so an access unit that
@@ -138,6 +139,7 @@ impl Default for Ac3Parser {
 }
 
 impl Ac3Parser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             acc: PesBuf::with_capacity(4096),
@@ -864,12 +866,12 @@ fn frame_duration_ns(data: &[u8], bsid: u8) -> u64 {
     (samples * 1_000_000_000 + rate / 2) / rate
 }
 
-// Base channel count per AC-3 `acmod` (A/52 Table 5.8), BEFORE the LFE; add 1 when `lfeon` is
-// set.
+/// Base channel count per AC-3 `acmod` (A/52 Table 5.8), BEFORE the LFE; add 1 when `lfeon` is
+/// set.
 pub const ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
 
-// Decode the channel count of an (E-)AC-3 frame from its bitstream `acmod` + `lfeon` (A/52
-// §5.3.2 BSI) — the AUTHORITATIVE count over the unreliable DVD IFO nibble.
+/// Decode the channel count of an (E-)AC-3 frame from its bitstream `acmod` + `lfeon` (A/52
+/// §5.3.2 BSI) — the AUTHORITATIVE count over the unreliable DVD IFO nibble.
 pub fn acmod_channels(data: &[u8]) -> Option<u8> {
     // Need at least bytes 0..=6 to read acmod (byte 6) and its trailing
     // optional fields + lfeon (which never spills past byte 7 for any acmod).
@@ -930,8 +932,8 @@ pub(crate) fn eac3_frame_size(data: &[u8]) -> usize {
     (frmsiz + 1) * 2
 }
 
-// Calculate AC-3 frame size in bytes from fscod and frmsizecod (0 if
-// unmappable).
+/// Calculate AC-3 frame size in bytes from fscod and frmsizecod (0 if
+/// unmappable).
 pub fn ac3_frame_size(data: &[u8]) -> usize {
     if data.len() < 5 {
         return 0;

@@ -237,6 +237,7 @@ pub struct TsMuxer<W: Write> {
 }
 
 impl<W: Write> TsMuxer<W> {
+    /// A muxer that writes one track for each of `pids` to `writer`.
     pub fn new(writer: W, pids: &[u16]) -> Self {
         Self {
             writer,

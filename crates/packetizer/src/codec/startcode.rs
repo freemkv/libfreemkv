@@ -29,8 +29,8 @@ pub(crate) fn find_code(data: &[u8], from: usize, want: u8) -> Option<usize> {
     None
 }
 
-// MSB-first bit reader. Does NOT remove `00 00 03` escapes: callers de-escape first (HEVC SPS),
-// read only leading fields no escape reaches, or read a format without escapes (DTS).
+/// MSB-first bit reader. Does NOT remove `00 00 03` escapes: callers de-escape first (HEVC SPS),
+/// read only leading fields no escape reaches, or read a format without escapes (DTS).
 pub struct BitReader<'a> {
     data: &'a [u8],
     bit: usize,
@@ -107,6 +107,7 @@ pub(crate) struct RbspBytes<'a> {
 }
 
 impl<'a> RbspBytes<'a> {
+    /// Read the payload of a NAL unit, `ebsp`, without its escape bytes.
     pub fn new(ebsp: &'a [u8]) -> Self {
         Self {
             src: ebsp.iter(),
@@ -143,6 +144,7 @@ pub(crate) struct NalIterator<'a> {
 }
 
 impl<'a> NalIterator<'a> {
+    /// Walk the units of `data` that start codes set apart.
     pub fn new(data: &'a [u8]) -> Self {
         // Skip to first start code
         let pos = find_start_code(data, 0).unwrap_or(data.len());

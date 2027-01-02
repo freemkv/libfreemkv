@@ -6,7 +6,7 @@ use super::startcode::BitReader;
 
 /// AC-3 / E-AC-3 sample rates indexed by `fscod` (byte-4 bits 7-6).
 const FSCOD_RATES: [u32; 3] = [48_000, 44_100, 32_000];
-// Lowest `bsid` that is Annex-E (E-AC-3); 8 is AC-3, 9/10 are Annex D.
+/// Lowest `bsid` that is Annex-E (E-AC-3); 8 is AC-3, 9/10 are Annex D.
 pub const EAC3_MIN_BSID: u8 = 11;
 /// Width of the `dec3` `data_rate` field in bits (ETSI TS 102 366 Annex F.6.1).
 pub const DEC3_DATA_RATE_BITS: u32 = 13;
@@ -16,20 +16,28 @@ pub const DEC3_MAX_DATA_RATE_KBPS: u16 = (1 << DEC3_DATA_RATE_BITS) - 1;
 /// Decoded (E-)AC-3 stream parameters needed for the `dac3`/`dec3` config box
 /// and the audio sample entry.
 pub struct DolbyConfig {
+    /// Sample rate code.
     pub fscod: u8,
+    /// Bit stream identification: up to 10 is AC-3, above it E-AC-3.
     pub bsid: u8,
+    /// Kind of service (main, commentary, ...).
     pub bsmod: u8,
+    /// Channel mode of the first substream, without the LFE channel.
     pub acmod: u8,
+    /// The first substream has an LFE channel.
     pub lfeon: bool,
     /// AC-3 only: `bit_rate_code` (= `frmsizecod >> 1`). Unused for E-AC-3.
     pub bit_rate_code: u8,
     /// Nominal data rate in kbps for `dec3`: E-AC-3, or an AC-3 core with dependent substreams.
     /// 0 for plain AC-3.
     pub data_rate_kbps: u16,
+    /// Sample rate in Hz.
     pub sample_rate: u32,
+    /// Channels of the whole access unit, LFE included.
     pub channels: u16,
     /// E-AC-3 dependent substreams in the access unit, and their `chan_loc` bits.
     pub num_dep_sub: u8,
+    /// Channels that the dependent substreams add, as `dec3` states them.
     pub chan_loc: u16,
 }
 
@@ -40,7 +48,7 @@ impl DolbyConfig {
 }
 
 /// Parse the first (E-)AC-3 frame starting at the 0x0B77 syncword. Returns
-/// `None` if the frame is too short or the syncword is absent.
+/// `None` if the frame is too short, has no syncword or states a reserved sample rate.
 pub fn parse_dolby(frame: &[u8]) -> Option<DolbyConfig> {
     let f = &frame[find_ac3_sync(frame)?..];
     if f.len() < 6 {
@@ -114,7 +122,7 @@ fn parse_eac3(f: &[u8]) -> Option<DolbyConfig> {
     })
 }
 
-// (sample rate, audio blocks) of an E-AC-3 syncframe of at least 5 bytes.
+/// (sample rate, audio blocks) of an E-AC-3 syncframe of at least 5 bytes.
 pub fn eac3_rate_blocks(f: &[u8]) -> Option<(u32, u32)> {
     let fscod = (f[4] >> 6) & 0x03;
     // `fscod2` shares these bits with `numblkscod` when fscod == 3.
@@ -272,7 +280,7 @@ pub fn dolby_channels(au: &[u8]) -> Option<u8> {
     parse_frame_set(au).and_then(|c| u8::try_from(c.channels).ok())
 }
 
-// Describe a whole access unit: the first syncframe plus the dependent substreams after it.
+/// Describe a whole access unit: the first syncframe plus the dependent substreams after it.
 pub fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
     let mut c = parse_dolby(frame)?;
     let first = &frame[find_ac3_sync(frame)?..];

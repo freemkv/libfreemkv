@@ -203,6 +203,7 @@ fn samples_to_ns(samples: u64, rate: u32) -> i64 {
     i64::try_from(u128::from(samples) * 1_000_000_000 / u128::from(rate)).unwrap_or(i64::MAX)
 }
 
+/// Turns Blu-ray and DVD LPCM packets into plain little-endian samples.
 pub struct LpcmParser {
     /// `true` for BD-TS (4-byte header), `false` for DVD-PS (3-byte header).
     bd: bool,

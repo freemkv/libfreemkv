@@ -54,6 +54,7 @@ const MAX_HELD_UNITS: usize = 256;
 /// One tick of the 90 kHz clock, rounded up: the least step between two units.
 const TICK_NS: i64 = 11_112;
 
+/// Cuts a TrueHD track into access units and takes out the AC-3 frames between them.
 pub struct TrueHdParser {
     /// Bytes assembled across PES packets, each attributable to the packet
     /// that carried it, so an access unit takes the timestamp AND the source
@@ -119,6 +120,7 @@ impl Default for TrueHdParser {
 }
 
 impl TrueHdParser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             acc: super::pesbuf::PesBuf::with_capacity(32768),

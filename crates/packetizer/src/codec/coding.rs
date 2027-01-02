@@ -68,9 +68,11 @@ pub struct Hdr10Metadata {
     /// Stored here in that SAME SEI order; the muxer maps to Matroska's R/G/B
     /// element layout. Units of 0.00002 (chromaticity).
     pub display_primaries_x: [u16; 3],
+    /// The y coordinates, in the same order and units.
     pub display_primaries_y: [u16; 3],
     /// `white_point_x` / `white_point_y` in units of 0.00002 (chromaticity).
     pub white_point_x: u16,
+    /// See `white_point_x`.
     pub white_point_y: u16,
     /// `max_display_mastering_luminance` in units of 0.0001 cd/m².
     pub max_display_mastering_luminance: u32,

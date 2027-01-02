@@ -209,11 +209,12 @@ fn mpa_stream_key(d: &[u8]) -> u32 {
     u32::from(d[1] & 0x1E) << 8 | u32::from(d[2] & 0x0C)
 }
 
-// Size of a valid frame at the slice head, with no parser state touched.
+/// Size of a valid frame at the slice head, with no parser state touched.
 pub fn mpa_frame_len(d: &[u8]) -> Option<usize> {
     frame_header(d, &mut None, false).map(|h| h.bytes)
 }
 
+/// Cuts an MPEG audio track (Layers I to III) into frames.
 pub struct MpegAudioParser {
     pub(super) frames: AudioFrames,
     // Free-format frame size (without padding), learned from the first sync spacing.
@@ -225,6 +226,7 @@ impl Default for MpegAudioParser {
     }
 }
 impl MpegAudioParser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             frames: AudioFrames::new(

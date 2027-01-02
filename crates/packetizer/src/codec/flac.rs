@@ -45,6 +45,7 @@ fn flac_frame_duration_ns(frame: &[u8]) -> Option<i64> {
     Some((blocksize as i64 * 1_000_000_000 + rate as i64 / 2) / rate as i64)
 }
 
+/// Passes on FLAC frames, one for each packet, and drops those with a wrong checksum.
 pub struct FlacParser {
     tally: DropTally,
     /// Where the last frame, kept or dropped, ends (ns): the time of a PES with no PTS.
@@ -60,6 +61,7 @@ impl Default for FlacParser {
 }
 
 impl FlacParser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             tally: DropTally::new("flac"),

@@ -130,6 +130,7 @@ pub fn adts_frame(template: [u8; ADTS_HEADER_BYTES], raw: &[u8], blocks: u8) -> 
     Some([&h[..], raw].concat())
 }
 
+/// Cuts an AAC track with ADTS headers into frames.
 pub struct AdtsParser {
     pub(super) frames: AudioFrames,
     config: Option<Vec<u8>>,
@@ -146,6 +147,7 @@ impl Default for AdtsParser {
 }
 
 impl AdtsParser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             frames: AudioFrames::new(

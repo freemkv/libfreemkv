@@ -129,6 +129,7 @@ pub fn au_is_reference(au: &[u8], seq_header: &mut Option<Vec<u8>>) -> Option<bo
     }
 }
 
+/// Turns a VC-1 track into whole pictures.
 pub struct Vc1Parser {
     // A redefined header must be emitted IN-BAND at each occurrence, and at every keyframe
     // when it differs from codecPrivate (SMPTE 421M requirement).
@@ -152,6 +153,7 @@ impl Default for Vc1Parser {
 }
 
 impl Vc1Parser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             seq: ParamSet::default(),
@@ -406,8 +408,8 @@ pub(crate) fn parse_vc1_resolution(sh: &[u8]) -> Option<(u32, u32)> {
     (w <= 8192 && h <= 8192).then_some((w, h))
 }
 
-// WMV3 is VC-1 Simple/Main profile: no start codes and no sequence header (SMPTE 421M), so only
-// a container that carries the BITMAPINFOHEADER can hold it. A private with a header is not it.
+/// WMV3 is VC-1 Simple/Main profile: no start codes and no sequence header (SMPTE 421M), so only
+/// a container that carries the BITMAPINFOHEADER can hold it. A private with a header is not it.
 pub fn vfw_is_wmv3(codec_private: Option<&[u8]>) -> bool {
     codec_private.is_some_and(|cp| {
         cp.get(16..20)

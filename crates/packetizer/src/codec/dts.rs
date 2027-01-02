@@ -92,6 +92,7 @@ impl Default for DtsParser {
 }
 
 impl DtsParser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             acc: super::pesbuf::PesBuf::with_capacity(32768),
@@ -1354,9 +1355,9 @@ pub(crate) const DTS_AMODE_CHANNELS: [u8; DTS_AMODE_COUNT as usize] =
 // Core EXT_AUDIO_ID of the XCh extension: one discrete rear-centre channel (DTS-ES 6.1).
 pub(crate) const DTS_EXT_AUDIO_XCH: u32 = 0;
 
-// Channel count of one access unit, for Matroska Channels: the first EXSS asset's
-// `nuTotalNumChs` when present (DTS-HD 7.1 carries a 5.1 core), else the core header.
-// `None` when neither can be read. See also `lacks_channel_total`.
+/// Channel count of one access unit, for Matroska Channels: the first EXSS asset's
+/// `nuTotalNumChs` when present (DTS-HD 7.1 carries a 5.1 core), else the core header.
+/// `None` when neither can be read. See also `lacks_channel_total`.
 pub fn au_channels(au: &[u8]) -> Option<u8> {
     if au.starts_with(&DTS_HD_EXT_SYNC) {
         return exss_total_channels(au);

@@ -14,7 +14,8 @@ fn lpcm_bd_header(a: &titles::AudioStream, cp: Option<&[u8]>) -> Option<[u8; 2]>
 }
 
 /// Why [`M2tsStream`] leaves stream `i` of `title` out, if it does: an AAC or LPCM track that it
-/// cannot re-frame, or VC-1 with no start codes.
+/// cannot re-frame, or VC-1 with no start codes. The sink itself also leaves out MPEG-2
+/// extension tracks and tracks for which no PID is free, see [`M2tsStream::create`].
 pub fn fit_refusal(title: &DiscTitle, i: usize) -> Option<packetizer::SkipReason> {
     let cp = title.codec_privates.get(i).and_then(|c| c.as_deref());
     match title.streams.get(i)? {

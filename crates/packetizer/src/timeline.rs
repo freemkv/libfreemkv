@@ -8,8 +8,8 @@
 
 use crate::Error;
 
-// A backward PTS step larger than this is a clip-boundary discontinuity (source PES PTS reset),
-// NOT B-frame reorder (HEVC/H.264 tops out ~16 frames, <1s @24fps).
+/// A backward PTS step larger than this is a clip-boundary discontinuity (source PES PTS reset),
+/// NOT B-frame reorder (HEVC/H.264 tops out ~16 frames, <1s @24fps).
 pub const DISCONTINUITY_BACKSTEP_NS: i64 = 3_000_000_000;
 /// Sub-frame gap inserted after a rebased discontinuity so the first frame of
 /// the new clip lands strictly after the previous timeline high (1 ms).
@@ -18,8 +18,11 @@ pub(crate) const DISCONTINUITY_GAP_NS: i64 = 1_000_000;
 // A video step that comes back to where it began within JUMP_PICTURES pictures was damage. Over
 // FORWARD_JUMP_NS ahead (after JUMP_MIN_RUN steady pictures) a return within JUMP_RETURN_NS
 // proves it; a shorter step, or one back for more than one picture, needs a witness.
+/// A step of the video further ahead than this may be a damaged time.
 pub const FORWARD_JUMP_NS: i64 = 10_000_000_000;
+/// A picture this close to where a step began has returned from it.
 pub const JUMP_RETURN_NS: i64 = 1_000_000_000;
+/// Pictures within which a step must return to count as damage.
 pub const JUMP_PICTURES: u32 = 32;
 const JUMP_MIN_RUN: u32 = 8;
 // The longest a picture lasts in moving video: how far a damaged run can carry the clock.
@@ -83,8 +86,8 @@ pub(crate) struct SeamClip {
     /// Added to a raw PTS inside this clip to place it on the output timeline.
     /// Equals (sum of every earlier clip's playable duration) − `in_ns`.
     pub offset_ns: i64,
-    // Byte range this clip occupies in the title's feed, when known. A byte offset resolves an
-    // overlap that timestamps alone cannot.
+    /// Byte range this clip occupies in the title's feed, when known. A byte offset resolves an
+    /// overlap that timestamps alone cannot.
     pub feed_span: Option<(u64, u64)>,
 }
 
@@ -96,8 +99,8 @@ impl SeamClip {
     }
 }
 
-// The playlist's own answer to "where does each clip belong on the timeline": a
-// seamless-branching title's PlayItems can overlap or skip in the shared clock.
+/// The playlist's own answer to "where does each clip belong on the timeline": a
+/// seamless-branching title's PlayItems can overlap or skip in the shared clock.
 pub struct SeamPlan {
     // Whether the per-clip feed spans tile the feed contiguously from 0, so a byte offset can
     // be trusted to identify a clip. If not, provenance is disabled.
@@ -155,7 +158,9 @@ struct TrackPos {
 /// A video picture as the seam plan sees it: enough to keep its trims decodable.
 #[derive(Debug, Clone, Copy)]
 pub struct SeamPic {
+    /// A decoder can start at this picture.
     pub keyframe: bool,
+    /// The picture's type and what depends on it, when the stream says.
     pub coding: Option<crate::codec::PictureInfo>,
 }
 
@@ -217,8 +222,8 @@ impl TrimRefs {
 }
 
 impl SeamPlan {
-    // Build a plan, or `None` when there's nothing to place (no clips, or unusable marks). A
-    // single clip still gets a plan, to trim to `[in, out]`.
+    /// Build a plan, or `None` when there's nothing to place (no clips, or unusable marks). A
+    /// single clip still gets a plan, to trim to `[in, out]`.
     pub fn from_clips(clips: &[titles::Clip]) -> Option<Self> {
         if clips.is_empty() {
             return None;
@@ -783,8 +788,8 @@ fn unwrap_near(mapped: i64, high: i64, near: i64) -> i64 {
     .unwrap_or(mapped)
 }
 
-// Global timeline corrector: holds a SeamPlan when usable, else falls back to PTS-jump
-// inference. The main video drives epoch decisions; without video the first sound track does.
+/// Global timeline corrector: holds a SeamPlan when usable, else falls back to PTS-jump
+/// inference. The main video drives epoch decisions; without video the first sound track does.
 #[derive(Default)]
 pub struct TimelineContinuity {
     /// Offset (ns) added to raw PTS for the CURRENT epoch.
@@ -830,7 +835,7 @@ pub struct TimelineContinuity {
     warned_gap: bool,
     // The deepest reorder dip below the frontier in this epoch.
     dip_ns: i64,
-    // Set by a sink whose clock cannot move back: a forward jump is never taken back.
+    /// Set by a sink whose clock cannot move back: a forward jump is never taken back.
     pub forward_only: bool,
     // Without video: the sound track that drives the epochs, the first one heard.
     sound: Option<usize>,
@@ -841,6 +846,7 @@ pub struct TimelineContinuity {
 const MAX_EPOCHS: usize = 64;
 
 impl TimelineContinuity {
+    /// A timeline without clip marks: joins are found from jumps in the timestamps.
     pub fn new() -> Self {
         Self::default()
     }
@@ -857,8 +863,8 @@ impl TimelineContinuity {
         self.sound == Some(track)
     }
 
-    // Corrector driven by a title's PlayItem marks where they exist, else `Self::new`'s
-    // inference.
+    /// Corrector driven by a title's PlayItem marks where they exist, else `Self::new`'s
+    /// inference.
     pub fn with_clips(clips: &[titles::Clip]) -> Self {
         // Only marks on the PES clock plan seams: marks on another clock (HD DVD XPL times)
         // would drop content the PTS wasn't measured against, so those keep inference.
@@ -871,8 +877,8 @@ impl TimelineContinuity {
         }
     }
 
-    // Total frames dropped for falling outside the playlist's clip marks. Zero without a seam
-    // plan.
+    /// Total frames dropped for falling outside the playlist's clip marks. Zero without a seam
+    /// plan.
     pub fn dropped_total(&self) -> u64 {
         self.seams.as_ref().map_or(0, |p| p.dropped_total())
     }
@@ -965,8 +971,8 @@ impl TimelineContinuity {
         }
     }
 
-    // Map a raw PES PTS onto the output timeline, or `None` to drop the frame (only ever
-    // happens under a SeamPlan). Sinks call `map_picture`.
+    /// Map a raw PES PTS onto the output timeline, or `None` to drop the frame (only ever
+    /// happens under a SeamPlan). Sinks call `map_picture`.
     #[cfg(any(test, feature = "test-util"))]
     pub fn map(
         &mut self,
@@ -1006,8 +1012,8 @@ impl TimelineContinuity {
         )
     }
 
-    // `map`, and for a video picture (`pic`) a seam plan also drops it when it predicts
-    // from a picture the marks dropped.
+    /// `map`, and for a video picture (`pic`) a seam plan also drops it when it predicts
+    /// from a picture the marks dropped.
     #[inline]
     pub fn map_picture(
         &mut self,
@@ -1318,7 +1324,7 @@ impl TimelineContinuity {
         self.dip_ns = 0;
     }
 
-    // The output timestamp above which emitted video proved damaged, once.
+    /// The output timestamp above which emitted video proved damaged, once.
     pub fn take_damaged_above(&mut self) -> Option<i64> {
         self.damaged_above.take()
     }
@@ -1340,8 +1346,8 @@ impl TimelineContinuity {
             .map(|(m, _)| m)
     }
 
-    // Map a raw PES PTS (ns) onto the continuous timeline. `drives_epoch` is true only for the
-    // primary video track.
+    /// Map a raw PES PTS (ns) onto the continuous timeline. `drives_epoch` is true only for the
+    /// primary video track.
     #[inline]
     pub fn adjust(&mut self, raw_pts_ns: i64, drives_epoch: bool, track: usize) -> i64 {
         // Passive track: ride the current epoch's offset. Never advance the
