@@ -264,10 +264,16 @@ impl TrueHdParser {
 
     // Set the clock from the PES that began at an empty buffer, now that its front is known to be
     // a TrueHD unit (`by_unit`) or an AC-3 frame.
+    #[inline]
     fn set_clock(&mut self, by_unit: bool) {
-        let Some((new, gap)) = self.anchor.take() else {
-            return;
-        };
+        if let Some((new, gap)) = self.anchor.take() {
+            self.take_anchor(new, gap, by_unit);
+        }
+    }
+
+    // Out of line: `set_clock` runs for every unit, this once for each PES.
+    #[inline(never)]
+    fn take_anchor(&mut self, new: i64, gap: bool, by_unit: bool) {
         // The time of an interleaved AC-3 frame is its own: only a stand-in until units run.
         if !by_unit && self.clock_by_unit == Some(true) && self.num_substreams.is_some() {
             return;
@@ -317,13 +323,14 @@ impl TrueHdParser {
         }
     }
 
-    // Hold a unit that no valid major sync precedes; at the bound the held ones go out.
-    fn hold(&mut self, unit: AccessUnit, frames: &mut Vec<AccessUnit>) {
-        if self.held.len() >= MAX_HELD_UNITS || self.held_bytes + unit.data.len() > MAX_TRUEHD_BUF {
+    // Make room to hold a unit of `bytes` that no valid major sync precedes; at the bound the
+    // held ones go out.
+    #[cold]
+    fn make_room(&mut self, bytes: usize, frames: &mut Vec<AccessUnit>) {
+        if self.held.len() >= MAX_HELD_UNITS || self.held_bytes + bytes > MAX_TRUEHD_BUF {
             self.release_held(frames);
         }
-        self.held_bytes += unit.data.len();
-        self.held.push(unit);
+        self.held_bytes += bytes;
     }
 
     // No valid major sync came for the held units: nothing proves them bad, so they are kept.
@@ -613,21 +620,23 @@ impl TrueHdParser {
                     if pts < earliest {
                         let (units, most) = self.closed_up;
                         self.closed_up = (units + 1, most.max(earliest - pts));
+                        pts = earliest;
                     }
-                    self.sent_ns = pts.max(earliest);
-                    let unit = AccessUnit {
+                    self.sent_ns = pts;
+                    let out = if self.num_substreams.is_some() {
+                        self.tally.record_kept();
+                        &mut *frames
+                    } else {
+                        self.make_room(bytes, frames);
+                        &mut self.held
+                    };
+                    out.push(AccessUnit {
                         source: au_src,
-                        pts_ns: self.sent_ns,
+                        pts_ns: pts,
                         keyframe,
                         data: au,
                         ..AccessUnit::default()
-                    };
-                    if self.num_substreams.is_some() {
-                        self.tally.record_kept();
-                        frames.push(unit);
-                    } else {
-                        self.hold(unit, frames);
-                    }
+                    });
                 }
                 Err(DropReason::Resync) => self.record_resync_drop(pts, bytes),
                 Err(reason @ DropReason::TrackPoisoned) => {
@@ -638,7 +647,9 @@ impl TrueHdParser {
                 Err(reason) => self.tally.record_drop(pts, dur, bytes, reason.as_str()),
             }
             self.acc.drain(step);
-            self.zeros_between += std::mem::take(&mut self.zero_run);
+            if self.zero_run > 0 {
+                self.zeros_between += std::mem::take(&mut self.zero_run);
+            }
             self.next_pts_ns += self.au_duration_ns;
         }
 
@@ -824,10 +835,12 @@ impl CodecParser for TrueHdParser {
         }
 
         // The time of a packet that opens with an AC-3 frame is no unit's.
-        let headers = pes.data.as_chunks::<4>().0.iter();
-        let padding = 4 * headers.take_while(|h| **h == [0; 4]).count();
-        if self.clock_by_unit == Some(true) && pes.data[padding..].starts_with(&AC3_SYNC) {
-            (pes.pts, pes.dts) = (None, None);
+        if self.clock_by_unit == Some(true) && matches!(pes.data[0], 0 | 0x0B) {
+            let headers = pes.data.as_chunks::<4>().0.iter();
+            let padding = 4 * headers.take_while(|h| **h == [0; 4]).count();
+            if pes.data[padding..].starts_with(&AC3_SYNC) {
+                (pes.pts, pes.dts) = (None, None);
+            }
         }
         let evicted = self.acc.push(&pes);
         if evicted > 0 {
