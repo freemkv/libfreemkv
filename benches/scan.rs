@@ -10,6 +10,8 @@
 //! of 40 clips over 2000 stream files). Run: `cargo bench --bench scan`.
 //! `SCAN_BENCH_ITERS` overrides the iteration count (default 5).
 
+mod common;
+
 use libfreemkv::{DirImage, Disc, ScanOptions, SectorSource};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;
@@ -202,8 +204,15 @@ fn main() {
     let iters = std::env::var("SCAN_BENCH_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(5usize);
+        .unwrap_or(5usize)
+        * common::repeat();
     for s in &SHAPES {
+        let scan = format!("scan_image/{}", s.name);
+        let prefetch = format!("prefetch_scan_files/{}", s.name);
+        let (scan_wanted, prefetch_wanted) = (common::wanted(&scan), common::wanted(&prefetch));
+        if !scan_wanted && !prefetch_wanted {
+            continue;
+        }
         let dir = std::env::temp_dir().join(format!(
             "libfreemkv-scan-bench-{}-{}",
             std::process::id(),
@@ -211,20 +220,27 @@ fn main() {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("BENCH_DISC");
-        build_tree(&root, s);
-        let mut img = DirImage::open(&root).expect("DirImage");
+        let mut img = common::setup(|| {
+            build_tree(&root, s);
+            DirImage::open(&root).expect("DirImage")
+        });
         let cap = img.capacity_sectors();
 
-        let titles = measure(&format!("scan_image/{}", s.name), iters, || {
-            Disc::scan_image(&mut img, cap, &ScanOptions::default())
-                .expect("scan")
-                .titles
-                .len()
-        });
-        let (ranges, bytes) = measure(&format!("prefetch_scan_files/{}", s.name), iters, || {
-            libfreemkv::test_util::prefetch_scan_files(&mut img, 64).expect("prefetch")
-        });
-        println!("  {titles} titles; prefetch {ranges} ranges, {bytes} metadata bytes read back");
+        if scan_wanted {
+            let titles = measure(&scan, iters, || {
+                Disc::scan_image(&mut img, cap, &ScanOptions::default())
+                    .expect("scan")
+                    .titles
+                    .len()
+            });
+            println!("  {titles} titles");
+        }
+        if prefetch_wanted {
+            let (ranges, bytes) = measure(&prefetch, iters, || {
+                libfreemkv::test_util::prefetch_scan_files(&mut img, 64).expect("prefetch")
+            });
+            println!("  {ranges} ranges, {bytes} metadata bytes read back");
+        }
         drop(img);
         let _ = std::fs::remove_dir_all(&dir);
     }
