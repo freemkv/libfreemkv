@@ -116,7 +116,7 @@ fn cert_host_id_hex(cert: &[u8]) -> String {
 
 // Hold an allocated AGID. A drive has only four, so its drop releases it (REPORT KEY
 // format 0x3F) via `execute_cleanup`, so even a Stop frees it: one release per
-// allocation (SS-7, evidence: libaacs mmc.c AGID invalidation; stop-design-v5 §2.3).
+// allocation (SS-7).
 fn agid_guard<'a>(session: &'a mut (dyn ScsiTransport + 'a), agid: u8) -> AgidGuard<'a> {
     AgidGuard::new(session, agid, cdb_report_key(agid, 0x3F, 2))
 }
@@ -1193,7 +1193,7 @@ fn aacs_authenticate_with_agid(
 
     let (host_sig_r, host_sig_s) = ecdsa_sign(host_priv_key, &sign_data);
 
-    // Self-verify guard (libaacs parity): our OWN signature must verify against
+    // Self-verify guard: our OWN signature must verify against
     // our host cert's public key before we ship it, else the cert's private key
     // is mispaired with its certificate — fail fast (see Error::AacsHostSignVerify).
     let (host_pub_x, host_pub_y) = cert_pub_key(host_cert);
@@ -1231,7 +1231,7 @@ fn aacs_authenticate_with_agid(
         agid,
         volume_id: None,
         read_data_key: None,
-        // Drive cert byte 1 bit 0 (libaacs `_get_bus_encryption_capable`).
+        // Drive cert byte 1 bit 0: bus encryption capable.
         bus_encryption_capable: drive_cert[1] & 0x01 != 0,
     })
 }
@@ -1361,7 +1361,7 @@ fn aacs2_authenticate_p256_with_agid(
 
     let (host_sig_r, host_sig_s) = ecdsa_sign_p256(host_priv_key, &sign_data);
 
-    // Self-verify guard (libaacs parity): the P-256 twin of the AACS 1.0 guard
+    // Self-verify guard: the P-256 twin of the AACS 1.0 guard
     // — a host cert whose private key is mispaired with its certificate is
     // caught host-side rather than shipped as an unverifiable signature.
     let (host_pub_x, host_pub_y) = cert_pub_key_p256(host_cert);
@@ -1566,7 +1566,7 @@ fn read_vid(
 }
 
 /// Finish the handshake after the Volume ID: a Bus Encryption Capable drive is also asked for
-/// the read data key, in a second `login` (see [`read_vid`]; libaacs does the same).
+/// the read data key, in a second `login` (see [`read_vid`]).
 fn finish_auth(
     scsi: &mut dyn ScsiTransport,
     (volume_id, bus_encryption_capable): ([u8; 16], bool),

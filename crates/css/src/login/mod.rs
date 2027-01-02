@@ -289,7 +289,7 @@ fn establish_authenticated_session(scsi: &mut dyn ScsiTransport) -> Result<u8> {
     let agid = (buf[7] >> 6) & 0x03;
 
     // From here on we hold the AGID: a failure drops the guard, which releases
-    // it even after a Stop (SS-7, evidence: libaacs mmc.c AGID invalidation).
+    // it even after a Stop (SS-7).
     let mut guard = AgidGuard::new(scsi, agid, agid_release_cdb(agid));
     authenticate_with_agid(&mut *guard, agid)?;
     // D9 (stop-design-v5 §2.3 "defused on success, so it is still held for

@@ -2344,8 +2344,7 @@ fn real_aacs2_cert_verifies_under_the_published_la_anchor() {
 
 /// A helper that returns `(priv·G).x‖.y` as the AACS-1.0 20-byte pair, so
 /// tests can assert the base-point plumbing (`ec_mul` over `EC_G`) against
-/// an independently-extracted cert public key. Cross-checks libaacs, which
-/// derives the host public key the same way (`crypto_create_host_key_pair`).
+/// an independently-extracted cert public key.
 fn priv_times_g_v1(priv_key: &[u8; 20]) -> ([u8; 20], [u8; 20]) {
     let p = BigUint::from_bytes_be(&EC_P);
     let a = BigUint::from_bytes_be(&EC_A);
@@ -2574,7 +2573,7 @@ fn dead_v1_with_v2_creds_is_skipped_up_front_when_p256_disabled() {
 /// step-7 guard AND the drive, verifying the host signature the way real
 /// hardware does, confirms it against the EXACT step-7 layout
 /// (`drive_nonce || host_key_point_x || host_key_point_y`). Pins the
-/// production signed-data layout to libaacs's `crypto_aacs_sign` block.
+/// production signed-data layout.
 #[test]
 fn host_sign_guard_accepts_consistent_cert_and_drive_verifies_step7_layout() {
     let hc = dummy_cert();
@@ -3032,7 +3031,7 @@ fn short_v2_cert_is_skipped_up_front_under_p256() {
 
 /// A non-Bus-Encryption-Capable drive (drive cert byte 1 bit 0 clear) is
 /// never asked for the read data key: `read_data_key` is None and, since
-/// nothing failed, `read_data_key_err` is None too (libaacs parity).
+/// nothing failed, `read_data_key_err` is None too.
 #[test]
 fn non_bec_drive_is_not_asked_for_the_read_data_key() {
     let mut emu = DriveEmu::with_bec(false);

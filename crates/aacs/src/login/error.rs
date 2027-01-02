@@ -17,7 +17,7 @@ pub enum Error {
     AacsKeyRejected,
     AacsKeyVerify,
     /// Our OWN just-produced host signature failed to verify against our host
-    /// certificate's public key (libaacs-style self-verify guard). This means
+    /// certificate's public key. This means
     /// the loaded host cert's private key does not match its certificate — a
     /// mispaired keydb entry — so shipping the signature would only earn an
     /// opaque "KEY NOT ESTABLISHED" from the drive. Fail fast, host-side.

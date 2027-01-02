@@ -64,7 +64,7 @@ impl<'a> AgidGuard<'a> {
     /// Guard `agid`; `release` is its REPORT KEY (0xA4) key-format 3Fh CDB.
     pub fn new(t: &'a mut (dyn ScsiTransport + 'a), agid: u8, release: [u8; 12]) -> Self {
         // SS-7 (evidence, not spec): REPORT KEY key format 3Fh invalidates the AGID
-        // carried in CDB byte 10 bits 7-6 (libaacs mmc.c; the unlock AGID tests).
+        // carried in CDB byte 10 bits 7-6.
         debug_assert!(
             release[0] == SCSI_REPORT_KEY && release[10] == ((agid & 0x03) << 6) | 0x3F,
             "AgidGuard needs this AGID's REPORT KEY format-3Fh CDB"
