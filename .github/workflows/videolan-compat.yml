@@ -5,10 +5,10 @@ name: VideoLAN compat
 on:
   push:
     branches: [qa]
-    paths: ['videolan_compat/**', 'crates/aacs/**', 'crates/css/**', 'crates/udf/**', '.github/workflows/videolan-compat.yml']
+    paths: ['videolan_compat/**', 'crates/aacs/**', 'crates/css/**', 'crates/drive/**', 'crates/udf/**', '.github/workflows/videolan-compat.yml']
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ['videolan_compat/**', 'crates/aacs/**', 'crates/css/**', 'crates/udf/**', '.github/workflows/videolan-compat.yml']
+    paths: ['videolan_compat/**', 'crates/aacs/**', 'crates/css/**', 'crates/drive/**', 'crates/udf/**', '.github/workflows/videolan-compat.yml']
   workflow_dispatch:
 
 concurrency:
@@ -56,6 +56,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: libfreemkv
+      # A drive is logged in to as any host does it. What changes or unlocks a firmware is another
+      # crate, and must never be among those that these libraries are made of.
+      - run: |
+          for name in dvdcss udfread aacs; do
+            cargo tree -p "freemkv-compat-$name" -e normal,build --prefix none > "$RUNNER_TEMP/tree"
+            grep -q '^freemkv-udf ' "$RUNNER_TEMP/tree"
+            if grep '^freemkv-unlock ' "$RUNNER_TEMP/tree"; then exit 1; fi
+          done
+        working-directory: libfreemkv
       # doc-links leaves this crate out, as its library has the name of the crate `aacs`.
       - run: cargo doc -p freemkv-compat-aacs --no-deps --document-private-items --lib
         env:

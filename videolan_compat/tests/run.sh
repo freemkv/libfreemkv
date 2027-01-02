@@ -23,6 +23,16 @@ for name in dvdcss.so.2 udfread.so.3 aacs.so.0; do
     ln -sf "lib$name" "$work/lib/lib${name%%.*}.so"
 done
 
+# ---- Nothing of the crate that unlocks drives by their firmware is in them ----
+
+for name in dvdcss/css udfread/udf aacs/aacs; do
+    for built in "$ours/lib${name%/*}".{so,a}; do
+        ! grep -qaE 'freemkv[-_]unlock' "$built" || fail "$built has parts of freemkv-unlock"
+    done
+    # The name of a crate that is in there is found, so the search would find the other too.
+    grep -qa "crates/${name#*/}/src" "$built" || fail "$built does not name its crates"
+done
+
 # ---- They export the functions of the headers and nothing else ----
 
 exports() {
@@ -131,6 +141,7 @@ right dvdcss plain/css.img plain/css.img
 
 compare udfread-dvd udfread udfread dvd.iso OUT
 compare udfread-bd udfread udfread bd.iso OUT
+compare udfread-250 udfread udfread bd250.iso OUT
 
 compare aacs-bd aacs aacs bd KEYDB.cfg bd/BDMV/STREAM/00001.m2ts OUT
 right aacs-bd plain/00001.m2ts plain/00001.m2ts
@@ -143,5 +154,8 @@ right libdvdread plain/VTS_0{1,2,3}_1.VOB
 
 compare libbluray bluray bluray bd.iso KEYDB.cfg OUT
 right libbluray plain/0000{1,2}.m2ts bd/AACS/Unit_Key_RO.inf
+
+compare libbluray-250 bluray bluray bd250.iso KEYDB.cfg OUT
+right libbluray-250 plain/0000{1,2}.m2ts bd/AACS/Unit_Key_RO.inf
 
 exit $failed

@@ -3,6 +3,7 @@
 use aacs::derive::{self, derive_media_key_from_dk, derive_media_key_from_pk};
 use aacs::inf::{self, ContentCert, UnitKeyFile};
 use aacs::keydb::{DiscKeys, KeyDb};
+use aacs::login::Unlocked;
 use aacs::mkb::{self, AacsVersion, Revoked};
 use aacs::{cci, hddvd};
 use std::ffi::{CString, c_int, c_void};
@@ -10,13 +11,17 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{MAIN_SEPARATOR_STR, PathBuf};
 use udf::{FileSectorSource, UdfFs};
 
+use crate::drive::{Certs, Drive};
 use crate::file::{FileOpen2, Handle};
-use crate::{drive, log, store};
+use crate::{log, store};
 
 pub const CORRUPTED_DISC: c_int = -1;
 pub const NO_CONFIG: c_int = -2;
 pub const NO_PK: c_int = -3;
+pub const NO_CERT: c_int = -4;
+pub const CERT_REVOKED: c_int = -5;
 pub const MMC_OPEN: c_int = -6;
+pub const MMC_FAILURE: c_int = -7;
 pub const UNSUPPORTED_DISC: c_int = -10;
 
 /// Where the files of the disc are.
@@ -101,8 +106,9 @@ impl Files {
 
 /// How the content is decrypted.
 pub enum Content {
-    /// The unit keys of a Blu-ray; none when they are not needed.
-    Units(Vec<[u8; 16]>),
+    /// The unit keys of a Blu-ray, none when they are not needed, and the key of what the drive puts
+    /// on top, if it does.
+    Units(Vec<[u8; 16]>, Option<[u8; 16]>),
     HdDvd,
 }
 
@@ -128,6 +134,10 @@ pub struct Disc {
     // wrong: what follows from it is not kept.
     from_entry: bool,
     pub serial: Option<[u8; 16]>,
+    // What the login to the drive gave. It is tried once: too many can hang a drive.
+    login: Option<Result<Unlocked, c_int>>,
+    // Whether the drive can encrypt the bus; `None` until it was asked.
+    bus_capable: Option<bool>,
     pub binding_id: [u8; 16],
     pub nonce: [u8; 16],
 }
@@ -166,7 +176,8 @@ impl Disc {
         self.id = Some(units.disc_hash);
         let sealed: Vec<_> = units.encrypted_keys.iter().map(|key| key.1).collect();
         self.units = Some(units);
-        self.unit_keys(&sealed).map(Content::Units)
+        let keys = self.unit_keys(&sealed)?;
+        Ok(Content::Units(keys, self.bus_key()?))
     }
 
     fn version(&self) -> AacsVersion {
@@ -305,7 +316,7 @@ impl Disc {
         if let Some(id) = self.volume_id {
             return Ok(id);
         }
-        let id = match self.ask_drive(drive::Ask::VolumeId) {
+        let id = match self.volume_id_from_drive() {
             Ok(id) => {
                 self.cache("vid", &id);
                 id
@@ -324,13 +335,52 @@ impl Disc {
         if let Some(serial) = self.serial {
             return Ok(serial);
         }
-        let serial = self.ask_drive(drive::Ask::Serial)?;
+        let (mut drive, mkb) = self.drive()?;
+        let serial = drive.serial(self.certs(&mkb)?)?;
         Ok(*self.serial.insert(serial))
     }
 
-    fn ask_drive(&mut self, what: drive::Ask) -> Result<[u8; 16], c_int> {
+    fn volume_id_from_drive(&mut self) -> Result<[u8; 16], c_int> {
+        self.log_in()?.vid.ok_or(MMC_FAILURE)
+    }
+
+    fn log_in(&mut self) -> Result<Unlocked, c_int> {
+        if let Some(login) = &self.login {
+            return login.clone();
+        }
+        let (mut drive, mkb) = self.drive()?;
+        let login = drive.log_in(self.certs(&mkb)?);
+        self.login.insert(login).clone()
+    }
+
+    // The drive that has the disc, and the MKB of the disc.
+    fn drive(&mut self) -> Result<(Drive, Vec<u8>), c_int> {
         self.keys().ok_or(NO_CONFIG)?;
-        drive::ask(self.path.as_deref(), what)
+        let drive = Drive::of(self.path.as_deref(), self.hd_dvd)?;
+        Ok((drive, self.mkb().unwrap_or_default()))
+    }
+
+    fn certs<'a>(&'a mut self, mkb: &'a [u8]) -> Result<Certs<'a>, c_int> {
+        let all = &self.keys().ok_or(NO_CONFIG)?.host_certs;
+        Ok(Certs { all, mkb })
+    }
+
+    /// Whether the drive can encrypt what it sends.
+    pub fn bus_capable(&mut self) -> bool {
+        if self.bus_capable.is_none() {
+            let drive = Drive::of(self.path.as_deref(), self.hd_dvd);
+            self.bus_capable = Some(drive.is_ok_and(|mut drive| drive.encrypts_bus()));
+        }
+        self.bus_capable == Some(true)
+    }
+
+    // The key to undo what the drive puts on a disc that asks for it.
+    fn bus_key(&mut self) -> Result<Option<[u8; 16]>, c_int> {
+        let asks = self.cert.as_ref().is_some_and(|cert| cert.bus_encryption);
+        if !asks || !self.bus_capable() {
+            return Ok(None);
+        }
+        self.log_in()?.bus_key.map(Some).ok_or(MMC_FAILURE)
     }
 
     fn volume_key(&mut self) -> Result<[u8; 16], c_int> {

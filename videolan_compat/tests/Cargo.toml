@@ -17,3 +17,4 @@ doc = false
 [dependencies]
 aacs = { workspace = true, features = ["test-util"] }
 css = { workspace = true, features = ["test-util"] }
+udf = { workspace = true, features = ["test-util"] }

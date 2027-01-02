@@ -10,11 +10,13 @@ mod file;
 mod log;
 #[path = "../../shared.rs"]
 mod shared;
+#[path = "../../shared_drive.rs"]
+mod shared_drive;
 mod store;
 #[cfg(test)]
 mod tests;
 
-use aacs::content::{self, ALIGNED_UNIT_LEN, UnitCipher};
+use aacs::content::{self, ALIGNED_UNIT_LEN, BusCipher, UnitCipher};
 use aacs::hddvd::PACK_LEN;
 use aacs::mkb::Revoked;
 use disc::{Content, Disc, Files, Playlist};
@@ -50,6 +52,7 @@ const ERRORS: [&CStr; 11] = [
 const FIRST_PLAY: u32 = 0xFFFF;
 
 const BUS_ENCRYPTION_ENABLED: u32 = 1;
+const BUS_ENCRYPTION_CAPABLE: u32 = 2;
 
 // The place of a unit key that was not found yet.
 const NOT_KNOWN: usize = usize::MAX;
@@ -67,7 +70,8 @@ pub struct Aacs {
 enum Ciphers {
     #[default]
     None,
-    Units(Vec<UnitCipher>),
+    // And what undoes the encryption of the bus, if there is one.
+    Units(Vec<UnitCipher>, Option<Box<BusCipher>>),
     HdDvd(Mutex<Playlist>),
 }
 
@@ -132,9 +136,10 @@ impl Aacs {
         }
         (disc.path, disc.key_file) = (path, key_file);
         let (ciphers, error) = match disc.open() {
-            Ok(Content::Units(keys)) => {
+            Ok(Content::Units(keys, bus)) => {
                 let keys = keys.iter().map(UnitCipher::new);
-                (Ciphers::Units(keys.collect()), SUCCESS)
+                let bus = bus.as_ref().map(|key| Box::new(BusCipher::new(key)));
+                (Ciphers::Units(keys.collect(), bus), SUCCESS)
             }
             Ok(Content::HdDvd) => (Ciphers::HdDvd(Mutex::default()), SUCCESS),
             Err(error) => (Ciphers::None, error),
@@ -340,9 +345,12 @@ pub unsafe extern "C" fn aacs_decrypt_unit(aacs: *mut Aacs, buf: *mut u8) -> c_i
             return 1;
         }
         match &*ciphers {
-            Ciphers::Units(keys) if !keys.is_empty() => {
+            Ciphers::Units(keys, bus) if !keys.is_empty() => {
                 // SAFETY: not null, and the header asks for a whole unit of a Blu-ray.
                 let unit = unsafe { std::slice::from_raw_parts_mut(buf, ALIGNED_UNIT_LEN) };
+                if let Some(bus) = bus {
+                    undo_bus(bus, unit);
+                }
                 c_int::from(aacs.decrypt(keys, unit))
             }
             _ => -1,
@@ -350,10 +358,30 @@ pub unsafe extern "C" fn aacs_decrypt_unit(aacs: *mut Aacs, buf: *mut u8) -> c_i
     })
 }
 
-// A bus encryption is there only between a drive and a program that logged in to it.
+// Takes off a unit what the drive put on each of its sectors.
+fn undo_bus(bus: &BusCipher, unit: &mut [u8]) {
+    let sectors = unit.chunks_mut(udf::SECTOR_BYTES);
+    sectors.for_each(|sector| bus.decrypt_sector(sector));
+}
+
+// 1 also when there is nothing to take off.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aacs_decrypt_bus(aacs: *mut Aacs, buf: *mut u8) -> c_int {
-    c_int::from(!aacs.is_null() && !buf.is_null())
+    guard(0, || {
+        // SAFETY: as in `aacs_set_key_caching`.
+        let Some(aacs) = (unsafe { aacs.as_ref() }).filter(|_| !buf.is_null()) else {
+            return 0;
+        };
+        let ciphers = aacs.ciphers.read().unwrap_or_else(PoisonError::into_inner);
+        if let Ciphers::Units(_, Some(bus)) = &*ciphers {
+            // SAFETY: not null, and the header asks for a whole unit of a Blu-ray.
+            let unit = unsafe { std::slice::from_raw_parts_mut(buf, ALIGNED_UNIT_LEN) };
+            if content::seed_encrypted(unit) {
+                undo_bus(bus, unit);
+            }
+        }
+        1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -477,12 +505,13 @@ pub unsafe extern "C" fn aacs_get_device_nonce(aacs: *mut Aacs) -> *const u8 {
     unsafe { ask(aacs, null(), get) }
 }
 
-// A drive that can encrypt the bus would add 2.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aacs_get_bus_encryption(aacs: *mut Aacs) -> u32 {
-    let get = |disc: &mut Disc| match &disc.cert {
-        Some(cert) if cert.bus_encryption => BUS_ENCRYPTION_ENABLED,
-        _ => 0,
+    let get = |disc: &mut Disc| {
+        let asks = disc.cert.as_ref().is_some_and(|cert| cert.bus_encryption);
+        let enabled = if asks { BUS_ENCRYPTION_ENABLED } else { 0 };
+        let capable = disc.bus_capable().then_some(BUS_ENCRYPTION_CAPABLE);
+        enabled | capable.unwrap_or(0)
     };
     // SAFETY: as in `aacs_set_key_caching`.
     unsafe { ask(aacs, 0, get) }
