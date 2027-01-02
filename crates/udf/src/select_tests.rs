@@ -310,3 +310,30 @@ fn the_last_partition_is_the_last_of_the_whole_sequence() {
     let files = fs.read_folder(&mut src, &fs.root).expect("root");
     assert_eq!(files.len(), 1);
 }
+
+#[test]
+fn a_read_ends_before_a_bad_sector() {
+    use crate::fixture::FaultyDisc;
+    use crate::{Fault, read_up_to_bad};
+    let mut disc = crate::fixture::MemDisc::new();
+    for at in 0..30 {
+        disc.put_bytes(at, &[at as u8 + 1; 2048]);
+    }
+    let mut src = FaultyDisc::new(disc, &[13], Fault::Sector, 0);
+    let mut buf = [0u8; 30 * 2048];
+    assert_eq!(
+        read_up_to_bad(&mut src, 0, &mut buf).expect("13"),
+        13 * 2048
+    );
+    assert!((0..13).all(|at| buf[at * 2048..][..2048] == [at as u8 + 1; 2048]));
+    assert!(read_up_to_bad(&mut src, 13, &mut buf).is_err());
+    assert_eq!(
+        read_up_to_bad(&mut src, 14, &mut buf[..4096]).expect("2"),
+        4096
+    );
+    assert_eq!(read_up_to_bad(&mut src, 13, &mut []).expect("none"), 0);
+    // A drive that gives no answer is not asked for less.
+    let mut src = FaultyDisc::new(src.inner, &[13], Fault::NoAnswer, 0);
+    assert!(read_up_to_bad(&mut src, 0, &mut buf).is_err());
+    assert_eq!(src.failures, 1);
+}

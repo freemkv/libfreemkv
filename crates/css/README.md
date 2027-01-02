@@ -69,7 +69,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The title files of one set (`VTS_01_1.VOB` to `VTS_01_9.VOB`) share a key. Its menu
 (`VTS_01_0.VOB`), `VIDEO_TS.VOB` and the other sets usually have others.
-`title_key_at` finds the key of the title that starts at a given sector, as players ask for it.
+`crack_key_scan` finds the key of one title, in its sectors or from its first one on (`TitleData`), as
+players ask for it.
 `descramble_region` handles many packs at once and follows a change of the key. The module `verify`
 tells whether a key from elsewhere fits some packs.
 

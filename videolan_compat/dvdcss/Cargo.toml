@@ -17,7 +17,7 @@ doctest = false
 
 [dependencies]
 css = { workspace = true }
-drive = { workspace = true }
+drive = { workspace = true, features = ["css"] }
 udf = { workspace = true }
 
 [dev-dependencies]

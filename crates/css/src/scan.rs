@@ -183,14 +183,38 @@ impl Scan {
 // Packs a [`Scan`] keeps (128 KiB).
 const SCAN_PACKS: usize = 64;
 
-/// Recovers a title key with no keys: reads at most `budget` sectors of `spans`, each a first sector
-/// and a count, and ends at the first pack whose key the known-plaintext attack gives.
-/// `batch_sectors` is what the source takes in one read.
+/// Where the data of a title is.
+#[derive(Debug, Clone, Copy)]
+pub enum TitleData<'a> {
+    /// In these sectors: each a first one and a count.
+    Spans(&'a [(u32, u32)]),
+    /// From this sector on, which is all that a player knows. The title ends at the first sector
+    /// without an MPEG start code, or where the source ends. With nothing scrambled in 2000 sectors
+    /// it is taken for a clear one. A few bad sectors are passed over, one by one; a key behind
+    /// them counts only if it opens what is before them, as the title may have ended in between.
+    From(u32),
+}
+
+impl<'a, S: AsRef<[(u32, u32)]> + ?Sized> From<&'a S> for TitleData<'a> {
+    fn from(spans: &'a S) -> Self {
+        TitleData::Spans(spans.as_ref())
+    }
+}
+
+// A title of unknown length with nothing scrambled in this many sectors is taken for a clear one.
+const CLEAR_AFTER: u32 = 2000;
+
+// The most of its sectors passed over at once when one cannot be read: the 16 of a damaged block.
+const MAX_SKIP: u32 = 16;
+
+/// Recovers a title key with no keys: reads at most `budget` sectors of `data`, and ends at the
+/// first pack whose key the known-plaintext attack gives. `batch_sectors` is what the source takes
+/// in one read.
 ///
 /// "Encrypted, but no key" must become an error, never plaintext. `stop` is asked before each read.
-pub fn crack_key_scan(
+pub fn crack_key_scan<'a>(
     reader: &mut dyn SectorRead,
-    spans: &[(u32, u32)],
+    data: impl Into<TitleData<'a>>,
     batch_sectors: u16,
     stop: Option<&dyn Fn() -> bool>,
     budget: u32,
@@ -198,9 +222,19 @@ pub fn crack_key_scan(
     #[cfg(any(test, feature = "test-util"))]
     crate::test_util::CRACK_SCANS.with(|n| n.set(n.get() + 1));
     let batch = u32::from(batch_sectors.max(1));
+    let data = data.into();
+    let rest = match data {
+        TitleData::From(start) => [(start, u32::MAX - start)],
+        TitleData::Spans(_) => [(0, 0)],
+    };
+    // Whether only its start is known.
+    let (spans, open) = match data {
+        TitleData::From(_) => (&rest[..], true),
+        TitleData::Spans(spans) => (spans, false),
+    };
     let crack_span = spans
         .iter()
-        .filter(|&&(_, count)| count > 0)
+        .filter(|&&(_, count)| count > 0 && !open)
         .map(|&(start, count)| (start, start.saturating_add(count)))
         .reduce(|(amin, amax), (bmin, bmax)| (amin.min(bmin), amax.max(bmax)));
     let mut tried = 0u32;
@@ -217,6 +251,9 @@ pub fn crack_key_scan(
     // Sectors lost to non-locked read failures: more lost than inspected is no clear verdict.
     let mut failed = 0u32;
     let mut first_err: Option<io::Error> = None;
+    // Of a title with only its start known: how many sectors are still read one at a time after a
+    // failed batch, how many the next bad one costs, and how much of `packs` was before the first.
+    let (mut single, mut skip, mut before) = (0u32, 1u32, None);
 
     'outer: for &(start, count) in spans {
         let mut i = 0u32;
@@ -226,7 +263,8 @@ pub fn crack_key_scan(
             }
             // Saturating: `start` may come from a crafted IFO/UDF extent.
             let lba = start.saturating_add(i);
-            let n = (count - i).min(batch).min(budget - tried);
+            let most = if single > 0 { 1 } else { batch };
+            let n = (count - i).min(most).min(budget - tried);
             let want = n as usize * 2048;
             let mut advance = n;
             match reader.read_sectors(lba, &mut buf[..want], true) {
@@ -236,16 +274,32 @@ pub fn crack_key_scan(
                     // sector, or the scan would never end.
                     let usable = (got / 2048).min(n as usize);
                     advance = (usable as u32).max(1);
+                    single = single.saturating_sub(1);
+                    if usable == 0 && open {
+                        break 'outer;
+                    }
                     if usable == 0 {
                         tried += 1;
                         empty += 1;
                     }
                     for s in 0..usable {
+                        let sect = &buf[s * 2048..(s + 1) * 2048];
+                        if open && sect[..3] != [0, 0, 1] {
+                            break 'outer;
+                        }
                         tried += 1;
                         inspected += 1;
-                        let sect = &buf[s * 2048..(s + 1) * 2048];
                         if let Some(at) = scrambled_at(sect) {
                             if let Some(key) = crack_pack_at(sect, at) {
+                                if let Some(before) = before
+                                    && !verify::opens_most(&key, &packs[..before])
+                                {
+                                    return Scan {
+                                        tried,
+                                        missed: true,
+                                        ..Scan::ended(CrackOutcome::ScrambledUncracked)
+                                    };
+                                }
                                 let found = CrackOutcome::Cracked(CssState {
                                     title_key: key,
                                     crack_span,
@@ -266,13 +320,27 @@ pub fn crack_key_scan(
                                 packs.extend_from_slice(sect);
                             }
                         }
-                        if tried >= budget {
+                        if tried >= budget || (open && tried >= CLEAR_AFTER && marks.none()) {
                             break 'outer;
                         }
                     }
                 }
                 Err(e) => match reader.fault(&e) {
                     Fault::Ended => return Scan::ended(CrackOutcome::Unreadable(e)),
+                    _ if open && single == 0 => {
+                        single = batch;
+                        continue;
+                    }
+                    Fault::Sector | Fault::NoAnswer if open && skip <= MAX_SKIP => {
+                        // Twice as many each time, as a drive may take a minute to give one up.
+                        (advance, skip) = (skip, skip * 2);
+                        tried += advance;
+                        failed += advance;
+                        before.get_or_insert(packs.len());
+                        first_err.get_or_insert(e);
+                    }
+                    // What cannot be read may be scrambled.
+                    _ if open => return Scan::ended(CrackOutcome::Unreadable(e)),
                     Fault::Locked => {
                         tried += n;
                         saw_locked = true;
@@ -295,8 +363,13 @@ pub fn crack_key_scan(
 
     // Nothing inspected, or more unreadable than inspected, is no verdict: the read error, or
     // without one the same as uncracked.
-    let no_verdict = tried > 0 && (inspected == 0 || failed > inspected);
-    let outcome = if marks.scrambled() || saw_locked {
+    let no_verdict = match open {
+        true => inspected == 0,
+        false => tried > 0 && (inspected == 0 || failed > inspected),
+    };
+    // One sealed pack is enough where nobody judges the rest of the title when it is read.
+    let sealed = marks.scrambled() || (open && marks.sealed() > 0);
+    let outcome = if sealed || saw_locked {
         CrackOutcome::ScrambledUncracked
     } else if no_verdict {
         first_err
@@ -324,3 +397,7 @@ pub(crate) fn stopped(stop: Option<&dyn Fn() -> bool>) -> bool {
 #[cfg(test)]
 #[path = "scan_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "title_tests.rs"]
+mod title_tests;

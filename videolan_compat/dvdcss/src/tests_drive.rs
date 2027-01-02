@@ -99,7 +99,7 @@ fn a_disc_in_a_drive_is_read_after_a_login() {
 }
 
 #[test]
-fn a_disc_that_is_not_scrambled_needs_no_login_and_no_key() {
+fn a_disc_that_says_it_is_not_scrambled_needs_no_key() {
     let (wire, _) = image();
     let mut drive = DvdDrive::new(wire.clone());
     drive.protection = Some(0);
@@ -110,8 +110,29 @@ fn a_disc_that_is_not_scrambled_needs_no_login_and_no_key() {
     assert_eq!(to, TITLE_CLEAR);
     assert_eq!(seen.count(is_read), 0, "no key was looked for");
     assert!(read(disc, 7, READ_DECRYPT).1 == part(&wire, TITLE_CLEAR, 7));
-    assert_eq!(seen.count(is_send_key), 0);
+    // It may be wrong, so the login was done all the same.
+    assert!(seen.count(is_send_key) > 0);
+    unsafe { dvdcss_seek(disc, TITLE_A, 0) };
+    assert!(read(disc, 7, 0).1 == part(&wire, TITLE_A, 7));
     unsafe { dvdcss_close(disc) };
+}
+
+#[test]
+fn a_drive_without_a_region_is_named_as_an_error() {
+    const TEXT: &str = "the drive has no region set and may refuse to read this disc";
+    // Byte 4 starts with 01 for a region that is set; byte 6 is 0 for a drive that needs none.
+    for (region, protection, want) in [
+        ([0, 6, 0, 0, 0x25, 0xFF, 1, 0], 1, TEXT),
+        ([0, 6, 0, 0, 0x25, 0xFF, 1, 0], 0, "no error"),
+        ([0, 6, 0, 0, 0x65, 0xFE, 1, 0], 1, "no error"),
+        ([0, 6, 0, 0, 0x00, 0x00, 0, 0], 1, "no error"),
+    ] {
+        let mut drive = DvdDrive::new(image().0);
+        (drive.region, drive.protection) = (Some(region), Some(protection));
+        let (disc, _) = open_drive(drive, |fake| fake);
+        assert_eq!(error(disc), want);
+        unsafe { dvdcss_close(disc) };
+    }
 }
 
 // As with libdvdcss it opens, and what is not scrambled can be read.

@@ -78,7 +78,7 @@ impl FileMap {
     }
 
     /// Reads whole sectors of the file from `sector` on, as many as fit in `buf`, and returns their
-    /// bytes: fewer at the end of the file, and before a sector that does not read. `Err` when that
+    /// bytes: fewer at the end of the file, and before an extent that does not read. `Err` when that
     /// is the first one. What was never recorded is zeros.
     pub fn read_sectors<R: SectorRead + ?Sized>(
         &self,

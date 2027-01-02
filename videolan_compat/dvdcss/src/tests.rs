@@ -94,16 +94,18 @@ fn without_the_flag_blocks_come_as_stored() {
     assert!(buf == part(&wire, TITLE_A, 7));
 }
 
-// Programs look at the bits to see whether a block was descrambled.
+// Programs look at the bits to see whether a block was descrambled. In a block that is no pack of
+// a film the same place holds something else, and that stays.
 #[test]
-fn the_scrambling_bits_are_cleared_in_every_block_of_a_scrambled_title() {
+fn the_scrambling_bits_are_cleared_in_packs_and_nothing_else_is_changed() {
     let (mut wire, _) = image();
     wire[10 * BLOCK + 0x14] = 0xFF;
     let disc = open(&wire);
     unsafe { dvdcss_seek(disc.0, TITLE_A, SEEK_KEY) };
     let (_, buf) = read(disc.0, 9, READ_DECRYPT);
-    assert!(buf.chunks(BLOCK).all(|b| b[0x14] & 0x30 == 0));
-    assert_eq!(buf[8 * BLOCK + 0x14], 0x8F);
+    let (packs, other) = buf.split_at(7 * BLOCK);
+    assert!(packs.chunks(BLOCK).all(|b| b[0x14] & 0x30 == 0));
+    assert!(other == part(&wire, TITLE_A + 7, 2));
     // Without a key nothing is changed, and the error says so.
     unsafe { dvdcss_seek(disc.0, TITLE_CLEAR, SEEK_KEY) };
     unsafe { dvdcss_seek(disc.0, TITLE_A, 0) };
@@ -114,19 +116,20 @@ fn the_scrambling_bits_are_cleared_in_every_block_of_a_scrambled_title() {
 }
 
 #[test]
-fn a_title_without_a_key_to_find_is_an_error_and_keeps_the_key_before() {
-    let (mut wire, plain) = image();
+fn a_title_without_a_key_to_find_is_an_error_and_gets_no_other_key() {
+    let (mut wire, _) = image();
     let sealed = sector(&A, false).0;
     wire[38 * BLOCK..39 * BLOCK].copy_from_slice(&sealed);
     let disc = open(&wire);
     unsafe { dvdcss_seek(disc.0, TITLE_A, SEEK_KEY) };
+    assert!(unsafe { &*disc.0 }.key.is_some());
     for at in [38, 39, 5000, -3] {
         assert_eq!(unsafe { dvdcss_seek(disc.0, at, SEEK_KEY) }, -1, "{at}");
         assert_eq!(error(disc.0), "no CSS key found for this title");
     }
-    assert_eq!(unsafe { dvdcss_seek(disc.0, TITLE_A, 0) }, TITLE_A);
-    let (_, buf) = read(disc.0, 7, READ_DECRYPT);
-    assert!(buf == part(&plain, TITLE_A, 7));
+    assert_eq!(unsafe { dvdcss_seek(disc.0, 38, 0) }, 38);
+    assert!(read(disc.0, 1, READ_DECRYPT).1 == sealed);
+    assert_eq!(error(disc.0), "no key but found encrypted block");
 }
 
 #[test]
@@ -302,6 +305,13 @@ fn a_stream_reads_into_many_buffers_and_needs_its_functions() {
     let list = (&raw mut one).cast();
     assert_eq!(unsafe { dvdcss_readv(disc, list, 1, READ_DECRYPT) }, 7);
     assert!(buf == part(&plain, TITLE_A, 7));
+    unsafe { dvdcss_close(disc) };
+
+    // A program may bring only one of the two reads.
+    (cb.read, mem.at) = (None, 0);
+    let disc = unsafe { dvdcss_open_stream((&raw mut mem).cast(), &mut cb) };
+    assert_eq!(unsafe { dvdcss_seek(disc, TITLE_A, SEEK_KEY) }, TITLE_A);
+    assert!(read(disc, 7, READ_DECRYPT).1 == part(&plain, TITLE_A, 7));
     unsafe { dvdcss_close(disc) };
 
     cb = StreamCb {

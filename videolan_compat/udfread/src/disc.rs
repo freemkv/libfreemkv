@@ -31,16 +31,7 @@ unsafe impl Send for Input {}
 impl Input {
     fn read(&mut self, lba: u32, buf: &mut [u8], flags: c_int) -> io::Result<usize> {
         match *self {
-            Input::File(ref mut file) => file.read_sectors(lba, buf, true).or_else(|e| {
-                // What comes before the bad block, or the end of a cut image, still counts.
-                let blocks = (lba..).zip(buf.as_chunks_mut::<BLOCK>().0);
-                let read =
-                    |(at, block): (u32, &mut [u8; BLOCK])| file.read_sectors(at, block, true).ok();
-                match blocks.map_while(read).sum::<usize>() {
-                    0 => Err(e),
-                    bytes => Ok(bytes),
-                }
-            }),
+            Input::File(ref mut file) => udf::read_up_to_bad(file, lba, buf),
             Input::Program(input) => {
                 // SAFETY: the input is valid until `close`.
                 let read = unsafe { (*input).read }.ok_or(io::ErrorKind::Unsupported)?;

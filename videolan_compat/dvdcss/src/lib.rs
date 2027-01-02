@@ -15,13 +15,12 @@ mod tests;
 #[cfg(test)]
 mod tests_drive;
 
-use css::TitleKey;
+use css::{CrackOutcome, TitleData};
 use shared::guard;
-use source::{IoVec, Source, StreamCb};
+use source::{IoVec, Source, Stream, StreamCb};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{self, Write};
-use udf::SectorRead;
 
 const BLOCK: usize = css::SECTOR_LEN;
 
@@ -29,17 +28,15 @@ const READ_DECRYPT: c_int = 1;
 const SEEK_MPEG: c_int = 1;
 const SEEK_KEY: c_int = 2;
 
-// The key of a title that is not scrambled.
-const NO_KEY: [u8; 5] = [0; 5];
-
 /// An open disc, `struct dvdcss_s` of the header.
 pub struct Dvdcss {
     source: Source,
-    // The block the next read starts at; -1 when that is not known.
-    pos: c_int,
-    key: [u8; 5],
-    // The keys found so far, by the block they were asked for.
-    keys: BTreeMap<c_int, [u8; 5]>,
+    // The block the next read starts at, if that is known.
+    pos: Option<u32>,
+    // The key of the title last asked for; `None` when it has none or none was found.
+    key: Option<[u8; 5]>,
+    // What was found so far, by the block it was asked for.
+    keys: BTreeMap<u32, Option<[u8; 5]>>,
     // DVDCSS_METHOD=title: a key is looked up only when a program says a title starts.
     title_only: bool,
     log: Log,
@@ -52,13 +49,6 @@ struct Log {
 }
 
 impl Log {
-    fn from_env() -> Self {
-        Log {
-            level: level_of(&std::env::var("DVDCSS_VERBOSE").unwrap_or_default()),
-            error: c"no error",
-        }
-    }
-
     fn error(&mut self, what: &'static CStr) {
         self.error = what;
         self.print(1, "error", &what.to_string_lossy());
@@ -91,134 +81,97 @@ fn title_only(method: Option<&str>) -> Option<bool> {
     }
 }
 
-impl Dvdcss {
-    fn open(source: impl FnOnce(&Log) -> io::Result<Source>) -> Option<Box<Self>> {
-        let mut log = Log::from_env();
-        let Some(title_only) = title_only(std::env::var("DVDCSS_METHOD").ok().as_deref()) else {
-            log.error(c"unknown method, use 'title', 'key' or 'disc'");
-            return None;
-        };
-        let source = match source(&log) {
-            Ok(source) => source,
-            Err(e) => {
-                log.debug(&format!("cannot open: {e}"));
-                log.error(c"failed to open the disc");
-                return None;
-            }
-        };
-        let mut disc = Box::new(Dvdcss {
+// The new handle, null when it cannot be opened.
+fn open(source: impl FnOnce(&mut Log) -> io::Result<Source>) -> *mut Dvdcss {
+    let env = |name| std::env::var(name).ok();
+    let mut log = Log {
+        level: level_of(&env("DVDCSS_VERBOSE").unwrap_or_default()),
+        error: c"no error",
+    };
+    let Some(title_only) = title_only(env("DVDCSS_METHOD").as_deref()) else {
+        log.error(c"unknown method, use 'title', 'key' or 'disc'");
+        return std::ptr::null_mut();
+    };
+    match source(&mut log) {
+        Ok(source) => Box::into_raw(Box::new(Dvdcss {
             source,
-            pos: -1,
-            key: NO_KEY,
+            pos: Some(0),
+            key: None,
             keys: BTreeMap::new(),
             title_only,
             log,
-        });
-        // A stream that cannot seek is read from where it is.
-        if !disc.source.seeks() || disc.seek(0) < 0 {
-            disc.pos = 0;
+        })),
+        Err(e) => {
+            log.debug(&format!("cannot open: {e}"));
+            log.error(c"failed to open the disc");
+            std::ptr::null_mut()
         }
-        Some(disc)
     }
+}
 
+impl Dvdcss {
     fn seek(&mut self, block: c_int) -> c_int {
-        if !self.source.seeks() {
-            return -1;
-        }
-        if self.pos == block && block >= 0 {
-            return block;
-        }
-        if !u32::try_from(block).is_ok_and(|b| self.source.seek(b)) {
-            self.log.error(c"seek error");
-            self.pos = -1;
-            return -1;
-        }
-        self.pos = block;
-        block
-    }
-
-    // Reads `buf`, whole blocks. Returns how many blocks were read.
-    fn read(&mut self, buf: &mut [u8]) -> c_int {
-        let at = u32::try_from(self.pos).ok();
-        let Ok(got) = self.source.read(at, buf) else {
-            self.log.error(c"read error");
-            self.pos = -1;
-            return -1;
-        };
-        let blocks = (got / BLOCK) as c_int;
-        if at.is_none() {
-            return blocks;
-        }
-        let next = self.pos.saturating_add(blocks);
-        if got < buf.len() {
-            // The source may stand inside a block now.
-            self.pos = -1;
-            if self.seek(next) < 0 {
-                return -1;
-            }
-        }
-        self.pos = next;
-        blocks
+        let block = u32::try_from(block).ok();
+        self.pos = block.filter(|&block| self.source.seek(block));
+        self.pos.map_or_else(
+            || {
+                self.log.error(c"seek error");
+                -1
+            },
+            |block| block as c_int,
+        )
     }
 
     // Makes the key of the title that starts at `block` the current one.
     fn title(&mut self, block: c_int) -> bool {
+        self.key = None;
         if self.source.protection() == Some(0) {
-            self.key = NO_KEY;
             return true;
         }
-        if let Some(key) = self.keys.get(&block) {
-            self.key = *key;
-            return true;
-        }
-        let found = match u32::try_from(block) {
-            Ok(start) => css::title_key_at(&mut Blocks(self), start),
-            Err(_) => TitleKey::Unknown,
-        };
-        self.key = match found {
-            TitleKey::Found(key) => key,
-            TitleKey::Clear => NO_KEY,
-            TitleKey::Unknown => {
-                self.log.error(c"no CSS key found for this title");
-                return false;
+        let found = u32::try_from(block).ok().and_then(|start| {
+            if let Some(known) = self.keys.get(&start) {
+                return Some(*known);
             }
+            let title = TitleData::From(start);
+            let scan = css::crack_key_scan(&mut self.source, title, 16, None, css::MAX_TRIES);
+            let key = match scan.outcome {
+                CrackOutcome::Cracked(state) => Some(state.title_key),
+                CrackOutcome::Unencrypted => None,
+                _ => return None,
+            };
+            self.keys.insert(start, key);
+            Some(key)
+        });
+        match found {
+            Some(key) => self.key = key,
+            None => self.log.error(c"no CSS key found for this title"),
+        }
+        found.is_some()
+    }
+
+    // Reads `buf`, whole blocks, and returns how many were read.
+    fn read(&mut self, buf: &mut [u8], flags: c_int) -> c_int {
+        let start = self.pos.take();
+        let read = start.map(|start| udf::read_up_to_bad(&mut self.source, start, buf));
+        let (Some(start), Some(Ok(got))) = (start, read) else {
+            self.log.error(c"read error");
+            return -1;
         };
-        self.log
-            .debug(&format!("title at block {block}: {found:?}"));
-        self.keys.insert(block, self.key);
-        true
-    }
-
-    // Descrambles one block with the current key.
-    fn open_block(&self, block: &mut [u8]) {
-        css::descramble_sector(&self.key, block);
-        // Programs rely on it in every block of a scrambled title.
-        block[0x14] &= 0x8f;
-    }
-}
-
-// The disc for the key search.
-struct Blocks<'a>(&'a mut Dvdcss);
-
-impl SectorRead for Blocks<'_> {
-    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], _retry: bool) -> io::Result<usize> {
-        let at = c_int::try_from(lba).map_err(io::Error::other)?;
-        if self.0.seek(at) < 0 {
-            return Err(io::Error::other("seek"));
+        self.pos = start.checked_add((got / BLOCK) as u32);
+        if flags & READ_DECRYPT != 0 {
+            for block in buf[..got].as_chunks_mut::<BLOCK>().0 {
+                match &self.key {
+                    Some(key) => css::descramble_sector(key, block),
+                    None if css::is_scrambled_pack(block) => {
+                        self.log.error(c"no key but found encrypted block");
+                        break;
+                    }
+                    None => {}
+                }
+            }
         }
-        match usize::try_from(self.0.read(buf)) {
-            Ok(blocks) => Ok(blocks * BLOCK),
-            Err(_) => Err(io::Error::other("read")),
-        }
+        (got / BLOCK) as c_int
     }
-
-    fn capacity_sectors(&self) -> u32 {
-        0
-    }
-}
-
-fn handed_over(disc: Option<Box<Dvdcss>>) -> *mut Dvdcss {
-    disc.map_or(std::ptr::null_mut(), Box::into_raw)
 }
 
 #[unsafe(no_mangle)]
@@ -228,13 +181,10 @@ pub unsafe extern "C" fn dvdcss_open(target: *const c_char) -> *mut Dvdcss {
             return std::ptr::null_mut();
         }
         // SAFETY: not null, and the header asks for a C string.
-        let given = unsafe { CStr::from_ptr(target) }.to_bytes().to_vec();
-        handed_over(Dvdcss::open(|log| {
-            match std::env::var_os("DVDCSS_RAW_DEVICE") {
-                Some(device) => Source::open(device.as_encoded_bytes(), log),
-                None => Source::open(&given, log),
-            }
-        }))
+        let given = unsafe { CStr::from_ptr(target) }.to_bytes();
+        let device = std::env::var_os("DVDCSS_RAW_DEVICE");
+        let device = device.as_ref().map(|device| device.as_encoded_bytes());
+        open(|log| Source::open(device.unwrap_or(given), log))
     })
 }
 
@@ -249,7 +199,7 @@ pub unsafe extern "C" fn dvdcss_open_stream(
         }
         // SAFETY: not null, and the header asks for a filled structure.
         let callbacks = unsafe { callbacks.read() };
-        handed_over(Dvdcss::open(|_| Ok(Source::Stream(stream, callbacks))))
+        open(|_| Ok(Source::Stream(Stream::new(stream, callbacks))))
     })
 }
 
@@ -259,7 +209,7 @@ pub unsafe extern "C" fn dvdcss_close(disc: *mut Dvdcss) -> c_int {
         if disc.is_null() {
             return -1;
         }
-        // SAFETY: `handed_over` made this pointer from a Box, and a handle is closed once.
+        // SAFETY: `open` made this pointer from a Box, and a handle is closed once.
         drop(unsafe { Box::from_raw(disc) });
         0
     })
@@ -289,10 +239,7 @@ pub unsafe extern "C" fn dvdcss_read(
 ) -> c_int {
     guard(-1, || {
         // SAFETY: as in `dvdcss_seek`.
-        let Some(disc) = (unsafe { disc.as_mut() }) else {
-            return -1;
-        };
-        let Ok(blocks) = usize::try_from(blocks) else {
+        let (Some(disc), Ok(blocks)) = (unsafe { disc.as_mut() }, usize::try_from(blocks)) else {
             return -1;
         };
         if buffer.is_null() {
@@ -300,17 +247,7 @@ pub unsafe extern "C" fn dvdcss_read(
         }
         // SAFETY: not null, and the program gives room for `blocks` blocks. Any byte is a valid u8.
         let buf = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), blocks * BLOCK) };
-        let got = disc.read(buf);
-        if got <= 0 || flags & READ_DECRYPT == 0 {
-            return got;
-        }
-        let mut read = buf.as_chunks_mut::<BLOCK>().0.iter_mut().take(got as usize);
-        if disc.key != NO_KEY {
-            read.for_each(|block| disc.open_block(block));
-        } else if read.any(|block| block[0x14] & 0x30 != 0) {
-            disc.log.error(c"no key but found encrypted block");
-        }
-        got
+        disc.read(buf, flags)
     })
 }
 
@@ -323,10 +260,7 @@ pub unsafe extern "C" fn dvdcss_readv(
 ) -> c_int {
     guard(-1, || {
         // SAFETY: as in `dvdcss_seek`.
-        let Some(disc) = (unsafe { disc.as_mut() }) else {
-            return -1;
-        };
-        let Ok(count) = usize::try_from(count) else {
+        let (Some(disc), Ok(count)) = (unsafe { disc.as_mut() }, usize::try_from(count)) else {
             return -1;
         };
         if buffers.is_null() {
@@ -338,55 +272,21 @@ pub unsafe extern "C" fn dvdcss_readv(
         if list.iter().any(wrong) {
             return -1;
         }
-        let got = match disc.source {
-            Source::Stream(handle, cb) => {
-                let Some(readv) = cb.readv else { return -1 };
-                // SAFETY: the program gave this function and this handle to be called together; the
-                // list is the one it passed.
-                let got = unsafe { readv(handle, buffers, count as c_int) };
-                disc.pos = match got {
-                    ..0 => -1,
-                    _ => disc.pos.saturating_add(got / BLOCK as c_int),
-                };
-                if got < 0 { got } else { got / BLOCK as c_int }
-            }
-            _ => read_each(disc, list),
-        };
-        if got <= 0 || flags & READ_DECRYPT == 0 {
-            return got;
-        }
-        // SAFETY: each entry names `len` writable bytes that nothing else uses during the call.
-        let filled = list.iter().filter(|v| v.len > 0).flat_map(|v| {
+        let mut total = 0;
+        for v in list.iter().filter(|v| v.len > 0) {
+            // SAFETY: the program gives `len` writable bytes at `base`, which is not null.
             let buf = unsafe { std::slice::from_raw_parts_mut(v.base.cast::<u8>(), v.len) };
-            buf.as_chunks_mut::<BLOCK>().0.iter_mut()
-        });
-        if disc.key != NO_KEY {
-            filled
-                .take(got as usize)
-                .for_each(|block| disc.open_block(block));
-        }
-        got
-    })
-}
-
-// Fills the buffers of `list` one after the other, up to the first that is not filled.
-fn read_each(disc: &mut Dvdcss, list: &[IoVec]) -> c_int {
-    let mut total: c_int = 0;
-    for v in list.iter().filter(|v| v.len > 0) {
-        // SAFETY: the program gives `len` writable bytes at `base`, checked not to be null.
-        let buf = unsafe { std::slice::from_raw_parts_mut(v.base.cast::<u8>(), v.len) };
-        match disc.read(buf) {
-            got if got < 0 && total == 0 => return got,
-            ..0 => break,
-            got => {
-                total = total.saturating_add(got);
-                if (got as usize) < v.len / BLOCK {
-                    break;
-                }
+            let got = disc.read(buf, flags);
+            if got < 0 && total == 0 {
+                return got;
+            }
+            total += got.max(0);
+            if got < (v.len / BLOCK) as c_int {
+                break;
             }
         }
-    }
-    total
+        total
+    })
 }
 
 #[unsafe(no_mangle)]

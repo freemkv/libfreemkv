@@ -390,6 +390,7 @@ version = "1.8.15"
 dependencies = [
  "crossbeam-channel",
  "freemkv-aacs",
+ "freemkv-css",
  "freemkv-udf",
  "libc",
  "loom",

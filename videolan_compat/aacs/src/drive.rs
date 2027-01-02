@@ -2,8 +2,7 @@
 
 use ::drive::scsi;
 use aacs::login::{
-    self, CertRouteFailure, DataDirection, DiscKind, HostCertSupply, Login, ScsiError, ScsiResult,
-    ScsiTransport, SupplyStopped, Unlocked,
+    self, CertRouteFailure, DiscKind, HostCertSupply, Login, SupplyStopped, Unlocked,
 };
 use aacs::mkb;
 use aacs::types::HostCert;
@@ -12,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::disc::{CERT_REVOKED, MMC_FAILURE, MMC_OPEN, NO_CERT};
 use crate::log;
-use crate::shared_drive::{open_optical, why_failed};
+use crate::shared_drive::open_optical;
 
 /// The drive that a disc is in. The system goes on using it: nothing here locks the disc, lets it
 /// go or takes it from a player.
@@ -50,21 +49,21 @@ impl Drive {
     /// Logs in for the volume ID, and for the read data key of a drive that encrypts the bus.
     pub fn log_in(&mut self, certs: Certs) -> Result<Unlocked, c_int> {
         let login = authority().disc(self.disc);
-        let found = login.unlock_from(self, &mut Supply::new(certs));
+        let found = login.unlock_from(&mut self.device, &mut Supply::new(certs));
         found.map_err(failed)
     }
 
     /// Logs in for the number of this copy of the disc.
     pub fn serial(&mut self, certs: Certs) -> Result<[u8; 16], c_int> {
         let login = authority().disc(self.disc);
-        let found = login.read_media_serial(self, &mut Supply::new(certs));
+        let found = login.read_media_serial(&mut self.device, &mut Supply::new(certs));
         found.map_err(failed)?.ok_or(MMC_FAILURE)
     }
 
     /// Whether it can encrypt what it sends; it does for a disc that asks for it. `None`: it does
     /// not say without a login.
     pub fn encrypts_bus(&mut self) -> Option<bool> {
-        login::bus_encryption_capable(self)
+        login::bus_encryption_capable(&mut self.device)
     }
 }
 
@@ -102,32 +101,6 @@ impl HostCertSupply for Supply<'_> {
 
     fn is_revoked(&self, host_id: &[u8; 6]) -> bool {
         mkb::host_is_revoked(self.mkb, host_id)
-    }
-}
-
-impl ScsiTransport for Drive {
-    fn execute(
-        &mut self,
-        cdb: &[u8],
-        direction: DataDirection,
-        data: &mut [u8],
-        timeout_ms: u32,
-    ) -> Result<ScsiResult, ScsiError> {
-        let way = match direction {
-            DataDirection::FromDevice => scsi::DataDirection::FromDevice,
-            DataDirection::ToDevice => scsi::DataDirection::ToDevice,
-        };
-        match self.device.execute(cdb, way, data, timeout_ms) {
-            Ok(r) => Ok(ScsiResult {
-                status: r.status,
-                bytes_transferred: r.bytes_transferred,
-                sense: r.sense,
-            }),
-            Err(e) => {
-                let (status, sense) = why_failed(&e);
-                Err(ScsiError { status, sense })
-            }
-        }
     }
 }
 

@@ -5,6 +5,7 @@ mod error;
 pub mod halt;
 mod heartbeat;
 mod identity;
+mod login;
 pub mod scsi;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;

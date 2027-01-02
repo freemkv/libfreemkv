@@ -29,7 +29,7 @@ pub use mount::{ANCHOR_LBA, open_volume};
 pub use names::parse_udf_name;
 #[doc(hidden)]
 pub use ranges::merge_ranges;
-pub use read::{Fault, Image, SectorRead};
+pub use read::{Fault, Image, SectorRead, read_up_to_bad};
 
 use extents::MetaMap;
 use mount::{MetadataMirror, mount};
