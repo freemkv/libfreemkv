@@ -9,6 +9,9 @@ use titles::Chapter;
 // Bytes of a FieldOrder element with a 1-byte value (ID 0x9D, size, value).
 const FIELD_ORDER_LEN: usize = 3;
 
+// Bytes of one Seek entry: its ID and size (3), SeekID (3 + 4) and SeekPosition (3 + 8).
+pub(super) const SEEK_ENTRY_LEN: usize = 21;
+
 // Write an element with a 1-byte value that may be corrected later; the value's file offset.
 pub(super) fn write_byte_at<W: Write + Seek>(w: &mut W, id: u32, value: u8) -> io::Result<u64> {
     ebml::write_uint(w, id, value.into())?;
@@ -42,7 +45,7 @@ pub(super) fn write_seekhead<W: Write + Seek>(
         .chain([ebml::CUES, ebml::TAGS])
     {
         ebml::write_id(w, ebml::SEEK)?;
-        ebml::write_size(w, 18)?;
+        ebml::write_size(w, SEEK_ENTRY_LEN as u64 - 3)?;
         ebml::write_binary(w, ebml::SEEK_ID, &target.to_be_bytes())?;
         ebml::write_binary(w, ebml::SEEK_POSITION, &[0; 8])?;
         fixups.push((target, w.stream_position()? - 8));

@@ -167,6 +167,11 @@ impl BlockRef<'_> {
 }
 
 impl HeldBlock {
+    // What it holds in memory.
+    pub(super) fn bytes(&self) -> usize {
+        self.data.len() + self.block_additional.as_ref().map_or(0, Vec::len)
+    }
+
     fn block(&self) -> BlockRef<'_> {
         BlockRef {
             track_idx: self.track_idx,
@@ -181,7 +186,7 @@ impl HeldBlock {
 }
 
 /// Nanoseconds to timestamp ticks, at least 1 so a duration never truncates to 0.
-fn ns_to_ticks(ns: u64) -> u64 {
+fn duration_ticks_of(ns: u64) -> u64 {
     (ns as i64 / TIMESTAMP_SCALE_NS).max(1) as u64
 }
 
@@ -253,7 +258,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     pub(super) fn hold_block(&mut self, held: HeldBlock) {
-        self.dts_hold_bytes += held.data.len() + held.block_additional.as_ref().map_or(0, Vec::len);
+        self.dts_hold_bytes += held.bytes();
         let (lo, hi) = self.dts_hold_span.unwrap_or((held.pts_ns, held.pts_ns));
         self.dts_hold_span = Some((lo.min(held.pts_ns), hi.max(held.pts_ns)));
         self.dts_hold.push_back(held);
@@ -353,13 +358,13 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
     // Holds a block that precedes the first keyframe; past the cap the oldest are dropped.
     fn hold_before_key(&mut self, held: HeldBlock) {
-        self.pre_key_bytes += held.data.len();
+        self.pre_key_bytes += held.bytes();
         self.pre_key.push_back(held);
         while self.pre_key_bytes > DTS_HOLD_CAP_BYTES || self.pre_key.len() > DTS_HOLD_CAP_FRAMES {
             let Some(old) = self.pre_key.pop_front() else {
                 break;
             };
-            self.pre_key_bytes -= old.data.len();
+            self.pre_key_bytes -= old.bytes();
             self.dropped_pre_cluster += 1;
         }
     }
@@ -514,7 +519,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
 
         self.last_pts_ticks.insert(track_idx, pts_ticks);
-        let duration_ticks = duration_ns.map(ns_to_ticks);
+        // One past the signed range is damaged: it counts as not known.
+        let duration_ticks = duration_ns
+            .filter(|&ns| i64::try_from(ns).is_ok())
+            .map(duration_ticks_of);
         // The end, not the start: the runtime covers the last frame's display.
         if let Some(end) = self.max_block_ticks.get_mut(track_idx) {
             *end = (*end).max(pts_ticks + duration_ticks.unwrap_or(0) as i64);
@@ -541,7 +549,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
         let spu_ticks = || {
             let ns = is_vobsub.then(|| vobsub_display_ns(data)).flatten();
-            ns.filter(|&ns| ns > 0).map(ns_to_ticks)
+            ns.filter(|&ns| ns > 0).map(duration_ticks_of)
         };
         let duration_ticks = duration_ticks.or_else(spu_ticks);
         let open_end = is_subtitle && duration_ticks.is_none();
@@ -553,8 +561,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // RFC 9559 5.1.3.5.3: a BlockGroup states its duration where the track has a default one.
         let grouped = discard_padding_ns != 0 || block_additional.is_some();
         let default_ns = traits.default_duration_ns;
-        let duration_ticks =
-            duration_ticks.or_else(|| (grouped && default_ns > 0).then(|| ns_to_ticks(default_ns)));
+        let duration_ticks = duration_ticks
+            .or_else(|| (grouped && default_ns > 0).then(|| duration_ticks_of(default_ns)));
         // A BlockGroup has no keyframe bit: a ReferenceBlock says the frame needs another one.
         // Video names its keyframe; sound (TrueHD between major syncs) says 0, "not known"
         // (RFC 9559 5.1.3.5.5). Subtitles never need one.

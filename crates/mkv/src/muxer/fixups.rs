@@ -118,8 +118,8 @@ pub(super) struct ChannelFixup {
 /// only TrueHD names need it).
 pub(super) type Layout = (u8, u8);
 
-// The layout text of a generated label for `channels`; always 3 bytes ("7.1"). Named as
-// `correct_truehd_stream` names it.
+// The layout text of a generated label for `channels`; always 3 bytes ("7.1"). A layout without
+// a name of its own goes by its count.
 fn layout_text((channels, lfe): Layout) -> Option<String> {
     use titles::AudioChannels;
     let layout = match AudioChannels::from_layout(channels.saturating_sub(lfe), lfe) {
@@ -261,7 +261,7 @@ pub(super) struct PgsForcedFixup {
 }
 
 // Deferred FlagInterlaced correction state for one video track: every
-// picture's `progressive()` verdict is tallied and the header byte is
+// picture's `field_order()` verdict is tallied and the header byte is
 // corrected to the majority at `finish()`.
 pub(super) struct FlagInterlacedFixup {
     /// Absolute file offset of the 1-byte `FlagInterlaced` value in the Tracks element.

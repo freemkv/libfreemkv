@@ -8,7 +8,7 @@ use super::ebml_read::{
     checked_size, read_string_bounded, read_uint_bounded,
 };
 use super::header::{MAX_CHAPTERS, MAX_CHAPTERS_BYTES, parse_chapters, read_chapters_buf};
-use super::pcm_infer::PCM_PROBE_BYTES;
+use super::pcm_infer::{DTS_PROBE_BYTES, PCM_PROBE_BYTES};
 use super::track::{TrackTable, parse_track, ts_pid_for_track};
 use super::write_setup::{
     MAX_WAITING_DEPS, MVC_PAIR_WINDOW, apply_coding_to_track, extract_mvc_params,
@@ -879,7 +879,13 @@ fn a_sub_44100_sampling_frequency_is_unknown_not_48k() {
         let number = uint(ebml::TRACK_NUMBER, 1);
         let body = [number, uint(ebml::TRACK_TYPE, 2), codec, audio].concat();
         let mut inflate_left = MAX_CODEC_PRIVATE_TOTAL;
-        let track = parse_track(&mut &body[..], body.len() as u64, &mut inflate_left).unwrap();
+        let track = parse_track(
+            &mut &body[..],
+            body.len() as u64,
+            &mut inflate_left,
+            &mut false,
+        )
+        .unwrap();
         let Some(Stream::Audio(a)) = track.stream else {
             panic!("{rate}: no audio stream");
         };
@@ -1284,6 +1290,27 @@ fn frames_read_ahead_of_a_fault_come_out_first() {
     assert_eq!(fault.kind(), io::ErrorKind::Other);
 }
 
+// A Stop ends the open or the read at once: what was read ahead is not wanted any more.
+#[test]
+fn a_stop_waits_for_nothing() {
+    let is_stop = |e: &io::Error| e.kind() == io::ErrorKind::Other;
+    let open = |entries: &[Vec<u8>], blocks: &[Vec<u8>]| {
+        let source = Cursor::new(mkv(entries, &blocks.concat())).chain(Fault);
+        MkvStream::open_with_stop(source, is_stop)
+    };
+    // `open` reads ahead to the first DTS frame.
+    let dts = [video_entry(), entry(2, 2, ebml::CODEC_DTS, &[])];
+    let stopped = open(&dts, &[block_at(1, 0, &[1])]).err().unwrap();
+    assert!(is_stop(&stopped));
+
+    // A VC-1 frame waits for the next anchor.
+    let private = el(ebml::CODEC_PRIVATE, &vfw_header(b"WVC1"));
+    let vc1 = [entry(1, 1, ebml::CODEC_VC1, &private)];
+    let i_picture = [0, 0, 1, 0x0F, 0xC0, 0, 0, 0, 0, 0, 0, 0, 1, 0x0D, 0xC0];
+    let mut s = open(&vc1, &[block_at(1, 0, &i_picture)]).unwrap();
+    assert!(is_stop(&s.read().unwrap_err()));
+}
+
 // An output that fails while the flag is set.
 #[derive(Clone, Default)]
 struct Flaky(SharedOut, std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -1341,6 +1368,41 @@ fn a_failed_write_fails_every_later_write_and_finish() {
     }
 }
 
+// The 3D merge holds the base frame: that it was not written must be said all the same.
+#[test]
+fn a_3d_title_takes_no_frame_after_a_failed_write() {
+    let out = Flaky::default();
+    let mut s =
+        MkvStream::create(Box::new(out.clone()), &mvc_title(), &Default::default()).unwrap();
+    let dep = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
+    let frames = mvc_frames(&dep, 0);
+    s.write(&frames[0]).unwrap();
+    out.fail(true);
+    s.write(&frames[1]).unwrap_err();
+    out.fail(false);
+    let e = s.write(&frames[2]).unwrap_err();
+    let held = e.get_ref().and_then(|e| e.downcast_ref());
+    assert_eq!(held, Some(&packetizer::Error::Closed));
+}
+
+#[test]
+fn a_frame_of_no_stream_is_refused() {
+    let dep = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
+    for title in [h264_title([ac3(0x1100)]), mvc_title()] {
+        let (_, mut s) = writer(&title);
+        s.write(&pes_frame(0, 0, true, vec![0x65, 0x88])).unwrap();
+        if s.mvc.is_some() {
+            s.write(&pes_frame(1, 0, true, dep.clone())).unwrap();
+        }
+        let e = s.write(&pes_frame(9, 0, true, vec![1])).unwrap_err();
+        let held = crate::error::held(&e);
+        assert!(
+            matches!(held, Some(crate::Error::TrackRange { track: 9, .. })),
+            "{held:?}"
+        );
+    }
+}
+
 // ── What a file holds after `finish` ─────────────────────────
 
 #[test]
@@ -1393,6 +1455,21 @@ fn the_pending_frame_cap_builds_the_muxer_and_keeps_later_frames() {
     };
     assert_eq!((count(0, 0xB0), count(1, 0xA1)), (10, 10));
     assert_eq!(back.len(), 20 + count(1, 0xA0), "frames on the wrong track");
+}
+
+#[test]
+fn the_wait_for_the_first_picture_is_bounded_in_bytes() {
+    const SIZE: usize = 4 << 20;
+    let (_, mut s) = writer(&h264_title([ac3(0x1100)]));
+    let ((), events) = crate::testlog::capture(|| {
+        for i in 0..=(MAX_PENDING_BYTES / SIZE) as i64 {
+            assert!(matches!(s.mode, Mode::Write(WriteMode::Pending(_))));
+            s.write(&pes_frame(1, i * MS, true, vec![0xA0; SIZE]))
+                .unwrap();
+        }
+    });
+    assert!(matches!(s.mode, Mode::Write(WriteMode::Active(_))));
+    assert_eq!(warnings(&events, "no video frame among the first"), 1);
 }
 
 #[test]
@@ -1683,11 +1760,74 @@ fn a_stray_early_sound_frame_does_not_move_the_file() {
             source: Some(packetizer::SourcePos::at_byte(byte)),
             ..pes_frame(track, pts, true, vec![0xA0; 8])
         });
-        let back = read_all(mux(&three_track_title(true), &frames));
+        let (out, mut s) = writer(&three_track_title(true));
+        let lost = packetizer::LostUnits::default();
+        s.set_lost(lost.clone());
+        for f in &frames {
+            s.write(f).unwrap();
+        }
+        s.finish().unwrap();
+        assert_eq!(lost.get(), if stray { 2 } else { 0 });
+        let back = read_all(out.bytes());
         assert_eq!(pts_of(&back, 0), [if stray { 0 } else { HOUR }]);
         let sound = pts_of(&back, 1);
         assert_eq!((sound[0], sound.len() == 1), (0, stray));
     }
+}
+
+#[test]
+fn sound_before_the_in_mark_is_counted_in_the_writers_report() {
+    let mut title = three_track_title(true);
+    title.clips = vec![clip("", 36_000, 0)];
+    let frames = [(1, 500), (1, 900), (0, 1000)]
+        .map(|(track, ms)| pes_frame(track, ms * MS, true, vec![1; 8]));
+    let (_, events) = crate::testlog::capture(|| mux(&title, &frames));
+    let mut said = events.iter();
+    let said = said.find(|e| e.message().contains("before the first cluster"));
+    assert_eq!(said.and_then(|e| e.field("dropped")), Some("1"));
+}
+
+// A damaged time that only the whole title shows is counted at the end.
+#[test]
+fn what_the_muxer_loses_reaches_the_callers_count() {
+    let mut title = h264_title([]);
+    title.clips = vec![Clip {
+        feed_span: Some((0, 1_000_000)),
+        ..clip("", 0, 4_500_000)
+    }];
+    let (_, mut s) = writer(&title);
+    let lost = packetizer::LostUnits::default();
+    s.set_lost(lost.clone());
+    for i in 0..250i64 {
+        let far = if i == 126 { 3_600 * SEC } else { 0 };
+        let mut f = pes_frame(0, i * 40 * MS + far, i % 12 == 0, vec![1; 16]);
+        f.source = Some(packetizer::SourcePos::at_byte(i as u64 * 100));
+        s.write(&f).unwrap();
+    }
+    s.finish().unwrap();
+    // The picture, and the five up to the next keyframe that may be predicted from it.
+    assert_eq!(lost.get(), 6);
+}
+
+// The diagnostic log is on inside `capture`.
+#[test]
+fn the_opening_is_captured_beside_the_named_output() {
+    let path = std::env::temp_dir().join(format!("fmk-opening-{}.mkv", std::process::id()));
+    let options = WriteOptions {
+        output_path: Some(&path),
+        ..Default::default()
+    };
+    crate::testlog::capture(|| {
+        let out = Box::new(SharedOut::default());
+        let mut s = MkvStream::create(out, &h264_title([]), &options).unwrap();
+        s.write(&pes_frame(0, 0, true, vec![7; 16])).unwrap();
+        s.finish().unwrap();
+    });
+    let mut side = path.into_os_string();
+    side.push(".opening.bin");
+    let captured = std::fs::read(&side).unwrap();
+    let _ = std::fs::remove_file(&side);
+    assert!(captured.ends_with(&[7; 16]));
 }
 
 // A sound track whose every packet lies outside the clip is left empty: it is named.
@@ -1838,9 +1978,9 @@ fn a_pcm_track_after_thousands_of_small_blocks_resolves_its_depth() {
     assert_eq!(payloads(&frames), vec![[0x12, 0x34, 0].repeat(192); 30]);
 }
 
-// 250 MiB of video blocks: `open` stops holding them at its byte cap.
+// 250 MiB of video blocks: `open` stops holding them at the byte cap of its read-ahead.
 #[test]
-fn pcm_depth_probe_is_memory_bounded() {
+fn the_read_ahead_at_open_is_memory_bounded() {
     struct Repeated {
         block: Vec<u8>,
         left: usize,
@@ -1857,21 +1997,33 @@ fn pcm_depth_probe_is_memory_bounded() {
         }
     }
     const SIZE: usize = 256 << 10;
+    let dts = [video_entry(), entry(2, 2, ebml::CODEC_DTS, &[])];
+    let pcm = video_and_pcm();
+    let unknown = Codec::Unknown(0);
     // No PCM frame, or one whose size fits 16 and 24 bits: no evidence.
-    for pcm in [vec![], block_at(2, 0, &[0; 96 * 2 * 3])] {
+    for (entries, first, cap, codec) in [
+        (&pcm, vec![], PCM_PROBE_BYTES, unknown),
+        (
+            &pcm,
+            block_at(2, 0, &[0; 96 * 2 * 3]),
+            PCM_PROBE_BYTES,
+            unknown,
+        ),
+        (&dts, vec![], DTS_PROBE_BYTES, Codec::Dts),
+    ] {
         let video = Repeated {
             block: block_at(1, 0, &[0; SIZE]),
             left: 999,
             at: 0,
         };
-        let start = Cursor::new(mkv(&video_and_pcm(), &pcm));
+        let start = Cursor::new(mkv(entries, &first));
         let s = MkvStream::open(start.chain(video)).unwrap();
         let Mode::Read(rs) = &s.mode else {
             panic!("expected a read stream");
         };
         let held: usize = rs.pending.iter().map(|f| f.data.len()).sum();
-        assert!(held <= PCM_PROBE_BYTES + SIZE + (1 << 10), "{held}");
-        assert_eq!(codecs(&s)[1], Codec::Unknown(0));
+        assert!(held <= cap + SIZE + (1 << 10), "{held}");
+        assert_eq!(codecs(&s)[1], codec);
     }
 }
 
@@ -1888,6 +2040,11 @@ fn lpcm_bit_depth_follows_the_parser_codec_private() {
         .map(|t| t.bit_depth)
         .collect();
     assert_eq!(depths, [24, 16, 24]);
+
+    // The same when it comes after `create`.
+    let (_, mut s) = writer(&title);
+    assert!(s.set_codec_private(1, b"DVLP\x10").unwrap());
+    assert_eq!(pending_tracks(&s)[1].bit_depth, 16);
 }
 
 // ── The probe ────────────────────────────────────────────────

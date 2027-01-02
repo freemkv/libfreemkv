@@ -177,11 +177,13 @@ fn base_view_private(mut cp: Vec<u8>) -> Vec<u8> {
     cp
 }
 
-// Decode one TrackEntry body. `inflate_left` is what the file's tracks may still inflate.
+// Decode one TrackEntry body. `inflate_left` is what the file's tracks may still inflate,
+// `bad_text` whether text that is not UTF-8 was reported.
 pub(super) fn parse_track(
     r: &mut impl Read,
     size: u64,
     inflate_left: &mut usize,
+    bad_text: &mut bool,
 ) -> io::Result<ParsedTrack> {
     let (mut ttype, mut tnum) = (0u64, 0u16);
     /// RFC 9559 §5.1.4.1.13 gives DefaultDuration as nanoseconds per frame with
@@ -228,7 +230,7 @@ pub(super) fn parse_track(
             }
             // An empty one keeps the default.
             ebml::LANGUAGE if cs > 0 => {
-                let text = read_header_text(r, cs)?.unwrap_or_else(|| "und".into());
+                let text = read_header_text(r, cs, bad_text)?.unwrap_or_else(|| "und".into());
                 // RFC 9559 12: an ISO 639-2 code may carry a country, as in "fre-ca".
                 lang = match text.split_once('-') {
                     Some((code, _))
@@ -240,8 +242,8 @@ pub(super) fn parse_track(
                 };
                 stated = true;
             }
-            LANGUAGE_BCP47 => bcp47 = Some(read_header_text(r, cs)?),
-            ebml::TRACK_NAME => name = read_header_text(r, cs)?.unwrap_or_default(),
+            LANGUAGE_BCP47 => bcp47 = Some(read_header_text(r, cs, bad_text)?),
+            ebml::TRACK_NAME => name = read_header_text(r, cs, bad_text)?.unwrap_or_default(),
             ebml::FLAG_FORCED => forced = read_uint_bounded(r, cs)? != 0,
             ebml::FLAG_DEFAULT => flag_default = read_uint_or(r, cs, 1)? != 0,
             ebml::VIDEO => video = parse_video(r, cs)?,
@@ -496,7 +498,8 @@ pub(super) fn parse_track(
             channels,
             unread: false,
         },
-        undecodable: enc.undecodable,
+        // Without a type it is a track like any other, and what it holds is missing.
+        undecodable: enc.undecodable || ttype == 0,
     })
 }
 

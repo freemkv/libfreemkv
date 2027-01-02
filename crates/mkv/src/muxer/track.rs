@@ -6,37 +6,52 @@ use titles::cicp::cicp_for_video;
 use titles::language::language_or_und;
 use titles::{AudioStream, Codec, CodecKind, HdrFormat, SubtitleStream, VideoStream};
 
-/// MKV track definition (built from disc stream metadata).
+/// What the file states of one track. [`MkvTrack::from_stream`] makes it from a stream of a title.
+/// A rate, a duration, a bit depth or a picture width of 0 is not known and left out.
 pub struct MkvTrack {
-    pub track_type: u64, // 1=video, 2=audio, 17=subtitle
+    /// TrackType: 1 video, 2 audio, 17 subtitle.
+    pub track_type: u64,
+    /// Matroska CodecID, such as `V_MPEGH/ISO/HEVC`.
     pub codec_id: &'static str,
+    /// ISO 639-2 code, or `und`.
     pub language: String,
-    pub name: String, // Track name / label (e.g. "English (Lossless)")
+    /// Name that a player shows, such as "English (Lossless)". Left out when empty.
+    pub name: String,
+    /// What a decoder needs before the first frame, in the form Matroska gives the codec.
     pub codec_private: Option<Vec<u8>>,
+    /// Whether a player picks it when the viewer chose nothing.
     pub is_default: bool,
+    /// Whether it is a subtitle for what even viewers of the original language need.
     pub is_forced: bool,
-    // Video-specific
+    /// Width of the coded picture.
     pub pixel_width: u32,
+    /// Height of the coded picture.
     pub pixel_height: u32,
-    pub default_duration_ns: u64, // nanoseconds per frame (0 = unknown)
-    pub display_width: u32,       // display aspect ratio width (0 = same as pixel)
-    pub display_height: u32,      // display aspect ratio height (0 = same as pixel)
-    // HDR colour metadata
-    pub colour_matrix: u8,    // MatrixCoefficients (9=bt2020nc)
-    pub colour_transfer: u8,  // TransferCharacteristics (16=smpte2084/PQ)
-    pub colour_primaries: u8, // Primaries (9=bt2020)
-    pub colour_range: u8,     // Range (1=tv/limited)
-    // Scan type. `interlaced` drives FlagInterlaced (0x9A): true → 1
-    // (interlaced), false → 2 (progressive). `field_order` (0x9D) is only
-    // meaningful when interlaced; `FIELD_ORDER_UNDETERMINED` omits it.
+    /// Nanoseconds per frame.
+    pub default_duration_ns: u64,
+    /// Width at which the picture has its shape.
+    pub display_width: u32,
+    /// Height that goes with `display_width`.
+    pub display_height: u32,
+    /// MatrixCoefficients of ITU-T H.273 (9 = BT.2020).
+    pub colour_matrix: u8,
+    /// TransferCharacteristics of ITU-T H.273 (16 = PQ).
+    pub colour_transfer: u8,
+    /// Primaries of ITU-T H.273 (9 = BT.2020).
+    pub colour_primaries: u8,
+    /// Range: 1 limited, 2 full.
+    pub colour_range: u8,
+    /// Whether the pictures are two fields.
     pub interlaced: bool,
+    /// FieldOrder of an interlaced track: 1 top field first, 6 bottom field first, 255 not known.
     pub field_order: u8,
-    // Audio-specific
+    /// Samples a second.
     pub sample_rate: f64,
+    /// Channels, the LFE included.
     pub channels: u8,
+    /// Bits of a PCM sample.
     pub bit_depth: u8,
-    // Dolby Vision: the dvcC (DOVIDecoderConfigurationRecord) for the DV layer,
-    // emitted as a BlockAdditionMapping. `None` for non-DV tracks.
+    /// The Dolby Vision configuration record (`dvcC`) of a Dolby Vision layer.
     pub dv_config: Option<Vec<u8>>,
     /// HDR10 static metadata measured from the bitstream (HEVC SEI), or `None`
     /// when the stream carried no HDR10 SEI. Set from the first coded picture's
@@ -85,6 +100,13 @@ fn codec_id(codec: Codec, kind: CodecKind) -> Option<&'static str> {
     (codec.kind() == kind).then_some(id)
 }
 
+// The width at which a picture of `w`x`h` has the shape `an:ad`. In u64, for a ratio of any
+// size; `w` where the result has no u32.
+pub(crate) fn display_width((w, h): (u32, u32), (an, ad): (u32, u32)) -> u32 {
+    let dw = (u64::from(h) * u64::from(an) + u64::from(ad) / 2) / u64::from(ad);
+    u32::try_from(dw).unwrap_or(w)
+}
+
 // Whether `s` has a Matroska CodecID.
 pub(crate) fn is_mappable(s: &titles::Stream) -> bool {
     match s {
@@ -107,12 +129,15 @@ pub fn fit_refusal(s: &titles::Stream) -> Option<packetizer::SkipReason> {
 // Test shorthands for [`MkvTrack::from_stream`] on a stream known to be mappable.
 #[cfg(any(test, feature = "test-util"))]
 impl MkvTrack {
+    /// The track of a video stream.
     pub fn video(v: &VideoStream) -> Self {
         Self::try_video(v).expect("mappable video codec")
     }
+    /// The track of an audio stream.
     pub fn audio(a: &AudioStream) -> Self {
         Self::try_audio(a).expect("mappable audio codec")
     }
+    /// The track of a subtitle stream.
     pub fn subtitle(s: &SubtitleStream) -> Self {
         Self::try_subtitle(s).expect("mappable subtitle codec")
     }
@@ -186,13 +211,9 @@ impl MkvTrack {
         // HD/UHD/BD is square-pixel so display == pixel. DVD (720x480/576) is
         // anamorphic — coded pixels aren't square, so derive width from the DAR
         // (e.g. 720x576 16:9 -> 1024x576) or players show 5:4/3:2 instead of 16:9.
-        let (display_width, display_height) = match v.display_aspect {
-            // u64: a caller-supplied ratio must not overflow; an unrepresentable width keeps (w, h).
-            Some((an, ad)) if an > 0 && ad > 0 && h > 0 => {
-                let dw = (u64::from(h) * u64::from(an) + u64::from(ad) / 2) / u64::from(ad);
-                u32::try_from(dw).map_or((w, h), |dw| (dw, h))
-            }
-            _ => (w, h),
+        let display_width = match v.display_aspect {
+            Some((an, ad)) if an > 0 && ad > 0 && h > 0 => display_width((w, h), (an, ad)),
+            _ => w,
         };
         if v.hdr == HdrFormat::DolbyVision && !v.secondary {
             tracing::warn!(
@@ -210,7 +231,7 @@ impl MkvTrack {
             // frame rate, or "Variable". The elementary stream already signals interlace.
             default_duration_ns,
             display_width,
-            display_height,
+            display_height: h,
             colour_matrix: matrix,
             colour_transfer: transfer,
             colour_primaries: primaries,

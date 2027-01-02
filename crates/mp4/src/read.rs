@@ -145,7 +145,7 @@ impl TrackTables {
             return None;
         }
         // Samples the stsc did not place have no known location, so the walk ends with its
-        // chunks; `from_reader` drops such a track by `runs_capacity` before this.
+        // chunks; `Shared::track` drops such a track by `runs_capacity` before this.
         if at.in_chunk == 0 {
             while self.runs.get(at.run)?.0 <= at.chunk {
                 at.run += 1;
@@ -255,11 +255,12 @@ impl Damage {
     }
 }
 
-/// MP4 reader: a [`FrameSource`] that emits a file's samples as PES frames.
-/// Generic over the backing reader so it works over a `File` (the `mp4://`
-/// source) or an in-memory `Cursor` (round-trip tests).
+/// Reads the samples of an MP4 file as frames, through [`FrameSource`], in the order in which they
+/// are decoded. The reads are small: pass a buffered reader.
 pub struct Mp4Reader<R: Read + Seek> {
     file: R,
+    /// Where `file` stands, once a sample was read.
+    pos: Option<u64>,
     /// Length of the backing file at open: samples past it are left out.
     file_len: u64,
     title: DiscTitle,
@@ -320,7 +321,8 @@ struct Shared {
 }
 
 impl<R: Read + Seek> Mp4Reader<R> {
-    /// Index an already-opened seekable MP4 reader.
+    /// Read the index of the file `file`; no sample is read yet, but for one of each DTS or MPEG
+    /// audio track. `name` becomes the `playlist` of the title.
     pub fn from_reader(mut file: R, name: String) -> io::Result<Self> {
         let file_len = file.seek(SeekFrom::End(0))?;
         let moov = read_moov(&mut file)?;
@@ -341,10 +343,27 @@ impl<R: Read + Seek> Mp4Reader<R> {
         shared.title.playlist = name;
         let mut tracks: Vec<TrackTables> = Vec::new();
 
-        // The cap bounds the list for a crafted moov, and keeps the per-track PID within u16.
-        let mut traks: Vec<_> = boxes(&moov, b"trak").take(MAX_TRACKS).collect();
-        // Mapped tracks first (stable), so an unmapped one never shifts their index or PID.
-        traks.sort_by_cached_key(|t| !mapped_entry(t));
+        // Mapped tracks first, so an unmapped one never shifts their index or PID. The cap
+        // bounds the list for a crafted moov, and keeps the per-track PID within u16.
+        let (mut traks, mut unmapped, mut total) = (Vec::new(), Vec::new(), 0usize);
+        for trak in boxes(&moov, b"trak") {
+            total += 1;
+            let list = if mapped_entry(trak) {
+                &mut traks
+            } else {
+                &mut unmapped
+            };
+            if list.len() < MAX_TRACKS {
+                list.push(trak);
+            }
+        }
+        traks.extend(unmapped);
+        traks.truncate(MAX_TRACKS);
+        if total > traks.len() {
+            let kept = traks.len();
+            tracing::warn!(target: "mp4", total, kept, "mp4: too many tracks; the rest is left out");
+            shared.damage.hit(0);
+        }
         // A trak with too large a size swallows the ones after it.
         let swallowed =
             (traks.iter()).any(|t| find_box(t, b"trak").is_some() || hides(t, &[b"trak"]));
@@ -394,6 +413,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
 
         Ok(Self {
             file,
+            pos: None,
             file_len,
             title,
             tracks,
@@ -442,6 +462,9 @@ impl Shared {
             StsdInfo::unknown()
         });
         let (codec, width, height) = (info.codec, info.width, info.height);
+        let rate = info
+            .dts_max_rate
+            .unwrap_or_else(|| audio_rate(info.sample_rate, timescale, info.dts_hd));
         let over = info.config_over
             || (info.config.as_ref()).is_some_and(|c| c.len() > self.config_left.min(MAX_CONFIG));
         let config = info.config.filter(|_| !over);
@@ -450,6 +473,8 @@ impl Shared {
             notes.damaged("codec configuration is too large; it is left out");
         } else if video && matches!(codec, Codec::H264 | Codec::Hevc) && config.is_none() {
             notes.damaged("video track has no codec configuration; it may not decode");
+        } else if codec == Codec::Aac && config.is_none() {
+            notes.damaged("AAC track has no readable codec configuration; it may not decode");
         }
         if info.hidden {
             notes.damaged("a damaged box hides the video track's colour or Dolby Vision data");
@@ -487,10 +512,7 @@ impl Shared {
                 codec,
                 channels: audio_layout(info.channels, info.layout),
                 language: language.as_deref().unwrap_or("und").into(),
-                sample_rate: SampleRate::from_hz(
-                    (info.dts_max_rate)
-                        .unwrap_or_else(|| audio_rate(info.sample_rate, timescale, info.dts_hd)),
-                ),
+                sample_rate: SampleRate::from_hz(rate),
                 secondary: false,
                 purpose: LabelPurpose::Normal,
                 label: Default::default(),
@@ -534,6 +556,9 @@ impl Shared {
         // Without samples in `stts` either, the track is merely empty.
         if !table.present && (timed > 0 || !unread_tail(stbl).is_empty()) {
             notes.hit(0, "no readable sample size table; track has no samples");
+        } else if table.present && table.declared == 0 && timed > 0 {
+            let what = "the size table is empty; track has no samples";
+            notes.hit(0, format_args!("{timed} samples have times but {what}"));
         }
         let budget = if table.fixed {
             self.fixed_left.min(self.table_left)
@@ -730,18 +755,33 @@ impl Shared {
         }
         samples.edit_ticks = elst_offset_ticks(&entries, self.movie_timescale, timescale, track);
 
-        // A coded size the resolution does not stand for is carried to a remux.
-        if let DiscStream::Video(v) = &stream {
-            let (w, h) = (u32::from(width), u32::from(height));
-            let coded = (w, packetizer::picture::picture_lines(w, h));
-            if width != 0 && height != 0 && v.resolution.pixels() != Some(coded) {
-                let shown = (w, packetizer::picture::shown_lines(w, h, v.display_aspect));
-                (self.title.selection_evidence.declared).push(DeclaredTrack {
-                    pid: v.pid,
-                    pixels: Some(shown),
-                    ..Default::default()
-                });
+        // What the stream's own fields have no name for is carried to a remux.
+        let mut declared = DeclaredTrack::default();
+        match &stream {
+            DiscStream::Video(v) => {
+                let (w, h) = (u32::from(width), u32::from(height));
+                let coded = (w, packetizer::picture::picture_lines(w, h));
+                if width != 0 && height != 0 && v.resolution.pixels() != Some(coded) {
+                    let shown = packetizer::picture::shown_lines(w, h, v.display_aspect);
+                    declared.pixels = Some((w, shown));
+                }
             }
+            DiscStream::Audio(a) => {
+                // Without a rate in the entry, `rate` may be any timescale.
+                let stated =
+                    info.dts_max_rate.is_some() || !matches!(info.sample_rate, 0 | 1 | 0xFFFF);
+                let unnamed = a.sample_rate == SampleRate::Unknown && stated;
+                declared.sample_rate_hz = unnamed.then_some(rate);
+                declared.channels = (a.channels == AudioChannels::Unknown)
+                    .then(|| u8::try_from(info.channels).ok())
+                    .flatten()
+                    .filter(|&n| n != 0);
+            }
+            DiscStream::Subtitle(_) => {}
+        }
+        if declared != DeclaredTrack::default() {
+            declared.pid = stream.pid();
+            self.title.selection_evidence.declared.push(declared);
         }
         Ok((stream, config, Some(samples)))
     }
@@ -786,9 +826,21 @@ impl<R: Read + Seek + Send> FrameSource for Mp4Reader<R> {
                 None => return Ok(None),
             }
         };
-        self.file.seek(SeekFrom::Start(s.offset))?;
+        // Relative, so that a buffered reader keeps its buffer. After an error the place is
+        // not known.
+        let step = self
+            .pos
+            .take()
+            .and_then(|pos| i64::try_from(i128::from(s.offset) - i128::from(pos)).ok());
+        match step {
+            Some(step) => self.file.seek_relative(step)?,
+            None => {
+                self.file.seek(SeekFrom::Start(s.offset))?;
+            }
+        }
         let mut data = vec![0u8; s.size as usize];
         self.file.read_exact(&mut data)?;
+        self.pos = Some(s.offset + u64::from(s.size));
         Ok(Some(Frame {
             discard_padding_ns: 0,
             track: s.track,

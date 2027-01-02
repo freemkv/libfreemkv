@@ -1,7 +1,7 @@
 //! What the write side holds before the header: pending frames, the MVC merge, track setup.
 
 use super::{MAX_PENDING_BYTES, MAX_PENDING_FRAMES};
-use crate::muxer::{MkvMuxer, MkvTrack};
+use crate::muxer::{MkvMuxer, MkvTrack, display_width};
 use crate::{WriteSeek, ebml};
 use packetizer::timeline::{MAX_RUN, outlier_run};
 use std::collections::{BTreeMap, HashMap};
@@ -178,9 +178,8 @@ pub(super) struct MvcMerge {
     /// Muxer track index of the base view — where the dependent AU is attached
     /// as a `BlockAdditional` and where `mvc_params` (the `mvcC` mapping) lives.
     pub(super) base_track_idx: usize,
-    /// `title.streams` index → muxer track index. The dependent maps to `None`
-    /// (it becomes a BlockAdditional, not a track); every other stream shifts
-    /// down by one if it followed the dependent in stream order.
+    /// `title.streams` index → muxer track index. `None` for the dependent view, which becomes
+    /// BlockAdditionals, and for a stream that is left out; later streams move up.
     pub(super) stream_to_track: Vec<Option<usize>>,
     /// Base frames (decode order) awaiting their dependent or a window flush.
     pub(super) pending_base: std::collections::VecDeque<PendingBase>,
@@ -202,13 +201,15 @@ pub(super) struct MvcMerge {
 }
 
 impl MvcMerge {
-    // Muxer track of a frame that is neither the base nor the dependent view
-    // (`Some(None)` = unmapped, dropped); `None` when the frame needs `ingest`.
+    // Muxer track of a frame that is neither the base nor the dependent view (`Some(None)` =
+    // unmapped, dropped; a stream the title does not have keeps its number, for the muxer to
+    // refuse); `None` when the frame needs `ingest`.
     pub(super) fn passthrough_track(&self, track: usize) -> Option<Option<usize>> {
         if track == self.base_stream_idx || track == self.dep_stream_idx {
             return None;
         }
-        Some(self.stream_to_track.get(track).copied().flatten())
+        let mapped = self.stream_to_track.get(track).copied();
+        Some(mapped.unwrap_or(Some(track)))
     }
 
     fn base_bytes(&self) -> usize {
@@ -342,7 +343,7 @@ pub(super) fn apply_coding_to_track(
     match coding.and_then(|c| c.field_order()) {
         Some(FieldOrder::Tff) => track.field_order = ebml::FIELD_ORDER_TFF,
         Some(FieldOrder::Bff) => track.field_order = ebml::FIELD_ORDER_BFF,
-        // The coded picture overrides the declared 480i/576i, as it does above.
+        // The coded picture overrides the declared 480i/576i.
         Some(FieldOrder::Progressive) => {
             track.field_order = ebml::FIELD_ORDER_UNDETERMINED;
             tracing::debug!(
@@ -378,9 +379,9 @@ pub(super) fn apply_coding_to_track(
 
 // A picture of `w`x`h` shown in the shape `an:ad`.
 fn set_picture(track: &mut MkvTrack, (w, h): (u32, u32), (an, ad): (u32, u32)) {
-    let dw = (u64::from(h) * u64::from(an) + u64::from(ad) / 2) / u64::from(ad);
     (track.pixel_width, track.pixel_height) = (w, h);
-    (track.display_width, track.display_height) = (u32::try_from(dw).unwrap_or(w).max(1), h);
+    track.display_width = display_width((w, h), (an, ad)).max(1);
+    track.display_height = h;
 }
 
 // What the source container declares of `s`.

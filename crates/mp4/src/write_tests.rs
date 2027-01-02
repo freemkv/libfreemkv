@@ -125,6 +125,7 @@ fn track(media: Media, track_id: u32, pts: &[i64]) -> Track {
         height: 16,
         aspect: None,
         colr: None,
+        dolby_vision: false,
         language: LANG_UND,
         audio_entry,
         audio_timescale: 48_000,
@@ -176,6 +177,7 @@ fn fit_report_takes_the_audio_mp4_can_describe_and_no_subtitle() {
         (audio(Codec::Ac3Plus), None, None),
         (audio(Codec::Dts), None, None),
         (audio(Codec::DtsHdMa), None, None),
+        (audio(Codec::DtsHdHr), None, None),
         (audio(Codec::Mp2), None, None),
         (audio(Codec::Mp3), None, None),
         (audio(Codec::Aac), Some(vec![0x11, 0x90]), None),
@@ -186,6 +188,12 @@ fn fit_report_takes_the_audio_mp4_can_describe_and_no_subtitle() {
         (sub(Codec::Unknown(0)), None, text),
         (sub(Codec::DvdSub), None, bitmap),
         (sub(Codec::Pgs), None, bitmap),
+        // One video track to a file, whatever the title calls it.
+        (
+            DiscStream::Video(video_stream(0x1012, Codec::H264)),
+            Some(vec![1]),
+            Some(SkipReason::SecondaryVideo),
+        ),
     ];
     let (mut streams, mut included, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for (i, (stream, private, why)) in rows.into_iter().enumerate() {
@@ -354,7 +362,11 @@ fn a_moov_larger_than_the_hole_goes_to_the_end() {
     for i in 0..3 {
         s.write(&picture(i * 40 * MS, i == 0)).unwrap();
     }
-    s.finish().unwrap();
+    let said = warnings(&mut s);
+    assert!(
+        said.iter().any(|e| e.message().contains("index")),
+        "{said:?}"
+    );
     let buf = s.writer.into_inner();
     let kinds: Vec<[u8; 4]> = boxes(&buf).iter().map(|b| b.0).collect();
     assert_eq!(kinds, [*b"ftyp", *b"free", *b"mdat", *b"moov"]);
@@ -393,6 +405,12 @@ fn the_reserve_follows_the_samples_a_title_can_have() {
         frame_rate: FrameRate::Unknown,
         ..main_video()
     });
+    let sound = |codec, hz| {
+        DiscStream::Audio(AudioStream {
+            sample_rate: SampleRate::from_hz(hz),
+            ..audio_stream(0x1100, codec)
+        })
+    };
     let mut nine = vec![hevc()];
     nine.extend((0..8).map(|_| audio(Codec::Ac3)));
     for (streams, secs, mib) in [
@@ -405,6 +423,10 @@ fn the_reserve_follows_the_samples_a_title_can_have() {
         // 512, 1536 and 1024 samples in a frame.
         (vec![audio(Codec::Dts)], 100_000.0, 184),
         (vec![audio(Codec::Ac3)], 100_000.0, 64),
+        (vec![audio(Codec::Mp3)], 100_000.0, 84),
+        // A DTS frame counts core samples, at most 48 kHz. An unknown rate counts as 48 kHz.
+        (vec![sound(Codec::DtsHdMa, 96_000)], 100_000.0, 184),
+        (vec![sound(Codec::Ac3, 0)], 100_000.0, 64),
         (
             vec![hevc(), audio(Codec::Aac), audio(Codec::Aac)],
             10_800.0,
@@ -435,6 +457,52 @@ fn write_after_finish_is_rejected() {
     let err = s.write(&picture(40 * MS, false)).unwrap_err();
     let err: packetizer::Error = err.downcast().unwrap();
     assert_eq!(err, packetizer::Error::Closed);
+}
+
+// An output that is full once it took `left` more bytes.
+struct Full {
+    out: Out,
+    left: usize,
+}
+
+impl Write for Full {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.left);
+        if n == 0 && !buf.is_empty() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.left -= n;
+        self.out.write(&buf[..n])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for Full {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.out.seek(to)
+    }
+}
+
+// Part of a sample may be in the file: everything behind it would be at a wrong offset.
+#[test]
+fn nothing_is_written_after_a_failed_write() {
+    let left = usize::MAX;
+    let out = Full {
+        out: Out::default(),
+        left,
+    };
+    let mut s = Mp4Sink::create(out, &title_with(&[])).unwrap();
+    s.write(&picture(0, true)).unwrap();
+    s.writer.left = 7;
+    s.write(&picture(40 * MS, false)).unwrap_err();
+    s.writer.left = left;
+    for late in [s.write(&picture(80 * MS, false)), s.finish()] {
+        let err: packetizer::Error = late.unwrap_err().downcast().unwrap();
+        assert_eq!(err, packetizer::Error::Closed);
+    }
 }
 
 // Two adjacent clips covering 100 s..300 s, in 45 kHz ticks.
@@ -522,6 +590,37 @@ fn colr_carries_the_shared_colour_code_points() {
             assert_eq!(colr_of(&v), Some(want), "{cs:?} / {hdr:?}");
         }
     }
+}
+
+// MP4 has no place in this writer for what a player needs to show it as Dolby Vision.
+#[test]
+fn a_dolby_vision_picture_is_said_to_be_written_without_its_signal() {
+    for (hdr, want) in [(HdrFormat::DolbyVision, 1), (HdrFormat::Hdr10, 0)] {
+        let video = DiscStream::Video(VideoStream {
+            hdr,
+            ..main_video()
+        });
+        let title = title_of(vec![(video, Some(vec![1]))]);
+        // Not for a trial over no file, which never gets to `finish`.
+        let (mut s, events) = crate::testlog::capture(|| sink(&title));
+        assert!(!events.iter().any(|e| e.message().contains("Dolby Vision")));
+        s.write(&picture(0, true)).unwrap();
+        let events = warnings(&mut s);
+        let said = (events.iter()).filter(|e| e.message().contains("Dolby Vision"));
+        assert_eq!(said.count(), want, "{hdr:?}");
+    }
+}
+
+#[test]
+fn a_file_carries_the_colour_of_its_title() {
+    let file = mux(&title_with(&[]), [picture(0, true)])
+        .writer
+        .into_inner();
+    let path = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"];
+    let stsd = box_at(&file, &path).expect("stsd");
+    // BT.2020, PQ, BT.2020 non-constant, limited.
+    let colr = b"colrnclx\0\x09\0\x10\0\x09\0";
+    assert!(stsd.windows(colr.len()).any(|w| w == colr));
 }
 
 #[test]
@@ -771,6 +870,14 @@ fn audio_durations_are_steps_rounded_to_ticks() {
     // A step back is paid back by the samples after it.
     let back = durs(&at_ms(&[0, 32, 64, 34, 66, 98]));
     assert_eq!(back, [1536, 1536, 0, 96, 1536, 1536]);
+    // One of over 3 s is not.
+    let far = durs(&at_ms(&[0, 10_000, 4_000, 4_032, 4_064]));
+    assert_eq!(far, [480_000, 0, 1536, 1536, 1536]);
+    // A gap ahead of the last sample is not that sample's length.
+    let gap = durs(&at_ms(&[0, 32, 64, 10_064]));
+    assert_eq!(gap, [1536, 1536, 480_000, 1536]);
+    assert_eq!(durs(&at_ms(&[0, 32, 10_032])), [1536, 480_000, 1536]);
+    assert_eq!(durs(&at_ms(&[0, 10_000])), [480_000, 1600]);
     let thirds = samples(&[0, 10_666_667, 21_333_333, 32_000_000, 42_666_667]);
     assert_eq!(durs(&thirds), [512; 5]);
 }
@@ -831,6 +938,62 @@ fn one_damaged_audio_time_does_not_delay_the_track() {
     }
 }
 
+// The durations then count from the first sample, and so must the delay.
+#[test]
+fn a_damaged_last_audio_time_does_not_move_the_track() {
+    let video = track(Media::Video, 1, &[100 * NS]);
+    let mut pts: Vec<i64> = (0..20).map(|n| 105 * NS + n * 32 * MS).collect();
+    pts.push(101 * NS);
+    let tracks = [video, track(Media::Audio, 2, &pts)];
+    assert_eq!(start_delays_ns(&tracks), [0, 5 * NS]);
+}
+
+// A source without clip marks whose first sound is stamped 0 and all else 600 s. Sound that
+// goes on from 0 on another track makes the gap a real one.
+#[test]
+fn a_damaged_first_audio_time_does_not_open_a_gap() {
+    for (other_from_zero, first) in [(false, 1536), (true, 600 * 48_000)] {
+        let mut frames = vec![ac3(1, 0)];
+        if other_from_zero {
+            frames.extend((0..5).map(|n| ac3(2, n * 32 * MS)));
+        }
+        frames.push(picture(600 * NS, true));
+        for n in 0..50 {
+            let at = 600 * NS + n * 32 * MS;
+            frames.extend([ac3(1, at), ac3(2, at)]);
+        }
+        let s = mux(&title_with(&[Codec::Ac3; 2]), frames);
+        let durs = audio_sample_durations(&s.tracks[1].samples, 48_000);
+        assert_eq!(durs[0], first, "other sound from 0: {other_from_zero}");
+        let latest = start_delays_ns(&s.tracks).into_iter().max().unwrap();
+        assert_eq!(latest > NS, other_from_zero, "{latest}");
+    }
+}
+
+// Both sound tracks can begin with a packet of a damaged time, here of one frame and of three.
+#[test]
+fn damaged_first_times_of_two_sound_tracks_open_no_gap() {
+    let mut frames = vec![ac3(1, 0)];
+    frames.extend((0..3).map(|n| ac3(2, n * 32 * MS)));
+    frames.push(picture(600 * NS, true));
+    for n in 0..50 {
+        let at = 600 * NS + n * 32 * MS;
+        frames.extend([ac3(1, at), ac3(2, at)]);
+    }
+    let mut s = sink(&title_with(&[Codec::Ac3; 2]));
+    for f in frames {
+        s.write(&f).unwrap();
+    }
+    let said = warnings(&mut s);
+    let moved: Vec<_> = said.iter().filter_map(|e| e.field("samples")).collect();
+    assert_eq!(moved, ["1", "3"]);
+    for t in &s.tracks[1..] {
+        let durs = audio_sample_durations(&t.samples, 48_000);
+        assert!(durs.iter().all(|&d| d == 1536), "{durs:?}");
+    }
+    assert!(start_delays_ns(&s.tracks).iter().all(|&d| d < NS));
+}
+
 // ── damaged picture times ────────────────────────────────────────────────
 
 // A multi-clip playlist restarts its times at each join.
@@ -872,6 +1035,8 @@ fn a_damaged_picture_time_takes_its_free_slot() {
         (&plain, 0, 10, HOUR), // a B picture
         // Clip marks place the title, so a damaged time inside them arrives as is.
         (&marked_title(&[]), 100 * NS, 10, 50 * NS),
+        (&marked_title(&[]), 150 * NS, 10, -40 * NS),
+        (&marked_title(&[]), 150 * NS, 15, -40 * NS),
     ] {
         let mut s = with_damaged_picture(t, start, damaged, off);
         s.finish().unwrap();
@@ -879,7 +1044,8 @@ fn a_damaged_picture_time_takes_its_free_slot() {
         let got = times(samples);
         assert_eq!(got.len(), DECODE_ORDER.len());
         for (pts, n) in got.iter().zip(DECODE_ORDER) {
-            assert!((pts - n * PICTURE_NS).abs() < MS, "{damaged}: {got:?}");
+            let want = got[0] + n * PICTURE_NS;
+            assert!((pts - want).abs() < MS, "{damaged}: {got:?}");
         }
         let timing = VideoTiming::derive(samples);
         let end = (timing.timescale, timing.presentation_end());
@@ -896,6 +1062,49 @@ fn replaced_timestamps_are_reported() {
         reports.retain(|e| e.field("samples") == Some("1"));
         assert_eq!(reports.len(), 1, "stream {stream}: {reports:?}");
         assert_eq!(reports[0].field("stream"), Some(stream));
+    }
+}
+
+// Stills of 12 s: the B picture between two of them is coded after the second.
+#[test]
+fn a_b_picture_inside_a_real_gap_is_kept() {
+    let film = (1..60).map(|n| 24_000 + n * 40);
+    let ms: Vec<i64> = [0, 24_000, 12_000].into_iter().chain(film).collect();
+    let mut s = at_ms(&ms);
+    assert_eq!(repair_far_pictures(&mut s), 0);
+    assert_eq!(times(&s), times(&at_ms(&ms)));
+}
+
+#[test]
+fn a_last_picture_damaged_far_back_is_repaired() {
+    let mut ms: Vec<i64> = (0..60).map(|n| 50_000 + n * 40).collect();
+    ms.push(10_000);
+    let mut s = at_ms(&ms);
+    assert_eq!(repair_far_pictures(&mut s), 1);
+    assert_eq!(s[60].pts_ns, 52_400 * MS);
+}
+
+// A playlist can show the second part of a file before the first: the times step back once.
+#[test]
+fn pictures_of_a_playlist_out_of_file_order_are_kept() {
+    let part = |from: i64| (0..60).map(move |n| from + n * 40);
+    let ms: Vec<i64> = part(50_000).chain(part(0)).collect();
+    let mut s = at_ms(&ms);
+    assert_eq!(repair_far_pictures(&mut s), 0);
+    assert_eq!(times(&s), times(&at_ms(&ms)));
+}
+
+// Behind a real gap (50.8 s to 80 s): a time from before it, and one inside it long after it.
+#[test]
+fn a_damaged_picture_behind_a_real_gap_is_repaired() {
+    for (n, damaged) in [(10, 5_000), (40, 65_000)] {
+        let mut ms: Vec<i64> = (0..20).map(|n| 50_000 + n * 40).collect();
+        ms.extend((0..80).map(|n| 80_000 + n * 40));
+        let want = times(&at_ms(&ms));
+        ms[20 + n] = damaged;
+        let mut s = at_ms(&ms);
+        assert_eq!(repair_far_pictures(&mut s), 1, "{damaged}");
+        assert_eq!(times(&s), want, "{damaged}");
     }
 }
 

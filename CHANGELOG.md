@@ -73,6 +73,10 @@
 - MKV: the field order follows the whole title, not its first picture.
 - MKV: a crafted timestamp can no longer overflow the frame-rate check, and a crafted DVD subtitle can no longer hang a remux.
 - MKV: a late AAC configuration of up to 125 bytes is stored; a longer one is reported.
+- MKV: a first picture with a damaged time outside the clip no longer shifts the whole title.
+- MKV, 3D: after a failed write the next frame is refused too. It was taken in silence.
+- MKV: a subtitle whose duration is damaged beyond any real value stays until the next one. It vanished at once.
+- MKV: an AAC track whose configuration never came is named in the log: players cannot decode it.
 - MKV: finishing a file on a network share is faster, as the index is written in one piece.
 - MKV: a Dolby Vision MP4 is no longer declared as dual-layer profile 7; the log says the profile is unknown.
 - MKV: a title whose frames were all dropped because no video keyframe was found is named in the log.
@@ -80,7 +84,14 @@
 - 3D: a right-eye view that could not be written is reported.
 - **Reading an MKV keeps interlaced video interlaced, the Dolby Vision enhancement layer, the DVD subtitle palette, and DTS-HD on tracks freemkv named.** `mpg://` now leaves out a DTS-HD track read from an MKV, as it does from a disc.
 - Reading an MKV no longer calls 1088 lines 2160p, and a video without a size is reported.
-- Reading an MKV that was cut short, or that has blocks of an undeclared track, counts the loss.
+- Reading an MKV that was cut short, or that has blocks of an undeclared track, counts the loss. So do blocks of a track that does not state its type.
+- Reading an MKV of another program: a track named "DTS-HD" that holds plain DTS is called DTS. Chapters at the end of a file are not read, and the log says so.
+- **MP4: after a failed write the file is not finished as if it were whole.** Everything behind a full disk's first lost byte was at a wrong place.
+- MP4: one damaged timestamp at the start or the end of a sound track, or a picture with a time far too early, no longer moves the sound or opens a gap.
+- MP4: the log says when the index had to go to the end of the file, and that a Dolby Vision track is not signalled as one.
+- **Reading an MP4 keeps sample rates like 32 and 24 kHz and more than 8 channels when it goes to MKV.** They were missing in the MKV.
+- Reading an MP4: a file with too many tracks, an empty size table or an AAC track without its configuration is counted as damaged, and the tracks that can be used are the ones kept.
+- `Mp4Reader` keeps the buffer of a buffered reader from sample to sample, which saves disk reads.
 - An MKV with very large track numbers (up to 65535) opens, and reading its last cue needs far fewer disk reads.
 - **macOS: copies to a network share that lacks full-sync support work.** A `dir://` copy failed on its first file, and a finished `iso://` image was deleted.
 - **An ISO copy no longer ends in one long flush.** Data is written out as it goes, a Stop works during the final flush, and a drive that stops answering is reported (E9056).

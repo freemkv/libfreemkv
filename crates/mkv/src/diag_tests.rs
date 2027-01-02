@@ -51,15 +51,17 @@ fn opening_capture_caps_each_track_and_ignores_unknown_tracks() {
     assert_eq!(len as usize, (OPENING_FRAMES_PER_TRACK + 1) * 15);
 }
 
-// A frame past the bound of the file ends its track's capture.
+// A frame past the bound of the file, for all tracks together, ends its track's capture.
 #[test]
 fn opening_capture_is_bounded_in_bytes() {
+    let big = vec![0u8; 20 << 20];
     let (counts, len) = captured("bytes", 2, |cap| {
-        cap.record(0, 0, true, &vec![0u8; 33 << 20]);
-        cap.record(1, 0, false, b"y");
+        cap.record(0, 0, true, &big);
+        cap.record(1, 0, true, &big);
+        cap.record(0, 0, false, b"y");
     });
-    assert_eq!(counts, [OPENING_FRAMES_PER_TRACK, 1]);
-    assert_eq!(len, 15);
+    assert_eq!(counts, [2, OPENING_FRAMES_PER_TRACK]);
+    assert_eq!(len, (20 << 20) + 14 + 15);
 }
 
 #[test]
@@ -81,6 +83,20 @@ fn codec_private_hex_renders_caps_and_handles_empty() {
     let at_cap = codec_private_hex(Some(&blob[..CODEC_PRIVATE_HEX_CAP]));
     assert_eq!(at_cap, full);
     assert_eq!(codec_private_hex(Some(&blob)), full + "..(+5B)");
+}
+
+#[test]
+fn the_line_of_a_track_gives_its_field_order() {
+    let stream = titles::test_util::video_stream(0x1011, titles::Codec::Hevc);
+    for (field_order, want) in [(1, "TFF"), (6, "BFF"), (255, "—"), (14, "14")] {
+        let track = crate::MkvTrack {
+            field_order,
+            ..crate::MkvTrack::video(&stream)
+        };
+        let (_, events) = crate::testlog::capture(|| dump_mkv_track(1, &track));
+        let want = format!("field_order={want} ");
+        assert!(events[0].message().contains(&want), "{want}");
+    }
 }
 
 // A reader splits the side file by this: track, keyframe flag, pts, length, bytes.

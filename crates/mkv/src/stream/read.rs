@@ -165,8 +165,7 @@ impl MkvStream {
                 ebml::CLUSTER_TIMESTAMP => {
                     let raw = read_uint_bounded(&mut rs.reader, size)?;
                     // Untrusted u64: a value above i64::MAX would cast to a large
-                    // negative i64 and poison every block PTS in the cluster; reject
-                    // it, mirroring the EBML-size guard in parse_mkv_header.
+                    // negative i64 and poison every block PTS in the cluster; reject it.
                     if raw > i64::MAX as u64 {
                         return Err(crate::Error::Invalid.into());
                     }
@@ -296,6 +295,16 @@ impl MkvStream {
                         return Err(crate::Error::Invalid.into());
                     }
                     skip_bytes(&mut rs.reader, size)?;
+                    if id == ebml::CHAPTERS
+                        && self.disc_title.chapters.is_empty()
+                        && first_time(&mut rs.warned.late_chapters)
+                    {
+                        tracing::warn!(
+                            target: "mkv",
+                            "mkv read-back: the chapters stand behind the clusters, where they \
+                             are not read; the title has none"
+                        );
+                    }
                     // Legal to skip, so not counted; but a block with a damaged ID looks the same.
                     if !is_segment_or_cluster_child(id)
                         && id != SILENT_TRACKS

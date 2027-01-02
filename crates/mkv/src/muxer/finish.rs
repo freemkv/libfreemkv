@@ -1,12 +1,10 @@
 //! Finishing the file: Cues, Tags and the back-patches that wait for the end.
 
 use super::fixups::{ChannelSource, Layout, patch};
+use super::header::SEEK_ENTRY_LEN;
 use super::{MkvMuxer, TIMESTAMP_SCALE_NS, ebml};
 use packetizer::decode_ts::DtsCounters;
 use std::io::{self, Seek, Write};
-
-// Bytes of one Seek entry the SeekHead reserves: a fixed-width SeekID and SeekPosition.
-const SEEK_ENTRY_LEN: usize = 21;
 
 impl<W: Write + Seek> MkvMuxer<W> {
     // Report the VfW block timestamps the deriver had to correct or guess, as the M2TS and
@@ -107,6 +105,15 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 driver_track = self.cluster_driver(),
                 "frames were discarded before the first cluster opened (no keyframe on the cluster-driving track had arrived yet); they are absent from the output"
             );
+        }
+        for (i, &bytes) in self.track_bytes.iter().enumerate() {
+            if bytes > 0 && self.codec_private_reserves.get(i).is_some() {
+                tracing::warn!(
+                    target: "mkv",
+                    track = i + 1,
+                    "the file holds no CodecPrivate for this AAC track; players cannot set up its decoder"
+                );
+            }
         }
         if self.additionals_dropped > 0 {
             tracing::warn!(

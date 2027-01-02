@@ -72,7 +72,7 @@ impl DtsDeriver {
                 nal_len,
                 frame_ticks: None,
             },
-            Codec::Vc1 => Scanner::Vc1,
+            Codec::Vc1 => Scanner::Vc1 { known: false },
             _ => Scanner::Never,
         };
         let mut d = Self {
@@ -190,9 +190,7 @@ struct Scan {
 /// Per-codec ES reader: parameter sets → R, pictures → [`Shape`].
 enum Scanner {
     /// MPEG-2 (and MPEG-1, the same syntax without extensions).
-    Mpeg2 {
-        frame_ticks: Option<i64>,
-    },
+    Mpeg2 { frame_ticks: Option<i64> },
     H264 {
         nal_len: usize,
         sps: Option<SpsDtsInfo>,
@@ -201,7 +199,8 @@ enum Scanner {
         nal_len: usize,
         frame_ticks: Option<i64>,
     },
-    Vc1,
+    /// `known`: a sequence header was seen. It says all that later ones could.
+    Vc1 { known: bool },
     /// Codecs S0 never reorders (no DTS, no parsing).
     Never,
 }
@@ -224,7 +223,11 @@ impl Scanner {
                 *frame_ticks = t.or(*frame_ticks);
                 Some(r)
             }
-            Scanner::Vc1 => AnnexB::new(cp).find_map(vc1_param),
+            Scanner::Vc1 { known } => {
+                let param = AnnexB::new(cp).find_map(vc1_param);
+                *known = param.is_some();
+                param
+            }
             Scanner::Never => None,
         }
     }
@@ -247,7 +250,12 @@ impl Scanner {
                 }
                 frame(param.map(|(r, _)| r))
             }
-            Scanner::Vc1 => frame(AnnexB::new(es).find_map(vc1_param)),
+            Scanner::Vc1 { known: true } => frame(None),
+            Scanner::Vc1 { known } => {
+                let param = AnnexB::new(es).find_map(vc1_param);
+                *known = param.is_some();
+                frame(param)
+            }
             Scanner::Never => frame(None),
         }
     }

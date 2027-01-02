@@ -133,14 +133,18 @@ pub(super) fn read_text(r: &mut impl Read, size: u64) -> io::Result<Option<Strin
     Ok(text.map(|s| titles::text::escape_controls(s, &[])))
 }
 
-// `read_text` for a header element; text left out is logged.
-pub(super) fn read_header_text(r: &mut impl Read, size: u64) -> io::Result<Option<String>> {
+// `read_text` for a header element; the first text left out of a file is logged.
+pub(super) fn read_header_text(
+    r: &mut impl Read,
+    size: u64,
+    reported: &mut bool,
+) -> io::Result<Option<String>> {
     let text = read_text(r, size)?;
-    if text.is_none() {
+    if text.is_none() && !std::mem::replace(reported, true) {
         tracing::warn!(
             target: "mkv",
             error = %crate::Error::Invalid,
-            "an MKV header text is not UTF-8; left out"
+            "an MKV header text is not UTF-8; left out, like any other in this file"
         );
     }
     Ok(text)

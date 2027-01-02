@@ -1,13 +1,16 @@
 //! Read-ahead at open: infer each PCM depth and DTS variant from the first blocks.
 
 use super::{MkvStream, Mode};
+use packetizer::codec::dts_core::{dts_hd_codec, parse_dts};
 use std::io;
 use titles::Codec;
 
 // open() read-ahead cap while inferring PCM depths (plus at most one block).
 pub(super) const PCM_PROBE_BYTES: usize = 64 << 20;
-// open() read-ahead cap while looking for each DTS track's first frame (plus one block).
-const DTS_PROBE_BYTES: usize = 16 << 20;
+// open() read-ahead cap while looking at each DTS track's first frames (plus one block).
+pub(super) const DTS_PROBE_BYTES: usize = 16 << 20;
+// Frames looked at per DTS track: one alone may have lost its DTS-HD part.
+const DTS_PROBE_FRAMES: usize = 8;
 
 // A PCM track that declares no BitDepth: the depth is inferred from the first
 // blocks' byte counts over their duration (see `MkvStream::resolve_pcm_depths`).
@@ -139,28 +142,54 @@ impl PcmIn {
 }
 
 impl MkvStream {
-    // `A_DTS` does not say which DTS it is: take it from each such track's first frame.
-    pub(super) fn resolve_dts_variants(&mut self) -> io::Result<()> {
+    // `A_DTS` does not say which DTS it is: take the richest that the track's first frames
+    // show. A name that says it is believed in a file of our own (`own_names`).
+    pub(super) fn resolve_dts_variants(&mut self, own_names: bool) -> io::Result<()> {
         if !matches!(self.mode, Mode::Read(_)) {
             return Ok(());
         }
-        let mut open: Vec<bool> = (self.disc_title.streams.iter())
-            .map(|s| matches!(s, titles::Stream::Audio(a) if a.codec == Codec::Dts))
+        let asks = |c: Codec| match c {
+            Codec::Dts => true,
+            Codec::DtsHdMa | Codec::DtsHdHr => !own_names,
+            _ => false,
+        };
+        let rank = |c: Option<Codec>| match c {
+            Some(Codec::DtsHdMa) => 3,
+            Some(Codec::DtsHdHr) => 2,
+            Some(_) => 1,
+            None => 0,
+        };
+        // Frames still to look at per track, and the richest variant so far.
+        let mut open: Vec<(usize, Option<Codec>)> = (self.disc_title.streams.iter())
+            .map(|s| matches!(s, titles::Stream::Audio(a) if asks(a.codec)))
+            .map(|asked| (if asked { DTS_PROBE_FRAMES } else { 0 }, None))
             .collect();
         let mut buffered: Vec<packetizer::Frame> = Vec::new();
         let mut bytes = 0usize;
-        while open.contains(&true) && bytes < DTS_PROBE_BYTES && buffered.len() < PROBE_MAX_FRAMES {
+        while open.iter().any(|&(left, _)| left > 0)
+            && bytes < DTS_PROBE_BYTES
+            && buffered.len() < PROBE_MAX_FRAMES
+        {
             let Some(f) = self.read_ahead()? else { break };
             bytes = bytes.saturating_add(f.data.len());
             if !f.data.is_empty()
-                && let Some(slot) = open.get_mut(f.track)
-                && std::mem::replace(slot, false)
-                && let Some(codec) = packetizer::codec::dts_core::dts_hd_codec(&f.data)
-                && let Some(titles::Stream::Audio(a)) = self.disc_title.streams.get_mut(f.track)
+                && let Some((left, best)) = open.get_mut(f.track)
+                && *left > 0
             {
-                a.codec = codec;
+                let core = || parse_dts(&f.data).map(|_| Codec::Dts);
+                let shown = dts_hd_codec(&f.data).or_else(core);
+                if rank(shown) > rank(*best) {
+                    *best = shown;
+                }
+                *left = if rank(*best) == 3 { 0 } else { *left - 1 };
             }
             buffered.push(f);
+        }
+        for (stream, (_, best)) in self.disc_title.streams.iter_mut().zip(open) {
+            if let (titles::Stream::Audio(a), Some(codec)) = (stream, best) {
+                // The name of DTS Express, the one that says "secondary", was wrong too.
+                (a.codec, a.secondary) = (codec, false);
+            }
         }
         if let Mode::Read(rs) = &mut self.mode {
             for f in buffered.into_iter().rev() {

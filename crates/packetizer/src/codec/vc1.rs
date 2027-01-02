@@ -111,7 +111,7 @@ pub fn au_is_reference(au: &[u8], seq_header: &mut Option<Vec<u8>>) -> Option<bo
     while let Some(pos) = find_start_code(au, i) {
         match au.get(pos + 3) {
             Some(&SC_SEQUENCE_HEADER) => {
-                *seq_header = Some(header_unit(au, pos).to_vec());
+                *seq_header = Some(private_part(header_unit(au, pos)).to_vec());
                 bare = false;
             }
             Some(&SC_ENTRY_POINT) => bare = false,
@@ -188,10 +188,10 @@ struct HeldHeaders {
     dts: Option<i64>,
 }
 
-/// Most bytes of a header kept for CodecPrivate; a real one is well under 100.
+/// Most bytes of a header that is kept; a real one is well under 100.
 const MAX_PRIVATE_HEADER: usize = 0xFFFF;
 
-// The part of a header unit CodecPrivate carries.
+// The part of a header unit that is kept.
 fn private_part(unit: &[u8]) -> &[u8] {
     &unit[..unit.len().min(MAX_PRIVATE_HEADER)]
 }

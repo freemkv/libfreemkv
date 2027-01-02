@@ -556,23 +556,20 @@ fn highly_compressed_frames_are_all_kept() {
     assert_eq!((frames, errors), (40, 0));
 }
 
-// A BitDepth-less PCM track next to a flood of empty blocks of another track.
+// A track `open` reads ahead for, next to a flood of empty blocks of another track.
 #[test]
-fn a_pcm_depth_probe_stops_buffering_at_a_frame_cap() {
+fn the_read_ahead_at_open_stops_at_a_frame_cap() {
     let empty = raw_block(&[0x82, 0x00, 0x00, 0x80]);
-    let entries = [
-        entry(1, 2, ebml::CODEC_PCM_LE, &[]),
-        entry(2, 2, ebml::CODEC_AC3, &[]),
-    ];
-    let s = open(mkv(
-        &entries,
-        &cluster(&[empty.repeat(3 * PROBE_MAX_FRAMES)]),
-    ));
-    let Mode::Read(rs) = &s.mode else {
-        panic!("read mode")
-    };
-    let buffered = rs.pending.len();
-    assert!(buffered <= PROBE_MAX_FRAMES, "{buffered} frames buffered");
+    for probed in [ebml::CODEC_PCM_LE, ebml::CODEC_DTS] {
+        let entries = [entry(1, 2, probed, &[]), entry(2, 2, ebml::CODEC_AC3, &[])];
+        let blocks = cluster(&[empty.repeat(3 * PROBE_MAX_FRAMES)]);
+        let s = open(mkv(&entries, &blocks));
+        let Mode::Read(rs) = &s.mode else {
+            panic!("read mode")
+        };
+        let buffered = rs.pending.len();
+        assert!(buffered <= PROBE_MAX_FRAMES, "{probed}: {buffered} frames");
+    }
 }
 
 #[test]
@@ -703,6 +700,54 @@ fn an_unstated_channel_count_of_our_own_file_is_unknown() {
     }
 }
 
+// A track of no stated type cannot be carried: what it holds is missing from the output.
+#[test]
+fn a_track_without_a_type_is_counted() {
+    let entries = [
+        entry(1, 2, ebml::CODEC_AC3, &[]),
+        entry(2, 0, ebml::CODEC_AC3, &[]),
+        entry(3, 0x12, "S_BUTTONS", &[]),
+    ];
+    let blocks = [1, 2, 3].map(|n| raw_block(&[0x80 | n, 0, 0, 0x80, 0xAB]));
+    let mut s = open(mkv(&entries, &cluster(&blocks)));
+    assert_eq!(drain(&mut s).len(), 1);
+    assert_eq!(s.errors(), 1);
+}
+
+#[test]
+fn chapters_behind_the_clusters_are_said() {
+    let atom = el(ebml::CHAPTER_ATOM, &el(ebml::CHAPTER_FLAG_ENABLED, &[]));
+    let chapters = el(ebml::CHAPTERS, &el(ebml::EDITION_ENTRY, &atom));
+    for (front, tail, said) in [
+        (vec![], chapters.repeat(3), 1),
+        (chapters.clone(), chapters, 0),
+        (vec![], vec![], 0),
+    ] {
+        let children = [front, cluster(&[block(&[1])]), tail].concat();
+        let (_, events) = capture(|| drain(&mut ac3(&children)));
+        assert_eq!(warned(&events, "chapters"), said);
+    }
+}
+
+// The blocks that wait for the time of their Cluster are bounded in count and in bytes.
+#[test]
+fn blocks_wait_for_their_time_in_bounded_memory() {
+    const BIG: usize = 4 << 20;
+    for (size, count) in [
+        (1, MAX_PENDING_FRAMES + 1),
+        (BIG, MAX_PENDING_BYTES / BIG + 1),
+    ] {
+        let early = block_at(0, &vec![0xAB; size]).repeat(count);
+        let clusters = [
+            sized_cluster(&[at_time(1000), block(&[1])]),
+            sized_cluster(&[early, at_time(2000), block(&[2])]),
+        ];
+        let mut s = ac3(&clusters.concat());
+        assert_eq!(payloads(&mut s), [[1], [2]], "{size}");
+        assert_eq!(s.errors(), count as u64, "{size}");
+    }
+}
+
 #[test]
 fn a_dts_hd_track_is_told_apart_by_its_generated_name() {
     for (name, want, secondary) in [
@@ -730,20 +775,61 @@ fn dts_hd_without_our_name_is_recognised() {
     use packetizer::test_util::dts::dts_au;
     let core_and_exss = dts_au(9, 1, false, Some(8));
     let lossless = [&core_and_exss[..], &[0x41, 0xA2, 0x95, 0x47]].concat();
-    for (au, want) in [
-        (lossless, Codec::DtsHdMa),
-        (core_and_exss, Codec::DtsHdHr),
-        (dts_au(9, 1, false, None), Codec::Dts),
+    // Another writer may have put DTS into a track of our name for DTS-HD.
+    let named = string(ebml::TRACK_NAME, "DTS-HD Master Audio 5.1");
+    for (au, name, want) in [
+        (&lossless, &[][..], Codec::DtsHdMa),
+        (&core_and_exss, &[], Codec::DtsHdHr),
+        (&core_and_exss, &named, Codec::DtsHdHr),
+        (&dts_au(9, 1, false, None), &[], Codec::Dts),
+        (&dts_au(9, 1, false, None), &named, Codec::Dts),
+        (&vec![0xAB; 16], &named, Codec::DtsHdMa),
     ] {
-        let blocks = [0, 1, 2].map(|ms| block_at(ms, &au));
-        let entries = [entry(1, 2, ebml::CODEC_DTS, &[])];
+        let blocks = [0, 1, 2].map(|ms| block_at(ms, au));
+        let entries = [entry(1, 2, ebml::CODEC_DTS, name)];
         let mut s = open(mkv(&entries, &cluster(&blocks)));
         assert_eq!(audio(&s).codec, want);
         let frames = drain(&mut s);
         let times: Vec<i64> = frames.iter().map(|f| f.pts).collect();
         assert_eq!(times, [0, 1_000_000, 2_000_000], "{want:?}");
-        assert!(frames.iter().all(|f| f.data == au), "{want:?}");
+        assert!(frames.iter().all(|f| f.data == *au), "{want:?}");
     }
+}
+
+// One frame that lost its DTS-HD part says nothing against the name, nor does it in our own file.
+#[test]
+fn the_first_frames_together_show_the_dts_variant() {
+    use packetizer::test_util::dts::dts_au;
+    let (core, high) = (dts_au(9, 1, false, None), dts_au(9, 1, false, Some(8)));
+    let lossless = [&high[..], &[0x41, 0xA2, 0x95, 0x47]].concat();
+    let named = string(ebml::TRACK_NAME, "DTS-HD Master Audio 5.1");
+    let read = |app: &str, name: &[u8], frames: &[&Vec<u8>]| {
+        let blocks: Vec<_> = frames.iter().map(|f| block(f)).collect();
+        let s = open(segment(&[
+            el(ebml::INFO, &string(ebml::MUXING_APP, app)),
+            el(ebml::TRACKS, &entry(1, 2, ebml::CODEC_DTS, name)),
+            cluster(&blocks),
+        ]));
+        audio(&s).codec
+    };
+    for name in [&named[..], &[]] {
+        let codec = read("libmatroska", name, &[&core, &high, &lossless]);
+        assert_eq!(codec, Codec::DtsHdMa);
+        let codec = read("libmatroska", name, &[&core, &high, &core]);
+        assert_eq!(codec, Codec::DtsHdHr);
+    }
+    assert_eq!(read("libmatroska", &named, &[&core; 20]), Codec::Dts);
+    assert_eq!(read("freemkv 1.9.0", &named, &[&core; 20]), Codec::DtsHdMa);
+}
+
+// Only DTS Express is a secondary track by its name.
+#[test]
+fn a_wrong_dts_express_name_leaves_a_main_track() {
+    let au = packetizer::test_util::dts::dts_au(9, 1, false, None);
+    let named = string(ebml::TRACK_NAME, "DTS Express 2.0");
+    let entries = [entry(1, 2, ebml::CODEC_DTS, &named)];
+    let s = open(mkv(&entries, &cluster(&[block(&au)])));
+    assert_eq!((audio(&s).codec, audio(&s).secondary), (Codec::Dts, false));
 }
 
 #[test]
@@ -798,7 +884,7 @@ fn text_that_is_not_utf8_is_left_out_not_fatal() {
     ]);
     assert_eq!(probe_mkv(&bytes[..]).expect("probes").title, None);
     let (mut s, events) = capture(|| open(bytes));
-    assert_eq!(warned(&events, "is not UTF-8"), 2);
+    assert_eq!(warned(&events, "is not UTF-8"), 1, "once for a file");
     assert_eq!(audio(&s).label, "");
     assert_eq!(drain(&mut s).len(), 1);
     assert_eq!(s.errors(), 0);

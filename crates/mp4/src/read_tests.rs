@@ -255,6 +255,26 @@ impl Seek for BigFile {
     }
 }
 
+// A file that counts the reads that reach it.
+struct Counted {
+    file: Cursor<Vec<u8>>,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Read for Counted {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.file.read(out)
+    }
+}
+
+impl Seek for Counted {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.file.seek(from)
+    }
+}
+
 // A file whose reads at offset `bad` fail.
 struct BadSpot {
     file: Cursor<Vec<u8>>,
@@ -325,6 +345,52 @@ fn a_written_file_reads_back() {
             .collect()
     };
     assert_eq!(seen(&frames(&mut rd)), seen(&written));
+}
+
+#[test]
+fn a_written_language_reads_back() {
+    let sound = AudioStream {
+        language: "ger".into(),
+        ..audio_stream(0x1100, Codec::Ac3)
+    };
+    let written = [
+        pes_frame(0, 0, true, nal(700, 0x10)),
+        pes_frame(1, 0, true, ac3_frame([0xFF, 0xFF])),
+    ];
+    let rd = open(muxed(sound, &written)).unwrap();
+    let Some(DiscStream::Audio(a)) = rd.info().streams.get(1) else {
+        panic!("expected audio")
+    };
+    assert_eq!(a.language, "deu");
+}
+
+// Samples that lie one behind the other come out of a buffered reader's buffer.
+#[test]
+fn a_buffered_reader_keeps_its_buffer_between_samples() {
+    let track = ac3().samples(&[6; 1000], &[8], &[[1, 1000, 1]]).build();
+    let file = Cursor::new([bx(b"mdat", &[7; 6000]), bx(b"moov", &track)].concat());
+    let reads = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+    let counted = Counted {
+        file,
+        reads: reads.clone(),
+    };
+    let mut rd = Mp4Reader::from_reader(io::BufReader::new(counted), "buffered".into()).unwrap();
+    reads.store(0, std::sync::atomic::Ordering::Relaxed);
+    let frames = frames(&mut rd);
+    assert!(frames.iter().all(|f| f.data == [7; 6]));
+    assert_eq!(frames.len(), 1000);
+    let reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(reads < 10, "{reads} reads of the file");
+}
+
+#[test]
+fn a_sample_that_cannot_be_read_does_not_move_the_next() {
+    let track = ac3().samples(&[6; 3], &[8, 20, 32], &[[1, 1, 1]]).build();
+    let payload: Vec<u8> = (8..48).collect();
+    let file = Cursor::new([bx(b"mdat", &payload), bx(b"moov", &track)].concat());
+    let mut rd = Mp4Reader::from_reader(BadSpot { file, bad: 20 }, "bad".into()).unwrap();
+    let read = [(); 3].map(|()| rd.read().map(|f| f.unwrap().data[0]).ok());
+    assert_eq!(read, [Some(8), None, Some(32)]);
 }
 
 // The boxes ISO/IEC 14496-12 makes mandatory.
@@ -835,6 +901,41 @@ fn channels_come_from_the_configuration_box() {
     let aac = |asc: &[u8]| channels(b"mp4a", &bx(b"esds", &esds(0x40, asc)));
     assert_eq!(aac(&[0x11, 0xB0]), 6);
     assert_eq!(aac(&[0x11, 0x88]), 2, "mono may be parametric stereo");
+    let aac = audio_entry(2, &bx(b"esds", &esds(0x40, &[0x11, 0xB0])));
+    let aac = read_audio(trak(b"soun", b"mp4a", &aac));
+    assert_eq!(aac.channels, AudioChannels::Surround51);
+    // 3/2 and LFE, and a second LFE in a dependent substream.
+    let lfe2 = bx(b"dec3", &[0, 0, 0, (7 << 1) | 1, (1 << 1) | 1, 0]);
+    let lfe2 = parse(b"ec-3", &audio_entry(2, &lfe2));
+    assert_eq!((lfe2.channels, lfe2.layout), (7, Some((5, 2))));
+}
+
+// A rate and a count the stream's own fields have no name for go beside it, for a remux.
+#[test]
+fn an_unusual_rate_or_channel_count_is_declared() {
+    let declared = |entry: Vec<u8>| {
+        let rd = open_moov(&[trak(b"soun", b"ac-3", &entry).build()]).unwrap();
+        let declared = &rd.info().selection_evidence.declared;
+        let facts = |d: &DeclaredTrack| (d.pid, d.sample_rate_hz, d.channels);
+        declared.iter().map(facts).collect::<Vec<_>>()
+    };
+    let mut slow = audio_entry(2, &[]);
+    slow[24..28].copy_from_slice(&(32_000u32 << 16).to_be_bytes());
+    assert_eq!(declared(slow), [(0x1100, Some(32_000), None)]);
+    assert_eq!(declared(audio_entry(10, &[])), [(0x1100, None, Some(10))]);
+    assert_eq!(declared(audio_entry(6, &[])), []);
+    assert_eq!(declared(audio_entry(0, &[])), []);
+    // No rate in the entry: the timescale need not be one.
+    let silent = |hz: u32| {
+        let mut entry = audio_entry(2, &[]);
+        entry[24..28].copy_from_slice(&(hz << 16).to_be_bytes());
+        let track = trak(b"soun", b"ac-3", &entry);
+        track.with(|t| t.timescale = 600).build()
+    };
+    for hz in [0, 1, 0xFFFF] {
+        let rd = open_moov(&[silent(hz)]).unwrap();
+        assert_eq!(rd.info().selection_evidence.declared, [], "{hz}");
+    }
 }
 
 #[test]
@@ -1208,9 +1309,32 @@ fn a_track_without_a_size_table_is_listed_and_counted() {
 }
 
 #[test]
+fn a_size_table_without_the_samples_that_have_times_is_counted() {
+    let rd = open_moov(&[ac3().with(|t| t.stsz = vec![0, 0]).build()]).unwrap();
+    assert_eq!((rd.errors(), rd.all_samples().len()), (1, 0));
+    let empty = ac3().with(|t| (t.stsz, t.stts) = (vec![0, 0], vec![0]));
+    assert_eq!(open_moov(&[empty.build()]).unwrap().errors(), 0);
+}
+
+// No decoder can be set up without it.
+#[test]
+fn an_aac_track_without_its_configuration_is_counted() {
+    let aac = |children: &[u8]| trak(b"soun", b"mp4a", &audio_entry(2, children)).build();
+    let errors = |children: &[u8]| open_moov(&[aac(children)]).unwrap().errors();
+    assert_eq!(errors(&bx(b"esds", &esds(0x40, &[0x11, 0x90]))), 0);
+    assert_eq!(errors(&bx(b"esds", &[0; 4])), 1);
+    // MP3 needs none.
+    assert_eq!(errors(&bx(b"esds", &esds(0x6B, &[]))), 0);
+}
+
+// The tracks that can be used are the ones kept, and the cut is counted.
+#[test]
 fn no_more_than_max_tracks_are_read() {
-    let rd = open_moov(&[ac3().build().repeat(MAX_TRACKS + 50)]).unwrap();
+    let alac = trak(b"soun", b"alac", &audio_entry(2, &[])).build();
+    let rd = open_moov(&[alac.repeat(MAX_TRACKS + 50), ac3().build()]).unwrap();
     assert_eq!(rd.info().streams.len(), MAX_TRACKS);
+    assert_eq!(listed(&rd)[0].0, Codec::Ac3);
+    assert_eq!(rd.errors(), 1);
 }
 
 // One size for every sample is uncompressed audio: listed, not read one PCM frame at a time.
@@ -1288,6 +1412,12 @@ fn a_fragmented_file_opens_but_does_not_read_as_empty() {
     let mut rd = open_moov(&[sizeless.build(), bx(b"mvex", &[])]).unwrap();
     assert_eq!(rd.info().streams.len(), 1);
     assert!(is_invalid(&rd.read().unwrap_err()));
+}
+
+#[test]
+fn fragments_behind_samples_are_counted_as_unread() {
+    let mut rd = open_moov(&[ac3().build(), bx(b"mvex", &[])]).unwrap();
+    assert_eq!((rd.errors(), frames(&mut rd).len()), (1, 1));
 }
 
 // The codec and the errors of an audio track whose one sample is `au`.
@@ -1566,6 +1696,16 @@ fn samples_that_share_their_bytes_are_bounded() {
         let got = (rd.info().streams.len(), rd.all_samples().len(), rd.errors());
         assert_eq!(got, want, "{n} samples of {size} bytes");
     }
+}
+
+// Each track alone is under the limit.
+#[test]
+fn tracks_that_share_their_bytes_are_bounded_together() {
+    let size = 1 << 20;
+    let track = ac3().samples(&[size; 150], &[8; 150], &[[1, 1, 1]]);
+    let rd = open_with(&vec![0; size as usize], &[track.build(), track.build()]);
+    let got = (rd.info().streams.len(), rd.all_samples().len(), rd.errors());
+    assert_eq!(got, (1, 150, 1));
 }
 
 // What follows such a sample in its chunk has no known place; the next chunk has.
