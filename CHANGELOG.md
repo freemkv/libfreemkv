@@ -55,6 +55,7 @@
 - MKV: finishing a file on a network share is faster, as the index is written in one piece.
 - MKV: a Dolby Vision MP4 is no longer declared as dual-layer profile 7; the log says the profile is unknown.
 - MKV: a title whose frames were all dropped because no video keyframe was found is named in the log.
+- **3D Blu-rays to MKV: every picture keeps its right eye.** In calm scenes the disc stores hundreds of right-eye pictures ahead of the left-eye ones, and the writer dropped them in blocks of 128. In one title more than four of five pictures were 2D for that reason. Up to 64 MiB of them now wait, and past that only the oldest go.
 - 3D: a right-eye view that could not be written is reported.
 - **Reading an MKV keeps interlaced video interlaced, the Dolby Vision enhancement layer, the DVD subtitle palette, and DTS-HD on tracks freemkv named.** `mpg://` now leaves out a DTS-HD track read from an MKV, as it does from a disc.
 - Reading an MKV no longer calls 1088 lines 2160p, and a video without a size is reported.

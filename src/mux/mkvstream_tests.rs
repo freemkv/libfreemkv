@@ -62,7 +62,7 @@ fn empty_merge() -> MvcMerge {
         base_track_idx: 0,
         stream_to_track: vec![Some(0), Some(1), None],
         pending_base: std::collections::VecDeque::new(),
-        dep_by_pts: std::collections::HashMap::new(),
+        waiting: Default::default(),
         captured_params: None,
         orphan_deps: 0,
         deps_seen: 0,
@@ -222,27 +222,20 @@ fn mvc_merge_gives_up_only_the_oldest_waiting_right_eye_view() {
 #[test]
 fn mvc_merge_dep_overflow_drops_old_keeps_newest() {
     let mut m = empty_merge();
-    // Fill dep_by_pts to the bound with unpaired dependents (unique PTS).
-    for pts in 0..(MVC_PAIR_WINDOW * 4) {
+    // Fill the store to its count limit with unpaired dependents (unique PTS).
+    for pts in 0..MAX_WAITING_DEPS {
         assert!(
-            m.ingest(mvc_frame(2, pts as i64, false, lp(&[&DEP_SLICE])))
+            m.ingest(mvc_frame(2, pts as i64, false, vec![0]))
                 .is_empty()
         );
     }
-    assert_eq!(m.dep_by_pts.len(), MVC_PAIR_WINDOW * 4);
-    // One more overflows: the drifted buffer is cleared BUT the newest survives
-    // so its (soon-to-arrive) base can still pair.
+    assert_eq!((m.waiting.len(), m.orphan_deps), (MAX_WAITING_DEPS, 0));
+    // One more costs the oldest one only, and the newest pairs with its base.
     let dep_new = lp(&[&DEP_SLICE]);
-    m.ingest(mvc_frame(2, 9_999, false, dep_new.clone()));
-    assert_eq!(m.dep_by_pts.len(), 1, "old cleared, newest kept");
-    assert!(m.dep_by_pts.contains_key(&9_999));
-    assert_eq!(
-        m.orphan_deps,
-        (MVC_PAIR_WINDOW * 4) as u64,
-        "old buffer counted once"
-    );
-    // The surviving dependent pairs with its base.
-    let e = m.ingest(mvc_frame(0, 9_999, false, vec![0x61, 1]));
+    m.ingest(mvc_frame(2, 999_999, false, dep_new.clone()));
+    assert_eq!((m.waiting.len(), m.orphan_deps), (MAX_WAITING_DEPS, 1));
+    assert!(m.waiting.take(0).is_none() && m.waiting.take(1).is_some());
+    let e = m.ingest(mvc_frame(0, 999_999, false, vec![0x61, 1]));
     assert_eq!(e.len(), 1);
     assert_eq!(e[0].1.as_deref(), Some(dep_new.as_slice()));
 }
@@ -4879,8 +4872,8 @@ fn mvc_merge_bounds_the_bytes_of_unpaired_dependents() {
     for pts in [1, 2] {
         assert!(m.ingest(mvc_frame(2, pts, false, vec![0; half])).is_empty());
     }
-    assert_eq!(m.dep_by_pts.len(), 1);
-    assert!(m.dep_by_pts.contains_key(&2));
+    assert_eq!(m.waiting.len(), 1);
+    assert!(m.waiting.take(2).is_some());
     assert_eq!(m.orphan_deps, 1);
 }
 

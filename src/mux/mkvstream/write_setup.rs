@@ -1,10 +1,11 @@
 //! What the write side holds before the header: pending frames, the MVC merge, track setup.
 
-use super::MAX_PENDING_BYTES;
+use super::{MAX_PENDING_BYTES, MAX_PENDING_FRAMES};
 use crate::disc::*;
 use crate::mux::mkv::{MkvMuxer, MkvTrack};
 use crate::mux::mpg::{MAX_RUN, outlier_run};
 use crate::mux::{WriteSeek, ebml};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 
 /// Everything needed to build the muxer, held until the first coded picture
@@ -105,8 +106,8 @@ impl PendingMux {
 }
 
 // Base frames held awaiting their PTS-matching dependent AU before the oldest flushes
-// unpaired. SSIF pairing is normally 1-2 frames deep; this, with `MAX_PENDING_BYTES`,
-// only bounds memory if pairing drifts.
+// unpaired. A disc stores the dependent units first, so a base frame normally finds its own there;
+// this, with `MAX_PENDING_BYTES`, bounds memory where they do not pair.
 pub(super) const MVC_PAIR_WINDOW: usize = 32;
 
 /// A base-view frame (track already remapped to the muxer's base track index)
@@ -114,6 +115,55 @@ pub(super) const MVC_PAIR_WINDOW: usize = 32;
 pub(super) struct PendingBase {
     pub(super) frame: packetizer::Frame,
     pub(super) additional: Option<Vec<u8>>,
+}
+
+// Most dependent units held. `MAX_PENDING_BYTES` is the limit that counts: the disc's runs are
+// sized in bytes. This one bounds what a flood of tiny units costs beside their bytes.
+pub(super) const MAX_WAITING_DEPS: usize = MAX_PENDING_FRAMES;
+
+/// Dependent units waiting for their base frame: a disc stores them in runs ahead of it.
+#[derive(Default)]
+pub(super) struct WaitingDeps {
+    /// By PTS: the unit and its arrival number.
+    by_pts: HashMap<i64, (u64, Vec<u8>)>,
+    /// Arrival number to PTS. PTS order is not age: a clip can start at an earlier time.
+    arrival: BTreeMap<u64, i64>,
+    next: u64,
+    bytes: usize,
+}
+
+impl WaitingDeps {
+    pub(super) fn take(&mut self, pts: i64) -> Option<Vec<u8>> {
+        let (n, data) = self.by_pts.remove(&pts)?;
+        self.arrival.remove(&n);
+        self.bytes -= data.len();
+        Some(data)
+    }
+
+    /// Holds a unit; returns how many it displaced: one of the same PTS, and past the limits
+    /// those that waited longest.
+    pub(super) fn hold(&mut self, pts: i64, data: Vec<u8>) -> u64 {
+        let mut lost = u64::from(self.take(pts).is_some());
+        while self.by_pts.len() >= MAX_WAITING_DEPS
+            || self.bytes.saturating_add(data.len()) > MAX_PENDING_BYTES
+        {
+            let Some((_, oldest)) = self.arrival.first_key_value() else {
+                break;
+            };
+            let oldest = *oldest;
+            self.take(oldest);
+            lost += 1;
+        }
+        self.bytes += data.len();
+        self.arrival.insert(self.next, pts);
+        self.by_pts.insert(pts, (self.next, data));
+        self.next += 1;
+        lost
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.by_pts.len()
+    }
 }
 
 /// State for folding the MVC dependent (right-eye) view into the base track.
@@ -131,8 +181,8 @@ pub(super) struct MvcMerge {
     pub(super) stream_to_track: Vec<Option<usize>>,
     /// Base frames (decode order) awaiting their dependent or a window flush.
     pub(super) pending_base: std::collections::VecDeque<PendingBase>,
-    /// Dependent AU data keyed by PTS, waiting for the matching base.
-    pub(super) dep_by_pts: std::collections::HashMap<i64, Vec<u8>>,
+    /// Dependent units waiting for the matching base.
+    pub(super) waiting: WaitingDeps,
     /// `(subset_sps, pps)` from the first dependent AU — builds the `mvcC`
     /// MVCDecoderConfigurationRecord for the base track's BlockAdditionMapping.
     pub(super) captured_params: Option<(Vec<u8>, Vec<u8>)>,
@@ -156,10 +206,6 @@ impl MvcMerge {
             return None;
         }
         Some(self.stream_to_track.get(track).copied().flatten())
-    }
-
-    fn dep_bytes(&self) -> usize {
-        self.dep_by_pts.values().map(Vec::len).sum()
     }
 
     fn base_bytes(&self) -> usize {
@@ -189,25 +235,11 @@ impl MvcMerge {
             {
                 pb.additional = Some(frame.data);
             } else {
-                // Bound the orphan map BEFORE inserting: drop a badly-drifted buffer
-                // but keep THIS just-arrived dependent, whose base frame commonly
-                // arrives next — clearing after insert would discard it too.
-                if self.dep_by_pts.len() >= MVC_PAIR_WINDOW * 4
-                    || self.dep_bytes().saturating_add(frame.data.len()) > MAX_PENDING_BYTES
-                {
-                    self.orphan_deps += self.dep_by_pts.len() as u64;
-                    self.dep_by_pts.clear();
-                }
-                // A duplicate-PTS dependent (e.g. a stale repeat after a stream
-                // discontinuity) displaces the prior one — count it as an orphan
-                // rather than losing it silently.
-                if self.dep_by_pts.insert(frame.pts, frame.data).is_some() {
-                    self.orphan_deps += 1;
-                }
+                self.orphan_deps += self.waiting.hold(frame.pts, frame.data);
             }
         } else {
             // The base view: `write_frame` sends every other track through `passthrough_track`.
-            let additional = self.dep_by_pts.remove(&frame.pts);
+            let additional = self.waiting.take(frame.pts);
             frame.track = self.base_track_idx;
             self.pending_base
                 .push_back(PendingBase { frame, additional });
@@ -253,8 +285,7 @@ impl MvcMerge {
             }
             out.push((pb.frame, pb.additional));
         }
-        self.orphan_deps += self.dep_by_pts.len() as u64;
-        self.dep_by_pts.clear();
+        self.orphan_deps += std::mem::take(&mut self.waiting).len() as u64;
         out
     }
 }

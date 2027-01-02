@@ -60,7 +60,7 @@ use video::{
     DISPLAY_UNIT_UNKNOWN, PIXEL_CROP_BOTTOM, PIXEL_CROP_TOP, VideoMeta, frame_rate_from_ns,
 };
 #[cfg(test)]
-use write_setup::{MVC_PAIR_WINDOW, apply_coding_to_track, extract_mvc_params};
+use write_setup::{MAX_WAITING_DEPS, MVC_PAIR_WINDOW, apply_coding_to_track, extract_mvc_params};
 
 // Most frames buffered before the first video frame builds the muxer: over 20 s of a UHD
 // title's sound (TrueHD is 1200 frames a second). Past it the header is built with a warning,
@@ -291,7 +291,7 @@ impl MkvStream {
                     base_track_idx,
                     stream_to_track,
                     pending_base: std::collections::VecDeque::new(),
-                    dep_by_pts: std::collections::HashMap::new(),
+                    waiting: Default::default(),
                     captured_params: None,
                     orphan_deps: 0,
                     deps_seen: 0,
