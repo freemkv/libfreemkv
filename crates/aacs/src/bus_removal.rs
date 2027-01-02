@@ -248,6 +248,7 @@ pub struct BusGate {
 }
 
 impl BusGate {
+    /// A gate for the content that `map` names.
     pub fn new(map: Arc<BusMap>) -> Self {
         Self {
             map,
@@ -256,6 +257,7 @@ impl BusGate {
         }
     }
 
+    /// The content this gate knows.
     pub fn map(&self) -> &BusMap {
         &self.map
     }

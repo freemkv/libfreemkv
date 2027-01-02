@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io;
 
+/// What the key search gives back.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Why a key search ended without an answer.

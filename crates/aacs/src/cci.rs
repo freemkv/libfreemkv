@@ -19,6 +19,7 @@ pub enum CopyControl {
 /// The Basic CCI of one CPS unit (`[BD]` §3.9.4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BasicCci {
+    /// How often the unit may be copied.
     pub copy_control: CopyControl,
     /// Encryption Plus Non-assertion is asserted: copies are free, but must stay encrypted.
     /// It means something only with [`CopyControl::Free`].

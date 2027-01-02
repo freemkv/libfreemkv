@@ -270,7 +270,9 @@ pub fn drive_revocation_list(mkb: &[u8]) -> Option<RevocationList> {
 /// Whom a revocation list is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Revoked {
+    /// Host certificates.
     Hosts,
+    /// Drives.
     Drives,
 }
 

@@ -399,10 +399,15 @@ pub(crate) fn derive_unit_keys(uk_file: &UnitKeyFile, vuk: &[u8; 16]) -> Vec<(u3
 /// [`recover_dk_position`] first).
 #[derive(Debug, Clone)]
 pub enum KeyCandidate {
+    /// A unit key, which opens content itself.
     Uk(UnitKey),
+    /// A volume unique key, which opens the unit keys.
     Vuk(Vuk),
+    /// A media key.
     Mk(MediaKey),
+    /// A processing key.
     Pk(ProcessingKey),
+    /// A device key with its place in the tree.
     Dk(DeviceKey),
 }
 
@@ -414,9 +419,13 @@ pub enum KeyCandidate {
 /// [`crate::content::is_clean`]. Rungs above the candidate are `None`.
 #[derive(Clone)]
 pub struct ResolvedChain {
+    /// Each unit key with the number of its CPS unit.
     pub unit_keys: Vec<(u32, [u8; 16])>,
+    /// The volume unique key.
     pub vuk: Option<Vuk>,
+    /// The media key.
     pub mk: Option<MediaKey>,
+    /// The processing key.
     pub pk: Option<ProcessingKey>,
     /// The positioned device key (for a `Dk` candidate).
     pub dk: Option<DeviceKey>,

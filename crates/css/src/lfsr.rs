@@ -119,7 +119,7 @@ pub fn descramble_sector(title_key: &[u8; 5], sector: &mut [u8]) {
     sector[0x14] &= 0xCF;
 }
 
-// Exact inverse of descramble_sector, for test use only (builds known ciphertext).
+/// The exact inverse of [`descramble_sector`], for tests: it makes known scrambled packs.
 #[cfg(any(test, feature = "test-util"))]
 pub fn scramble_sector(title_key: &[u8; 5], sector: &mut [u8]) {
     if sector.len() < 2048 {

@@ -204,6 +204,7 @@ pub fn ts_sync_count(unit: &[u8]) -> usize {
 pub struct UnitCipher(aes::Aes128Enc);
 
 impl UnitCipher {
+    /// Makes `unit_key` ready.
     pub fn new(unit_key: &[u8; 16]) -> Self {
         Self(unit_key_cipher(unit_key))
     }
@@ -270,6 +271,7 @@ pub fn encrypt_unit(unit: &mut [u8], unit_key: &[u8; 16]) -> bool {
 pub struct BusCipher(aes::Aes128);
 
 impl BusCipher {
+    /// Makes `read_data_key` ready.
     pub fn new(read_data_key: &[u8; 16]) -> Self {
         Self(new_cipher_for(read_data_key))
     }

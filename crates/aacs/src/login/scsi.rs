@@ -3,33 +3,44 @@
 /// Which way the data of a command goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataDirection {
+    /// From the drive to the host.
     FromDevice,
+    /// From the host to the drive.
     ToDevice,
 }
 
 /// What the drive answered: status byte, bytes transferred, raw sense.
 #[derive(Debug, Clone)]
 pub struct ScsiResult {
+    /// The SCSI status: 0 is good, 2 a refusal that `sense` explains.
     pub status: u8,
+    /// How many bytes the drive sent or took.
     pub bytes_transferred: usize,
+    /// The first 32 bytes of the sense data, zeros behind them.
     pub sense: [u8; 32],
 }
 
-/// The command got no answer. Status 0xFF without a sense is a dead bus, which ends the login.
+/// A command without a result: no answer, or a refusal that the caller gives as an error, with its
+/// sense. Status 0xFF without a sense is a dead bus, which ends the login.
 #[derive(Debug, Clone)]
 pub struct ScsiError {
+    /// 0xFF when there was no answer, else the SCSI status.
     pub status: u8,
+    /// The sense data, when there is some.
     pub sense: Option<[u8; 32]>,
 }
 
+/// What a [`ScsiTransport`] gives back.
 pub type Result<T> = std::result::Result<T, ScsiError>;
 
-/// Sends one command to the drive. `Ok` also for a command the drive refused (see `status`);
-/// `Err` only when it got no answer. A caller that can cancel refuses every command after
-/// that with a dead bus (status 0xFF, no sense), but still runs [`execute_cleanup`].
+/// Sends one command to the drive. `Ok` also for a command the drive refused (see `status`), which
+/// may come as an error too; `Err` when it got no answer. A caller that can cancel refuses every
+/// command after that with a dead bus (status 0xFF, no sense), but still runs [`execute_cleanup`].
 ///
 /// [`execute_cleanup`]: Self::execute_cleanup
 pub trait ScsiTransport {
+    /// Sends the command `cdb`, with `data` as what it reads or writes, and waits for its end, at
+    /// most `timeout_ms`.
     fn execute(
         &mut self,
         cdb: &[u8],

@@ -15,8 +15,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut keys = css::DiscKeys::new(&fs, &mut image, None)?;
     let mut sectors = vec![0; 64 * css::SECTOR_LEN];
     for (start, count) in keys.content_ranges() {
-        for lba in (start..start + count).step_by(64) {
-            let n = image.read_sectors(lba, &mut sectors, true)?;
+        let end = start + count;
+        for lba in (start..end).step_by(64) {
+            let part = (end - lba).min(64) as usize * css::SECTOR_LEN;
+            let n = image.read_sectors(lba, &mut sectors[..part], true)?;
             // Some files show only now that they are scrambled: their key is searched for then.
             keys.decrypt_scanning(lba, &mut sectors[..n], None, &mut |spans| {
                 css::crack_rest(&mut image, spans, 64, None)
