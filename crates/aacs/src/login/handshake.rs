@@ -880,41 +880,9 @@ fn generate_host_key_pair() -> ([u8; 20], [u8; 20], [u8; 20]) {
     (key, pub_x, pub_y)
 }
 
-// ── AES-CMAC (for MAC verification) ── single-complete-block case ONLY:
-// derives subkey K1 and XORs one full block, no K2 / `0x80` 10*-padding.
-// Correct only for 16-byte input (enforced by `&[u8; 16]`) — don't generalize.
+// The MAC over one of the drive's answers of 16 bytes.
 fn aes_cmac_16(data: &[u8; 16], key: &[u8; 16]) -> [u8; 16] {
-    use aes::Aes128;
-    use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
-
-    let cipher = Aes128::new(&(*key).into());
-
-    // For single-block CMAC:
-    // 1. Generate subkey K1
-    let mut l: Array<u8, _> = [0u8; 16].into();
-    cipher.encrypt_block(&mut l);
-
-    let mut k1 = [0u8; 16];
-    let carry = (l[0] >> 7) & 1;
-    for i in 0..15 {
-        k1[i] = (l[i] << 1) | (l[i + 1] >> 7);
-    }
-    k1[15] = l[15] << 1;
-    if carry == 1 {
-        k1[15] ^= 0x87; // Rb for AES-128
-    }
-
-    // 2. XOR data with K1, encrypt
-    let mut block = [0u8; 16];
-    for i in 0..16 {
-        block[i] = data[i] ^ k1[i];
-    }
-    let mut ga: Array<u8, _> = block.into();
-    cipher.encrypt_block(&mut ga);
-
-    let mut mac = [0u8; 16];
-    mac.copy_from_slice(&ga);
-    mac
+    crate::crypto::cmac(key, data)
 }
 
 // ── SCSI command builders ───────────────────────────────────────────────────
