@@ -2,7 +2,7 @@
 
 use ::drive::scsi;
 use aacs::login::{
-    self, CertRouteFailure, DataDirection, HostCertSupply, Login, ScsiError, ScsiResult,
+    self, CertRouteFailure, DataDirection, DiscKind, HostCertSupply, Login, ScsiError, ScsiResult,
     ScsiTransport, SupplyStopped, Unlocked,
 };
 use aacs::mkb;
@@ -18,7 +18,7 @@ use crate::shared_drive::{open_optical, why_failed};
 /// go or takes it from a player.
 pub struct Drive {
     device: Box<dyn scsi::ScsiTransport>,
-    hd_dvd: bool,
+    disc: DiscKind,
 }
 
 /// The host certificates of the user, and the MKB of the disc with its list of revoked ones.
@@ -29,7 +29,7 @@ pub struct Certs<'a> {
 
 impl Drive {
     /// The drive with the disc at `path`: its device, or the folder where it is mounted.
-    pub fn of(path: Option<&Path>, hd_dvd: bool) -> Result<Self, c_int> {
+    pub fn of(path: Option<&Path>, disc: DiscKind) -> Result<Self, c_int> {
         let Some(mut device) = path.and_then(open) else {
             log::error(format_args!("no drive that takes commands has this disc"));
             return Err(MMC_OPEN);
@@ -44,18 +44,20 @@ impl Drive {
                 break;
             }
         }
-        Ok(Drive { device, hd_dvd })
+        Ok(Drive { device, disc })
     }
 
     /// Logs in for the volume ID, and for the read data key of a drive that encrypts the bus.
     pub fn log_in(&mut self, certs: Certs) -> Result<Unlocked, c_int> {
-        let found = authority().unlock_from(self, &mut Supply::new(certs));
+        let login = authority().disc(self.disc);
+        let found = login.unlock_from(self, &mut Supply::new(certs));
         found.map_err(failed)
     }
 
     /// Logs in for the number of this copy of the disc.
     pub fn serial(&mut self, certs: Certs) -> Result<[u8; 16], c_int> {
-        let found = authority().read_media_serial(self, &mut Supply::new(certs));
+        let login = authority().disc(self.disc);
+        let found = login.read_media_serial(self, &mut Supply::new(certs));
         found.map_err(failed)?.ok_or(MMC_FAILURE)
     }
 
@@ -110,16 +112,11 @@ impl ScsiTransport for Drive {
         data: &mut [u8],
         timeout_ms: u32,
     ) -> Result<ScsiResult, ScsiError> {
-        let mut cdb = cdb.to_vec();
-        if self.hd_dvd && cdb[0] == scsi::SCSI_READ_DISC_STRUCTURE {
-            // The kind of disc: 1 is a Blu-ray, which the login asks for, 0 a DVD or HD DVD.
-            cdb[1] = 0;
-        }
         let way = match direction {
             DataDirection::FromDevice => scsi::DataDirection::FromDevice,
             DataDirection::ToDevice => scsi::DataDirection::ToDevice,
         };
-        match self.device.execute(&cdb, way, data, timeout_ms) {
+        match self.device.execute(cdb, way, data, timeout_ms) {
             Ok(r) => Ok(ScsiResult {
                 status: r.status,
                 bytes_transferred: r.bytes_transferred,
