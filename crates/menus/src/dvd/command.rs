@@ -46,19 +46,29 @@ pub enum Instr {
     /// Set a GPRM. `op` is the set-op code (1=mov, 3=add, …); value is immediate
     /// (`imm`) when `immediate`, else the contents of register `src`.
     SetGprm {
+        /// The register to set, 0 to 15.
         reg: u8,
+        /// What to do with its old value and the new one.
         op: u8,
+        /// Whether the value is `imm`.
         immediate: bool,
+        /// The value, when it is a number.
         imm: u16,
+        /// The register that holds the value otherwise (128 and up: a system register).
         src: u8,
     },
     /// SetSystem op 3 (SetGPRMMD): store into GPRM `reg` and set its mode
     /// (`counter` = counter mode). Value as for [`Instr::SetGprm`].
     SetGprmMd {
+        /// The register to set, 0 to 15.
         reg: u8,
+        /// Whether it counts seconds from then on.
         counter: bool,
+        /// Whether the value is `imm`.
         immediate: bool,
+        /// The value, when it is a number.
         imm: u16,
+        /// The register that holds the value otherwise.
         src: u8,
     },
     /// Any other SetSystem op: writes SPRMs only — executor may ignore.
@@ -76,45 +86,62 @@ pub struct Compare {
     pub lhs_reg: u8,
     /// Right side: immediate when `immediate`, else register `rhs_reg`.
     pub immediate: bool,
+    /// The number on the right side.
     pub imm: u16,
+    /// The register on the right side.
     pub rhs_reg: u8,
 }
 
 /// A fully decoded command: its predicate (if any) and the instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Command {
+    /// When it runs: `None` for always.
     pub compare: Option<Compare>,
+    /// What it does.
     pub instr: Instr,
     /// Types 2 and 3 only: the command also links, after it has set.
     pub link: bool,
 }
 
 // Command types — `byte0` bits 7-5.
+/// The type of the commands that go to a line, or stop.
 pub const TYPE_SPECIAL: u8 = 0;
+/// The type of links and jumps.
 pub const TYPE_LINK_JUMP: u8 = 1;
+/// The type that sets system registers, and the mode of a general one.
 pub const TYPE_SET_SYSTEM: u8 = 2;
+/// The type that sets general registers.
 pub const TYPE_SET_GPRM: u8 = 3;
 
 // Special (type 0) sub-commands — `byte1` bits 3-0.
+/// Go to a line of the same list.
 pub const SP_GOTO: u8 = 1;
+/// Stop the list.
 pub const SP_BREAK: u8 = 2;
-// SetTmpPML: sets SPRM13 (parental level), then gotos like SP_GOTO when cond holds.
+/// Set the parental level (SPRM13) for a time, then go to a line like [`SP_GOTO`].
 pub const SP_SET_TMP_PML: u8 = 3;
 
 // Jump/Call (type 1, direct=1) sub-commands.
+/// Stop playing.
 pub const JP_EXIT: u8 = 1;
 const JP_JUMP_TT: u8 = 2;
 const JP_JUMP_VTS_TT: u8 = 3;
 const JP_JUMP_VTS_PTT: u8 = 5;
+/// Jump to a menu, or to First Play.
 pub const JP_JUMP_SS: u8 = 6;
+/// The same, to come back to the film later.
 pub const JP_CALL_SS: u8 = 8;
 
 // Link (type 1, direct=0) sub-commands. NOTE: sub-op 0 is NOP/no-link and 1 is
 // the LinkSub form (the DVD-Video VM link instruction).
+/// Link to a place near the present one, by the code in byte 7.
 pub const LK_SUB: u8 = 1;
 const LK_PGCN: u8 = 4;
+/// Link to a chapter.
 pub const LK_PTTN: u8 = 5;
+/// Link to a program.
 pub const LK_PGN: u8 = 6;
+/// Link to a cell.
 pub const LK_CN: u8 = 7;
 
 // SetSystem (type 2) op code — `byte0` bits 3-0.
