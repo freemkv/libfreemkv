@@ -2,12 +2,75 @@
 //! from disc scanning; handles AACS 1.0/2.0 and CSS transparently, and
 //! the caller never sees encrypted data unless explicitly bypassed.
 //!
-//! A read decrypts on the thread that asks for it: one core opens over 3 GB/s, far more than a
-//! disc or an image gives, and handing units to other cores costs more CPU than it saves. Only
-//! the search for a device key's place in an MKB uses more threads.
+//! AACS units decrypt independently: a long read (an image, never a drive's) is shared out over a
+//! few threads, as one core is slower than a pipe from memory or a fast SSD. All else decrypts on
+//! the thread that asks for it.
 
 use crate::aacs;
 use std::cell::OnceCell;
+use std::sync::{Mutex, OnceLock};
+
+/// Units (192 KiB) a thread takes at a time from a buffer that is shared out.
+const STRETCH_UNITS: usize = 32;
+
+/// Fewest units in a buffer (768 KiB) that is shared out: below this one core is done before
+/// another has started. A drive's reads of 60 sectors stay under it.
+const SHARED_MIN_UNITS: usize = 128;
+
+/// Most threads on one buffer, the caller's with them.
+const MAX_THREADS: usize = 4;
+
+/// Run `work` over all of `buf`, in stretches of whole units of `unit` bytes, and return what
+/// each gave. `work` takes a stretch and the number of its first unit. A long buffer is shared
+/// out over a few threads, which end with the call.
+fn in_stretches<R: Send>(
+    buf: &mut [u8],
+    unit: usize,
+    work: impl Fn(usize, &mut [u8]) -> R + Sync,
+) -> Vec<R> {
+    // Asked once: the answer comes from files.
+    static CORES: OnceLock<usize> = OnceLock::new();
+    let ask = || std::thread::available_parallelism().map_or(1, |n| n.get());
+    match buf.len() / unit {
+        0..SHARED_MIN_UNITS => vec![work(0, buf)],
+        _ => share_out(buf, unit, MAX_THREADS.min(*CORES.get_or_init(ask)), work),
+    }
+}
+
+// `in_stretches` on `threads` threads, the caller's with them.
+fn share_out<R: Send>(
+    buf: &mut [u8],
+    unit: usize,
+    threads: usize,
+    work: impl Fn(usize, &mut [u8]) -> R + Sync,
+) -> Vec<R> {
+    if threads <= 1 {
+        return vec![work(0, buf)];
+    }
+    let rest = Mutex::new(buf.chunks_mut(STRETCH_UNITS * unit).enumerate());
+    let take = || rest.lock().unwrap_or_else(|e| e.into_inner()).next();
+    let run = || -> Vec<R> {
+        std::iter::from_fn(take)
+            .map(|(i, stretch)| work(i * STRETCH_UNITS, stretch))
+            .collect()
+    };
+    std::thread::scope(|scope| {
+        let start = |_| {
+            let thread = std::thread::Builder::new().name("freemkv-decrypt".into());
+            thread.spawn_scoped(scope, run).ok()
+        };
+        // Where no other thread is to be had, this one does all.
+        let others: Vec<_> = (1..threads).map_while(start).collect();
+        let mut done = run();
+        for other in others {
+            match other.join() {
+                Ok(more) => done.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    })
+}
 
 /// Resolved decryption state. [`decrypt_sectors`] takes it for clear and CSS content alike. AACS
 /// content is read through a [`KeyRing`](crate::keys::KeyRing)'s reader: `decrypt_sectors`
@@ -352,6 +415,30 @@ pub(crate) fn span_in_content_ranges(lba: u32, count: u32, ranges: &[(u32, u32)]
     }
 }
 
+// What one stretch of a read showed.
+#[derive(Default)]
+struct Seen {
+    verify_failed: bool,
+    // Per mapped key: (failed, verified) FMTS units; none without a forensic range.
+    tally: Vec<[usize; 2]>,
+    // A failing FMTS unit another held key opens: a wrong mapped key, never damage.
+    opened_elsewhere: bool,
+    // Clear units under a stale flag with a damaged packet: no evidence for or against a key.
+    stale: usize,
+}
+
+impl Seen {
+    fn add(&mut self, other: Seen) {
+        self.verify_failed |= other.verify_failed;
+        self.opened_elsewhere |= other.opened_elsewhere;
+        self.stale += other.stale;
+        self.tally.resize(other.tally.len(), [0; 2]);
+        for (t, o) in self.tally.iter_mut().zip(other.tally) {
+            *t = [t[0] + o[0], t[1] + o[1]];
+        }
+    }
+}
+
 // AACS scheme step: apply `map`'s per-unit keys to `buf`, in place. `Phase::All` is trusted; an
 // Even/Odd unit that is not clean is blanked, or the read refused when its key looks wrong;
 // `Verify` keeps or restores. An encrypted unit no range covers is refused.
@@ -387,123 +474,133 @@ fn apply_aacs_map(
         }
     }
 
-    // Cheap safety net: a correct map decrypts CORRECT-PHASE forensic units to clean TS, so
-    // a map bug surfaces as loud DecryptFailed, not silent corruption (verdict at the end).
-    let mut verify_failed = false;
-    // Per mapped key: (failed, verified) FMTS units of this read; none without a forensic range.
-    let mut tally = vec![[0usize; 2]; if map.forensic { unit_keys.len() } else { 0 }];
-    // A failing FMTS unit another held key opens: a wrong mapped key, never damage.
-    let mut opened_elsewhere = false;
-    // Clear units under a stale flag with a damaged packet: no evidence for or against a key.
-    let mut stale = 0;
-    // Each key's encrypt schedule, built the first time a unit of this read needs it (KS-4).
-    let schedules = vec![OnceCell::new(); unit_keys.len()];
-    let cipher = |idx: usize| {
-        schedules[idx].get_or_init(|| aacs::content::UnitCipher::new(&unit_keys[idx].1))
-    };
-
-    for (idx_in_buf, chunk) in buf.chunks_mut(unit_len).enumerate() {
-        let unit_lba = base_lba.saturating_add((idx_in_buf as u32) * unit_sectors);
-        // Content-extent gate: a unit outside the disc's encrypted-content ranges is
-        // clear filesystem / BDMV nav — pass it through untouched, never decrypting,
-        // verifying, or counting it as loss (the `with_content_ranges` contract).
-        if let Some(ranges) = content
-            && !lba_in_content_ranges(unit_lba, ranges)
-        {
-            continue;
-        }
-        if chunk.len() != unit_len {
-            // Trailing partial unit: normally a genuinely-clear tail, left as-is. But
-            // one that is BOTH inside a mapped range AND flagged encrypted is a CBC
-            // fragment we cannot decrypt — fail loud instead of shipping it as clear.
-            if map.entry_for(unit_lba).is_some()
-                && aacs::content::aacs_unit_seed_encrypted(chunk, format)
-            {
-                verify_failed = true;
-            }
-            continue;
-        }
-        // No range covers this LBA — expected for clear filesystem/nav, but an
-        // ENCRYPTED unit outside every range is an orphan clip we cannot key;
-        // emitting it verbatim would ship ciphertext as clear content.
-        let Some((key_idx, phase, range_start)) = map.entry_for(unit_lba) else {
-            if aacs::content::aacs_unit_seed_encrypted(chunk, format) {
-                verify_failed = true;
-            }
-            continue;
+    let stretch = |first: usize, buf: &mut [u8]| {
+        // Cheap safety net: a correct map decrypts CORRECT-PHASE forensic units to clean TS, so
+        // a map bug surfaces as loud DecryptFailed, not silent corruption (verdict at the end).
+        let mut seen = Seen {
+            tally: vec![[0; 2]; if map.forensic { unit_keys.len() } else { 0 }],
+            ..Seen::default()
         };
-        // A flagged unit whose seed lacks its sync (damage, or a read cut off its grid) opens
-        // under no key: blanked, never refused (`blank_damaged_units`, which readers run first).
-        if !aacs::content::aacs_unit_on_grid(chunk, format) {
-            chunk.fill(0);
-            continue;
-        }
-        // PHASE GATE (FMTS forensic segment): the segment interleaves two variants
-        // at the unit level. Decrypt ONLY our parity; leave the alternate half as
-        // ciphertext (the muxer drops untouched ciphertext cleanly — no garble).
-        if !unit_is_our_phase(unit_lba, range_start, unit_sectors, phase) {
-            continue; // alternate half — leave as-is
-        }
-        // Gate on the authoritative encrypted flag ONLY (CPI bits in the clear
-        // seed): a clear unit is left untouched; an encrypted unit is decrypted
-        // with its MAPPED key and trusted.
-        if !aacs::content::aacs_unit_encrypted(chunk, format) {
-            continue;
-        }
-        // KS-5: flagged but clear TS is a stale flag: decrypting it would garble it. With a
-        // damaged packet it is damage, blanked as on arrival (`Arrival::process`).
-        if crate::keys::evidence::plain_ts(chunk, format) {
-            if crate::keys::evidence::whole_ts(chunk) {
-                aacs::content::clear_copy_permission_indicator(chunk, format);
-            } else {
-                chunk.fill(0);
-                stale += 1;
+        // Each key's encrypt schedule, built the first time a unit needs it (KS-4).
+        let schedules = vec![OnceCell::new(); unit_keys.len()];
+        let cipher = |idx: usize| {
+            schedules[idx].get_or_init(|| aacs::content::UnitCipher::new(&unit_keys[idx].1))
+        };
+
+        for (idx, chunk) in buf.chunks_mut(unit_len).enumerate() {
+            let unit_lba = base_lba.saturating_add(((first + idx) as u32) * unit_sectors);
+            // Content-extent gate: a unit outside the disc's encrypted-content ranges is
+            // clear filesystem / BDMV nav — pass it through untouched, never decrypting,
+            // verifying, or counting it as loss (the `with_content_ranges` contract).
+            if let Some(ranges) = content
+                && !lba_in_content_ranges(unit_lba, ranges)
+            {
+                continue;
             }
-            continue;
-        }
-        // Bounds already proven above; index directly. Bus encryption was already
-        // removed by the drive's single de-bus point before this buffer arrived —
-        // this path only applies the CPS unit key.
-        let key = cipher(key_idx);
-        if phase == Phase::Verify {
-            // KU design §5.3 (no public FMTS spec, KS-25/KS-26): keep a unit only if it
-            // verifies; KS-3 [BD] §3.10.1 "A new CBC cipher chain is started for each Aligned Unit".
-            let mut ciphertext = [0u8; aacs::content::ALIGNED_UNIT_LEN];
-            ciphertext.copy_from_slice(chunk);
-            key.decrypt(chunk);
-            if aacs::content::is_clean(chunk, format) {
-                aacs::content::clear_copy_permission_indicator(chunk, format);
-            } else {
-                chunk.copy_from_slice(&ciphertext); // flagged ciphertext: the muxer drops it
-            }
-            continue;
-        }
-        // Correct-phase forensic verify: a failing unit is blanked; the read is judged below.
-        if matches!(phase, Phase::Even | Phase::Odd) {
-            let mut ciphertext = [0u8; aacs::content::ALIGNED_UNIT_LEN];
-            ciphertext.copy_from_slice(chunk);
-            key.decrypt(chunk);
-            let clean = aacs::content::is_clean(chunk, format);
-            tally[key_idx][clean as usize] += 1;
-            if !clean {
-                let opens = |j: usize| {
-                    let mut c = ciphertext;
-                    cipher(j).decrypt(&mut c);
-                    aacs::content::is_clean(&c, format)
-                };
-                if (0..unit_keys.len()).any(|j| j != key_idx && opens(j)) {
-                    opened_elsewhere = true;
+            if chunk.len() != unit_len {
+                // Trailing partial unit: normally a genuinely-clear tail, left as-is. But
+                // one that is BOTH inside a mapped range AND flagged encrypted is a CBC
+                // fragment we cannot decrypt — fail loud instead of shipping it as clear.
+                if map.entry_for(unit_lba).is_some()
+                    && aacs::content::aacs_unit_seed_encrypted(chunk, format)
+                {
+                    seen.verify_failed = true;
                 }
+                continue;
+            }
+            // No range covers this LBA — expected for clear filesystem/nav, but an
+            // ENCRYPTED unit outside every range is an orphan clip we cannot key;
+            // emitting it verbatim would ship ciphertext as clear content.
+            let Some((key_idx, phase, range_start)) = map.entry_for(unit_lba) else {
+                if aacs::content::aacs_unit_seed_encrypted(chunk, format) {
+                    seen.verify_failed = true;
+                }
+                continue;
+            };
+            // A flagged unit whose seed lacks its sync (damage, or a read cut off its grid) opens
+            // under no key: blanked, never refused (`blank_damaged_units`, which readers run first).
+            if !aacs::content::aacs_unit_on_grid(chunk, format) {
                 chunk.fill(0);
                 continue;
             }
-        } else {
-            key.decrypt(chunk);
+            // PHASE GATE (FMTS forensic segment): the segment interleaves two variants
+            // at the unit level. Decrypt ONLY our parity; leave the alternate half as
+            // ciphertext (the muxer drops untouched ciphertext cleanly — no garble).
+            if !unit_is_our_phase(unit_lba, range_start, unit_sectors, phase) {
+                continue; // alternate half — leave as-is
+            }
+            // Gate on the authoritative encrypted flag ONLY (CPI bits in the clear
+            // seed): a clear unit is left untouched; an encrypted unit is decrypted
+            // with its MAPPED key and trusted.
+            if !aacs::content::aacs_unit_encrypted(chunk, format) {
+                continue;
+            }
+            // KS-5: flagged but clear TS is a stale flag: decrypting it would garble it. With a
+            // damaged packet it is damage, blanked as on arrival (`Arrival::process`).
+            if crate::keys::evidence::plain_ts(chunk, format) {
+                if crate::keys::evidence::whole_ts(chunk) {
+                    aacs::content::clear_copy_permission_indicator(chunk, format);
+                } else {
+                    chunk.fill(0);
+                    seen.stale += 1;
+                }
+                continue;
+            }
+            // Bounds already proven above; index directly. Bus encryption was already
+            // removed by the drive's single de-bus point before this buffer arrived —
+            // this path only applies the CPS unit key.
+            let key = cipher(key_idx);
+            if phase == Phase::Verify {
+                // KU design §5.3 (no public FMTS spec, KS-25/KS-26): keep a unit only if it
+                // verifies; KS-3 [BD] §3.10.1 "A new CBC cipher chain is started for each Aligned Unit".
+                let mut ciphertext = [0u8; aacs::content::ALIGNED_UNIT_LEN];
+                ciphertext.copy_from_slice(chunk);
+                key.decrypt(chunk);
+                if aacs::content::is_clean(chunk, format) {
+                    aacs::content::clear_copy_permission_indicator(chunk, format);
+                } else {
+                    chunk.copy_from_slice(&ciphertext); // flagged ciphertext: the muxer drops it
+                }
+                continue;
+            }
+            // Correct-phase forensic verify: a failing unit is blanked; the read is judged below.
+            if matches!(phase, Phase::Even | Phase::Odd) {
+                let mut ciphertext = [0u8; aacs::content::ALIGNED_UNIT_LEN];
+                ciphertext.copy_from_slice(chunk);
+                key.decrypt(chunk);
+                let clean = aacs::content::is_clean(chunk, format);
+                seen.tally[key_idx][clean as usize] += 1;
+                if !clean {
+                    let opens = |j: usize| {
+                        let mut c = ciphertext;
+                        cipher(j).decrypt(&mut c);
+                        aacs::content::is_clean(&c, format)
+                    };
+                    if (0..unit_keys.len()).any(|j| j != key_idx && opens(j)) {
+                        seen.opened_elsewhere = true;
+                    }
+                    chunk.fill(0);
+                    continue;
+                }
+            } else {
+                key.decrypt(chunk);
+            }
+            // KS-5 [BD] §3.10.2: CPI "shall be set to 00₂ if the data is not encrypted": a unit
+            // we decrypted (damaged or not) is no longer ciphertext (KU design §5.4, K-13).
+            aacs::content::clear_copy_permission_indicator(chunk, format);
         }
-        // KS-5 [BD] §3.10.2: CPI "shall be set to 00₂ if the data is not encrypted": a unit
-        // we decrypted (damaged or not) is no longer ciphertext (KU design §5.4, K-13).
-        aacs::content::clear_copy_permission_indicator(chunk, format);
+        seen
+    };
+    let mut seen = Seen::default();
+    for s in in_stretches(buf, unit_len, stretch) {
+        seen.add(s);
     }
+    let Seen {
+        verify_failed,
+        tally,
+        opened_elsewhere,
+        stale,
+    } = seen;
     if verify_failed {
         return Err(crate::error::Error::DecryptFailed);
     }
@@ -640,8 +737,6 @@ pub(crate) fn decrypt_hddvd_packs_judged(
         });
     };
     let mut last = lead;
-    // Per key, its schedule: built once, by the first pack that needs it.
-    let schedules = vec![OnceCell::new(); unit_keys.len()];
     // Per pack: its key slot, its CPI, and whether that CPI is in doubt.
     let mut jobs: Vec<Option<(usize, aacs::hddvd::Cpi, bool)>> =
         Vec::with_capacity(buf.len() / PACK_LEN);
@@ -728,18 +823,26 @@ pub(crate) fn decrypt_hddvd_packs_judged(
         tracing::error!(target: "freemkv::decrypt", lba = base_lba, code = crate::error::E_DECRYPT_FAILED, why, "HD DVD pack cannot be decrypted");
         return Err(crate::error::Error::DecryptFailed);
     }
-    let mut unopened = stale.len();
-    for (pack, job) in buf.as_chunks_mut::<PACK_LEN>().0.iter_mut().zip(&jobs) {
-        let Some((slot, cpi, in_doubt)) = *job else {
-            continue;
-        };
-        let kt = schedules[slot].get_or_init(|| PackCipher::new(&unit_keys[slot].1));
-        kt.decrypt(pack, &cpi);
-        if in_doubt && payload_check(pack) == Some(false) {
-            pack.fill(0);
-            unopened += 1;
+    // Three packs are the work of one AACS unit.
+    let open = |first: usize, buf: &mut [u8]| {
+        // Per key, its schedule: built by the first pack that needs it.
+        let schedules = vec![OnceCell::new(); unit_keys.len()];
+        let mut unopened = 0;
+        let packs = buf.as_chunks_mut::<PACK_LEN>().0.iter_mut();
+        for (pack, job) in packs.zip(&jobs[first * 3..]) {
+            let Some((slot, cpi, in_doubt)) = *job else {
+                continue;
+            };
+            let kt = schedules[slot].get_or_init(|| PackCipher::new(&unit_keys[slot].1));
+            kt.decrypt(pack, &cpi);
+            if in_doubt && payload_check(pack) == Some(false) {
+                pack.fill(0);
+                unopened += 1;
+            }
         }
-    }
+        unopened
+    };
+    let unopened = stale.len() + in_stretches(buf, 3 * PACK_LEN, open).iter().sum::<usize>();
     for &i in blank.iter().chain(&stale) {
         buf[i * PACK_LEN..(i + 1) * PACK_LEN].fill(0);
     }

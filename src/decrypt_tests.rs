@@ -1540,7 +1540,7 @@ fn a_mapped_buffer_decrypts_as_its_units_do() {
         format: ContentFormat::BdTs,
     };
     let map = AacsKeyMap::from_ranges(vec![(0, u32::MAX, 0)]);
-    for n in [1, 127, 161] {
+    for n in [1, 127, SHARED_MIN_UNITS, 161] {
         let mut plain = Vec::with_capacity(n * ul);
         let mut buf = Vec::with_capacity(n * ul);
         for i in 0..n {
@@ -1558,6 +1558,80 @@ fn a_mapped_buffer_decrypts_as_its_units_do() {
         }
         decrypt_sectors_mapped(&mut buf, &keys, 0, &map).expect("buffer");
         assert!(buf == plain && serial == plain, "{n} units");
+    }
+}
+
+// However many threads share a buffer, each unit is worked on once, under its own number.
+#[test]
+fn threads_share_a_buffer_without_a_gap() {
+    for len in [0, 1, 32 * 7, 100 * 7 + 3, 300 * 7] {
+        for threads in [1, 2, 4] {
+            let mut buf = vec![0u8; len];
+            let units = share_out(&mut buf, 7, threads, |first, stretch| {
+                for (i, unit) in stretch.chunks_mut(7).enumerate() {
+                    unit.iter_mut()
+                        .for_each(|b| *b += 1 + (first + i) as u8 % 200);
+                }
+                stretch.len().div_ceil(7)
+            });
+            assert_eq!(units.iter().sum::<usize>(), len.div_ceil(7));
+            let want = (0..len).map(|i| 1 + (i / 7) as u8 % 200);
+            assert!(buf.into_iter().eq(want), "{len} bytes on {threads} threads");
+        }
+    }
+}
+
+// What is counted over a shared buffer decides as it does in a short one: damaged units far apart
+// are damage while one unit verifies, a wrong key when none does, and a unit another key opens
+// is one wherever it lies.
+#[test]
+fn a_shared_buffer_gives_the_verdict_of_a_short_one() {
+    use crate::disc::ContentFormat;
+    let (key, other) = ([0xAAu8; 16], [0xBBu8; 16]);
+    let keys = DecryptKeys::Aacs {
+        unit_keys: vec![(0, key), (1, other)],
+        format: ContentFormat::BdTs,
+    };
+    let unit = |key: Option<&[u8; 16]>, damaged: bool| {
+        let mut u = clear_ts_unit();
+        if let Some(key) = key {
+            aacs_encrypt_unit_for_test(&mut u, key);
+        }
+        if damaged {
+            crate::test_util::damage_unit_seed(&mut u);
+            u[4] = 0x47;
+        }
+        u
+    };
+    let verdict = |units: &[(usize, Vec<u8>)], n: usize, by: usize| {
+        let mut buf = unit(None, false).repeat(n);
+        let ul = buf.len() / n;
+        for (i, u) in units {
+            buf[i / by * ul..(i / by + 1) * ul].copy_from_slice(u);
+        }
+        let map = AacsKeyMap::from_ranges_phased(vec![(0, n as u32 * 3, 0, Phase::Even)]);
+        let got = decrypt_sectors_mapped_in_content(&mut buf, &keys, 0, &map, None);
+        got.map_err(|e| crate::error::Error::code(&e))
+    };
+    let (good, bad) = (unit(Some(&key), false), unit(Some(&key), true));
+    let cases = [
+        (
+            vec![(0, bad.clone()), (480, bad.clone())],
+            Err(crate::error::E_DECRYPT_FAILED),
+        ),
+        (
+            vec![(0, bad.clone()), (240, good.clone()), (480, bad.clone())],
+            Ok(2),
+        ),
+        (vec![(480, bad)], Ok(1)),
+        (
+            vec![(0, good), (480, unit(Some(&other), false))],
+            Err(crate::error::E_DECRYPT_FAILED),
+        ),
+    ];
+    for (i, (units, want)) in cases.iter().enumerate() {
+        assert_eq!(verdict(units, 512, 1), *want, "case {i}, shared");
+        assert_eq!(verdict(units, 5, 120), *want, "case {i}, short");
     }
 }
 
