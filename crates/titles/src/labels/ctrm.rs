@@ -51,7 +51,7 @@ pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
 }
 
 // `streams` of language_streams.txt with the button names of menu_base.prop, and what only a
-// name says (SDH, a descriptive or score track); then the buttons of any other stream.
+// name says (SDH, a descriptive service or score track); then the buttons of any other stream.
 fn merge(mut streams: Vec<StreamLabel>, buttons: Vec<StreamLabel>) -> Vec<StreamLabel> {
     let slot = |l: &StreamLabel| (l.stream_type, l.stream_number);
     let mut by_slot: HashMap<(StreamLabelType, u16), Vec<&StreamLabel>> = HashMap::new();
@@ -78,8 +78,9 @@ fn merge(mut streams: Vec<StreamLabel>, buttons: Vec<StreamLabel>) -> Vec<Stream
         if label.name.is_empty() {
             label.name = button.name.clone();
         }
-        // language_streams.txt states forced and commentary itself; it has no SDH and no score.
-        if button.qualifier == LabelQualifier::Sdh && label.qualifier == LabelQualifier::None {
+        // language_streams.txt states forced and commentary itself; it has no other qualifier
+        // and no score.
+        if button.qualifier != LabelQualifier::Forced && label.qualifier == LabelQualifier::None {
             label.qualifier = button.qualifier;
         }
         if matches!(

@@ -23,22 +23,42 @@ drive has to be logged in to for that.
 |---|---|
 | `UDFREAD_LOG` | Prints what is opened. |
 | `UDFREAD_TRACE` | Prints every read as well. |
-| `UDFREAD_LOG_FILE` | The messages, errors without the other two, go to this file and not to stderr. |
+| `UDFREAD_LOG_FILE` | The messages go to this file and not to stderr. |
 
-Without them nothing is printed until the program calls `udfread_set_log` or
+Without them only errors are printed, to stderr. A program changes that with `udfread_set_log` and
 `udfread_set_log_level`.
+
+## The Rust function behind each
+
+A Rust program needs none of this: the crate [`udf`](../../crates/udf) has all of it.
+
+| C | Rust |
+|---|---|
+| `udfread_open` | `FileSectorSource::open`, `open_partition` |
+| `udfread_open_input` | `SectorRead` for the program's input, `open_partition` |
+| `udfread_select_partition` | `Partition` |
+| `udfread_get_volume_id` | `UdfFs::volume_id` |
+| `udfread_get_volume_set_id` | `UdfFs::volume_set_id` |
+| `udfread_opendir`, `udfread_opendir_at` | `UdfFs::read_folder` |
+| `udfread_readdir`, `udfread_rewinddir` | the entries it gave: `DirEntry` |
+| `udfread_file_open`, `udfread_file_openat` | `UdfFs::file_map`, `File::new` |
+| `udfread_file_size`, `udfread_file_lba` | `FileMap::size`, `FileMap::lba` |
+| `udfread_read_blocks` | `FileMap::read_sectors` |
+| `udfread_file_read`, `udfread_file_seek`, `udfread_file_tell` | `File`, with `Read` and `Seek` |
+| `udfread_init`, `udfread_close`, `udfread_closedir`, `udfread_file_close` | made and dropped |
+| `udfread_set_log`, `udfread_set_log_level` | the crate logs through `tracing` |
+| `udfread_get_version` | the version of the header |
 
 ## What differs from libudfread
 
 - The volume ID and the volume set ID are those of the main volume descriptors. The reserve copy counts
   only when the main one is damaged.
 - A folder whose list is longer than 32 MiB cannot be opened.
-- Control characters are left out of names, and blanks at their ends.
-- `UDFREAD_PARTITION_FIRST` takes the partition that the volume names as its own, which is the first
-  on every disc we know of.
+- A name in UTF-16 with only half of a character pair, which stands for no character, has U+FFFD
+  there. U+07FF takes two bytes, as in Modified UTF-8.
+- `UDFREAD_PARTITION_FIRST` takes the partition that the Logical Volume Descriptor names (ECMA-167
+  3/10.7.2), which is the first on every disc we know of.
 - Less is required of an image: a wrong checksum in a descriptor is no reason to refuse it.
 - A file or folder that is still open when the image is closed fails from then on, and is not an
   invalid pointer.
-- Errors are not printed unless a variable above or the program asks for it. libudfread prints them
-  to stderr by default.
 - The texts of the messages are our own.

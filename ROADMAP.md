@@ -17,7 +17,6 @@ There is no placeholder code for any of this. A part enters the code when it wor
 | `packetizer` | Cut video, audio and subtitles into frames and describe them. It decodes nothing |
 | `mpeg`, `mkv`, `mp4` | Read and write the file formats |
 
-`css`, `aacs`, `udf` and `titles` exist. The others are being taken out of `libfreemkv`.
 
 ## At a glance
 

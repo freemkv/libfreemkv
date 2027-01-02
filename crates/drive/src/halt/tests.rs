@@ -463,7 +463,7 @@ fn idle_only_is_constructed_only_at_the_t29_site() {
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let crates = here.parent().unwrap();
     let mut hits = Vec::new();
-    walk(&crates.parent().unwrap().join("src"), &mut hits);
+
     walk(crates, &mut hits);
     let root = here.join("src");
     let halt = root.join("halt");

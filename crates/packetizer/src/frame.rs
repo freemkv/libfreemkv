@@ -111,7 +111,7 @@ pub struct TrackTiming {
 
 /// Where PES frames come from (pipeline design §2.2): an opened input's title (its
 /// [`DiscTitle`](titles::DiscTitle) track table) and its frames. Built by
-/// `libfreemkv::input` and `libfreemkv::open_source` for every input scheme.
+/// whoever opens the input.
 ///
 /// `Send` so a source can move to the mux's producer thread.
 pub trait FrameSource: Send {
@@ -171,8 +171,8 @@ pub trait FrameSource: Send {
     }
 }
 
-/// Where PES frames go (pipeline design §2.2): a container or wire writer, opened by
-/// `libfreemkv::output` for every output scheme with the title it writes.
+/// Where PES frames go (pipeline design §2.2): a container or wire writer, opened with the
+/// title it writes.
 ///
 /// `Send` so a sink can move to the mux's write consumer thread.
 pub trait FrameSink: Send {
@@ -217,7 +217,7 @@ pub trait FrameSink: Send {
     /// AAC or Opus it cannot frame, video that never reached a keyframe (`m2ts://`, `mpg://`),
     /// a sound or video track whose every frame was left out (`mkv://`, `mpg://`, `demux://`),
     /// and an MPEG-2 multichannel extension track whose packets arrived (every sink with no
-    /// mapping for it). Tracks the plan already left out are in `libfreemkv::fit_report`, not here.
+    /// mapping for it). Tracks the plan already left out are not here.
     fn undelivered_streams(&self) -> Vec<usize> {
         Vec::new()
     }

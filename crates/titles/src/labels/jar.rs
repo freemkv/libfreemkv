@@ -70,7 +70,7 @@ struct JarCache {
     frameworks: std::collections::HashMap<String, [bool; FRAMEWORKS.len()]>,
     // Bytes this scan may still read to open jars.
     opens_left: u64,
-    // Jars that were read whole and could not be opened.
+    // Jars that could not be opened in any way.
     unopenable: HashSet<String>,
     // A loose manifest that may name the feature could not be read.
     manifest_lost: bool,
@@ -103,7 +103,7 @@ fn scan_cache<R>(f: impl FnOnce(&mut JarCache) -> R) -> Option<R> {
 
 /// Run `f` with a per-scan jar cache: inside it each top-level jar is read from disc once,
 /// however many detectors and parsers open it.
-/// Reentrant: a nested call shares the outer cache. A failed read is not cached.
+/// Reentrant: a nested call shares the outer cache. A jar that cannot be opened is not tried again.
 pub(crate) fn with_jar_cache<R>(f: impl FnOnce() -> R) -> R {
     struct Reset(bool);
     impl Drop for Reset {
@@ -321,7 +321,6 @@ fn load_jar(
     };
     if let Some(why) = refused {
         tracing::warn!(jar = ?entry.name, "{why}");
-        keep_unopenable(&entry.name);
         return Err(None);
     }
     scan_cache(|cache| {
@@ -334,29 +333,26 @@ fn load_jar(
     Ok(bytes)
 }
 
-// `entry` read whole (see `load_jar`) and opened: `Ok(None)` when it is no archive, which the
-// scan remembers.
+// `entry` read whole (see `load_jar`) and opened: `Ok(None)` when it is no archive.
 fn open_whole<'a>(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
     entry: &udf::DirEntry,
 ) -> Result<Option<DiscJar<'a>>, Option<udf::Error>> {
-    let jar = open_zip(Cursor::new(load_jar(reader, udf, entry)?));
-    if jar.is_none() {
-        keep_unopenable(&entry.name);
-    }
-    Ok(jar)
+    Ok(open_zip(Cursor::new(load_jar(reader, udf, entry)?)))
 }
 
-// `entry` opened in place: its directory and the entries used are read on demand. A failure is
-// not remembered: the whole read may still work.
+// `entry` opened in place: its directory and the entries used are read on demand.
 fn open_in_place<'a>(
     reader: &'a mut dyn SectorRead,
     udf: &UdfFs,
     entry: &udf::DirEntry,
 ) -> Option<DiscJar<'a>> {
     let path = format!("/BDMV/JAR/{}", entry.name);
-    let mut jar = ChunkReader::new(udf.open(reader, &path).ok()?, entry.size);
+    let mut file = udf.open(reader, &path).ok()?;
+    // Of two files of one name the path leads to the first, whatever size `entry` has.
+    let size = file.seek(SeekFrom::End(0)).ok()?;
+    let mut jar = ChunkReader::new(file, size);
     // zip 9's offset detection reads the whole file: given the offset its EOCD already gave,
     // it reads only the central directory.
     let config = zip::read::Config {
@@ -445,6 +441,10 @@ fn visit_jars_skipping<R>(
         } else {
             open_in_place(reader, udf, entry)
         };
+        // One of a size between the two limits may still open from a whole read.
+        if archive.is_none() && (entry.size <= in_memory_max || entry.size > IN_MEMORY_JAR_BYTES) {
+            keep_unopenable(&entry.name);
+        }
         // Later detectors answer from this, without opening the jar again.
         if let Some(a) = &archive
             && scan_cache(|cache| cache.frameworks.contains_key(&entry.name)) == Some(false)
@@ -669,7 +669,9 @@ impl<R: Read + Seek> ChunkReader<R> {
                 self.load_one(sec)
             }
             // The file is in pieces, and this one ends before `self.pos`.
-            Ok(()) if !self.holds(self.pos) => self.fill(false),
+            Ok(()) if backward && !self.holds(self.pos) => self.fill(false),
+            // It ends in the sector of `self.pos`: another read would give the same.
+            Ok(()) if !self.holds(self.pos) => Err(std::io::ErrorKind::UnexpectedEof.into()),
             got => got,
         }
     }
@@ -748,7 +750,7 @@ pub fn has_path_prefix<Z: Read + Seek>(archive: &ZipArchive<Z>, prefix: &str) ->
 const DETECT_IN_MEMORY_JAR_BYTES: u64 = CHUNK_SECTORS * 2048;
 
 // Whether the jar `name` holds `prefix` (one of `FRAMEWORKS`), when this scan has opened it.
-fn known_to_hold(name: &str, prefix: &str) -> Option<bool> {
+pub(super) fn known_to_hold(name: &str, prefix: &str) -> Option<bool> {
     let which = FRAMEWORKS.iter().position(|&p| p == prefix);
     debug_assert!(which.is_some(), "{prefix} is not in FRAMEWORKS");
     scan_cache(|cache| Some(cache.frameworks.get(name)?[which?])).flatten()
@@ -800,12 +802,15 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorRead, udf: &UdfFs, prefix: &str
             if has_path_prefix(&z, prefix) {
                 return true;
             }
-        } else if !read_budget_spent() {
-            tracing::warn!(
-                jar = ?e.name,
-                size = e.size,
-                "jar: cannot be opened; not searched for labels"
-            );
+        } else {
+            keep_unopenable(&e.name);
+            if !read_budget_spent() {
+                tracing::warn!(
+                    jar = ?e.name,
+                    size = e.size,
+                    "jar: cannot be opened; not searched for labels"
+                );
+            }
         }
     }
     false

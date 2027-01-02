@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_util::{audio_stream, clip, subtitle_stream, video_stream};
+use crate::testlog::capture;
 use crate::{Chapter, Stream, VideoStream};
 use udf::fixture::{MemDisc, dir, file_with, mount};
 
@@ -371,6 +372,11 @@ fn a_title_that_wraps_another_is_a_composite() {
         film(800, 7200.0, 57_000, &["00001"]),
         film(801, 7200.0, 56_000, &["00001"]),
     ];
+    // Without a size nothing tells that the one holds the other.
+    let sizeless = [
+        film(99, 15_180.0, 0, &parts),
+        film(800, 7320.0, 0, &["00800"]),
+    ];
     for (titles, composite, order) in [
         ([play_all, part], true, [800, 99]),
         ([bumpers, wrapped], true, [1, 245]),
@@ -378,6 +384,7 @@ fn a_title_that_wraps_another_is_a_composite() {
         ([branched, body], false, [800, 703]),
         ([two_clips, trailer], false, [1, 2]),
         (twins, false, [800, 801]),
+        (sizeless, false, [99, 800]),
     ] {
         assert_eq!(composites(&titles), [composite, false], "{order:?}");
         // At an unknown capacity the size of a play-all does not give it away.
@@ -470,6 +477,61 @@ fn the_start_up_navigation_leads_to_the_first_title_that_may_be_the_film() {
     assert_eq!(first(&titles), Some(11));
 }
 
+// A loop of small clips outlasts twice the film, and a decoy is larger than it.
+#[test]
+fn a_film_is_not_measured_by_a_long_but_small_title() {
+    let titles = [
+        film(12, 14_404.0, 200, &["00012"]),
+        film(10, 6454.0, 40_000, &["00010"]),
+        film(13, 6800.0, 45_000, &["00013"]),
+    ];
+    for (hinted, nav, want) in [
+        (None, None, 13),
+        (None, Some(10), 10),
+        (Some(10), None, 10),
+        // The loop is no film, whoever names it.
+        (Some(12), Some(12), 13),
+    ] {
+        let first = sorted(titles.to_vec(), 100 * GB, hinted, nav)[0];
+        assert_eq!(first, want, "hint {hinted:?}, navigation {nav:?}");
+    }
+}
+
+#[test]
+fn the_start_up_navigation_passes_over_small_titles() {
+    let long_loop = || film(12, 14_404.0, 200, &["00012"]);
+    let film_of_57_gb = || film(10, 7860.0, 57_000, &["00010"]);
+    for (what, played, titles) in [
+        (
+            "a decoy, then the film",
+            &[11, 10][..],
+            vec![
+                long_loop(),
+                film(11, 5460.0, 400, &["00011"]),
+                film_of_57_gb(),
+            ],
+        ),
+        (
+            "the loop, then the film",
+            &[12, 10],
+            vec![long_loop(), film_of_57_gb()],
+        ),
+        (
+            "a film of less than half the loop",
+            &[10],
+            vec![
+                long_loop(),
+                film(10, 6454.0, 40_000, &["00010"]),
+                film(13, 6800.0, 45_000, &["00013"]),
+            ],
+        ),
+    ] {
+        let (mut disc, fs) = disc_that_plays(played);
+        let first = first_play_bluray(&mut disc, &fs, &titles);
+        assert_eq!(first, Some(10), "{what}");
+    }
+}
+
 // A wrapper goes below even an unrelated short extra.
 #[test]
 fn a_composite_goes_to_the_back() {
@@ -495,16 +557,22 @@ fn of_a_family_of_variants_the_lowest_number_comes_first() {
     assert_eq!(sorted(titles, 88 * GB, None, None), want);
 }
 
-// Past the budget (6000 titles squared, times two clips) the search for composites is skipped.
+// Past the budget (6000 titles squared, times two clips) the search for composites is skipped, and
+// the log says so.
 #[test]
 fn composite_scan_is_work_bounded() {
     let mut titles = vec![
         film(245, 8350.0, 78_000, &["dead", "00001"]),
         chaptered(12, film(1, 8000.0, 76_000, &["00001"])),
     ];
-    assert!(composites(&titles)[0]);
+    let first = |titles: &[DiscTitle]| {
+        let (composites, events) = capture(|| composites(titles));
+        let warnings = events.iter().filter(|e| e.level == tracing::Level::WARN);
+        (composites[0], warnings.count())
+    };
+    assert_eq!(first(&titles), (true, 0));
     titles.extend((2..6000).map(|i| film(i, 100.0, 1, &["x"])));
-    assert!(!composites(&titles)[0]);
+    assert_eq!(first(&titles), (false, 1));
 }
 
 #[test]

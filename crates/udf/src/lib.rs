@@ -92,7 +92,8 @@ const VDS_FALLBACK_START: u32 = 32;
 pub struct UdfFs {
     /// The root folder, with everything below it.
     pub root: DirEntry,
-    /// The name of the volume (the Volume Identifier).
+    /// The name of the volume (the Volume Identifier). After [`open_partition`] it is as recorded,
+    /// with control characters and blanks at its ends.
     pub volume_id: String,
     volume_set_id: [u8; 128],
     partition_start: u32,
@@ -281,11 +282,11 @@ pub fn read_filesystem_inner<R: SectorRead + ?Sized>(mut reader: &mut R) -> Resu
 }
 
 #[cfg(test)]
-#[path = "../../../src/spec/mod.rs"]
+#[path = "../../../tests/spec/mod.rs"]
 #[allow(dead_code)]
 mod spec;
 #[cfg(test)]
-#[path = "../../../src/testlog.rs"]
+#[path = "../../../tests/testlog.rs"]
 mod testlog;
 
 #[cfg(test)]

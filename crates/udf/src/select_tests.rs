@@ -3,7 +3,7 @@ use crate::fixture::{
     volume,
 };
 use crate::image::tag_checksum;
-use crate::{Error, Partition, SectorRead, open_partition, read_filesystem};
+use crate::{AbsExtent, Error, Partition, SectorRead, open_partition, read_filesystem};
 
 fn disc() -> MemDisc {
     let root = dir(
@@ -121,6 +121,33 @@ fn a_descriptor_sequence_goes_on_where_a_pointer_says() {
     }
 }
 
+// A path or a message takes neither of these.
+#[test]
+fn names_are_as_recorded_without_the_tree_and_plain_with_it() {
+    let name = " a\u{1b}b \0";
+    let mut disc = volume(&dir(
+        "",
+        10,
+        vec![file_with(name, 20, 500, vec![1], false)],
+        vec![],
+    ));
+    let mut pvd = [0u8; 2048];
+    pvd[0] = 1;
+    pvd[24..29].copy_from_slice(b"\x08 V\tL");
+    pvd[55] = 5;
+    disc.put_bytes(34, &pvd);
+    disc.put_bytes(35, &[8, 0]);
+    let mut fs = open_partition(&mut disc, Partition::Named).expect("mount");
+    assert_eq!(fs.volume_id, " V\tL");
+    let files = fs.read_folder(&mut disc, &fs.root).expect("root");
+    assert_eq!(files[0].name, name);
+    fs.read_tree(&mut disc, true).expect("tree");
+    assert_eq!(
+        (&fs.volume_id[..], &fs.root.entries[0].name[..]),
+        ("VL", "ab")
+    );
+}
+
 #[test]
 fn the_volume_set_identifier_is_given_as_recorded() {
     let mut disc = disc();
@@ -155,19 +182,46 @@ fn a_file_map_says_where_each_sector_is() {
     let at = |lba| Some(PART_START + lba);
     let want = [at(500), at(501), None, at(700), at(701), None, None];
     assert_eq!(lbas, want);
-    let mut buf = [1u8; 3 * 2048];
-    // Up to the end of the run only.
-    assert_eq!(
-        map.read_sectors(&mut disc, 1, &mut buf).expect("read"),
-        2048
-    );
-    assert_eq!(buf[..2049], [&[9u8; 2048][..], &[1]].concat());
-    assert_eq!(
-        map.read_sectors(&mut disc, 2, &mut buf).expect("hole"),
-        2048
-    );
-    assert_eq!(buf[..2048], [0; 2048]);
-    assert!(!fs.is_link(&mut disc, entry).expect("kind"));
+    let extent = |lba, sectors: u32, recorded| AbsExtent {
+        lba,
+        len: sectors * 2048,
+        recorded,
+    };
+    let (first, last) = (PART_START + 500, PART_START + 700);
+    let want = [
+        extent(first, 2, true),
+        extent(0, 1, false),
+        extent(last, 2, true),
+    ];
+    assert_eq!(map.extents(), want);
+    assert!(!map.is_link());
+}
+
+// Across the runs, and up to what does not read or the end of the file.
+#[test]
+fn a_file_map_reads_what_comes_before_a_bad_sector() {
+    use crate::Fault;
+    use crate::fixture::FaultyDisc;
+    let ads = [(500, 4096), (600, 2048), (700, 3000)];
+    let (mut disc, _) = mount(&dir("", 10, vec![file_ads("F", 20, &ads, false)], vec![]));
+    let mut fe = crate::fixture::build_file_icb_ads(&ads, false);
+    fe[224..228].copy_from_slice(&((1u32 << 30) | 2048).to_le_bytes());
+    disc.put_bytes(PART_START + 20, &fe);
+    disc.put_bytes(PART_START + 501, &[9; 2048]);
+    disc.put_bytes(PART_START + 600, &[0xEE; 2048]);
+    disc.put_bytes(PART_START + 700, &[7; 4096]);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let map = fs.file_map(&mut disc, &fs.root.entries[0]).expect("map");
+    let mut buf = [1u8; 6 * 2048];
+    let got = map.read_sectors(&mut disc, 1, &mut buf).expect("read");
+    assert_eq!(got, 4 * 2048);
+    let want = [9u8, 0, 7, 7, 1, 1].map(|byte| [byte; 2048]);
+    assert_eq!(buf[..], *want.as_flattened());
+    let mut src = FaultyDisc::new(disc, &[PART_START + 700], Fault::Sector, 0);
+    let got = map.read_sectors(&mut src, 1, &mut buf).expect("before");
+    assert_eq!(got, 2 * 2048);
+    assert!(map.read_sectors(&mut src, 3, &mut buf).is_err());
+    assert_eq!(map.read_sectors(&mut src, 5, &mut buf).expect("end"), 0);
 }
 
 #[test]
@@ -177,7 +231,8 @@ fn a_symbolic_link_is_told_from_a_file() {
     fe[27] = 12;
     disc.put_bytes(PART_START + 20, &fe);
     let fs = read_filesystem(&mut disc).expect("mount");
-    assert!(fs.is_link(&mut disc, &fs.root.entries[0]).expect("kind"));
+    let map = fs.file_map(&mut disc, &fs.root.entries[0]).expect("map");
+    assert!(map.is_link());
 }
 
 // The size in the File Entry is the disc's word: what no extent covers reads as zeros, and the log

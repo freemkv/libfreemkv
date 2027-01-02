@@ -3,7 +3,7 @@
 
 use super::directory::Walk;
 use super::extents::MetaMap;
-use super::names::parse_dstring;
+use super::names::{plain, recorded_dstring};
 use super::{
     DirEntry, Partition, UdfFs, VDS_FALLBACK_START, VDS_MAX_POINTERS, VDS_MAX_SECTORS, read_sector,
 };
@@ -73,7 +73,7 @@ pub(super) fn mount(reader: &mut dyn SectorRead, scan: bool, capacity: u32) -> R
 
 impl UdfFs {
     /// The second half of a mount, after [`open_volume`]: the root directory and the tree below
-    /// it. A `scan` reads leaf file sizes too.
+    /// it. A `scan` reads leaf file sizes too. The names are then fit for paths and messages.
     #[doc(hidden)]
     pub fn read_tree<R: SectorRead + ?Sized>(
         &mut self,
@@ -84,6 +84,7 @@ impl UdfFs {
         let root = walk.root(self.root.meta_lba)?;
         self.incomplete = walk.incomplete.into_iter().collect();
         self.root = root;
+        self.volume_id = plain(&self.volume_id);
         Ok(())
     }
 }
@@ -185,7 +186,7 @@ impl Sequence {
             if kind == 0 {
                 let mut set = [0; 128];
                 set.copy_from_slice(&desc[72..200]);
-                found.names = Some((parse_dstring(&desc[24..56]), set));
+                found.names = Some((recorded_dstring(&desc[24..56]), set));
             } else {
                 found.lvd = Some(desc);
             }

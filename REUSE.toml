@@ -35,7 +35,6 @@ path = [
     ".gitignore",
     "Makefile",
     "LICENSE",
-    "build.rs",
     "**/*.c",
     "**/*.mp2",
     "**/*.class",

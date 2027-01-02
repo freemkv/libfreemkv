@@ -1,0 +1,24 @@
+# Checks of the whole repository. The crates' own tests are beside their code.
+[package]
+name = "freemkv-repo-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+autotests = false
+
+[[test]]
+name = "lint_stop"
+path = "lint_stop.rs"
+
+[[test]]
+name = "spec_quotes"
+path = "spec_quotes.rs"
+
+[[test]]
+name = "version_bump_only"
+path = "version_bump_only.rs"
+
+[dev-dependencies]
+tempfile = "3"

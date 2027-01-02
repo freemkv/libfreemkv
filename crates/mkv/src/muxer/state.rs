@@ -27,56 +27,44 @@ pub(super) struct TrackTraits {
     pub(super) default_duration_ns: u64,
 }
 
-/// Per-track state keyed by muxer track index: one slot per track instead of a hashed
-/// map, since the frame path consults several on every frame. Iterates in track order.
-pub(super) struct TrackMap<V> {
-    slots: Vec<Option<(usize, V)>>,
-    len: usize,
-}
+/// Per-track state by muxer track index: one slot per track instead of a hashed map, since
+/// the frame path asks several on every frame. Iterates in track order.
+pub(super) struct TrackMap<V>(Vec<Option<V>>);
 
 impl<V> TrackMap<V> {
     pub(super) fn new() -> Self {
-        Self {
-            slots: Vec::new(),
-            len: 0,
+        Self(Vec::new())
+    }
+
+    pub(super) fn get(&self, track: usize) -> Option<&V> {
+        self.0.get(track)?.as_ref()
+    }
+
+    pub(super) fn get_mut(&mut self, track: usize) -> Option<&mut V> {
+        self.0.get_mut(track)?.as_mut()
+    }
+
+    pub(super) fn insert(&mut self, track: usize, value: V) {
+        if self.0.len() <= track {
+            self.0.resize_with(track + 1, || None);
         }
+        self.0[track] = Some(value);
     }
 
-    pub(super) fn get(&self, track: &usize) -> Option<&V> {
-        self.slots.get(*track)?.as_ref().map(|(_, v)| v)
-    }
-
-    pub(super) fn get_mut(&mut self, track: &usize) -> Option<&mut V> {
-        self.slots.get_mut(*track)?.as_mut().map(|(_, v)| v)
-    }
-
-    pub(super) fn insert(&mut self, track: usize, value: V) -> Option<V> {
-        if self.slots.len() <= track {
-            self.slots.resize_with(track + 1, || None);
-        }
-        let old = self.slots[track].replace((track, value)).map(|(_, v)| v);
-        self.len += usize::from(old.is_none());
-        old
-    }
-
-    pub(super) fn remove(&mut self, track: &usize) -> Option<V> {
-        let old = self.slots.get_mut(*track)?.take().map(|(_, v)| v);
-        self.len -= usize::from(old.is_some());
-        old
+    pub(super) fn remove(&mut self, track: usize) -> Option<V> {
+        self.0.get_mut(track)?.take()
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.len == 0
+        self.values().next().is_none()
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &V> {
-        self.slots.iter().filter_map(|s| s.as_ref().map(|(_, v)| v))
+        self.0.iter().flatten()
     }
 
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&usize, &mut V)> {
-        self.slots
-            .iter_mut()
-            .filter_map(|s| s.as_mut().map(|(k, v)| (&*k, v)))
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut V)> {
+        (self.0.iter_mut().enumerate()).filter_map(|(i, v)| Some((i, v.as_mut()?)))
     }
 }
 

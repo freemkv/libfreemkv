@@ -34,7 +34,7 @@ impl UdfFs {
         &self,
         mut reader: &'a mut R,
         path: &str,
-    ) -> Result<File<'a, R>> {
+    ) -> Result<File<&'a mut R>> {
         let entry = self.entry_at(path)?;
         let (held, map) = self.data_of(&mut reader, entry, u64::MAX)?;
         // A part of it is nowhere on the disc.
@@ -56,16 +56,6 @@ impl UdfFs {
             tracing::warn!(target: "udf", name = ?entry.name, size = map.size(), held, "the disc holds less of a file than its size; the rest reads as zeros");
         }
         Ok(map)
-    }
-
-    /// Whether `entry` is a symbolic link, whose bytes are a path and not a file's.
-    pub fn is_link<R: SectorRead + ?Sized>(
-        &self,
-        mut reader: &mut R,
-        entry: &DirEntry,
-    ) -> Result<bool> {
-        let fe = FileEntry::read(&mut reader, self.meta_to_abs(entry.meta_lba)?)?;
-        Ok(fe.is_entry() && fe.is_link())
     }
 
     /// The first `max_bytes` bytes of a file, or all of it when shorter, without reading the
@@ -117,7 +107,7 @@ impl UdfFs {
         if let Some(inline) = fe.embedded()? {
             let held = inline.len() as u64;
             let bytes = inline[..size.min(held) as usize].to_vec();
-            return Ok((held, FileMap::new(size, Data::Inline(bytes))));
+            return Ok((held, FileMap::new(size, fe.is_link(), Data::Inline(bytes))));
         }
         let extents = fe.extents(reader, &self.meta, &mut Vec::new())?;
         let (mut runs, mut sectors) = (Vec::with_capacity(extents.len() + 1), 0u64);
@@ -139,7 +129,7 @@ impl UdfFs {
             sectors += u64::from(n);
         }
         runs.push((sectors, None));
-        let map = FileMap::new(size, Data::Runs(runs));
+        let map = FileMap::new(size, fe.is_link(), Data::Runs(runs));
         Ok((sectors * SECTOR_BYTES_U64, map))
     }
 

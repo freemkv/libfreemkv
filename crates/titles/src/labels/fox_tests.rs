@@ -1,5 +1,5 @@
 use super::super::FeaturePlaylistHint;
-use super::super::bdj_feature::tests::{loose_disc, shown};
+use super::super::bdj_feature::tests::{build_disc_with, shown, utf16};
 use super::*;
 
 // The manifest of a real disc, only its chapter marks cut short.
@@ -199,11 +199,17 @@ fn an_id_that_names_no_playlist_gives_no_hint() {
 
 #[test]
 fn parse_gives_the_labels_and_the_feature() {
-    let (mut disc, udf) = loose_disc(&[("dcx.xml", FOX_DCX_SAMPLE.as_bytes())]);
-    let got = parse(&mut disc, &udf).expect("labels");
-    assert_eq!(got.labels.len(), 22);
-    assert_eq!(got.confidence, crate::labels::Confidence::High);
-    let hint = got.feature_playlist.expect("hint");
-    assert_eq!(hint.playlist_id, Some(800));
-    assert_eq!(hint.filename.as_deref(), Some("00800.mpls"));
+    for (encoding, dcx) in [
+        ("UTF-8", FOX_DCX_SAMPLE.as_bytes().to_vec()),
+        ("UTF-16", utf16(FOX_DCX_SAMPLE)),
+    ] {
+        let playlists = vec![("00800.mpls", vec![0])];
+        let (mut disc, udf) = build_disc_with(playlists, vec![], vec![], vec![("dcx.xml", dcx)]);
+        let got = parse(&mut disc, &udf).expect(encoding);
+        assert_eq!(got.labels.len(), 22);
+        assert_eq!(got.confidence, crate::labels::Confidence::High);
+        let hint = got.feature_playlist.expect("hint");
+        assert_eq!(hint.playlist_id, Some(800));
+        assert_eq!(hint.filename.as_deref(), Some("00800.mpls"));
+    }
 }

@@ -1,6 +1,6 @@
 //! Byte-level builders of the program stream layer: pack header, system header, program
 //! stream map (with its descriptors and CRC_32), PES headers and padding. Every field
-//! layout is the H.222.0 (2000) syntax quoted in `src/spec/mpg.rs`.
+//! layout is the H.222.0 (2000) syntax quoted in `tests/spec/mpg.rs`.
 
 /// Every pack is this long (mpg-output-design v5 §2.3 "Fixed **2048-byte packs**", J9).
 pub const PACK_BYTES: usize = 2048;

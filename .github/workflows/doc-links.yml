@@ -1,9 +1,7 @@
 name: doc-links
 
-# Thin caller → the canonical reusable doc-links gate in freemkv/.github.
-# libfreemkv deps freemkv-unlock by version (git-tag override), so the reusable
-# checks it out as a sibling and path-patches it, and resolves the toolchain
-# from rust-version.
+# Thin caller → the canonical reusable doc-links gate in freemkv/.github, which resolves the
+# toolchain from rust-version.
 on:
   push:
     # A docs-only push runs nothing heavy: promote and the release gate fall back to
@@ -17,11 +15,10 @@ concurrency:
   cancel-in-progress: true
 jobs:
   doc-links:
-    uses: freemkv/.github/.github/workflows/guard-doclinks.yml@ff94c26e3b7869094f0eb7ce0a959b9d29fd37d0 # v1 + a C linker
+    uses: freemkv/.github/.github/workflows/guard-doclinks.yml@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
     with:
       self: libfreemkv
-      checkout: freemkv-unlock
-      patch: freemkv-unlock
+
       # The C library is named `aacs` as the crate is, and both cannot be documented at once.
       # The workflow `VideoLAN compat` checks its links in a run of its own.
       doc-args: --workspace --exclude freemkv-compat-aacs --no-deps --document-private-items --lib --bins
