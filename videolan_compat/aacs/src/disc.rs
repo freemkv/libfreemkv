@@ -123,9 +123,9 @@ const LOST_BLOCK: usize = 33 * udf::SECTOR_BYTES;
 
 /// How the content is decrypted.
 pub enum Content {
-    /// The unit keys of a Blu-ray, none when they are not needed, and the key of what the drive puts
-    /// on top, if it does.
-    Units(Vec<[u8; 16]>, Option<[u8; 16]>),
+    /// The key of each unit of a Blu-ray as far as it is known, none when they are not needed, and
+    /// the key of what the drive puts on top, if it does.
+    Units(Vec<Option<[u8; 16]>>, Option<[u8; 16]>),
     HdDvd,
 }
 
@@ -153,8 +153,9 @@ pub struct Disc {
     pub serial: Option<[u8; 16]>,
     // What the login to the drive gave. It is tried once: too many can hang a drive.
     login: Option<Result<Unlocked, c_int>>,
-    // Whether the drive can encrypt the bus; `None` until it was asked.
-    bus_capable: Option<bool>,
+    // Whether the drive can encrypt the bus, `None` when it does not say; outside, `None` until it
+    // was asked.
+    bus_capable: Option<Option<bool>>,
     pub binding_id: [u8; 16],
     pub nonce: [u8; 16],
 }
@@ -205,7 +206,7 @@ impl Disc {
             .map_or(AacsVersion::V10, |cert| cert.version)
     }
 
-    fn unit_keys(&mut self, sealed: &[[u8; 16]]) -> Result<Vec<[u8; 16]>, c_int> {
+    fn unit_keys(&mut self, sealed: &[[u8; 16]]) -> Result<Vec<Option<[u8; 16]>>, c_int> {
         if sealed.is_empty() {
             return Ok(Vec::new());
         }
@@ -213,18 +214,18 @@ impl Disc {
             Ok(key) => {
                 let keys = sealed
                     .iter()
-                    .map(|unit| derive::decrypt_unit_key(&key, unit));
+                    .map(|unit| Some(derive::decrypt_unit_key(&key, unit)));
                 return Ok(keys.collect());
             }
             Err(e) => e,
         };
-        // In the order of the file, whatever their numbers are.
-        let given = self
-            .entry()
-            .map(|disc| disc.unit_keys.iter().map(|key| key.1));
-        let given: Vec<_> = given.into_iter().flatten().collect();
-        if !given.is_empty() {
-            return Ok(given);
+        if let Some(entry) = self.entry() {
+            let key = |unit| entry.unit_keys.iter().find(|key| key.0 == unit);
+            let units = (1..).take(sealed.len());
+            let given: Vec<_> = units.map(|unit| key(unit).map(|key| key.1)).collect();
+            if given.iter().any(Option::is_some) {
+                return Ok(given);
+            }
         }
         let version = self.version();
         let clear = (1..=sealed.len()).all(|unit| {
@@ -399,22 +400,27 @@ impl Disc {
         Ok(Certs { all, mkb })
     }
 
-    /// Whether the drive can encrypt what it sends.
-    pub fn bus_capable(&mut self) -> bool {
+    /// Whether the drive can encrypt what it sends. `None`: it does not say.
+    pub fn bus_capable(&mut self) -> Option<bool> {
         if self.bus_capable.is_none() {
             let drive = Drive::of(self.path.as_deref(), self.kind());
-            self.bus_capable = Some(drive.is_ok_and(|mut drive| drive.encrypts_bus()));
+            self.bus_capable = Some(drive.map_or(Some(false), |mut drive| drive.encrypts_bus()));
         }
-        self.bus_capable == Some(true)
+        self.bus_capable.flatten()
     }
 
     // The key to undo what the drive puts on a disc that asks for it.
     fn bus_key(&mut self) -> Result<Option<[u8; 16]>, c_int> {
         let asks = self.cert.as_ref().is_some_and(|cert| cert.bus_encryption);
-        if !asks || !self.bus_capable() {
+        if !asks {
             return Ok(None);
         }
-        self.log_in()?.bus_key.map(Some).ok_or(MMC_FAILURE)
+        match self.bus_capable() {
+            Some(false) => Ok(None),
+            Some(true) => self.log_in()?.bus_key.map(Some).ok_or(MMC_FAILURE),
+            // A login finds out.
+            None => Ok(self.log_in().ok().and_then(|login| login.bus_key)),
+        }
     }
 
     fn volume_key(&mut self) -> Result<[u8; 16], c_int> {

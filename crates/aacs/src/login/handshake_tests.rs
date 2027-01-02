@@ -2731,7 +2731,8 @@ fn aacs_invalidate_loop_refused_after_cancel() {
 }
 
 // UT9, backoff half (stop-design-v5 §5.2): "a cancel during the 1 s backoff
-// (`aacs/handshake.rs:1746`) … returns ≤ 1 s", via the transport's `pause`.
+// (`aacs/handshake.rs:1746`) … returns ≤ 1 s", via the transport's `pause`. The arithmetic of the
+// login before that is slow in a debug build, and no part of it.
 #[test]
 fn per_cert_backoff_uses_pause() {
     let mut emu = DriveEmu::new();
@@ -2740,7 +2741,6 @@ fn per_cert_backoff_uses_pause() {
     let (lx, ly) = (emu.la_x, emu.la_y);
     let mut t = StopFake::new(emu);
     t.cancel_on_pause = true;
-    let t0 = std::time::Instant::now();
     let r = run_cert_handshake_with_anchors(
         &mut t,
         &[dummy_cert(), dummy_cert()],
@@ -2748,8 +2748,9 @@ fn per_cert_backoff_uses_pause() {
         (&[0; 32], &[0; 32]),
         false,
     );
+    let refused_at = t.refused_pause_at.expect("the backoff was refused");
     assert!(
-        t0.elapsed() < std::time::Duration::from_secs(1),
+        refused_at.elapsed() < std::time::Duration::from_secs(1),
         "returns ≤ 1 s"
     );
     assert_eq!(r.unwrap_err(), CertRouteFailure::Stopped);

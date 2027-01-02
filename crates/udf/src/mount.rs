@@ -4,9 +4,8 @@
 use super::directory::Walk;
 use super::extents::MetaMap;
 use super::names::parse_dstring;
-use super::rename::tag_intact;
 use super::{
-    DirEntry, Partition, UdfFs, VDS_FALLBACK_START, VDS_MAX_SECTORS, VDS_MIN_SECTORS, read_sector,
+    DirEntry, Partition, UdfFs, VDS_FALLBACK_START, VDS_MAX_POINTERS, VDS_MAX_SECTORS, read_sector,
 };
 use crate::bytes::{le16, le32, le64};
 use crate::error::{Error, Result};
@@ -56,70 +55,6 @@ fn read_anchor(reader: &mut dyn SectorRead, capacity: u32) -> Result<(u32, [u8; 
     Err(first)
 }
 
-/// A descriptor of the volume, as [`volume_descriptors`] gives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VolumeDescriptor {
-    /// The names of the volume.
-    Primary {
-        /// The Volume Identifier.
-        volume_id: String,
-        /// The Volume Set Identifier, as recorded.
-        volume_set_id: [u8; 128],
-    },
-    /// Where a partition is.
-    Partition,
-    /// How the partitions make a file system.
-    LogicalVolume,
-}
-
-/// The intact descriptors of the main sequence, or of its `reserve` copy (ECMA-167 3/8.4.2), in
-/// their order and each with its sequence number. A mount needs the reserve only when the main one
-/// is damaged; some programs write another name into it. Where more than one sector does not read,
-/// or the drive gives no answer, the descriptors up to there.
-pub fn volume_descriptors<R: SectorRead + ?Sized>(
-    mut reader: &mut R,
-    reserve: bool,
-) -> Result<Vec<(u32, VolumeDescriptor)>> {
-    let capacity = reader.capacity_sectors();
-    let (_, avdp) = read_anchor(&mut reader, capacity)?;
-    let at = if reserve { 24 } else { 16 };
-    let sectors = le32(&avdp, at).div_ceil(SECTOR_BYTES as u32);
-    let start = le32(&avdp, at + 4);
-    let mut found = Vec::new();
-    let mut lost = 0;
-    for lba in start..start.saturating_add(sectors.min(VDS_MAX_SECTORS)) {
-        let mut desc = [0u8; SECTOR_BYTES];
-        if let Err(e) = read_sector(&mut reader, lba, &mut desc) {
-            if gives_up(e.fault(&reader), &mut lost) {
-                match e.ends(&reader) {
-                    true => return Err(e),
-                    false => break,
-                }
-            }
-            continue;
-        }
-        if !tag_intact(&desc, le16(&desc, 10).into()) {
-            continue;
-        }
-        let descriptor = match le16(&desc, 0) {
-            1 => {
-                let mut volume_set_id = [0; 128];
-                volume_set_id.copy_from_slice(&desc[72..200]);
-                VolumeDescriptor::Primary {
-                    volume_id: parse_dstring(&desc[24..56]),
-                    volume_set_id,
-                }
-            }
-            5 => VolumeDescriptor::Partition,
-            6 => VolumeDescriptor::LogicalVolume,
-            8 => break,
-            _ => continue,
-        };
-        found.push((le32(&desc, 16), descriptor));
-    }
-    Ok(found)
-}
-
 // Whether a descriptor sequence is given up after a failed read, and how many it `lost`. One bad
 // sector costs one descriptor. More, or a drive that gives no answer, cost a timeout each: the
 // sequence has a copy.
@@ -130,13 +65,8 @@ fn gives_up(fault: Option<Fault>, lost: &mut u32) -> bool {
 
 // Mounts the volume. A `scan` reads leaf file sizes and takes the recorded backups; a mount for
 // renaming does neither. A backup anchor needs the source's size, so `capacity` 0 tries none.
-pub(super) fn mount(
-    reader: &mut dyn SectorRead,
-    scan: bool,
-    capacity: u32,
-    partition: Partition,
-) -> Result<UdfFs> {
-    let mut fs = volume(reader, scan, capacity, partition)?;
+pub(super) fn mount(reader: &mut dyn SectorRead, scan: bool, capacity: u32) -> Result<UdfFs> {
+    let mut fs = volume(reader, scan, capacity, Partition::Named)?;
     fs.read_tree(reader, scan)?;
     Ok(fs)
 }
@@ -168,6 +98,15 @@ pub fn open_volume<R: SectorRead + ?Sized>(
     volume(&mut reader, scan, capacity, Partition::Named)
 }
 
+// The extent of a descriptor sequence that `block` records at `at`, `None` for none: its first
+// sector, and its sectors, of which VDS_MAX_SECTORS are read.
+fn sequence_extent(block: &[u8], at: usize) -> Option<(u32, u32)> {
+    let (len, start) = (le32(block, at), le32(block, at + 4));
+    let sectors = len.div_ceil(SECTOR_BYTES as u32);
+    (sectors > 0 && start.checked_add(sectors).is_some())
+        .then_some((start, sectors.min(VDS_MAX_SECTORS)))
+}
+
 // What one Volume Descriptor Sequence holds, the newest of each (ECMA-167 3/8.4.3).
 #[derive(Default)]
 struct Sequence {
@@ -180,6 +119,8 @@ struct Sequence {
     // How many sectors did not read or are damaged, and whether that ended it.
     lost: u32,
     given_up: bool,
+    // Where it goes on, as its pointers say.
+    more: Vec<(u32, u32)>,
 }
 
 impl Sequence {
@@ -191,7 +132,8 @@ impl Sequence {
     ) -> Result<Self> {
         let mut found = Sequence::default();
         let (mut newest, mut seen) = ([0u32; 2], [false; 2]);
-        for lba in start..start.saturating_add(sectors) {
+        let mut sectors = start..start.saturating_add(sectors);
+        while let Some(lba) = sectors.next() {
             let mut desc = [0u8; SECTOR_BYTES];
             if let Err(e) = read_sector(reader, lba, &mut desc) {
                 if e.ends(reader) {
@@ -220,6 +162,15 @@ impl Sequence {
                     if !found.parts.iter().any(|p| p.0 == number) {
                         found.parts.push((number, seq, start));
                     }
+                    continue;
+                }
+                // A pointer (ECMA-167 3/10.3): nothing behind it counts. A loop of them ends.
+                3 => {
+                    let next =
+                        sequence_extent(&desc, 20).filter(|_| found.more.len() < VDS_MAX_POINTERS);
+                    let (start, count) = next.unwrap_or_default();
+                    sectors = start..start.saturating_add(count);
+                    found.more.extend(next);
                     continue;
                 }
                 // The Terminating Descriptor.
@@ -286,7 +237,7 @@ impl Sequence {
     }
 }
 
-fn volume(
+pub(super) fn volume(
     reader: &mut dyn SectorRead,
     scan: bool,
     capacity: u32,
@@ -297,27 +248,21 @@ fn volume(
     let mut mount_ranges = vec![(anchor, 1)];
 
     // Step 2: the Volume Descriptor Sequence (ECMA-167 3/10.2.1): the anchor's main extent, the
-    // customary sector 32, then the anchor's reserve. A recorded extent counts only if its shape
-    // is valid (>= 16 sectors, non-zero, non-wrapping).
-    let extent = |at: usize| {
-        let len = le32(&avdp, at);
-        let lba = le32(&avdp, at + 4);
-        match len.div_ceil(SECTOR_BYTES as u32) {
-            n if n >= VDS_MIN_SECTORS && lba > 0 && lba.checked_add(n).is_some() => {
-                Some((lba, n.min(VDS_MAX_SECTORS)))
-            }
-            _ => None,
-        }
-    };
-    let recorded = extent(16);
-    let reserve = extent(24).filter(|_| scan);
+    // customary sector 32, then the anchor's reserve. A short one counts too: ECMA-167 asks for 16
+    // sectors, and not every image has them.
+    let recorded = sequence_extent(&avdp, 16);
+    let reserve = sequence_extent(&avdp, 24).filter(|_| scan);
     let fallback = (VDS_FALLBACK_START, VDS_MAX_SECTORS);
+    // Nothing of UDF should be at sector 0: a sequence said to start there waits its turn.
+    let order = match recorded {
+        Some((0, _)) => [Some(fallback), recorded, reserve],
+        _ => [recorded, Some(fallback), reserve],
+    };
     let mut candidates = Vec::with_capacity(3);
-    candidates.extend(recorded);
     // Compare the whole extent, not just its start: an anchor can record the
     // customary LBA but declare a narrower window than the fallback's. Matching
     // on start alone would drop the WIDER sweep, missing anything past it.
-    for next in [Some(fallback), reserve].into_iter().flatten() {
+    for next in order.into_iter().flatten() {
         if !candidates.contains(&next) {
             candidates.push(next);
         }
@@ -339,7 +284,8 @@ fn volume(
             continue;
         }
         mount_ranges.push(candidate);
-        let sequence = Sequence::read(reader, candidate, &mut sweep_err)?;
+        let mut sequence = Sequence::read(reader, candidate, &mut sweep_err)?;
+        mount_ranges.append(&mut sequence.more);
         if sequence.given_up {
             given_up.push(candidate.0);
         }

@@ -111,6 +111,9 @@ fn a_line_without_an_end_is_read_in_parts() {
         db.read(text.as_bytes(), &DISC).expect("read");
         assert!(db.disc.is_none());
     }
+    // So what follows a full part is a line of its own.
+    let db = read(&("x".repeat(MAX_LINE as usize) + &format!("| PK | {}\n", key(1))));
+    assert_eq!(db.processing_keys, [[1; 16]]);
 }
 
 #[test]

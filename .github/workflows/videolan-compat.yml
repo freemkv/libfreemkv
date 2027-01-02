@@ -1,7 +1,8 @@
 name: VideoLAN compat
 
-# The C libraries in videolan_compat run the same programs as VideoLAN's own, which are built here
-# from fixed versions, and must print and read the same. Only when what they stand on changed.
+# The same programs, VideoLAN's own tests and VLC among them, run with the C libraries in
+# videolan_compat and with VideoLAN's, which are built here from fixed versions. They must print and
+# read the same. Only when what ours stand on changed.
 on:
   push:
     branches: [qa]
@@ -21,7 +22,7 @@ permissions:
 jobs:
   videolan-compat:
     if: github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -34,13 +35,14 @@ jobs:
           self: libfreemkv
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends genisoimage libgcrypt20-dev libgpg-error-dev
+          sudo apt-get install -y --no-install-recommends genisoimage libgcrypt20-dev \
+            libgpg-error-dev gdb ffmpeg dvdauthor vlc-bin vlc-plugin-base
       # theirs.sh names the commits, so a new one there builds them anew.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: theirs
         with:
           path: ${{ runner.temp }}/theirs
-          key: videolan-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('libfreemkv/videolan_compat/tests/theirs.sh') }}
+          key: videolan-ubuntu-26.04-${{ runner.arch }}-${{ hashFiles('libfreemkv/videolan_compat/tests/theirs.sh') }}
       - if: steps.theirs.outputs.cache-hit != 'true'
         run: |
           sudo apt-get install -y --no-install-recommends autoconf automake bison flex libtool \

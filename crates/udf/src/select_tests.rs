@@ -1,9 +1,9 @@
 use crate::fixture::{
-    MemDisc, PART_START, dir, file_ads, file_with, mount, partition_descriptor, volume,
+    MemDisc, PART_START, build_file_icb, dir, file_ads, file_with, mount, partition_descriptor,
+    volume,
 };
-use crate::{
-    Error, Partition, VolumeDescriptor, read_filesystem, read_partition, volume_descriptors,
-};
+use crate::image::tag_checksum;
+use crate::{Error, Partition, SectorRead, open_partition, read_filesystem};
 
 fn disc() -> MemDisc {
     let root = dir(
@@ -23,12 +23,101 @@ fn a_partition_is_chosen_by_number_or_place() {
     disc.put_bytes(34, &partition_descriptor(3, 0, PART_START));
     disc.put_bytes(35, &[8, 0]);
     for choice in [Partition::Last, Partition::Number(3)] {
-        let fs = read_partition(&mut disc, choice).expect("mount");
-        assert_eq!(fs.root.entries.len(), 1, "{choice:?}");
+        let fs = open_partition(&mut disc, choice).expect("mount");
+        let files = fs.read_folder(&mut disc, &fs.root).expect("root");
+        assert_eq!(files.len(), 1, "{choice:?}");
     }
     for choice in [Partition::Number(0), Partition::Number(4)] {
-        let got = read_partition(&mut disc, choice).map(|_| ());
+        let got = open_partition(&mut disc, choice).map(|_| ());
         assert!(matches!(got, Err(Error::NotUdf)), "{choice:?} {got:?}");
+    }
+}
+
+// Deeper than the tree of a mount goes.
+#[test]
+fn a_folder_is_read_on_its_own() {
+    let file = file_with("F", 30, 500, vec![7; 5000], false);
+    let deepest = dir("D", 40, vec![file], vec![]);
+    let below = (21..33).fold(deepest, |below, n| dir("D", 2 * n, vec![], vec![below]));
+    let mut disc = volume(&dir("", 10, vec![], vec![below]));
+    let fs = open_partition(&mut disc, Partition::Named).expect("mount");
+    assert!(fs.root.entries.is_empty());
+    let (mut at, mut folders) = (fs.root.clone(), 0);
+    while at.is_dir {
+        let mut entries = fs.read_folder(&mut disc, &at).expect("folder");
+        assert_eq!(entries.len(), 1);
+        at = entries.remove(0);
+        folders += 1;
+    }
+    assert_eq!((folders, &at.name[..], at.size), (14, "F", 0));
+    assert_eq!(fs.read_entry(&mut disc, &at).expect("file"), [7; 5000]);
+}
+
+#[test]
+fn a_folder_s_list_counts_as_far_as_its_extents_go() {
+    let files = [("A", 20), ("B", 21)];
+    let files = files.map(|(name, icb)| file_with(name, icb, 500, vec![1], false));
+    let mut disc = volume(&dir("", 10, files.into(), vec![]));
+    // Three entries of 40 bytes, the parent's first.
+    let mut list = [0u8; 2048];
+    disc.read_sectors(PART_START + 11, &mut list, false)
+        .expect("list");
+    let mut garbage = list;
+    garbage[120..].fill(0xEE);
+    let both = Some(vec!["A".to_string(), "B".to_string()]);
+    for (stated, held, list, want) in [
+        (40u64, 120, list, both.clone()),
+        (2048, 2048, list, both.clone()),
+        (120, 2048, garbage, both),
+        (2048, 2048, garbage, None),
+        (2048, 2048, [0; 2048], Some(Vec::new())),
+    ] {
+        let mut icb = build_file_icb(held, 11, false);
+        icb[56..64].copy_from_slice(&stated.to_le_bytes());
+        disc.put_bytes(PART_START + 10, &icb);
+        disc.put_bytes(PART_START + 11, &list);
+        let fs = open_partition(&mut disc, Partition::Named).expect("mount");
+        let entries = fs.read_folder(&mut disc, &fs.root).ok();
+        let names = entries.map(|e| e.into_iter().map(|e| e.name).collect::<Vec<_>>());
+        assert_eq!(names, want, "{stated} of {held}");
+    }
+}
+
+// It starts at sector 0 with nothing at the usual place, and its parts are shorter than the 16
+// sectors that ECMA-167 asks for.
+#[test]
+fn a_descriptor_sequence_goes_on_where_a_pointer_says() {
+    let mut disc = disc();
+    let mut block = |to: u32, tag: u8, fields: &[(usize, u32)], like: [u8; 2048]| {
+        let mut block = like;
+        block[0] = tag;
+        for &(at, value) in fields {
+            block[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        block[4] = tag_checksum(&block);
+        disc.put_bytes(to, &block);
+    };
+    let (none, partition) = ([0; 2048], partition_descriptor(0, 0, PART_START));
+    block(256, 2, &[(16, 3 * 2048), (20, 0)], none);
+    block(0, 6, &[(268, 1)], none);
+    block(1, 3, &[(20, 2 * 2048), (24, 16)], none);
+    block(2, 8, &[], none);
+    block(16, 5, &[], partition);
+    block(17, 8, &[], none);
+    for usual in 32..35 {
+        block(usual, 0, &[], none);
+    }
+    let fs = read_filesystem(&mut disc).expect("mount");
+    assert_eq!(fs.root.entries.len(), 1);
+    // Without its pointer it has no partition, and one that points to itself ends.
+    for (sectors, at) in [(0u32, 16u32), (2, 1)] {
+        let mut pointer = [0u8; 2048];
+        pointer[0] = 3;
+        pointer[20..24].copy_from_slice(&(sectors * 2048).to_le_bytes());
+        pointer[24..28].copy_from_slice(&at.to_le_bytes());
+        disc.put_bytes(1, &pointer);
+        let got = read_filesystem(&mut disc).map(|_| ());
+        assert!(matches!(got, Err(Error::NotUdf)), "{got:?}");
     }
 }
 
@@ -45,56 +134,6 @@ fn the_volume_set_identifier_is_given_as_recorded() {
     disc.put_bytes(35, &[8, 0]);
     let fs = read_filesystem(&mut disc).expect("mount");
     assert_eq!(fs.volume_set_id()[..], set[..]);
-}
-
-#[test]
-fn both_copies_of_the_descriptors_can_be_read() {
-    let mut disc = disc();
-    let none = volume_descriptors(&mut disc, false).expect("none");
-    assert!(none.is_empty());
-    let mut anchor = [0u8; 2048];
-    anchor[0] = 2;
-    for (field, value) in [(16, 16 * 2048), (20, 32), (24, 16 * 2048), (28, 64u32)] {
-        anchor[field..field + 4].copy_from_slice(&value.to_le_bytes());
-    }
-    disc.put_bytes(256, &anchor);
-    for (start, set) in [(32, 0xAA), (64, 0xBB)] {
-        for (lba, tag, number) in [
-            (0, 1, 7),
-            (1, 5, 8),
-            (2, 6, 9),
-            (3, 1, 10),
-            (4, 8, 11),
-            (5, 5, 12),
-        ] {
-            let mut block = [0u8; 2048];
-            (block[0], block[16]) = (tag, number);
-            if tag == 1 {
-                block[72..200].fill(set);
-            }
-            block[4] = crate::image::tag_checksum(&block);
-            // The fourth is damaged.
-            block[4] ^= u8::from(lba == 3);
-            disc.put_bytes(start + lba, &block);
-        }
-    }
-    for (reserve, set) in [(false, 0xAA), (true, 0xBB)] {
-        let primary = VolumeDescriptor::Primary {
-            volume_id: String::new(),
-            volume_set_id: [set; 128],
-        };
-        let want = [
-            (7, primary),
-            (8, VolumeDescriptor::Partition),
-            (9, VolumeDescriptor::LogicalVolume),
-        ];
-        assert_eq!(volume_descriptors(&mut disc, reserve).expect("read"), want);
-    }
-    // A part of a sector is one of the sequence too.
-    anchor[16..20].copy_from_slice(&(2 * 2048 + 1u32).to_le_bytes());
-    disc.put_bytes(256, &anchor);
-    let got = volume_descriptors(&mut disc, false).expect("read");
-    assert_eq!(got.len(), 3);
 }
 
 #[test]
@@ -186,27 +225,6 @@ fn a_file_with_an_extent_past_the_last_sector_number_has_no_map() {
     assert_eq!(start.expect("the first extent"), [7; 2048]);
 }
 
-// Each failed read may be a long timeout, and the sequence has a copy.
-#[test]
-fn a_descriptor_sequence_that_does_not_read_is_given_up() {
-    use crate::Fault;
-    use crate::fixture::{FaultyDisc, anchor};
-    let mut disc = disc();
-    disc.put(256, anchor(256, Some(32), None));
-    let mut partition = partition_descriptor(0, 7, PART_START);
-    partition[4] = crate::image::tag_checksum(&partition);
-    disc.put(40, partition);
-    let mut read = |at: &[u32], fault| {
-        let mut src = FaultyDisc::new(&mut disc, at, fault, 0);
-        let found = volume_descriptors(&mut src, false).expect("anchor");
-        (found.len(), src.failures)
-    };
-    let all: Vec<u32> = (32..48).collect();
-    assert_eq!(read(&all, Fault::Sector), (0, 2));
-    assert_eq!(read(&all, Fault::NoAnswer), (0, 1));
-    assert_eq!(read(&[33], Fault::Sector), (1, 1));
-}
-
 // The space behind the file's end is no part of it, so damage there costs nothing.
 #[test]
 fn a_file_map_ends_with_the_file() {
@@ -233,6 +251,7 @@ fn the_last_partition_is_the_last_of_the_whole_sequence() {
         disc.put(1000 + i, disc.sector(32 + i));
     }
     let mut src = FaultyDisc::new(disc, &[32], crate::Fault::Sector, 0);
-    let fs = read_partition(&mut src, Partition::Last).expect("mount");
-    assert_eq!(fs.root.entries.len(), 1);
+    let fs = open_partition(&mut src, Partition::Last).expect("mount");
+    let files = fs.read_folder(&mut src, &fs.root).expect("root");
+    assert_eq!(files.len(), 1);
 }

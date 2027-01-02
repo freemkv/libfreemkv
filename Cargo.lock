@@ -374,6 +374,7 @@ version = "0.1.0"
 dependencies = [
  "freemkv-aacs",
  "freemkv-css",
+ "freemkv-titles",
  "freemkv-udf",
 ]
 
