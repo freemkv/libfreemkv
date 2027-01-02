@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![CI](https://github.com/freemkv/libfreemkv/actions/workflows/ci.yml/badge.svg)](https://github.com/freemkv/libfreemkv/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/freemkv/libfreemkv/branch/dev/graph/badge.svg)](https://codecov.io/gh/freemkv/libfreemkv)
+[![codecov](https://codecov.io/gh/freemkv/libfreemkv/branch/qa/graph/badge.svg)](https://codecov.io/gh/freemkv/libfreemkv)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/freemkv/libfreemkv/badge)](https://scorecard.dev/viewer/?uri=github.com/freemkv/libfreemkv)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/14745/badge)](https://www.bestpractices.dev/projects/14745)
 [![REUSE status](https://api.reuse.software/badge/github.com/freemkv/libfreemkv)](https://api.reuse.software/info/github.com/freemkv/libfreemkv)
@@ -18,7 +18,7 @@ Drive prep (`init()`) handles unlocking internally via the `freemkv-unlock` crat
 
 The library outputs structured data and numeric error codes, never English text, so any UI or localization can be built on top.
 
-[Changelog](CHANGELOG.md). Part of the [freemkv](https://github.com/freemkv) project.
+[Changelog](CHANGELOG.md). [Roadmap](ROADMAP.md). Part of the [freemkv](https://github.com/freemkv) project.
 
 ## Install
 

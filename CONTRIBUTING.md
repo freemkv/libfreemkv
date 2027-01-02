@@ -8,6 +8,7 @@ Thanks for your interest in contributing!
 - **Submit your drive profile** — run `freemkv info --share` to help expand hardware support
 - **Fix a bug** — fork, branch, PR
 - **Add a feature** — open an issue first to discuss
+- **Build a missing part** — [ROADMAP.md](ROADMAP.md) lists what is missing and where it would go
 
 ## Development
 

@@ -324,10 +324,9 @@ impl Run<'_> {
         is_clean(&u, self.ev.container)
     }
 
-    // One request to source `i` with `samples`, retried only while it gives no answer (J13,
-    // J15): `last_failure_was_transport()`, backoff 1 s doubling to 8 s, given up after 60 s
-    // with no answer. Any answer ends it; a given-up or answered-with-failure source is dead.
-    // `reader`: the disc, read only for what the source asks of it beyond the evidence.
+    // One request to source `i` with `samples`, retried only while it gives no answer (J13, J15):
+    // backoff 1 s doubling to 8 s, given up after 60 s. Any answer ends it; a given-up or
+    // answered-with-failure source is dead. `reader`: the disc, for what the source asks of it.
     fn ask(
         &mut self,
         i: usize,

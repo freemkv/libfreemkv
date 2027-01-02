@@ -3242,8 +3242,6 @@ fn disc_id_name_prefers_meta_title_then_volume_id() {
     assert_eq!(without_meta.name(), without_meta.volume_id);
 }
 
-// ── audio_richness: the same-size / same-duration tiebreak ─────────────
-
 // ── detect_disc_format: the MKB-less BDMV fallback ────────────────────
 // No readable MKB falls back to video resolution: UHD PROMOTES to
 // DiscFormat::Uhd, everything else is clamped UP to BluRay (never DVD).
