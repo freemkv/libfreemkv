@@ -1,6 +1,6 @@
 //! Title order: the canonical physical order and the main-feature choice on top of it.
 
-use crate::{AudioChannels, AudioStream, Codec, DiscTitle, Stream};
+use crate::{AudioChannels, AudioStream, Codec, DiscTitle};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, HashSet};
 use udf::{SectorRead, UdfFs};
@@ -8,20 +8,19 @@ use udf::{SectorRead, UdfFs};
 /// The canonical title order, highest priority first (derived `Ord` compares fields top to
 /// bottom): [`sort_canonical`] sorts by it and [`canonical_title_order`] compares it.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct CanonicalKey {
-    // A title bigger than the whole disc is a "play-all" composite (its size double-counts
-    // shared clips): below every real title.
+struct CanonicalKey {
+    // A title bigger than the whole disc plays clips more than once: below every real title.
     oversize: bool,
-    // The main feature is physically the largest. Duration and clip count are not robust: a
-    // decoy play-all runs long but is tiny. Validated on 23 discs.
+    // The film is physically the largest. Duration and clip count are not robust: a decoy
+    // runs long but is tiny.
     size: Reverse<u64>,
-    duration: Reverse<TotalF64>,
-    // Equal-size twins: a full-audio main over a stereo-only one.
+    duration: Reverse<i64>,
+    // Of titles of one size, one with full audio comes before one with stereo only.
     richness: Reverse<(u8, u8, usize)>,
-    // Issue #45: what audio richness misses (Dolby Vision EL, an extra subtitle).
+    // What the audio does not tell: a Dolby Vision layer, another subtitle.
     video: Reverse<usize>,
     subtitles: Reverse<usize>,
-    // Issue #45: among seamless siblings (same body, another logo) the lowest number.
+    // Of titles that differ only in a logo, the lowest number.
     playlist_id: u16,
 }
 
@@ -36,44 +35,15 @@ type MainFeatureKey = (
     CanonicalKey,
 );
 
-/// An `f64` ordered by `total_cmp`, as the title comparators order durations.
-struct TotalF64(f64);
-
-impl PartialEq for TotalF64 {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.total_cmp(&other.0).is_eq()
-    }
-}
-
-impl Eq for TotalF64 {}
-
-impl PartialOrd for TotalF64 {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TotalF64 {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-/// Per-title classification for [`main_feature_order`]. All three fields
-/// are GLOBAL properties (they depend on the whole title list, not on a pairwise
-/// comparison), so they are precomputed once by [`rank_titles`] and
-/// threaded into the comparator.
+/// What sets a title apart from the others of its disc, from [`rank_titles`], for
+/// [`main_feature_order`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TitleRank {
-    /// The disc's own HDMV navigation (played like a real player by the
-    /// `menus` crate) reaches this video-bearing title as the feature —
-    /// the authoritative `nav-feature` signal, above `authoring`.
+    /// The disc's own navigation, followed like a player, plays this title as the film.
     pub nav: bool,
-    /// The disc's authoring names this (video-bearing, non-composite,
-    /// duration-corroborated) title as the feature.
+    /// The disc's menus name this title as the film.
     pub authoring: bool,
-    /// This title is a play-all / wrapper composite of another substantial
-    /// video title (see the `standalone` key in [`MAIN_FEATURE_ORDER_KEYS`]).
+    /// The title wraps another substantial title: a play-all, or a film with a bumper.
     pub composite: bool,
 }
 
@@ -89,14 +59,10 @@ pub struct FeaturePlaylistHint {
 }
 
 impl FeaturePlaylistHint {
-    /// Whether this hint designates the playlist a title carries. Matches on
-    /// the numeric id OR the filename (case-insensitive), so a hint that pins
-    /// only one still binds.
+    /// Whether this hint names the playlist of a title, by number or by filename (in any case).
     pub fn matches(&self, title_playlist_id: u16, title_playlist: &str) -> bool {
-        if self.playlist_id == Some(title_playlist_id) {
-            return true;
-        }
-        matches!(&self.filename, Some(f) if f.eq_ignore_ascii_case(title_playlist))
+        let named = |f: &String| f.eq_ignore_ascii_case(title_playlist);
+        self.playlist_id == Some(title_playlist_id) || self.filename.as_ref().is_some_and(named)
     }
 
     /// Whether the hint carries no usable identity.
@@ -113,60 +79,52 @@ impl FeaturePlaylistHint {
     }
 }
 
-// Title-ranking heuristic thresholds. Each gates a DISTINCT decision — several share a value
-// (0.5) by coincidence, so they are named and tuned separately.
-/// Nav candidate: a real-video title qualifies only if it runs at least this
-/// fraction of the longest probable-video title's duration.
-pub(crate) const NAV_CANDIDATE_MIN_DURATION_FRAC: f64 = 0.5;
-/// Payload floor: a promoted title must hold at least this fraction of the
-/// largest video-bearing title's byte size, else a tiny playback-valid branch
-/// could win nav/authoring.
-const FEATURE_PAYLOAD_MIN_SIZE_FRAC: f64 = 0.10;
-/// Composite/wrapper gate: candidate wrapper Q must be at least this fraction of
-/// the outer title P's byte size to count as a plausible wrapper.
-const WRAPPER_MIN_SIZE_FRAC: f64 = 0.5;
-/// Composite scan: most title pairs times clips one ranking may compare. Past it no title is
-/// called a composite, since a crafted title list could stall the scan.
-const COMPOSITE_SCAN_MAX_WORK: usize = 50_000_000;
-/// Seamless-branch guard (issue #45): Q is a wrapper if it is a much SHORTER cut,
-/// i.e. its duration is below this fraction of P's duration.
-const SEAMLESS_SHORTER_CUT_DURATION_FRAC: f64 = 0.85;
-/// Seamless-branch guard (issue #45): Q is a wrapper if it is nearly P's SIZE, i.e.
-/// its byte size is at least this fraction of P's (a bumper, not a real branch).
-const SEAMLESS_BUMPER_SIZE_FRAC: f64 = 0.90;
-/// Authoring hint: honoured only when the title runs at least this fraction of the
-/// longest probable-video title's duration.
-const AUTHORING_MIN_DURATION_FRAC: f64 = 0.5;
-/// Seamless-branch guard (issue #45): the minimum number of chapter marks a title
-/// must carry to look like a COMPLETE feature presentation (a real feature has a
-/// full chapter table; a bare body/branch subset carries one mark or none).
-const MIN_FEATURE_CHAPTERS: usize = 2;
-/// Seamless-branch guard (issue #45): a complete feature's chapter marks span at
-/// least this fraction of its own runtime (start-to-last), distinguishing a real
-/// chapter table from a couple of clustered marks.
-const CHAPTER_SPAN_MIN_FRAC: f64 = 0.5;
+// Each of these gates a decision of its own: that some are equal is chance.
 
-/// Issue #45: does `q` look like a COMPLETE feature presentation — a real chapter table (≥
-/// [`MIN_FEATURE_CHAPTERS`] marks) spanning ≥ [`CHAPTER_SPAN_MIN_FRAC`] of its runtime? A bare
-/// body subset (Alita's 00703 = one mark) fails; a genuine feature (Alita's 00800 = 37 marks)
-/// passes. Gates the composite bumper limb so a chaptered feature is not demoted below its own
-/// un-chaptered body subset. This is the ABSOLUTE-threshold form; to switch to the RELATIVE
-/// form (only if a hoard sweep finds an SM3-style decoy whose chaptered member is the SUPERSET)
-/// replace the call site with `p.chapters.len() <= q.chapters.len()`.
-pub(crate) fn is_complete_feature_presentation(q: &DiscTitle) -> bool {
-    q.chapters.len() >= MIN_FEATURE_CHAPTERS
-        && q.duration_secs > 0.0
-        && (q.chapters.last().map(|c| c.time_secs).unwrap_or(0.0)
-            - q.chapters.first().map(|c| c.time_secs).unwrap_or(0.0))
-            >= CHAPTER_SPAN_MIN_FRAC * q.duration_secs
+// A title the navigation may pick runs at least this share of the longest title with video.
+const NAV_CANDIDATE_MIN_DURATION_FRAC: f64 = 0.5;
+// The same for a title that the menus name.
+const AUTHORING_MIN_DURATION_FRAC: f64 = 0.5;
+// Either has at least this share of the largest title's bytes: a short branch of a film plays too.
+const FEATURE_PAYLOAD_MIN_SIZE_FRAC: f64 = 0.10;
+// A part with less than this share of a title's bytes does not make that title a wrapper.
+const WRAPPER_MIN_SIZE_FRAC: f64 = 0.5;
+// A part shorter than this share of the title is one of several that the title joins.
+const SEAMLESS_SHORTER_CUT_DURATION_FRAC: f64 = 0.85;
+// A part with at least this share of the title's bytes is all of it but a bumper.
+const SEAMLESS_BUMPER_SIZE_FRAC: f64 = 0.90;
+// A film's chapter table has at least this many marks, over at least this share of its time.
+const MIN_FEATURE_CHAPTERS: usize = 2;
+const CHAPTER_SPAN_MIN_FRAC: f64 = 0.5;
+// Most title pairs times clips compared in one ranking, since a crafted disc could stall it. Past
+// it no title is called a composite.
+const COMPOSITE_SCAN_MAX_WORK: usize = 50_000_000;
+
+// Whether the title has the chapter table of a whole film. The bare body of a film, which the real
+// title joins to its opening and credits, has one mark or none.
+fn is_complete_feature_presentation(t: &DiscTitle) -> bool {
+    let (Some(first), Some(last)) = (t.chapters.first(), t.chapters.last()) else {
+        return false;
+    };
+    t.chapters.len() >= MIN_FEATURE_CHAPTERS
+        && t.duration_secs > 0.0
+        && last.time_secs - first.time_secs >= CHAPTER_SPAN_MIN_FRAC * t.duration_secs
+}
+
+// Whether `whole`, which has every clip of `part` and more, only wraps it: a play-all of several
+// parts, or a film with a bumper. A film does not wrap its own bare body.
+fn wraps(whole: &DiscTitle, part: &DiscTitle) -> bool {
+    let holds = |share: f64| part.size_bytes as f64 >= share * whole.size_bytes as f64;
+    part.has_probable_video()
+        && holds(WRAPPER_MIN_SIZE_FRAC)
+        && (part.duration_secs < SEAMLESS_SHORTER_CUT_DURATION_FRAC * whole.duration_secs
+            || (holds(SEAMLESS_BUMPER_SIZE_FRAC) && is_complete_feature_presentation(part)))
 }
 
 /// The physical order of titles, highest priority first, as diagnostic tokens: titles that
 /// fit the disc (skipped at capacity 0, unknown) before virtual play-alls, then larger size,
 /// longer duration, richer audio, more video streams, more subtitles, lower playlist id.
-/// The base of [`main_feature_order`], which puts [`MAIN_FEATURE_ORDER_KEYS`]
-/// above it and gives `titles` its final order. Not a plain duration sort: a branching
-/// disc's play-all can report more than the disc holds.
+/// The base of [`main_feature_order`], which puts [`MAIN_FEATURE_ORDER_KEYS`] above it.
 pub const CANONICAL_TITLE_ORDER_KEYS: &[&str] = &[
     "fits-disc",
     "largest-size",
@@ -188,6 +146,12 @@ pub fn sort_canonical(titles: &mut [DiscTitle], capacity_bytes: u64) {
     titles.sort_by_cached_key(|t| canonical_key(t, capacity_bytes));
 }
 
+// The running time of the longest title that may be a film, 0 without one.
+fn longest_video(titles: &[DiscTitle]) -> f64 {
+    let films = titles.iter().filter(|t| t.has_probable_video());
+    films.map(|t| t.duration_secs).fold(0.0, f64::max)
+}
+
 /// Follows a Blu-ray's own start-up navigation like a player, to the playlist it plays as the
 /// film: one of `titles`, with video and not a mere logo or trailer. `None` for a disc whose menu
 /// is a Java program.
@@ -196,33 +160,27 @@ pub fn first_play_bluray<R: SectorRead + ?Sized>(
     fs: &UdfFs,
     titles: &[DiscTitle],
 ) -> Option<u16> {
-    let longest_video_dur = titles
-        .iter()
-        .filter(|t| t.has_probable_video())
-        .map(|t| t.duration_secs)
-        .fold(0.0_f64, f64::max);
-    // Candidates: real-video titles at least half as long as the longest
-    // probable-video title; the `<= 0.0` arm admits all when no duration
-    // is known, so a bare tree still yields a candidate set for the nav.
+    let shortest = NAV_CANDIDATE_MIN_DURATION_FRAC * longest_video(titles);
     let candidates: HashSet<u16> = titles
         .iter()
-        .filter(|t| {
-            t.has_video()
-                && (longest_video_dur <= 0.0
-                    || t.duration_secs >= NAV_CANDIDATE_MIN_DURATION_FRAC * longest_video_dur)
-        })
+        .filter(|t| t.has_video() && t.duration_secs >= shortest)
         .map(|t| t.playlist_id)
         .collect();
     menus::bluray::first_play(&mut reader, fs, |id| candidates.contains(&id))
 }
 
-// The one definition of the canonical order, as a sort key: a sort computes each title's
-// audio richness and stream counts once. Capacity 0 is UNKNOWN: nothing is oversize.
+// A float as an integer with the order of `f64::total_cmp`.
+fn total_order(secs: f64) -> i64 {
+    let bits = secs.to_bits() as i64;
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+// Capacity 0 is unknown: nothing is oversize.
 fn canonical_key(t: &DiscTitle, capacity_bytes: u64) -> CanonicalKey {
     CanonicalKey {
         oversize: capacity_bytes > 0 && t.size_bytes > capacity_bytes,
         size: Reverse(t.size_bytes),
-        duration: Reverse(TotalF64(t.duration_secs)),
+        duration: Reverse(total_order(t.duration_secs)),
         richness: Reverse(audio_richness(t)),
         video: Reverse(t.video_streams().count()),
         subtitles: Reverse(t.subtitle_streams().count()),
@@ -230,8 +188,6 @@ fn canonical_key(t: &DiscTitle, capacity_bytes: u64) -> CanonicalKey {
     }
 }
 
-// The one definition of the main-feature order, as a sort key: the rank flags, video
-// plausibility, then the canonical key, each computed once per title.
 fn main_feature_key(t: &DiscTitle, r: &TitleRank, capacity_bytes: u64) -> MainFeatureKey {
     (
         Reverse(r.nav),
@@ -242,12 +198,10 @@ fn main_feature_key(t: &DiscTitle, r: &TitleRank, capacity_bytes: u64) -> MainFe
     )
 }
 
-/// The keys [`main_feature_order`] layers ON TOP of
-/// [`CANONICAL_TITLE_ORDER_KEYS`], highest priority first, as diagnostic tokens:
-/// `nav-feature` (disc's own HDMV nav pick, authoritative), `authoring-feature` (disc's
-/// menu-designated feature), `standalone` (demotes a play-all/wrapper COMPOSITE below the
-/// real title it wraps), `has-video` (demotes titles with no plausible video, see
-/// [`DiscTitle::has_probable_video`]). Kept beside the comparator.
+/// The keys [`main_feature_order`] puts on top of [`CANONICAL_TITLE_ORDER_KEYS`], highest priority
+/// first, as diagnostic tokens: the title the disc's navigation plays, the one its menus name, a
+/// title on its own before one that wraps another, and one with plausible video
+/// ([`DiscTitle::has_probable_video`]) before one without.
 pub const MAIN_FEATURE_ORDER_KEYS: &[&str] = &[
     "nav-feature",
     "authoring-feature",
@@ -255,12 +209,17 @@ pub const MAIN_FEATURE_ORDER_KEYS: &[&str] = &[
     "has-video",
 ];
 
-/// The [`TitleRank`] of every title, in the same order. Title `P` is a composite when another
-/// title `Q` with plausible video has a non-empty clip set that is a proper subset of `P`'s,
-/// holds at least half `P`'s declared size, and `P` looks like a wrapper (issue #45): `Q` is a
-/// much shorter cut, or `Q` is nearly `P`'s size and a complete feature itself (two or more
-/// chapter marks spanning at least half its runtime). The disc's capacity plays no part. With
-/// too many titles and clips to compare, none is called a composite.
+/// The [`TitleRank`] of every title, in the same order.
+///
+/// `nav` and `authoring` are only for a title with a video stream and at least a tenth of the
+/// largest title's bytes; `authoring` also not for a composite, nor for a title that runs less
+/// than half as long as the longest.
+///
+/// Title `P` is a composite when another title `Q` with plausible video has a non-empty clip set
+/// that is a proper subset of `P`'s, holds at least half `P`'s declared size, and is either a much
+/// shorter cut, or nearly `P`'s size and a complete feature itself: two or more chapter marks that
+/// span at least half its runtime. The disc's capacity plays no part. With too many titles and
+/// clips to compare, none is called a composite.
 pub fn rank_titles(
     titles: &[DiscTitle],
     hint: Option<&FeaturePlaylistHint>,
@@ -270,92 +229,42 @@ pub fn rank_titles(
         .iter()
         .map(|t| t.clips.iter().map(|c| c.clip_id.as_str()).collect())
         .collect();
-    let longest_video_dur = titles
-        .iter()
-        .filter(|t| t.has_probable_video())
-        .map(|t| t.duration_secs)
-        .fold(0.0_f64, f64::max);
-    // Largest video-bearing title's byte size, a plausibility floor: a promoted
-    // title must hold a meaningful fraction of it, else a tiny but playback-valid
-    // seamless-branch playlist could win nav/authoring and get ripped instead.
-    let max_video_size = titles
-        .iter()
-        .filter(|t| t.has_probable_video())
-        .map(|t| t.size_bytes)
-        .max()
-        .unwrap_or(0);
-    let carries_feature_payload = |t: &DiscTitle| {
-        max_video_size == 0
-            || t.size_bytes as f64 >= FEATURE_PAYLOAD_MIN_SIZE_FRAC * max_video_size as f64
-    };
-    // The composite scan below is O(n^2 * clip-set-size); title/clip counts are
-    // untrusted, so a crafted image could stall it. Bound the total pair work;
-    // above budget, skip composite classification and use has-video/canonical order.
-    let max_clips = clip_sets.iter().map(|s| s.len()).max().unwrap_or(0);
-    let composite_scan_ok = titles
-        .len()
-        .saturating_mul(titles.len())
-        .saturating_mul(max_clips.max(1))
-        <= COMPOSITE_SCAN_MAX_WORK;
+    let max_clips = clip_sets.iter().map(BTreeSet::len).max().unwrap_or(0);
+    let pairs = titles.len().saturating_mul(titles.len());
+    let scan_composites = pairs.saturating_mul(max_clips.max(1)) <= COMPOSITE_SCAN_MAX_WORK;
+
+    let shortest = AUTHORING_MIN_DURATION_FRAC * longest_video(titles);
+    let films = titles.iter().filter(|t| t.has_probable_video());
+    let largest = films.map(|t| t.size_bytes).max().unwrap_or(0);
+    let smallest = FEATURE_PAYLOAD_MIN_SIZE_FRAC * largest as f64;
     titles
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let pi = &clip_sets[i];
-                let composite = composite_scan_ok
-                    && !pi.is_empty()
-                    && p.size_bytes > 0
-                    && titles.iter().enumerate().any(|(j, q)| {
-                        j != i && {
-                            let qj = &clip_sets[j];
-                            // Cheap gates (length, video, size) before the O(len)
-                            // `is_subset` traversal, so the expensive check runs
-                            // only on genuinely plausible wrapper candidates.
-                            !qj.is_empty()
-                                && qj.len() < pi.len()
-                                && q.has_probable_video()
-                                && q.size_bytes as f64 >= WRAPPER_MIN_SIZE_FRAC * p.size_bytes as f64
-                                // Seamless-branch guard (issue #45): wrapper only if Q is
-                                // a much SHORTER cut (concat) OR nearly P's SIZE AND a
-                                // complete feature (bumper) — see is_complete_feature_presentation.
-                                && (q.duration_secs
-                                    < SEAMLESS_SHORTER_CUT_DURATION_FRAC * p.duration_secs
-                                    || (q.size_bytes as f64
-                                        >= SEAMLESS_BUMPER_SIZE_FRAC * p.size_bytes as f64
-                                        && is_complete_feature_presentation(q)))
-                                && qj.is_subset(pi)
-                        }
-                    });
-                // Authoring hint honoured only when the title has REAL video
-                // (strict `has_video`, not `has_probable_video`), is NOT itself a
-                // composite, and runs at least half the longest title (audit R4).
-                let authoring = !composite
-                    && hint.is_some_and(|h| h.matches(p.playlist_id, &p.playlist))
-                    && p.has_video()
-                    && (longest_video_dur <= 0.0
-                        || p.duration_secs >= AUTHORING_MIN_DURATION_FRAC * longest_video_dur)
-                    && carries_feature_payload(p);
-                // Nav result is video- and payload-gated like the authoring hint,
-                // so a streamless or low-byte branch/DV presentation cannot win
-                // even if the disc's own navigation resolves to it.
-                let nav = first_play == Some(p.playlist_id)
-                    && p.has_video()
-                    && carries_feature_payload(p);
-                TitleRank {
-                    nav,
-                    authoring,
-                    composite,
-                }
-            })
-            .collect()
+        .iter()
+        .zip(&clip_sets)
+        .map(|(p, clips)| {
+            // The cheap checks go before the walk over the clips.
+            let composite = scan_composites
+                && p.size_bytes > 0
+                && titles.iter().zip(&clip_sets).any(|(q, part)| {
+                    !part.is_empty()
+                        && part.len() < clips.len()
+                        && wraps(p, q)
+                        && part.is_subset(clips)
+                });
+            let eligible = p.has_video() && p.size_bytes as f64 >= smallest;
+            TitleRank {
+                nav: eligible && first_play == Some(p.playlist_id),
+                authoring: eligible
+                    && !composite
+                    && p.duration_secs >= shortest
+                    && hint.is_some_and(|h| h.matches(p.playlist_id, &p.playlist)),
+                composite,
+            }
+        })
+        .collect()
 }
 
-/// Pairwise order over titles for MAIN-FEATURE selection, given each title's
-/// precomputed [`TitleRank`]: the disc's own nav pick first, then the
-/// authoring-designated feature, then a standalone title ahead of any composite that wraps
-/// it, then plausible video ahead of none, then the physical [`canonical_title_order`]
-/// keys. [`sort_main_feature`] drives it so `titles[0]` is
-/// the selected main feature.
+/// Compares two titles, each with its [`TitleRank`], by [`MAIN_FEATURE_ORDER_KEYS`] and then
+/// [`CANONICAL_TITLE_ORDER_KEYS`]: the main film comes first.
 pub fn main_feature_order(
     a: &DiscTitle,
     b: &DiscTitle,
@@ -382,27 +291,18 @@ pub fn sort_main_feature(
     *titles = decorated.into_iter().map(|(_, t)| t).collect();
 }
 
-/// Audio-richness rank for `canonical_title_order`'s same-length tiebreak.
-/// Higher is better: `(any lossless track, best channel count, audio count)`.
+// Of the primary audio tracks: any lossless one, the most channels, how many.
 fn audio_richness(t: &DiscTitle) -> (u8, u8, usize) {
-    let mut lossless = 0u8;
-    let mut max_ch = 0u8;
-    let mut count = 0usize;
-    for s in &t.streams {
-        if let Stream::Audio(a) = s
-            && !a.secondary
-        {
-            count += 1;
-            if matches!(
-                a.codec,
-                Codec::TrueHd | Codec::DtsHdMa | Codec::Lpcm | Codec::Flac
-            ) {
-                lossless = 1;
-            }
-            max_ch = max_ch.max(ranked_channels(a));
-        }
+    let (mut lossless, mut channels, mut count) = (0u8, 0u8, 0usize);
+    for a in t.audio_streams().filter(|a| !a.secondary) {
+        count += 1;
+        lossless |= u8::from(matches!(
+            a.codec,
+            Codec::TrueHd | Codec::DtsHdMa | Codec::Lpcm | Codec::Flac
+        ));
+        channels = channels.max(ranked_channels(a));
     }
-    (lossless, max_ch, count)
+    (lossless, channels, count)
 }
 
 // Channels a track ranks with. A playlist's "multichannel" (or combo) entry is reported as

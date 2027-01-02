@@ -10,8 +10,7 @@ const MAX_META_FILES: usize = 32;
 // folders, so the one with the name is reached in any order.
 const MAX_META_FOLDERS: usize = 32;
 const MAX_META_TRIES: usize = 3 * MAX_META_FILES;
-// Most bytes of a disc-title XML file read, and characters of the title kept: a real file is a
-// few KB, and 255 characters bounds a crafted name.
+// Most bytes of a title file read, where a real one is a few KB, and characters of the title kept.
 const MAX_META_BYTES: usize = 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 255;
 
@@ -20,58 +19,57 @@ const MAX_TITLE_CHARS: usize = 255;
 /// English goes first, then the listed order. `None` when no file states a usable title.
 pub fn disc_name<R: SectorRead + ?Sized>(mut reader: &mut R, udf_fs: &UdfFs) -> Option<String> {
     let reader: &mut dyn SectorRead = &mut reader;
-    let meta_dir = udf_fs.find_dir("/BDMV/META")?;
     let mut tries = MAX_META_TRIES;
-    let folders = meta_dir.entries.iter().filter(|e| e.is_dir);
-    for sub in folders.take(MAX_META_FOLDERS) {
-        let dl_path = format!("/BDMV/META/{}", sub.name);
-        if let Some(dl_dir) = udf_fs.find_dir(&dl_path) {
-            let mut xml_files: Vec<_> = dl_dir
-                .entries
-                .iter()
-                .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".xml"))
-                .collect();
-
-            // English first, then the listed order.
-            xml_files.sort_by_key(|e| !e.name.to_lowercase().contains("eng"));
-            for entry in xml_files.into_iter().take(MAX_META_FILES.min(tries)) {
-                tries -= 1;
-                let path = format!("{}/{}", dl_path, entry.name);
-                let data = match udf_fs.read_file_prefix(reader, &path, MAX_META_BYTES) {
-                    Ok(data) => data,
-                    // The scan's reads keep a Stop or a dead bus and end with it.
-                    Err(e) if e.ends(reader) => return None,
-                    Err(e) => {
-                        // Only this file's name is lost; the volume id can stand in.
-                        tracing::warn!(
-                            target: "titles",
-                            phase = "meta_title",
-                            error = %e,
-                            "disc title file unreadable"
-                        );
-                        continue;
-                    }
-                };
-                let xml = xml_text(&data);
-                // Other metadata may name a chapter or a scene: there only a literal `di:name`
-                // counts.
-                let stated = if is_bdmt_filename(&entry.name) {
-                    Some(&*xml)
-                } else {
-                    xml.find("<di:name>").and_then(|at| {
-                        let len = xml[at..].find("</di:name>")? + "</di:name>".len();
-                        Some(&xml[at..at + len])
-                    })
-                };
-                // Control characters are dropped there: this text reaches terminals and
-                // file names.
-                if let Some(title) = stated.and_then(title_element) {
-                    return Some(title.chars().take(MAX_TITLE_CHARS).collect());
+    let folders = udf_fs.find_dir("/BDMV/META")?.entries.iter();
+    for folder in folders.filter(|e| e.is_dir).take(MAX_META_FOLDERS) {
+        let is_xml = |name: &str| name.to_ascii_lowercase().ends_with(".xml");
+        let files = folder.entries.iter();
+        let mut files: Vec<_> = files.filter(|e| !e.is_dir && is_xml(&e.name)).collect();
+        files.sort_by_key(|e| !e.name.to_lowercase().contains("eng"));
+        for file in files.into_iter().take(MAX_META_FILES.min(tries)) {
+            tries -= 1;
+            let path = format!("/BDMV/META/{}/{}", folder.name, file.name);
+            let data = match udf_fs.read_file_prefix(reader, &path, MAX_META_BYTES) {
+                Ok(data) => data,
+                // The scan's reads keep a Stop or a dead bus and end with it.
+                Err(e) if e.ends(reader) => return None,
+                Err(e) => {
+                    // Only this file's name is lost; the volume id can stand in.
+                    tracing::warn!(
+                        target: "titles",
+                        phase = "meta_title",
+                        error = %e,
+                        "disc title file unreadable"
+                    );
+                    continue;
                 }
+            };
+            let xml = xml_text(&data);
+            // Other metadata may name a chapter or a scene: there only a literal `di:name`
+            // counts.
+            let stated = if is_bdmt_filename(&file.name) {
+                Some(&*xml)
+            } else {
+                xml.find("<di:name>").and_then(|at| {
+                    let len = xml[at..].find("</di:name>")? + "</di:name>".len();
+                    Some(&xml[at..at + len])
+                })
+            };
+            if let Some(title) = stated.and_then(title_element) {
+                return Some(title.chars().take(MAX_TITLE_CHARS).collect());
             }
         }
     }
     None
+}
+
+// The title a document states as its `name`, else its `title` element, in any namespace prefix.
+// The bare `Blu-ray` that some discs put there is none.
+fn title_element(xml_text: &str) -> Option<String> {
+    ["name", "title"].into_iter().find_map(|tag| {
+        let title = field_text(&xml::text(xml_text, tag)?)?;
+        (!title.eq_ignore_ascii_case("Blu-ray")).then_some(title)
+    })
 }
 
 // Whether `name` is `bdmt_<lang>.xml` in any case, with the three letters of an ISO 639-2 code. They
@@ -88,35 +86,27 @@ fn is_bdmt_filename(name: &str) -> bool {
 // instruction. `xml::text` returns child elements as they are, tags and all. A bare `<` in prose
 // (`a < b`) is none.
 fn looks_like_xml(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    bytes.iter().enumerate().any(|(i, &b)| {
-        b == b'<'
-            && matches!(
-                bytes.get(i + 1),
-                Some(&c) if c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?')
-            )
-    })
+    let tag = |b: u8| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?');
+    s.as_bytes().windows(2).any(|w| w[0] == b'<' && tag(w[1]))
 }
 
-/// Turn a raw element body into display text: a whole-value CDATA section is
-/// unwrapped, otherwise the predefined and numeric character entities are decoded.
-/// `None` for empty values and for values carrying element markup.
+// An element's body as shown: the text of one CDATA section, else with its entities decoded.
+// Control characters are dropped. `None` when it is empty or has markup.
 fn field_text(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    let out = match raw
+    let cdata = raw
         .strip_prefix("<![CDATA[")
-        .and_then(|r| r.strip_suffix("]]>"))
-    {
-        Some(inner) if !inner.contains("]]>") && !looks_like_xml(inner) => display_text(inner),
-        Some(_) => return None,
-        None if looks_like_xml(raw) => return None,
-        None => display_text(&decode_entities(raw)),
-    };
-    // The text is character data once decoded: only raw markup is refused.
-    if out.is_empty() {
+        .and_then(|r| r.strip_suffix("]]>"));
+    let text = cdata.unwrap_or(raw);
+    if (cdata.is_some() && text.contains("]]>")) || looks_like_xml(text) {
         return None;
     }
-    Some(out)
+    // Once decoded the text is character data: only raw markup is refused.
+    let shown = match cdata {
+        Some(text) => display_text(text),
+        None => display_text(&decode_entities(text)),
+    };
+    (!shown.is_empty()).then_some(shown)
 }
 
 // Decode `&amp; &lt; &gt; &quot; &apos; &#N; &#xH;`; anything else is kept verbatim.
@@ -157,25 +147,6 @@ fn decode_entities(s: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// True for the generic `Blu-ray` some discs (Warner's non-English bdmt files) put where
-/// the title belongs: not a title, so callers skip to the next candidate.
-fn is_placeholder_title(title: &str) -> bool {
-    title.trim().eq_ignore_ascii_case("Blu-ray")
-}
-
-/// The title a bdmt document states as its `name`, else its `title` element, in any namespace
-/// prefix. `None` for markup, an empty element or a placeholder.
-fn title_element(xml_text: &str) -> Option<String> {
-    ["name", "title"]
-        .into_iter()
-        .find_map(|tag| title_text(xml_text, tag))
-}
-
-// The text of the first `<tag>` element, unless it is no title.
-fn title_text(xml_text: &str, tag: &str) -> Option<String> {
-    field_text(&xml::text(xml_text, tag)?).filter(|s| !is_placeholder_title(s))
 }
 
 #[cfg(test)]

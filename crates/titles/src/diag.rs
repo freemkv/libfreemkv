@@ -11,25 +11,14 @@ const DIAG: &str = "freemkv::diag";
 /// Compact name for a [`Resolution`] with the interlace marker preserved.
 pub fn res_str(r: Resolution) -> &'static str {
     match r {
-        Resolution::R480i => "480i",
-        Resolution::R480p => "480p",
-        Resolution::R576i => "576i",
-        Resolution::R576p => "576p",
-        Resolution::R720p => "720p",
-        Resolution::R1080i => "1080i",
-        Resolution::R1080p => "1080p",
-        Resolution::R2160p => "2160p",
-        Resolution::R4320p => "4320p",
         Resolution::Unknown => "res?",
+        r => r.texts()[0],
     }
 }
 
-/// One formatted cell row for the DVD per-PGC cell table. Returned as a
-/// string so it can be unit-tested without a logger.
-///
-/// Columns: `idx`, raw category (`cat=0xNN`) + decoded fields, first/last
-/// sector, duration, and the keep/drop verdict the DVD lowering reaches.
-pub(crate) fn dvd_cell_row(idx: usize, cell: &DvdCell, dropped: bool) -> String {
+// One row of the cell table: the category raw and decoded, the sectors, the duration, and whether
+// the title keeps the cell.
+fn dvd_cell_row(idx: usize, cell: &DvdCell, dropped: bool) -> String {
     let c = CellCategory::decode(cell.category);
     // Why a cell is in or out: a dropped one is another angle's piece of a block.
     let verdict = if dropped {
@@ -58,33 +47,27 @@ seamless={} ilv={} stc={} angle={} plain={} first={} last={} dur={:.1}s {}",
     )
 }
 
-/// Emit the per-PGC cell table for one DVD title during the IFO scan.
-///
-/// `vts`/`title` identify the row group; `title` is the `DvdTitle` whose
-/// cells (and bug-4 leading-cell verdict) are dumped. Called from
-/// `scan_dvd_titles`, as a [`DiscTitle`](crate::DiscTitle) has no cells.
+/// Logs the cells and chapters of one DVD title.
 pub(crate) fn dump_dvd_cells(vts: u8, title_num: u16, title: &DvdTitle) {
     if !tracing::enabled!(target: DIAG, tracing::Level::DEBUG) {
         return;
     }
-    let feature_start = title.feature_start_cell();
     tracing::debug!(
         target: DIAG,
         "tag=dvd.pgc vts={vts} title={title_num} cells={} chapters={} \
-    dur={:.1}s feature_start_cell={feature_start}",
+    dur={:.1}s feature_start_cell={}",
         title.cells.len(),
         title.chapters,
         title.duration_secs,
+        title.feature_start_cell(),
     );
-    // The lowering's rule (dvd.rs): other angles are skipped once a primary cell exists.
-    let secondary = |c: &DvdCell| CellCategory::decode(c.category).is_secondary_block_piece();
-    let start = feature_start.min(title.cells.len());
-    let skip = title.cells[start..].iter().any(|c| !secondary(c));
+    // As the scan has it: another angle is left out, unless there is nothing else.
+    let other = |c: &DvdCell| CellCategory::decode(c.category).is_secondary_block_piece();
+    let skip = !title.cells.iter().all(other);
     for (i, cell) in title.cells.iter().enumerate() {
-        let dropped = i < start || (skip && secondary(cell));
-        tracing::debug!(target: DIAG, "{}", dvd_cell_row(i, cell, dropped));
+        let row = dvd_cell_row(i, cell, skip && other(cell));
+        tracing::debug!(target: DIAG, "{row}");
     }
-    // Chapter/PTT map (program → cumulative start time).
     for (i, &t) in title.chapter_times.iter().enumerate() {
         tracing::debug!(
             target: DIAG,
@@ -95,9 +78,7 @@ pub(crate) fn dump_dvd_cells(vts: u8, title_num: u16, title: &DvdTitle) {
     }
 }
 
-/// Emit the decoded IFO `video_attr` / `audio_attr` values for one DVD title set. The raw
-/// bytes are not kept by the parser, so they are not shown. Called from the IFO scan with the
-/// still-parsed `DvdTitleSet` view.
+/// Logs the decoded video, audio and subtitle attributes of one DVD title set.
 pub(crate) fn dump_dvd_attrs(ts: &DvdTitleSet) {
     if !tracing::enabled!(target: DIAG, tracing::Level::DEBUG) {
         return;

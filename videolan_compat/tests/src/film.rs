@@ -6,7 +6,7 @@ use aacs::content::{ALIGNED_UNIT_LEN, encrypt_unit};
 use css::lfsr::scramble_sector;
 use std::path::Path;
 use std::{fs, io};
-use titles::test_util::bluray::{MarkSpec, PiSpec, build_mpls};
+use titles::test_util::bluray::{mpls, play_item, stn_entry};
 
 const PACKET: usize = 192;
 // A packet that says nothing, to fill the last unit.
@@ -85,25 +85,13 @@ fn scramble(vob: &mut [u8]) {
 
 // A Blu-ray whose one title is `stream`, and its image.
 fn blu_ray(out: &Out, disc: &str, stream: &[u8], starts: &[(u32, u32)]) -> io::Result<()> {
-    let item = PiSpec {
-        clip_id: *b"00001",
-        in_time: START,
-        out_time: START + SECONDS * 45_000,
-    };
-    let chapter = MarkSpec {
-        mark_type: 1,
-        play_item_ref: 0,
-        timestamp: START,
-    };
     let streams = [
-        vec![9, 1, 0x10, 0x11, 0, 0, 0, 0, 0, 0, 5, 0x02, 0x14, 0, 0, 0],
-        [
-            &[9, 1, 0x11, 0, 0, 0, 0, 0, 0, 0, 5, 0x81, 0x31][..],
-            b"eng",
-        ]
-        .concat(),
+        stn_entry(0x1011, &[0x02, 0x14, 0, 0, 0]),
+        stn_entry(0x1100, &[&[0x81, 0x31][..], b"eng"].concat()),
     ];
-    let playlist = build_mpls(&[item], (1, 1, 0, 0, 0, 0, 0, 0), &streams, &[chapter]);
+    let time = START..START + SECONDS * 45_000;
+    let item = play_item(b"00001", time, [1, 1, 0, 0, 0, 0, 0, 0], &streams);
+    let playlist = mpls(&[item], &[(1, 0, START)]);
     let packets = (stream.len() / PACKET) as u32;
     for (name, data) in [
         ("index.bdmv", &index()[..]),
