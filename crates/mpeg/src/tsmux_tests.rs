@@ -888,6 +888,12 @@ fn pes_times(pes: &[u8]) -> (u64, Option<u64>) {
     (pts, (flags == 0b11).then(|| ts33(&pes[14..19])))
 }
 
+/// When a PES is decoded: its DTS, or its PTS when it has none.
+fn decode_time(pes: &[u8]) -> u64 {
+    let (pts, dts) = pes_times(pes);
+    dts.unwrap_or(pts)
+}
+
 /// The PES as the pre-S0a writer emitted it: DTS removed, flags '10', length 5.
 fn strip_dts(pes: &[u8]) -> Vec<u8> {
     let mut out = pes[..6].to_vec();

@@ -822,7 +822,7 @@ fn cra_at_boundary_rewritten_to_bla() {
     let nals = nals_of(&frames[0].data);
     assert_eq!(nals.len(), 1);
     assert_eq!(
-        nal_type_of(&nals[0]),
+        nal_type_of(nals[0]),
         NAL_BLA_W_LP,
         "a boundary CRA must be rewritten to BLA_W_LP (16)"
     );
@@ -833,7 +833,7 @@ fn cra_at_boundary_rewritten_to_bla() {
     // One join, one rewrite: a SECOND CRA (no new join) is left as CRA.
     let f2 = parser.parse(&make_pes(cra_au(&[0x40]), Some(90000)));
     assert_eq!(
-        nal_type_of(&nals_of(&f2[0].data)[0]),
+        nal_type_of(nals_of(&f2[0].data)[0]),
         NAL_CRA_NUT,
         "only the first CRA after a boundary is rewritten"
     );
@@ -850,7 +850,7 @@ fn cra_after_a_seamless_join_is_left_a_cra() {
     join.discontinuity = true;
     let f = parser.parse(&join);
     assert_eq!(
-        nal_type_of(&nals_of(&f[0].data)[0]),
+        nal_type_of(nals_of(&f[0].data)[0]),
         NAL_CRA_NUT,
         "a CRA at a seamless join must stay a CRA"
     );
@@ -861,7 +861,7 @@ fn cra_after_a_seamless_join_is_left_a_cra() {
 fn emits_decodable_rasl_after_cra(frames: &[AccessUnit]) -> bool {
     let mut last_irap = None;
     for f in frames {
-        let t = nal_type_of(&nals_of(&f.data)[0]);
+        let t = nal_type_of(nals_of(&f.data)[0]);
         match t {
             16..=21 => last_irap = Some(t),
             8 | 9 if last_irap == Some(NAL_CRA_NUT) => return true,
@@ -958,7 +958,7 @@ fn a_cra_at_the_stream_start_drops_its_rasl_and_keeps_its_radl() {
     let types: Vec<u8> = pes
         .iter()
         .flat_map(|x| p.parse(x))
-        .map(|f| nal_type_of(&nals_of(&f.data)[0]))
+        .map(|f| nal_type_of(nals_of(&f.data)[0]))
         .collect();
     assert_eq!(types, [NAL_CRA_NUT, 7, 1]);
 }
@@ -975,7 +975,7 @@ fn cra_at_auto_detected_pts_backstep_rewritten_to_bla() {
     parser.parse(&make_pes(nal_bytes(1, &[0xC0]), Some(t + 3750)));
     let next = parser.parse(&make_pes(cra_au(&[0x03]), Some(t + 4 * 3750)));
     assert_eq!(
-        nal_type_of(&nals_of(&next[0].data)[0]),
+        nal_type_of(nals_of(&next[0].data)[0]),
         NAL_CRA_NUT,
         "a B-frame PTS dip must not trigger the rewrite"
     );
@@ -983,14 +983,14 @@ fn cra_at_auto_detected_pts_backstep_rewritten_to_bla() {
     // watermark. The opening CRA is rewritten.
     let splice = parser.parse(&make_pes(cra_au(&[0x04]), Some(0)));
     assert_eq!(
-        nal_type_of(&nals_of(&splice[0].data)[0]),
+        nal_type_of(nals_of(&splice[0].data)[0]),
         NAL_BLA_W_LP,
         "the splice CRA after a backward PTS reset must become BLA_W_LP"
     );
     // One-shot: the NEXT clip-2 CRA (PTS advancing again) stays CRA.
     let next = parser.parse(&make_pes(cra_au(&[0x05]), Some(3750)));
     assert_eq!(
-        nal_type_of(&nals_of(&next[0].data)[0]),
+        nal_type_of(nals_of(&next[0].data)[0]),
         NAL_CRA_NUT,
         "only the first CRA after the boundary is rewritten"
     );
@@ -1011,7 +1011,7 @@ fn cra_after_33bit_pts_wrap_not_rewritten() {
     // ~2^33 backward step and false-arms the boundary.
     let wrapped = parser.parse(&make_pes(cra_au(&[0x03]), Some(0)));
     assert_eq!(
-        nal_type_of(&nals_of(&wrapped[0].data)[0]),
+        nal_type_of(nals_of(&wrapped[0].data)[0]),
         NAL_CRA_NUT,
         "a CRA whose PTS merely wrapped 2^33->0 must stay CRA, not become BLA"
     );
@@ -1019,7 +1019,7 @@ fn cra_after_33bit_pts_wrap_not_rewritten() {
     // one continuous clip, the CRA after must remain CRA.
     let after = parser.parse(&make_pes(cra_au(&[0x04]), Some(3750)));
     assert_eq!(
-        nal_type_of(&nals_of(&after[0].data)[0]),
+        nal_type_of(nals_of(&after[0].data)[0]),
         NAL_CRA_NUT,
         "post-wrap in-clip CRA must stay CRA"
     );
@@ -1037,7 +1037,7 @@ fn cra_splice_detected_at_large_pts_magnitude_not_masked_by_wrap_logic() {
     parser.parse(&make_pes(cra_au(&[0x01]), Some(clip1_base)));
     let dip = parser.parse(&make_pes(cra_au(&[0x02]), Some(clip1_base + 3750)));
     assert_eq!(
-        nal_type_of(&nals_of(&dip[0].data)[0]),
+        nal_type_of(nals_of(&dip[0].data)[0]),
         NAL_CRA_NUT,
         "ordinary forward progression at large PTS magnitude must not itself \
              be mistaken for anything"
@@ -1047,7 +1047,7 @@ fn cra_splice_detected_at_large_pts_magnitude_not_masked_by_wrap_logic() {
     // backward delta here is far short of PTS_WRAP_PERIOD/2).
     let splice = parser.parse(&make_pes(cra_au(&[0x03]), Some(500)));
     assert_eq!(
-        nal_type_of(&nals_of(&splice[0].data)[0]),
+        nal_type_of(nals_of(&splice[0].data)[0]),
         NAL_BLA_W_LP,
         "a genuine large backward PTS reset at this magnitude must still be \
              detected as a clip splice and rewrite the CRA to BLA_W_LP"
@@ -1071,14 +1071,14 @@ fn non_cra_nals_never_rewritten_at_boundary() {
     idr.extend_from_slice(&[0x10]);
     let f = parser.parse(&make_pes(idr, Some(0)));
     assert_eq!(
-        nal_type_of(&nals_of(&f[0].data)[0]),
+        nal_type_of(nals_of(&f[0].data)[0]),
         19,
         "IDR at a boundary must stay IDR"
     );
     // The IDR was the join: a following CRA is NOT rewritten.
     let f2 = parser.parse(&make_pes(cra_au(&[0x20]), Some(90000)));
     assert_eq!(
-        nal_type_of(&nals_of(&f2[0].data)[0]),
+        nal_type_of(nals_of(&f2[0].data)[0]),
         NAL_CRA_NUT,
         "the IDR was the join; later CRA stays CRA"
     );
@@ -2052,7 +2052,7 @@ fn rasl_after_a_native_bla_are_dropped() {
     let types: Vec<u8> = pes
         .into_iter()
         .flat_map(|(data, n)| p.parse(&make_pes(data, Some(n * 3750))))
-        .map(|f| nal_type_of(&nals_of(&f.data)[0]))
+        .map(|f| nal_type_of(nals_of(&f.data)[0]))
         .collect();
     assert_eq!(types, [21, 1, 1, 16]);
 }

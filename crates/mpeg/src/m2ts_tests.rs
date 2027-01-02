@@ -409,7 +409,7 @@ fn mvc_title(sps: &packetizer::decode_ts::test_es::H264Sps) -> DiscTitle {
 fn mvc_dependent_dts(dependent_first: bool) {
     use packetizer::decode_ts::test_es as es;
     let sps = es::sps_with_reorder(2);
-    let mut title = mvc_title(&sps);
+    let title = mvc_title(&sps);
     let mut frames = Vec::new();
     for (i, d) in [0i64, 4, 2, 1, 3, 8].into_iter().enumerate() {
         let pts = 1_000_000_000 + d * 41_666_667;
