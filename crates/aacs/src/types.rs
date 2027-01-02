@@ -36,11 +36,8 @@ pub struct ProcessingKey(pub [u8; 16]);
 
 /// One decrypted per-CPS-unit AACS title key.
 ///
-/// `idx` is the POSITIONAL index of the encrypted title key within the slice
-/// handed to the VUK→UK step (i.e. its order in `Unit_Key_RO.inf`'s key-storage
-/// area). The CPS-unit *number* association is a higher-level concern owned by
-/// [`super::inf::parse_unit_key_ro`], which pairs each positional key with its
-/// declared CPS unit; this primitive only does the AES, so it surfaces position.
+/// `idx` is the place of the key in the disc's key file, from 0, not the number of its CPS unit,
+/// which [`super::inf::UnitKeyFile`] has.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UnitKey {
     pub idx: u32,
@@ -93,9 +90,18 @@ pub struct HostCert {
     pub certificate_v2: Option<Vec<u8>>,
 }
 
-// ── Redacting `Debug` impls: types above carry AACS secrets; derived `Debug`
-// would leak key bytes via `debug!`/panics. These print only non-secret shape,
-// kept (not omitted) since used in `assert_eq!`. See `redaction_tests`.
+// No `Debug` prints a key.
+
+macro_rules! redacted {
+    ($($name:ident)*) => {$(
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($name), "(<redacted>)"))
+            }
+        }
+    )*};
+}
+redacted!(Vid MediaSerial MediaKey Vuk ProcessingKey);
 
 impl std::fmt::Debug for DeviceKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -120,36 +126,6 @@ impl std::fmt::Debug for HostCert {
                 &self.certificate_v2.as_ref().map(|c| c.len()),
             )
             .finish()
-    }
-}
-
-impl std::fmt::Debug for Vid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Vid(<redacted>)")
-    }
-}
-
-impl std::fmt::Debug for MediaSerial {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("MediaSerial(<redacted>)")
-    }
-}
-
-impl std::fmt::Debug for MediaKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("MediaKey(<redacted>)")
-    }
-}
-
-impl std::fmt::Debug for Vuk {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Vuk(<redacted>)")
-    }
-}
-
-impl std::fmt::Debug for ProcessingKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ProcessingKey(<redacted>)")
     }
 }
 

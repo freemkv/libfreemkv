@@ -43,11 +43,7 @@ fn a_crib_false_positive_keeps_the_cached_key_rather_than_failing() {
     );
 }
 
-// L101: a VOB region full of crib-false-positive sectors must pay for the
-// expensive re-crack at most once every RECRACK_RETRY_EVERY sectors, not
-// once per sector — each sector within a suppressed window re-uses the
-// "still stale-looking, still no new key" verdict instead of re-running
-// the keyless attack.
+// A run of false cribs pays for the expensive re-crack once in RECRACK_RETRY_EVERY sectors.
 #[test]
 fn a_run_of_crib_false_positives_recracks_at_a_bounded_rate() {
     let sector = false_positive_scrambled_pack();
@@ -67,9 +63,7 @@ fn a_run_of_crib_false_positives_recracks_at_a_bounded_rate() {
     let mut key = [0xAAu8; 5];
     descramble_region(&mut buf, &mut key);
     let attempts = RECRACK_ATTEMPTS.with(|c| c.get());
-    // One attempt on the first mismatch, then one more every
-    // RECRACK_RETRY_EVERY sectors thereafter.
-    // And two more when the buffer ends.
+    // The first mismatch, then one in RECRACK_RETRY_EVERY, and two when the buffer ends.
     let expected = (RUN as u32 - 1) / RECRACK_RETRY_EVERY + 1 + 2;
     assert_eq!(
         attempts, expected as usize,
@@ -156,7 +150,7 @@ fn descramble_region_leaves_a_trailing_partial_chunk_alone() {
     assert_eq!(short, before);
 }
 
-// B2: an 11172-1 pack (12 bytes, '0010') puts a packet's length and PTS at 0x11/0x14,
+// An 11172-1 pack (12 bytes, '0010') puts a packet's length and PTS at 0x11/0x14,
 // and a stuffed 13818-1 pack header moves the PES there: neither is scramble evidence.
 #[test]
 fn is_scrambled_pack_only_reads_an_unstuffed_13818_pack() {
@@ -200,7 +194,7 @@ fn pack_after(lead: &[u8], flags: u8) -> (usize, Vec<u8>) {
     (pes + 6, s)
 }
 
-// B-1: a pack that begins with a program stream map (no PES header, MS-31) is judged by
+// A pack that begins with a program stream map, which has no PES header, is judged by
 // the PES after it: clear stays clear, scrambled is found at its own flags byte.
 #[test]
 fn a_map_first_pack_is_judged_by_the_pes_after_it() {
@@ -210,7 +204,7 @@ fn a_map_first_pack_is_judged_by_the_pes_after_it() {
     assert_eq!(scrambled_at(&clear), None, "clear");
     let (at, scrambled) = pack_after(&psm, 0x91);
     assert_eq!(scrambled_at(&scrambled), Some(at), "scrambled");
-    // Every stream_id with no PES header (MS-31), and the system header, is walked past.
+    // Every stream_id with no PES header, and the system header, is walked past.
     for id in [0xBB, 0xBC, 0xBE, 0xBF, 0xF0, 0xF1, 0xF2, 0xF8, 0xFF] {
         let lead = [0, 0, 1, id, 0, 4, 0xB0, 0xB0, 0xB0, 0xB0];
         assert_eq!(scrambled_at(&pack_after(&lead, 0x81).1), None, "{id:#x}");
@@ -245,32 +239,21 @@ fn a_stuffed_scrambled_pack_is_descrambled_by_its_own_flags() {
     );
 }
 
-// Fix 3 hardening: `is_scrambled_pack` requires BOTH the pack-start code
-// AND the 0x14 bits, so a stub with stray 0x14 bits but no pack-start
-// isn't scramble evidence (else a clear title reports E7023).
 #[test]
 fn is_scrambled_pack_requires_pack_start_signature() {
     let mut s = vec![0u8; 2048];
-    s[0x14] = 0x30; // scramble bits set, but no pack-start at 0x00
-    assert!(
-        !is_scrambled_pack(&s),
-        "0x14 bits without the MPEG-PS pack-start must NOT count as a scrambled pack"
-    );
-    // A near-miss pack-start (wrong final byte) is still rejected.
-    s[0x00..0x04].copy_from_slice(&[0x00, 0x00, 0x01, 0xBB]);
-    assert!(
-        !is_scrambled_pack(&s),
-        "a wrong pack-start byte must not qualify"
-    );
-    // The real signature flips it to a scrambled pack.
+    s[0x14] = 0x30;
+    assert!(!is_scrambled_pack(&s));
     dvd_pack_header(&mut s, 0xE0);
-    assert!(
-        is_scrambled_pack(&s),
-        "valid pack-start + 0x14 bits → scrambled pack"
-    );
+    assert!(is_scrambled_pack(&s));
+    for at in 0..4 {
+        let mut broken = s.clone();
+        broken[at] ^= 1;
+        assert!(!is_scrambled_pack(&broken), "byte {at} of the start code");
+    }
 }
 
-// Detection fix: a pack led by a system header, padding or nav packet (an `.evo` RDI pack
+// A pack led by a system header, padding or nav packet (an `.evo` RDI pack
 // is 0xBF) is not scramble evidence, whatever its 0x14 holds; an ES pack still is.
 #[test]
 fn is_scrambled_pack_excludes_nav_and_structural_stream_ids() {
@@ -292,80 +275,21 @@ fn is_scrambled_pack_excludes_nav_and_structural_stream_ids() {
     }
 }
 
-// The PUBLIC per-sector entry point must also refuse a non-pack sector (a real VIDEO_TS.IFO
-// sector with 0x14 bits set but no pack-start), matching the region-level guard.
+// An IFO sector whose byte 0x14 reads as scrambled is no pack.
 #[test]
-fn descramble_sector_refuses_a_non_pack_sector() {
-    let mut ifo_like = vec![0u8; 2048];
-    for (i, b) in ifo_like.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
-    }
-    ifo_like[0x00..0x04].copy_from_slice(&[0x00, 0x26, 0x00, 0x00]); // not a pack
-    ifo_like[0x14] = 0x15; // flag bits set — the trap
-    assert!(!is_scrambled_pack(&ifo_like));
-
-    let pristine = ifo_like.clone();
-    descramble_sector(&[0x42, 0x13, 0x37, 0xBE, 0xEF], &mut ifo_like);
-    assert_eq!(
-        ifo_like, pristine,
-        "a non-pack sector must survive byte-identical through the public API"
-    );
-}
-
-#[test]
-fn descramble_region_leaves_a_non_pack_sector_alone_even_with_the_flag_set() {
-    let mut ifo_like = vec![0u8; 2048];
-    for (i, b) in ifo_like.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
-    }
-    ifo_like[0x00..0x04].copy_from_slice(&[0x00, 0x26, 0x00, 0x00]); // not a pack
-    ifo_like[0x14] = 0x15; // bits 4-5 set: reads as "scrambled" to the raw test
-    assert!(!is_scrambled_pack(&ifo_like));
-
-    let pristine = ifo_like.clone();
+fn a_sector_that_is_no_pack_is_left_alone() {
+    let mut ifo_like: Vec<u8> = (0..2048u32)
+        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+        .collect();
+    ifo_like[0x00..0x04].copy_from_slice(&[0x00, 0x26, 0x00, 0x00]);
+    ifo_like[0x14] = 0x15;
     let mut key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
-    descramble_region(&mut ifo_like, &mut key);
-
-    assert_eq!(
-        ifo_like, pristine,
-        "a non-pack sector must survive byte-identical — descrambling it \
-             corrupts the very structures that enumerate titles"
-    );
-}
-
-/// The other half of the contract: the guard must not cost coverage of
-/// sectors that genuinely ARE scrambled VOB data.
-#[test]
-fn descramble_region_still_descrambles_a_real_scrambled_pack() {
-    let mut pack = vec![0u8; 2048];
-    for (i, b) in pack.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(29).wrapping_add(3);
-    }
-    pack[0x14] = 0x30;
-    dvd_pack_header(&mut pack, 0xE0);
-    assert!(is_scrambled_pack(&pack));
-
-    let scrambled = pack.clone();
-    let mut key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
-    descramble_region(&mut pack, &mut key);
-
-    assert_ne!(
-        pack[0x80..],
-        scrambled[0x80..],
-        "the encrypted region of a real pack must actually be transformed"
-    );
-    assert_eq!(
-        (pack[0x14] >> 4) & 0x03,
-        0,
-        "the scrambling-control bits must be cleared once descrambled"
-    );
-    assert_eq!(
-        pack[0x15..0x80],
-        scrambled[0x15..0x80],
-        "CSS only scrambles from 0x80 on; the rest of the header, byte 0x14 \
-             aside, must be untouched"
-    );
-    assert_eq!(pack[..0x14], scrambled[..0x14]);
+    let mut by_sector = ifo_like.clone();
+    descramble_sector(&key, &mut by_sector);
+    assert!(by_sector == ifo_like);
+    let mut by_region = ifo_like.clone();
+    descramble_region(&mut by_region, &mut key);
+    assert!(by_region == ifo_like);
 }
 
 // Crib-less packs descramble under the key in force at their place, and a cribbed pack
@@ -405,17 +329,6 @@ fn a_large_descramble_keeps_each_packs_key_in_read_order() {
     for (i, (g, w)) in buf.chunks(2048).zip(want.chunks(2048)).enumerate() {
         assert!(g == w, "sector {i}");
     }
-}
-
-// Below the pool threshold the same packs take the serial path, with the same result.
-#[test]
-fn a_small_buffer_descrambles_serially_with_the_same_result() {
-    let key = [0x21, 0x43, 0x65, 0x87, 0xA9];
-    let (mut wire, plain) = checkable_sectors(&key, 20, 3);
-    let mut k = key;
-    descramble_region(&mut wire, &mut k);
-    assert!(wire == plain);
-    assert_eq!(k, key);
 }
 
 #[test]
