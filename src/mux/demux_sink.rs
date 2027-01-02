@@ -781,10 +781,10 @@ impl VobSubWriter {
         }
         let settings = text.as_deref().and_then(idx_settings);
         // The `id:` line takes an ISO 639-1 code; a language without one is left empty.
-        let t = crate::labels::iso639_b_to_t(lang).unwrap_or(lang);
-        let lang2 = crate::labels::vocab::iso639_2_to_iso639_1(t)
+        let t = titles::language::iso639_b_to_t(lang).unwrap_or(lang);
+        let lang2 = titles::language::iso639_2_to_iso639_1(t)
             .or_else(|| {
-                crate::labels::vocab::iso639_1_to_iso639_2(lang)
+                titles::language::iso639_1_to_iso639_2(lang)
                     .is_some()
                     .then_some(lang)
             })
@@ -1189,7 +1189,7 @@ impl DemuxSink {
         made: &mut Vec<(PathBuf, (u64, u64))>,
     ) -> io::Result<Self> {
         let mut opts = opts.clone();
-        opts.base = crate::labels::truncate_str(&opts.base, BASE_MAX).to_string();
+        opts.base = titles::text::truncate_str(&opts.base, BASE_MAX).to_string();
         let opts = &opts;
         std::fs::create_dir_all(dir)?;
         let mut tracks: Vec<Option<TrackOut>> = title.streams.iter().map(|_| None).collect();

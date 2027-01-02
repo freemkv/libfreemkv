@@ -9,8 +9,7 @@
 //! `None` — never guesses. Not for BD spec STN codec IDs; those decode in `mpls.rs`.
 
 use super::{LabelPurpose, LabelQualifier};
-pub use titles::text::iso639_1_to_iso639_2;
-pub(crate) use titles::text::iso639_2_to_iso639_1;
+pub use titles::language::iso639_1_to_iso639_2;
 
 // ── Codec aliases ────────────────────────────────────────────────────────────
 

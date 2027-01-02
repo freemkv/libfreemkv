@@ -1,5 +1,5 @@
 use super::*;
-use crate::disc::{AudioChannels, Codec, HdrFormat, Stream, SubtitleStream};
+use crate::disc::{Codec, Stream, SubtitleStream};
 use crate::test_util::parts::subtitle_stream;
 use crate::udf::fixture::*;
 
@@ -342,19 +342,9 @@ fn two_specific_codes_of_one_general_language_never_match() {
     assert!(same_language("mol", "ron") && same_language("mol", "rum"));
 }
 
-// The allocation-free comparisons answer as the lowercasing forms they replaced: language
-// equality across /B and /T codes and case, and codec-hint substring checks.
+// The allocation-free substring check of a codec hint answers as the lowercasing form it replaced.
 #[test]
-fn allocation_free_label_compares_match_the_lowercasing_forms() {
-    let lowered = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || to_iso639_t(a) == to_iso639_t(b);
-    let codes = [
-        "ger", "DEU", "Ger", "fre", "fra", "eng", "ENG", "", "x", "zho", "CHI", "gér",
-    ];
-    for a in codes {
-        for b in codes {
-            assert_eq!(same_language(a, b), lowered(a, b), "{a:?} vs {b:?}");
-        }
-    }
+fn allocation_free_hint_search_matches_the_lowercasing_form() {
     for hint in [
         "Dolby TrueHD Atmos",
         "DTS:X",

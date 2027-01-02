@@ -3,11 +3,12 @@
 use crate::error::{Error, Result};
 use crate::mpls::{self, MPLS_TICKS_PER_SEC, Playlists};
 use crate::{
-    AudioChannels, AudioStream, Chapter, Clip, ClipId, Codec, ColorSpace, ContentFormat,
+    AudioChannels, AudioStream, Chapter, Clip, ClipId, Codec, CodecKind, ColorSpace, ContentFormat,
     ContentSegment, DiscTitle, Extent, FrameRate, HdrFormat, LabelPurpose, LabelQualifier,
     MVC_DEPENDENT_LABEL, Resolution, SampleRate, Stream, SubtitleStream, TitleSelectionEvidence,
     VideoStream, clpi, numbered_chapters,
 };
+use std::borrow::Cow;
 use std::fmt;
 use udf::SectorRead;
 
@@ -537,93 +538,63 @@ fn describe_playlist(
 
     // Build streams from STN table
     let mut streams: Vec<Stream> = parsed
-            .streams
-            .iter()
-            .filter_map(|s| {
-                // Skip empty/padding entries (coding_type 0x00) and unassigned PID 0.
-                if s.coding_type == 0 || s.pid == 0 {
-                    return None;
-                }
-                let codec = Codec::from_coding_type(s.coding_type);
-                let subtitle = || {
-                    Some(Stream::Subtitle(SubtitleStream {
-                        pid: s.pid,
-                        codec,
-                        language: s.language.as_str().into(),
-                        forced: false,
-                        qualifier: LabelQualifier::None,
-                        codec_data: None,
-                    }))
-                };
-                match s.stream_type {
-                    mpls::STREAM_CATEGORY_VIDEO
-                    | mpls::STREAM_CATEGORY_SECONDARY_VIDEO
-                    | mpls::STREAM_CATEGORY_DV_EL => Some(Stream::Video(VideoStream {
-                        pid: s.pid,
-                        codec,
-                        resolution: Resolution::from_video_format(s.video_format),
-                        frame_rate: FrameRate::from_video_rate(s.video_rate),
-                        // Dolby Vision is its own (EL) entry; HDR10+ rides the HDR10 base.
-                        hdr: match s.dynamic_range {
-                            1 if s.hdr_plus => HdrFormat::Hdr10Plus,
-                            1 => HdrFormat::Hdr10,
-                            2 => HdrFormat::DolbyVision,
-                            _ => HdrFormat::Sdr,
-                        },
-                        color_space: match s.color_space {
-                            1 => ColorSpace::Bt709,
-                            2 => ColorSpace::Bt2020,
-                            _ => ColorSpace::Unknown,
-                        },
-                        // HD and UHD are square-pixel. SD's aspect is not read here: `None`
-                        // is then "unknown", reported below.
-                        display_aspect: None,
-                        secondary: s.secondary,
-                        // No user-facing English (numeric-code rule): Dolby Vision
-                        // is signalled structurally (secondary + DolbyVision hdr);
-                        // `label` stays empty for disc video streams.
-                        label: Default::default(),
-                        // TODO(spec): surface measured field order instead of the TFF
-                        // fallback (needs a parser→title channel, see dvd.rs); prefer
-                        // measured VUI CICP over this MPLS nibble guess once surfaced.
-                        measured_cicp: None,
-                    })),
-                    mpls::STREAM_CATEGORY_AUDIO | mpls::STREAM_CATEGORY_SECONDARY_AUDIO => {
-                        // Guard: misaligned PG (0x90) is a subtitle; misaligned IG (0x91) is skipped.
-                        if s.coding_type == crate::coding_type::IG {
-                            None
-                        } else if matches!(codec, Codec::Pgs) {
-                            subtitle()
-                        } else {
-                            Some(Stream::Audio(AudioStream {
-                                pid: s.pid,
-                                codec,
-                                channels: playlist_channels(s.audio_format, codec),
-                                language: s.language.as_str().into(),
-                                sample_rate: SampleRate::from_audio_rate(s.audio_rate),
-                                secondary: s.stream_type == mpls::STREAM_CATEGORY_SECONDARY_AUDIO,
-                                purpose: LabelPurpose::Normal,
-                                label: Default::default(),
-                            }))
-                        }
-                    }
-                    // PiP PG belongs to the secondary-video overlay, not the feature.
-                    mpls::STREAM_CATEGORY_PG_SUBTITLE if s.secondary => None,
-                    mpls::STREAM_CATEGORY_PG_SUBTITLE => subtitle(),
-                    // Stream type 4 = IG, unknown types -- skip.
-                    other => {
-                        tracing::warn!(
-                            target: "titles",
-                            "dropping STN stream entry: unhandled stream_type {} (PID {:#06x}, coding_type {:#04x})",
-                            other,
-                            s.pid,
-                            s.coding_type,
-                        );
-                        None
-                    }
-                }
-            })
-            .collect();
+        .streams
+        .iter()
+        .filter_map(|s| {
+            let codec = Codec::from_coding_type(s.coding_type);
+            match stream_kind(s)? {
+                CodecKind::Video => Some(Stream::Video(VideoStream {
+                    pid: s.pid,
+                    codec,
+                    resolution: Resolution::from_video_format(s.video_format),
+                    frame_rate: FrameRate::from_video_rate(s.video_rate),
+                    // Dolby Vision is its own (EL) entry; HDR10+ rides the HDR10 base.
+                    hdr: match s.dynamic_range {
+                        1 if s.hdr_plus => HdrFormat::Hdr10Plus,
+                        1 => HdrFormat::Hdr10,
+                        2 => HdrFormat::DolbyVision,
+                        _ => HdrFormat::Sdr,
+                    },
+                    color_space: match s.color_space {
+                        1 => ColorSpace::Bt709,
+                        2 => ColorSpace::Bt2020,
+                        _ => ColorSpace::Unknown,
+                    },
+                    // HD and UHD are square-pixel. SD's aspect is not read here: `None`
+                    // is then "unknown", reported below.
+                    display_aspect: None,
+                    secondary: s.secondary,
+                    // No user-facing English (numeric-code rule): Dolby Vision
+                    // is signalled structurally (secondary + DolbyVision hdr);
+                    // `label` stays empty for disc video streams.
+                    label: Default::default(),
+                    // TODO(spec): surface measured field order instead of the TFF
+                    // fallback (needs a parser→title channel, see dvd.rs); prefer
+                    // measured VUI CICP over this MPLS nibble guess once surfaced.
+                    measured_cicp: None,
+                })),
+                CodecKind::Audio => Some(Stream::Audio(AudioStream {
+                    pid: s.pid,
+                    codec,
+                    channels: playlist_channels(s.audio_format, codec),
+                    language: s.language.as_str().into(),
+                    sample_rate: SampleRate::from_audio_rate(s.audio_rate),
+                    secondary: s.stream_type == mpls::STREAM_CATEGORY_SECONDARY_AUDIO,
+                    purpose: LabelPurpose::Normal,
+                    label: Default::default(),
+                })),
+                CodecKind::Subtitle => Some(Stream::Subtitle(SubtitleStream {
+                    pid: s.pid,
+                    codec,
+                    language: s.language.as_str().into(),
+                    forced: false,
+                    qualifier: LabelQualifier::None,
+                    codec_data: None,
+                })),
+                CodecKind::Unknown => None,
+            }
+        })
+        .collect();
 
     let sd = streams.iter().filter_map(|s| match s {
         Stream::Video(v) if v.resolution.is_sd() => Some(v),
@@ -656,7 +627,7 @@ fn describe_playlist(
             streams.push(Stream::Video(VideoStream {
                 pid: dep_pid,
                 secondary: true,
-                label: std::borrow::Cow::Borrowed(MVC_DEPENDENT_LABEL),
+                label: Cow::Borrowed(MVC_DEPENDENT_LABEL),
                 ..base
             }));
         }
@@ -729,44 +700,51 @@ fn playlist_channels(audio_format: u8, codec: Codec) -> AudioChannels {
 
 /// The clips carrying `title`'s streams, as the scan of its playlist recorded them. Without a
 /// record only a title on one clip says which clip that is; `None` otherwise.
-pub(super) fn title_clips<'a>(
+pub fn title_clips<'a>(
     title: &DiscTitle,
     playlists: &'a Playlists,
-) -> Option<Cow<'a, StreamClips>> {
+) -> Option<Cow<'a, mpls::StreamClips>> {
     if let Some(recorded) = playlists.title_clips(&title.playlist) {
         return Some(Cow::Borrowed(recorded));
     }
     let first = &title.clips.first()?.clip_id;
     let one_clip = title.clips.iter().all(|c| c.clip_id == *first);
-    one_clip.then(|| Cow::Owned(StreamClips::all_in(first.clone())))
+    one_clip.then(|| Cow::Owned(mpls::StreamClips::all_in(first.clone())))
 }
 
-// Per-type numbering list an STN entry belongs to, or None if unlabellable. MUST agree with
-// titles::bluray's stream list.
-fn label_type_for(entry: &crate::mpls::StreamEntry) -> Option<StreamLabelType> {
-    use crate::consts::coding_type as c;
-    use crate::mpls as m;
+/// What `entry` of an STN table is in its title: video, audio or subtitle; `None` when it is no
+/// stream of the title. Labels count the entries by this rule too.
+pub fn stream_kind(entry: &mpls::StreamEntry) -> Option<CodecKind> {
+    use crate::coding_type as c;
+    // An empty or padding entry, or an unassigned PID.
     if entry.coding_type == 0 || entry.pid == 0 {
         return None;
     }
     match entry.stream_type {
-        m::STREAM_CATEGORY_AUDIO | m::STREAM_CATEGORY_SECONDARY_AUDIO
-            if entry.coding_type == c::IG =>
-        {
+        mpls::STREAM_CATEGORY_VIDEO
+        | mpls::STREAM_CATEGORY_SECONDARY_VIDEO
+        | mpls::STREAM_CATEGORY_DV_EL => Some(CodecKind::Video),
+        // A subtitle or a menu listed among the audio.
+        mpls::STREAM_CATEGORY_AUDIO | mpls::STREAM_CATEGORY_SECONDARY_AUDIO => {
+            match entry.coding_type {
+                c::IG => None,
+                c::PG => Some(CodecKind::Subtitle),
+                _ => Some(CodecKind::Audio),
+            }
+        }
+        // PiP PG belongs to the secondary-video overlay, not the feature.
+        mpls::STREAM_CATEGORY_PG_SUBTITLE if entry.secondary => None,
+        mpls::STREAM_CATEGORY_PG_SUBTITLE => Some(CodecKind::Subtitle),
+        other => {
+            tracing::warn!(
+                target: "titles",
+                "dropping STN stream entry: unhandled stream_type {} (PID {:#06x}, coding_type {:#04x})",
+                other,
+                entry.pid,
+                entry.coding_type,
+            );
             None
         }
-        m::STREAM_CATEGORY_AUDIO | m::STREAM_CATEGORY_SECONDARY_AUDIO
-            if entry.coding_type == c::PG =>
-        {
-            Some(StreamLabelType::Subtitle)
-        }
-        m::STREAM_CATEGORY_AUDIO | m::STREAM_CATEGORY_SECONDARY_AUDIO => {
-            Some(StreamLabelType::Audio)
-        }
-        // PiP PG is the secondary-video overlay, not a stream of the title.
-        m::STREAM_CATEGORY_PG_SUBTITLE if entry.secondary => None,
-        m::STREAM_CATEGORY_PG_SUBTITLE => Some(StreamLabelType::Subtitle),
-        _ => None,
     }
 }
 

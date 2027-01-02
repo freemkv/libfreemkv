@@ -8,6 +8,7 @@ pub mod clpi;
 pub mod coding_type;
 #[doc(hidden)]
 pub mod diag;
+mod disc_name;
 #[doc(hidden)]
 pub mod dvd;
 #[doc(hidden)]
@@ -17,7 +18,11 @@ mod error;
 mod harness;
 mod hddvd;
 pub mod ifo;
+#[doc(hidden)]
+pub mod language;
 pub mod mpls;
+#[doc(hidden)]
+pub mod names;
 mod ranking;
 mod region;
 mod scan;
@@ -30,12 +35,18 @@ pub mod test_util;
 pub mod text;
 mod text_ids;
 mod title;
+#[doc(hidden)]
+pub mod xml;
 
+#[doc(hidden)]
+pub use bluray::{stream_kind, title_clips};
+pub use disc_name::disc_name;
 pub use error::{Error, Result};
 pub use hddvd::playlist_name as hddvd_playlist_name;
 #[doc(hidden)]
 pub use hddvd::{HDDVD_CLIP_EXT, MAX_HDDVD_CLIPS, MAX_HDDVD_EXTENTS, MAX_XPL_TITLES};
 pub use menus::bluray::bdjo;
+pub use names::{audio_codec_label, fill_defaults};
 pub use ranking::{
     CANONICAL_TITLE_ORDER_KEYS, FeaturePlaylistHint, MAIN_FEATURE_ORDER_KEYS, TitleRank,
     canonical_title_order, first_play_bluray, main_feature_order, rank_titles, sort_canonical,
@@ -51,8 +62,7 @@ pub use streams::{
     LabelQualifier, MP2_EXTENSION_LABEL, MVC_DEPENDENT_LABEL, MeasuredCicp, Resolution, SampleRate,
     Stream, SubtitleStream, VideoStream,
 };
-#[doc(hidden)]
-pub use text_ids::xml_text;
+pub(crate) use text_ids::xml_text;
 pub use text_ids::{ClipId, Lang};
 pub(crate) use title::numbered_chapters;
 pub use title::{Chapter, Clip, ContentFormat, DiscTitle, Extent};

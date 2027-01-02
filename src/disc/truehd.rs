@@ -18,7 +18,7 @@ pub(crate) fn correct_truehd_stream(a: &mut AudioStream, payload: &[u8]) -> bool
     // label). Captured against the CURRENT channels before any correction so
     // a label promotion only happens when nothing editorial is present.
     let was_basic =
-        a.label == crate::labels::generate_audio_label(&a.codec, &a.channels, a.secondary);
+        a.label == titles::names::generate_audio_label(&a.codec, &a.channels, a.secondary);
 
     // (1) Channels — only when the major sync resolves a different layout.
     if let Some(count) = truehd_channels(info.format_info) {
@@ -47,9 +47,9 @@ pub(crate) fn correct_truehd_stream(a: &mut AudioStream, payload: &[u8]) -> bool
     // Atmos already) AND a 4th substream was positively detected.
     if was_basic {
         a.label = if info.is_atmos == Some(true) {
-            crate::labels::generate_audio_label_atmos(&a.codec, &a.channels, a.secondary)
+            titles::names::generate_audio_label_atmos(&a.codec, &a.channels, a.secondary)
         } else {
-            crate::labels::generate_audio_label(&a.codec, &a.channels, a.secondary)
+            titles::names::generate_audio_label(&a.codec, &a.channels, a.secondary)
         };
     }
     true

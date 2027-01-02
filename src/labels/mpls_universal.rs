@@ -8,12 +8,11 @@
 //! module is the fallback, always Low confidence.
 
 use super::{ParseResult, StreamLabel, StreamLabelType};
-use crate::disc::DiscTitle;
 use crate::mpls::{Playlists, StreamClips};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
-use std::borrow::Cow;
 use std::collections::HashSet;
+use titles::CodecKind;
 
 // Retained-label cap: a crafted image can carry tens of thousands of playlists, each
 // naming distinct clips with a full STN table.
@@ -193,6 +192,15 @@ fn add_stream_labels(
             codec_hint,
             ..StreamLabel::slot(label_type, stream_number, language)
         });
+    }
+}
+
+// The label type of an STN entry, by the rule that gives the title its streams.
+fn label_type_for(entry: &crate::mpls::StreamEntry) -> Option<StreamLabelType> {
+    match titles::stream_kind(entry)? {
+        CodecKind::Audio => Some(StreamLabelType::Audio),
+        CodecKind::Subtitle => Some(StreamLabelType::Subtitle),
+        CodecKind::Video | CodecKind::Unknown => None,
     }
 }
 

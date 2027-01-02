@@ -1224,7 +1224,7 @@ fn parse_raw_dvd_lang_bytes(lang_bytes: &[u8]) -> String {
 // Converts a DVD IFO audio/subtitle language code (ISO 639-1, or empty) to ISO 639-2 for
 // Matroska/MP4 language fields; unrecognized/empty -> "und".
 fn dvd_lang_to_iso639_2(raw: &str) -> String {
-    crate::text::iso639_1_to_iso639_2(raw)
+    crate::language::iso639_1_to_iso639_2(raw)
         .unwrap_or("und")
         .to_string()
 }

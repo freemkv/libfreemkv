@@ -4516,7 +4516,7 @@ fn canonical_audio_lang_maps_every_bibliographic_and_withdrawn_code() {
         ("nno", "nor"),
     ] {
         assert_eq!(canonical_audio_lang(code), code);
-        assert!(crate::labels::same_language(code, general), "{code}");
+        assert!(titles::language::same_language(code, general), "{code}");
     }
     // Two-letter codes reach the same names; an unknown code stays itself.
     assert_eq!(canonical_audio_lang("nb"), "nob");

@@ -82,25 +82,6 @@ fn the_clip_audit_reads_a_bounded_amount() {
 }
 
 #[test]
-fn the_disc_titles_read_a_bounded_amount() {
-    let letter = |n: u8| char::from(b'a' + n);
-    let names: Vec<String> = (0..600u16)
-        .map(|n| {
-            let (hi, lo) = (letter((n / 26) as u8), letter((n % 26) as u8));
-            format!("bdmt_a{hi}{lo}.xml")
-        })
-        .collect();
-    // Not UTF-8, so no time goes into parsing it.
-    let (mut disc, udf) = repeats("META/DL", &names, &[0xE9], 1 << 20);
-    assert!(bdmt::parse(&mut disc, &udf).is_none());
-    assert!(
-        data_sectors(&disc) <= MAX_SECTORS,
-        "{}",
-        data_sectors(&disc)
-    );
-}
-
-#[test]
 fn a_file_of_absurd_size_does_not_end_the_pass() {
     let audio = [(0x1100, crate::consts::coding_type::AC3, "eng")];
     let good = clpi_orphan_tests::build_mpls_items(&[(b"00001", 7000, &audio)]);

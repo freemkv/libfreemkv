@@ -1938,7 +1938,7 @@ fn a_stop_ends_an_image_scan_at_the_next_read() {
     struct StopsAt {
         inner: MemDisc,
         at: u32,
-        halt: Halt,
+        halt: crate::halt::Halt,
         reads: Vec<u32>,
     }
     impl SectorSource for StopsAt {
@@ -1956,13 +1956,16 @@ fn a_stop_ends_an_image_scan_at_the_next_read() {
             self.inner.read_sectors(lba, count, buf, recovery)
         }
     }
-    let mut disc = MemDisc::new();
     // "Blu-ray" is a placeholder, so the second file is tried.
-    let udf = meta_fs(
-        &mut disc,
-        &[("bdmt_eng.xml", "Blu-ray"), ("bdmt_deu.xml", "Der Film")],
-    );
-    let halt = Halt::new();
+    let files = [("bdmt_eng.xml", "Blu-ray"), ("bdmt_deu.xml", "Der Film")];
+    let files = (0u32..).zip(files).map(|(i, (name, title))| {
+        let xml = format!("<x><di:name>{title}</di:name></x>").into_bytes();
+        file_with(name, 104 + i, 50000 + 10 * i, xml, false)
+    });
+    let dl = dir("DL", 30, files.collect(), vec![]);
+    let bdmv = dir("BDMV", 20, vec![], vec![dir("META", 28, vec![], vec![dl])]);
+    let (disc, udf) = mount(&dir("", 10, vec![], vec![bdmv]));
+    let halt = crate::halt::Halt::new();
     let mut src = StopsAt {
         inner: disc,
         at: PART_START + 50000,

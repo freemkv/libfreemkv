@@ -17,21 +17,6 @@ const DIAG: &str = "freemkv::diag";
 
 // ── small format helpers (pure, unit-testable) ──────────────────────────────
 
-/// Frames-per-second string for a [`FrameRate`].
-pub fn fps_str(f: FrameRate) -> &'static str {
-    match f {
-        FrameRate::F23_976 => "23.976",
-        FrameRate::F24 => "24",
-        FrameRate::F25 => "25",
-        FrameRate::F29_97 => "29.97",
-        FrameRate::F30 => "30",
-        FrameRate::F50 => "50",
-        FrameRate::F59_94 => "59.94",
-        FrameRate::F60 => "60",
-        FrameRate::Unknown => "fps?",
-    }
-}
-
 /// PAL/NTSC family inferred from the frame rate alone. A DVD also states its
 /// standard in the IFO, which `dump_dvd_attrs` prints.
 pub fn tv_system_str(f: FrameRate) -> &'static str {
@@ -432,7 +417,10 @@ fn dump_title(ti: usize, title: &DiscTitle) {
                 v.codec,
                 res_str(v.resolution),
                 v.resolution.is_interlaced(),
-                fps_str(v.frame_rate),
+                match v.frame_rate {
+                    FrameRate::Unknown => "fps?".to_string(),
+                    rate => rate.to_string(),
+                },
                 tv_system_str(v.frame_rate),
                 color_str(v.color_space),
                 hdr_str(v.hdr),

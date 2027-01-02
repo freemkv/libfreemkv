@@ -219,7 +219,7 @@ const LANG_UND: [u8; 2] = [0x55, 0xC4];
 /// Pack an ISO 639-2 language ("eng"; a /B code as its /T form) into the 15-bit mdhd form
 /// (bit 15 = 0, three 5-bit values of `char - 0x60`). Falls back to "und".
 fn pack_language(lang: &str) -> [u8; 2] {
-    let lang = crate::labels::iso639_b_to_t(lang).unwrap_or(lang);
+    let lang = titles::language::iso639_b_to_t(lang).unwrap_or(lang);
     let b = lang.as_bytes();
     if b.len() != 3 || !b.iter().all(|c| c.is_ascii_lowercase()) {
         return LANG_UND;

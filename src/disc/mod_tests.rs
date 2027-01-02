@@ -2506,7 +2506,7 @@ fn truehd_audio_stream(pid: u16, channels: AudioChannels, sample_rate: SampleRat
     Stream::Audio(AudioStream {
         channels,
         sample_rate,
-        label: crate::labels::generate_audio_label(&Codec::TrueHd, &channels, false),
+        label: titles::names::generate_audio_label(&Codec::TrueHd, &channels, false),
         ..audio_stream(pid, Codec::TrueHd)
     })
 }
@@ -2618,7 +2618,7 @@ fn correct_truehd_channels_full_correction_and_atmos_promotion() {
     );
     assert_eq!(
         a.label,
-        crate::labels::generate_audio_label_atmos(
+        titles::names::generate_audio_label_atmos(
             &Codec::TrueHd,
             &AudioChannels::Surround71,
             false

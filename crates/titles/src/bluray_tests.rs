@@ -1619,10 +1619,6 @@ fn halted_extent_resolve_is_not_a_title_missing_its_clip() {
     );
 }
 
-// ---------------------------------------------------------------
-// Tests: read_meta_title
-// ---------------------------------------------------------------
-
 // A clip whose stream file is absent under every name must drop the title (like a
 // missing .clpi), not keep it counting bytes that have no extents.
 #[test]

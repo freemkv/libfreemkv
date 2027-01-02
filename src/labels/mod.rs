@@ -10,7 +10,6 @@
 //!      playlists of the title scan takes `&Playlists` too, as `deluxe` does
 
 mod bdj_feature;
-mod bdmt;
 pub(crate) mod class_reader;
 pub mod clpi_audit;
 mod criterion;
@@ -25,20 +24,17 @@ mod pixelogic;
 mod png_filenames;
 pub(crate) mod text;
 pub mod vocab;
-pub(crate) mod xml;
 
 use crate::disc::{AudioChannels, Codec, DiscTitle, Stream};
 use crate::mpls::Playlists;
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 
-// Re-export bdmt's public type so callers can construct/inspect
-// disc-level metadata via `labels::DiscMetadata`. The module itself
-// stays private — analyze() drives the parse path.
-pub use bdmt::DiscMetadata;
-pub(crate) use bdmt::{is_bdmt_filename, title_element};
-pub(crate) use titles::text::truncate_str;
-pub use titles::{LabelPurpose, LabelQualifier};
+use titles::language::{same_code, same_language};
+use titles::names::generate_audio_label;
+use titles::text::truncate_str;
+use titles::xml;
+pub use titles::{LabelPurpose, LabelQualifier, audio_codec_label, fill_defaults};
 
 /// The one elementary stream a label describes, named the way the disc names
 /// it: a PID inside a clip. A PID is only unique within one clip — two
@@ -315,7 +311,7 @@ fn apply_with_jar_cache(
         apply_labels(&labels, titles, playlists);
     }
     // The feature hint rides its own pass, independent of whether any parser
-    // produced labels (like bdmt): a jar-only disc still yields a hint. Wrapped
+    // produced labels: a jar-only disc still yields a hint. Wrapped
     // separately so a menu-walk fault can't lose an already-extracted hint.
     or_default_on_panic("feature-hint resolution panicked; no hint", || {
         resolve_feature_hint(reader, udf, winner_hint, titles, playlists)
@@ -612,7 +608,7 @@ pub(crate) fn apply_labels(
         for idx in tables_of(&vendor, titles, stream_type) {
             tables[type_tag(stream_type) as usize].insert(idx);
             let title = &titles[idx];
-            let clips = mpls_universal::title_clips(title, playlists);
+            let clips = titles::title_clips(title, playlists);
             for (i, (pid, _)) in slots_of(title, stream_type).enumerate() {
                 let Some(pos) = vendor.position(stream_type, slot_number(i + 1)) else {
                     continue;
@@ -649,7 +645,7 @@ pub(crate) fn apply_labels(
         let mut sub_idx = 0usize;
         // The clip that carries each of this title's streams. Unknown, no PID fact applies:
         // the stream falls to the language-checked ordinal.
-        let clips = mpls_universal::title_clips(title, playlists);
+        let clips = titles::title_clips(title, playlists);
 
         // Resolve one stream to (label, authoritative). Authoritative means the
         // label is known to belong to THIS stream rather than guessed onto it
@@ -1077,15 +1073,6 @@ fn analyze_cached(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
     let inventory = jar_inventory(udf);
     let run = run_registry(reader, udf, &Playlists::default());
 
-    // bdmt runs independently of the parser registry: it's disc-level metadata
-    // (localized titles, box-set position), not per-stream labels, so "highest
-    // confidence wins" doesn't apply. Always run if detected, as a separate field.
-    let disc_metadata = if bdmt::detect(udf) {
-        bdmt::parse(reader, udf)
-    } else {
-        None
-    };
-
     let chapter_summary = collect_chapter_summary(reader, udf);
 
     LabelAnalysis {
@@ -1094,7 +1081,6 @@ fn analyze_cached(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
         confidence: run.selected.map(|(_, confidence)| confidence),
         jar_inventory: inventory,
         labels: run.labels,
-        disc_metadata,
         gap_fill_added: run.gap_fill_added,
         chapter_summary,
     }
@@ -1160,11 +1146,6 @@ pub struct LabelAnalysis {
     /// Raw labels emitted by the selected parser (empty if `parser`
     /// is `None`).
     pub labels: Vec<StreamLabel>,
-    /// Disc-level metadata from `/BDMV/META/DL/bdmt_*.xml` if present.
-    /// Localized title names, descriptions, box-set position. Orthogonal
-    /// to per-stream labels; populated independently from the parser
-    /// registry.
-    pub disc_metadata: Option<bdmt::DiscMetadata>,
     /// Number of MPLS-derived floor labels merged on top of the framework parser's output: one
     /// per `(clip, PID)` a playlist lists and no framework label names by its `stream_id`. A
     /// label that names only an STN slot names no stream, so its stream is counted too. 0 when

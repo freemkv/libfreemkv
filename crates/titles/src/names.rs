@@ -1,9 +1,12 @@
+//! The names of streams whose disc gives none: codec, channels and picture.
+
+use crate::{AudioChannels, Codec, DiscTitle, HdrFormat, Stream};
+use std::borrow::Cow;
+
 /// Fill in default labels for any streams that don't have one.
 /// Runs after BD-J label extraction — fills gaps with codec + channel descriptions.
 /// This is the central place for all fallback label generation.
-pub fn fill_defaults(titles: &mut [crate::disc::DiscTitle]) {
-    use crate::disc::Stream;
-
+pub fn fill_defaults(titles: &mut [DiscTitle]) {
     for title in titles.iter_mut() {
         for stream in &mut title.streams {
             match stream {
@@ -31,41 +34,39 @@ pub fn fill_defaults(titles: &mut [crate::disc::DiscTitle]) {
 
 // Generated labels come from finite codec × layout × resolution × HDR tables, so each
 // distinct text is leaked once into this table and shared by every stream naming it.
-fn static_label(text: String) -> std::borrow::Cow<'static, str> {
+fn static_label(text: String) -> Cow<'static, str> {
     use std::collections::HashSet;
     use std::sync::{LazyLock, Mutex};
     static TABLE: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
     if text.is_empty() {
-        return std::borrow::Cow::Borrowed("");
+        return Cow::Borrowed("");
     }
     let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&known) = table.get(text.as_str()) {
-        return std::borrow::Cow::Borrowed(known);
+        return Cow::Borrowed(known);
     }
     let leaked: &'static str = Box::leak(text.into_boxed_str());
     table.insert(leaked);
-    std::borrow::Cow::Borrowed(leaked)
+    Cow::Borrowed(leaked)
 }
 
 fn generate_video_label(
-    codec: &crate::disc::Codec,
+    codec: &Codec,
     pixels: (u32, u32),
     interlaced: bool,
-    hdr: &crate::disc::HdrFormat,
+    hdr: &HdrFormat,
     secondary: bool,
-) -> std::borrow::Cow<'static, str> {
+) -> Cow<'static, str> {
     static_label(video_label_text(codec, pixels, interlaced, hdr, secondary))
 }
 
 fn video_label_text(
-    codec: &crate::disc::Codec,
+    codec: &Codec,
     pixels: (u32, u32),
     interlaced: bool,
-    hdr: &crate::disc::HdrFormat,
+    hdr: &HdrFormat,
     secondary: bool,
 ) -> String {
-    use crate::disc::HdrFormat;
-
     if secondary {
         // "Dolby Vision EL" is a brand identifier, not English prose, so the
         // library may emit it. Other "secondary video" wording is a CLI
@@ -117,23 +118,20 @@ fn video_label_text(
 /// Master Audio 7.1"), as the library names a primary track whose disc gives no label of its own.
 ///
 /// It is not told whether the track is secondary. A secondary [`Codec::DtsHdHr`] track is DTS
-/// Express and is named so in [`AudioStream::label`](crate::disc::AudioStream::label); here it
+/// Express and is named so in [`AudioStream::label`](crate::AudioStream::label); here it
 /// gets the name of DTS-HD High Resolution.
-pub fn audio_codec_label(
-    codec: &crate::disc::Codec,
-    channels: &crate::disc::AudioChannels,
-) -> String {
+pub fn audio_codec_label(codec: &Codec, channels: &AudioChannels) -> String {
     generate_audio_label(codec, channels, false).into_owned()
 }
 
 // The generated label, from the static label table: streams naming the same text share one
 // copy. `secondary` only tells DTS Express (coding type 0xA2) from DTS-HD HR, whose codec it
 // shares; that a track is secondary callers show from `AudioStream::secondary`.
-pub(crate) fn generate_audio_label(
-    codec: &crate::disc::Codec,
-    channels: &crate::disc::AudioChannels,
+pub fn generate_audio_label(
+    codec: &Codec,
+    channels: &AudioChannels,
     secondary: bool,
-) -> std::borrow::Cow<'static, str> {
+) -> Cow<'static, str> {
     static_label(generate_audio_label_inner(
         codec, channels, secondary, false,
     ))
@@ -141,22 +139,20 @@ pub(crate) fn generate_audio_label(
 
 // Atmos-aware variant of generate_audio_label: folds the object-audio marker into the codec
 // brand (e.g. "Dolby TrueHD Atmos 7.1").
-pub(crate) fn generate_audio_label_atmos(
-    codec: &crate::disc::Codec,
-    channels: &crate::disc::AudioChannels,
+pub fn generate_audio_label_atmos(
+    codec: &Codec,
+    channels: &AudioChannels,
     secondary: bool,
-) -> std::borrow::Cow<'static, str> {
+) -> Cow<'static, str> {
     static_label(generate_audio_label_inner(codec, channels, secondary, true))
 }
 
 fn generate_audio_label_inner(
-    codec: &crate::disc::Codec,
-    channels: &crate::disc::AudioChannels,
+    codec: &Codec,
+    channels: &AudioChannels,
     secondary: bool,
     atmos: bool,
 ) -> String {
-    use crate::disc::{AudioChannels, Codec};
-
     // Full marketing names for disc audio codecs.
     // These are codec brand identifiers, not user-facing English prose.
     let base_name = match codec {
@@ -180,9 +176,9 @@ fn generate_audio_label_inner(
     // DD+). Fold the marker into the brand name; "Atmos" is a label-layer
     // string, never asserted by the core parser.
     let codec_name = if atmos && matches!(codec, Codec::TrueHd | Codec::Ac3Plus) {
-        std::borrow::Cow::Owned(format!("{base_name} Atmos"))
+        Cow::Owned(format!("{base_name} Atmos"))
     } else {
-        std::borrow::Cow::Borrowed(base_name)
+        Cow::Borrowed(base_name)
     };
 
     // Channel layout

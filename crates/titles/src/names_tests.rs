@@ -1,3 +1,31 @@
+use super::*;
+use crate::test_util::{audio_stream, video_stream};
+use crate::{AudioStream, ColorSpace, FrameRate, Resolution, VideoStream};
+
+fn audio(pid: u16, codec: Codec, channels: AudioChannels, language: &str) -> Stream {
+    Stream::Audio(AudioStream {
+        channels,
+        language: language.into(),
+        ..audio_stream(pid, codec)
+    })
+}
+
+fn video() -> Stream {
+    Stream::Video(VideoStream {
+        resolution: Resolution::R2160p,
+        hdr: HdrFormat::Hdr10,
+        color_space: ColorSpace::Bt2020,
+        ..video_stream(0x1011, Codec::Hevc)
+    })
+}
+
+fn title_with(streams: Vec<Stream>) -> DiscTitle {
+    DiscTitle {
+        streams,
+        ..DiscTitle::empty()
+    }
+}
+
 #[test]
 fn audio_channel_layouts_have_their_own_text() {
     for (ch, want) in [

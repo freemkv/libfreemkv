@@ -1,4 +1,4 @@
-//! Text as discs write it, and language codes.
+//! Language codes: ISO 639-1 and 639-2, and which of them name one language.
 
 /// Complete ISO 639-1 set, paired with its ISO 639-2/T code (each code once).
 pub const ISO_639_1_TO_2: &[(&str, &str)] = &[
@@ -269,8 +269,8 @@ fn lookup(table: &[(&str, &'static str)], code: &str) -> Option<&'static str> {
         .map(|&(_, to)| to)
 }
 
-// The /T code for a /B `code` (ASCII-case-insensitive), or `None` when the two agree.
-pub(crate) fn iso639_b_to_t(code: &str) -> Option<&'static str> {
+/// The /T code for a /B `code` (ASCII-case-insensitive), or `None` when the two agree.
+pub fn iso639_b_to_t(code: &str) -> Option<&'static str> {
     lookup(&ISO639_B_TO_T, code)
 }
 
@@ -279,26 +279,26 @@ fn to_iso639_t(code: &str) -> String {
     iso639_b_to_t(code).map_or_else(|| code.to_ascii_lowercase(), str::to_string)
 }
 
-// The general code of a language named by its own specific one (`yue` -> `zho`), else `None`.
-fn general_language(code: &str) -> Option<&'static str> {
+/// The general code of a language named by its own specific one (`yue` -> `zho`), else `None`.
+pub fn general_language(code: &str) -> Option<&'static str> {
     lookup(&SPECIFIC_LANGUAGES, code)
 }
 
-// Whether `code` names one language of a general code's several, see [`SPECIFIC_LANGUAGES`].
-pub(crate) fn is_specific_language(code: &str) -> bool {
+/// Whether `code` names one language of a general code's several, as Mandarin of Chinese.
+pub fn is_specific_language(code: &str) -> bool {
     general_language(code).is_some()
 }
 
-// The same code, or two spellings of it. Allocation-free, as are the ones below (they run per
-// slot per title).
-fn same_code(a: &str, b: &str) -> bool {
+/// The same code, or two spellings of it. Allocation-free, as are the ones below (they run per
+/// slot per title).
+pub fn same_code(a: &str, b: &str) -> bool {
     let (a, b) = (iso639_b_to_t(a).unwrap_or(a), iso639_b_to_t(b).unwrap_or(b));
     a.eq_ignore_ascii_case(b)
 }
 
-// The same code, or a specific language and its general code. Two specific languages of one
-// general code never match.
-pub(crate) fn same_language(a: &str, b: &str) -> bool {
+/// The same code, or a specific language and its general code. Two specific languages of one
+/// general code never match.
+pub fn same_language(a: &str, b: &str) -> bool {
     same_code(a, b)
         || general_language(a).is_some_and(|general| same_code(general, b))
         || general_language(b).is_some_and(|general| same_code(a, general))

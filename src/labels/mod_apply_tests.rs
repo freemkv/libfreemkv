@@ -1,7 +1,7 @@
 use super::*;
 use crate::disc::{
-    AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, Resolution,
-    SubtitleStream, VideoStream,
+    AudioChannels, AudioStream, Codec, ColorSpace, HdrFormat, Resolution, SubtitleStream,
+    VideoStream,
 };
 use crate::test_util::parts;
 use crate::test_util::parts::{audio_stream, subtitle_stream, video_stream};
@@ -700,8 +700,6 @@ fn apply_empty_labels_does_not_touch_streams() {
     }
 }
 
-// ── fill_defaults() tests ───────────────────────────────────────────────
-
 // ── codec_hint_consistent hardening ───────────────────────────────────────
 
 /// Spec: "Dolby Digital" (AC-3) hint is consistent ONLY with AC-3 streams;
@@ -766,8 +764,6 @@ fn codec_hint_consistent_editorial_hint_no_codec() {
     assert!(codec_hint_consistent("Commentary", &Codec::Dts));
 }
 
-// ── generate_audio_label hardening ─────────────────────────────────────────
-
 /// Spec: codec_hint_adds_detail only returns true for Atmos and DTS:X.
 /// Mutation: return true for all hints → plain hints kept verbatim, no normalization.
 #[test]
@@ -781,8 +777,6 @@ fn codec_hint_adds_detail_atmos_and_dtsx_only() {
     assert!(!codec_hint_adds_detail("Dolby Digital Plus 5.1"));
     assert!(!codec_hint_adds_detail(""));
 }
-
-// ── generate_audio_label_atmos ───────────────────────────────────────
 
 // ── codec_hint_consistent: chained-OR boundary hardening. Each test
 // below isolates ONE `||` synonym clause so weakening it to `&&`

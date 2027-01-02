@@ -174,3 +174,18 @@ fn the_synonym_table_names_no_specific_language() {
         }
     }
 }
+
+// The allocation-free comparison answers as the lowercasing form it replaced, across /B and /T
+// codes and case.
+#[test]
+fn allocation_free_language_compare_matches_the_lowercasing_form() {
+    let lowered = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || to_iso639_t(a) == to_iso639_t(b);
+    let codes = [
+        "ger", "DEU", "Ger", "fre", "fra", "eng", "ENG", "", "x", "zho", "CHI", "gér",
+    ];
+    for a in codes {
+        for b in codes {
+            assert_eq!(same_language(a, b), lowered(a, b), "{a:?} vs {b:?}");
+        }
+    }
+}
