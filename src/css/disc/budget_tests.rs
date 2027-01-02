@@ -1,6 +1,6 @@
 use super::*;
 use crate::udf::fixture::{
-    MemDisc, PART_START, build_file_icb_ads, build_udf_skeleton, file, lay_dir,
+    MemDisc, PART_START, build_file_icb_ads, build_udf_skeleton, dir_at, file, lay_dir,
 };
 
 struct CountingDisc {

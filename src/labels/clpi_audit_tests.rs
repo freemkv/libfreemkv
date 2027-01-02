@@ -557,20 +557,19 @@ fn audit_disc(
     playlists: &[(&str, Vec<u8>)],
 ) -> (crate::udf::fixture::MemDisc, UdfFs) {
     use crate::udf::fixture::*;
-    let dir = |name: &str, icb: u32, files| fixture::dir(name, icb, files, vec![]);
     let files = |of: &[(&str, Vec<u8>)], icb: u32, data: u32| {
         (0u32..)
             .zip(of)
             .map(|(n, (name, body))| file_with(name, icb + n, data + 100 * n, body.clone(), false))
             .collect()
     };
-    let clipinf = dir("CLIPINF", 24, files(clips, 26, 8000));
-    let playlist = dir("PLAYLIST", 30, files(playlists, 32, 8500));
-    let root = fixture::dir(
+    let clipinf = dir("CLIPINF", 24, files(clips, 26, 8000), vec![]);
+    let playlist = dir("PLAYLIST", 30, files(playlists, 32, 8500), vec![]);
+    let root = dir(
         "",
         10,
         vec![],
-        vec![fixture::dir("BDMV", 20, vec![], vec![clipinf, playlist])],
+        vec![dir("BDMV", 20, vec![], vec![clipinf, playlist])],
     );
     let mut disc = MemDisc::new();
     build_udf_skeleton(&mut disc, 10);

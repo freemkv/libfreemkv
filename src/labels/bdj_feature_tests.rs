@@ -1,5 +1,5 @@
 use super::*;
-use crate::udf::fixture::{FileSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+use crate::udf::fixture::{FileSpec, MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
 use std::io::{Cursor, Write as _};
 
 // ── scan_locator_ids ────────────────────────────────────────────────────
