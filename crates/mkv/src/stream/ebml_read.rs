@@ -1,6 +1,7 @@
 //! Bounded EBML readers, the size caps on untrusted input, and read-error classing.
 
-use crate::mux::ebml;
+use crate::ebml;
+use crate::error::held;
 use std::io::{self, Read};
 
 // A reader that counts the bytes it has passed.
@@ -28,14 +29,14 @@ pub(super) fn for_each_child<R: Read>(
     mut f: impl FnMut(&mut R, u32, u64) -> io::Result<()>,
 ) -> io::Result<()> {
     if size == u64::MAX {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     let mut remaining = size;
     while remaining > 0 {
         let (cid, cs, hlen) = ebml::read_element_header(r)?;
         let consumed = (hlen as u64).saturating_add(cs);
         if cs == u64::MAX || consumed > remaining {
-            return Err(crate::error::Error::MkvSourceInvalid.into());
+            return Err(crate::Error::Invalid.into());
         }
         remaining -= consumed;
         f(r, cid, cs)?;
@@ -46,7 +47,7 @@ pub(super) fn for_each_child<R: Read>(
 // A file that ends inside an element: a fault of the file, not of the storage.
 pub(super) fn cut_short(e: io::Error) -> io::Error {
     match e.kind() {
-        io::ErrorKind::UnexpectedEof => crate::error::Error::MkvSourceInvalid.into(),
+        io::ErrorKind::UnexpectedEof => crate::Error::Invalid.into(),
         _ => e,
     }
 }
@@ -57,17 +58,17 @@ pub(super) fn segment_size(r: &mut impl Read) -> io::Result<u64> {
         match ebml::read_element_header(r)? {
             (ebml::SEGMENT, size, _) => return Ok(size),
             (ebml::VOID, size, _) if size != u64::MAX => skip_bytes(r, size)?,
-            _ => return Err(crate::error::Error::MkvSourceInvalid.into()),
+            _ => return Err(crate::Error::Invalid.into()),
         }
     }
 }
 
 // Skip `n` bytes on a forward-only reader (no Seek required). A short skip is a TRUNCATED
-// element, reported as `MkvSourceInvalid` (not a silent `Ok`).
+// element, reported as `Error::Invalid` (not a silent `Ok`).
 pub(super) fn skip_bytes(r: &mut impl Read, n: u64) -> io::Result<()> {
     let skipped = io::copy(&mut r.take(n), &mut io::sink())?;
     if skipped != n {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     Ok(())
 }
@@ -96,7 +97,7 @@ const MAX_FLOAT_LEN: u64 = 8;
 /// to allocate or read. Returns the size as `usize` when within bounds.
 pub(super) fn checked_size(size: u64, cap: u64) -> io::Result<usize> {
     if size > cap {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     Ok(size as usize)
 }
@@ -137,8 +138,8 @@ pub(super) fn read_header_text(r: &mut impl Read, size: u64) -> io::Result<Optio
     let text = read_text(r, size)?;
     if text.is_none() {
         tracing::warn!(
-            target: "mux",
-            code = crate::error::E_MKV_SOURCE_INVALID,
+            target: "mkv",
+            error = %crate::Error::Invalid,
             "an MKV header text is not UTF-8; left out"
         );
     }
@@ -163,13 +164,13 @@ pub(super) fn is_truncation(e: &io::Error) -> bool {
 // The file's own fault: this reader's verdict, or a value cut off by its parent's end. An
 // error of the storage carries another code.
 pub(super) fn is_bad_data(e: &io::Error) -> bool {
-    match crate::error::error_code(e) {
-        Some(code) => code == crate::error::E_MKV_SOURCE_INVALID,
+    match held(e) {
+        Some(e) => e == crate::Error::Invalid,
         None => e.kind() == io::ErrorKind::UnexpectedEof,
     }
 }
 
 // A lace whose sizes do not fit its block: the block is lost, the file goes on.
 pub(super) fn is_bad_lace(e: &io::Error) -> bool {
-    crate::error::error_code(e) == Some(crate::error::E_MKV_LACING_INVALID)
+    held(e) == Some(crate::Error::Lacing)
 }

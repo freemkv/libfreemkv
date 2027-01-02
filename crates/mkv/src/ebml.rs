@@ -44,7 +44,7 @@ pub fn write_size(w: &mut impl Write, size: u64) -> io::Result<()> {
     } else if size >= 0x00FF_FFFF_FFFF_FFFF {
         // Max 56-bit value encodes identical to write_unknown_size's all-ones
         // sentinel; reject so a finite size can never be mistaken for it.
-        Err(crate::error::Error::MkvUnencodable.into())
+        Err(crate::Error::Unencodable.into())
     } else {
         // 8-byte size for large elements
         w.write_all(&[
@@ -145,7 +145,7 @@ pub fn write_binary(w: &mut impl Write, id: u32, data: &[u8]) -> io::Result<()> 
 /// 127-byte payload would need size byte 0xFF, the reserved unknown-size VINT.
 pub fn void_element(total_len: usize) -> io::Result<Vec<u8>> {
     if !(2..=128).contains(&total_len) {
-        return Err(crate::error::Error::MkvUnencodable.into());
+        return Err(crate::Error::Unencodable.into());
     }
     let mut v = vec![VOID as u8, 0x80 | (total_len - 2) as u8];
     v.resize(total_len, 0);
@@ -205,7 +205,7 @@ pub fn end_master<W: Write + Seek>(w: &mut W, size_pos: u64) -> io::Result<()> {
 
 /// Start a master element **in an in-memory buffer**: append ID + the same
 /// 8-byte size placeholder [`start_master`] writes. Returns the buffer index of
-/// the size field, for [`end_master_buf_with`].
+/// the size field, for `end_master_buf_with`.
 ///
 /// This is the seek-free twin of [`start_master`]/[`end_master`], producing byte-for-byte
 /// identical output.
@@ -217,7 +217,7 @@ pub fn start_master_buf(buf: &mut Vec<u8>, id: u32) -> io::Result<usize> {
     Ok(size_pos)
 }
 
-/// [`end_master_buf_with`] for a body that ends with the buffer.
+/// `end_master_buf_with` for a body that ends with the buffer.
 #[cfg(test)]
 pub fn end_master_buf(buf: &mut [u8], size_pos: usize) -> io::Result<()> {
     end_master_buf_with(buf, size_pos, 0)
@@ -232,16 +232,16 @@ pub fn end_master_buf(buf: &mut [u8], size_pos: usize) -> io::Result<()> {
 pub(crate) fn end_master_buf_with(buf: &mut [u8], size_pos: usize, outside: u64) -> io::Result<()> {
     let end = buf.len();
     let Some(body_start) = size_pos.checked_add(8) else {
-        return Err(crate::error::Error::MkvUnencodable.into());
+        return Err(crate::Error::Unencodable.into());
     };
     if end < body_start {
-        return Err(crate::error::Error::MkvUnencodable.into());
+        return Err(crate::Error::Unencodable.into());
     }
     let Some(data_size) = ((end - body_start) as u64).checked_add(outside) else {
-        return Err(crate::error::Error::MkvUnencodable.into());
+        return Err(crate::Error::Unencodable.into());
     };
     if data_size >= 0x0100_0000_0000_0000 {
-        return Err(crate::error::Error::MkvUnencodable.into());
+        return Err(crate::Error::Unencodable.into());
     }
     buf[size_pos..body_start].copy_from_slice(&fixed_width_vint8(data_size));
     Ok(())
@@ -275,7 +275,7 @@ pub fn read_id(r: &mut impl Read) -> io::Result<(u32, usize)> {
             4,
         ))
     } else {
-        Err(crate::error::Error::MkvSourceInvalid.into())
+        Err(crate::Error::Invalid.into())
     }
 }
 
@@ -373,7 +373,7 @@ pub fn read_size(r: &mut impl Read) -> io::Result<(u64, usize)> {
     } else {
         // b0 == 0x00: no length marker, meaning a VINT wider than 8 bytes, which
         // Matroska can't represent. Reject rather than desync the parse.
-        Err(crate::error::Error::MkvSourceInvalid.into())
+        Err(crate::Error::Invalid.into())
     }
 }
 
@@ -389,7 +389,7 @@ pub fn read_uint_val(r: &mut impl Read, len: usize) -> io::Result<u64> {
     // len > 8 would index past this stack buffer and panic (DoS on untrusted
     // input); reject at the source so every caller is safe, not just pre-checked ones.
     if len > 8 {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     let mut buf = [0u8; 8];
     r.read_exact(&mut buf[..len])?;
@@ -401,7 +401,7 @@ pub fn read_uint_val(r: &mut impl Read, len: usize) -> io::Result<u64> {
 }
 
 /// Read a float value. EBML floats are exactly 0, 4, or 8 bytes. Any other length is rejected
-/// as [`Error::MkvSourceInvalid`](crate::Error::MkvSourceInvalid) with NOTHING read, so the caller must stop: the
+/// as [`Error::Invalid`](crate::Error::Invalid) with NOTHING read, so the caller must stop: the
 /// payload is still ahead in the reader.
 pub fn read_float_val(r: &mut impl Read, len: usize) -> io::Result<f64> {
     match len {
@@ -416,7 +416,7 @@ pub fn read_float_val(r: &mut impl Read, len: usize) -> io::Result<f64> {
             r.read_exact(&mut buf)?;
             Ok(f64::from_be_bytes(buf))
         }
-        _ => Err(crate::error::Error::MkvSourceInvalid.into()),
+        _ => Err(crate::Error::Invalid.into()),
     }
 }
 
@@ -428,8 +428,8 @@ pub fn read_string_val(r: &mut impl Read, len: usize) -> io::Result<String> {
         buf.truncate(end);
     }
     // Library rule: errors are numeric variants, never English strings.
-    // A non-UTF-8 string element is malformed input → MkvSourceInvalid.
-    String::from_utf8(buf).map_err(|_| crate::error::Error::MkvSourceInvalid.into())
+    // A non-UTF-8 string element is malformed input → Error::Invalid.
+    String::from_utf8(buf).map_err(|_| crate::Error::Invalid.into())
 }
 
 /// Read binary data of `len` bytes.
@@ -447,9 +447,9 @@ fn read_exact_bounded(r: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
     let got = r.take(len as u64).read_to_end(&mut buf)?;
     if got != len {
         // A truncated element is malformed input. Use the typed crate error
-        // so callers matching on Error::MkvSourceInvalid catch short reads rather
+        // so callers matching on Error::Invalid catch short reads rather
         // than a bare io::ErrorKind that bypasses the numeric-code identity.
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     Ok(buf)
 }

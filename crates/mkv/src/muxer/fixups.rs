@@ -1,8 +1,8 @@
 //! Values the header states provisionally: what is tallied for them and how they are patched.
 
 use super::{MkvMuxer, ebml};
-use crate::disc::Codec;
 use std::io::{self, Seek, Write};
+use titles::Codec;
 
 // Deferred DefaultDuration correction for an MPEG-2 video track: the header holds the
 // sequence rate (29.97 for NTSC), but soft-telecined film is 23.976 coded frames a second.
@@ -54,7 +54,7 @@ const FRAME_RATE_MIN_FRAMES: u64 = 120;
 // partner are both that near: the NTSC one is taken unless 24, 30 or 60 is declared, as
 // pulldown turns 30 into 24 and 29.97 into 23.976.
 fn standard_frame_period_ns(measured: f64, declared_ns: u64) -> Option<u64> {
-    use crate::disc::FrameRate::*;
+    use titles::FrameRate::*;
     let periods = [F23_976, F24, F25, F29_97, F30, F50, F59_94, F60].map(|r| {
         let (num, den) = r.as_fraction();
         (den == 1001, (1_000_000_000u64 * den as u64) / num as u64)
@@ -107,7 +107,7 @@ pub(super) type Layout = (u8, u8);
 // The layout text of a generated label for `channels`; always 3 bytes ("7.1"). Named as
 // `correct_truehd_stream` names it.
 fn layout_text((channels, lfe): Layout) -> Option<String> {
-    use crate::disc::AudioChannels;
+    use titles::AudioChannels;
     let layout = match AudioChannels::from_layout(channels.saturating_sub(lfe), lfe) {
         AudioChannels::Unknown => AudioChannels::from_count(channels),
         named => named,
@@ -132,7 +132,7 @@ fn is_layout_text(text: &str) -> bool {
 // its last 3 bytes may be rewritten. Any other name is the disc's or the user's.
 pub(super) fn is_generated_truehd_name(name: &str) -> bool {
     use titles::names::{generate_audio_label, generate_audio_label_atmos};
-    let unknown = crate::disc::AudioChannels::Unknown;
+    let unknown = titles::AudioChannels::Unknown;
     name.rsplit_once(' ').is_some_and(|(brand, layout)| {
         is_layout_text(layout)
             && (brand == generate_audio_label(&Codec::TrueHd, &unknown, false)
@@ -331,7 +331,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
         if claimed > 0 && actual != claimed {
             tracing::warn!(
-                target: "mux",
+                target: "mkv",
                 "audio track {track}: declared with {claimed} channels but the stored bitstream carries {actual}; trusting the bitstream",
             );
         }

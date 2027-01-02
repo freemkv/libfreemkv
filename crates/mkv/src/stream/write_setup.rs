@@ -1,17 +1,19 @@
 //! What the write side holds before the header: pending frames, the MVC merge, track setup.
 
 use super::{MAX_PENDING_BYTES, MAX_PENDING_FRAMES};
-use crate::disc::*;
-use crate::mux::mkv::{MkvMuxer, MkvTrack};
-use crate::mux::{WriteSeek, ebml};
+use crate::muxer::{MkvMuxer, MkvTrack};
+use crate::{WriteSeek, ebml};
 use packetizer::timeline::{MAX_RUN, outlier_run};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use titles::*;
 
 /// Everything needed to build the muxer, held until the first coded picture
 /// lets the primary video track's field order be set from the source.
 pub(super) struct PendingMux {
     pub(super) writer: Box<dyn WriteSeek + Send>,
+    /// Name of the writing program.
+    pub(super) app: String,
     pub(super) tracks: Vec<MkvTrack>,
     pub(super) timings: Vec<packetizer::TrackTiming>,
     /// Index of the primary (first) video track, if any — the track whose
@@ -75,7 +77,7 @@ impl PendingMux {
         self.buffered.retain(|(f, _)| !is_stray(f));
         let frames = (before - self.buffered.len()) as u64;
         tracing::warn!(
-            target: "mux",
+            target: "mkv",
             track,
             frames,
             "MKV: sound with a missing or damaged first timestamp was left out"
@@ -373,7 +375,7 @@ pub(super) fn apply_coding_to_track(
         Some(FieldOrder::Progressive) => {
             track.field_order = ebml::FIELD_ORDER_UNDETERMINED;
             tracing::debug!(
-                target: "mux",
+                target: "mkv",
                 "video track declared interlaced by the source scan but the first \
                  coded picture measures PROGRESSIVE; writing FlagInterlaced=progressive"
             );
@@ -383,7 +385,7 @@ pub(super) fn apply_coding_to_track(
         None if track.field_order != ebml::FIELD_ORDER_UNDETERMINED => {}
         None if video_picture_seen => {
             tracing::warn!(
-                target: "mux",
+                target: "mkv",
                 "interlaced video track had a video picture but NO usable field order \
                  (coding_present={}); writing FieldOrder=UNDETERMINED — NOT a guess. \
                  Debug why the source/parser did not set top_field_first.",
@@ -396,7 +398,7 @@ pub(super) fn apply_coding_to_track(
             // frames, or a cap-triggered build before the first video frame).
             // Coding is legitimately absent, not a parser defect — log quietly.
             tracing::debug!(
-                target: "mux",
+                target: "mkv",
                 "interlaced video track activated with no video picture \
                  (empty/buffered-only title); writing FieldOrder=UNDETERMINED.",
             );

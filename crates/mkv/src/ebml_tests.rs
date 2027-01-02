@@ -502,7 +502,7 @@ fn read_uint_val_big_endian_and_len_zero() {
 #[test]
 fn read_uint_val_rejects_len_above_8() {
     // len 9 would index past the [0u8; 8] buffer → OOB/DoS on untrusted
-    // input. Must be a clean MkvSourceInvalid.
+    // input. Must be a clean Error::Invalid.
     let e = read_uint_val(&mut Cursor::new(&[0u8; 16]), 9).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
 }
@@ -538,7 +538,7 @@ fn read_float_val_rejects_odd_widths() {
 
 #[test]
 fn read_binary_val_short_read_errors() {
-    // Declare 100 bytes but supply 4 → MkvSourceInvalid (truncated element).
+    // Declare 100 bytes but supply 4 → Error::Invalid (truncated element).
     let e = read_binary_val(&mut Cursor::new(&[1u8, 2, 3, 4]), 100).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     // Exact-length read returns the bytes verbatim.
@@ -809,33 +809,26 @@ fn void_element_range_and_encoding() {
     for bad in [0, 1, 129] {
         let e = void_element(bad).unwrap_err();
         assert_eq!(
-            crate::error::error_code(&e),
-            Some(crate::error::E_MKV_UNENCODABLE),
+            crate::error::held(&e),
+            Some(crate::Error::Unencodable),
             "{bad}"
         );
     }
 }
 
 // An attacker-sized EBML length must not size an allocation: a huge claim against a
-// 4-byte source is a clean MkvSourceInvalid (usize::MAX would overflow any up-front buffer).
+// 4-byte source is a clean Error::Invalid (usize::MAX would overflow any up-front buffer).
 #[test]
 fn read_binary_val_huge_declared_len_is_source_invalid() {
     for len in [1usize << 40, usize::MAX] {
         let e = read_binary_val(&mut Cursor::new(&[1u8, 2, 3, 4]), len).unwrap_err();
-        assert_eq!(
-            crate::error::error_code(&e),
-            Some(crate::error::E_MKV_SOURCE_INVALID),
-            "{len}"
-        );
+        assert_eq!(crate::error::held(&e), Some(crate::Error::Invalid), "{len}");
     }
 }
 
-// Invalid UTF-8 in an untrusted string element is MkvSourceInvalid, never lossy/panic.
+// Invalid UTF-8 in an untrusted string element is Error::Invalid, never lossy/panic.
 #[test]
 fn read_string_val_invalid_utf8_is_source_invalid() {
     let e = read_string_val(&mut Cursor::new(&[0xFFu8, 0xFE]), 2).unwrap_err();
-    assert_eq!(
-        crate::error::error_code(&e),
-        Some(crate::error::E_MKV_SOURCE_INVALID)
-    );
+    assert_eq!(crate::error::held(&e), Some(crate::Error::Invalid));
 }

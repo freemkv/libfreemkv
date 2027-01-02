@@ -1,8 +1,8 @@
 //! Read-ahead at open: infer each PCM depth and DTS variant from the first blocks.
 
 use super::{MkvStream, Mode};
-use crate::disc::Codec;
 use std::io;
+use titles::Codec;
 
 // open() read-ahead cap while inferring PCM depths (plus at most one block).
 pub(super) const PCM_PROBE_BYTES: usize = 64 << 20;
@@ -145,7 +145,7 @@ impl MkvStream {
             return Ok(());
         }
         let mut open: Vec<bool> = (self.disc_title.streams.iter())
-            .map(|s| matches!(s, crate::disc::Stream::Audio(a) if a.codec == Codec::Dts))
+            .map(|s| matches!(s, titles::Stream::Audio(a) if a.codec == Codec::Dts))
             .collect();
         let mut buffered: Vec<packetizer::Frame> = Vec::new();
         let mut bytes = 0usize;
@@ -156,8 +156,7 @@ impl MkvStream {
                 && let Some(slot) = open.get_mut(f.track)
                 && std::mem::replace(slot, false)
                 && let Some(codec) = packetizer::codec::dts_core::dts_hd_codec(&f.data)
-                && let Some(crate::disc::Stream::Audio(a)) =
-                    self.disc_title.streams.get_mut(f.track)
+                && let Some(titles::Stream::Audio(a)) = self.disc_title.streams.get_mut(f.track)
             {
                 a.codec = codec;
             }
@@ -262,8 +261,8 @@ impl MkvStream {
                 PcmFit::Unmeasured | PcmFit::Neither => None,
                 PcmFit::Both => {
                     tracing::warn!(
-                        target: "mux",
-                        code = crate::error::E_MKV_SOURCE_INVALID,
+                        target: "mkv",
+                        error = %crate::Error::Invalid,
                         track = idx,
                         "mkv read-back: PCM depth ambiguous, assuming 16-bit"
                     );
@@ -305,14 +304,12 @@ impl MkvStream {
                 }
                 _ => {
                     tracing::warn!(
-                        target: "mux",
-                        code = crate::error::E_MKV_SOURCE_INVALID,
+                        target: "mkv",
+                        error = %crate::Error::Invalid,
                         track = idx,
                         "mkv read-back: PCM track has no BitDepth and none can be inferred"
                     );
-                    if let Some(crate::disc::Stream::Audio(a)) =
-                        self.disc_title.streams.get_mut(idx)
-                    {
+                    if let Some(titles::Stream::Audio(a)) = self.disc_title.streams.get_mut(idx) {
                         a.codec = Codec::Unknown(0);
                     }
                 }

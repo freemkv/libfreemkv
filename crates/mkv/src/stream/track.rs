@@ -11,10 +11,10 @@ use super::ebml_read::{
 use super::pcm_infer::{PcmIn, PcmInfer};
 use super::probe::{MkvProbeTrack, MkvTrackKind, parse_freemkv_version};
 use super::video::{VideoMeta, dolby_vision_bl, frame_rate_from_ns, mapping_kind, parse_video};
-use crate::disc::*;
-use crate::mux::ebml;
+use crate::ebml;
 use std::io::{self, Read};
 use titles::cicp::{color_space_from_primaries, hdr_from_transfer};
+use titles::*;
 
 // Normalize ISO 639-1 / 639-2/B / 639-2/T / BCP-47 tags to lowercase ISO 639-2/T
 // so `"de"`, `"de-DE"`, `"ger"`, and `"deu"` all match identically. A code more specific
@@ -57,7 +57,7 @@ pub(super) fn ts_pid_for_track(tnum: u16) -> io::Result<u16> {
     // MKV track numbers are 1-based; 0 is invalid (and would underflow the
     // `tnum - 2` below).
     if tnum == 0 {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     let pid: u32 = if tnum == 1 {
         0x1011
@@ -72,8 +72,8 @@ pub(super) fn ts_pid_for_track(tnum: u16) -> io::Result<u16> {
 }
 
 // Give every stream without a PID the lowest free one of the audio/subtitle range.
-pub(super) fn assign_free_pids(streams: &mut [crate::disc::Stream]) {
-    use crate::disc::Stream;
+pub(super) fn assign_free_pids(streams: &mut [titles::Stream]) {
+    use titles::Stream;
     fn pid(s: &mut Stream) -> &mut u16 {
         match s {
             Stream::Video(v) => &mut v.pid,
@@ -96,7 +96,7 @@ pub(super) fn assign_free_pids(streams: &mut [crate::disc::Stream]) {
 // One decoded TrackEntry. `stream` is `None` for a TrackType this crate does not carry, in
 // which case the TrackNumber gets no stream index at all.
 pub(super) struct ParsedTrack {
-    pub(super) stream: Option<crate::disc::Stream>,
+    pub(super) stream: Option<titles::Stream>,
     pub(super) row: TrackRow,
     pub(super) codec_private: Option<Vec<u8>>,
     pub(super) probe: MkvProbeTrack,
@@ -155,7 +155,9 @@ fn iso639_2_from_bcp47(tag: &str) -> String {
 
 // Whether a MuxingApp names this crate's writer, in any release.
 pub(super) fn is_own_app(app: &str) -> bool {
-    app.trim() == "freemkv" || parse_freemkv_version(app).is_some()
+    app.trim() == "freemkv"
+        || app.starts_with("freemkv-mkv ")
+        || parse_freemkv_version(app).is_some()
 }
 
 // The avcC of a 3D track without the `mvcC` block behind it: a dependent view in BlockAdditions
@@ -211,7 +213,7 @@ pub(super) fn parse_track(
                 // existing small track numbers and corrupt PID/codec lookup).
                 let n = read_uint_bounded(r, cs)?;
                 if n > u16::MAX as u64 {
-                    return Err(crate::error::Error::MkvSourceInvalid.into());
+                    return Err(crate::Error::Invalid.into());
                 }
                 tnum = n as u16;
             }
@@ -252,8 +254,7 @@ pub(super) fn parse_track(
             ebml::BLOCK_ADDITION_MAPPING if cs <= MAX_STRING_LEN => {
                 let body = ebml::read_binary_val(r, checked_size(cs, MAX_STRING_LEN)?)?;
                 dv_bl = dv_bl.or(dolby_vision_bl(&body));
-                mvc_mapped |=
-                    mapping_kind(&body) == Some(super::super::mkv::BLOCK_ADD_ID_TYPE_MVCC);
+                mvc_mapped |= mapping_kind(&body) == Some(crate::muxer::BLOCK_ADD_ID_TYPE_MVCC);
             }
             CONTENT_ENCODINGS => enc = parse_content_encodings(r, cs)?,
             ebml::AUDIO => for_each_child(r, cs, |r, aid, as_| {
@@ -286,8 +287,8 @@ pub(super) fn parse_track(
     }
     if enc.undecodable {
         tracing::warn!(
-            target: "mux",
-            code = crate::error::E_MKV_SOURCE_INVALID,
+            target: "mkv",
+            error = %crate::Error::Invalid,
             track_number = tnum,
             "mkv read-back: track is encrypted or uses an unsupported compression; \
              dropped, its blocks counted in lost_bytes/errors"
@@ -304,8 +305,8 @@ pub(super) fn parse_track(
         Some(Err(work)) => {
             *inflate_left = inflate_left.saturating_sub(work);
             tracing::warn!(
-                target: "mux",
-                code = crate::error::E_MKV_SOURCE_INVALID,
+                target: "mkv",
+                error = %crate::Error::Invalid,
                 track_number = tnum,
                 "mkv read-back: compressed CodecPrivate could not be inflated; track dropped"
             );
@@ -414,21 +415,21 @@ pub(super) fn parse_track(
         ebml::TRACK_TYPE_VIDEO => {
             if video.pixel_height == 0 {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     track_number = tnum,
                     "the MKV video track declares no PixelHeight; it is read as 480 lines"
                 );
             }
             if video.static_hdr {
                 tracing::debug!(
-                    target: "mux",
+                    target: "mkv",
                     track_number = tnum,
                     "mkv read-back: the container's HDR10 mastering and light-level values are not carried to the output; the copy in the video stream is kept"
                 );
             }
             let is_secondary =
                 name.contains("Dolby Vision EL") || name.contains("DV EL") || dv_bl == Some(false);
-            Some(crate::disc::Stream::Video(VideoStream {
+            Some(titles::Stream::Video(VideoStream {
                 pid: ts_pid,
                 codec,
                 resolution: res,
@@ -449,22 +450,22 @@ pub(super) fn parse_track(
                 measured_cicp: cicp,
             }))
         }
-        ebml::TRACK_TYPE_AUDIO => Some(crate::disc::Stream::Audio(AudioStream {
+        ebml::TRACK_TYPE_AUDIO => Some(titles::Stream::Audio(AudioStream {
             pid: ts_pid,
             codec,
             channels: chs,
             language: lang.as_str().into(),
             sample_rate: srs,
             secondary,
-            purpose: crate::disc::LabelPurpose::Normal,
+            purpose: titles::LabelPurpose::Normal,
             label: name.into(),
         })),
-        ebml::TRACK_TYPE_SUBTITLE => Some(crate::disc::Stream::Subtitle(SubtitleStream {
+        ebml::TRACK_TYPE_SUBTITLE => Some(titles::Stream::Subtitle(SubtitleStream {
             pid: ts_pid,
             codec,
             language: lang.as_str().into(),
             forced,
-            qualifier: crate::disc::LabelQualifier::None,
+            qualifier: titles::LabelQualifier::None,
             // The VobSub `.idx` header, palette included: `mpg://` reads it from here.
             codec_data: codec_priv
                 .as_deref()

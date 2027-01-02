@@ -23,7 +23,11 @@ pub(super) const SPU_DELAY_NS: u64 = 1024 * 1_000_000_000 / 90_000;
 // Display time of a VobSub SPU: the delay of its first STP_DSP (0x02) command,
 // walking the SP_DCSQ chain. `None` when the SPU has no stop or is malformed.
 pub(super) fn vobsub_display_ns(spu: &[u8]) -> Option<u64> {
-    let be16 = |at| crate::bytes::be16_at(spu, at).map(usize::from);
+    let be16 = |at| {
+        Some(usize::from(u16::from_be_bytes(
+            *spu.get(at..)?.first_chunk()?,
+        )))
+    };
     let mut dcsq = be16(2)?;
     // The chain only runs forward, and a DCSQ's commands end where the next one starts: each
     // byte is looked at once, whatever the offsets say.
@@ -688,7 +692,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         if self.cues.len() >= MAX_CUES {
             if !std::mem::replace(&mut self.cues_thinned, true) {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     cues = self.cues.len(),
                     "too many seek points; every second one is dropped"
                 );
@@ -726,7 +730,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         if self.cluster_open {
             let size = self.pos - self.cluster_size_pos - 8;
             if size >= 0x0100_0000_0000_0000 {
-                return Err(crate::error::Error::MkvUnencodable.into());
+                return Err(crate::Error::Unencodable.into());
             }
             self.cluster_sizes.push((self.cluster_size_pos, size));
             self.cluster_open = false;

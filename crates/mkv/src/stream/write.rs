@@ -2,14 +2,20 @@
 
 use super::write_setup::{apply_coding_to_track, emit_to_muxer};
 use super::{MAX_PENDING_BYTES, MAX_PENDING_FRAMES, MkvStream, Mode, WriteMode, muxer_unusable};
-use crate::disc::Stream;
-use crate::mux::mkv::MkvMuxer;
+use crate::error::held;
+use crate::muxer::MkvMuxer;
 use std::borrow::Cow;
 use std::io;
+use titles::Stream;
+
+// The muxer refused a frame for a track it does not have, and wrote nothing.
+fn is_track_range(e: &io::Error) -> bool {
+    matches!(held(e), Some(crate::Error::TrackRange { .. }))
+}
 
 impl MkvStream {
-    // The run's counters, for the losses the muxer reports at finish.
-    pub(crate) fn set_lost(&mut self, lost: packetizer::LostUnits) {
+    /// The counters of what the source lost, for the losses that the muxer reports at the end.
+    pub fn set_lost(&mut self, lost: packetizer::LostUnits) {
         if let Mode::Write(WriteMode::Pending(p)) = &mut self.mode {
             p.lost = Some(lost);
         }
@@ -57,7 +63,7 @@ impl MkvStream {
                 }
             } else {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     "MVC: no dependent-view subset-SPS/PPS captured before activation; \
                      the base track will carry no mvcC mapping (3D not signalled)."
                 );
@@ -67,13 +73,14 @@ impl MkvStream {
         for (i, track) in pending.tracks.iter().enumerate() {
             crate::diag::dump_mkv_track((i + 1) as u64, track);
         }
-        let mut muxer = MkvMuxer::new_with_timing(
+        let mut muxer = MkvMuxer::new_with_app(
             pending.writer,
             &pending.tracks,
             &pending.timings,
             Some(&self.disc_title.playlist),
             self.disc_title.duration_secs,
             &self.disc_title.chapters,
+            &pending.app,
         )?;
         if let Some(mvc) = self.mvc.as_mut() {
             mvc.mapped = Some(muxer.has_mvc_mapping(mvc.base_track_idx));
@@ -92,9 +99,9 @@ impl MkvStream {
             // A track-range reject writes nothing and is not fatal (see
             // `fail_on_write_error`): drop that buffered frame, keep the file.
             match replayed {
-                Err(e) if crate::error::error_code(&e) == Some(crate::error::E_MUX_TRACK_RANGE) => {
+                Err(e) if is_track_range(&e) => {
                     tracing::warn!(
-                        target: "mux",
+                        target: "mkv",
                         track = f.track,
                         "buffered frame for a track outside the muxer dropped"
                     );
@@ -123,14 +130,14 @@ impl MkvStream {
             }
             if self.arrived.get(track) == Some(&true) {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     stream = i,
                     "mkv: every frame of this track was left out (outside the clip marks, or \
                      before the first keyframe); the track is empty"
                 );
                 self.emptied.push(i);
             } else {
-                tracing::info!(target: "mux", stream = i, "mkv: no frame came for this track; it is empty");
+                tracing::info!(target: "mkv", stream = i, "mkv: no frame came for this track; it is empty");
             }
         }
     }
@@ -139,7 +146,7 @@ impl MkvStream {
     // the pre-activation buffer; a borrowed one is cloned only where it must be kept.
     pub(super) fn write_frame(&mut self, frame: Cow<'_, packetizer::Frame>) -> io::Result<()> {
         if matches!(self.mode, Mode::Read(_)) {
-            return Err(crate::error::Error::StreamReadOnly.into());
+            return Err(crate::Error::ReadOnly.into());
         }
         if self.excluded.drop_frame(frame.track) {
             return Ok(());
@@ -173,7 +180,7 @@ impl MkvStream {
     // finish() must error. A track-range reject writes nothing, so it is not fatal.
     fn fail_on_write_error(&mut self, r: io::Result<()>) -> io::Result<()> {
         if let Err(e) = &r
-            && crate::error::error_code(e) != Some(crate::error::E_MUX_TRACK_RANGE)
+            && !is_track_range(e)
         {
             self.mode = Mode::Write(WriteMode::Failed);
         }
@@ -193,7 +200,7 @@ impl MkvStream {
             *arrived = true;
         }
         match &mut self.mode {
-            Mode::Read(_) => return Err(crate::error::Error::StreamReadOnly.into()),
+            Mode::Read(_) => return Err(crate::Error::ReadOnly.into()),
             Mode::Write(WriteMode::Active(m)) => {
                 let r = emit_to_muxer(m, track, &frame, additional.as_deref());
                 return self.fail_on_write_error(r);
@@ -220,7 +227,7 @@ impl MkvStream {
         if activate_now {
             if !use_coding {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     "no video frame among the first buffered frames; the MKV header is written \
                      without what the video would have measured"
                 );

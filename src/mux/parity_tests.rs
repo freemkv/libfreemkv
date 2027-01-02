@@ -60,7 +60,7 @@ pub(crate) fn record_tree(g: &mut Golden, prefix: &str, dir: &Path) {
         bytes = replace(
             &bytes,
             super::videomap::FVI_GENERATOR.as_bytes(),
-            super::mkv::FIXTURE_MUX_APP.as_bytes(),
+            super::container::WRITING_APP.as_bytes(),
         );
         g.bytes(&format!("{prefix} out {rel}"), &bytes);
     }

@@ -4,7 +4,7 @@ use super::ebml_read::{
     checked_size, cut_short, for_each_child, read_uint_bounded, segment_size, skip_bytes,
 };
 use super::header::parse_mkv_header;
-use crate::mux::ebml;
+use crate::ebml;
 use std::io::{self, Read, Seek as _};
 
 /// What a Matroska file declares about itself, read by [`probe_mkv`] from the
@@ -67,7 +67,7 @@ pub fn probe_mkv(mut r: impl Read) -> io::Result<MkvProbe> {
 /// [`probe_mkv`] plus `last_cue_secs`: follows the SeekHead to the Cues element
 /// (seeking over clusters, never reading one). `last_cue_secs` stays `None`
 /// when the file announces no Cues. A file that announces Cues it does not hold
-/// (unfinished, or cut short) is `MkvSourceInvalid`; [`probe_mkv`] still reads its header.
+/// (unfinished, or cut short) is `Error::Invalid`; [`probe_mkv`] still reads its header.
 pub fn probe_mkv_with_cues(r: impl Read + io::Seek) -> io::Result<MkvProbe> {
     let mut r = io::BufReader::new(r);
     r.seek(io::SeekFrom::Start(0))?;
@@ -107,7 +107,7 @@ const MAX_PROBE_ELEMENTS: usize = 1024;
 fn last_cue_ticks(r: &mut (impl Read + io::Seek)) -> io::Result<Option<u64>> {
     let (id, size, _) = ebml::read_element_header(r)?;
     if id != ebml::EBML || size == u64::MAX {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     skip_bytes(r, size)?;
     let seg_size = segment_size(r)?;
@@ -136,7 +136,7 @@ fn last_cue_ticks(r: &mut (impl Read + io::Seek)) -> io::Result<Option<u64>> {
         }
         pos = pos.saturating_add(hlen as u64).saturating_add(size);
         if i64::try_from(pos).is_err() {
-            return Err(crate::error::Error::MkvSourceInvalid.into());
+            return Err(crate::Error::Invalid.into());
         }
         r.seek(io::SeekFrom::Start(pos))?;
     }
@@ -145,12 +145,12 @@ fn last_cue_ticks(r: &mut (impl Read + io::Seek)) -> io::Result<Option<u64>> {
     };
     let at = seg_start.saturating_add(rel);
     if i64::try_from(at).is_err() {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     r.seek(io::SeekFrom::Start(at))?;
     let (id, size, _) = ebml::read_element_header(r)?;
     if id != ebml::CUES || size == u64::MAX {
-        return Err(crate::error::Error::MkvSourceInvalid.into());
+        return Err(crate::Error::Invalid.into());
     }
     read_last_cue(r, size).map(Some)
 }

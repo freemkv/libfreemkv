@@ -1,6 +1,9 @@
 use super::*;
 use crate::disc::{AudioChannels, AudioStream, Codec, ContentFormat, Stream as DiscStream};
-use crate::error::{E_MP4_NO_VIDEO_TRACK, E_MPG_NO_VIDEO_TRACK, E_MUX_EMPTY, error_code, is_halt};
+use crate::error::{
+    E_MKV_INVALID, E_MKV_SOURCE_INVALID, E_MP4_NO_VIDEO_TRACK, E_MPG_NO_VIDEO_TRACK, E_MUX_EMPTY,
+    error_code, is_halt,
+};
 use crate::mux::{meta, resolve};
 use crate::test_util::parts::{audio_stream, pes_frame, video_stream};
 use packetizer::test_util::dolby::ac3_frame_5_1;
@@ -164,4 +167,90 @@ fn the_errors_of_the_format_crates_have_numbers() {
     let empty = empty.expect_err("no frame was written");
     assert_eq!(error_code(&empty), Some(E_MUX_EMPTY));
     assert_eq!(empty.kind(), io::ErrorKind::InvalidData);
+    let empty = Box::new(Cursor::new(Vec::new()));
+    let empty = MkvStream::create(empty, &title(0), None).unwrap().finish();
+    let empty = empty.expect_err("no frame was written");
+    assert_eq!(error_code(&empty), Some(E_MKV_INVALID));
+    let damaged = || Cursor::new(vec![0u8; 64]);
+    for refused in [
+        MkvStream::open(damaged()).err(),
+        probe_mkv(damaged()).err(),
+        probe_mkv_with_cues(damaged()).err(),
+    ] {
+        assert_eq!(error_code(&refused.unwrap()), Some(E_MKV_SOURCE_INVALID));
+    }
+}
+
+// A reader of MKV files treats those of older releases in their own way, so the name that the
+// library writes has to hold its version in the form that reader knows.
+#[test]
+fn the_name_in_an_mkv_file_holds_the_version_of_the_library() {
+    let want: Vec<u32> = env!("FREEMKV_VERSION")
+        .split(['.', '-'])
+        .take(3)
+        .map(|n| n.parse().unwrap())
+        .collect();
+    let (a, b, c) = mkv::parse_freemkv_version(crate::MUX_APP).unwrap();
+    assert_eq!(vec![a, b, c], want);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.mkv");
+    let file = Box::new(std::fs::File::create(&path).unwrap());
+    let mut sink = MkvStream::create(file, &title(0), None).unwrap();
+    sink.write(&pes_frame(0, 0, true, idr(200, 0x11))).unwrap();
+    sink.finish().unwrap();
+    drop(sink);
+    let probe = probe_mkv(std::fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(probe.writing_app.as_deref(), Some(WRITING_APP));
+}
+
+// `MuxOptions::default_audio_language` reaches the MKV writer through the whole mux: the
+// requested track alone is the default one in the output; without it, the first is.
+#[test]
+fn the_default_audio_language_option_reaches_the_output_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = |pid: u16, lang: &str| {
+        DiscStream::Audio(AudioStream {
+            language: lang.into(),
+            ..audio_stream(pid, Codec::Ac3)
+        })
+    };
+    let title = DiscTitle {
+        streams: vec![audio(0x1100, "eng"), audio(0x1101, "deu")],
+        codec_privates: vec![None, None],
+        ..DiscTitle::empty()
+    };
+    let src = dir.path().join("in.mkv");
+    let file = std::fs::File::create(&src).unwrap();
+    let mut s = MkvStream::create(Box::new(file), &title, None).unwrap();
+    for i in 0..10i64 {
+        for track in 0..2 {
+            let frame = pes_frame(track, i * 32_000_000, true, ac3_frame_5_1());
+            s.write(&frame).unwrap();
+        }
+    }
+    s.finish().unwrap();
+    drop(s);
+
+    let defaults = |lang: Option<&str>| -> Vec<bool> {
+        let dst = dir
+            .path()
+            .join(format!("out-{}.mkv", lang.unwrap_or("none")));
+        crate::mux::mux_url(
+            &format!("mkv://{}", src.display()),
+            None,
+            &format!("mkv://{}", dst.display()),
+            &crate::mux::MuxOptions {
+                default_audio_language: lang.map(str::to_string),
+                ..Default::default()
+            },
+            &crate::ctx::Ctx::default(),
+        )
+        .unwrap();
+        let back = MkvStream::open(std::fs::File::open(&dst).unwrap()).unwrap();
+        let declared = &back.info().selection_evidence.declared;
+        declared.iter().map(|d| d.default).collect()
+    };
+    assert_eq!(defaults(None), [true, false]);
+    assert_eq!(defaults(Some("de")), [false, true]);
 }

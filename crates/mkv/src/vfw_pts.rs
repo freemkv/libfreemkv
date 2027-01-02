@@ -2,7 +2,7 @@
 //!
 //! A `V_MS/VFW/FOURCC` track stores decode-order timestamps, the AVI convention: muxers
 //! write and players read DTS there, and so does
-//! [`super::mkv::MkvMuxer`]. A [`Frame`] carries a PTS, so the reader rebuilds it.
+//! [`crate::muxer::MkvMuxer`]. A [`Frame`] carries a PTS, so the reader rebuilds it.
 //!
 //! VC-1 reorders by one anchor: B and BI pictures are never referenced (SMPTE 421M
 //! §7.1.1.4), so a B picture is presented as it is decoded (PTS = DTS) and an I or P
@@ -126,7 +126,7 @@ impl VfwPts {
                 reference => {
                     if reference.is_none() && !std::mem::replace(&mut t.untyped_reported, true) {
                         tracing::warn!(
-                            target: "mux",
+                            target: "mkv",
                             track = frame.track,
                             "mkv read-back: a VC-1 picture's type could not be read; such pictures keep their decode timestamp as PTS"
                         );

@@ -109,7 +109,7 @@ fn stop_reaches_a_dir_pipeline_blocked_in_a_read() {
 // An MKV with an AC-3 track, a button track the reader does not carry, and 10 MiB of
 // blocks on `track`: more than the reader buffers at once.
 fn undelivered_mkv(track: u8) -> Vec<u8> {
-    use crate::mux::ebml;
+    use mkv::ebml;
     let entry = |number: u64, kind: u64, codec: &str| {
         let mut body = Vec::new();
         ebml::write_uint(&mut body, ebml::TRACK_NUMBER, number).unwrap();

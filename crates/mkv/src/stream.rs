@@ -3,11 +3,11 @@
 //! Read: MKV container → demux EBML → PES frames out.
 //! Write: PES frames in → MKV mux → Matroska container.
 
-use super::mkv::{MkvMuxer, MkvTrack};
-use super::{WriteSeek, ebml};
-use crate::disc::*;
+use crate::muxer::{MkvMuxer, MkvTrack, OWN_APP};
+use crate::{WriteSeek, ebml};
 use std::borrow::Cow;
 use std::io::{self, Read};
+use titles::*;
 
 mod block;
 mod content_encoding;
@@ -23,7 +23,7 @@ mod write;
 mod write_setup;
 
 #[cfg(test)]
-pub(crate) use block::split_lacing;
+use block::split_lacing;
 pub use probe::{
     MkvProbe, MkvProbeTrack, MkvTrackKind, parse_freemkv_version, probe_mkv, probe_mkv_with_cues,
 };
@@ -93,7 +93,7 @@ enum WriteMode {
 
 // Error for writing into a muxer that is finished or whose output already failed.
 fn muxer_unusable() -> io::Error {
-    crate::error::Error::StreamClosed.into()
+    packetizer::Error::Closed.into()
 }
 
 /// Matroska container stream.
@@ -117,32 +117,28 @@ pub struct MkvStream {
     emptied: Vec<usize>,
 }
 
+/// What a caller of [`MkvStream::create`] may choose.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WriteOptions<'a> {
+    /// Name of the writing program, as the file states it. By default this crate.
+    pub app: Option<&'a str>,
+    /// The language whose first primary audio track gets `FlagDefault=1`. When absent or
+    /// unmatched, the first audio track the source container flags as default has it; for a
+    /// disc, the first primary track, unless that is a commentary, descriptive or other track
+    /// beside the main programme: then the first normal primary track, if the title has one.
+    pub default_audio_language: Option<&'a str>,
+    /// Path of the output. With it, a log of [`diag`](crate::diag) also captures the opening
+    /// frames to `<output>.opening.bin`.
+    pub output_path: Option<&'a std::path::Path>,
+}
+
 impl MkvStream {
     /// Create for writing PES frames → MKV container. Codec privates come from
     /// `title.codec_privates` (populated by the input stream).
-    ///
-    /// `output_path` (when known) enables the `--log-level 3` opening-frame
-    /// capture to `<output>.opening.bin`; `None` (e.g. an in-memory / stdio sink)
-    /// silently skips the side-file capture — the per-track TrackEntry dump still
-    /// fires either way.
     pub fn create(
         writer: Box<dyn WriteSeek + Send>,
         title: &DiscTitle,
-        output_path: Option<&std::path::Path>,
-    ) -> io::Result<Self> {
-        Self::create_with_default_audio(writer, title, output_path, None)
-    }
-
-    /// Like [`Self::create`], with `FlagDefault=1` on the first primary audio track in
-    /// `default_audio_language`. When absent or unmatched, the first audio track the source
-    /// container flags as default has it; for a disc, the first primary track, unless that
-    /// is a commentary, descriptive or other track beside the main programme: then the
-    /// first normal primary track, if the title has one.
-    pub(crate) fn create_with_default_audio(
-        writer: Box<dyn WriteSeek + Send>,
-        title: &DiscTitle,
-        output_path: Option<&std::path::Path>,
-        default_audio_language: Option<&str>,
+        options: &WriteOptions,
     ) -> io::Result<Self> {
         // Blu-ray 3D (MVC): a dependent (right-eye) view is NOT its own track — it's
         // folded into the base track as per-frame BlockAdditional. Detect it here so
@@ -150,14 +146,14 @@ impl MkvStream {
         let dep_stream_idx = title
             .streams
             .iter()
-            .position(|s| matches!(s, crate::disc::Stream::Video(v) if v.is_mvc_dependent()));
+            .position(|s| matches!(s, titles::Stream::Video(v) if v.is_mvc_dependent()));
         // Base is the first NON-dependent video; excluding the dependent means a
         // malformed title whose only video IS the dependent yields `None` (muxed
         // as an ordinary track) instead of `base == dep` and a panic on the skipped slot.
         let base_stream_idx = title
             .streams
             .iter()
-            .position(|s| matches!(s, crate::disc::Stream::Video(v) if !v.is_mvc_dependent()));
+            .position(|s| matches!(s, titles::Stream::Video(v) if !v.is_mvc_dependent()));
         // The merge is only active when BOTH a dependent and a distinct base exist;
         // only then is the dependent's track skipped/folded.
         let mvc_active = dep_stream_idx.is_some() && base_stream_idx.is_some();
@@ -191,7 +187,7 @@ impl MkvStream {
             }
             // No Matroska CodecID: left out (fit_report plans it out), never mislabelled.
             let Some(mut track) = MkvTrack::from_stream(s) else {
-                tracing::warn!(target: "mux", stream = idx, "codec has no Matroska mapping; left out");
+                tracing::warn!(target: "mkv", stream = idx, "codec has no Matroska mapping; left out");
                 unmapped = true;
                 stream_to_track.push(None);
                 continue;
@@ -215,14 +211,14 @@ impl MkvStream {
             {
                 apply_coded_size(&mut track, title, s, v, cp);
             }
-            if matches!(s, crate::disc::Stream::Audio(a) if a.codec == Codec::Lpcm) {
+            if matches!(s, titles::Stream::Audio(a) if a.codec == Codec::Lpcm) {
                 let cp = title.codec_privates.get(idx).and_then(|c| c.as_deref());
                 track.bit_depth = packetizer::codec::lpcm::output_depth(cp);
             }
             let is_primary_normal = matches!(
                 s,
-                crate::disc::Stream::Audio(a)
-                    if !a.secondary && a.purpose == crate::disc::LabelPurpose::Normal
+                titles::Stream::Audio(a)
+                    if !a.secondary && a.purpose == titles::LabelPurpose::Normal
             );
             stream_to_track.push(Some(tracks.len()));
             tracks.push(track);
@@ -231,7 +227,8 @@ impl MkvStream {
 
         // Prefer a normal main audio track over commentary/descriptive when choosing the
         // default audio track, and apply any caller-requested language override on top.
-        let mut chosen_audio = default_audio_language
+        let mut chosen_audio = options
+            .default_audio_language
             .map(canonical_audio_lang)
             .filter(|s| !s.is_empty())
             .and_then(|pref| {
@@ -321,7 +318,8 @@ impl MkvStream {
                 writer,
                 tracks,
                 video_track,
-                opening_capture_path: output_path.map(|p| p.to_path_buf()),
+                app: options.app.unwrap_or(OWN_APP).to_owned(),
+                opening_capture_path: options.output_path.map(|p| p.to_path_buf()),
                 buffered: Vec::new(),
                 buffered_bytes: 0,
                 origin_lead_ns: 0,
@@ -332,7 +330,16 @@ impl MkvStream {
     }
 
     /// Open an MKV file for reading → PES frames.
-    pub fn open(mut reader: impl Read + Send + 'static) -> io::Result<Self> {
+    pub fn open(reader: impl Read + Send + 'static) -> io::Result<Self> {
+        Self::open_with_stop(reader, |_| false)
+    }
+
+    /// [`Self::open`] for a reader that can be stopped: an error that `is_stop` knows ends a
+    /// read at once. Any other waits until the frames read before it are out.
+    pub fn open_with_stop(
+        mut reader: impl Read + Send + 'static,
+        is_stop: fn(&io::Error) -> bool,
+    ) -> io::Result<Self> {
         let MkvHeader {
             title: disc_title,
             codec_privates,
@@ -358,6 +365,7 @@ impl MkvStream {
                     pos,
                     ended: false,
                 },
+                is_stop,
                 declared_end,
                 // A Segment size too small to hold the header is ignored.
                 segment_end: segment_end.filter(|&e| pos <= e),
@@ -400,12 +408,12 @@ impl packetizer::FrameSource for MkvStream {
             && !rs.parsed
             && std::mem::take(&mut rs.damaged)
         {
-            return Err(crate::error::Error::MkvSourceInvalid.into());
+            return Err(crate::Error::Invalid.into());
         }
         Ok(read)
     }
 
-    fn info(&self) -> &crate::disc::DiscTitle {
+    fn info(&self) -> &titles::DiscTitle {
         &self.disc_title
     }
 
@@ -473,7 +481,7 @@ impl packetizer::FrameSink for MkvStream {
             let orphans = mvc.orphan_deps;
             if orphans > 0 || (mvc.unpaired > 0 && mvc.deps_seen > 0) {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mkv",
                     orphans,
                     unpaired = mvc.unpaired,
                     paired = mvc.paired,
@@ -537,12 +545,12 @@ impl packetizer::FrameSink for MkvStream {
     ) -> io::Result<()> {
         let p = match &mut self.mode {
             Mode::Write(WriteMode::Pending(p)) => p,
-            Mode::Read(_) => return Err(crate::error::Error::StreamReadOnly.into()),
+            Mode::Read(_) => return Err(crate::Error::ReadOnly.into()),
             // The TrackEntry is already written: the timing can no longer be encoded.
-            Mode::Write(_) => return Err(crate::error::Error::StreamHeaderWritten.into()),
+            Mode::Write(_) => return Err(crate::Error::HeaderWritten.into()),
         };
         let range = || -> io::Error {
-            crate::error::Error::MuxTrackRange {
+            crate::Error::TrackRange {
                 track,
                 tracks: self.disc_title.streams.len(),
             }
@@ -606,10 +614,10 @@ impl packetizer::FrameSink for MkvStream {
 }
 
 #[cfg(test)]
-#[path = "mkvstream_tests.rs"]
+#[path = "stream_tests.rs"]
 mod tests;
 
 // Read-back of TrackEntry metadata that a remux must carry to its output.
 #[cfg(test)]
-#[path = "mkvstream_readback_tests.rs"]
+#[path = "stream_readback_tests.rs"]
 mod readback_tests;
