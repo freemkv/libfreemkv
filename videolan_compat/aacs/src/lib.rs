@@ -71,7 +71,7 @@ enum Ciphers {
     #[default]
     None,
     // And what undoes the encryption of the bus, if there is one.
-    Units(Vec<UnitCipher>, Option<BusCipher>),
+    Units(Vec<UnitCipher>, Option<Box<BusCipher>>),
     HdDvd(Mutex<Playlist>),
 }
 
@@ -138,7 +138,7 @@ impl Aacs {
         let (ciphers, error) = match disc.open() {
             Ok(Content::Units(keys, bus)) => {
                 let keys = keys.iter().map(UnitCipher::new);
-                let bus = bus.as_ref().map(BusCipher::new);
+                let bus = bus.as_ref().map(|key| Box::new(BusCipher::new(key)));
                 (Ciphers::Units(keys.collect(), bus), SUCCESS)
             }
             Ok(Content::HdDvd) => (Ciphers::HdDvd(Mutex::default()), SUCCESS),
