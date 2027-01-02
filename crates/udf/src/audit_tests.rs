@@ -401,7 +401,6 @@ fn a_short_read_is_an_error_not_zeros() {
         }
 
         fn read_sectors(&mut self, lba: u32, buf: &mut [u8], r: bool) -> std::io::Result<usize> {
-            let n = (buf.len() / 2048) as u32;
             if lba == self.1 {
                 return Ok(0);
             }

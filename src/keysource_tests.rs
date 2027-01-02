@@ -99,7 +99,7 @@ fn key_source_defaults_are_conservative() {
 }
 
 /// DiscInputsCtx maps DiscInputs faithfully: zero VID → None, non-zero VID →
-/// Some; title from volume_label; samples truncate to n; enc_title_keys
+/// Some; samples truncate to n; enc_title_keys
 /// parses Unit_Key_RO.inf at the version stride.
 #[test]
 fn disc_inputs_ctx_maps_fields() {
@@ -120,13 +120,11 @@ fn disc_inputs_ctx_maps_fields() {
         mkb: vec![1u8, 2, 3].into(),
         unit_key_ro: uk_ro.into(),
         samples: vec![vec![9u8; 4], vec![8u8; 4], vec![7u8; 4]],
-        volume_label: Some("TITLE_X".into()),
     };
 
     // Zero VID → None.
     let ctx = DiscInputsCtx::new(&inputs);
     assert_eq!(ctx.disc_hash(), "0xABC");
-    assert_eq!(ctx.title(), Some("TITLE_X"));
     assert!(ctx.vid().is_none(), "all-zero VID is the no-VID sentinel");
     assert_eq!(ctx.mkb().unwrap(), &[1, 2, 3]);
     assert_eq!(ctx.enc_title_keys().unwrap(), &[key_bytes]);
@@ -153,7 +151,7 @@ fn disc_inputs_ctx_maps_fields() {
     assert_eq!(b.enc_title_keys().unwrap(), ctx.enc_title_keys().unwrap());
     assert_eq!(b.mkb().unwrap(), ctx.mkb().unwrap());
     assert_eq!(b.unit_key_ro(), ctx.unit_key_ro());
-    assert_eq!((b.disc_hash(), b.title()), (ctx.disc_hash(), ctx.title()));
+    assert_eq!(b.disc_hash(), ctx.disc_hash());
     assert_eq!(b.samples(8).unwrap(), samples);
 }
 
@@ -282,7 +280,6 @@ fn empty_inputs() -> DiscInputs {
         mkb: Vec::<u8>::new().into(),
         unit_key_ro: Vec::<u8>::new().into(),
         samples: Vec::new(),
-        volume_label: None,
     }
 }
 
@@ -470,7 +467,6 @@ fn disc_inputs_ctx_parses_unit_keys_at_the_version_stride() {
         mkb: Vec::<u8>::new().into(),
         unit_key_ro: inf.into(),
         samples: Vec::new(),
-        volume_label: None,
     };
     let k20 = DiscInputsCtx::new(&base).enc_title_keys().unwrap().to_vec();
     let v10_inputs = DiscInputs {
@@ -503,7 +499,6 @@ fn disc_inputs_debug_is_redacted() {
         mkb: vec![0xD5u8; 64].into(),
         unit_key_ro: vec![0xD5u8; 48].into(),
         samples: vec![vec![0xD5; 6144]],
-        volume_label: Some("TITLE_2024".into()),
     };
     let dbg = format!("{inputs:?}");
     assert!(
@@ -519,7 +514,6 @@ fn disc_inputs_debug_is_redacted() {
     assert!(dbg.contains("mkb_len: 64"), "{dbg}");
     assert!(dbg.contains("unit_key_ro_len: 48"), "{dbg}");
     assert!(dbg.contains("samples_len: 1"), "{dbg}");
-    assert!(dbg.contains("TITLE_2024"), "{dbg}");
 }
 
 /// `DecodeSampleSet` wraps the same on-disc ciphertext `DiscInputs` redacts; a derived

@@ -235,8 +235,8 @@ fn whole_set(ask: &mut AskFn, batch: &[Vec<u8>]) -> Result<Option<Vec<[u8; 16]>>
     Ok(ask(batch)?.filter(|keys| !keys.is_empty()))
 }
 
-/// Anchor the forensic set from index-1 batches (KU §5.1; evidence KS-26: the decode server
-/// "returns the whole set only for an index-1 anchor"): up to [`MAX_PHASE_REQUESTS`] per phase,
+/// Anchor the forensic set from index-1 batches (KU §5.1; KS-26: the samples of a segment
+/// request "come from segments of index 1"): up to [`MAX_PHASE_REQUESTS`] per phase,
 /// from up to [`MAX_ANCHOR_ATTEMPTS`] segments, those a filled hole thinned last. `ask` sends
 /// one batch and returns `Ok(None)` for an empty answer.
 pub(crate) fn anchor(

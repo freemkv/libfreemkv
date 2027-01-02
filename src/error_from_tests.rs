@@ -1,4 +1,3 @@
-use super::*;
 use crate::error::*;
 
 // Callers and logs go by the code, and a typed error of this crate must come back unchanged.

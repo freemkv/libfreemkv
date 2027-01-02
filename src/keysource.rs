@@ -23,7 +23,7 @@ use std::sync::Arc;
 pub const MIN_SAMPLE_UNITS: usize = 8;
 
 /// A set of encrypted content-unit samples PROVEN to carry at least
-/// [`MIN_SAMPLE_UNITS`] units — the online `/decode` request's proof-of-ownership.
+/// [`MIN_SAMPLE_UNITS`] units — the online key request's proof-of-ownership.
 ///
 /// "Parse, don't validate": the only constructor, [`DecodeSampleSet::new`], returns `None` for
 /// an under-sized slice, so an online key request simply *cannot be built* from too few samples
@@ -83,7 +83,7 @@ pub struct DiscInputs {
     pub volume_id: [u8; 16],
     /// AACS major version (1 = V10 / BD AACS 1.0, 2 = V20+ / UHD). Drives the
     /// `Unit_Key_RO.inf` parse stride (48-byte V10 vs 64-byte V20/V21) when a
-    /// source returns a VUK to derive unit keys from. Defaults to 2.
+    /// keydb entry has a VUK to derive unit keys from. Defaults to 2.
     pub version: u8,
     /// Raw MKB bytes. Empty when not captured. Shared with the scanned
     /// [`crate::disc::AacsState`]: cloning `DiscInputs` never copies it.
@@ -97,12 +97,6 @@ pub struct DiscInputs {
     /// the disc reader, which the library's scan does not retain — so
     /// [`crate::Disc::inputs`] leaves it empty for the caller to fill.
     pub samples: Vec<Vec<u8>>,
-    /// The disc's human title — the UDF/ISO volume identifier (e.g.
-    /// `TITLE_2024`), falling back to the BDMV `<di:name>` when present.
-    /// `None` when not captured. Identity only, no secret; a key service may
-    /// record it (keyed by `disc_hash`) to build a hash→title catalog. Not used
-    /// in any AACS derivation.
-    pub volume_label: Option<String>,
 }
 
 // Redacting Debug: a derived impl would print the Volume ID, the whole Unit_Key_RO.inf, the
@@ -119,7 +113,6 @@ impl std::fmt::Debug for DiscInputs {
             .field("unit_key_ro_len", &self.unit_key_ro.len())
             .field("samples", &"<redacted>")
             .field("samples_len", &self.samples.len())
-            .field("volume_label", &self.volume_label)
             .finish()
     }
 }
@@ -135,8 +128,10 @@ impl std::fmt::Debug for DiscInputs {
 pub trait ResolveCtx {
     /// SHA-1 of `Unit_Key_RO.inf`, `0x`-prefixed hex — the per-disc lookup key.
     fn disc_hash(&self) -> &str;
-    /// The disc's human title (UDF/ISO volume identifier), when captured.
-    fn title(&self) -> Option<&str>;
+    /// No longer used: no source asks for the disc's title.
+    fn title(&self) -> Option<&str> {
+        None
+    }
     /// Volume ID, or `None` when no authenticated handshake ran (the all-zero
     /// sentinel) — VID-dependent derivation (`MK → VUK`) is then impossible.
     fn vid(&self) -> Option<Vid>;
@@ -254,9 +249,6 @@ impl<'a> DiscInputsCtx<'a> {
 impl ResolveCtx for DiscInputsCtx<'_> {
     fn disc_hash(&self) -> &str {
         &self.inner.disc_hash
-    }
-    fn title(&self) -> Option<&str> {
-        self.inner.volume_label.as_deref()
     }
     fn vid(&self) -> Option<Vid> {
         if self.inner.volume_id == [0u8; 16] {
