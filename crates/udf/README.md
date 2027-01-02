@@ -27,8 +27,8 @@ once, and `read_partition` mounts a partition of your choice. `volume_descriptor
 volume says about itself.
 
 `Image` takes anything that reads and seeks. Two readers do more. `FileSectorSource` reads a large image
-file ahead and keeps it from filling the memory of the system. `DirImage` makes an image of a folder
-with the files of a disc, so that a program needs only one way to read.
+file ahead, and on Linux it keeps the file from filling the memory of the system. `DirImage` makes an
+image of a folder with the files of a disc, so that a program needs only one way to read.
 
 For another source, such as a drive, implement `SectorRead`: one method reads sectors, one states the size, and `fault` says what a failed read
 means, so that one bad sector does not end a walk and a lost drive does. The crate does not read

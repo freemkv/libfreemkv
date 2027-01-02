@@ -329,6 +329,12 @@
 - A crafted disc can no longer fill the scan's read-ahead with unrelated data, or keep a copy busy re-reading one descriptor chain.
 - 32-bit builds: sizes of 4 GiB and more and crafted UDF offsets are handled correctly.
 - ISO images made from a folder now have directory checksums that follow the UDF standard. By Linux's `udf_verify_fi`, current kernels refused the folders of earlier ones (not confirmed by mounting).
+- Blu-ray: a disc whose menu program chooses the main title by region and language together, or by something the player sets while it runs, no longer gets a guessed main title from it.
+- A Blu-ray whose metadata file entry reads but makes no sense is opened through its mirror.
+- One bad sector in a disc's volume descriptors no longer hides what follows it. Only what was lost comes from the reserve copy, so the disc keeps its own name.
+- One damaged part of a fragmented metadata partition is reported as damage; wrong sectors are no longer read in its place.
+- A disc folder with an entry that cannot be listed (no name, or cut off by the end of the list) is reported as incomplete.
+- Preparing the read-ahead or the staging of a failing disc gives up after a few reads without an answer. It could wait for a timeout for every file.
 - Deluxe discs: commentary and other track labels go to the right track of each title. Tracks were numbered across all titles of the disc, so most labels were lost and some could land on the wrong track.
 - Deluxe discs with many audio tracks and few subtitles keep their subtitle labels.
 - An SDH, forced or commentary label of the film no longer goes to a short extra.

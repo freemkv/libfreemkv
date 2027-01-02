@@ -90,6 +90,11 @@ fn both_copies_of_the_descriptors_can_be_read() {
         ];
         assert_eq!(volume_descriptors(&mut disc, reserve).expect("read"), want);
     }
+    // A part of a sector is one of the sequence too.
+    anchor[16..20].copy_from_slice(&(2 * 2048 + 1u32).to_le_bytes());
+    disc.put_bytes(256, &anchor);
+    let got = volume_descriptors(&mut disc, false).expect("read");
+    assert_eq!(got.len(), 3);
 }
 
 #[test]
@@ -136,7 +141,8 @@ fn a_symbolic_link_is_told_from_a_file() {
     assert!(fs.is_link(&mut disc, &fs.root.entries[0]).expect("kind"));
 }
 
-// The size in the File Entry is the disc's word: what no extent covers reads as zeros.
+// The size in the File Entry is the disc's word: what no extent covers reads as zeros, and the log
+// says so.
 #[test]
 fn a_file_map_covers_a_size_past_the_extents() {
     let mut disc = disc();
@@ -144,6 +150,89 @@ fn a_file_map_covers_a_size_past_the_extents() {
     fe[56..64].copy_from_slice(&5000u64.to_le_bytes());
     disc.put_bytes(PART_START + 20, &fe);
     let fs = read_filesystem(&mut disc).expect("mount");
-    let map = fs.file_map(&mut disc, &fs.root.entries[0]).expect("map");
+    let entry = &fs.root.entries[0];
+    let (map, events) = crate::testlog::capture(|| fs.file_map(&mut disc, entry).expect("map"));
     assert_eq!((map.size(), map.lba(1)), (5000, None));
+    let warned = (events.iter()).any(|e| e.level == tracing::Level::WARN && e.target == "udf");
+    assert!(warned, "{events:?}");
+}
+
+// A File Entry may hold more bytes than the file has.
+#[test]
+fn the_bytes_in_a_file_entry_end_with_the_file() {
+    let mut disc = disc();
+    let mut fe = [0u8; 2048];
+    fe[0..2].copy_from_slice(&266u16.to_le_bytes());
+    (fe[34], fe[56], fe[212]) = (3, 4, 10);
+    fe[216..226].copy_from_slice(b"ABCDEFGHIJ");
+    disc.put_bytes(PART_START + 20, &fe);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let map = fs.file_map(&mut disc, &fs.root.entries[0]).expect("map");
+    assert_eq!(map.size(), 4);
+    assert_eq!(map.inline(), Some(&b"ABCD"[..]));
+}
+
+// An extent that runs past the last sector number is damage, not a hole. What lies before it reads.
+#[test]
+fn a_file_with_an_extent_past_the_last_sector_number_has_no_map() {
+    let mut disc = disc();
+    let ads = [(500, 2048), (u32::MAX - PART_START, 4096)];
+    let fe = crate::fixture::build_file_icb_ads(&ads, false);
+    disc.put_bytes(PART_START + 20, &fe);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let got = fs.file_map(&mut disc, &fs.root.entries[0]).map(|_| ());
+    assert!(matches!(got, Err(Error::Damaged { .. })), "{got:?}");
+    let start = fs.read_file_prefix(&mut disc, "/F", 2048);
+    assert_eq!(start.expect("the first extent"), [7; 2048]);
+}
+
+// Each failed read may be a long timeout, and the sequence has a copy.
+#[test]
+fn a_descriptor_sequence_that_does_not_read_is_given_up() {
+    use crate::Fault;
+    use crate::fixture::{FaultyDisc, anchor};
+    let mut disc = disc();
+    disc.put(256, anchor(256, Some(32), None));
+    let mut partition = partition_descriptor(0, 7, PART_START);
+    partition[4] = crate::image::tag_checksum(&partition);
+    disc.put(40, partition);
+    let mut read = |at: &[u32], fault| {
+        let mut src = FaultyDisc::new(&mut disc, at, fault, 0);
+        let found = volume_descriptors(&mut src, false).expect("anchor");
+        (found.len(), src.failures)
+    };
+    let all: Vec<u32> = (32..48).collect();
+    assert_eq!(read(&all, Fault::Sector), (0, 2));
+    assert_eq!(read(&all, Fault::NoAnswer), (0, 1));
+    assert_eq!(read(&[33], Fault::Sector), (1, 1));
+}
+
+// The space behind the file's end is no part of it, so damage there costs nothing.
+#[test]
+fn a_file_map_ends_with_the_file() {
+    let mut disc = disc();
+    let ads = [(500, 4096), (u32::MAX - PART_START, 4096)];
+    let mut fe = crate::fixture::build_file_icb_ads(&ads, false);
+    fe[56..64].copy_from_slice(&3000u64.to_le_bytes());
+    disc.put_bytes(PART_START + 20, &fe);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let map = fs.file_map(&mut disc, &fs.root.entries[0]).expect("map");
+    assert_eq!((map.size(), map.lba(1)), (3000, Some(PART_START + 501)));
+}
+
+// A partition that only the reserve still describes keeps its place in the order.
+#[test]
+fn the_last_partition_is_the_last_of_the_whole_sequence() {
+    use crate::fixture::{FaultyDisc, anchor};
+    let mut disc = disc();
+    disc.put(256, anchor(256, Some(32), Some(1000)));
+    disc.put(32, partition_descriptor(0, 0, 9000));
+    disc.put(34, partition_descriptor(3, 0, PART_START));
+    disc.put_bytes(35, &[8, 0]);
+    for i in 0..4 {
+        disc.put(1000 + i, disc.sector(32 + i));
+    }
+    let mut src = FaultyDisc::new(disc, &[32], crate::Fault::Sector, 0);
+    let fs = read_partition(&mut src, Partition::Last).expect("mount");
+    assert_eq!(fs.root.entries.len(), 1);
 }

@@ -36,7 +36,7 @@ use extents::MetaMap;
 use mount::{MetadataMirror, mount};
 use names::parse_dstring;
 use read::read_sector;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// For programs that write or patch images.
 pub mod image {
@@ -74,7 +74,7 @@ pub const MAX_STREAM_EXTENTS: usize = 4 * MAX_WALK_RANGES;
 // Files larger than this are not listed by `metadata_sector_ranges` (MKB_RO.inf is ~134 MB).
 const MAX_CACHED_FILE_BYTES: u64 = 50_000_000;
 
-/// A [`UdfFs::metadata_sector_ranges_for`] byte limit that takes the whole file.
+/// A [`UdfFs::metadata_sector_ranges_for`] byte limit that takes the whole file, up to 50 MB.
 #[doc(hidden)]
 pub const WHOLE_FILE: u64 = u64::MAX;
 
@@ -110,7 +110,7 @@ pub struct UdfFs {
     /// File Set Descriptor. A staged image must hold them to mount again.
     mount_ranges: Vec<(u32, u32)>,
     /// File Entry blocks of the folders whose list is known to be cut short.
-    incomplete: Vec<u32>,
+    incomplete: HashSet<u32>,
 }
 
 /// A file or a folder of the tree.
@@ -227,13 +227,15 @@ impl UdfFs {
             None => (None, trimmed),
         };
         let mut current = &self.root;
-        for part in dirs.into_iter().flat_map(|d| d.split('/')) {
+        let parts = dirs.into_iter().flat_map(|d| d.split('/'));
+        for part in parts.filter(|p| !p.is_empty()) {
             current = current.child(part, true).ok_or_else(|| missing(part))?;
         }
         current.child(filename, false).ok_or_else(|| missing(path))
     }
 
-    /// The sector of a block of the metadata partition. `Err` for one past the end of the disc.
+    /// The sector of a block of the metadata partition. `Err` for one that has none: behind a part
+    /// of the partition that is not recorded, or past the last sector number.
     #[doc(hidden)]
     pub fn meta_to_abs(&self, meta_lba: u32) -> Result<u32> {
         self.meta.to_abs(meta_lba)
