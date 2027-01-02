@@ -1,7 +1,7 @@
 //! A file to read and seek in.
 
 use crate::error::Error;
-use crate::{AbsExtent, SECTOR_BYTES, SECTOR_BYTES_U64, SectorRead, read_up_to_bad};
+use crate::{AbsExtent, SECTOR_BYTES, SECTOR_BYTES_U64, SectorRead};
 use std::io::{self, Read, Seek, SeekFrom};
 
 /// A file on the disc, from [`UdfFs::open`](crate::UdfFs::open) or over a reader of your own. Holds
@@ -78,7 +78,7 @@ impl FileMap {
     }
 
     /// Reads whole sectors of the file from `sector` on, as many as fit in `buf`, and returns their
-    /// bytes: fewer at the end of the file, and before a sector that does not read. `Err` when that
+    /// bytes: fewer at the end of the file, and before an extent that does not read. `Err` when that
     /// is the first one. What was never recorded is zeros.
     pub fn read_sectors<R: SectorRead + ?Sized>(
         &self,
@@ -101,7 +101,7 @@ impl FileMap {
                     part.fill(0);
                     Ok(part.len())
                 }
-                (_, Some(lba)) => read_up_to_bad(reader, lba, part),
+                (_, Some(lba)) => reader.read_sectors(lba, part, true),
                 // The run passes the last sector number a disc can have.
                 (Some(start), None) => Err(damaged(start)),
             };
