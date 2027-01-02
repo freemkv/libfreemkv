@@ -13,56 +13,13 @@
 //! - [`FakeTransport`]: a scripted drive with a state model for Stop tests (stop §5.0).
 
 use crate::aacs::content::ALIGNED_UNIT_LEN;
-use crate::aacs::mkb::AacsVersion;
 use crate::consts::{BD_SOURCE_PACKET_BYTES, SECTOR_BYTES};
 use crate::disc::AacsState;
 use crate::error::Result;
 use crate::sector::SectorSource;
 use std::sync::{Arc, Mutex};
 
-/// Bytes before `Unit_Key_Block()` that hold the start address and the reserved
-/// field: KS-12, "Unit_Key_Block_start_address … 32" then "Reserved for future use 96".
-const HEADER_START: usize = 16;
-
-/// A `Unit_Key_RO.inf` holding `encrypted_keys` (CPS units 1..=n) and one Title per
-/// `title_cps` entry (its 1-based CPS unit number, KS-11), laid out per KS-12/13/14:
-/// the header at byte 16, First Playback and Top Menu in CPS unit 1, then
-/// `Unit_Key_Block()` at a 16-byte-aligned start address with each key after its two
-/// 16-byte MACs. `version` sets the key stride (48 for AACS 1.0; 64 for 2.x, KS-25).
-pub fn unit_key_ro(
-    version: AacsVersion,
-    encrypted_keys: &[[u8; 16]],
-    title_cps: &[u16],
-) -> Vec<u8> {
-    let n_keys = u16::try_from(encrypted_keys.len()).expect("at most 65535 CPS units");
-    let n_titles = u16::try_from(title_cps.len()).expect("at most 65535 titles");
-    let header_end = HEADER_START + 10 + 4 * title_cps.len();
-    let start = header_end.next_multiple_of(16);
-    let stride = match version {
-        AacsVersion::V10 => 48,
-        AacsVersion::V20 | AacsVersion::V21 => 64,
-    };
-    let mut v = vec![0u8; start + 48 + stride * encrypted_keys.len().max(1)];
-    v[..4].copy_from_slice(&(start as u32).to_be_bytes());
-    // KS-13: Application_Type (= 01₁₆), Num_of_BD_Directory (= 01₁₆); FP @20, TM @22.
-    v[HEADER_START] = 1;
-    v[HEADER_START + 1] = 1;
-    v[HEADER_START + 4..HEADER_START + 6].copy_from_slice(&1u16.to_be_bytes());
-    v[HEADER_START + 6..HEADER_START + 8].copy_from_slice(&1u16.to_be_bytes());
-    v[HEADER_START + 8..HEADER_START + 10].copy_from_slice(&n_titles.to_be_bytes());
-    for (i, cps) in title_cps.iter().enumerate() {
-        // KS-13: "(reserved) 16 … CPS_Unit_number for Title#J in Directory #I 16".
-        let at = HEADER_START + 10 + 4 * i + 2;
-        v[at..at + 2].copy_from_slice(&cps.to_be_bytes());
-    }
-    v[start..start + 2].copy_from_slice(&n_keys.to_be_bytes());
-    for (i, key) in encrypted_keys.iter().enumerate() {
-        // KS-14: 16-byte block head, "MAC of PMSN#I 128 … MAC of Device Binding Nonce#I 128".
-        let at = start + 48 + stride * i;
-        v[at..at + 16].copy_from_slice(key);
-    }
-    v
-}
+pub use ::aacs::test_util::unit_key_ro;
 
 /// Builds an [`AacsState`] for a test: start from [`aacs_state`], set what the test
 /// needs, then [`AacsStateBuilder::build`]. Defaults: AACS 1.0, no bus encryption,

@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::aacs::content::BusCipher;
 use crate::consts::SECTOR_BYTES;
 use crate::error::{Error, Result};
 
@@ -297,7 +298,7 @@ impl BusGate {
         head_byte0: &mut dyn FnMut(u32) -> Option<u8>,
     ) {
         let n = buf.len() / SECTOR_BYTES;
-        let cipher = crate::aacs::crypto::new_cipher_for(read_data_key);
+        let cipher = BusCipher::new(read_data_key);
         // The unit whose head could not be read, guessed for this buffer.
         let mut guess: Option<(u32, u64)> = None;
         for i in 0..n {
@@ -313,11 +314,7 @@ impl BusGate {
             };
             if encrypted {
                 let at = i * SECTOR_BYTES;
-                // First 16 bytes of each sector are plaintext on the wire.
-                crate::aacs::crypto::cbc_decrypt_blocks(
-                    &cipher,
-                    &mut buf[at + 16..at + SECTOR_BYTES],
-                );
+                cipher.decrypt_sector(&mut buf[at..at + SECTOR_BYTES]);
             }
         }
     }
@@ -389,7 +386,12 @@ pub(crate) fn debus_read(
     // unmapped or unknown-grid content is de-bussed by LBA range, whatever its CPI.
     match gate {
         Some(g) => g.debus(buf, read_data_key, lba, head_byte0),
-        None => crate::aacs::content::decrypt_bus_sectors(buf, read_data_key),
+        None => {
+            let cipher = BusCipher::new(read_data_key);
+            for sector in buf.as_chunks_mut::<SECTOR_BYTES>().0 {
+                cipher.decrypt_sector(sector);
+            }
+        }
     }
 }
 

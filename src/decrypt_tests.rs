@@ -5,7 +5,7 @@ use crate::test_util::parts::extent;
 // `nav_at`, the rest audio packs encrypted per pack under `kt` (`[HD]` §4.3.2).
 fn hd_buf(n: usize, nav_at: usize, kt: &[u8; 16]) -> (Vec<u8>, Vec<u8>) {
     use crate::aacs::hddvd::encrypt_pack;
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack};
+    use crate::aacs::test_util::{audio_pack, cpi, nav_pack};
     let c = cpi(2, 7);
     let plain: Vec<u8> = (0..n)
         .flat_map(|i| match i >= nav_at && (i - nav_at).is_multiple_of(4) {
@@ -46,7 +46,7 @@ fn hddvd_packs_decrypt_under_the_title_key_their_cpi_names() {
 
 #[test]
 fn hddvd_packs_before_the_first_nav_use_the_lead_cpi_or_are_blanked() {
-    use crate::aacs::hddvd::tests::cpi;
+    use crate::aacs::test_util::cpi;
     let kt = [0x61; 16];
     let map = AacsKeyMap::from_ranges(vec![(0, 100, 0)]);
     let keys = hd_keys(&[(2, kt)]);
@@ -1602,7 +1602,7 @@ fn every_pack_of_a_large_hddvd_read_decrypts() {
 // runs under the same Kcu for every unit of a CPS range).
 #[test]
 fn a_mapped_read_builds_one_unit_key_schedule_per_key() {
-    use crate::aacs::crypto::UNIT_KEY_SCHEDULES;
+    use crate::aacs::test_util::UNIT_KEY_SCHEDULES;
     use crate::disc::ContentFormat;
     let (k1, k2, unused) = ([0x7Au8; 16], [0x7Bu8; 16], [0x7Cu8; 16]);
     let n = 10;
@@ -1644,8 +1644,8 @@ fn decrypt_unit_and_its_prebuilt_schedule_form_return_the_plaintext() {
         let mut a = c.clone();
         aacs::content::decrypt_unit(&mut a, &key);
         assert!(a == plain, "salt {salt}");
-        let schedule = aacs::crypto::unit_key_cipher(&key);
-        aacs::content::decrypt_unit_with(&mut c, &schedule);
+        let schedule = aacs::content::UnitCipher::new(&key);
+        schedule.decrypt(&mut c);
         assert!(c == plain, "salt {salt}: prebuilt schedule");
     }
 }
@@ -1663,7 +1663,7 @@ fn only_a_forensic_map_keeps_verify_tallies() {
 // One EVOBU of four packs: an NV_PCK, then three audio packs encrypted under its CPI.
 fn hd_evobu(ch: u32, kt: &[u8; 16]) -> Vec<u8> {
     use crate::aacs::hddvd::encrypt_pack;
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack};
+    use crate::aacs::test_util::{audio_pack, cpi, nav_pack};
     let c = cpi(2, ch);
     let mut v = nav_pack(&c);
     for seed in [3, 5, 7] {
@@ -1678,7 +1678,7 @@ fn hd_evobu(ch: u32, kt: &[u8; 16]) -> Vec<u8> {
 // not open is blanked and counted. A small hole inside an EVOBU costs only itself.
 #[test]
 fn hddvd_packs_after_a_hole_are_checked_against_the_cpi_before_it() {
-    use crate::aacs::hddvd::tests::audio_pack;
+    use crate::aacs::test_util::audio_pack;
     let kt = [0x61; 16];
     let map = AacsKeyMap::from_ranges(vec![(0, 100, 0)]);
     let keys = hd_keys(&[(2, kt)]);
@@ -1708,7 +1708,7 @@ fn hddvd_packs_after_a_hole_are_checked_against_the_cpi_before_it() {
 // holds when a later read carries that CPI in.
 #[test]
 fn a_clear_evobu_before_a_hole_does_not_refuse_the_encrypted_one_after_it() {
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, hl_pack, nav_pack};
+    use crate::aacs::test_util::{audio_pack, cpi, hl_pack, nav_pack};
     let kt = [0x61; 16];
     let map = AacsKeyMap::from_ranges(vec![(0, 100, 0)]);
     let keys = hd_keys(&[(2, kt)]);
@@ -1741,7 +1741,7 @@ fn a_clear_evobu_before_a_hole_does_not_refuse_the_encrypted_one_after_it() {
 // CPI names nor a Segment Key. Nor does a pack that contradicts a CPI no hole follows.
 #[test]
 fn a_missing_hddvd_key_refuses_after_a_hole_too() {
-    use crate::aacs::hddvd::tests::{cpi, nav_pack};
+    use crate::aacs::test_util::{cpi, nav_pack};
     let kt = [0x61; 16];
     let map = AacsKeyMap::from_ranges(vec![(0, 100, 0)]);
     let keys = hd_keys(&[(2, kt)]);
@@ -1765,7 +1765,7 @@ fn a_missing_hddvd_key_refuses_after_a_hole_too() {
 #[test]
 fn an_hl_pck_without_a_cpi_is_blanked_only_in_an_encrypted_evobu() {
     use crate::aacs::hddvd::encrypt_pack;
-    use crate::aacs::hddvd::tests::{cpi, hl_pack};
+    use crate::aacs::test_util::{cpi, hl_pack};
     let kt = [0x61; 16];
     let map = AacsKeyMap::from_ranges(vec![(0, 100, 0)]);
     let keys = hd_keys(&[(2, kt)]);

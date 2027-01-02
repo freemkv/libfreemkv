@@ -20,6 +20,7 @@ exclude = ["fuzz"]
 
 # Package names carry a prefix; everything else uses the library names.
 [workspace.dependencies]
+aacs = { package = "freemkv-aacs", path = "crates/aacs" }
 css = { package = "freemkv-css", path = "crates/css" }
 
 [profile.release]
@@ -35,8 +36,8 @@ codegen-units = 1
 #           none of the ripping dependency tree.
 # `rip`   — the full ripping tree (drive lifecycle, disc/UDF/MPLS/CLPI parsing,
 #           AACS/CSS decrypt, PES/mux pipeline, freemkv-unlock seam). All
-#           heavy deps (serde, zip, flate2, roxmltree, crossbeam, memchr,
-#           sha1, sha2, aes, base64, socket2, rustix, freemkv-unlock, serde_json) live here.
+#           heavy deps (aacs, css, serde, zip, flate2, roxmltree, crossbeam, memchr,
+#           sha2, base64, socket2, rustix, freemkv-unlock, serde_json) live here.
 # `default = ["rip", "scsi"]` preserves today's full build byte-for-byte;
 # consumers wanting transport only use `default-features = false, features =
 # ["scsi"]`. `rip` implies `scsi` because the ripping tree reads through it.
@@ -46,12 +47,11 @@ default = ["rip", "scsi"]
 scsi = ["dep:tracing"]
 rip = [
     "scsi",
+    "dep:aacs",
     "dep:css",
     "dep:serde",
     "dep:serde_json",
-    "dep:sha1",
     "dep:sha2",
-    "dep:aes",
     "dep:freemkv-unlock",
     "dep:zip",
     "dep:flate2",
@@ -65,25 +65,24 @@ rip = [
 # `test-util`: `libfreemkv::test_util` fixtures for consumers' tests (dev-dependency
 # only; never in a release build). Implies the rip tree the fixtures build on.
 # Mux sinks use a fixed application stamp so parity goldens survive version bumps.
-test-util = ["rip", "css/test-util"]
+test-util = ["rip", "aacs/test-util", "css/test-util"]
 # `keyproof`: exposes `aacs::content::unit_key_opens` — a data-free key→content
 # ORACLE (one bit, never plaintext) for a PRIVATE offline key-resolver (kdb).
 # NOT in `default`, so the open public API still cannot decrypt AACS (KU §2.2;
 # the `keys::public_api_cannot_decrypt_aacs` guard pins its absence by default).
-# Needs the `rip` crypto tree (`aes`).
+# Needs the `rip` crypto tree (`aacs`).
 keyproof = ["rip"]
 # `bench-internals`: `libfreemkv::mux::__bench`, doc-hidden wrappers that let the
 # criterion benches drive the crate-private demuxer, parsers and MKV muxer. Not API.
 bench-internals = ["rip"]
 
 [dependencies]
+aacs = { workspace = true, optional = true }
 css = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
-sha1 = { version = "0.11", optional = true }
 # SHA-256 for the key-set fingerprints (VID and legacy key identity, keys-upfront §4.1, J18).
 sha2 = { version = "0.11", optional = true }
-aes = { version = "0.9", optional = true }
 # Resolved by the git-tag [patch.crates-io] below (re-pinned by
 # release-orchestrate.yml); local dev patches it to ../freemkv-unlock.
 freemkv-unlock = { version = "1.8", optional = true }
@@ -125,6 +124,8 @@ memchr = { version = "2", optional = true }
 libc = "0.2"
 
 [dev-dependencies]
+# The known-answer tests check the ciphers against plain AES.
+aes = "0.9"
 tempfile = "3"
 # Synthetic host certificates and an unlocker that trusts their made-up authority.
 freemkv-unlock = { version = "1.8", features = ["test-util"] }

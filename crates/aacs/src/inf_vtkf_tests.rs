@@ -110,9 +110,9 @@ fn vtkf_encrypted_keys_feed_shared_vuk_unwrap() {
     let data = synth_vtkf(&[enc]);
     let ukf = parse_vtkf(&data).unwrap();
     let vuk = [0x5Cu8; 16];
-    let derived = super::super::derive::decrypt_unit_key(&vuk, &ukf.encrypted_keys[0].1);
+    let derived = crate::derive::decrypt_unit_key(&vuk, &ukf.encrypted_keys[0].1);
     // Same as applying the shared unwrap directly to the stored enc key.
-    assert_eq!(derived, super::super::derive::decrypt_unit_key(&vuk, &enc));
+    assert_eq!(derived, crate::derive::decrypt_unit_key(&vuk, &enc));
 }
 
 // Sentinel byte 0xD5 = decimal 213: a derived Debug would render it in decimal.

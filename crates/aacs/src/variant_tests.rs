@@ -1,9 +1,9 @@
 use super::*;
-// These three live in `super::derive` now (consolidated SD-walk helpers);
-// `use super::*` does not re-export the parent module's private `use`
-// imports, so pull them in directly for the tests below.
-use super::super::crypto::aesg3;
-use super::super::derive::calc_pk_from_dk;
+use crate::crypto::aesg3;
+use crate::derive::calc_pk_from_dk;
+
+// Made up, and not zero, so that a chain that forgets it fails.
+const KEY_CORRECTION_DATA: [u8; 16] = [0x35; 16];
 
 /// `ProcessingKeyMatch` carries the Processing Key (`kp`) and `cvalue` raw;
 /// `Debug` must redact both. Non-secret `uv`/`cvalue_index` are not 213.
@@ -103,8 +103,8 @@ fn variant_detection_positive_on_variant() {
 #[test]
 fn chain_rejects_non_variant_mkb() {
     let recs = walk_mkb(&synthetic_mkb_classical());
-    let err =
-        derive_media_key_variant(&recs, &[0xAA; 16]).expect_err("classical MKB must be rejected");
+    let err = derive_media_key_variant(&recs, &[0xAA; 16], &KEY_CORRECTION_DATA)
+        .expect_err("classical MKB must be rejected");
     assert_eq!(err, MediaKeyVariantError::NotVariantMkb);
 }
 
@@ -113,7 +113,7 @@ fn chain_detects_soft_correction_bit() {
     // Kmp[15] bit 0x02 on the covering PK's slot surfaces the soft-correction
     // classification over the generic no-slot miss.
     let (recs, _dk, kp, _) = synthetic_variant_setup(/*kmp15*/ 0x02);
-    let err = derive_media_key_variant(&recs, &kp)
+    let err = derive_media_key_variant(&recs, &kp, &KEY_CORRECTION_DATA)
         .expect_err("bit 0x02 must surface SoftCorrectionRequired");
     assert_eq!(err, MediaKeyVariantError::SoftCorrectionRequired);
 }
@@ -121,9 +121,33 @@ fn chain_detects_soft_correction_bit() {
 #[test]
 fn chain_detects_online_challenge_bit() {
     let (recs, _dk, kp, _) = synthetic_variant_setup(/*kmp15*/ 0x04);
-    let err = derive_media_key_variant(&recs, &kp)
+    let err = derive_media_key_variant(&recs, &kp, &KEY_CORRECTION_DATA)
         .expect_err("bit 0x04 must surface OnlineChallengeRequired");
     assert_eq!(err, MediaKeyVariantError::OnlineChallengeRequired);
+}
+
+#[test]
+fn every_error_has_a_text_of_its_own() {
+    use MediaKeyVariantError::*;
+    let all = [
+        NotVariantMkb,
+        MkbIncomplete,
+        ProcessingKeyUnavailable,
+        SoftCorrectionRequired,
+        OnlineChallengeRequired,
+        VariantsTableUnavailable,
+        VkdIndexOutOfRange,
+        MediaKeyVerifyFailed,
+    ];
+    let texts: std::collections::HashSet<String> = all.iter().map(|e| e.to_string()).collect();
+    assert_eq!(texts.len(), all.len());
+}
+
+#[test]
+fn the_key_correction_data_enters_the_chain() {
+    let p = plant_variant_mkb();
+    assert!(derive_media_key_variant(&p.records, &p.kp, &KEY_CORRECTION_DATA).is_ok());
+    assert!(derive_media_key_variant(&p.records, &p.kp, &[0; 16]).is_err());
 }
 
 #[test]
@@ -135,39 +159,12 @@ fn variants_for_uv_reads_the_table_from_0x2d() {
     assert!(variants_for_uv(&recs, 0).is_some());
 }
 
-#[test]
-fn error_display_is_code_only() {
-    // No English in Display — every variant emits "E7xxx" and
-    // nothing else.
-    let cases = [
-        MediaKeyVariantError::NotVariantMkb,
-        MediaKeyVariantError::MkbIncomplete,
-        MediaKeyVariantError::ProcessingKeyUnavailable,
-        MediaKeyVariantError::SoftCorrectionRequired,
-        MediaKeyVariantError::OnlineChallengeRequired,
-        MediaKeyVariantError::VariantsTableUnavailable,
-        MediaKeyVariantError::VkdIndexOutOfRange,
-        MediaKeyVariantError::MediaKeyVerifyFailed,
-    ];
-    for e in cases {
-        let s = e.to_string();
-        assert!(
-            s.starts_with('E') && s.len() == 5,
-            "error display must be E#### only, got {s:?}"
-        );
-        assert!(
-            s.chars().skip(1).all(|c| c.is_ascii_digit()),
-            "error display must be E + digits, got {s:?}"
-        );
-    }
-}
-
 // ── Fixture construction ──
 
 /// Build a synthetic variant MKB + DK walking its one SD slot. `kmp15` picks `Kmp[15]`
 /// (`0x02`=SoftCorrection, `0x04`=OnlineChallenge, `0x00`=neither).
 fn synthetic_variant_setup(kmp15: u8) -> (Vec<MkbRecord>, DeviceKey, [u8; 16], [u8; 16]) {
-    use crate::aacs::crypto::aes_ecb_encrypt;
+    use crate::crypto::aes_ecb_encrypt;
 
     // Build header.
     let mut mkb = vec![
@@ -376,7 +373,7 @@ fn chain_yields_no_key_for_non_covering_pk() {
     // Resolves to ProcessingKeyUnavailable, or a correction-mode
     // classification if Kmp sets the soft/online bit; either way, no key.
     let (recs, _dk, _, _) = synthetic_variant_setup(0x00);
-    let out = derive_media_key_variant(&recs, &[0x11; 16]);
+    let out = derive_media_key_variant(&recs, &[0x11; 16], &KEY_CORRECTION_DATA);
     assert!(out.is_err(), "non-covering PK must not yield a Media Key");
     assert_ne!(out, Err(MediaKeyVariantError::NotVariantMkb));
     assert_ne!(out, Err(MediaKeyVariantError::MkbIncomplete));
@@ -401,7 +398,8 @@ fn chain_reports_mkb_incomplete_when_nonce_missing() {
     }
     let recs2 = walk_mkb(&mkb);
     assert!(is_variant_mkb(&recs2), "still variant via 0x2f");
-    let err = derive_media_key_variant(&recs2, &kp).expect_err("missing nonce → MkbIncomplete");
+    let err = derive_media_key_variant(&recs2, &kp, &KEY_CORRECTION_DATA)
+        .expect_err("missing nonce → MkbIncomplete");
     assert_eq!(err, MediaKeyVariantError::MkbIncomplete);
 }
 
@@ -470,35 +468,11 @@ fn aes_g_matches_decrypt_xor_relation() {
     assert_eq!(aes_g(&x1, &x2), expected);
 }
 
-#[test]
-fn error_codes_are_unique_and_in_7100_range() {
-    // Each MediaKeyVariantError maps to a distinct E71xx code. A
-    // copy-paste collision (two variants sharing a code) would break
-    // operator triage; assert all are distinct.
-    use std::collections::HashSet;
-    let cases = [
-        MediaKeyVariantError::NotVariantMkb,
-        MediaKeyVariantError::MkbIncomplete,
-        MediaKeyVariantError::ProcessingKeyUnavailable,
-        MediaKeyVariantError::SoftCorrectionRequired,
-        MediaKeyVariantError::OnlineChallengeRequired,
-        MediaKeyVariantError::VariantsTableUnavailable,
-        MediaKeyVariantError::VkdIndexOutOfRange,
-        MediaKeyVariantError::MediaKeyVerifyFailed,
-    ];
-    let codes: HashSet<String> = cases.iter().map(|e| e.to_string()).collect();
-    assert_eq!(codes.len(), cases.len(), "all error codes must be unique");
-    // Registered in error.rs (whose own test guards cross-module uniqueness).
-    let nums: Vec<u16> = cases.iter().map(|e| e.code()).collect();
-    assert_eq!(nums, [7100, 7101, 7102, 7103, 7104, 7106, 7107, 7108]);
-    assert!(!nums.contains(&7105), "7105 is a reserved gap");
-}
-
 /// A `c_block` planting `Kmp[15]` bit `0x02` must surface
 /// `SoftCorrectionRequired` before the VKD/verify steps.
 #[test]
 fn media_key_variant_from_kp_classifies_soft_correction() {
-    use crate::aacs::crypto::aes_ecb_encrypt;
+    use crate::crypto::aes_ecb_encrypt;
     let kp = [0x11u8; 16];
     // Plant Kmp[15]=0x02 (soft-correction) with uv=0 so Kmp == AES-D(kp, C).
     let mut target_kmp = [0x00u8; 16];
@@ -513,8 +487,9 @@ fn media_key_variant_from_kp_classifies_soft_correction() {
     mkb.extend_from_slice(&[0x86, 0x00, 0x00, 0x14]);
     mkb.extend_from_slice(&[0xCD; 16]);
     let recs = walk_mkb(&mkb);
-    let err = media_key_variant_from_kp(&kp, &c_block, 0, 0, &recs, &[0u8; 16])
-        .expect_err("soft-correction bit → classified, not a key");
+    let err =
+        media_key_variant_from_kp(&kp, &c_block, 0, 0, &recs, &[0u8; 16], &KEY_CORRECTION_DATA)
+            .expect_err("soft-correction bit → classified, not a key");
     assert_eq!(err, MediaKeyVariantError::SoftCorrectionRequired);
 }
 
@@ -556,7 +531,7 @@ fn vrec(t: u8, body: &[u8]) -> Vec<u8> {
 
 /// Build a variant MKB by inverting the 2.1 chain for a CHOSEN `(Kp, Km)`.
 fn plant_variant_mkb() -> PlantedVariant {
-    use crate::aacs::crypto::{aes_ecb_encrypt, aes_g};
+    use crate::crypto::{aes_ecb_encrypt, aes_g};
 
     const UV: u32 = 2;
     const U_MASK_SHIFT: u8 = 3;
@@ -587,7 +562,7 @@ fn plant_variant_mkb() -> PlantedVariant {
 
     // ── C (0x0c): the chain computes Kmp = AES-D(Kp, C) XOR uv. Pick a Kmp
     // with BOTH condition bits on byte 15 clear (0x02 soft-correction,
-    // 0x04 online challenge) so the default KCD path runs, then invert.
+    // 0x04 online challenge) so the fixed KCD path runs, then invert.
     let mut kmp = [0x42u8; 16];
     kmp[15] = 0x40; // neither 0x02 nor 0x04
     let mut c_plain = kmp;
@@ -596,9 +571,7 @@ fn plant_variant_mkb() -> PlantedVariant {
     }
     let c_block = aes_ecb_encrypt(&kp, &c_plain);
 
-    // ── Kpnew = Kmp XOR KCD. Read through the production constant rather
-    // than assuming it is zero, so the fixture stays valid if a real
-    // per-licensee KCD is ever wired in (see `KEY_CORRECTION_DATA`).
+    // ── Kpnew = Kmp XOR KCD. The made-up KCD every test here hands in.
     let mut kpnew = [0u8; 16];
     for i in 0..16 {
         kpnew[i] = kmp[i] ^ KEY_CORRECTION_DATA[i];
@@ -738,6 +711,7 @@ fn variant_mkb_from_records<'a>(
             cvalues,
             mk_dv,
             kvn,
+            correction: &KEY_CORRECTION_DATA,
         },
     )
 }
@@ -791,11 +765,11 @@ fn variant_km_for_slot_matches_the_pre_hoist_oracle() {
 /// the slot loop, regardless of how many slots are tried.
 #[test]
 fn derive_media_key_variant_computes_kvn_once_per_call_not_per_slot() {
-    use crate::aacs::crypto::AES_G_CALLS;
+    use crate::crypto::AES_G_CALLS;
     let w = plant_walk_variant_mkb();
     let kp = aesg3(&w.dk.key, 1);
     AES_G_CALLS.with(|c| c.set(0));
-    let got = derive_media_key_variant(&w.records, &kp);
+    let got = derive_media_key_variant(&w.records, &kp, &KEY_CORRECTION_DATA);
     assert_eq!(
         got,
         Ok(w.km),
@@ -858,7 +832,7 @@ fn the_planted_variant_mkb_is_a_well_formed_variant_mkb() {
 fn variant_chain_derives_the_planted_media_key_for_a_covering_kp() {
     let p = plant_variant_mkb();
     assert_eq!(
-        derive_media_key_variant(&p.records, &p.kp),
+        derive_media_key_variant(&p.records, &p.kp, &KEY_CORRECTION_DATA),
         Ok(p.km),
         "a covering 2.1 Processing Key must derive the planted Media Key"
     );
@@ -872,7 +846,7 @@ fn variant_chain_yields_no_key_for_a_kp_one_bit_away() {
     let p = plant_variant_mkb();
     let mut stranger = p.kp;
     stranger[0] ^= 0x01;
-    let got = derive_media_key_variant(&p.records, &stranger);
+    let got = derive_media_key_variant(&p.records, &stranger, &KEY_CORRECTION_DATA);
     assert!(
         got.is_err(),
         "a non-covering Kp must never produce a Media Key, got {got:?}"
@@ -899,7 +873,10 @@ fn a_subset_difference_index_record_is_never_read_as_cvalues() {
             recs.push(r.clone());
         }
     }
-    assert_eq!(derive_media_key_variant(&recs, &p.kp), Ok(p.km));
+    assert_eq!(
+        derive_media_key_variant(&recs, &p.kp, &KEY_CORRECTION_DATA),
+        Ok(p.km)
+    );
 }
 
 /// A variant MKB whose `0x2d` carries only the Nonce (no VARIANTS table) is
@@ -915,7 +892,7 @@ fn a_structurally_short_variant_mkb_reports_its_specific_code() {
         r.body = p.nonce.to_vec();
     }
     assert_eq!(
-        derive_media_key_variant(&recs, &p.kp),
+        derive_media_key_variant(&recs, &p.kp, &KEY_CORRECTION_DATA),
         Err(MediaKeyVariantError::VariantsTableUnavailable)
     );
 }
@@ -941,7 +918,7 @@ fn mkb_find_mk_dv_returns_the_verify_records_actual_bytes() {
         .expect("verify record present");
     v.body = vec![0x00; 16];
     assert!(
-        derive_media_key_variant(&recs, &p.kp).is_err(),
+        derive_media_key_variant(&recs, &p.kp, &KEY_CORRECTION_DATA).is_err(),
         "with a foreign verify block the same Kp must no longer verify"
     );
 }
@@ -969,7 +946,7 @@ fn variants_for_uv_reads_the_planted_table_entry_that_selects_the_vkd() {
         .expect("0x2d present");
     d.body[0] ^= 0x80;
     assert!(
-        derive_media_key_variant(&recs, &p.kp).is_err(),
+        derive_media_key_variant(&recs, &p.kp, &KEY_CORRECTION_DATA).is_err(),
         "a different VARIANTS entry must select a different VKD and fail the gate"
     );
 }
@@ -1036,9 +1013,16 @@ fn media_key_variant_from_kp_derives_the_planted_media_key_and_volume_unique_key
         0x09,
     ];
 
-    let (km, kvu) =
-        media_key_variant_from_kp(&p.kp, &p.c_block, p.uv, p.variants0, &p.records, &vid)
-            .expect("the planted explicit inputs must complete the 2.1 variant chain");
+    let (km, kvu) = media_key_variant_from_kp(
+        &p.kp,
+        &p.c_block,
+        p.uv,
+        p.variants0,
+        &p.records,
+        &vid,
+        &KEY_CORRECTION_DATA,
+    )
+    .expect("the planted explicit inputs must complete the 2.1 variant chain");
 
     assert_eq!(
         km, p.km,
@@ -1067,7 +1051,16 @@ fn media_key_variant_from_kp_refuses_every_single_wrong_explicit_input() {
 
     // Baseline: all three correct → a key.
     assert!(
-        media_key_variant_from_kp(&p.kp, &p.c_block, p.uv, p.variants0, &p.records, &vid).is_ok()
+        media_key_variant_from_kp(
+            &p.kp,
+            &p.c_block,
+            p.uv,
+            p.variants0,
+            &p.records,
+            &vid,
+            &KEY_CORRECTION_DATA
+        )
+        .is_ok()
     );
 
     // Wrong C block: EVERY one-bit neighbour must fail to produce a key.
@@ -1077,7 +1070,15 @@ fn media_key_variant_from_kp_refuses_every_single_wrong_explicit_input() {
         for bit in 0..8u32 {
             let mut c_bad = p.c_block;
             c_bad[byte] ^= 1u8 << bit;
-            let got = media_key_variant_from_kp(&p.kp, &c_bad, p.uv, p.variants0, &p.records, &vid);
+            let got = media_key_variant_from_kp(
+                &p.kp,
+                &c_bad,
+                p.uv,
+                p.variants0,
+                &p.records,
+                &vid,
+                &KEY_CORRECTION_DATA,
+            );
             assert!(
                 got.is_err(),
                 "C block differing only in byte {byte} bit {bit} yielded a key"
@@ -1095,6 +1096,7 @@ fn media_key_variant_from_kp_refuses_every_single_wrong_explicit_input() {
             p.variants0,
             &p.records,
             &vid,
+            &KEY_CORRECTION_DATA,
         );
         assert!(got.is_err(), "uv + {delta} must not verify, got {got:?}");
     }
@@ -1103,7 +1105,15 @@ fn media_key_variant_from_kp_refuses_every_single_wrong_explicit_input() {
     // has two entries, so `^ 1` lands on the decoy at index 0 (in range,
     // wrong key) rather than out of range.
     assert_eq!(
-        media_key_variant_from_kp(&p.kp, &p.c_block, p.uv, p.variants0 ^ 1, &p.records, &vid),
+        media_key_variant_from_kp(
+            &p.kp,
+            &p.c_block,
+            p.uv,
+            p.variants0 ^ 1,
+            &p.records,
+            &vid,
+            &KEY_CORRECTION_DATA
+        ),
         Err(MediaKeyVariantError::MediaKeyVerifyFailed),
         "a VARIANTS entry selecting the decoy VKD must not verify"
     );
@@ -1117,7 +1127,8 @@ fn media_key_variant_from_kp_refuses_every_single_wrong_explicit_input() {
             p.uv,
             p.variants0 ^ 0x8000,
             &p.records,
-            &vid
+            &vid,
+            &KEY_CORRECTION_DATA
         ),
         Err(MediaKeyVariantError::VkdIndexOutOfRange),
         "a VKD index past the table must be classified, not read"
@@ -1128,7 +1139,7 @@ fn media_key_variant_from_kp_refuses_every_single_wrong_explicit_input() {
 /// `media_key_variant_from_kp_classifies_soft_correction`.
 #[test]
 fn media_key_variant_from_kp_classifies_online_challenge() {
-    use crate::aacs::crypto::aes_ecb_encrypt;
+    use crate::crypto::aes_ecb_encrypt;
     let p = plant_variant_mkb();
     // Plant Kmp[15] = 0x04 (online challenge, soft-correction bit CLEAR) and
     // invert the Kmp step for uv = 0 so Kmp == AES-D(kp, C).
@@ -1136,7 +1147,15 @@ fn media_key_variant_from_kp_classifies_online_challenge() {
     target_kmp[15] = 0x04;
     let c_block = aes_ecb_encrypt(&p.kp, &target_kmp);
     assert_eq!(
-        media_key_variant_from_kp(&p.kp, &c_block, 0, 0, &p.records, &[0u8; 16]),
+        media_key_variant_from_kp(
+            &p.kp,
+            &c_block,
+            0,
+            0,
+            &p.records,
+            &[0u8; 16],
+            &KEY_CORRECTION_DATA
+        ),
         Err(MediaKeyVariantError::OnlineChallengeRequired),
     );
 }
@@ -1159,7 +1178,7 @@ struct PlantedWalk {
 /// Build a two-slot variant MKB keyed by a DEVICE key at slot **1**, behind a decoy at slot
 /// 0.
 fn plant_walk_variant_mkb() -> PlantedWalk {
-    use crate::aacs::crypto::{aes_ecb_encrypt, aes_g};
+    use crate::crypto::{aes_ecb_encrypt, aes_g};
 
     const UV_DECOY: u32 = 0x0000_0800;
     const UV_REAL: u32 = 0x0000_0400;
@@ -1306,7 +1325,7 @@ fn walk_processing_key_returns_the_covering_slots_key_cvalue_and_index() {
     // The load-bearing consequence: that Processing Key drives the full
     // variant chain to the planted Media Key.
     assert_eq!(
-        derive_media_key_variant(&p.records, &m.kp),
+        derive_media_key_variant(&p.records, &m.kp, &KEY_CORRECTION_DATA),
         Ok(p.km),
         "the walked Processing Key must derive the planted Media Key"
     );
@@ -1433,7 +1452,7 @@ fn walk_processing_key_needs_either_the_verify_magic_or_variant_records() {
 /// the magic must match, computed exactly (`uv` XORed into the LOW FOUR BYTES).
 #[test]
 fn walk_processing_key_authenticates_a_classical_match_through_the_verify_magic() {
-    use crate::aacs::crypto::aes_ecb_encrypt;
+    use crate::crypto::aes_ecb_encrypt;
     const UV: u32 = 0x0000_0400;
     const U_MASK_SHIFT: u8 = 12;
 
@@ -1519,10 +1538,13 @@ fn walk_processing_key_authenticates_a_classical_match_through_the_verify_magic(
 
 #[test]
 fn derive_media_key_variant_builds_one_key_schedule_per_call() {
-    use crate::aacs::crypto::KEY_EXPANSIONS;
+    use crate::crypto::KEY_EXPANSIONS;
     let w = plant_walk_variant_mkb();
     let kp = aesg3(&w.dk.key, 1);
     KEY_EXPANSIONS.with(|c| c.set(0));
-    assert_eq!(derive_media_key_variant(&w.records, &kp), Ok(w.km));
+    assert_eq!(
+        derive_media_key_variant(&w.records, &kp, &KEY_CORRECTION_DATA),
+        Ok(w.km)
+    );
     assert_eq!(KEY_EXPANSIONS.with(|c| c.get()), 1);
 }

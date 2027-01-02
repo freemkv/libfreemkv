@@ -3,7 +3,8 @@
 //! §2.2: "One test per repo; any match outside the allow-path fails." Every Rust file under
 //! `src/` and `crates/` (`#[cfg(test)]` included) and `tests/` is scanned, comments skipped,
 //! for the libfreemkv banned list. The allow-path is §2.2's "`src/keys/**`, `src/decrypt.rs`,
-//! `src/sector/decrypting.rs`, `src/aacs/**` (definitions and internal use)".
+//! `src/sector/decrypting.rs`, `src/aacs/**` (definitions and internal use)". The
+//! ciphers themselves are in `crates/aacs`; `UnitCipher::new` is a door like `decrypt_unit`.
 //!
 //! The sanctioned test helper `test_util::decrypt_unit` (§2.2: "Both move to
 //! `libfreemkv::test_util::decrypt_unit`") is not the library door: its definition and its
@@ -23,12 +24,14 @@ const BANNED: &[&str] = &[
     "with_key_map(",
     "set_key_map(",
     "decrypt_unit(",
+    "UnitCipher::new(",
 ];
 
 /// §2.2: "`src/keys/**`, `src/decrypt.rs`, `src/sector/decrypting.rs`, `src/aacs/**`".
 fn allowed(rel: &str) -> bool {
     rel.starts_with("src/keys/")
         || rel.starts_with("src/aacs/")
+        || rel.starts_with("crates/aacs/")
         || rel == "src/decrypt.rs"
         || rel == "src/sector/decrypting.rs"
         || TEST_SIDE_FILES.contains(&rel)
@@ -259,6 +262,7 @@ fn the_structural_guard_skips_comments_and_keeps_its_allow_path() {
     for rel in [
         "src/keys/resolve.rs",
         "src/aacs/content.rs",
+        "crates/aacs/src/content.rs",
         "src/decrypt.rs",
         "src/sector/decrypting.rs",
         "src/decrypt_tests.rs",

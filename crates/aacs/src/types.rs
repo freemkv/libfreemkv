@@ -1,9 +1,5 @@
-//! AACS primitive types shared across the resolve chain.
-//!
-//! These structs describe AACS key material (device keys, host
-//! certificates, unit keys). They carry no parsing logic — the
-//! keydb.cfg format lives in the `freemkv-keysources` crate. libfreemkv
-//! owns only the crypto and these value types that flow through it.
+//! AACS key types shared across the modules. They carry no parsing logic, and their `Debug` hides
+//! the key bytes.
 
 /// A device key for MKB subset-difference tree processing.
 #[derive(Clone)]
@@ -12,19 +8,6 @@ pub struct DeviceKey {
     pub node: u16,
     pub uv: u32,
     pub u_mask_shift: u8,
-}
-
-/// Host certificate + private key for AACS SCSI authentication.
-#[derive(Clone)]
-pub struct HostCert {
-    /// AACS 1.0 host private key, 20 bytes (AACS 2.0 uses `private_key_v2`).
-    pub private_key: [u8; 20],
-    /// AACS 1.0 host certificate, 92 bytes (AACS 2.0 uses `certificate_v2`).
-    pub certificate: Vec<u8>,
-    /// AACS 2.0 host private key (P-256, 32 bytes). None for AACS 1.0 only.
-    pub private_key_v2: Option<[u8; 32]>,
-    /// AACS 2.0 host certificate (type 0x11). None for AACS 1.0 only.
-    pub certificate_v2: Option<Vec<u8>>,
 }
 
 /// Volume ID (16 bytes) — read from the disc via the SCSI handshake / OEM path.
@@ -57,7 +40,7 @@ pub struct ProcessingKey(pub [u8; 16]);
 pub struct UnitKey {
     pub idx: u32,
     pub key: [u8; 16],
-    /// AACS 2.1 (FMTS) forensic **index** tag (see [`crate::aacs::segment`]).
+    /// AACS 2.1 (FMTS) forensic **index** tag (see [`crate::segment`]).
     ///
     /// `0` = ordinary (non-forensic) content — the value for every 1.0 / 2.0
     /// key and for the bulk of a 2.1 title. `1..=32` = a forensic index key that
@@ -100,20 +83,6 @@ impl std::fmt::Debug for DeviceKey {
             .field("node", &self.node)
             .field("uv", &self.uv)
             .field("u_mask_shift", &self.u_mask_shift)
-            .finish()
-    }
-}
-
-impl std::fmt::Debug for HostCert {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HostCert")
-            .field("private_key", &"<redacted>")
-            .field("certificate_len", &self.certificate.len())
-            .field("private_key_v2", &self.private_key_v2.map(|_| "<redacted>"))
-            .field(
-                "certificate_v2_len",
-                &self.certificate_v2.as_ref().map(|c| c.len()),
-            )
             .finish()
     }
 }

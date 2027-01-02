@@ -333,6 +333,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "freemkv-aacs"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "sha1",
+ "tracing",
+]
+
+[[package]]
 name = "freemkv-css"
 version = "0.1.0"
 dependencies = [
@@ -474,6 +483,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "flate2",
+ "freemkv-aacs",
  "freemkv-css",
  "freemkv-unlock",
  "libc",
@@ -484,7 +494,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha1",
  "sha2",
  "socket2",
  "tempfile",

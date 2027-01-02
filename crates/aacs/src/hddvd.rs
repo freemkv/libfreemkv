@@ -8,25 +8,28 @@
 //! `PES_scrambling_control` is `01` (§4.3.2); an HL_PCK is always encrypted while KEY_VF is
 //! `01` or `10` (§4.3.2). NV_PCK and ADV_PCK are never encrypted (§4.3.1).
 
-use super::crypto::{
+use crate::SECTOR_BYTES;
+use crate::crypto::{
     aes_ecb_decrypt_with_cipher, cbc_decrypt_blocks, new_cipher_for, new_decrypt_cipher,
 };
-use crate::consts::SECTOR_BYTES;
-use crate::consts::pes_stream_id::{PRIVATE_STREAM_1, PRIVATE_STREAM_2, SYSTEM_HEADER};
-use crate::css::PACK_START;
 
 /// One HD DVD pack: a 2048-byte sector.
-pub(crate) const PACK_LEN: usize = SECTOR_BYTES;
+pub const PACK_LEN: usize = SECTOR_BYTES;
 /// `[HD]` §4.3.2: "the first 128 bytes are called the Unencrypted Portion".
 pub(crate) const CLEAR_LEN: usize = 128;
 // `[HD]` Table 4-7: Title Key Data (Dtk) is bytes 84..=87 of the pack.
 const DTK_OFF: usize = 84;
+// The start code of a pack, and the stream ids of 13818-1 that matter here.
+pub(crate) const PACK_START: [u8; 4] = [0, 0, 1, 0xBA];
+pub(crate) const SYSTEM_HEADER: u8 = 0xBB;
+pub(crate) const PRIVATE_STREAM_1: u8 = 0xBD;
+pub(crate) const PRIVATE_STREAM_2: u8 = 0xBF;
 // private_stream_2 sub_stream_ids: the GCI packet of an NV_PCK, and an HL_PCK.
-const GCI_SUB_STREAM_ID: u8 = 0x04;
-const HLI_SUB_STREAM_ID: u8 = 0x08;
+pub(crate) const GCI_SUB_STREAM_ID: u8 = 0x04;
+pub(crate) const HLI_SUB_STREAM_ID: u8 = 0x08;
 // The CPI is 16 bytes at offset 12 of the GCI data (after its sub_stream_id). The HD DVD-Video
 // book that fixes it is not public; measured on encrypted discs (pack offset 60 of an NV_PCK).
-const CPI_IN_GCI: usize = 12;
+pub(crate) const CPI_IN_GCI: usize = 12;
 const SCRAMBLE_MASK: u8 = 0x30;
 
 // Whether packets of this stream id have the optional PES header with its flags byte (13818-1).
@@ -36,24 +39,24 @@ fn has_pes_header(sid: u8) -> bool {
 
 /// The 16-byte Content Protection Information of an EVOBU (`[HD]` §4.2, Tables 4-1 and 4-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Cpi(pub(crate) [u8; 16]);
+pub struct Cpi(pub [u8; 16]);
 
 impl Cpi {
     /// `KEY_VF` (Table 4-2): `0b10` the Title Key Pointer is valid, `0b01` the Segment Key
     /// Pointer, `0b00` neither.
-    pub(crate) fn key_vf(&self) -> u8 {
+    pub fn key_vf(&self) -> u8 {
         self.0[0] >> 6
     }
 
     /// `TITLE_KEY_PTR` (Table 4-2): the 1-based Title Key entry of the Title Key File.
-    pub(crate) fn title_key_ptr(&self) -> u32 {
+    pub fn title_key_ptr(&self) -> u32 {
         u32::from(u16::from_be_bytes([self.0[1], self.0[2]]))
     }
 }
 
 /// What a pack is, as far as decryption is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PackKind {
+pub enum PackKind {
     /// An NV_PCK, with the CPI of its GCI packet when one parses.
     Nav(Option<Cpi>),
     /// A PES pack whose `PES_scrambling_control` is not `00`.
@@ -66,7 +69,7 @@ pub(crate) enum PackKind {
 
 /// Whether `pack` is an NV_PCK with a CPI, which only an HD DVD has: scrambled packs beside it
 /// are AACS, not CSS.
-pub(crate) fn has_cpi(pack: &[u8]) -> bool {
+pub fn has_cpi(pack: &[u8]) -> bool {
     matches!(classify(pack), PackKind::Nav(Some(_)))
 }
 
@@ -79,7 +82,7 @@ fn first_packet(pack: &[u8]) -> Option<usize> {
 }
 
 /// Classify one pack. A slice shorter than a pack is judged on the bytes it holds.
-pub(crate) fn classify(pack: &[u8]) -> PackKind {
+pub fn classify(pack: &[u8]) -> PackKind {
     let Some(o) = first_packet(pack) else {
         return PackKind::Clear;
     };
@@ -102,7 +105,7 @@ pub(crate) fn classify(pack: &[u8]) -> PackKind {
 /// Whether the sector is no pack at all: zero-filled, or damaged in its pack header or first
 /// start code. An EVOB is a run of packs (`[HD]` §4.3.2), so whatever was here is lost, and it
 /// may have been an NV_PCK.
-pub(crate) fn is_hole(pack: &[u8]) -> bool {
+pub fn is_hole(pack: &[u8]) -> bool {
     first_packet(pack).is_none_or(|o| pack.get(o..o + 3) != Some(&[0, 0, 1][..]))
 }
 
@@ -123,7 +126,7 @@ fn nav_cpi(pack: &[u8], mut q: usize) -> Option<Cpi> {
 }
 
 /// Whether `pack` must be decrypted under an EVOBU whose CPI is `cpi`.
-pub(crate) fn needs_key(kind: PackKind, cpi: Option<&Cpi>) -> bool {
+pub fn needs_key(kind: PackKind, cpi: Option<&Cpi>) -> bool {
     match kind {
         PackKind::Scrambled => true,
         PackKind::Highlight => cpi.is_some_and(|c| matches!(c.key_vf(), 0b01 | 0b10)),
@@ -131,14 +134,9 @@ pub(crate) fn needs_key(kind: PackKind, cpi: Option<&Cpi>) -> bool {
     }
 }
 
-/// `[HD]` §4.3.2: `Kc = AES-G(Kt, Dtk || CPI_lsb96)`, `Dtk` = pack bytes 84..88.
-#[cfg(test)]
-pub(crate) fn content_key(title_key: &[u8; 16], pack: &[u8], cpi: &Cpi) -> [u8; 16] {
-    content_key_with(&new_cipher_for(title_key), pack, cpi)
-}
-
-// `content_key` under the Title Key's prebuilt schedule: AES-G(k, d) = AES-128D(k, d) ⊕ d.
-fn content_key_with(title_key: &aes::Aes128, pack: &[u8], cpi: &Cpi) -> [u8; 16] {
+// `[HD]` §4.3.2: `Kc = AES-G(Kt, Dtk || CPI_lsb96)`, `Dtk` = pack bytes 84..88, under the Title
+// Key's prebuilt schedule: AES-G(k, d) = AES-128D(k, d) ⊕ d.
+fn content_key(title_key: &aes::Aes128, pack: &[u8], cpi: &Cpi) -> [u8; 16] {
     let mut d = [0u8; 16];
     d[..4].copy_from_slice(&pack[DTK_OFF..DTK_OFF + 4]);
     d[4..].copy_from_slice(&cpi.0[4..]);
@@ -147,20 +145,26 @@ fn content_key_with(title_key: &aes::Aes128, pack: &[u8], cpi: &Cpi) -> [u8; 16]
     kc
 }
 
-/// Decrypt one whole pack in place (`[HD]` §4.3.4 step 3) and mark a PES pack unscrambled.
-/// Bytes 0..128 are never touched but for that flag. A short slice is left alone.
-pub(crate) fn decrypt_pack(pack: &mut [u8], title_key: &[u8; 16], cpi: &Cpi) {
-    decrypt_pack_with(pack, &new_cipher_for(title_key), cpi);
-}
+/// A Title Key made ready for use; make one per key, not one per pack.
+#[derive(Clone)]
+pub struct PackCipher(aes::Aes128);
 
-/// [`decrypt_pack`] under the Title Key's prebuilt schedule: one per key, not per pack.
-pub(crate) fn decrypt_pack_with(pack: &mut [u8], title_key: &aes::Aes128, cpi: &Cpi) {
-    if pack.len() != PACK_LEN {
-        return;
+impl PackCipher {
+    pub fn new(title_key: &[u8; 16]) -> Self {
+        Self(new_cipher_for(title_key))
     }
-    let kc = content_key_with(title_key, pack, cpi);
-    cbc_decrypt_blocks(&new_decrypt_cipher(&kc), &mut pack[CLEAR_LEN..]);
-    clear_scrambling(pack);
+
+    /// Decrypts one whole pack in place (`[HD]` §4.3.4 step 3) and marks a PES pack unscrambled.
+    /// Bytes 0..128 are never touched but for that flag. A short slice is left alone. Ask
+    /// [`needs_key`] before.
+    pub fn decrypt(&self, pack: &mut [u8], cpi: &Cpi) {
+        if pack.len() != PACK_LEN {
+            return;
+        }
+        let kc = content_key(&self.0, pack, cpi);
+        cbc_decrypt_blocks(&new_decrypt_cipher(&kc), &mut pack[CLEAR_LEN..]);
+        clear_scrambling(pack);
+    }
 }
 
 // `[HD]` §4.3.2: "Otherwise, the PES_scrambling_control shall be 00₂": true of the plaintext.
@@ -174,17 +178,17 @@ fn clear_scrambling(pack: &mut [u8]) {
     }
 }
 
-/// The exact inverse of [`decrypt_pack`] for test fixtures: sets the scrambling flag of a PES
+/// Test helper, the exact inverse of [`PackCipher::decrypt`]: sets the scrambling flag of a PES
 /// pack, then CBC-encrypts bytes 128..2048 (`[HD]` §4.3.2, `Ce = AES-128CBCE(Kc, C)`).
-#[cfg(test)]
-pub(crate) fn encrypt_pack(pack: &mut [u8], title_key: &[u8; 16], cpi: &Cpi) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn encrypt_pack(pack: &mut [u8], title_key: &[u8; 16], cpi: &Cpi) {
     if let Some(o) = first_packet(pack)
         && has_pes_header(pack[o + 3])
     {
         pack[o + 6] = (pack[o + 6] & !SCRAMBLE_MASK) | 0x10;
     }
-    let kc = content_key(title_key, pack, cpi);
-    super::crypto::aes_cbc_encrypt(&kc, &mut pack[CLEAR_LEN..]);
+    let kc = content_key(&new_cipher_for(title_key), pack, cpi);
+    crate::crypto::aes_cbc_encrypt(&kc, &mut pack[CLEAR_LEN..]);
 }
 
 /// Structural proof that a pack's bytes past 128 are plaintext, for key proof and verify.
@@ -194,7 +198,7 @@ pub(crate) fn encrypt_pack(pack: &mut [u8], title_key: &[u8; 16], cpi: &Cpi) {
 /// E-AC-3 sync word where a `private_stream_1` first-access-unit pointer lands at or past it.
 /// `Some(true)` when such a test ran and passed, `None` when none applied (most video packs,
 /// whose one PES fills the pack).
-pub(crate) fn payload_check(pack: &[u8]) -> Option<bool> {
+pub fn payload_check(pack: &[u8]) -> Option<bool> {
     if pack.len() != PACK_LEN {
         return None;
     }
@@ -239,4 +243,4 @@ fn ac3_sync_check(pack: &[u8], q: usize, len: usize) -> Option<bool> {
 
 #[cfg(test)]
 #[path = "hddvd_tests.rs"]
-pub(crate) mod tests;
+mod tests;

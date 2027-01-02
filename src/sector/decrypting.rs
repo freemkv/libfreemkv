@@ -814,8 +814,9 @@ impl<S: SectorSource> HdStretch<'_, S> {
         title_key: &[u8; 16],
         cpi: &crate::aacs::hddvd::Cpi,
     ) -> Result<Option<u32>> {
-        use crate::aacs::hddvd::{PackKind, classify, decrypt_pack, is_hole, payload_check};
+        use crate::aacs::hddvd::{PackCipher, PackKind, classify, is_hole, payload_check};
         use crate::consts::SECTOR_BYTES;
+        let cipher = PackCipher::new(title_key);
         let held = (read.len() / SECTOR_BYTES) as u32;
         let mut end = self.extent_end(from);
         let (mut at, mut left, mut failed) = (from, HD_JUDGE_SECTORS, 0);
@@ -861,7 +862,7 @@ impl<S: SectorSource> HdStretch<'_, S> {
                     PackKind::Clear | PackKind::Highlight => continue,
                 }
                 let mut plain = *pack;
-                decrypt_pack(&mut plain, title_key, cpi);
+                cipher.decrypt(&mut plain, cpi);
                 match payload_check(&plain) {
                     Some(true) => return Ok(None),
                     Some(false) => failed += 1,

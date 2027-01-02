@@ -2,9 +2,9 @@
 //!
 //! On AACS 2.1 the Media Key derivation gains a second stage on top of the classical
 //! subset-difference walk: the walk yields a Media Key Precursor (Kmp), combined with disc VKD
-//! and a per-licensee KCD constant to produce the Media Key. Entry point:
-//! [`derive_media_key_variant`] (`Kp -> Km`); `Kp` comes from [`walk_processing_key`]. An MKB
-//! with neither a `0x2d` nor a `0x2f` record falls back to [`super::derive`].
+//! and the key correction data (KCD) of the player's licensee to produce the Media Key. Entry
+//! point: [`derive_media_key_variant`] (`Kp -> Km`); `Kp` comes from [`walk_processing_key`]. An
+//! MKB with neither a `0x2d` nor a `0x2f` record falls back to [`super::derive`].
 //!
 //! ```text
 //! Kmp     = AES-128D(Kp, C) XOR uv
@@ -18,11 +18,6 @@
 use super::crypto::{aes_ecb_decrypt, aes_g, new_cipher_for};
 use super::mkb::*;
 use super::types::DeviceKey;
-
-// ── Constants ─────────────────────────────────────────────────────────────
-
-/// Zero placeholder KCD, NOT real key material — PER-LICENSEE.
-const KEY_CORRECTION_DATA: [u8; 16] = [0u8; 16];
 
 // ── MKB record walking ────────────────────────────────────────────────────
 
@@ -159,8 +154,7 @@ pub fn walk_processing_key(
 // ── Error reporting ───────────────────────────────────────────────────────
 
 /// Outcome of [`derive_media_key_variant`] when the chain cannot
-/// produce a Media Key. Every variant is a classification only — no
-/// strings, no Display impl beyond the error code.
+/// produce a Media Key. Every variant is a classification only.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum MediaKeyVariantError {
     /// MKB carries no Variant records. Caller should fall back to the
@@ -172,10 +166,10 @@ pub enum MediaKeyVariantError {
     /// No uv slot of this MKB verified under the Processing Key.
     ProcessingKeyUnavailable,
     /// `Kmp[15]` carries bit `0x02`: the soft-correction path applies
-    /// for this Precursor. Out of scope for the hardcoded-KCD chain.
+    /// for this Precursor. Out of scope for the fixed-KCD chain.
     SoftCorrectionRequired,
     /// `Kmp[15]` carries bit `0x04`: the online-challenge path applies
-    /// for this Precursor. Out of scope for the hardcoded-KCD chain.
+    /// for this Precursor. Out of scope for the fixed-KCD chain.
     OnlineChallengeRequired,
     /// `VARIANTS[uv]` could not be read from the `0x2d` record for the
     /// matched slot.
@@ -188,26 +182,18 @@ pub enum MediaKeyVariantError {
     MediaKeyVerifyFailed,
 }
 
-impl MediaKeyVariantError {
-    /// The stable numeric error code (the `E71xx` family).
-    pub fn code(&self) -> u16 {
-        use crate::error::*;
-        match self {
-            MediaKeyVariantError::NotVariantMkb => E_MKB_VARIANT_NOT_VARIANT,
-            MediaKeyVariantError::MkbIncomplete => E_MKB_VARIANT_INCOMPLETE,
-            MediaKeyVariantError::ProcessingKeyUnavailable => E_MKB_VARIANT_PK_UNAVAILABLE,
-            MediaKeyVariantError::SoftCorrectionRequired => E_MKB_VARIANT_SOFT_CORRECTION,
-            MediaKeyVariantError::OnlineChallengeRequired => E_MKB_VARIANT_ONLINE_CHALLENGE,
-            MediaKeyVariantError::VariantsTableUnavailable => E_MKB_VARIANT_TABLE_UNAVAILABLE,
-            MediaKeyVariantError::VkdIndexOutOfRange => E_MKB_VARIANT_VKD_RANGE,
-            MediaKeyVariantError::MediaKeyVerifyFailed => E_MKB_VARIANT_VERIFY_FAILED,
-        }
-    }
-}
-
 impl std::fmt::Display for MediaKeyVariantError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "E{}", self.code())
+        f.write_str(match self {
+            Self::NotVariantMkb => "the MKB has no variant records",
+            Self::MkbIncomplete => "the MKB lacks a record the variant chain needs",
+            Self::ProcessingKeyUnavailable => "the processing key fits no slot of the MKB",
+            Self::SoftCorrectionRequired => "the MKB asks for a soft key correction",
+            Self::OnlineChallengeRequired => "the MKB asks for an online challenge",
+            Self::VariantsTableUnavailable => "the variants table is too short for the slot",
+            Self::VkdIndexOutOfRange => "the variant key data table is too short",
+            Self::MediaKeyVerifyFailed => "the media key does not verify",
+        })
     }
 }
 
@@ -259,6 +245,8 @@ struct VariantMkb<'a> {
     /// content-variation number, record type `0x0D`). This module's `0x2d`/`0x2f` chain is a
     /// distinct, reverse-engineered AACS 2.1 scheme — same `AES-G(Kp, Nonce)` shape, 16-bit.
     kvn: u16,
+    /// The key correction data.
+    correction: &'a [u8; 16],
 }
 
 /// Derive+verify the Media Key for ONE known `(Kp, uv, slot)`. VID-free —
@@ -283,19 +271,17 @@ fn variant_km_for_slot(
     c_block.copy_from_slice(c_slice);
 
     let variants_uv = variants_for_uv(m.variants, slot_index);
-    km_from_slot_inputs(kp, &c_block, uv, variants_uv, m.kvn, m.vkd_table, &m.mk_dv)
+    km_from_slot_inputs(m, kp, &c_block, uv, variants_uv)
 }
 
 /// Shared Kp -> Km chain (Kmp, correction bits, Kpnew, VKD, Km, Verify-Media-Key gate) for one
 /// slot's explicit inputs. `variants_uv` is `VARIANTS[uv]`; `None` means the table is short.
 fn km_from_slot_inputs(
+    m: &VariantMkb<'_>,
     kp: &aes::Aes128,
     c_block: &[u8; 16],
     uv: u32,
     variants_uv: Option<u16>,
-    kvn: u16,
-    vkd_table: &[u8],
-    mk_dv: &[u8; 16],
 ) -> Result<[u8; 16], MediaKeyVariantError> {
     // Kmp = AES-128D(Kp, C) XOR uv (uv into the low 4 bytes).
     let kmp = decrypt_xor_uv(kp, c_block, uv);
@@ -312,17 +298,17 @@ fn km_from_slot_inputs(
     // Kpnew = Kmp XOR KCD.
     let mut kpnew = [0u8; 16];
     for i in 0..16 {
-        kpnew[i] = kmp[i] ^ KEY_CORRECTION_DATA[i];
+        kpnew[i] = kmp[i] ^ m.correction[i];
     }
 
     // VKD_idx = Kvn XOR VARIANTS[uv]; Kvn is loop-invariant for a Kp, hoisted by the caller.
     let variants_uv = variants_uv.ok_or(MediaKeyVariantError::VariantsTableUnavailable)?;
-    let off = ((kvn ^ variants_uv) as usize) * 16;
-    if off + 16 > vkd_table.len() {
+    let off = ((m.kvn ^ variants_uv) as usize) * 16;
+    if off + 16 > m.vkd_table.len() {
         return Err(MediaKeyVariantError::VkdIndexOutOfRange);
     }
     let mut vkd = [0u8; 16];
-    vkd.copy_from_slice(&vkd_table[off..off + 16]);
+    vkd.copy_from_slice(&m.vkd_table[off..off + 16]);
 
     // Km = AES-128D(Kpnew, VKD) XOR uv.
     let mut km = aes_ecb_decrypt(&kpnew, &vkd);
@@ -331,7 +317,7 @@ fn km_from_slot_inputs(
     }
 
     // Authoritative gate: Km must reproduce the MKB's Verify-Media-Key magic.
-    if aes_ecb_decrypt(&km, mk_dv)[..8] != VERIFY_MAGIC {
+    if aes_ecb_decrypt(&km, &m.mk_dv)[..8] != VERIFY_MAGIC {
         return Err(MediaKeyVariantError::MediaKeyVerifyFailed);
     }
     Ok(km)
@@ -339,14 +325,15 @@ fn km_from_slot_inputs(
 
 /// Derive the AACS 2.1 variant **Media Key** from a Processing Key, VID-free: tries `pk`
 /// against every slot and returns the Km that passes the Verify-Media-Key record.
-/// The per-licensee KEY_CORRECTION_DATA is not modelled (all zero): on an MKB that needs
-/// another, even a correct `pk` fails as below. Errors: `NotVariantMkb`, `MkbIncomplete`,
+/// `correction` is the key correction data of the licensee `pk` belongs to, all zeros for
+/// none: with a wrong one even a correct `pk` fails. Errors: `NotVariantMkb`, `MkbIncomplete`,
 /// `VariantsTableUnavailable` (a slot's tables are short) and, when no slot verified,
 /// `ProcessingKeyUnavailable`, `SoftCorrectionRequired` or `OnlineChallengeRequired`. The
 /// last two read bits of an unverified Kmp, so a key that covers no slot gets them too.
 pub fn derive_media_key_variant(
     mkb_records: &[MkbRecord],
     pk: &[u8; 16],
+    correction: &[u8; 16],
 ) -> Result<[u8; 16], MediaKeyVariantError> {
     if !is_variant_mkb(mkb_records) {
         return Err(MediaKeyVariantError::NotVariantMkb);
@@ -375,20 +362,21 @@ pub fn derive_media_key_variant(
         cvalues,
         mk_dv,
         kvn,
+        correction,
     };
 
     // Try `pk` against each slot; return the first verified Km. If none verify,
     // surface a correction-mode error, then a key-independent STRUCTURAL fault (the
     // MKB's tables are short for a slot), over the generic miss.
     let cipher = new_cipher_for(pk);
-    let mut correction: Option<MediaKeyVariantError> = None;
+    let mut unmet: Option<MediaKeyVariantError> = None;
     let mut structural: Option<MediaKeyVariantError> = None;
     for (uv, slot_index) in slots {
         match variant_km_for_slot(&m, &cipher, uv, slot_index) {
             Ok(km) => return Ok(km),
             Err(e @ MediaKeyVariantError::SoftCorrectionRequired)
             | Err(e @ MediaKeyVariantError::OnlineChallengeRequired) => {
-                correction.get_or_insert(e);
+                unmet.get_or_insert(e);
             }
             Err(e @ MediaKeyVariantError::MkbIncomplete)
             | Err(e @ MediaKeyVariantError::VariantsTableUnavailable) => {
@@ -398,7 +386,7 @@ pub fn derive_media_key_variant(
             Err(_) => {}
         }
     }
-    Err(correction
+    Err(unmet
         .or(structural)
         .unwrap_or(MediaKeyVariantError::ProcessingKeyUnavailable))
 }
@@ -418,6 +406,7 @@ pub fn media_key_variant_from_kp(
     variants_uv: u16,
     mkb_records: &[MkbRecord],
     vid: &[u8; 16],
+    correction: &[u8; 16],
 ) -> Result<([u8; 16], [u8; 16]), MediaKeyVariantError> {
     let nonce = variant_nonce(mkb_records).ok_or(MediaKeyVariantError::MkbIncomplete)?;
     let vkd_table = variant_key_data(mkb_records).ok_or(MediaKeyVariantError::MkbIncomplete)?;
@@ -425,15 +414,15 @@ pub fn media_key_variant_from_kp(
 
     let kvn_block = aes_g(kp, &nonce);
     let kvn = u16::from_be_bytes([kvn_block[14], kvn_block[15]]);
-    let km = km_from_slot_inputs(
-        &new_cipher_for(kp),
-        c_block,
-        uv,
-        Some(variants_uv),
-        kvn,
+    let m = VariantMkb {
+        variants: &[],
         vkd_table,
-        &mk_dv,
-    )?;
+        cvalues: &[],
+        mk_dv,
+        kvn,
+        correction,
+    };
+    let km = km_from_slot_inputs(&m, &new_cipher_for(kp), c_block, uv, Some(variants_uv))?;
 
     let kvu = super::derive::derive_vuk(&km, vid);
     Ok((km, kvu))

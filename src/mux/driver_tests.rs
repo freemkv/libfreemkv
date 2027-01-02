@@ -3052,7 +3052,7 @@ fn keyless_hddvd_mux(pack: impl Fn(u8) -> Vec<u8>) -> std::io::Result<MuxOutcome
 #[test]
 fn an_encrypted_hd_dvd_title_without_keys_is_refused() {
     use crate::aacs::hddvd::encrypt_pack;
-    use crate::aacs::hddvd::tests::{audio_pack, cpi};
+    use crate::aacs::test_util::{audio_pack, cpi};
     // A live mux spawns the prefetch producer, a Drive holder.
     let _serial = crate::sector::prefetched::holder_test_lock();
     let refused = keyless_hddvd_mux(|seed| {

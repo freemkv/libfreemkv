@@ -28,17 +28,6 @@ fn device_key_debug_is_redacted() {
 }
 
 #[test]
-fn host_cert_debug_is_redacted() {
-    let h = HostCert {
-        private_key: [S; 20],
-        certificate: vec![0u8; 92],
-        private_key_v2: Some([S; 32]),
-        certificate_v2: None,
-    };
-    assert_redacted("HostCert", &format!("{h:?}"));
-}
-
-#[test]
 fn newtype_keys_debug_is_redacted() {
     assert_redacted("Vid", &format!("{:?}", Vid([S; 16])));
     assert_redacted("MediaKey", &format!("{:?}", MediaKey([S; 16])));

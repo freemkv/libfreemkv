@@ -447,7 +447,7 @@ fn apply_aacs_map(
     // Each key's encrypt schedule, built the first time a unit of this read needs it (KS-4).
     let schedules = vec![OnceCell::new(); unit_keys.len()];
     let cipher = |idx: usize| {
-        schedules[idx].get_or_init(|| aacs::crypto::unit_key_cipher(&unit_keys[idx].1))
+        schedules[idx].get_or_init(|| aacs::content::UnitCipher::new(&unit_keys[idx].1))
     };
 
     for (idx_in_buf, chunk) in buf.chunks_mut(unit_len).enumerate() {
@@ -518,7 +518,7 @@ fn apply_aacs_map(
             // verifies; KS-3 [BD] §3.10.1 "A new CBC cipher chain is started for each Aligned Unit".
             let mut ciphertext = [0u8; aacs::content::ALIGNED_UNIT_LEN];
             ciphertext.copy_from_slice(chunk);
-            aacs::content::decrypt_unit_with(chunk, key);
+            key.decrypt(chunk);
             if aacs::content::is_clean(chunk, format) {
                 aacs::content::clear_copy_permission_indicator(chunk, format);
             } else {
@@ -530,13 +530,13 @@ fn apply_aacs_map(
         if matches!(phase, Phase::Even | Phase::Odd) {
             let mut ciphertext = [0u8; aacs::content::ALIGNED_UNIT_LEN];
             ciphertext.copy_from_slice(chunk);
-            aacs::content::decrypt_unit_with(chunk, key);
+            key.decrypt(chunk);
             let clean = aacs::content::is_clean(chunk, format);
             tally[key_idx][clean as usize] += 1;
             if !clean {
                 let opens = |j: usize| {
                     let mut c = ciphertext;
-                    aacs::content::decrypt_unit_with(&mut c, cipher(j));
+                    cipher(j).decrypt(&mut c);
                     aacs::content::is_clean(&c, format)
                 };
                 if (0..unit_keys.len()).any(|j| j != key_idx && opens(j)) {
@@ -546,7 +546,7 @@ fn apply_aacs_map(
                 continue;
             }
         } else {
-            aacs::content::decrypt_unit_with(chunk, key);
+            key.decrypt(chunk);
         }
         // KS-5 [BD] §3.10.2: CPI "shall be set to 00₂ if the data is not encrypted": a unit
         // we decrypted (damaged or not) is no longer ciphertext (KU design §5.4, K-13).
@@ -678,8 +678,8 @@ pub(crate) fn decrypt_hddvd_packs_judged(
     lead: Option<HdLead>,
     judge: HdJudge<'_>,
 ) -> Result<HdPacks, crate::error::Error> {
-    use aacs::hddvd::{
-        PACK_LEN, PackKind, classify, decrypt_pack_with, is_hole, needs_key, payload_check,
+    use crate::aacs::hddvd::{
+        PACK_LEN, PackCipher, PackKind, classify, is_hole, needs_key, payload_check,
     };
     let DecryptKeys::Aacs { unit_keys, .. } = keys else {
         return Ok(HdPacks {
@@ -781,8 +781,8 @@ pub(crate) fn decrypt_hddvd_packs_judged(
         let Some((slot, cpi, in_doubt)) = *job else {
             continue;
         };
-        let kt = schedules[slot].get_or_init(|| aacs::crypto::new_cipher_for(&unit_keys[slot].1));
-        decrypt_pack_with(pack, kt, &cpi);
+        let kt = schedules[slot].get_or_init(|| PackCipher::new(&unit_keys[slot].1));
+        kt.decrypt(pack, &cpi);
         if in_doubt && payload_check(pack) == Some(false) {
             pack.fill(0);
             unopened += 1;

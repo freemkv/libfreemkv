@@ -1,6 +1,7 @@
 use super::*;
 use crate::aacs::content::{aacs_unit_encrypted, is_clean};
 use crate::aacs::inf::parse_unit_key_ro;
+use crate::aacs::mkb::AacsVersion;
 use crate::disc::ContentFormat;
 
 const K1: [u8; 16] = [0x11; 16];

@@ -1,6 +1,19 @@
-use super::super::crypto::aes_ecb_decrypt;
 use super::*;
-use aes::cipher::BlockCipherEncrypt; // test fixtures build ciphertext directly
+use crate::crypto::{AACS_IV, aes_cbc_decrypt, aes_ecb_decrypt};
+use aes::Aes128;
+use aes::cipher::{Array, BlockCipherEncrypt, KeyInit}; // test fixtures build ciphertext directly
+
+fn decrypt_unit(unit: &mut [u8], unit_key: &[u8; 16]) {
+    UnitCipher::new(unit_key).decrypt(unit);
+}
+
+// Every sector of `unit`, as a reader with the host key does it.
+fn decrypt_bus(unit: &mut [u8], read_data_key: &[u8; 16]) {
+    let cipher = BusCipher::new(read_data_key);
+    for sector in unit.chunks_mut(SECTOR_BYTES) {
+        cipher.decrypt_sector(sector);
+    }
+}
 
 // [`encrypt_unit`] must be the exact inverse of [`decrypt_unit`]: dropping
 // the trailing `⊕ header` from either's Block Key derivation, or swapping
@@ -107,67 +120,6 @@ fn test_aes_ecb_roundtrip() {
 }
 
 #[test]
-fn is_unit_aligned_relative_to_base() {
-    // Aligned at the base and every 3 sectors above it; misaligned between.
-    assert!(is_unit_aligned(100, 100), "base itself is aligned");
-    assert!(is_unit_aligned(103, 100), "one unit past base is aligned");
-    assert!(is_unit_aligned(106, 100));
-    assert!(!is_unit_aligned(101, 100));
-    assert!(!is_unit_aligned(102, 100));
-    // Non-3-aligned base: alignment is RELATIVE to the base, not absolute.
-    assert!(is_unit_aligned(101, 101), "non-3-aligned base is aligned");
-    assert!(is_unit_aligned(104, 101));
-    assert!(!is_unit_aligned(102, 101));
-}
-
-#[test]
-fn is_unit_aligned_lba_below_base_is_well_defined() {
-    // Latent-trap contract (rc.5.2 audit #5): if `lba < unit_base` the result must
-    // be well-defined, NOT `wrapping_sub` underflow (2^32 ≡ 1 mod 3 falsely
-    // reports alignment). `saturating_sub` clamps to 0, a unit boundary.
-    assert!(
-        is_unit_aligned(99, 100),
-        "lba just below base must not wrap"
-    );
-    assert!(is_unit_aligned(98, 100));
-    assert!(is_unit_aligned(0, 100));
-    // The specific wrapping_sub trap value: unit_base - 1. With wrapping_sub
-    // this is 0xFFFF_FFFF % 3 == 0 → falsely "aligned" by underflow; with
-    // saturating_sub it is genuinely 0 → aligned, for the right reason.
-    assert!(is_unit_aligned(u32::MAX, u32::MAX)); // base == lba, trivially aligned
-    assert!(
-        is_unit_aligned(0, u32::MAX),
-        "max base, lba 0 must saturate to 0"
-    );
-}
-
-#[test]
-fn clear_unit_is_not_flagged_encrypted() {
-    // `decrypt_unit` is PURE (applies the key unconditionally); "leave a clear
-    // unit untouched" lives at the caller's gate. A clear TS unit (CPI bits
-    // clear, syncs intact) must report NOT-encrypted so the caller skips decrypt_unit.
-    let ts = crate::disc::ContentFormat::BdTs;
-    let mut unit = vec![0u8; ALIGNED_UNIT_LEN];
-    let mut off = 4;
-    while off < ALIGNED_UNIT_LEN {
-        unit[off] = TS_SYNC;
-        off += BD_SOURCE_PACKET_BYTES;
-    }
-    assert!(crate::aacs::content::is_clean(
-        &unit,
-        crate::disc::ContentFormat::BdTs
-    ));
-    assert!(
-        !aacs_unit_encrypted(&unit, ts),
-        "byte-0 CPI clear ⇒ not flagged encrypted"
-    );
-    assert!(
-        !aacs_unit_needs_decrypt(&unit, ts),
-        "a clear unit needs no decrypt ⇒ caller skips decrypt_unit"
-    );
-}
-
-#[test]
 fn is_clean_min4_proof_floor() {
     // ONE rule: clean iff `synced >= min(E, 4)` over ENCRYPTED (non-padding)
     // packets — E>4 needs any 4, E<=4 needs all present. Build NON-ZERO payloads
@@ -189,11 +141,11 @@ fn is_clean_min4_proof_floor() {
     };
     // E = 31 content packets (all non-zero) → threshold min(31,4) = 4.
     assert!(
-        !crate::aacs::content::is_clean(&unit_with(3), crate::disc::ContentFormat::BdTs),
+        !is_clean(&unit_with(3)),
         "3 synced of a well-populated unit is below the proof floor → not clean"
     );
     assert!(
-        crate::aacs::content::is_clean(&unit_with(4), crate::disc::ContentFormat::BdTs),
+        is_clean(&unit_with(4)),
         "4 synced proves the key opened it, even with many bad-encoded packets"
     );
     // The old >50% majority would have called `unit_with(4)` scrambled (4/31
@@ -211,10 +163,7 @@ fn scramble_detection_extremes() {
         clear[off] = TS_SYNC;
         off += BD_SOURCE_PACKET_BYTES;
     }
-    assert!(
-        crate::aacs::content::is_clean(&clear, crate::disc::ContentFormat::BdTs),
-        "fully-clear unit → clean"
-    );
+    assert!(is_clean(&clear), "fully-clear unit → clean");
 
     // Real scrambled ciphertext: non-zero everywhere, no 0x47 at any sync slot.
     let mut scrambled: Vec<u8> = (0..ALIGNED_UNIT_LEN)
@@ -228,7 +177,7 @@ fn scramble_detection_extremes() {
         off += BD_SOURCE_PACKET_BYTES;
     }
     assert!(
-        !crate::aacs::content::is_clean(&scrambled, crate::disc::ContentFormat::BdTs),
+        !is_clean(&scrambled),
         "non-zero body with no syncs → scrambled"
     );
 }
@@ -248,7 +197,7 @@ fn test_aes_cbc_roundtrip() {
     aes_cbc_encrypt(&key, &mut data);
     assert_ne!(data, original); // should be different after encrypt
 
-    super::aes_cbc_decrypt(&key, &mut data);
+    aes_cbc_decrypt(&key, &mut data);
     assert_eq!(data, original); // should match after roundtrip
 }
 
@@ -297,15 +246,9 @@ fn test_decrypt_unit_synthetic() {
 
     // Now plain contains encrypted data. Decrypt it.
     let mut unit = plain;
-    assert!(!crate::aacs::content::is_clean(
-        &unit,
-        crate::disc::ContentFormat::BdTs
-    ));
+    assert!(!is_clean(&unit));
     decrypt_unit(&mut unit, &unit_key);
-    assert!(crate::aacs::content::is_clean(
-        &unit,
-        crate::disc::ContentFormat::BdTs
-    )); // decrypted: TS syncs restored
+    assert!(is_clean(&unit)); // decrypted: TS syncs restored
 
     // Verify TS sync bytes
     let mut count = 0;
@@ -433,7 +376,7 @@ fn unit_with_defects(key: &[u8; 16], defect_pkts: &[usize]) -> Vec<u8> {
     unit
 }
 
-// A post-decrypt-looking unit for [`is_clean_ts`]: `e` encrypted content
+// A post-decrypt-looking unit for [`is_clean`]: `e` encrypted content
 // packets (non-zero payload) starting at packet 1 (0 is skipped, its sync
 // lives in the clear seed), `synced` of them carrying `0x47`; CPI set iff `cpi`.
 fn decrypted_shape(e: usize, synced: usize, cpi: bool) -> Vec<u8> {
@@ -509,11 +452,11 @@ fn key_proof_floor_is_four_synced_on_a_full_unit() {
     // ABSOLUTE proof floor: >=4 synced ENCRYPTED packets opens a full unit;
     // <4 does not — regardless of how many others are bad-encoded.
     assert!(
-        is_clean_ts(&decrypted_shape(31, 4, false)),
+        is_clean(&decrypted_shape(31, 4, false)),
         "4 synced -> opened"
     );
     assert!(
-        !is_clean_ts(&decrypted_shape(31, 3, false)),
+        !is_clean(&decrypted_shape(31, 3, false)),
         "3 synced -> below the proof floor -> not opened"
     );
 }
@@ -521,94 +464,7 @@ fn key_proof_floor_is_four_synced_on_a_full_unit() {
 #[test]
 fn all_padding_unit_is_trivially_opened() {
     // CPI set but every packet is source-zero padding: nothing to decrypt.
-    assert!(is_clean_ts(&decrypted_shape(0, 0, true)));
-}
-
-#[test]
-fn is_clean_dispatches_by_container_format() {
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, video_pack};
-    use crate::aacs::hddvd::{decrypt_pack, encrypt_pack};
-    use crate::disc::ContentFormat;
-    let kt = [0x24u8; 16];
-    let c = cpi(1, 9);
-    let ps: Vec<u8> = [audio_pack(1), video_pack(2), audio_pack(3)].concat();
-    assert!(
-        is_clean(&ps, ContentFormat::MpegPs),
-        "clean PS opens for MpegPs"
-    );
-    assert!(
-        !is_clean(&ps, ContentFormat::BdTs),
-        "PS content has no 0x47 TS syncs -> not clean as TS"
-    );
-
-    // A wrong key clears the flags but garbles bytes 128.. of every pack: rejected,
-    // though every pack still starts `00 00 01 BA` (it is in the clear head).
-    let mut wrong = ps.clone();
-    for p in wrong.chunks_mut(SECTOR_BYTES) {
-        encrypt_pack(p, &kt, &c);
-        decrypt_pack(p, &[0x25; 16], &c);
-        assert_eq!(p[..4], [0x00, 0x00, 0x01, 0xBA]);
-    }
-    assert!(
-        !is_clean(&wrong, ContentFormat::MpegPs),
-        "garbled encrypted packs -> wrong key rejected"
-    );
-
-    // A clean BD Transport-Stream unit opens for BdTs, not MpegPs.
-    let ts = decrypted_shape(31, 31, false);
-    assert!(
-        is_clean(&ts, ContentFormat::BdTs),
-        "clean TS opens for BdTs"
-    );
-    assert!(
-        !is_clean(&ts, ContentFormat::MpegPs),
-        "TS content has no `00 00 01 BA` packs -> not clean as PS"
-    );
-}
-
-#[test]
-fn ps_container_encrypt_detection_is_per_pack_and_idempotent() {
-    use crate::aacs::hddvd::tests::{audio_pack, cpi, nav_pack, video_pack};
-    use crate::aacs::hddvd::{decrypt_pack, encrypt_pack};
-    use crate::disc::ContentFormat;
-    let ps = ContentFormat::MpegPs;
-    let kt = [0x24u8; 16];
-    let c = cpi(1, 9);
-
-    // An NV_PCK leads the unit: its byte 20 is the system header's rate_bound, so the
-    // first pack alone says "clear" while the two packs after it are encrypted.
-    let clear: Vec<u8> = [nav_pack(&c), audio_pack(1), video_pack(2)].concat();
-    assert!(
-        !aacs_unit_encrypted(&clear, ps),
-        "no pack flagged => not encrypted"
-    );
-    let mut enc = clear.clone();
-    for p in enc.chunks_mut(SECTOR_BYTES).skip(1) {
-        encrypt_pack(p, &kt, &c);
-    }
-    assert_eq!(enc[..SECTOR_BYTES], clear[..SECTOR_BYTES]);
-    assert!(
-        aacs_unit_encrypted(&enc, ps),
-        "a flagged later pack => encrypted"
-    );
-    assert!(aacs_unit_needs_decrypt(&enc, ps));
-    // Only the last pack encrypted, cut short: the fragment still reads encrypted.
-    let mut tail = clear.clone();
-    encrypt_pack(&mut tail[2 * SECTOR_BYTES..], &kt, &c);
-    assert!(aacs_unit_seed_encrypted(&tail[..2 * SECTOR_BYTES + 21], ps));
-    assert!(!aacs_unit_seed_encrypted(
-        &tail[..2 * SECTOR_BYTES + 20],
-        ps
-    ));
-
-    // Decrypted: the flags are cleared and the payload checks out (idempotent).
-    let mut dec = enc.clone();
-    for p in dec.chunks_mut(SECTOR_BYTES).skip(1) {
-        decrypt_pack(p, &kt, &c);
-    }
-    assert_eq!(dec, clear);
-    assert!(!aacs_unit_encrypted(&dec, ps));
-    assert!(!aacs_unit_needs_decrypt(&dec, ps));
+    assert!(is_clean(&decrypted_shape(0, 0, true)));
 }
 
 #[test]
@@ -617,37 +473,34 @@ fn sparse_tail_needs_all_present_packets_min_e_4() {
     // sparse unit needs ALL its (few) encrypted packets. Wrong key gives 0 (no
     // hole), and a valid 1-packet tail is never false-rejected.
     assert!(
-        is_clean_ts(&decrypted_shape(1, 1, false)),
+        is_clean(&decrypted_shape(1, 1, false)),
         "E=1: the one packet syncs -> open"
     );
     assert!(
-        !is_clean_ts(&decrypted_shape(1, 0, false)),
+        !is_clean(&decrypted_shape(1, 0, false)),
         "E=1: 0 synced (wrong key) -> not"
     );
     assert!(
-        is_clean_ts(&decrypted_shape(3, 3, false)),
+        is_clean(&decrypted_shape(3, 3, false)),
         "E=3: all 3 sync -> open"
     );
     assert!(
-        !is_clean_ts(&decrypted_shape(3, 2, false)),
+        !is_clean(&decrypted_shape(3, 2, false)),
         "E=3: min(3,4)=3 -> 2 synced is not enough"
     );
     // The threshold boundary: E=4 needs all 4 (min(4,4)=4); E=5 needs only 4
     // of 5 (min(5,4)=4) — the transition from "need all E" to "need exactly 4".
+    assert!(is_clean(&decrypted_shape(4, 4, false)), "E=4: 4/4 -> open");
     assert!(
-        is_clean_ts(&decrypted_shape(4, 4, false)),
-        "E=4: 4/4 -> open"
-    );
-    assert!(
-        !is_clean_ts(&decrypted_shape(4, 3, false)),
+        !is_clean(&decrypted_shape(4, 3, false)),
         "E=4: 3/4 -> below min(4,4)=4"
     );
     assert!(
-        is_clean_ts(&decrypted_shape(5, 4, false)),
+        is_clean(&decrypted_shape(5, 4, false)),
         "E=5: 4/5 -> open (min(5,4)=4, the floor caps at 4)"
     );
     assert!(
-        !is_clean_ts(&decrypted_shape(5, 3, false)),
+        !is_clean(&decrypted_shape(5, 3, false)),
         "E=5: 3/5 -> below the 4 floor"
     );
 }
@@ -695,12 +548,12 @@ fn wrong_key_full_unit_does_not_recover_plaintext() {
 
 #[test]
 fn cpi_clear_unit_reports_not_encrypted() {
-    // CPI-clear (plaintext) unit: the caller's gate `aacs_unit_encrypted`
+    // CPI-clear (plaintext) unit: the caller's gate `is_encrypted`
     // reports NOT-encrypted, so it is never handed to the now-pure
     // `decrypt_unit` (which would otherwise corrupt it by applying a key).
     let unit = clear_unit(); // byte 0 high bits clear
     assert!(
-        !aacs_unit_encrypted(&unit, crate::disc::ContentFormat::BdTs),
+        !is_encrypted(&unit),
         "CPI-clear ⇒ caller does not decrypt it"
     );
 }
@@ -729,23 +582,7 @@ fn aes_ecb_matches_fips197_known_answer() {
     assert_eq!(aes_ecb_decrypt(&key, &expected), pt);
 }
 
-// ── decrypt_bus: one key schedule per unit, not one per sector ─────────
-
-// Regression pin on production decrypt_bus_sectors: one key schedule per unit, not per sector.
-#[test]
-fn decrypt_bus_expands_the_read_data_key_once_per_unit() {
-    use crate::aacs::crypto::KEY_EXPANSIONS;
-    let mut unit = clear_unit();
-    let rdk = [0x4Eu8; 16];
-    KEY_EXPANSIONS.with(|c| c.set(0));
-    decrypt_bus_sectors(&mut unit, &rdk);
-    let n = KEY_EXPANSIONS.with(|c| c.get());
-    assert_eq!(
-        n, 1,
-        "one aligned unit under one read_data_key must expand the schedule \
-             exactly once, not once per 2048-byte sector"
-    );
-}
+// ── Bus decryption ──────────────────────────────────────────────────────
 
 // The single-expansion refactor must stay byte-identical: bus encryption
 // (`[C]` §4.2) covers bytes 16..2048 of each sector, so a round trip
@@ -757,7 +594,7 @@ fn decrypt_bus_roundtrips_every_sector_region() {
     let mut unit = original.clone();
     // Forward direction, region by region — the inverse of decrypt_bus.
     for start in (0..ALIGNED_UNIT_LEN).step_by(SECTOR_BYTES) {
-        crate::aacs::crypto::aes_cbc_encrypt(&rdk, &mut unit[start + 16..start + SECTOR_BYTES]);
+        crate::crypto::aes_cbc_encrypt(&rdk, &mut unit[start + 16..start + SECTOR_BYTES]);
     }
     assert_ne!(
         &unit[16..64],
@@ -955,18 +792,12 @@ fn decrypt_unit_roundtrip_restores_all_syncs() {
     let unit_key = [0x37u8; 16];
     let mut unit = clear_unit();
     aacs_encrypt_unit(&mut unit, &unit_key);
-    assert!(
-        !crate::aacs::content::is_clean(&unit, crate::disc::ContentFormat::BdTs),
-        "encrypted unit must look scrambled"
-    );
+    assert!(!is_clean(&unit), "encrypted unit must look scrambled");
 
     decrypt_unit(&mut unit, &unit_key);
     // All 32 stride positions carry sync after decrypt.
     assert_eq!(ts_sync_count(&unit), 32);
-    assert!(crate::aacs::content::is_clean(
-        &unit,
-        crate::disc::ContentFormat::BdTs
-    ));
+    assert!(is_clean(&unit));
 }
 
 #[test]
@@ -1013,34 +844,6 @@ fn decrypt_unit_only_touches_bytes_16_onward() {
         &unit[..16],
         &header_before,
         "header bytes must be preserved"
-    );
-}
-
-// ── CPI gate: the authoritative encrypted-vs-clear decision ────────────
-
-#[test]
-fn cpi_gate_set_flag_decrypts_and_needs_decrypt_is_idempotent() {
-    // A CPI-set encrypted unit decrypts with the right key. CPI lives in the
-    // plaintext header, so `aacs_unit_encrypted` stays true after decryption, but
-    // `aacs_unit_needs_decrypt` flips false (syncs restored) — re-decrypt is idempotent.
-    let ts = crate::disc::ContentFormat::BdTs;
-    let key = [0x5au8; 16];
-    let mut unit = clear_unit();
-    aacs_encrypt_unit(&mut unit, &key); // sets CPI + scrambles body
-    assert!(aacs_unit_encrypted(&unit, ts), "CPI set");
-    assert!(
-        aacs_unit_needs_decrypt(&unit, ts),
-        "flagged + still scrambled"
-    );
-
-    decrypt_unit(&mut unit, &key);
-    assert!(
-        aacs_unit_encrypted(&unit, ts),
-        "CPI bits live in the preserved header ⇒ still set post-decrypt"
-    );
-    assert!(
-        !aacs_unit_needs_decrypt(&unit, ts),
-        "syncs restored ⇒ no further decrypt attempt (idempotent re-decrypt)"
     );
 }
 
@@ -1092,26 +895,6 @@ fn decrypt_bus_roundtrips_per_sector_skipping_first_16_bytes() {
     }
 }
 
-// The CPI clear is BD-TS only: an HD DVD program-stream unit has no TP_extra_header and
-// its byte 0 of each 192-byte stride is payload.
-#[test]
-fn clear_copy_permission_indicator_masks_bdts_and_leaves_mpegps_alone() {
-    let before = vec![0xFFu8; ALIGNED_UNIT_LEN];
-    let mut ps = before.clone();
-    clear_copy_permission_indicator(&mut ps, crate::disc::ContentFormat::MpegPs);
-    assert_eq!(ps, before);
-    let mut ts = before.clone();
-    clear_copy_permission_indicator(&mut ts, crate::disc::ContentFormat::BdTs);
-    for (i, b) in ts.iter().enumerate() {
-        let want = if i % BD_SOURCE_PACKET_BYTES == 0 {
-            0x3F
-        } else {
-            0xFF
-        };
-        assert_eq!(*b, want, "byte {i}");
-    }
-}
-
 // ── is_clean / ts_sync_count edge cases ────────────────────────────────
 
 #[test]
@@ -1119,24 +902,15 @@ fn is_clean_ts_short_buffers_are_judged_on_content() {
     // No length guard: a short buffer is judged over the packets it holds.
     // All-zero (or empty) has no content packets, so it is clean.
     for len in [0, ALIGNED_UNIT_LEN - 1] {
-        assert!(crate::aacs::content::is_clean(
-            &vec![0u8; len],
-            crate::disc::ContentFormat::BdTs
-        ));
+        assert!(is_clean(&vec![0u8; len]));
     }
     // Non-zero payload without a sync byte in a 1-short buffer is NOT clean.
     let mut noisy = vec![0u8; ALIGNED_UNIT_LEN - 1];
     noisy[192 + 4] = 0x00;
     noisy[192 + 5] = 0x55;
-    assert!(!crate::aacs::content::is_clean(
-        &noisy,
-        crate::disc::ContentFormat::BdTs
-    ));
+    assert!(!is_clean(&noisy));
     noisy[192 + 4] = TS_SYNC;
-    assert!(crate::aacs::content::is_clean(
-        &noisy,
-        crate::disc::ContentFormat::BdTs
-    ));
+    assert!(is_clean(&noisy));
 }
 
 #[test]
@@ -1158,12 +932,10 @@ fn ts_sync_count_only_samples_the_192_byte_stride() {
 // (`[BD]` §3.10.2, byte 0 bits 6-7).
 #[test]
 fn aacs_unit_seed_encrypted_reads_only_the_two_cpi_bits() {
-    use crate::disc::ContentFormat::BdTs;
-
     // CPI bits clear → NOT encrypted, whatever the ATS bits say.
     for ats in 0u8..=0x3F {
         assert!(
-            !aacs_unit_seed_encrypted(&[ats], BdTs),
+            !seed_encrypted(&[ats]),
             "byte0={ats:#04x} has both CPI bits clear → not encrypted"
         );
     }
@@ -1171,70 +943,45 @@ fn aacs_unit_seed_encrypted_reads_only_the_two_cpi_bits() {
     // Either CPI bit set → encrypted, whatever the ATS bits say.
     for &cpi in &[0x40u8, 0x80, 0xC0] {
         assert!(
-            aacs_unit_seed_encrypted(&[cpi], BdTs),
+            seed_encrypted(&[cpi]),
             "byte0={cpi:#04x} has a CPI bit set → encrypted"
         );
         assert!(
-            aacs_unit_seed_encrypted(&[cpi | 0x3F], BdTs),
+            seed_encrypted(&[cpi | 0x3F]),
             "ATS bits must not change the answer"
         );
     }
 
     // Too short to hold the flag → false rather than a panic.
-    assert!(!aacs_unit_seed_encrypted(&[], BdTs));
+    assert!(!seed_encrypted(&[]));
 }
 
-/// The MpegPs (HD-DVD `.evo`) side reads `PES_scrambling_control` from the PES header,
-/// and a fragment too short to hold it reads clear rather than panic.
-#[test]
-fn aacs_unit_seed_encrypted_reads_the_ps_scramble_flag_or_says_clear() {
-    use crate::aacs::hddvd::tests::video_pack;
-    use crate::disc::ContentFormat::MpegPs;
-
-    let mut frag = video_pack(1)[..21].to_vec();
-    assert!(!aacs_unit_seed_encrypted(&frag, MpegPs), "flag bits zero");
-    frag[20] |= 0x10;
-    assert!(aacs_unit_seed_encrypted(&frag, MpegPs), "flag bits 01");
-    // Bits outside the mask are not the scrambling control.
-    frag[20] = 0x80 | 0x0F;
-    assert!(!aacs_unit_seed_encrypted(&frag, MpegPs), "outside the mask");
-    frag[20] |= 0x10;
-    // A fragment that stops short of the flag byte is not classifiable.
-    assert!(!aacs_unit_seed_encrypted(&frag[..20], MpegPs));
-}
-
-// `aacs_unit_encrypted` requires a WHOLE 6144-byte unit: on anything shorter
+// `is_encrypted` requires a WHOLE 6144-byte unit: on anything shorter
 // the flag byte isn't guaranteed to be the unit's, so it must answer `false`
-// and defer to `aacs_unit_seed_encrypted` for partial units.
+// and defer to `seed_encrypted` for partial units.
 #[test]
 fn aacs_unit_encrypted_requires_a_whole_aligned_unit() {
-    use crate::disc::ContentFormat::BdTs;
-
     // A short buffer whose byte 0 has the CPI bits set is still NOT a unit.
     let mut short = vec![0u8; ALIGNED_UNIT_LEN - 1];
     short[0] = 0xC0;
     assert!(
-        !aacs_unit_encrypted(&short, BdTs),
+        !is_encrypted(&short),
         "a sub-unit buffer must not be classified"
     );
-    assert!(!aacs_unit_encrypted(&[], BdTs), "empty must not index");
+    assert!(!is_encrypted(&[]), "empty must not index");
 
     // Exactly one aligned unit IS classified.
     let mut unit = vec![0u8; ALIGNED_UNIT_LEN];
     unit[0] = 0xC0;
-    assert!(
-        aacs_unit_encrypted(&unit, BdTs),
-        "a full unit with CPI set is encrypted"
-    );
+    assert!(is_encrypted(&unit), "a full unit with CPI set is encrypted");
     unit[0] = 0x00;
-    assert!(!aacs_unit_encrypted(&unit, BdTs), "CPI clear is not");
+    assert!(!is_encrypted(&unit), "CPI clear is not");
 }
 
-// The decrypt-less BD-TS path `ts_unit_key_opens` returns the same verdict as
-// `decrypt_unit` + `is_clean(BdTs)` for the right key and wrong keys alike.
+// The decrypt-less BD-TS path `ts_key_opens` returns the same verdict as
+// `decrypt_unit` + `is_clean` for the right key and wrong keys alike.
 #[test]
 fn ts_unit_key_opens_matches_decrypt_unit_then_is_clean() {
-    let fmt = crate::disc::ContentFormat::BdTs;
     // A content unit: TS sync at each packet's offset 4 + non-zero payload (so no
     // packet is all-zero ciphertext padding once encrypted).
     let mut clear = vec![0u8; ALIGNED_UNIT_LEN];
@@ -1253,7 +1000,7 @@ fn ts_unit_key_opens_matches_decrypt_unit_then_is_clean() {
     let full = |key: &[u8; 16]| -> bool {
         let mut u = enc.clone();
         decrypt_unit(&mut u, key);
-        is_clean(&u, fmt)
+        is_clean(&u)
     };
 
     assert!(
@@ -1261,7 +1008,7 @@ fn ts_unit_key_opens_matches_decrypt_unit_then_is_clean() {
         "sanity: the right key opens via the full path"
     );
     assert_eq!(
-        ts_unit_key_opens(&enc, &right),
+        ts_key_opens(&enc, &right),
         full(&right),
         "fast path must agree with decrypt+is_clean for the RIGHT key"
     );
@@ -1270,7 +1017,7 @@ fn ts_unit_key_opens_matches_decrypt_unit_then_is_clean() {
         wrong[0] = n.wrapping_add(1);
         wrong[15] = n ^ 0xA5;
         assert_eq!(
-            ts_unit_key_opens(&enc, &wrong),
+            ts_key_opens(&enc, &wrong),
             full(&wrong),
             "fast path disagreed with decrypt+is_clean for wrong key {n}"
         );
@@ -1323,7 +1070,6 @@ fn mixed_encrypted_unit(state: &mut u64, key: &[u8; 16]) -> Vec<u8> {
 // padding, header-only and zero-sync packets and corruption, for right and wrong keys.
 #[test]
 fn ts_unit_key_opens_matches_the_full_path_on_mixed_units() {
-    let fmt = crate::disc::ContentFormat::BdTs;
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     for _ in 0..400 {
         let mut right = [0u8; 16];
@@ -1337,50 +1083,9 @@ fn ts_unit_key_opens_matches_the_full_path_on_mixed_units() {
             let mut full = enc.clone();
             decrypt_unit(&mut full, &key);
             assert_eq!(ts_unit_key_proof(&enc, &key), ts_packet_counts(&full));
-            assert_eq!(ts_unit_key_opens(&enc, &key), is_clean(&full, fmt));
+            assert_eq!(ts_key_opens(&enc, &key), is_clean(&full));
         }
     }
-}
-
-#[cfg(feature = "keyproof")]
-#[test]
-fn unit_key_opens_answers_only_for_a_provable_encrypted_bd_ts_unit() {
-    use crate::disc::ContentFormat::{BdTs, MpegPs};
-    let right = [0x5Au8; 16];
-    let mut enc = clear_unit();
-    for (i, b) in enc.iter_mut().enumerate() {
-        if i % BD_SOURCE_PACKET_BYTES > 4 {
-            *b = (i as u8).wrapping_mul(7) | 1;
-        }
-    }
-    aacs_encrypt_unit(&mut enc, &right);
-    assert!(unit_key_opens(&enc, &right, BdTs));
-    for n in 0..64u8 {
-        assert!(!unit_key_opens(&enc, &[n; 16], BdTs), "wrong key {n}");
-    }
-    assert!(
-        !unit_key_opens(&enc, &right, MpegPs),
-        "only BD-TS is answered"
-    );
-    let mut clear_flag = enc.clone();
-    clear_flag[0] &= 0x3F;
-    assert!(!unit_key_opens(&clear_flag, &right, BdTs), "a clear unit");
-    for len in [0, 383, ALIGNED_UNIT_LEN - 1] {
-        assert!(!unit_key_opens(&enc[..len], &right, BdTs), "{len} bytes");
-    }
-    let mut zero = vec![0u8; ALIGNED_UNIT_LEN];
-    zero[0] = 0xC0;
-    assert!(
-        !unit_key_opens(&zero, &right, BdTs),
-        "no content proves nothing"
-    );
-    // Three content packets, the rest zero-ciphertext padding: too little to prove a key.
-    let mut thin = enc.clone();
-    thin[4 * BD_SOURCE_PACKET_BYTES..].fill(0);
-    assert!(
-        !unit_key_opens(&thin, &right, BdTs),
-        "below the proof floor"
-    );
 }
 
 // Key proofs in acquisition take the fast path: a unit with no content packets (all
@@ -1388,17 +1093,12 @@ fn unit_key_opens_answers_only_for_a_provable_encrypted_bd_ts_unit() {
 // exactly as `decrypt_unit` + `is_clean` says.
 #[test]
 fn ts_unit_key_opens_agrees_on_an_all_padding_unit() {
-    let fmt = crate::disc::ContentFormat::BdTs;
     let mut enc = vec![0u8; ALIGNED_UNIT_LEN];
     enc[..16].copy_from_slice(&[0xC0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     for n in 0..8u8 {
         let key = [n; 16];
         let mut full = enc.clone();
         decrypt_unit(&mut full, &key);
-        assert_eq!(
-            ts_unit_key_opens(&enc, &key),
-            is_clean(&full, fmt),
-            "key {n}"
-        );
+        assert_eq!(ts_key_opens(&enc, &key), is_clean(&full), "key {n}");
     }
 }

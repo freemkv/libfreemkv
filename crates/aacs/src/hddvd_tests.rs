@@ -1,89 +1,16 @@
 use super::*;
-use crate::aacs::crypto::{aes_cbc_decrypt, aes_g};
-use crate::consts::pes_stream_id::PADDING_STREAM as PADDING;
-
-// A pack header with no stuffing, SCR and mux rate zero.
-fn pack_header() -> Vec<u8> {
-    let mut v = PACK_START.to_vec();
-    v.extend_from_slice(&[0x44, 0, 0x04, 0, 0x04, 0x01, 0x01, 0x89, 0xC3, 0xF8]);
-    v
-}
-
-// A PES packet with an empty optional header, `payload` bytes long.
-fn pes(sid: u8, payload: &[u8]) -> Vec<u8> {
-    let mut v = vec![0, 0, 1, sid];
-    v.extend_from_slice(&((payload.len() + 3) as u16).to_be_bytes());
-    v.extend_from_slice(&[0x80, 0x00, 0x00]);
-    v.extend_from_slice(payload);
-    v
-}
-
-// A padding packet filling the pack to 2048 bytes.
-fn pad_to_pack(mut v: Vec<u8>) -> Vec<u8> {
-    let left = PACK_LEN - v.len() - 6;
-    v.extend_from_slice(&[0, 0, 1, PADDING]);
-    v.extend_from_slice(&(left as u16).to_be_bytes());
-    v.resize(PACK_LEN, 0xFF);
-    v
-}
-
-/// A synthetic CPI: KEY_VF `10`, `TITLE_KEY_PTR` = `ptr`, CH_PTR = `ch`.
-pub(crate) fn cpi(ptr: u16, ch: u32) -> Cpi {
-    let mut c = [0u8; 16];
-    c[0] = 0x80;
-    c[1..3].copy_from_slice(&ptr.to_be_bytes());
-    c[4..8].copy_from_slice(&ch.to_be_bytes());
-    c[8] = 0x80;
-    Cpi(c)
-}
-
-/// An NV_PCK: system header, then a GCI packet carrying `cpi` at GCI data offset 12.
-pub(crate) fn nav_pack(cpi: &Cpi) -> Vec<u8> {
-    let mut v = pack_header();
-    v.extend_from_slice(&[0, 0, 1, SYSTEM_HEADER, 0, 21]);
-    v.extend_from_slice(&[0x80; 21]);
-    let mut gci = vec![0, 0, 1, PRIVATE_STREAM_2, 0x01, 0x01, GCI_SUB_STREAM_ID];
-    gci.extend_from_slice(&[0x11; CPI_IN_GCI]);
-    gci.extend_from_slice(&cpi.0);
-    gci.resize(6 + 0x101, 0);
-    v.extend_from_slice(&gci);
-    pad_to_pack(v)
-}
-
-/// A plaintext E-AC-3 audio pack: its first access unit (sync `0B 77`) at byte 400, then
-/// padding from byte 1800. `seed` varies the Dtk bytes and the payload.
-pub(crate) fn audio_pack(seed: u8) -> Vec<u8> {
-    let mut v = pack_header();
-    let hd_len = 1800 - v.len() - 6 - 3;
-    let mut body: Vec<u8> = (0..hd_len).map(|i| (i as u8).wrapping_mul(seed)).collect();
-    body[0] = 0xC0;
-    body[1] = 1;
-    // The pointer counts from its own last byte (body[3], pack byte 26).
-    let ptr = 400 - 26;
-    body[2..4].copy_from_slice(&(ptr as u16).to_be_bytes());
-    body[400 - 23..400 - 21].copy_from_slice(&[0x0B, 0x77]);
-    v.extend_from_slice(&pes(PRIVATE_STREAM_1, &body));
-    pad_to_pack(v)
-}
-
-/// A plaintext video pack whose one PES fills the pack: no structural test applies.
-pub(crate) fn video_pack(seed: u8) -> Vec<u8> {
-    let mut v = pack_header();
-    let n = PACK_LEN - v.len() - 9;
-    let body: Vec<u8> = (0..n).map(|i| (i as u8) ^ seed).collect();
-    v.extend_from_slice(&pes(0xE0, &body));
-    v
-}
-
-/// An HL_PCK: no scrambling flag, whatever its EVOBU.
-pub(crate) fn hl_pack() -> Vec<u8> {
-    let mut v = pack_header();
-    v.extend_from_slice(&[0, 0, 1, PRIVATE_STREAM_2, 0x07, 0xEC, HLI_SUB_STREAM_ID]);
-    v.resize(PACK_LEN, 0x5A);
-    v
-}
+use crate::crypto::{aes_cbc_decrypt, aes_g};
+use crate::test_util::{audio_pack, cpi, hl_pack, nav_pack, pack_header, pad_to_pack, video_pack};
 
 const KT: [u8; 16] = [0x42; 16];
+
+fn content_key(title_key: &[u8; 16], pack: &[u8], cpi: &Cpi) -> [u8; 16] {
+    super::content_key(&new_cipher_for(title_key), pack, cpi)
+}
+
+fn decrypt_pack(pack: &mut [u8], title_key: &[u8; 16], cpi: &Cpi) {
+    PackCipher::new(title_key).decrypt(pack, cpi);
+}
 
 #[test]
 fn nav_pack_yields_its_cpi_and_fields() {

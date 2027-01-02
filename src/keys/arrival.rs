@@ -15,10 +15,9 @@
 
 use super::{KeyRing, Proof, ProofCache, StopKind};
 use crate::aacs::content::{
-    ALIGNED_UNIT_LEN, aacs_unit_encrypted, aacs_unit_on_grid, clear_copy_permission_indicator,
-    decrypt_unit, decrypt_unit_with, is_clean, ts_unit_key_opens,
+    ALIGNED_UNIT_LEN, UnitCipher, aacs_unit_encrypted, aacs_unit_on_grid,
+    clear_copy_permission_indicator, decrypt_unit, is_clean, ts_key_opens,
 };
-use crate::aacs::crypto::unit_key_cipher;
 use crate::consts::SECTOR_BYTES;
 use crate::disc::ContentFormat;
 use crate::error::{Error, Result};
@@ -83,7 +82,7 @@ impl Arrival {
     fn opens(&self, unit: &[u8], key: &[u8; 16]) -> bool {
         // BD-TS: each packet's head block gives the verdict of a full decrypt, without a copy.
         if self.format == ContentFormat::BdTs && unit.len() == ALIGNED_UNIT_LEN {
-            return ts_unit_key_opens(unit, key);
+            return ts_key_opens(unit, key);
         }
         let mut u = unit.to_vec();
         decrypt_unit(&mut u, key);
@@ -219,7 +218,7 @@ impl Arrival {
                     }
                 },
             };
-            let key = unit_key_cipher(&unit_keys[slot].1);
+            let key = UnitCipher::new(&unit_keys[slot].1);
             if !Self::decrypt_proven(&mut buf[range], &key, self.format) {
                 blanked += 1;
             }
@@ -354,8 +353,8 @@ impl Arrival {
 
     // Decrypt one unit of a proven piece and mark it plaintext. `false`: the key does not open
     // it, so it is damage, zero-filled.
-    fn decrypt_proven(unit: &mut [u8], key: &aes::Aes128Enc, format: ContentFormat) -> bool {
-        decrypt_unit_with(unit, key);
+    fn decrypt_proven(unit: &mut [u8], key: &UnitCipher, format: ContentFormat) -> bool {
+        key.decrypt(unit);
         if !is_clean(unit, format) {
             unit.fill(0);
             return false;
@@ -382,7 +381,7 @@ impl Arrival {
             .zip(jobs)
         {
             let Some(slot) = *job else { continue };
-            let key = schedules[slot].get_or_init(|| unit_key_cipher(&unit_keys[slot].1));
+            let key = schedules[slot].get_or_init(|| UnitCipher::new(&unit_keys[slot].1));
             failed += usize::from(!Self::decrypt_proven(unit, key, self.format));
         }
         failed
