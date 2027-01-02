@@ -27,8 +27,8 @@ There is no placeholder code for any of this. A part enters the code when it wor
 | [DVD recorder discs](#dvd-recorder-discs-dvd-vr) | `titles` | Open, good to start with |
 | [DVD-Audio](#dvd-audio) | `titles`, `packetizer`, and a new one for its encryption | Open |
 | [Jump to a time](#jump-to-a-time) | `titles` | Open, only a player needs it |
-| [Playing menus](#playing-menus) | `menus` | Open, only a player needs it |
-| [Java menus](#java-menus) | on top of `menus` | Open, large |
+| [Playing menus](#playing-menus) | a new one, above `menus` and `titles` | Open, only a player needs it |
+| [Java menus](#java-menus) | a new one, above that | Open, large |
 
 ## BD+
 
@@ -81,8 +81,9 @@ To show a disc's menu and let someone choose.
   data in the navigation packs, highlights, still pictures, and the player's settings.
 - **Missing on Blu-ray:** the interactive graphics stream with its buttons and pages, the player status
   registers in full, and menu sounds (`sound.bdmv`).
-- **Where:** in `menus`, which says what to show and takes what the user pressed. Drawing it is up to
-  the player.
+- **Where:** a library of its own. It takes the commands from `menus`, the titles from `titles` and the
+  pictures from `packetizer`, says what to show, and takes what the user pressed. `titles` uses `menus`
+  to find the film, so this cannot go into `menus` itself. Drawing is up to the player.
 
 ## Java menus
 
@@ -91,7 +92,7 @@ library and graphics.
 
 - **Exists:** `bdjo` reads the files that start these programs, and the track names are found by
   reading their class files, without running them.
-- **Where:** a library of its own on top of `menus`. Nothing else should depend on it.
+- **Where:** a library of its own on top of the one that plays menus. Nothing else should depend on it.
 
 ## Not planned
 
