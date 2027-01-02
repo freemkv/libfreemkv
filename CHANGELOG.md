@@ -896,6 +896,24 @@
 - The log says when a menu class that may hold the track labels could not be read.
 - A crafted menu jar read in place can no longer use hundreds of MB of memory.
 - A drive that dies at the start of a scan ends it at once, not after a timeout for every file.
+- **TrueHD.** The timestamps of AC-3 packets between the TrueHD ones no longer shift the sound. One wrong, late timestamp no longer leaves the sound late for the rest of the title, and after damage in a stream with few timestamps it returns to its right time. Unusual padding no longer costs good sound. Sound before the first point where a decoder can start is left out, and more kinds of lost sound are reported.
+- **Damage in a Blu-ray stream or `.m2ts` file is counted and logged, also when it was in the file before.** Packets lost or cut by it were left out without a word. A file cut in the first four bytes of a packet is reported as cut, a packet with a damaged header marks the next one as following a loss, and padding packets no longer come out as track data.
+- **Damage in a DVD, HD DVD or MPG file is counted when it lies between two packets.** Packets hidden by a damaged length are also found when padding or a blank sector follows them. A damaged stream map no longer hides the real video or the languages of the tracks.
+- DVD: when a navigation pack cannot be read, a title that shares its area of the disc with another version no longer takes in the other version's pictures and no longer loses its own.
+- DVD and HD DVD titles of several clips: the sound at the start of a clip no longer overlaps the end of the clip before it, also when the pictures of a clip come late or are missing. The last sound of a clip on a second track is no longer placed a whole clip too late.
+- One damaged timestamp no longer moves the rest of a title (a picture far in the past), drops minutes of a track (a Blu-ray placed by its playlist marks alone), or makes the next seconds of sound arrive late (writing `.m2ts` and `.mpg`). Blu-ray pictures with a damaged time inside the playlist's marks are counted and reported.
+- MPEG-2: when pictures are missing inside a group, the ones behind them keep their right times, and the next group no longer loses its first pictures. The frame rate extension of the sequence header is used.
+- H.264 and HEVC: parameter sets that came with a picture left out go to the next one kept.
+- A video track of which no picture can be decoded reports its pictures as lost, and so does a stream with more than 2 MiB before its first picture.
+- VC-1: the track header no longer claims 1920x1080 when the stream states no size.
+- AAC: a false header at the start of a track no longer sets its format. Frames without content and frames of an unsupported kind are counted as lost, and a track with no usable frame is reported.
+- MPEG audio and AAC: one damaged free-format header no longer joins two frames, and a packet larger than 1 MiB is kept.
+- AC-3 and E-AC-3: the sound after a gap has the right time when the first packet behind it is damaged, and the channel count is right when extra substreams repeat channels of the main one.
+- DTS Express frames lost at a gap are counted. A dropped packet of Blu-ray LPCM no longer shifts the sound behind it. FLAC frames without a timestamp follow the one before them.
+- DVD subtitles without a timestamp are counted as lost. A Blu-ray subtitle that seems to end before it starts is shown for five seconds, not for none.
+- Opening an `.m2ts` or `.mpg` file from elsewhere: channels and sample rate come from the sound itself, no longer always 5.1 at 48 kHz, and HEVC video is no longer labelled BT.709.
+- Writing `.m2ts`: a damaged time of the first sound or subtitle no longer puts the whole title at zero, and crafted times cannot blow up the file. A track that lies wholly outside the clip marks is reported as missing. In 3D, pictures of the second view whose first view was lost are left out and counted. Ending the file after a failed write is an error.
+- Writing `.mpg`: LPCM of 20 or 24 bits that begins with silence keeps its depth when it is read back. Sound and subtitles left out for a damaged time are counted as lost.
 
 ### Changed
 

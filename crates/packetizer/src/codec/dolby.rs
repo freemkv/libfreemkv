@@ -135,17 +135,17 @@ fn syncframe_bytes(f: &[u8]) -> usize {
     syncframe_size(f, (f[5] >> 3) & 0x1F)
 }
 
-// `chan_loc` of a dependent substream: its `chanmap`, after bsid, dialnorm and compr
-// (A/52 E.1.2.2). 0 without one: no location beyond the base.
-fn dependent_chan_loc(f: &[u8]) -> u16 {
+// The `chanmap` of a dependent substream, after bsid, dialnorm and compr (A/52 E.1.2.2), if it
+// has one.
+fn dependent_chanmap(f: &[u8]) -> Option<u16> {
     // The last bit read is the 90th; a cut frame reads as zeros.
     let mut head = [0u8; 12];
     let n = f.len().min(head.len());
     head[..n].copy_from_slice(&f[..n]);
-    chanmap_loc(&head).unwrap_or(0)
+    read_chanmap(&head)
 }
 
-fn chanmap_loc(f: &[u8]) -> Option<u16> {
+fn read_chanmap(f: &[u8]) -> Option<u16> {
     let mut r = BitReader::new(f);
     r.skip_bits(45 + 5)?; // dialnorm
     if r.read_bit()? == 1 {
@@ -160,10 +160,29 @@ fn chanmap_loc(f: &[u8]) -> Option<u16> {
     if r.read_bit()? == 0 {
         return None;
     }
-    let m = r.read_bits(16)?;
-    // chanmap flags 5..=12 are chan_loc bits 0..=7; LFE2 (flag 14) is bit 8.
-    let loc = (0..8u32).fold(0u32, |a, j| a | (((m >> (10 - j)) & 1) << j));
-    Some((loc | ((m & 2) << 7)) as u16)
+    Some(r.read_bits(16)? as u16)
+}
+
+// The `chan_loc` bits of a `chanmap`: its flags 5..=12 are bits 0..=7; LFE2 (flag 14) is bit 8.
+fn chanmap_loc(m: u16) -> u16 {
+    let loc = (0..8u32).fold(0u16, |a, j| a | (((m >> (10 - j)) & 1) << j));
+    loc | ((m & 2) << 7)
+}
+
+// The locations `acmod` and `lfeon` name, as a `chanmap` (flag 0, the left channel, is the top
+// bit). A lone surround channel is Cs.
+fn acmod_chanmap(acmod: u8, lfeon: bool) -> u16 {
+    const MAPS: [u16; 8] = [
+        0xA000, 0x4000, 0xA000, 0xE000, 0xA100, 0xE100, 0xB800, 0xF800,
+    ];
+    MAPS[usize::from(acmod & 7)] | u16::from(lfeon)
+}
+
+// Channels a `chanmap` names.
+fn chanmap_channels(m: u16) -> u16 {
+    // Flags 5, 6, 9, 10, 11 and 13 are pairs: Lc/Rc, Lrs/Rrs, Lsd/Rsd, Lw/Rw, Lvh/Rvh, Lts/Rts.
+    const PAIRS: u16 = 0x0674;
+    (m.count_ones() + (m & PAIRS).count_ones()) as u16
 }
 
 // `bsmod` of an independent substream, behind the mixing metadata (ETSI TS 102 366 V1.4.1
@@ -261,6 +280,7 @@ pub fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
     if total == 0 {
         return Some(c);
     }
+    let mut map = acmod_chanmap(c.acmod, c.lfeon);
     // Stops at the next independent substream: a following frame set or second programme.
     while let Some(f) = first.get(total..) {
         let size = syncframe_bytes(f);
@@ -268,11 +288,15 @@ pub fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
             break;
         }
         c.num_dep_sub = (c.num_dep_sub + 1).min(15);
-        c.chan_loc |= dependent_chan_loc(f);
+        let own = dependent_chanmap(f);
+        c.chan_loc |= own.map_or(0, chanmap_loc);
+        // Without a `chanmap` its own coding mode names its channels.
+        map |= own.unwrap_or_else(|| acmod_chanmap(f[4] >> 1, f[4] & 1 == 1));
         total += size;
     }
     if c.num_dep_sub > 0 {
-        c.channels += chan_loc_channels(c.chan_loc);
+        // The substreams may repeat the base's channels, so each location counts once.
+        c.channels = chanmap_channels(map);
         let samples = if c.bsid < EAC3_MIN_BSID {
             1536
         } else {

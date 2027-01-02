@@ -73,6 +73,12 @@ pub struct DvdSubParser {
     cut: bool,
     /// A malformed unit size has been reported.
     malformed_warned: bool,
+    /// The last unit came whole and no gap since: a packet without a PTS then belongs to a unit
+    /// that lost its start. Else it is the rest of a unit given up, or cut by a join or the
+    /// title start.
+    whole: bool,
+    /// A unit without a start has been reported.
+    orphan_warned: bool,
 }
 
 impl DvdSubParser {
@@ -117,6 +123,7 @@ impl DvdSubParser {
             }
             return None;
         }
+        self.whole = true;
         let pts_ns = facts.pts_ns.unwrap_or(0);
         Some(AccessUnit {
             source: facts.source,
@@ -134,6 +141,16 @@ impl DvdSubParser {
             tracing::warn!(target: "packetizer", "dvdsub: a subpicture unit with a malformed size is left out");
         }
     }
+
+    // The first packet of a unit without a timestamp: with no start time the unit is left out.
+    fn note_orphan(&mut self) {
+        self.lost += 1;
+        if std::mem::replace(&mut self.orphan_warned, true) {
+            tracing::debug!(target: "packetizer", "dvdsub: a subpicture unit without a timestamp is left out");
+        } else {
+            tracing::warn!(target: "packetizer", "dvdsub: a subpicture unit without a timestamp is left out");
+        }
+    }
 }
 
 impl CodecParser for DvdSubParser {
@@ -148,6 +165,7 @@ impl CodecParser for DvdSubParser {
             if pes.discontinuity {
                 out.extend(self.take_if_complete(true));
                 self.cut = false;
+                self.whole = false;
             }
             return;
         }
@@ -157,6 +175,7 @@ impl CodecParser for DvdSubParser {
         // closes it rather than swallowing all later SPUs.
         match pes.pts {
             None => {
+                self.whole &= !pes.discontinuity;
                 // A gap truncated the open SPU; its continuation cannot be spliced.
                 if pes.discontinuity && self.pending.take().is_some() {
                     tracing::debug!(target: "packetizer", "dvdsub: a subpicture unit cut by a gap or join is left out");
@@ -164,6 +183,10 @@ impl CodecParser for DvdSubParser {
                 // Continuation: append, bounded by the unit's cap. With no open unit it is an
                 // orphan, dropped: a new SPU at PTS 0 would put a garbage bitmap at 00:00:00.
                 let Some((_, size, buf)) = self.pending.as_mut() else {
+                    // One unit for the whole run of them.
+                    if std::mem::take(&mut self.whole) {
+                        self.note_orphan();
+                    }
                     return;
                 };
                 let room = size.map_or(MAX_HD_SPU_BYTES, cap).saturating_sub(buf.len());
@@ -198,6 +221,7 @@ impl CodecParser for DvdSubParser {
                 if std::mem::take(&mut self.cut) {
                     self.lost += u64::from(!pes.discontinuity);
                 }
+                self.whole = false;
             }
         }
 

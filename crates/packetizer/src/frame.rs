@@ -60,7 +60,8 @@ pub struct Frame {
     pub track: usize,
     /// Presentation timestamp in nanoseconds.
     pub pts: i64,
-    /// True if this is a keyframe (IDR for video).
+    /// Whether decoding can start here. For video that is not only an IDR picture: an open-GOP
+    /// intra picture, which may have leading pictures, counts too.
     pub keyframe: bool,
     /// Raw elementary stream data (NAL units, audio samples, etc).
     pub data: Vec<u8>,
@@ -223,7 +224,7 @@ pub trait FrameSink: Send {
 }
 
 // The body of a `finish()` that must not run twice: `run` the first time, then the same outcome
-// again, a failure as `StreamClosed`. `ended` is where the sink records it.
+// again, a failure as [`Error::Closed`]. `ended` is where the sink records it.
 pub fn finish_once<S>(
     sink: &mut S,
     ended: fn(&mut S) -> &mut Option<bool>,

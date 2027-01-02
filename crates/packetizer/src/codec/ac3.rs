@@ -117,7 +117,8 @@ pub struct Ac3Parser {
     head: Option<[u8; 2]>,
     /// The last good access unit: what lost bytes are measured in.
     last_good: Option<GoodUnit>,
-    /// The last PES's timestamp while no unit has started in that PES's bytes.
+    /// The last PES's timestamp while no unit has started in that PES's bytes. Behind a gap it
+    /// stays until the first unit, whose clock it is.
     anchor: Option<PtsAnchor>,
     /// Bytes discarded since the last access unit in earlier packets.
     skipped: usize,
@@ -288,7 +289,11 @@ impl Ac3Parser {
         // Running PTS for the next access unit to emit in this call.
         let mut frame_pts_ns = self.flush_pts_ns;
         let mut anchors = [self.anchor.take(), own];
+        if let [Some(held), Some(own)] = &mut anchors {
+            held.until = held.until.min(own.at);
+        }
         let mut pending = self.held.take();
+        let mut started = pending.is_some();
         // How far this call has proved there is no further syncframe to process.
         let mut scanned_to = 0usize;
         // End of the last access unit in `data`, and the bytes skipped since it before `data`.
@@ -439,6 +444,7 @@ impl Ac3Parser {
                 continue;
             }
             if !extends && !undecided {
+                started = true;
                 // The first unit starting in this PES's own bytes takes its timestamp, complete
                 // or not, so a genuine PTS jump is followed, not drifted past.
                 let own = anchors
@@ -549,17 +555,27 @@ impl Ac3Parser {
             None => data.len(),
         };
 
-        // A timestamp no unit took yet goes on with the bytes kept from its PES.
-        self.anchor = anchors
-            .into_iter()
-            .flatten()
-            .find(|a| pos.max(keep_from) < a.until.min(data.len()))
-            .map(|a| PtsAnchor {
-                at: a.at.saturating_sub(keep_from),
-                until: a.until.min(data.len()) - keep_from,
-                skipped: a.skipped + keep_from.saturating_sub(unit_end.max(a.at)),
-                pts_ns: a.pts_ns,
-            });
+        // A timestamp no unit took yet goes on with the bytes kept from its PES. With no unit
+        // since a gap the newest goes on without them: the clock is still the one from before.
+        let waits = self.behind_gap && !started;
+        let bytes_left = |a: &PtsAnchor| pos.max(keep_from) < a.until.min(data.len());
+        let [held, own] = anchors;
+        let unused = match (held, own) {
+            (Some(a), _) if bytes_left(&a) => Some(a),
+            (_, Some(a)) if waits || bytes_left(&a) => Some(a),
+            (a, _) if waits => a,
+            _ => None,
+        };
+        self.anchor = unused.map(|a| PtsAnchor {
+            at: a.at.saturating_sub(keep_from),
+            until: if waits {
+                usize::MAX
+            } else {
+                a.until.min(data.len()) - keep_from
+            },
+            skipped: a.skipped + keep_from.saturating_sub(unit_end.max(a.at)),
+            pts_ns: a.pts_ns,
+        });
 
         // Bounded: the count is a lower bound after a megabyte with no unit in it.
         self.skipped = match hold_from {

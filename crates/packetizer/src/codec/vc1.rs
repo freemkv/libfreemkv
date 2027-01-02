@@ -358,7 +358,8 @@ impl CodecParser for Vc1Parser {
         // The sequence header + entry point go as extra data after the header.
         let sh = private_part(self.seq.first.as_ref()?);
         let ep = private_part(self.entry.first.as_ref()?);
-        let (width, height) = parse_vc1_resolution(sh).unwrap_or((1920, 1080));
+        // 0 where no sequence header states a size: a guess would read as a fact.
+        let (width, height) = parse_vc1_resolution(sh).unwrap_or_default();
 
         let extra_len = sh.len() + ep.len();
         let header_size: u32 = 40 + extra_len as u32;

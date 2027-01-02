@@ -6,7 +6,7 @@
 /// Coding/prediction type of a coded picture, mapped to the three families the
 /// muxer cares about (cue/keyframe marking, B-frame ordering). Each codec maps
 /// its own picture/slice type onto this:
-/// - MPEG-2 `picture_coding_type` (ISO/IEC 13818-2 §6.3.8): 1→I, 2→P, 3→B.
+/// - MPEG-2 `picture_coding_type` (ISO/IEC 13818-2 §6.3.9): 1→I, 2→P, 3→B.
 /// - H.264/HEVC: slice type / IDR detection → I for intra-coded keyframes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodingType {

@@ -239,9 +239,12 @@ impl PgsParser {
         let (facts, data) = self.pending.take()?;
         self.scan_offset = 0;
         let start_pts = facts.pts_ns.unwrap_or(0);
+        // An end before the start is of another clock, or past a PTS wrap: unknown.
         let computed = end_pts_ns
-            .map(|end| end.saturating_sub(start_pts).max(0) as u64)
-            .unwrap_or(DEFAULT_PGS_DURATION_NS);
+            .filter(|&end| end >= start_pts)
+            .map_or(DEFAULT_PGS_DURATION_NS, |end| {
+                end.saturating_sub(start_pts) as u64
+            });
         // A clear is a state change, not a cue: 0 (the MKV writer rounds it up to one tick).
         let duration = if Self::is_clear(&data) {
             0

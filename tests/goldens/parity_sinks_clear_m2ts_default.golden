@@ -4,11 +4,11 @@ mp4 refused = E9048
 mpg outcome = completed=true opened=true bytes=54504 errors=0 lost=0 streams=3 undelivered=[]
 mpg out o.mpg = 206852 bytes sha256:1fb67e840822afec9eab312490f39458
 m2ts outcome = completed=true opened=true bytes=54504 errors=0 lost=0 streams=3 undelivered=[]
-m2ts out o.m2ts = 80256 bytes sha256:ab5d202fdf7ea5d2e5be98f01840be21
+m2ts out o.m2ts = 80256 bytes sha256:9f201821aa53d03f6fb01430989fa00d
 fvi outcome = completed=true opened=true bytes=54504 errors=0 lost=0 streams=3 undelivered=[]
 fvi out o.fvi = 6010 bytes sha256:b2c2689eb46dbb88df82ed4036805429
 json outcome = completed=true opened=true bytes=0 errors=0 lost=0 streams=3 undelivered=[]
-json out o.json = 1263 bytes sha256:040a1c5961ab0286333076150fbab37e
+json out o.json = 1269 bytes sha256:38324a615f28f85e0da0bb3631b043d0
 chapters outcome = completed=true opened=true bytes=0 errors=0 lost=0 streams=3 undelivered=[]
 chapters out o.xml = 147 bytes sha256:1a73b20654e6b734d7388c10049455fb
 demux outcome = completed=true opened=true bytes=54504 errors=0 lost=0 streams=3 undelivered=[]

@@ -40,7 +40,8 @@ pub struct DtsConfig {
 }
 
 /// Parse the DTS core header (ETSI TS 102 114 §5.3.1), starting at the
-/// 0x7FFE8001 big-endian core sync. Returns `None` if too short / no sync.
+/// 0x7FFE8001 big-endian core sync. `None` for a frame that is too short, has no
+/// sync, or holds a reserved sample rate or channel arrangement.
 pub fn parse_dts(frame: &[u8]) -> Option<DtsConfig> {
     let start = frame.windows(4).position(|w| w == DTS_CORE_SYNC)?;
     let f = &frame[start..];
