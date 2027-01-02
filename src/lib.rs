@@ -135,7 +135,7 @@ pub use titles::labels;
 #[cfg(feature = "rip")]
 pub use drive::{Drive, DriveStatus, extract_scsi_context, find_drive};
 #[cfg(feature = "rip")]
-pub use unlock_bridge::init_drive;
+pub use unlock_bridge::{claimed_by, init_drive};
 
 // ─── Disc session (drive open + SCSI bring-up hoist) ─────────────────────────
 // One entry point opens a drive, brings transport up, and forwards caller-built

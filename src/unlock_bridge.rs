@@ -25,9 +25,10 @@ fn to_fu_drive_id(drive_id: &crate::identity::DriveId) -> fu::DriveId {
     }
 }
 
-/// Name of the first firmware unlocker, in dispatch order, that claims this
-/// drive by identity, or `None`. A pure lookup — does NOT touch the drive.
-pub(crate) fn claimed_by(drive_id: &crate::identity::DriveId) -> Option<&'static str> {
+/// Name of the first firmware unlocker, in dispatch order, that claims the drive with this
+/// identity ([`Drive::drive_id`](crate::Drive::drive_id)), or `None`. A pure lookup: no command
+/// is sent.
+pub fn claimed_by(drive_id: &crate::identity::DriveId) -> Option<&'static str> {
     let id = to_fu_drive_id(drive_id);
     firmware_unlockers()
         .into_iter()
