@@ -11,8 +11,8 @@ use titles::test_util::bluray::{MarkSpec, PiSpec, build_mpls};
 const PACKET: usize = 192;
 // A packet that says nothing, to fill the last unit.
 const NULL_PACKET: [u8; 8] = [0, 0, 0, 0, 0x47, 0x1F, 0xFF, 0x10];
-// The title has room on both sides of the film, which ffmpeg starts at 1.4 seconds: a player takes out
-// what lies outside of it.
+// The title has room on both sides of the film, which ffmpeg starts at 1.4 seconds: a player leaves
+// out what is outside of it.
 const START: u32 = 45_000;
 const SECONDS: u32 = 64;
 
@@ -34,14 +34,41 @@ pub fn discs(out: &Out, clean: &Path) -> io::Result<()> {
         stream.extend(NULL_PACKET);
         stream.resize(stream.len().next_multiple_of(PACKET), 0xFF);
     }
-    blu_ray(out, "clean-bd", &stream)?;
+    let starts = starts(&stream);
+    assert!(!starts.is_empty());
+    blu_ray(out, "clean-bd", &stream, &starts)?;
     out.put("plain/film.m2ts", &stream)?;
     for unit in stream.chunks_exact_mut(ALIGNED_UNIT_LEN) {
         unit.chunks_exact_mut(PACKET).for_each(|p| p[0] |= 0xC0);
         assert!(encrypt_unit(unit, &UNITS[0]));
     }
     aacs_files(out, "film-bd")?;
-    blu_ray(out, "film-bd", &stream)
+    blu_ray(out, "film-bd", &stream, &starts)
+}
+
+// Where a player can start: the number of each packet that opens a picture with a sequence header,
+// and the time of that picture in 45 kHz.
+fn starts(stream: &[u8]) -> Vec<(u32, u32)> {
+    let start = |packet: &[u8]| {
+        let (head, body) = packet[4..].split_first_chunk::<4>()?;
+        let body = match head[3] & 0x30 {
+            0x10 => body,
+            0x30 => body.get(1 + usize::from(body[0])..)?,
+            _ => return None,
+        };
+        // The first packet of a PES packet of the picture, with its time.
+        let picture = head[1] & 0x5F == 0x50 && head[2] == 0x11;
+        if !picture || body.get(7)? & 0x80 == 0 || !body.windows(4).any(|w| w == [0, 0, 1, 0xB3]) {
+            return None;
+        }
+        let [a, b, c, d, e] = *body.get(9..)?.first_chunk::<5>()?;
+        let [a, b, c, d, e] = [a >> 1 & 7, b, c >> 1, d, e >> 1].map(u64::from);
+        Some(((a << 30 | b << 22 | c << 15 | d << 7 | e) / 2) as u32)
+    };
+    let packets = (0..).zip(stream.chunks_exact(PACKET));
+    packets
+        .filter_map(|(at, packet)| Some((at, start(packet)?)))
+        .collect()
 }
 
 // Every pack that opens with picture or sound, as on a disc that is sold.
@@ -56,7 +83,7 @@ fn scramble(vob: &mut [u8]) {
 }
 
 // A Blu-ray whose one title is `stream`, and its image.
-fn blu_ray(out: &Out, disc: &str, stream: &[u8]) -> io::Result<()> {
+fn blu_ray(out: &Out, disc: &str, stream: &[u8], starts: &[(u32, u32)]) -> io::Result<()> {
     let item = PiSpec {
         clip_id: *b"00001",
         in_time: START,
@@ -81,7 +108,7 @@ fn blu_ray(out: &Out, disc: &str, stream: &[u8]) -> io::Result<()> {
         ("index.bdmv", &index()[..]),
         ("MovieObject.bdmv", &movie_object()[..]),
         ("PLAYLIST/00001.mpls", &playlist[..]),
-        ("CLIPINF/00001.clpi", &clip_info(packets)[..]),
+        ("CLIPINF/00001.clpi", &clip_info(packets, starts)[..]),
         ("STREAM/00001.m2ts", stream),
     ] {
         out.put(&format!("{disc}/BDMV/{name}"), data)?;
@@ -126,8 +153,31 @@ fn movie_object() -> Vec<u8> {
     file
 }
 
-// A clip of `packets` packets with one picture and one sound, without entry points.
-fn clip_info(packets: u32) -> Vec<u8> {
+// The table of `starts`. Times and places are in two parts, a coarse one for many fine ones.
+fn entry_points(starts: &[(u32, u32)]) -> Vec<u8> {
+    let (mut coarse, mut fine) = (Vec::new(), Vec::new());
+    let mut last = None;
+    for (n, &(packet, time)) in (0u32..).zip(starts) {
+        let group = Some((packet >> 17, time >> 19));
+        if group != last {
+            coarse.extend((n << 14 | time >> 18).to_be_bytes());
+            coarse.extend(packet.to_be_bytes());
+            last = group;
+        }
+        fine.extend((1 << 28 | (time >> 8 & 0x7FF) << 17 | packet & 0x1_FFFF).to_be_bytes());
+    }
+    // A map for one stream, the picture. Its counts have 16 and 18 bits, behind 10 that are not used
+    // and the kind of the stream in 4.
+    let mut map = vec![0, 1, 0, 1, 0x10, 0x11];
+    let counts = 1 << 34 | (coarse.len() as u64 / 8) << 18 | fine.len() as u64 / 4;
+    map.extend(&counts.to_be_bytes()[2..]);
+    map.extend(14u32.to_be_bytes());
+    map.extend((4 + coarse.len() as u32).to_be_bytes());
+    [map, coarse, fine].concat()
+}
+
+// A clip of `packets` packets with one picture and one sound.
+fn clip_info(packets: u32, starts: &[(u32, u32)]) -> Vec<u8> {
     let mut clip = vec![0, 0, 1, 1, 0, 0, 0, 0];
     clip.extend(6_000_000u32.to_be_bytes());
     clip.extend(packets.to_be_bytes());
@@ -155,7 +205,7 @@ fn clip_info(packets: u32) -> Vec<u8> {
     for (at, data) in [
         (8, &sequence[..]),
         (12, &program[..]),
-        (16, &[][..]),
+        (16, &entry_points(starts)[..]),
         (20, &[][..]),
     ] {
         let start = file.len() as u32;

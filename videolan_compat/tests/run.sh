@@ -326,14 +326,14 @@ for name in dvdcss.so.2 udfread.so.3 aacs.so.0; do
     ln -sf "$theirs/lib/lib$name" "$work/vlc/lib$name"
 done
 
-# Plays the encrypted disc with each, and the clean one. It has no screen, so each stream it would
-# decode goes to a file, unchanged. All three runs must give the same files.
+# Plays the encrypted disc with each, and the clean one with what the system has alone. It has no
+# screen, so each stream it would decode goes to a file, unchanged. All three runs must give the same.
 vlc_plays() { # NAME LIBRARIES ADDRESS
     local name=$1 libraries=$2 address=$3 which disc folder stream
     keys=yes
     for which in clean theirs swapped; do
         disc=film folder=$work/vlc
-        [ $which != clean ] || disc=clean
+        [ $which != clean ] || disc=clean folder=$work/none
         [ $which != swapped ] || folder=$work/lib
         mkdir "$work/$name.$which.streams"
         run "$folder" "$work/$name.$which" vlc -I dummy --ignore-config --no-media-library \
