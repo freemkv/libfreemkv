@@ -8,8 +8,8 @@
 
 use crate::Error;
 
-// A backward PTS step larger than this is a clip-boundary discontinuity (source PES PTS reset),
-// NOT B-frame reorder (HEVC/H.264 tops out ~16 frames, <1s @24fps).
+/// A backward PTS step larger than this is a clip-boundary discontinuity (source PES PTS reset),
+/// NOT B-frame reorder (HEVC/H.264 tops out ~16 frames, <1s @24fps).
 pub const DISCONTINUITY_BACKSTEP_NS: i64 = 3_000_000_000;
 /// Sub-frame gap inserted after a rebased discontinuity so the first frame of
 /// the new clip lands strictly after the previous timeline high (1 ms).
@@ -17,9 +17,12 @@ pub(crate) const DISCONTINUITY_GAP_NS: i64 = 1_000_000;
 
 // A video step that comes back to where it began within JUMP_PICTURES pictures was damage. Over
 // FORWARD_JUMP_NS ahead (after JUMP_MIN_RUN steady pictures) a return within JUMP_RETURN_NS
-// proves it; any shorter or backward step needs a witness.
+// proves it; a shorter step, or one back for more than one picture, needs a witness.
+/// A step of the video further ahead than this may be a damaged time.
 pub const FORWARD_JUMP_NS: i64 = 10_000_000_000;
+/// A picture this close to where a step began has returned from it.
 pub const JUMP_RETURN_NS: i64 = 1_000_000_000;
+/// Pictures within which a step must return to count as damage.
 pub const JUMP_PICTURES: u32 = 32;
 const JUMP_MIN_RUN: u32 = 8;
 // The longest a picture lasts in moving video: how far a damaged run can carry the clock.
@@ -83,8 +86,8 @@ pub(crate) struct SeamClip {
     /// Added to a raw PTS inside this clip to place it on the output timeline.
     /// Equals (sum of every earlier clip's playable duration) − `in_ns`.
     pub offset_ns: i64,
-    // Byte range this clip occupies in the title's feed, when known. A byte offset resolves an
-    // overlap that timestamps alone cannot.
+    /// Byte range this clip occupies in the title's feed, when known. A byte offset resolves an
+    /// overlap that timestamps alone cannot.
     pub feed_span: Option<(u64, u64)>,
 }
 
@@ -96,8 +99,8 @@ impl SeamClip {
     }
 }
 
-// The playlist's own answer to "where does each clip belong on the timeline": a
-// seamless-branching title's PlayItems can overlap or skip in the shared clock.
+/// The playlist's own answer to "where does each clip belong on the timeline": a
+/// seamless-branching title's PlayItems can overlap or skip in the shared clock.
 pub struct SeamPlan {
     // Whether the per-clip feed spans tile the feed contiguously from 0, so a byte offset can
     // be trusted to identify a clip. If not, provenance is disabled.
@@ -146,14 +149,18 @@ struct TrackPos {
     away: Option<(i64, u32)>,
     /// The references were broken by damage, not by a mark.
     hurt: bool,
-    /// Pictures lost to damaged timestamps, not reported yet.
+    /// Pictures whose timestamps were damaged, not reported yet.
     damaged: u64,
+    /// Placed by marks alone: the clip and last output before the last frame leapt ahead.
+    leapt_from: Option<(usize, Option<i64>)>,
 }
 
 /// A video picture as the seam plan sees it: enough to keep its trims decodable.
 #[derive(Debug, Clone, Copy)]
 pub struct SeamPic {
+    /// A decoder can start at this picture.
     pub keyframe: bool,
+    /// The picture's type and what depends on it, when the stream says.
     pub coding: Option<crate::codec::PictureInfo>,
 }
 
@@ -215,8 +222,8 @@ impl TrimRefs {
 }
 
 impl SeamPlan {
-    // Build a plan, or `None` when there's nothing to place (no clips, or unusable marks). A
-    // single clip still gets a plan, to trim to `[in, out]`.
+    /// Build a plan, or `None` when there's nothing to place (no clips, or unusable marks). A
+    /// single clip still gets a plan, to trim to `[in, out]`.
     pub fn from_clips(clips: &[titles::Clip]) -> Option<Self> {
         if clips.is_empty() {
             return None;
@@ -609,6 +616,7 @@ impl SeamPlan {
                 clip: found,
                 last_raw_ns: Some(raw_ns),
                 last_out_ns: placed.or(pos.last_out_ns),
+                leapt_from: None,
                 ..pos
             };
             // Outside its own clip's marks: material the playlist excludes (a clip's file is
@@ -690,7 +698,24 @@ impl SeamPlan {
         }
 
         let c = self.clips[clip];
-        let placed = accepts(&c);
+        let mut placed = accepts(&c);
+        // One damaged time moved the track ahead: this frame is back where it was.
+        if placed.is_none()
+            && rewinds(&c)
+            && let Some((was, last)) = pos.leapt_from
+        {
+            let back = (self.clips[was].place(raw_ns)).filter(|out| {
+                last.is_none_or(|l| l.saturating_sub(*out) <= DISCONTINUITY_BACKSTEP_NS)
+            });
+            if back.is_some() {
+                (clip, placed) = (was, back);
+            }
+        }
+        let leapt = placed.is_some_and(|out| {
+            clip > pos.clip
+                || (pos.last_out_ns)
+                    .is_some_and(|l| out.saturating_sub(l) > DISCONTINUITY_BACKSTEP_NS)
+        });
         let stray = placed.is_none() && clip != pos.clip && !stepped;
         self.cursors[track] = if stray {
             // A dropped frame that only ran past the marks says nothing about where the track is.
@@ -703,6 +728,7 @@ impl SeamPlan {
                 clip,
                 last_raw_ns: Some(raw_ns),
                 last_out_ns: placed.or(pos.last_out_ns),
+                leapt_from: leapt.then_some((pos.clip, pos.last_out_ns)),
                 ..pos
             }
         };
@@ -742,6 +768,14 @@ struct Away {
     kept: bool,
 }
 
+/// A passive track's own offset while its epoch has no video.
+#[derive(Debug, Clone, Copy)]
+struct Provisional {
+    offset: i64,
+    /// The raw PTS its clock left by the last far step since, and the offset there.
+    left: Option<(i64, i64)>,
+}
+
 // `mapped`, moved by one PTS wrap when that and only that puts it within `near` of `high`.
 fn unwrap_near(mapped: i64, high: i64, near: i64) -> i64 {
     [
@@ -754,8 +788,8 @@ fn unwrap_near(mapped: i64, high: i64, near: i64) -> i64 {
     .unwrap_or(mapped)
 }
 
-// Global timeline corrector: holds a SeamPlan when usable, else falls back to PTS-jump
-// inference. The main video drives epoch decisions; without video the first sound track does.
+/// Global timeline corrector: holds a SeamPlan when usable, else falls back to PTS-jump
+/// inference. The main video drives epoch decisions; without video the first sound track does.
 #[derive(Default)]
 pub struct TimelineContinuity {
     /// Offset (ns) added to raw PTS for the CURRENT epoch.
@@ -774,10 +808,14 @@ pub struct TimelineContinuity {
     // Last raw PTS seen per track, for spotting a track's own discontinuity (distinct from the
     // shared frontier).
     last_raw_ns: Vec<Option<i64>>,
+    // Per track, its last frame of an epoch that closed: the raw PTS, and where it went.
+    closed_at: Vec<Option<(i64, i64)>>,
+    // The picture of the main video being placed is a keyframe.
+    keyframe: bool,
     /// Per-track provisional offset for frames arriving before the video frame that opens their
     /// epoch, tagged with the epoch sequence it was captured in (see `epoch_seq`). Never
     /// written to offset_ns/high_ns and never retires an epoch.
-    provisional: Vec<Option<(u64, i64)>>,
+    provisional: Vec<Option<(u64, Provisional)>>,
     /// Monotonic epoch counter, bumped once per `open_epoch`. Used as the epoch
     /// IDENTITY a provisional is tagged with, instead of `epoch_offsets.len()`:
     /// that length is capped at MAX_EPOCHS, so past the cap it stops changing and
@@ -797,7 +835,7 @@ pub struct TimelineContinuity {
     warned_gap: bool,
     // The deepest reorder dip below the frontier in this epoch.
     dip_ns: i64,
-    // Set by a sink whose clock cannot move back: a forward jump is never taken back.
+    /// Set by a sink whose clock cannot move back: a forward jump is never taken back.
     pub forward_only: bool,
     // Without video: the sound track that drives the epochs, the first one heard.
     sound: Option<usize>,
@@ -808,6 +846,7 @@ pub struct TimelineContinuity {
 const MAX_EPOCHS: usize = 64;
 
 impl TimelineContinuity {
+    /// A timeline without clip marks: joins are found from jumps in the timestamps.
     pub fn new() -> Self {
         Self::default()
     }
@@ -824,8 +863,8 @@ impl TimelineContinuity {
         self.sound == Some(track)
     }
 
-    // Corrector driven by a title's PlayItem marks where they exist, else `Self::new`'s
-    // inference.
+    /// Corrector driven by a title's PlayItem marks where they exist, else `Self::new`'s
+    /// inference.
     pub fn with_clips(clips: &[titles::Clip]) -> Self {
         // Only marks on the PES clock plan seams: marks on another clock (HD DVD XPL times)
         // would drop content the PTS wasn't measured against, so those keep inference.
@@ -838,8 +877,8 @@ impl TimelineContinuity {
         }
     }
 
-    // Total frames dropped for falling outside the playlist's clip marks. Zero without a seam
-    // plan.
+    /// Total frames dropped for falling outside the playlist's clip marks. Zero without a seam
+    /// plan.
     pub fn dropped_total(&self) -> u64 {
         self.seams.as_ref().map_or(0, |p| p.dropped_total())
     }
@@ -908,8 +947,8 @@ impl TimelineContinuity {
         self.check_drops(dropped, written)
     }
 
-    /// Report the pictures of `tracks` (all when `None`) lost to damaged timestamps, to the log
-    /// and to the run's loss count. Taken: a second call adds nothing.
+    /// Report the pictures of `tracks` (all when `None`) that damaged timestamps cost or
+    /// misplaced, to the log and to the run's loss count. Taken: a second call adds nothing.
     pub fn report_damaged(&mut self, tracks: Option<&[usize]>, lost: Option<&crate::LostUnits>) {
         let Some(plan) = &mut self.seams else { return };
         let mut damaged = 0u64;
@@ -925,15 +964,15 @@ impl TimelineContinuity {
             target: "packetizer",
             damaged,
             "pictures with a damaged timestamp were dropped, with the pictures that predict \
-             from them"
+             from them, or kept at a wrong time"
         );
         if let Some(lost) = lost {
             lost.add(damaged);
         }
     }
 
-    // Map a raw PES PTS onto the output timeline, or `None` to drop the frame (only ever
-    // happens under a SeamPlan). Sinks call `map_picture`.
+    /// Map a raw PES PTS onto the output timeline, or `None` to drop the frame (only ever
+    /// happens under a SeamPlan). Sinks call `map_picture`.
     #[cfg(any(test, feature = "test-util"))]
     pub fn map(
         &mut self,
@@ -973,8 +1012,8 @@ impl TimelineContinuity {
         )
     }
 
-    // `map`, and for a video picture (`pic`) a seam plan also drops it when it predicts
-    // from a picture the marks dropped.
+    /// `map`, and for a video picture (`pic`) a seam plan also drops it when it predicts
+    /// from a picture the marks dropped.
     #[inline]
     pub fn map_picture(
         &mut self,
@@ -999,13 +1038,44 @@ impl TimelineContinuity {
                 // Keep the frontier meaningful for anything that reads it, and
                 // keep `offset_ns` reporting the correction actually applied.
                 if drives_epoch {
-                    self.high_ns = Some(self.high_ns.map_or(p, |h| h.max(p)));
+                    let high = self.high_ns.unwrap_or(p);
+                    self.high_ns = Some(high.max(p));
+                    let far = p.saturating_sub(high).saturating_abs() > DISCONTINUITY_BACKSTEP_NS;
+                    if pic.is_some() && (far || self.away.is_some()) {
+                        self.planned_leap(p, high, track);
+                    }
                 }
                 self.offset_ns = p.saturating_sub(raw_pts_ns);
             }
             return placed;
         }
+        if drives_epoch {
+            self.keyframe = pic.is_some_and(|p| p.keyframe);
+        }
         Some(self.adjust(raw_pts_ns, drives_epoch, track))
+    }
+
+    // Under a seam plan: a picture placed far off the frontier, or one soon after it. A return to
+    // where the leap left proves the times since damaged, and the frontier goes back.
+    #[cold]
+    fn planned_leap(&mut self, placed: i64, high: i64, track: usize) {
+        let Some(a) = self.away.take() else {
+            self.away = Some(self.leave(high, true));
+            return;
+        };
+        let seen = a.seen + 1;
+        if placed.saturating_sub(a.before).saturating_abs() <= JUMP_RETURN_NS {
+            self.high_ns = Some(a.before.max(placed));
+            if high > a.before {
+                self.damaged_above = Some(a.before);
+            }
+            let plan = self.seams.as_mut();
+            if let Some(pos) = plan.and_then(|p| p.cursors.get_mut(track)) {
+                pos.damaged = pos.damaged.saturating_add(u64::from(seen));
+            }
+        } else if seen < JUMP_PICTURES {
+            self.away = Some(Away { seen, ..a });
+        }
     }
 
     // Place a passive track's frame: it never advances the frontier and never opens an
@@ -1057,8 +1127,15 @@ impl TimelineContinuity {
         if mapped <= high.saturating_add(DISCONTINUITY_BACKSTEP_NS) {
             return mapped;
         }
-        // A lagging tail frame of an earlier epoch, which the new offset would fling ahead.
-        if let Some(placed) = self.straggler_offset(raw) {
+        // A lagging tail frame of an earlier epoch, which the new offset would fling ahead. A
+        // track that restarted ahead of its video has none.
+        if self.provisional[track].is_none()
+            && let Some(placed) = self.straggler_offset(raw)
+        {
+            if self.closed_at.len() <= track {
+                self.closed_at.resize(track + 1, None);
+            }
+            self.closed_at[track] = Some((raw, placed));
             return placed;
         }
         // While the video's step back may still prove damaged, a track that did not step
@@ -1085,7 +1162,7 @@ impl TimelineContinuity {
         }
         let fell = step.is_some_and(|s| s < -DISCONTINUITY_BACKSTEP_NS);
         let rose = step.is_some_and(|s| s > DISCONTINUITY_BACKSTEP_NS);
-        let provisional = self.provisional[track].map(|(_, o)| o);
+        let provisional = self.provisional[track].map(|(_, p)| p);
         let back = if provisional.is_some() { rose } else { fell };
         if let Some(left) = self.left_raw[track]
             && raw >= left.saturating_sub(JUMP_RETURN_NS)
@@ -1096,10 +1173,31 @@ impl TimelineContinuity {
             self.left_raw[track] = None;
             return self.offset_ns;
         }
-        if let Some(offset) = provisional {
-            return offset;
-        }
         let prev = step.map(|s| raw.saturating_sub(s));
+        if let Some(own) = provisional {
+            let Some(prev) = prev.filter(|_| rose || fell) else {
+                return own.offset;
+            };
+            let next = match own.left {
+                // Back where an earlier far step left: that step was damage.
+                Some((left, offset))
+                    if (0..=JUMP_RETURN_NS).contains(&raw.saturating_sub(left)) =>
+                {
+                    Provisional { offset, left: None }
+                }
+                // A fall is one more join whose video has not come.
+                _ => Provisional {
+                    offset: if fell {
+                        self.offset_behind(raw, high, Some(prev.saturating_add(own.offset)))
+                    } else {
+                        own.offset
+                    },
+                    left: Some((prev, own.offset)),
+                },
+            };
+            self.provisional[track] = Some((self.epoch_seq, next));
+            return next.offset;
+        }
         let ahead = mapped.saturating_sub(high);
         if ahead.saturating_abs() <= DISCONTINUITY_BACKSTEP_NS {
             self.left_raw[track] = None;
@@ -1107,15 +1205,33 @@ impl TimelineContinuity {
             self.left_raw[track] = self.left_raw[track].or(prev);
         } else if fell && ahead < 0 {
             self.left_raw[track] = self.left_raw[track].or(prev);
-            let offset = self
-                .offset_ns
-                .saturating_sub(ahead)
-                .saturating_add(DISCONTINUITY_GAP_NS)
-                .saturating_add(self.dip_ns);
-            self.provisional[track] = Some((self.epoch_seq, offset));
+            // The video can lag what this track played. A last output over FORWARD_JUMP_NS ahead
+            // of it had a damaged time.
+            let last = prev
+                .map(|p| self.placed_at(track, p, self.offset_ns))
+                .filter(|l| l.saturating_sub(high) <= FORWARD_JUMP_NS);
+            let offset = self.offset_behind(raw, high, last);
+            self.provisional[track] = Some((self.epoch_seq, Provisional { offset, left: None }));
             return offset;
         }
         self.offset_ns
+    }
+
+    // Where the last frame of `track`, at raw time `last`, went: by `offset`, unless none came
+    // since the epoch opened.
+    fn placed_at(&self, track: usize, last: i64, offset: i64) -> i64 {
+        match self.closed_at.get(track) {
+            Some(Some((raw, placed))) if *raw == last => *placed,
+            _ => last.saturating_add(offset),
+        }
+    }
+
+    // The offset that places `raw` just after the frontier and after the track's `last` output.
+    fn offset_behind(&self, raw: i64, high: i64, last: Option<i64>) -> i64 {
+        let end = high.saturating_add(self.dip_ns);
+        last.map_or(end, |l| l.max(end))
+            .saturating_add(DISCONTINUITY_GAP_NS)
+            .saturating_sub(raw)
     }
 
     // Whether the clock is back where an open step left it. Restores the offset and frontier
@@ -1140,7 +1256,11 @@ impl TimelineContinuity {
             } else {
                 late
             };
-            a.kept
+            // A single picture stamped far back can pass before any other track has a frame. In
+            // a title of pictures alone a still, a keyframe each, can fit by chance.
+            let other_tracks = self.last_raw_ns.iter().any(Option::is_some);
+            let lone = rebased && a.seen == 0 && (other_tracks || !self.keyframe);
+            (a.kept || lone)
                 && !(rebased && above)
                 && at >= a.before.saturating_sub(a.dip)
                 && at <= a.before.saturating_add(a.dip).saturating_add(late)
@@ -1184,6 +1304,14 @@ impl TimelineContinuity {
             self.epoch_offsets.remove(0);
         }
         self.epoch_offsets.push((self.offset_ns, high));
+        self.closed_at = (0..self.last_raw_ns.len())
+            .map(|t| {
+                let raw = self.last_raw_ns[t]?;
+                let own = self.provisional[t].filter(|(seq, _)| *seq == self.epoch_seq);
+                let offset = own.map_or(self.offset_ns, |(_, p)| p.offset);
+                Some((raw, self.placed_at(t, raw, offset)))
+            })
+            .collect();
         // Advance the monotonic epoch identity so any provisional captured in the
         // just-closed epoch retires, regardless of the ring buffer's length cap.
         self.epoch_seq = self.epoch_seq.saturating_add(1);
@@ -1196,28 +1324,30 @@ impl TimelineContinuity {
         self.dip_ns = 0;
     }
 
-    // The output timestamp above which emitted video proved damaged, once.
+    /// The output timestamp above which emitted video proved damaged, once.
     pub fn take_damaged_above(&mut self) -> Option<i64> {
         self.damaged_above.take()
     }
 
-    // The offset of the epoch a straggler actually belongs to: the retained epoch that lands it
-    // CLOSEST BELOW its own frontier.
+    // The offset of the epoch a straggler actually belongs to: the newest retained one in whose
+    // tail it lands.
     fn straggler_offset(&self, raw_pts_ns: i64) -> Option<i64> {
         self.epoch_offsets
             .iter()
+            .rev()
             .map(|(o, closing)| (raw_pts_ns.saturating_add(*o), *closing))
-            // In the TAIL of that epoch (at/just below where it ended); far below
-            // is a later epoch's normal frame, and demoting it mis-times it by a clip.
-            .filter(|(m, closing)| {
-                *m <= *closing && *m >= closing.saturating_sub(DISCONTINUITY_BACKSTEP_NS)
+            // In the TAIL of that epoch, which sound plays out a little past the last picture;
+            // far below, or well above, is a later epoch's normal frame, and demoting it mis-times
+            // it by a clip.
+            .find(|(m, closing)| {
+                *m <= closing.saturating_add(CLIP_START_TOLERANCE_NS)
+                    && *m >= closing.saturating_sub(DISCONTINUITY_BACKSTEP_NS)
             })
             .map(|(m, _)| m)
-            .max()
     }
 
-    // Map a raw PES PTS (ns) onto the continuous timeline. `drives_epoch` is true only for the
-    // primary video track.
+    /// Map a raw PES PTS (ns) onto the continuous timeline. `drives_epoch` is true only for the
+    /// primary video track.
     #[inline]
     pub fn adjust(&mut self, raw_pts_ns: i64, drives_epoch: bool, track: usize) -> i64 {
         // Passive track: ride the current epoch's offset. Never advance the

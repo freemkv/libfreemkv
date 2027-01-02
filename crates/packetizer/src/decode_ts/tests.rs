@@ -751,15 +751,26 @@ fn vfr_pulldown_and_dropped_frames_stay_conformant() {
         .enumerate()
         .map(|(i, (&o, t))| (display[o], mpeg2_frame((i == 0).then_some(false), t, 3)))
         .collect();
-    let dropped: Vec<_> = all
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| ![5, 8, 9].contains(i))
-        .map(|(_, f)| f.clone())
-        .collect();
-    for frames in [all, dropped] {
+    // I and P decode when the anchor before them is shown, the first one frame early.
+    let mut want = [None; 13];
+    for (i, dts) in [
+        (0, B - F),
+        (1, display[0]),
+        (4, display[3]),
+        (7, display[6]),
+        (10, display[9]),
+    ] {
+        want[i] = Some(dts);
+    }
+    let cases: [&[usize]; 2] = [&[], &[5, 8, 9]];
+    for lost in cases {
+        let (frames, want): (Vec<_>, Vec<_>) = (all.iter().cloned().zip(want).enumerate())
+            .filter(|(i, _)| !lost.contains(i))
+            .map(|(_, x)| x)
+            .unzip();
         let mut d = mpeg2();
         let dts = run(&mut d, &frames);
+        assert_eq!(dts, want, "without {lost:?}");
         assert_conformant(&frames, &dts);
         assert_eq!(d.counters(), DtsCounters::default());
     }

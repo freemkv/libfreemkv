@@ -4,6 +4,7 @@ use std::fmt;
 use std::mem::discriminant;
 use udf::SectorRead;
 
+/// A result with this crate's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Why a disc's titles, or one of the files that describe them, cannot be read.

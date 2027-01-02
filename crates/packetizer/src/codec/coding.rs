@@ -6,7 +6,7 @@
 /// Coding/prediction type of a coded picture, mapped to the three families the
 /// muxer cares about (cue/keyframe marking, B-frame ordering). Each codec maps
 /// its own picture/slice type onto this:
-/// - MPEG-2 `picture_coding_type` (ISO/IEC 13818-2 §6.3.8): 1→I, 2→P, 3→B.
+/// - MPEG-2 `picture_coding_type` (ISO/IEC 13818-2 §6.3.9): 1→I, 2→P, 3→B.
 /// - H.264/HEVC: slice type / IDR detection → I for intra-coded keyframes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodingType {
@@ -68,9 +68,11 @@ pub struct Hdr10Metadata {
     /// Stored here in that SAME SEI order; the muxer maps to Matroska's R/G/B
     /// element layout. Units of 0.00002 (chromaticity).
     pub display_primaries_x: [u16; 3],
+    /// The y coordinates, in the same order and units.
     pub display_primaries_y: [u16; 3],
     /// `white_point_x` / `white_point_y` in units of 0.00002 (chromaticity).
     pub white_point_x: u16,
+    /// See `white_point_x`.
     pub white_point_y: u16,
     /// `max_display_mastering_luminance` in units of 0.0001 cd/m².
     pub max_display_mastering_luminance: u32,

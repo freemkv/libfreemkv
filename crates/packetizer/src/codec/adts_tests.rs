@@ -1104,7 +1104,7 @@ fn spec_protection_absent_selects_the_crc() {
 }
 
 // [13818-7 §8.1.1.2] frame_length: "Length of the frame including headers and error_check
-// in bytes". So it can never be shorter than those headers.
+// in bytes". So it is always longer than those headers.
 #[test]
 fn spec_frame_length_includes_headers_and_error_check() {
     let mut p = AdtsParser::new();
@@ -1117,12 +1117,14 @@ fn spec_frame_length_includes_headers_and_error_check() {
             ..LC_44K_STEREO
         };
         assert!(adts_frame_len(&short.bytes()).is_none());
-        let ok = Adts {
+        let sized = |len| Adts {
             protection_absent: absent,
-            len: floor,
+            len,
             ..LC_44K_STEREO
         };
-        assert!(ok.frame_len().is_some());
+        // A raw_data_block() is never empty.
+        assert_eq!(sized(floor).frame_len(), None);
+        assert_eq!(sized(floor + 1).frame_len(), Some(floor + 1));
     }
 }
 
@@ -2449,4 +2451,147 @@ fn a_false_first_header_does_not_set_the_config() {
     p.parse(&make_pes([head, frames].concat(), Some(90_000)));
     assert!(clean.codec_private().is_some());
     assert_eq!(p.codec_private(), clean.codec_private());
+}
+
+// A header that says nothing follows it is damage: one lost frame, not an empty one.
+#[test]
+fn a_frame_with_no_payload_is_lost() {
+    let mut seed = 47;
+    let data = [
+        frame48(&mut seed, 200),
+        frame48(&mut seed, 200),
+        frame48(&mut seed, 0),
+        frame48(&mut seed, 200),
+        frame48(&mut seed, 200),
+    ];
+    let mut p = AdtsParser::new();
+    let mut f = p.parse(&make_pes(data.concat(), Some(0)));
+    f.extend(p.flush());
+    assert_eq!(pts(&f), [0, 1, 3, 4].map(|k| k * D48));
+    assert!(f.iter().all(|f| f.data.len() == 200));
+    assert_eq!(p.lost_units(), 1);
+}
+
+#[test]
+fn a_false_first_header_running_past_its_packet_is_not_believed() {
+    let mut seed = 53;
+    let mut head = adts_frame(0);
+    declare(&mut head, 2448);
+    head.extend(noise(&mut seed, 593));
+    let frames: Vec<Vec<u8>> = (0..6).map(|_| frame48(&mut seed, 593)).collect();
+    let mut p = AdtsParser::new();
+    let mut f = p.parse(&make_pes(head, Some(0)));
+    for (i, frame) in (1..).zip(&frames) {
+        f.extend(p.parse(&make_pes(frame.clone(), Some(i * SLOT48))));
+    }
+    f.extend(p.flush());
+    let got: Vec<&[u8]> = f.iter().map(|f| &f.data[..]).collect();
+    let want: Vec<&[u8]> = frames.iter().map(|f| &f[7..]).collect();
+    assert_eq!(got, want);
+    assert_slots(&f, &[1, 2, 3, 4, 5, 6]);
+    assert_eq!(p.codec_private(), Some(vec![0x11, 0x90]));
+    assert_eq!(p.config_changes(), 0);
+}
+
+// The header of a frame still on its way sets no config.
+#[test]
+fn the_config_waits_for_a_whole_frame() {
+    let mut seed = 59;
+    let frame = frame48(&mut seed, 593);
+    let mut p = AdtsParser::new();
+    assert!(
+        p.parse(&make_pes(frame[..100].to_vec(), Some(0)))
+            .is_empty()
+    );
+    assert_eq!(p.codec_private(), None);
+    assert_eq!(p.parse(&make_pes(frame[100..].to_vec(), None)).len(), 1);
+    assert_eq!(p.codec_private(), Some(vec![0x11, 0x90]));
+}
+
+// A frame with a CRC and two raw data blocks, which the parser does not carry.
+fn unsupported_frame(seed: &mut u64) -> Vec<u8> {
+    let mut f = frame48(seed, 300);
+    f[1] = 0xF0; // protection_absent = 0
+    f[6] |= 1;
+    f
+}
+
+#[test]
+fn every_unsupported_frame_is_counted() {
+    let mut seed = 61;
+    let data: Vec<u8> = (0..10).flat_map(|_| unsupported_frame(&mut seed)).collect();
+    let mut p = AdtsParser::new();
+    assert!(p.parse(&make_pes(data, Some(0))).is_empty());
+    assert!(p.flush().is_empty());
+    assert_eq!(p.lost_units(), 10);
+}
+
+// A good frame ahead of them hides neither the count nor the warning.
+#[test]
+fn unsupported_frames_behind_a_good_one_are_counted_and_reported() {
+    let mut seed = 67;
+    let (frames, events) = crate::testlog::capture(|| {
+        let mut data = frame48(&mut seed, 300);
+        data.extend((0..3).flat_map(|_| unsupported_frame(&mut seed)));
+        data.extend(frame48(&mut seed, 300));
+        let mut p = AdtsParser::new();
+        let mut f = p.parse(&make_pes(data, Some(0)));
+        f.extend(p.flush());
+        assert_eq!(p.lost_units(), 3);
+        f
+    });
+    assert_eq!(frames.len(), 2);
+    let warned = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("with a CRC"));
+    assert_eq!(warned.count(), 1);
+}
+
+#[test]
+fn a_track_with_data_and_no_frame_is_counted() {
+    let mut data = vec![0x11; 300];
+    data[0] = 0xFF; // a damaged sync
+    let mut p = AdtsParser::new();
+    for i in 0..3 {
+        let f = p.parse(&make_pes(data.clone(), Some(i * SLOT48)));
+        assert!(f.is_empty());
+    }
+    assert!(p.flush().is_empty());
+    assert_eq!(p.lost_units(), 1);
+}
+
+#[test]
+fn a_track_of_packets_without_any_header_is_reported() {
+    let (_, events) = crate::testlog::capture(|| {
+        let mut p = AdtsParser::new();
+        for i in 0..3 {
+            p.parse(&make_pes(vec![0x56, 0xE0, 0x05], Some(i * SLOT48)));
+        }
+        p.flush();
+    });
+    let packets: Vec<Option<String>> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .filter(|e| e.message().contains("without any frame header"))
+        .map(|e| e.field("packets").map(str::to_string))
+        .collect();
+    assert_eq!(packets, [Some("3".to_string())]);
+}
+
+#[test]
+fn a_cut_first_frame_ahead_of_a_damaged_one_is_kept() {
+    let mut seed = 67;
+    let frames: Vec<Vec<u8>> = (0..5).map(|_| frame48(&mut seed, 593)).collect();
+    let mut sent = frames.clone();
+    sent[1][2] |= 0x3C; // reserved sampling_frequency_index
+    let sent = sent.concat();
+    let mut p = AdtsParser::new();
+    let mut f = p.parse(&make_pes(sent[..400].to_vec(), Some(0)));
+    f.extend(p.parse(&make_pes(sent[400..].to_vec(), None)));
+    f.extend(p.flush());
+    let got: Vec<&[u8]> = f.iter().map(|f| &f.data[..]).collect();
+    let want: Vec<&[u8]> = [0, 2, 3, 4].map(|i: usize| &frames[i][7..]).to_vec();
+    assert_eq!(got, want);
+    assert_slots(&f, &[0, 2, 3, 4]);
+    assert_eq!(p.lost_units(), 1);
 }

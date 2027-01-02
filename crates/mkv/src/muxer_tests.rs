@@ -3322,8 +3322,28 @@ fn subtitles_beside_a_silent_sound_track_are_written() {
 
 // The block times, in ticks, of one AC-3 track written at `times_ms`.
 fn sound_block_ticks(times_ms: &[i64]) -> Vec<i64> {
-    let frames: Vec<(usize, i64)> = times_ms.iter().map(|&ms| (0, ms)).collect();
-    block_ticks(&sound_mux(&[make_audio_track()], &frames))
+    sound_blocks_at(times_ms.iter().map(|ms| ms * 1_000_000))
+}
+
+fn sound_blocks_at(times_ns: impl Iterator<Item = i64>) -> Vec<i64> {
+    let data = finish_written(&[make_audio_track()], |m| {
+        for ns in times_ns {
+            m.write_frame(0, ns, true, &[1; 8], None, None).unwrap();
+        }
+    });
+    block_ticks(&data.expect("finishes"))
+}
+
+// A clean TrueHD track whose clock steps back: every block is later than the one before, and the
+// sound is at its own time again behind them.
+#[test]
+fn truehd_blocks_rise_where_the_clock_steps_back() {
+    use packetizer::test_util::{TRUEHD_EARLY_TIMES, truehd_frames};
+    let frames = truehd_frames(0, &TRUEHD_EARLY_TIMES);
+    let at = sound_blocks_at(frames.iter().map(|f| f.pts));
+    assert_eq!(at.len(), 8);
+    assert!(at.windows(2).all(|w| w[1] > w[0]), "{at:?}");
+    assert_eq!(at[7] - at[0], 50, "{at:?}");
 }
 
 // Without video the sound itself must open a new epoch where the clock restarts.

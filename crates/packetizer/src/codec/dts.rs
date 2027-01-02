@@ -54,7 +54,11 @@ pub struct DtsParser {
     /// Bytes discarded outside any access unit.
     unframed: usize,
     /// Access units lost to the buffer limit, by the track's core size; at least one each time.
+    /// Also whole DTS Express frames discarded before the track was known to be that, at a gap or
+    /// end, or once it is.
     evicted: u64,
+    /// DTS Express frames discarded while the track could still be another.
+    early_exss: u64,
     /// Bytes discarded since the last core of a core-only track.
     stray: usize,
     /// No core since the last gap: what is discarded is the fragment it left.
@@ -88,6 +92,7 @@ impl Default for DtsParser {
 }
 
 impl DtsParser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             acc: super::pesbuf::PesBuf::with_capacity(32768),
@@ -98,6 +103,7 @@ impl DtsParser {
             fed: false,
             unframed: 0,
             evicted: 0,
+            early_exss: 0,
             stray: 0,
             behind_gap: false,
             core_seen: false,
@@ -165,6 +171,8 @@ impl DtsParser {
         };
         if p > 0 {
             self.unframed += p;
+            // Behind a whole frame it is a damaged one.
+            self.early_exss += u64::from(self.early_exss > 0);
             self.drain_front(p);
         }
         let buf = self.acc.as_slice();
@@ -190,9 +198,13 @@ impl DtsParser {
         }
         if chained == EXSS_ONLY_MIN_CHAIN {
             self.exss_only = true;
+            // The frames dropped on the way here were of the track.
+            self.evicted += std::mem::take(&mut self.early_exss);
         } else {
             // Chain broken: drop the leading extension (or bogus sync) and rescan.
-            let first = plausible_exss_size(buf).unwrap_or(SYNCWORD_BYTES);
+            let size = plausible_exss_size(buf);
+            self.early_exss += u64::from(size.is_some());
+            let first = size.unwrap_or(SYNCWORD_BYTES);
             self.unframed += first;
             self.drain_front(first);
         }
@@ -817,7 +829,7 @@ impl CodecParser for DtsParser {
         let mut out = Vec::new();
         self.flush_tail(&mut out);
         // Data came, and never a frame or a fault: say so rather than end silently.
-        if self.fed && self.tally.is_untouched() {
+        if self.fed && self.tally.is_untouched() && self.evicted == 0 {
             let pts = self.continuation_base_ns();
             self.tally
                 .record_collateral_drop(pts, 0, self.unframed, "no-frame");
@@ -903,6 +915,22 @@ impl DtsParser {
             let bytes = left.len();
             let pts = self.front_pts();
             self.tally.record_edge_drop(pts, 0, bytes, "truncated");
+        } else if !self.core_seen {
+            // Too few DTS Express frames in a row to know the track by. The tally would excuse
+            // them as drops ahead of the first kept unit.
+            let (mut at, mut frames) = (0, std::mem::take(&mut self.early_exss));
+            while let Some(tail) = left.get(at..)
+                && tail.starts_with(&DTS_HD_EXT_SYNC)
+                && let Some(n) = plausible_exss_size(tail)
+                && n <= tail.len()
+            {
+                at += n;
+                frames += 1;
+            }
+            if frames > 0 {
+                tracing::warn!(target: "packetizer", frames, "dts: extension frames with no core were too few to frame before a gap or the end; they are lost");
+                self.evicted += frames;
+            }
         }
         self.clear_acc();
     }
@@ -1327,9 +1355,9 @@ pub(crate) const DTS_AMODE_CHANNELS: [u8; DTS_AMODE_COUNT as usize] =
 // Core EXT_AUDIO_ID of the XCh extension: one discrete rear-centre channel (DTS-ES 6.1).
 pub(crate) const DTS_EXT_AUDIO_XCH: u32 = 0;
 
-// Channel count of one access unit, for Matroska Channels: the first EXSS asset's
-// `nuTotalNumChs` when present (DTS-HD 7.1 carries a 5.1 core), else the core header.
-// `None` when neither can be read. See also `lacks_channel_total`.
+/// Channel count of one access unit, for Matroska Channels: the first EXSS asset's
+/// `nuTotalNumChs` when present (DTS-HD 7.1 carries a 5.1 core), else the core header.
+/// `None` when neither can be read. See also `lacks_channel_total`.
 pub fn au_channels(au: &[u8]) -> Option<u8> {
     if au.starts_with(&DTS_HD_EXT_SYNC) {
         return exss_total_channels(au);

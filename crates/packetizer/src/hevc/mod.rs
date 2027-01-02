@@ -7,9 +7,9 @@ use titles::Codec;
 /// Annex B 4-byte start code.
 pub(crate) const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
-// Convert a HEVCDecoderConfigurationRecord (hvcC) into Annex B NAL units. Single source of
-// truth for hvcC -> Annex B across all muxers (HEVC ES, BD-TS, standard MPEG-TS) — do not
-// reimplement.
+/// Convert a HEVCDecoderConfigurationRecord (hvcC) into Annex B NAL units. Single source of
+/// truth for hvcC -> Annex B across all muxers (HEVC ES, BD-TS, standard MPEG-TS) — do not
+/// reimplement.
 pub fn hvcc_to_annex_b(hvcc: &[u8]) -> Option<Vec<u8>> {
     let (out, truncated) = hvcc_parse(hvcc);
     if truncated {
@@ -73,8 +73,8 @@ fn hvcc_parse(hvcc: &[u8]) -> (Option<Vec<u8>>, bool) {
 /// ISO/IEC 14496-15 records declare as `lengthSizeMinusOne = 3`.
 pub(crate) const DEFAULT_NAL_LENGTH_SIZE: usize = 4;
 
-// Octets per NAL length prefix for `record`'s track, per avcC/hvcC's lengthSizeMinusOne field
-// (ISO/IEC 14496-15). Falls back to DEFAULT_NAL_LENGTH_SIZE.
+/// Octets per NAL length prefix for `record`'s track, per avcC/hvcC's lengthSizeMinusOne field
+/// (ISO/IEC 14496-15). Falls back to DEFAULT_NAL_LENGTH_SIZE.
 pub fn nal_length_size(codec: Codec, record: Option<&[u8]>) -> usize {
     let field_offset = match codec {
         Codec::H264 => 4,
@@ -100,7 +100,7 @@ pub(crate) fn prefix_len(prefix: &[u8]) -> usize {
     (prefix.iter()).fold(0usize, |a, &b| (a << 8) | usize::from(b))
 }
 
-// `(offset of the length prefix, NAL)` for each whole non-empty NAL of length-prefixed `data`.
+/// `(offset of the length prefix, NAL)` for each whole non-empty NAL of length-prefixed `data`.
 pub fn prefixed_nals(data: &[u8], n: usize) -> impl Iterator<Item = (usize, &[u8])> {
     let mut at = 0;
     std::iter::from_fn(move || {
@@ -116,8 +116,8 @@ pub fn prefixed_nals(data: &[u8], n: usize) -> impl Iterator<Item = (usize, &[u8
     })
 }
 
-// Bytes after the last whole NAL of length-prefixed `data`: a damaged or cut end. Zero padding
-// is none.
+/// Bytes after the last whole NAL of length-prefixed `data`: a damaged or cut end. Zero padding
+/// is none.
 pub fn cut_tail(data: &[u8], n: usize) -> usize {
     let n = clamp_length_size(n);
     let mut at = 0;
@@ -139,13 +139,13 @@ pub fn cut_tail(data: &[u8], n: usize) -> usize {
     0
 }
 
-// Whether `data` holds at least one whole non-empty NAL.
+/// Whether `data` holds at least one whole non-empty NAL.
 pub fn has_nal(data: &[u8], n: usize) -> bool {
     prefixed_nals(data, clamp_length_size(n)).next().is_some()
 }
 
-// Whether `data` carries a parameter set of its own (H.264 SPS, PPS, subset SPS; HEVC VPS,
-// SPS, PPS).
+/// Whether `data` carries a parameter set of its own (H.264 SPS, PPS, subset SPS; HEVC VPS,
+/// SPS, PPS).
 pub fn carries_param_sets(codec: Codec, data: &[u8], n: usize) -> bool {
     prefixed_nals(data, clamp_length_size(n)).any(|(_, nal)| match codec {
         Codec::H264 => matches!(nal[0] & 0x1F, 7 | 8 | 15),
@@ -154,19 +154,21 @@ pub fn carries_param_sets(codec: Codec, data: &[u8], n: usize) -> bool {
     })
 }
 
-// What a lost keyframe takes along: all up to the next keyframe, then that one's leading
-// pictures, unless it is an IDR.
+/// What a lost keyframe takes along: all up to the next keyframe, then that one's leading
+/// pictures, unless it is an IDR.
 #[derive(Default, Clone, Copy)]
 pub enum KeyLoss {
+    /// No keyframe is missing.
     #[default]
     None,
+    /// A keyframe was lost; nothing is written until the next one.
     Waiting,
-    // Resumed on a keyframe of this time; `true` while it was the last unit.
+    /// Resumed on a keyframe of this time; `true` while it was the last unit.
     Resumed(i64, bool),
 }
 
 impl KeyLoss {
-    // Whether the unit is written. An empty one always is, and changes nothing.
+    /// Whether the unit is written. An empty one always is, and changes nothing.
     pub fn admit(&mut self, codec: Codec, data: &[u8], n: usize, key: bool, pts: i64) -> bool {
         if data.is_empty() {
             return true;
@@ -214,9 +216,9 @@ impl KeyLoss {
     }
 }
 
-// Annex B form of length-prefixed `data`. A NAL that is not whole is left out, with all after
-// it (see `cut_tail`). `data` must not be Annex B: `00 00 00 01` reads as a 1-byte NAL.
-// A `length_size` outside 1..=4 reads as DEFAULT_NAL_LENGTH_SIZE.
+/// Annex B form of length-prefixed `data`. A NAL that is not whole is left out, with all after
+/// it (see `cut_tail`). `data` must not be Annex B: `00 00 00 01` reads as a 1-byte NAL.
+/// A `length_size` outside 1..=4 reads as DEFAULT_NAL_LENGTH_SIZE.
 pub fn append_length_prefixed_as_annex_b_sized(out: &mut Vec<u8>, data: &[u8], length_size: usize) {
     for (_, nal) in prefixed_nals(data, clamp_length_size(length_size)) {
         out.extend_from_slice(&START_CODE);
@@ -228,8 +230,8 @@ pub fn append_length_prefixed_as_annex_b_sized(out: &mut Vec<u8>, data: &[u8], l
     }
 }
 
-// Convert an AVCDecoderConfigurationRecord (avcC) into Annex B NAL units; H.264 counterpart to
-// hvcc_to_annex_b and single source of truth for avcC -> Annex B across all muxers.
+/// Convert an AVCDecoderConfigurationRecord (avcC) into Annex B NAL units; H.264 counterpart to
+/// hvcc_to_annex_b and single source of truth for avcC -> Annex B across all muxers.
 pub fn avcc_to_annex_b(avcc: &[u8]) -> Option<Vec<u8>> {
     let (out, truncated) = avcc_parse(avcc);
     if truncated {

@@ -568,6 +568,16 @@ fn every_track_is_declared_in_a_crc_valid_hdmv_pmt() {
             .any(|w| w == [0x05, 0x04, b'H', b'D', b'M', b'V']),
         "HDMV registration descriptor"
     );
+    // The CRC_32 of a section leaves zero over the whole of it (13818-1 Annex A).
+    for pid in [0, 0x0100] {
+        let of_pid = |p: &&[u8; 192]| (u16::from(p[5] & 0x1F) << 8) | u16::from(p[6]) == pid;
+        let packets = ts.as_chunks::<192>().0;
+        let packet = packets.iter().find(of_pid).expect("a PSI packet");
+        // Behind the TS header and the pointer_field.
+        let section = &packet[9..];
+        let len = 3 + (usize::from(section[1] & 0x0F) << 8 | usize::from(section[2]));
+        assert_eq!(crate::mpg::pack::crc32(&section[..len]), 0, "PID {pid:#x}");
+    }
 }
 
 // ISO/IEC 13818-7 AAC in a TS is ADTS: the raw access units are re-framed from the ASC.
@@ -1128,4 +1138,93 @@ fn damaged_video_units_are_handed_to_the_run_once() {
     assert_eq!(lost.get(), 2);
     let _ = stream.finish();
     assert_eq!(lost.get(), 2);
+}
+
+// A track whose every frame fell outside the clip marks is missing from the file. Subtitles may
+// have none inside them.
+#[test]
+fn a_track_emptied_by_the_marks_is_named() {
+    const FAR: i64 = 100_000_000_000;
+    for (shift, want) in [(FAR, vec![1usize]), (0, vec![])] {
+        let mut title = make_title();
+        title.streams.push(ac3_audio(0x1100));
+        let pgs = subtitle_stream(0x1200, Codec::Pgs);
+        title.streams.push(DiscStream::Subtitle(pgs));
+        title.codec_privates.extend([None, None]);
+        title.clips = vec![clip("00001", 0, 13 * 45_000)];
+        let mut stream = M2tsStream::create(io::sink(), &title).unwrap();
+        for i in 0..300i64 {
+            let pts = i * 40_000_000;
+            let video = pes_frame(0, pts, true, fake_idr_pes_data());
+            stream.write(&video).unwrap();
+            if i % 2 == 0 {
+                let ac3 = vec![0x0B, 0x77, 1, 2];
+                stream.write(&pes_frame(1, pts + shift, true, ac3)).unwrap();
+            }
+            if i == 10 {
+                let pgs = pes_frame(2, pts + FAR, true, vec![0x16; 8]);
+                stream.write(&pgs).unwrap();
+            }
+        }
+        assert!(stream.undelivered_streams().is_empty(), "before the end");
+        stream.finish().unwrap();
+        assert_eq!(stream.undelivered_streams(), want, "shift {shift}");
+    }
+}
+
+// A writer whose `.0`-th write fails; the ones before and after it succeed.
+struct FailOnce(usize);
+impl Write for FailOnce {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let fail = self.0 == 1;
+        self.0 = self.0.saturating_sub(1);
+        if fail {
+            return Err(io::Error::other("full"));
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// The packet of a failed write is gone, so the file cannot be finished as a good one; and
+// nothing is written behind the end.
+#[test]
+fn the_sink_is_closed_by_a_failed_write_and_by_its_end() {
+    let closed = |r: io::Result<()>| {
+        let e = r.expect_err("closed").to_string();
+        assert_eq!(e, packetizer::Error::Closed.to_string());
+    };
+    let frame = |i: i64| pes_frame(0, i * 40_000_000, true, fake_idr_pes_data());
+
+    let mut stream = M2tsStream::create(FailOnce(12), &make_title()).unwrap();
+    let failed = (0..20).position(|i| stream.write(&frame(i)).is_err());
+    assert!(failed.is_some(), "a packet write fails");
+    closed(stream.write(&frame(20)));
+    closed(stream.finish());
+    closed(stream.finish());
+
+    let mut stream = M2tsStream::create(io::sink(), &make_title()).unwrap();
+    stream.write(&frame(0)).unwrap();
+    stream.finish().unwrap();
+    closed(stream.write_owned(frame(1)));
+    stream.finish().unwrap();
+}
+
+// A clean TrueHD track whose clock steps back: every PES is later than the one before, and the
+// sound is at its own time again behind them.
+#[test]
+fn truehd_times_rise_where_the_clock_steps_back() {
+    use packetizer::test_util::{TRUEHD_EARLY_TIMES, truehd_frames};
+    let mut title = make_title();
+    title.streams.push(audio(0x1100, Codec::TrueHd));
+    title.codec_privates.push(None);
+    let mut frames = vec![pes_frame(0, 1_000_000_000, true, fake_idr_pes_data())];
+    frames.extend(truehd_frames(1, &TRUEHD_EARLY_TIMES));
+    let ts = mux_frames(&title, &frames, false);
+    let at: Vec<u64> = pes_times(&ts, 0x1100).iter().map(|t| t.0).collect();
+    assert_eq!(at.len(), 8);
+    assert!(at.windows(2).all(|w| w[1] > w[0]), "{at:?}");
+    assert_eq!(at[7] - at[0], 450, "{at:?}");
 }

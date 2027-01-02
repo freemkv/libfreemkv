@@ -120,7 +120,7 @@ fn parsers_that_derive_no_config_report_absent_never_an_empty_codec_private() {
     }
 }
 
-// A valid ADTS frame (AAC-LC, 44.1 kHz, stereo, frame_length 7) must yield
+// A valid ADTS frame (AAC-LC, 44.1 kHz, stereo, frame_length 8) must yield
 // its AudioSpecificConfig as soon as the frame is parsed.
 #[test]
 fn aac_parser_derives_audio_specific_config_from_first_frame() {
@@ -128,7 +128,7 @@ fn aac_parser_derives_audio_specific_config_from_first_frame() {
     assert_eq!(parser.codec_private(), None);
     let frames = parser.parse(&pes(
         Some(0),
-        vec![0xFF, 0xF1, 0x50, 0x80, 0x00, 0xFF, 0xFC],
+        vec![0xFF, 0xF1, 0x50, 0x80, 0x01, 0x1F, 0xFC, 0x00],
     ));
     assert_eq!(frames.len(), 1, "the frame is valid, not dropped");
     assert_eq!(parser.codec_private(), Some(vec![0x12, 0x10]));

@@ -30,7 +30,8 @@ fn reconstructs_monotonic_display_pts_from_one_anchor_per_gop() {
     // Two GOPs of 5 frames, decode order I P B P B, anchor PTS only on the
     // GOP's I (0 ns, then ~5-frames-later). Frame duration should calibrate
     // to the spacing/5 and every frame get a distinct increasing display PTS.
-    let dur = 41_708_333i64;
+    // 25 fps: not the duration assumed without a measurement.
+    let dur = 40_000_000i64;
     let mut r = SparsePtsReorder::new();
     let mut got: Vec<i64> = Vec::new();
     // The second GOP's I is anchored at its true display time, 5 frames on.

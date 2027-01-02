@@ -25,7 +25,7 @@ pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
 
 pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let sp_data = super::read_jar_file(reader, udf, "streamproperties.xml")?;
-    let infos = parse_stream_infos(&String::from_utf8_lossy(&sp_data));
+    let infos = parse_stream_infos(&crate::xml_text(&sp_data));
     if infos.is_empty() {
         return None;
     }
@@ -34,7 +34,7 @@ pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     // Per type: its numbers are lost, so file order is a guess.
     let lost = match super::read_jar_file(reader, udf, "playbackconfig.xml") {
         Some(pc_data) => {
-            let pc = String::from_utf8_lossy(&pc_data);
+            let pc = crate::xml_text(&pc_data);
             parse_playback_config(&pc, &mut map);
             lost_maps(&pc, &infos, &map)
         }

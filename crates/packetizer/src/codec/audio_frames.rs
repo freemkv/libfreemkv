@@ -24,7 +24,8 @@ use crate::timeline::DISCONTINUITY_BACKSTEP_NS;
 
 // Most bytes held after a lock while waiting for the next timestamp (see place_lock).
 const MAX_HOLD: usize = 64 * 1024;
-// Most bytes buffered across packets before the stream is judged corrupt and the packet dropped.
+// Most bytes buffered across packets: a larger packet is framed in pieces, and what frames
+// nothing at this size is dropped.
 const MAX_BUFFERED: usize = 1024 * 1024;
 // Longest search for the header behind a free-format MPEG one (the Layer II ceiling).
 const MAX_FREE_SEARCH: usize = super::mpegaudio::MAX_FREE_L2_BYTES;
@@ -103,7 +104,8 @@ pub(super) struct AudioFrames {
     framed: bool,
     anchor: Option<i64>,
     next_pts: i64,
-    // Size and duration of the last kept frame; duration is the slot length for a run's losses.
+    // Size and duration of the last frame, kept or refused; duration is the slot length for a run's
+    // losses.
     last_frame: Option<(usize, u64)>,
     // Stream key and (sum, count) of kept frame sizes under it: the VBR yardstick for byte runs.
     sizes: (u32, u64, u64),
@@ -112,6 +114,9 @@ pub(super) struct AudioFrames {
     header_due: bool,
     // After a gap no frame is locked yet, so the first one must chain like a resync lock.
     unlocked: bool,
+    // The stream's first frame goes on behind its packet: `unlocked` too, but ending with a later
+    // packet proves it as well as a chain does.
+    first_cut: bool,
     // Packets stored with no frame header, before the first header.
     raw_packets: u64,
     // With no clock since a gap, the latest PES timestamp among bytes skipped so far.
@@ -144,6 +149,7 @@ impl AudioFrames {
             last_head: [0; 4],
             header_due: false,
             unlocked: false,
+            first_cut: false,
             raw_packets: 0,
             gap_pts: None,
             unpinned: (0, 0),
@@ -164,9 +170,9 @@ impl AudioFrames {
     pub fn parse(
         &mut self,
         pes: &Packet,
-        header: impl FnMut(&[u8]) -> Option<Header>,
+        mut header: impl FnMut(&[u8]) -> Option<Header>,
     ) -> Vec<AccessUnit> {
-        let facts = PesFacts::of(pes);
+        let mut facts = PesFacts::of(pes);
         if pes.discontinuity {
             // Bytes cleared at a gap are a fragment of an AU cut by the loss, not counted as one;
             // an open run is settled from its skipped bytes.
@@ -177,6 +183,7 @@ impl AudioFrames {
             self.header_due = false;
             // The PES after a gap may start inside an AU whose payload holds a false header.
             self.unlocked = true;
+            self.first_cut = false;
             self.gap_pts = None;
         }
         if pes.data.is_empty() {
@@ -196,6 +203,12 @@ impl AudioFrames {
                 // Nothing here proves a header: the first frame must chain. Raw AAC passes as it is.
                 None => self.unlocked |= data[0] == 0xff || !self.sync.unframed,
             }
+        } else if first
+            && self.sync.unframed
+            && (self.sync.frame_len)(data).is_some_and(|n| n > data.len())
+        {
+            // Nor here: this header may be a false one that runs over the real frames behind it.
+            (self.first_cut, self.unlocked) = (!self.unlocked, true);
         }
         let headless = first && data[0] != 0xff;
         if headless && self.sync.unframed {
@@ -216,24 +229,39 @@ impl AudioFrames {
             tracing::warn!(target: "packetizer", packets = self.raw_packets, "audio packets before the first frame header were stored as they came; they may not decode");
         }
         self.framed = true;
-        // Audio PES packets are small. Refuse pathological accumulation before
-        // copying; a corrupt size must not grow memory without bound.
-        if self.buf.len().saturating_add(pes.data.len()) > MAX_BUFFERED {
-            self.clear_buf();
-            self.tally.record_drop(
-                facts.pts_ns.unwrap_or(self.next_pts),
-                0,
-                pes.data.len(),
-                "buffer-limit",
-            );
-            return Vec::new();
+        // Audio PES packets are small. One past the bound is framed in pieces, so a corrupt size
+        // cannot grow memory without bound.
+        let mut frames = Vec::new();
+        while self.buf.len() + data.len() > MAX_BUFFERED {
+            let (piece, rest) = data.split_at(MAX_BUFFERED - self.buf.len());
+            data = rest;
+            self.buf.push_with(piece, facts);
+            frames.extend(self.frame_buffered(false, &mut header));
+            if self.buf.len() == MAX_BUFFERED {
+                self.clear_buf();
+                self.tally.record_drop(
+                    facts.pts_ns.unwrap_or(self.next_pts),
+                    0,
+                    data.len(),
+                    "buffer-limit",
+                );
+                return frames;
+            }
+            // The time names the packet's first frame and the gap lies before it; where the
+            // bytes came from holds for all of them.
+            (facts.pts_ns, facts.discontinuity) = (None, false);
         }
         self.buf.push_with(data, facts);
         // Nothing the waiting lock needs has come: do not search the held bytes again.
         if self.hold && facts.pts_ns.is_none() && self.buf.len() <= MAX_HOLD {
-            return Vec::new();
+            return frames;
         }
-        self.frame_buffered(false, header)
+        let last = self.frame_buffered(false, header);
+        if frames.is_empty() {
+            return last;
+        }
+        frames.extend(last);
+        frames
     }
 
     // Offset of the first sync whose frame is chained to the next one or ends the packet.
@@ -321,6 +349,12 @@ impl AudioFrames {
                 placed = Some(p);
             }
             let Some(h) = chained.then(|| header(data)).flatten() else {
+                if chained && let Some(n) = (self.sync.frame_len)(data).filter(|&n| n <= data.len())
+                {
+                    self.drop_refused(consumed, n, placed);
+                    consumed += n;
+                    continue;
+                }
                 self.skip_byte(consumed, sync);
                 consumed += 1;
                 continue;
@@ -334,7 +368,6 @@ impl AudioFrames {
                 Some(p) => self.end_run(consumed, p),
                 None => self.anchor_after_gap(consumed),
             };
-            self.last_head = head;
             let duration = u64::from(h.samples) * 1_000_000_000 / u64::from(h.rate);
             self.backstop(head);
             if self.tally.is_poisoned() {
@@ -354,15 +387,39 @@ impl AudioFrames {
                 self.count_size(head, h.bytes);
                 self.emitted = Some(((self.sync.fixed)(&head), self.next_pts, duration));
             }
-            self.next_pts = self.next_pts.saturating_add(duration as i64);
-            self.last_frame = Some((h.bytes, duration));
-            self.header_due = true;
-            self.unlocked = false;
+            self.pass_frame(head, h.bytes, duration);
             consumed += h.bytes;
         }
         self.buf.drain(consumed);
         self.veto_end = self.veto_end.and_then(|e| e.checked_sub(consumed));
         frames
+    }
+
+    // The clock and the framing go on behind a frame.
+    fn pass_frame(&mut self, head: [u8; 4], bytes: usize, duration: u64) {
+        self.next_pts = self.next_pts.saturating_add(duration as i64);
+        self.last_head = head;
+        self.last_frame = Some((bytes, duration));
+        self.header_due = true;
+        self.unlocked = false;
+    }
+
+    // A whole frame of a kind the codec's parser refuses is one lost AU that keeps its time. Not
+    // a verified fault: the good frames of such a track stay.
+    fn drop_refused(&mut self, at: usize, bytes: usize, placed: Option<Placed>) {
+        match placed {
+            Some(p) => self.end_run(at, p),
+            None => self.anchor_after_gap(at),
+        };
+        let data = &self.buf.as_slice()[at..];
+        let head = [data[0], data[1], data[2], data[3]];
+        // Never longer than the last frame: the header may be damaged, and time lost is made up
+        // at the next timestamp (I5).
+        let own = (self.sync.frame_ns)(data).unwrap_or(0);
+        let duration = self.last_frame.map_or(own, |l| l.1.min(own));
+        self.tally
+            .record_collateral_drop(self.next_pts, duration as i64, bytes, "unsupported");
+        self.pass_frame(head, bytes, duration);
     }
 
     // Whether the packet's first byte opens a frame. A header is doubted only if its frame ends
@@ -427,7 +484,8 @@ impl AudioFrames {
     }
 
     // The chain rule of a lock: a frame counts if a valid header follows it, or if it matches
-    // the last good frame's fixed header and ends at a sync-shaped (corrupt) header or at EOS.
+    // the last good frame's fixed header (or is the cut first frame) and ends at a sync-shaped
+    // (corrupt) header or at EOS.
     // `None` waits for more bytes. Pure: no parser state is touched.
     fn locks(&self, data: &[u8], eos: bool) -> Option<bool> {
         let min_header = self.sync.min_header;
@@ -441,13 +499,17 @@ impl AudioFrames {
         };
         // At EOS, in the stream's key, ending the data or before a truncated sync (random payload
         // holds false headers that may end anywhere).
+        let first_cut = self.first_cut && self.last_frame.is_none() && self.resync.is_none();
         if next.len() < min_header {
+            if next.is_empty() && first_cut {
+                return Some(true);
+            }
             let sync_start = self.sync.may_sync(next);
             let key_ok = self.last_frame.is_none() || self.matches_last(data);
             return eos.then_some(sync_start && key_ok);
         }
         let Some(n2) = (self.sync.frame_len)(next) else {
-            return Some(self.sync.may_sync(next) && self.matches_last(data));
+            return Some(self.sync.may_sync(next) && (first_cut || self.matches_last(data)));
         };
         if self.last_frame.is_none() || self.matches_last(data) {
             return Some(true);
@@ -827,9 +889,12 @@ impl AudioFrames {
     pub fn flush_with(&mut self, header: impl FnMut(&[u8]) -> Option<Header>) -> Vec<AccessUnit> {
         let frames = self.frame_buffered(true, header);
         self.settle_run();
+        if !self.framed && self.raw_packets > 0 {
+            tracing::warn!(target: "packetizer", packets = self.raw_packets, "audio packets without any frame header were stored as they came; they may not decode");
+        }
         // Data came, and never a frame or a fault: say so rather than end silently.
         if self.framed
-            && !self.sync.unframed
+            && self.raw_packets == 0
             && self.last_frame.is_none()
             && self.tally.dropped_frames() == 0
         {
