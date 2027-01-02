@@ -754,6 +754,7 @@ fn frame_nal_types(fd: &[u8]) -> Vec<u8> {
 // avcC copy: a player re-applies avcC at every keyframe, so reverting would undo the change.
 #[test]
 fn a_bare_keyframe_reasserts_the_active_param_sets_not_the_avcc_copy() {
+    // Both PPS have id 0.
     let au = |sps: Option<u8>, pps: Option<u8>, slice: &[u8]| {
         let mut d = Vec::new();
         if let Some(b) = sps {
@@ -768,12 +769,12 @@ fn a_bare_keyframe_reasserts_the_active_param_sets_not_the_avcc_copy() {
     };
     let mut parser = H264Parser::new();
     parser.parse(&make_pes(
-        au(Some(0xAA), Some(0x11), &[0x65, 0x10]),
+        au(Some(0xAA), Some(0x91), &[0x65, 0x10]),
         Some(0),
     ));
     // Mid-title redefinition of both sets, on a non-keyframe access unit.
     let f = parser.parse(&make_pes(
-        au(Some(0xBB), Some(0x22), &[0x41, 0x9A]),
+        au(Some(0xBB), Some(0xA2), &[0x41, 0x9A]),
         Some(3000),
     ));
     assert_eq!(frame_nal_types(&f[0].data), vec![7, 8, 1]);
@@ -782,7 +783,7 @@ fn a_bare_keyframe_reasserts_the_active_param_sets_not_the_avcc_copy() {
     let n = h264_nals_in(&f[0].data);
     assert_eq!(frame_nal_types(&f[0].data), vec![7, 8, 5]);
     assert_eq!(n[0].last(), Some(&0xBB), "active SPS, not the avcC copy");
-    assert_eq!(n[1].last(), Some(&0x22), "active PPS, not the avcC copy");
+    assert_eq!(n[1].last(), Some(&0xA2), "active PPS, not the avcC copy");
 }
 
 #[test]
@@ -2037,4 +2038,47 @@ fn a_track_without_any_kept_picture_is_all_lost() {
     // Ahead of a kept picture they are a stream start.
     assert_eq!(p.parse(&pic_au(0x61, 0x88, 3)).len(), 1);
     assert_eq!(p.lost_units(), 0);
+}
+
+// Two PPS ids, both redefined since the avcC: every keyframe has the active body of each, as a
+// player goes back to the avcC there.
+#[test]
+fn a_keyframe_repeats_the_active_pps_of_every_id() {
+    // An id of 0 is coded as 1, an id of 1 as 010.
+    let (a0, a1, b0, b1, c1) = ([0xA1], [0x51], [0xB1], [0x52], [0x53]);
+    let au = |pps: &[&[u8]], slice: [u8; 2]| {
+        let mut data: Vec<u8> = pps.iter().flat_map(|b| h264_nal(0x68, b)).collect();
+        data.extend(h264_nal(slice[0], &[slice[1], 0x11]));
+        data
+    };
+    let (idr, p_slice) = ([0x65, 0x88], [0x41, 0x98]);
+    let mut first = h264_nal(0x67, &[0x42, 0x00, 0x1E, 0xAB]);
+    first.extend(au(&[&a0, &a1], idr));
+    let mut parser = H264Parser::new();
+    let mut pps_of = |n: i64, data: Vec<u8>| {
+        let f = parser.parse(&make_pes(data, Some(n * 3750)));
+        let mut bodies: Vec<u8> = h264_pps_bodies(&f[0].data).iter().map(|b| b[0]).collect();
+        bodies.sort_unstable();
+        bodies
+    };
+    assert_eq!(pps_of(0, first), [0x51, 0xA1]);
+    assert_eq!(pps_of(1, au(&[&b0, &b1], idr)), [0x52, 0xB1]);
+    assert_eq!(pps_of(2, au(&[], idr)), [0x52, 0xB1], "none in the source");
+    assert_eq!(pps_of(3, au(&[&b0], p_slice)), [0u8; 0], "nothing new");
+    assert_eq!(pps_of(4, au(&[&b0, &c1], idr)), [0x53, 0xB1], "one is new");
+    assert_eq!(pps_of(5, au(&[&b0], idr)), [0x53, 0xB1]);
+}
+
+// A PES whose bytes are overwritten holds no NAL: its picture is lost, and the next frame says so.
+#[test]
+fn a_packet_without_a_start_code_is_a_lost_picture() {
+    let mut p = primed();
+    for data in [vec![0; 4000], vec![0x5A; 4000]] {
+        assert!(p.parse(&make_pes(data, Some(3750))).is_empty());
+    }
+    // A delimiter alone is none.
+    assert!(p.parse(&make_pes(h264_nal(0x09, &[0xF0]), None)).is_empty());
+    assert_eq!(p.lost_units(), 2);
+    assert!(p.parse(&pic_au(0x41, 0x98, 3))[0].discontinuity);
+    assert!(!p.parse(&pic_au(0x41, 0x98, 4))[0].discontinuity);
 }

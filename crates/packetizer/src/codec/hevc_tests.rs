@@ -2159,3 +2159,74 @@ fn parameter_sets_that_came_with_a_dropped_rasl_go_to_the_next_kept_picture() {
         );
     }
 }
+
+// As for H.264: a keyframe has the active PPS of every id, and a PES without a NAL is a loss.
+#[test]
+fn a_keyframe_repeats_the_active_pps_of_every_id() {
+    let au = |pps: &[[u8; 2]]| {
+        let mut data: Vec<u8> = pps.iter().flat_map(|b| nal_bytes(NAL_PPS, b)).collect();
+        data.extend(nal_bytes(19, &[0xEC]));
+        data
+    };
+    // An id of 0 is coded as 1, an id of 1 as 010.
+    let (a, b) = ([[0xC0, 1], [0x50, 1]], [[0xC0, 2], [0x50, 2]]);
+    let mut p = HevcParser::new();
+    p.parse(&make_pes(au(&a), Some(0)));
+    p.parse(&make_pes(au(&b), Some(3750)));
+    let f = p.parse(&make_pes(au(&[]), Some(7500)));
+    assert_eq!(types_of(&f[0].data), [34, 34, 19]);
+    let bodies: Vec<&[u8]> = nals_of(&f[0].data).iter().map(|n| &n[2..]).collect();
+    assert_eq!(bodies[..2], [&b[0][..], &b[1]]);
+}
+
+#[test]
+fn a_packet_without_a_start_code_is_a_lost_picture() {
+    let mut p = primed();
+    assert!(p.parse(&make_pes(vec![0x5A; 4000], Some(3750))).is_empty());
+    assert_eq!(p.lost_units(), 1);
+    let next = p.parse(&make_pes(nal_bytes(1, &[0xD0]), Some(7500)));
+    assert!(next[0].discontinuity);
+}
+
+// H.265 §8.1.3: the picture after an end of sequence has NoRaslOutputFlag 1, so its RASL are not
+// output. The clock goes on as before.
+#[test]
+fn rasl_after_an_end_of_sequence_are_dropped() {
+    for (end, want) in [
+        (None, &[21, 1, 1, 21, 9][..]),
+        (Some(36), &[21, 1, 1, 21]),
+        (Some(37), &[21, 1, 1, 21]),
+    ] {
+        let mut last = nal_bytes(1, &[0xD0]);
+        last.extend(end.map(|t| nal_bytes(t, &[])).unwrap_or_default());
+        let pes = [
+            (cra_au(&[1]), 0),
+            (nal_bytes(1, &[0xD0]), 1),
+            (last, 2),
+            (cra_au(&[1]), 5),
+            (nal_bytes(9, &[0xE0]), 3),
+        ];
+        let mut p = HevcParser::new();
+        let types: Vec<u8> = pes
+            .into_iter()
+            .flat_map(|(data, n)| p.parse(&make_pes(data, Some(n * 3750))))
+            .map(|f| nal_type_of(nals_of(&f.data)[0]))
+            .collect();
+        assert_eq!(types, want, "{end:?}");
+    }
+}
+
+// The muxer asks for the codecPrivate again for every frame it holds.
+#[test]
+fn an_unreadable_sps_is_reported_once() {
+    let sets = [32u8, 33, 34].map(|t| nal_bytes(t, &[0x80])).concat();
+    let (_, events) = crate::testlog::capture(|| {
+        let mut p = HevcParser::new();
+        p.parse(&make_pes(sets, Some(0)));
+        (0..3).for_each(|_| assert!(p.codec_private().is_some()));
+    });
+    let said = events
+        .iter()
+        .filter(|e| e.message().contains("unparseable"));
+    assert_eq!(said.count(), 1);
+}

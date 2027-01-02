@@ -1580,7 +1580,10 @@ fn units_close_up_where_the_clock_steps_back() {
     let base = pts_to_ns(90_000);
     let mut want: Vec<i64> = (0..6).map(|i| base + i * AU_DURATION_NS).collect();
     want.extend([want[5] + TICK_NS, pts_to_ns(90_450)]);
-    assert_eq!(times_of(&mut parser, packets.into()), want);
+    let (times, events) = crate::testlog::capture(|| times_of(&mut parser, packets.into()));
+    assert_eq!(times, want);
+    let moved = events.iter().find(|e| e.message().contains("closer"));
+    assert_eq!(moved.and_then(|e| e.field("units")), Some("1"));
     assert_eq!(parser.lost_units(), 0);
 }
 
