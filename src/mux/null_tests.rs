@@ -4,8 +4,7 @@ use crate::pes::PesSink;
 /// Verify NullStream routes through the `Stream` trait object cleanly.
 #[test]
 fn stream_via_dyn_object_writes_and_finishes() {
-    let title = DiscTitle::empty();
-    let mut sink: Box<dyn PesSink> = Box::new(NullStream::new(&title));
+    let mut sink: Box<dyn PesSink> = Box::new(NullStream);
 
     let frame = crate::pes::PesFrame {
         discard_padding_ns: 0,
@@ -18,7 +17,6 @@ fn stream_via_dyn_object_writes_and_finishes() {
         duration_ns: None,
     };
     sink.write(&frame).unwrap();
-    let _ = sink.info();
     sink.finish().unwrap();
 }
 
@@ -27,8 +25,7 @@ fn stream_via_dyn_object_writes_and_finishes() {
 /// after finish must still succeed (NullStream has no terminal state).
 #[test]
 fn finish_is_idempotent_and_write_after_finish_ok() {
-    let title = DiscTitle::empty();
-    let mut sink = NullStream::new(&title);
+    let mut sink = NullStream;
     sink.finish().unwrap();
     sink.finish().unwrap();
     let frame = crate::pes::PesFrame {

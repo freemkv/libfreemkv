@@ -81,7 +81,6 @@ pub(crate) fn chapters_content(chapters: &[Chapter], ext: Option<&str>) -> Strin
 /// The `chapters://` and `json://` sink: writes the title's chapter markers or its structured
 /// metadata at construction; the PES stream is ignored.
 pub struct MetaSink {
-    title: DiscTitle,
     file: TextFile,
 }
 
@@ -93,7 +92,7 @@ impl MetaSink {
         title: &DiscTitle,
     ) -> io::Result<Self> {
         let ext = path.extension().and_then(|e| e.to_str());
-        Self::create(file.into(), title, &chapters_content(&title.chapters, ext))
+        Self::create(file.into(), &chapters_content(&title.chapters, ext))
     }
 
     /// Writes the title's metadata to `file`, its destination.
@@ -103,13 +102,12 @@ impl MetaSink {
         // ruling would wrongly swallow a real encode failure as an empty nav stub.
         let doc = serde_json::to_string_pretty(&title_json(title))
             .map_err(|_| crate::error::Error::NoMetadata)?;
-        Self::create(file.into(), title, &(doc + "\n"))
+        Self::create(file.into(), &(doc + "\n"))
     }
 
-    fn create(mut file: TextFile, title: &DiscTitle, text: &str) -> io::Result<Self> {
+    fn create(mut file: TextFile, text: &str) -> io::Result<Self> {
         file.write_all(text.as_bytes())?;
-        let title = title.clone();
-        Ok(Self { title, file })
+        Ok(Self { file })
     }
 }
 
@@ -121,10 +119,6 @@ impl PesSink for MetaSink {
     // Not at create(): a stalled storage would hang the open and its clean-up.
     fn finish(&mut self) -> io::Result<()> {
         self.file.flush()
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.title
     }
 }
 

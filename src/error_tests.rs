@@ -1015,56 +1015,6 @@ fn is_scsi_transport_failure_only_for_0xff() {
     assert!(!Error::Halted.is_scsi_transport_failure());
 }
 
-// is_marginal_read is true for sense keys MEDIUM ERROR(3), NOT READY(2),
-// ABORTED COMMAND(B), RECOVERED ERROR(1), NO SENSE(0). Mutation: dropping
-// NOT_READY treats BU40N "bad sector" responses as fatal instead of retriable.
-#[test]
-fn is_marginal_read_sense_key_coverage() {
-    use crate::scsi::ScsiSense;
-    let marginal_keys = [
-        0x00, // NO SENSE
-        0x01, // RECOVERED ERROR
-        0x02, // NOT READY — dominant BU40N bad-sector sense key
-        0x03, // MEDIUM ERROR — canonical bad sector
-        0x0B, // ABORTED COMMAND
-    ];
-    for sk in marginal_keys {
-        let e = Error::ScsiError {
-            opcode: 0x28,
-            status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
-            sense: Some(ScsiSense {
-                sense_key: sk,
-                asc: 0x11,
-                ascq: 0x00,
-            }),
-        };
-        assert!(
-            e.is_marginal_read(),
-            "sense_key=0x{:02x} must be marginal",
-            sk
-        );
-    }
-    // Non-marginal keys: HARDWARE ERROR (4), ILLEGAL REQUEST (5),
-    // UNIT ATTENTION (6), DATA PROTECT (7), BLANK CHECK (8).
-    let non_marginal_keys = [0x04, 0x05, 0x06, 0x07, 0x08];
-    for sk in non_marginal_keys {
-        let e = Error::ScsiError {
-            opcode: 0x28,
-            status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
-            sense: Some(ScsiSense {
-                sense_key: sk,
-                asc: 0x00,
-                ascq: 0x00,
-            }),
-        };
-        assert!(
-            !e.is_marginal_read(),
-            "sense_key=0x{:02x} must NOT be marginal",
-            sk
-        );
-    }
-}
-
 // is_bridge_degradation is true for any status byte that isn't GOOD, CHECK
 // CONDITION, or TRANSPORT_FAILURE (bridge firmware returns non-standard
 // bytes like 0x04/0x05). Mutation: checking only 0x04 misses 0x05 etc.

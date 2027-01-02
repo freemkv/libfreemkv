@@ -337,11 +337,6 @@ impl crate::pes::PesSink for M2tsStream {
         }
     }
 
-    // The source title: its PIDs, not the BD-range PIDs the file and FMKV header carry.
-    fn info(&self) -> &crate::disc::DiscTitle {
-        &self.disc_title
-    }
-
     fn undelivered_streams(&self) -> Vec<usize> {
         // LPCM/AAC BD-TS can't carry and VC-1 Simple/Main (known from create), MPEG-2 extension
         // tracks whose packets arrived, and video that never reached a keyframe.

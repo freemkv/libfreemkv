@@ -495,9 +495,7 @@ fn drive_holder_joins_and_counts() {
         std::thread::current().name().map(str::to_owned)
     })
     .unwrap();
-    assert_eq!(holder.role(), "test-holder");
     assert_eq!(live_drive_holders(), before + 1);
-    assert!(!holder.is_finished());
     drop(tx);
     let name = holder.join().unwrap();
     assert_eq!(name.as_deref(), Some("freemkv-test-holder"));

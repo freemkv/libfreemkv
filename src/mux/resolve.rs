@@ -405,7 +405,7 @@ fn open_container(
         }
         StreamUrl::Network { ref addr } => {
             validate_network_addr(addr)?;
-            Ok(Box::new(NetworkStream::listen_staged(
+            Ok(Box::new(NetworkStream::listen(
                 addr,
                 Some(ctx.halt.clone()),
                 opts.raw,

@@ -152,7 +152,6 @@ fn test_bu40n_identity() {
     assert_eq!(id.product_revision.trim(), "1.03");
     assert_eq!(id.vendor_specific.trim(), "NM00000");
     assert_eq!(id.firmware_date, "211810241934");
-    assert_eq!(id.match_key(), "HL-DT-ST|BD-RE BU40N|1.03|NM00000");
 }
 
 #[test]
@@ -555,11 +554,10 @@ fn from_drive_decodes_only_the_bytes_the_drive_sent() {
 }
 
 #[test]
-fn nul_padding_is_trimmed_from_the_key_and_display() {
+fn nul_padding_is_trimmed_from_the_display() {
     let mut inquiry = [b' '; 96];
     inquiry[36..43].fill(0);
     let id = DriveId::from_inquiry(&inquiry, "");
-    assert!(id.match_key().ends_with('|'), "{:?}", id.match_key());
     assert!(!id.to_string().contains('\0'), "{:?}", id.to_string());
 }
 

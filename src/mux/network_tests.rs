@@ -184,7 +184,7 @@ fn network_pes_roundtrip() {
 
     let handle = std::thread::spawn(move || {
         addr_tx.send(addr).unwrap();
-        let mut ns = NetworkStream::accept_from(listener).unwrap();
+        let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
         let info = pes::PesSource::info(&ns).clone();
         let mut frames = Vec::new();
         while let Ok(Some(f)) = pes::PesSource::read(&mut ns) {
@@ -234,7 +234,7 @@ fn spawn_ending_reader() -> Reader {
     let addr = listener.local_addr().unwrap();
     let (accepted_tx, accepted) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let ns = NetworkStream::accept_from(listener);
+        let ns = NetworkStream::accept_from(listener, None, false);
         let _ = accepted_tx.send(());
         let mut ns = ns.unwrap();
         let mut n = 0;
@@ -405,7 +405,7 @@ fn network_zero_frame_finish_still_sends_header() {
     let handle = std::thread::spawn(move || {
         addr_tx.send(addr).unwrap();
         // listen()'s read_header must succeed (header present), not error.
-        let ns = NetworkStream::accept_from(listener).unwrap();
+        let ns = NetworkStream::accept_from(listener, None, false).unwrap();
         pes::PesSource::info(&ns).playlist.clone()
     });
 
@@ -448,7 +448,7 @@ fn spawn_reader() -> (
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
-        let mut ns = NetworkStream::accept_from(listener).unwrap();
+        let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
         let info = pes::PesSource::info(&ns).clone();
         let mut frames = Vec::new();
         while let Ok(Some(f)) = pes::PesSource::read(&mut ns) {
@@ -481,7 +481,7 @@ fn write_on_read_side_is_read_only_error() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr2 = listener.local_addr().unwrap();
     let h = std::thread::spawn(move || {
-        let mut ns = NetworkStream::accept_from(listener).unwrap();
+        let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
         let frame = pes::PesFrame {
             discard_padding_ns: 0,
             coding: None,
@@ -606,7 +606,7 @@ fn accept_from_rejects_stream_without_fmkv_header() {
         // Park until the server closes, so no RST can overtake the data.
         let _ = s.read(&mut [0u8; 1]);
     });
-    let err = match NetworkStream::accept_from(listener) {
+    let err = match NetworkStream::accept_from(listener, None, false) {
         Ok(_) => panic!("missing FMKV header must error, not silently accept"),
         Err(e) => e,
     };
@@ -625,7 +625,7 @@ fn a_halt_interrupts_a_pending_accept() {
     let (entering_tx, entering) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = entering_tx.send(());
-        let r = NetworkStream::accept_from_with_halt(listener, Some(h)).map(|_| ());
+        let r = NetworkStream::accept_from(listener, Some(h), false).map(|_| ());
         let _ = tx.send(r);
     });
     // No sender ever connects. The cancel lands well inside the accept's wait.
@@ -649,7 +649,7 @@ fn a_halt_interrupts_a_stalled_read() {
     let (tx, rx) = std::sync::mpsc::channel();
     let (ready_tx, ready) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let r = NetworkStream::accept_from_with_halt(listener, Some(h));
+        let r = NetworkStream::accept_from(listener, Some(h), false);
         let _ = ready_tx.send(());
         let _ = tx.send(r.and_then(|mut ns| pes::PesSource::read(&mut ns).map(|_| ())));
     });
@@ -687,7 +687,7 @@ fn a_halt_interrupts_a_stalled_header_read() {
     let h = halt.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let r = NetworkStream::accept_from_with_halt(listener, Some(h)).map(|_| ());
+        let r = NetworkStream::accept_from(listener, Some(h), false).map(|_| ());
         let _ = tx.send(r);
     });
     let mut sender = TcpStream::connect(addr).unwrap();
@@ -700,13 +700,13 @@ fn a_halt_interrupts_a_stalled_header_read() {
     assert!(crate::error::is_halt(&r.unwrap_err()));
 }
 
-// A receiver without a halt (`listen`/`accept_from`) arms keepalive too.
+// A receiver without a halt (`halt` is `None`) arms keepalive too.
 #[test]
 fn a_receiver_without_a_halt_arms_keepalive() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
-        let ns = NetworkStream::accept_from(listener).unwrap();
+        let ns = NetworkStream::accept_from(listener, None, false).unwrap();
         match &ns.mode {
             Mode::Read { reader, .. } => socket2::SockRef::from(&reader.get_ref().get_ref().stream)
                 .keepalive()
@@ -738,7 +738,7 @@ fn a_halt_aware_receiver_sets_no_read_timeout() {
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
         let halt = crate::halt::Halt::new();
-        let ns = NetworkStream::accept_from_with_halt(listener, Some(halt)).unwrap();
+        let ns = NetworkStream::accept_from(listener, Some(halt), false).unwrap();
         match &ns.mode {
             Mode::Read { reader, .. } => reader.get_ref().get_ref().stream.read_timeout().unwrap(),
             Mode::Write { .. } => None,
@@ -823,7 +823,7 @@ fn a_halt_aware_receiver_uses_keepalive_not_an_idle_limit() {
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
         let halt = crate::halt::Halt::new();
-        let mut ns = NetworkStream::accept_from_with_halt(listener, Some(halt)).unwrap();
+        let mut ns = NetworkStream::accept_from(listener, Some(halt), false).unwrap();
         let keepalive = match &ns.mode {
             Mode::Read { reader, .. } => socket2::SockRef::from(&reader.get_ref().get_ref().stream)
                 .keepalive()
@@ -890,7 +890,7 @@ fn spawn_codec_private_reader() -> (
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
-        let ns = NetworkStream::accept_from(listener).unwrap();
+        let ns = NetworkStream::accept_from(listener, None, false).unwrap();
         (0..2).map(|i| ns.codec_private(i)).collect()
     });
     (addr, handle)
@@ -931,7 +931,7 @@ fn opus_track_timing_and_padding_survive_network_to_mkv() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
-        let mut ns = NetworkStream::accept_from(listener).unwrap();
+        let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
         let got = ns.track_timing(0);
         let f = ns.read().unwrap().unwrap();
         (ns.info().clone(), got, f)
@@ -1011,7 +1011,7 @@ fn parity_network_fmkv_wire() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let rx = std::thread::spawn(move || {
-        let mut ns = NetworkStream::accept_from(listener).unwrap();
+        let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
         let mut got = Vec::new();
         while let Some(f) = ns.read().unwrap() {
             got.push((f.track, f.pts, f.keyframe, f.data));
@@ -1043,7 +1043,7 @@ fn a_second_sender_is_refused_while_the_first_is_read() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let receiver = std::thread::spawn(move || {
-            let _ = NetworkStream::accept_from_with_halt(listener, halt);
+            let _ = NetworkStream::accept_from(listener, halt, false);
         });
         let first = TcpStream::connect(addr).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1121,7 +1121,7 @@ fn a_sender_that_dies_mid_title_is_an_error_at_the_receiver() {
     let addr = listener.local_addr().unwrap();
     let (read_tx, read_one) = std::sync::mpsc::channel();
     let receiver = std::thread::spawn(move || {
-        let mut ns = NetworkStream::accept_from(listener).unwrap();
+        let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
         let first = crate::pes::PesSource::read(&mut ns);
         assert!(matches!(first, Ok(Some(_))), "got {first:?}");
         read_tx.send(()).unwrap();
@@ -1163,7 +1163,7 @@ fn a_finished_sender_delivers_a_large_tail() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let receiver = std::thread::spawn(move || {
-        let mut ns = NetworkStream::accept_from(listener).unwrap();
+        let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let mut n = 0;
         loop {

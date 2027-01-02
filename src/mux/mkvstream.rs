@@ -393,13 +393,6 @@ impl MkvStream {
     }
 }
 
-impl MkvStream {
-    /// The title being read or written (both directions open this type).
-    pub fn info(&self) -> &crate::disc::DiscTitle {
-        &self.disc_title
-    }
-}
-
 impl crate::pes::PesSource for MkvStream {
     fn read(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
         let read = self.read_ordered()?;
@@ -521,10 +514,6 @@ impl crate::pes::PesSink for MkvStream {
                 Ok(())
             }
         }
-    }
-
-    fn info(&self) -> &crate::disc::DiscTitle {
-        &self.disc_title
     }
 
     fn undelivered_streams(&self) -> Vec<usize> {

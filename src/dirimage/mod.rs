@@ -66,7 +66,6 @@ pub struct DirImage {
     open: Vec<(usize, File)>,
     total_sectors: u32,
     volume_id: String,
-    data_bytes: u64,
     /// The folder itself: a file that is missing while this is gone is no change of that file.
     root: PathBuf,
 }
@@ -133,7 +132,6 @@ impl DirImage {
             "planned data ranges must not overlap"
         );
 
-        let data_bytes = layout::total_data_bytes(&plan.root);
         tracing::info!(
             target: "freemkv::dirimage",
             volume_id = %plan.volume_id,
@@ -151,7 +149,6 @@ impl DirImage {
             open: Vec::new(),
             total_sectors: plan.total_sectors,
             volume_id: plan.volume_id,
-            data_bytes,
             root: root.to_path_buf(),
         })
     }
@@ -166,12 +163,6 @@ impl DirImage {
     /// drive's root.
     pub fn volume_id(&self) -> &str {
         &self.volume_id
-    }
-
-    /// Total bytes of real file content the image carries — the folder's size,
-    /// not the image's (which also counts metadata and inter-file gaps).
-    pub fn data_bytes(&self) -> u64 {
-        self.data_bytes
     }
 
     /// The range covering `lba`, if any.

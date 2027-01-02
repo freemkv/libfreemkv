@@ -2782,18 +2782,6 @@ fn read_capacity_stop_before_backoff_prevents_next_attempt() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
-// Without an anchor at 256 the size is asked once, with no retry budget.
-#[test]
-fn read_aacs_inputs_from_drive_asks_the_size_at_most_once() {
-    let (mut drive, calls) = capacity_fail_drive(|| Error::ScsiError {
-        opcode: crate::scsi::SCSI_READ_CAPACITY,
-        status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-        sense: None,
-    });
-    let _ = Disc::read_aacs_inputs_from_drive(&mut drive);
-    assert!(calls.load(std::sync::atomic::Ordering::Relaxed) <= 1);
-}
-
 // In-memory BDMV tree for read_structure_files: `bdmv` files at /BDMV, plus
 // PLAYLIST / CLIPINF / BDJO subdirectories.
 fn structure_image(
@@ -4812,21 +4800,6 @@ fn bus_content_ranges_cover_every_stream_file_not_just_titles() {
     );
 }
 
-// The public whole-disc stream map: every /BDMV/STREAM file, nav excluded.
-#[test]
-fn stream_content_ranges_lists_every_stream_file() {
-    use crate::udf::fixture::PART_START;
-    let (mut mem, _) = bus_fixture(0x80);
-    assert_eq!(
-        Disc::stream_content_ranges(&mut mem).unwrap(),
-        vec![
-            (PART_START + 1_000, 3),
-            (PART_START + 2_000, 6),
-            (PART_START + 3_000, 3)
-        ]
-    );
-}
-
 // Zero 00002.m2ts's File Entry (tag 0) after the tree was read: its extents are unreadable.
 fn corrupt_m2ts2_icb(mem: &mut crate::udf::fixture::MemDisc) {
     mem.put_bytes(crate::udf::fixture::PART_START + 41, &[0u8; 2048]);
@@ -4866,10 +4839,11 @@ fn unmapped_paths(scan: &StreamScan) -> Vec<&str> {
 /// Per spec; do not change without a spec citation proving otherwise.
 /// [`SPEC_BD_3_7_NOTE`]: "PC Host shall decrypt bus-encrypted Clip AV stream file".
 #[test]
-fn stream_content_ranges_fails_closed_naming_the_unreadable_stream_file() {
-    let (mut mem, _) = bus_fixture(0x80);
+fn the_unmapped_error_names_the_unreadable_stream_file() {
+    let (mut mem, udf) = bus_fixture(0x80);
     corrupt_m2ts2_icb(&mut mem);
-    match Disc::stream_content_ranges(&mut mem) {
+    let scan = Disc::stream_file_extents(&mut mem, &udf, no_pause()).expect(SPEC_BD_3_7_NOTE);
+    match crate::sector::bus_removal::unmapped_error(&scan.unmapped) {
         Err(e @ Error::BusStreamUnmapped { .. }) => assert_eq!(
             e.to_string(),
             format!(
@@ -6719,27 +6693,6 @@ fn a_drive_lost_in_the_stream_walk_is_a_drive_error() {
         matches!(&got, Err(e) if e.is_scsi_transport_failure()),
         "{got:?}"
     );
-    // The public function reports a drive lost in its own walk as a drive error too.
-    struct DiesOnSecondRead(crate::udf::fixture::MemDisc, u32);
-    impl SectorSource for DiesOnSecondRead {
-        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], r: bool) -> Result<usize> {
-            if (lba..lba + u32::from(n)).contains(&(PART_START + 40)) {
-                self.1 += 1;
-            }
-            if self.1 >= 2 {
-                return Err(timed_out());
-            }
-            self.0.read_sectors(lba, n, buf, r)
-        }
-    }
-    let (inner, _) = stream_disc(&[("00001.m2ts", 40), ("00002.m2ts", 300)]);
-    let mut src = DiesOnSecondRead(inner, 0);
-    let got = Disc::stream_content_ranges(&mut src);
-    assert!(
-        matches!(&got, Err(e) if e.is_scsi_transport_failure()),
-        "{got:?}"
-    );
-    assert!(src.1 >= 2, "the walk was reached");
 }
 
 #[test]
@@ -6902,17 +6855,6 @@ fn a_multichannel_track_of_unknown_layout_outranks_stereo() {
     assert_eq!(order(Codec::Ac3Plus, Codec::Ac3), Ordering::Less);
     assert_eq!(order(Codec::TrueHd, Codec::TrueHd), Ordering::Less);
     assert_eq!(order(Codec::Ac3, Codec::Ac3), Ordering::Greater);
-}
-
-#[test]
-fn stream_content_ranges_reads_the_metadata_in_batches() {
-    use crate::udf::fixture::{FaultyDisc, timed_out};
-    let names: Vec<String> = (0..60).map(|i| format!("{i:05}.m2ts")).collect();
-    let files: Vec<(&str, u32)> = names.iter().map(String::as_str).zip(40..).collect();
-    let (mem, _) = stream_disc(&files);
-    let mut src = FaultyDisc::new(mem, &[], timed_out, 0);
-    Disc::stream_content_ranges(&mut src).expect("ranges");
-    assert!(src.reads.len() < 60, "{} reads", src.reads.len());
 }
 
 // A live drive states no size; staging takes the disc's to find a backup anchor.
@@ -7215,24 +7157,6 @@ fn live_bus_map_records_a_cut_stream_folder() {
         unmapped_paths(&scan).contains(&"/BDMV/STREAM"),
         "{SPEC_BD_3_7_NOTE}"
     );
-}
-
-// A stream folder whose list is cut short names no lost file: the map is still refused.
-#[test]
-fn stream_content_ranges_fails_closed_when_the_folder_is_cut_short() {
-    use crate::udf::fixture::PART_START;
-    let (mut mem, _) = bus_fixture(0x80);
-    let mut icb = [0u8; 2048];
-    mem.read_sectors(PART_START + 30, 1, &mut icb, false)
-        .expect("read");
-    icb[56..64].copy_from_slice(&(1u64 << 20).to_le_bytes());
-    mem.put_bytes(PART_START + 30, &icb);
-    match Disc::stream_content_ranges(&mut mem) {
-        Err(e @ Error::BusStreamUnmapped { .. }) => {
-            assert!(e.to_string().contains("/BDMV/STREAM ("), "{e}");
-        }
-        other => panic!("a file may be missing from the map: {other:?}"),
-    }
 }
 
 // A scannable image of one encrypted 60-unit stream (`key` None: clear) under an AACS folder

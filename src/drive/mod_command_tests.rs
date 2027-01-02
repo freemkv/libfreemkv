@@ -2,6 +2,10 @@ use super::*;
 use crate::scsi::{DataDirection, ScsiResult, ScsiTransport};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+fn ranges_map(ranges: &[(u32, u32)]) -> std::sync::Arc<crate::sector::bus_removal::BusMap> {
+    std::sync::Arc::new(crate::sector::bus_removal::BusMap::from_ranges(ranges))
+}
+
 // Minimal MODE SENSE(10) reply carrying the Error Recovery page (0x01)
 // with the given flags/retry, no block descriptors. `ps` sets the page's
 // PS bit (SENSE-only), which the SELECT payload must clear.
@@ -220,9 +224,7 @@ fn bus_content_ranges_pass_through_sectors_outside_content() {
     let clear = clear_bus_content(1); // clear filesystem sector on the wire
     let mut d = drive_with(clear.clone());
     d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
-    d.set_bus_content_ranges(std::sync::Arc::from(
-        vec![(300u32, 3u32)].into_boxed_slice(),
-    ));
+    d.set_bus_map(ranges_map(&[(300, 3)]));
     let mut got = vec![0u8; clear.len()];
     // LBA 0 is outside content → no de-bus → bytes unchanged.
     let n = d.read_sectors(0, 1, &mut got, false).unwrap();
@@ -243,9 +245,7 @@ fn bus_content_ranges_debus_sectors_inside_content() {
     crate::aacs::content::encrypt_bus(&mut wire, &rdk);
     let mut d = drive_with(wire);
     d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
-    d.set_bus_content_ranges(std::sync::Arc::from(
-        vec![(300u32, 3u32)].into_boxed_slice(),
-    ));
+    d.set_bus_map(ranges_map(&[(300, 3)]));
     let mut got = vec![0u8; clear.len()];
     // Read the 3 content sectors at LBA 300 → all inside → de-bussed to plaintext.
     let n = d.read_sectors(300, 3, &mut got, false).unwrap();
@@ -269,9 +269,7 @@ fn bus_content_ranges_gate_per_sector_within_a_read() {
 
     let mut d = drive_with(wire);
     d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
-    d.set_bus_content_ranges(std::sync::Arc::from(
-        vec![(301u32, 1u32)].into_boxed_slice(),
-    ));
+    d.set_bus_map(ranges_map(&[(301, 1)]));
     let mut got = vec![0u8; clear.len()];
     d.read_sectors(300, 3, &mut got, false).unwrap();
     // All three sectors come back as the known plaintext: 0 and 2 were clear
@@ -295,9 +293,7 @@ fn bus_empty_content_ranges_debus_nothing() {
     let mut d = drive_with(wire.clone());
     d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
     // Empty map = "no content anywhere" → de-bus nothing (fail-safe).
-    d.set_bus_content_ranges(std::sync::Arc::from(
-        Vec::<(u32, u32)>::new().into_boxed_slice(),
-    ));
+    d.set_bus_map(ranges_map(&[]));
     let mut got = vec![0u8; clear.len()];
     d.read_sectors(300, 2, &mut got, false).unwrap();
     assert_eq!(
@@ -318,9 +314,7 @@ fn bus_gate_fetches_unit_head_raw_for_a_mid_unit_read() {
     wire[0] &= !0xC0; // CPI=0: a clear unit, never bus-encrypted
     let mut d = drive_with(wire.clone());
     d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
-    d.set_bus_content_ranges(std::sync::Arc::from(
-        vec![(299u32, 3u32)].into_boxed_slice(),
-    ));
+    d.set_bus_map(ranges_map(&[(299, 3)]));
     let mut got = vec![0u8; wire.len()];
     d.read_sectors(300, 1, &mut got, false).unwrap();
     assert_eq!(got, wire, "CPI=0 unit read mid-unit must pass through");
@@ -2328,14 +2322,14 @@ fn eject_unlocks_then_sends_start_stop_with_loej() {
 }
 
 #[test]
-fn enable_recovered_error_reporting_sends_mode_select10_with_payload_length() {
+fn recovered_error_reporting_sends_mode_select10_with_payload_length() {
     // 8-byte MODE(10) header, no block descriptor, 12-byte error-recovery page.
     let mut sense = vec![0u8; 20];
     sense[1] = 18; // mode data length
     sense[8] = MODE_PAGE_ERROR_RECOVERY;
     sense[9] = 0x0A;
     let (mut d, log) = logging(sense);
-    assert!(d.enable_recovered_error_reporting());
+    assert!(d.select_recovered_error_reporting().is_some());
     let log = log.lock().unwrap();
     let c = log.last().unwrap();
     assert_eq!(c[0], SCSI_MODE_SELECT);
@@ -2835,9 +2829,7 @@ fn the_unit_head_is_fetched_with_the_short_timeout() {
     d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(
         [0x5A; 16],
     ));
-    d.set_bus_content_ranges(std::sync::Arc::from(
-        vec![(299u32, 3u32)].into_boxed_slice(),
-    ));
+    d.set_bus_map(ranges_map(&[(299, 3)]));
     let mut buf = vec![0u8; 2048];
     d.read_sectors(300, 1, &mut buf, true).unwrap();
     assert_eq!(&cdb.lock().unwrap()[2..6], &299u32.to_be_bytes());
@@ -3573,7 +3565,7 @@ fn an_informational_query_asks_again_past_an_attention() {
     assert!(d.read_buffer(1, 0, 16).is_some());
     let (state, mut d) = pending();
     state.lock().unwrap().reports_recovered = false;
-    assert!(d.enable_recovered_error_reporting());
+    assert!(d.select_recovered_error_reporting().is_some());
     assert!(state.lock().unwrap().reports_recovered);
 }
 
@@ -3670,9 +3662,7 @@ fn a_head_read_that_ends_the_reading_is_not_a_guess() {
         d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(
             [0x19; 16],
         ));
-        d.set_bus_content_ranges(std::sync::Arc::from(
-            vec![(299u32, 3u32)].into_boxed_slice(),
-        ));
+        d.set_bus_map(ranges_map(&[(299, 3)]));
         let mut got = vec![0u8; 2048];
         d.read_sectors(300, 1, &mut got, false)
     };

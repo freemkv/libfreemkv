@@ -296,48 +296,22 @@ impl NetworkStream {
     /// Set the title to send. Returns self for chaining.
     ///
     /// For a [`connect`](Self::connect) (write) stream: the title goes out in the FMKV header on
-    /// the first write. On a [`listen`](Self::listen) (read) stream it would replace the title
+    /// the first write. On a `listen` (read) stream it would replace the title
     /// read from the sender's header, so do not call it there.
     pub fn meta(mut self, dt: &DiscTitle) -> Self {
         self.disc_title = dt.clone();
         self
     }
 
-    /// Listen for an incoming connection and read from it.
-    /// Extracts FMKV metadata header from the sender.
-    ///
-    /// Accepts exactly one connection; the listening socket is dropped after
-    /// `accept`, so the bound port is freed and any subsequent connection
-    /// attempt to the same address is refused.
-    pub fn listen(addr: &str) -> io::Result<Self> {
-        Self::listen_with_halt(addr, None)
+    /// Bind `addr`, accept one connection and read its FMKV header. The listening socket is
+    /// dropped after the accept, so the port is free again and a second sender is refused.
+    /// A [`Halt`] ends the wait for a sender and for a stalled one; ciphertext passes when `raw`.
+    pub(crate) fn listen(addr: &str, halt: Option<Halt>, raw: bool) -> io::Result<Self> {
+        Self::accept_from(TcpListener::bind(addr)?, halt, raw)
     }
 
-    /// [`listen`](Self::listen) that a [`Halt`] can interrupt, while waiting for
-    /// the sender to connect and while blocked on a stalled sender.
-    pub fn listen_with_halt(addr: &str, halt: Option<Halt>) -> io::Result<Self> {
-        Self::listen_staged(addr, halt, false)
-    }
-
-    // `listen_with_halt` whose decryption stage passes ciphertext when `raw`.
-    pub(crate) fn listen_staged(addr: &str, halt: Option<Halt>, raw: bool) -> io::Result<Self> {
-        Self::accept_staged(TcpListener::bind(addr)?, halt, raw)
-    }
-
-    /// Accept one connection from an already-bound listener and read from it.
-    /// Lets a caller bind first (learning the actual port for an ephemeral
-    /// `:0` bind) and hand the listener in, closing the bind/drop/re-bind race
-    /// that `listen(addr)` would otherwise have.
-    pub fn accept_from(listener: TcpListener) -> io::Result<Self> {
-        Self::accept_from_with_halt(listener, None)
-    }
-
-    /// [`accept_from`](Self::accept_from) that a [`Halt`] can interrupt.
-    pub fn accept_from_with_halt(listener: TcpListener, halt: Option<Halt>) -> io::Result<Self> {
-        Self::accept_staged(listener, halt, false)
-    }
-
-    fn accept_staged(listener: TcpListener, halt: Option<Halt>, raw: bool) -> io::Result<Self> {
+    // `listen` on a bound listener.
+    fn accept_from(listener: TcpListener, halt: Option<Halt>, raw: bool) -> io::Result<Self> {
         let Some(h) = halt else {
             let (stream, _peer) = listener.accept()?;
             stream.set_nodelay(true)?;
@@ -406,13 +380,6 @@ fn ensure_header_written(
         *header_written = true;
     }
     Ok(())
-}
-
-impl NetworkStream {
-    /// The title being read or written (both directions open this type).
-    pub fn info(&self) -> &crate::disc::DiscTitle {
-        &self.disc_title
-    }
 }
 
 impl crate::pes::PesSource for NetworkStream {
@@ -492,10 +459,6 @@ impl crate::pes::PesSink for NetworkStream {
             reset_on_close(writer.get_ref());
         }
         Ok(())
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.disc_title
     }
 
     fn set_track_timing(

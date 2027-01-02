@@ -903,13 +903,6 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
     })
 }
 
-/// Total bytes of file data the plan covers: the folder's size, behind `DirImage::data_bytes`.
-/// The capacity the scan sees is `Layout::total_sectors`.
-pub(super) fn total_data_bytes(dir: &DirNode) -> u64 {
-    let files = every_dir(dir).into_iter().flat_map(|d| &d.files);
-    files.map(|f| f.size).sum()
-}
-
 /// Every file in the tree, depth-first, paired with its extents. The read path
 /// turns this into a sorted LBA → (file, offset) map.
 pub(super) fn flatten<'a>(dir: &'a DirNode, out: &mut Vec<&'a FileNode>) {

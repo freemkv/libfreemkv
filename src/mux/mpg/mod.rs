@@ -713,10 +713,6 @@ impl<W: Write + Send> PesSink for MpgSink<W> {
         crate::pes::finish_once(self, |s| &mut s.ended, Self::finish_inner)
     }
 
-    fn info(&self) -> &DiscTitle {
-        &self.title
-    }
-
     fn undelivered_streams(&self) -> Vec<usize> {
         // An extension whose base is not carried, once its packets arrived (J23), and video
         // that never reached a keyframe.

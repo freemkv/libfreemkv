@@ -37,7 +37,7 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// [`set_unit_base`]: Self::set_unit_base
     unit_base: Option<u32>,
     /// Encrypted-content map: every stream file's sorted/merged `(start_lba,
-    /// sector_count)` (e.g. [`Disc::stream_content_ranges`](crate::Disc::stream_content_ranges)).
+    /// sector_count)`.
     /// When `Some`, an AACS unit outside these ranges is clear and passed through
     /// untouched: never decrypted, verified, or counted as loss. `None`: every unit is
     /// content. A CSS pack goes by its own scramble flag, whatever the ranges.
@@ -425,9 +425,8 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
         Ok(())
     }
 
-    /// Restrict AACS decryption to every stream file's extents (e.g.
-    /// [`Disc::stream_content_ranges`](crate::Disc::stream_content_ranges),
-    /// not the title-only [`Disc::encrypted_content_ranges`](crate::Disc::encrypted_content_ranges)).
+    /// Restrict AACS decryption to every stream file's extents, not the title-only
+    /// [`Disc::encrypted_content_ranges`](crate::Disc::encrypted_content_ranges).
     /// AACS units outside pass through untouched, never TS-sync checked. A CSS pack is
     /// descrambled by its own scramble flag, inside the ranges or not. Every reader built by
     /// `KeyRing::decrypting` sets this; a bare decorator reads everything.
