@@ -30,6 +30,7 @@ fn device_key_debug_is_redacted() {
 #[test]
 fn newtype_keys_debug_is_redacted() {
     assert_redacted("Vid", &format!("{:?}", Vid([S; 16])));
+    assert_redacted("MediaSerial", &format!("{:?}", MediaSerial([S; 16])));
     assert_redacted("MediaKey", &format!("{:?}", MediaKey([S; 16])));
     assert_redacted("Vuk", &format!("{:?}", Vuk([S; 16])));
     assert_redacted("ProcessingKey", &format!("{:?}", ProcessingKey([S; 16])));
