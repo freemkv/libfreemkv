@@ -1018,6 +1018,17 @@ impl TimelineContinuity {
             self.left_raw.resize(track + 1, None);
         }
         let prev = self.last_raw_ns[track].replace(raw);
+        // Nearly every frame: no step open, no offset of its own, close to the video.
+        if let Some(high) = self.high_ns
+            && self.away.is_none()
+            && self.provisional[track].is_none()
+        {
+            let mapped = raw.saturating_add(self.offset_ns);
+            if mapped.saturating_sub(high).saturating_abs() <= DISCONTINUITY_BACKSTEP_NS {
+                self.left_raw[track] = None;
+                return mapped;
+            }
+        }
         // A provisional only survives until the video opens the epoch for real. Told by the
         // epoch sequence, not `epoch_offsets.len()`, which stops at MAX_EPOCHS.
         if self.provisional[track].is_some_and(|(seq, _)| seq != self.epoch_seq) {
@@ -1222,10 +1233,18 @@ impl TimelineContinuity {
             self.run = 1;
             return adj;
         };
+        let unwrapped = raw_pts_ns.saturating_add(self.offset_ns);
+        // Nearly every picture: no step open, and this one is none either.
+        let ahead = unwrapped.saturating_sub(high);
+        if self.away.is_none() && ahead.saturating_abs() <= MAX_REORDER_DIP_NS {
+            self.dip_ns = self.dip_ns.max(-ahead);
+            self.run = self.run.saturating_add(1);
+            self.high_ns = Some(high.max(unwrapped));
+            return unwrapped;
+        }
         if let Some(at) = self.came_back(raw_pts_ns, high) {
             return at;
         }
-        let unwrapped = raw_pts_ns.saturating_add(self.offset_ns);
         let adj = unwrap_near(unwrapped, high, JUMP_RETURN_NS);
         if adj > unwrapped {
             // The clock wrapped. A later picture from before the wrap is placed without this.
