@@ -4,9 +4,8 @@ name: qa
 #
 # dev -> qa -> main.
 #
-# `dev` is for committing often. ci.yml answers "is it green" in minutes with
-# fmt, clippy and the unit suite, so a mistake surfaces while it is still cheap
-# to fix. `qa` is the release-candidate branch, and THIS workflow is the claim
+# ci.yml (fmt, clippy, the unit suite and more) runs on a pull request, before it reaches
+# `dev`, and again on `qa`. `qa` is the release-candidate branch, and THIS workflow is the claim
 # that a commit is production worth: everything expensive that can run without
 # physical media. `main` only ever receives a qa that went green here.
 #
