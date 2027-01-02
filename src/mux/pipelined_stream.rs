@@ -1,12 +1,13 @@
 //! `PipelinedPesStream` — the read-side of the freemkv mux highway.
 //!
-//! Given the read thread's demuxed batches and a set of codec
+//! Given the demux thread's batches and a set of codec
 //! parsers, this struct implements [`crate::pes::PesSource`] by running codec
 //! parse on the caller's thread and emitting `PesFrame`s one at a time.
 //!
 //! ```text
-//! Thread A: read + decrypt + TS or PS demux   (demux_thread)
-//! Thread B: codec parse                       (this struct, on the caller's thread)
+//! Thread A: read + decrypt    (sector::prefetched)
+//! Thread B: TS or PS demux    (demux_thread)
+//! Thread C: codec parse       (this struct, on the caller's thread)
 //! ```
 
 use super::codec::CodecParser;

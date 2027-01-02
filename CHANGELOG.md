@@ -23,8 +23,8 @@
 ### Fixed
 
 - **Much less CPU to decrypt.** DVD packs are descrambled eight bytes at a time, and every disc is decrypted on one thread, as sharing the work between cores cost more than it saved. The decrypt thread setting now only speeds up the search for a device key.
-- **Less CPU from disc to file.** Reading, decrypting and splitting a disc into its tracks are one thread, not three, and small frames go to the writer in groups.
-- **Less memory during a rip.** Converting an image to MKV holds about 18 MB, where it held about 33 MB: the steps of a rip wait on fewer and smaller blocks, and a whole-disc copy is written without a buffer of its own.
+- **Less CPU from disc to file.** Reading and decrypting share one thread, and small frames go to the writer in groups.
+- **Less memory during a rip.** Converting an image to MKV holds about 20 MB, where it held about 33 MB: the steps of a rip wait on fewer and smaller blocks, and a whole-disc copy is written without a buffer of its own.
 - Checking Dolby Digital frames takes less CPU.
 - **AACS: a later key source is asked for a host certificate only when the earlier ones did not open the drive.** All sources were read before the first login, also when the first certificate worked. A drive that its firmware already opened asks none.
 - **AACS: each key source gives one host certificate, checked before the drive sees it.** One with a bad length, type, AACS signature or private key is never sent, and one on the disc's own revocation list is used only when there is no other. One source's revoked certificates no longer use up all three attempts.
