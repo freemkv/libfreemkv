@@ -2525,7 +2525,7 @@ fn scanned_audio_takes_its_channels_and_rate_from_the_first_frame() {
     use titles::{AudioChannels as Ch, SampleRate as Hz, Stream};
     type Row = (&'static str, u8, &'static [u8], (Ch, Hz));
     let usual = (Ch::Surround51, Hz::S48);
-    let rows: [Row; 18] = [
+    let rows: [Row; 20] = [
         (
             "AAC 2.0",
             0x0F,
@@ -2533,6 +2533,18 @@ fn scanned_audio_takes_its_channels_and_rate_from_the_first_frame() {
             (Ch::Stereo, Hz::S44_1),
         ),
         ("AAC 5.1", 0x0F, &[0xFF, 0xF1, 0x4D, 0x80], usual),
+        (
+            "AAC at 96 kHz",
+            0x0F,
+            &[0xFF, 0xF1, 0x40, 0x80],
+            (Ch::Stereo, Hz::S96),
+        ),
+        (
+            "AAC at 88.2 kHz",
+            0x0F,
+            &[0xFF, 0xF1, 0x44, 0x80],
+            (Ch::Stereo, Hz::S88_2),
+        ),
         (
             "AAC 7.1",
             0x0F,
