@@ -1,7 +1,7 @@
 //! A file to read and seek in.
 
 use crate::error::Error;
-use crate::{AbsExtent, SECTOR_BYTES, SECTOR_BYTES_U64, SectorRead, read_up_to_bad};
+use crate::{AbsExtent, SECTOR_BYTES, SECTOR_BYTES_U64, SectorRead};
 use std::io::{self, Read, Seek, SeekFrom};
 
 /// A file on the disc, from [`UdfFs::open`](crate::UdfFs::open) or over a reader of your own. Holds
@@ -78,7 +78,7 @@ impl FileMap {
     }
 
     /// Reads whole sectors of the file from `sector` on, as many as fit in `buf`, and returns their
-    /// bytes: fewer at the end of the file, and before a sector that does not read. `Err` when that
+    /// bytes: fewer at the end of the file, and before an extent that does not read. `Err` when that
     /// is the first one. What was never recorded is zeros.
     pub fn read_sectors<R: SectorRead + ?Sized>(
         &self,
@@ -101,7 +101,7 @@ impl FileMap {
                     part.fill(0);
                     Ok(part.len())
                 }
-                (_, Some(lba)) => read_up_to_bad(reader, lba, part),
+                (_, Some(lba)) => reader.read_sectors(lba, part, true),
                 // The run passes the last sector number a disc can have.
                 (Some(start), None) => Err(damaged(start)),
             };
@@ -202,14 +202,17 @@ impl<R> Seek for File<R> {
     }
 }
 
-// [`FileMap::read_sectors`] inside of the file, where no sector is damage.
+// [`FileMap::read_sectors`] inside of the file, where no sector is damage. It ends with the run, so
+// that a sector that does not read fails one read and not the one before it too.
 fn load<R: SectorRead>(
     reader: &mut R,
     map: &FileMap,
     sector: u64,
     buf: &mut [u8],
 ) -> io::Result<usize> {
-    match map.read_sectors(reader, sector, buf)? {
+    let left = map.run(sector).map_or(0, |run| run.2);
+    let most = left.min((buf.len() / SECTOR_BYTES) as u64) as usize * SECTOR_BYTES;
+    match map.read_sectors(reader, sector, &mut buf[..most])? {
         0 => Err(damaged(map.lba(sector).unwrap_or(0))),
         n => Ok(n),
     }

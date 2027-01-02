@@ -35,7 +35,8 @@ impl<R: SectorRead + ?Sized> SectorRead for &mut R {
 }
 
 /// Reads sectors from `lba` on, as many as fit in `buf`, and returns their bytes: fewer where the
-/// source ends, and before a sector that does not read. `Err` when that is the first one.
+/// source ends, and before a sector that does not read. `Err` when that is the first one. Finding
+/// it costs some failed reads, unless the source gives no answer or has ended.
 pub fn read_up_to_bad<R: SectorRead + ?Sized>(
     reader: &mut R,
     lba: u32,
@@ -52,7 +53,9 @@ pub fn read_up_to_bad<R: SectorRead + ?Sized>(
             Ok(..SECTOR_BYTES) => break,
             Ok(bytes) => done += bytes / SECTOR_BYTES,
             // One of them is bad, and those before it are not.
-            Err(e) if count > 1 && reader.fault(&e) == Fault::Sector => most = count / 2,
+            Err(e) if count > 1 && !matches!(reader.fault(&e), Fault::NoAnswer | Fault::Ended) => {
+                most = count / 2;
+            }
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,
         }
