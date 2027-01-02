@@ -122,6 +122,7 @@ fn the_volume_id_comes_from_the_drive() {
 #[test]
 fn an_hd_dvd_is_asked_for_as_one() {
     let drive = drive(false);
+    lock(&drive).hd_dvd = true;
     let test = hd_dvd();
     let certs = [host_cert(HOSTS[0], false)];
     put_keys(&test, "disc/AACS/VTKF000.AACS", &certs);
