@@ -70,7 +70,11 @@ fn rip(name: &str, image: &Path, title: &DiscTitle, dest: &str) {
     let (peak, (allocs, bytes, ())) = alloc::peak(|| {
         alloc::measure(|| {
             (wall, cpu) = common::measure(|| {
-                let opts = MuxOptions::default();
+                // 1.8.15 refuses an image without a batch size, and both versions must read alike.
+                let opts = MuxOptions {
+                    batch_sectors: 510,
+                    ..MuxOptions::default()
+                };
                 done = Some(mux_with_keys(source, None, dest, &opts, &Ctx::default()));
             });
         })
