@@ -139,3 +139,43 @@ fn unit_key_file_debug_is_redacted() {
     // Non-secret shape is still useful for diagnostics.
     assert!(dbg.contains("encrypted_keys_len: 2"), "{dbg}");
 }
+
+#[test]
+fn title_keys_come_from_the_file_of_their_playlist_with_the_right_volume_key() {
+    let (vuk, keys) = (
+        [0x5E; 16],
+        [(1, [0xA1; 16]), (3, [0xA3; 16]), (64, [0xA4; 16])],
+    );
+    let file = crate::test_util::vtkf("VPLST004.XPL", &vuk, &keys);
+    assert_eq!(parse_vtkf(&file).map(|f| f.encrypted_keys.len()), Some(3));
+    let read = |file: &[u8], playlist, vuk| vtkf_title_keys(file, playlist, vuk);
+    assert_eq!(
+        read(&file, "VPLST004.XPL", &vuk).as_deref(),
+        Some(&keys[..])
+    );
+    assert_eq!(read(&file, "VPLST000.XPL", &vuk), None, "another playlist");
+    assert_eq!(
+        read(&file, "VPLST004.XPL", &[1; 16]),
+        None,
+        "another disc's key"
+    );
+    assert_eq!(read(&file[..2479], "VPLST004.XPL", &vuk), None, "cut");
+    for at in [0, 12, 200, 2479] {
+        let mut damaged = file.clone();
+        damaged[at] ^= 1;
+        assert_eq!(read(&damaged, "VPLST004.XPL", &vuk), None, "{at}");
+    }
+}
+
+// BIND_TYPE 001: also to the serial number of one copy, which the volume key does not open.
+#[test]
+fn a_title_key_bound_to_more_than_the_volume_is_left_out() {
+    let vuk = [0x5E; 16];
+    let keys = [(1, [0xA1; 16]), (2, [0xA2; 16])];
+    let mut file = crate::test_util::vtkf("VPLST000.XPL", &vuk, &keys);
+    file[VTKF_HEADER_LEN] = 0x90;
+    let (head, mac) = file.split_last_chunk_mut::<16>().expect("MAC");
+    *mac = crate::crypto::cmac(&vuk, head);
+    let got = vtkf_title_keys(&file, "VPLST000.XPL", &vuk);
+    assert_eq!(got.as_deref(), Some(&keys[1..]));
+}

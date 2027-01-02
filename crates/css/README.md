@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 All files of one title set share a title key, and another title set usually has another.
+`title_key_at` finds the key of the title that starts at a given sector, as players ask for it.
 `descramble_region` handles many packs at once and follows a change of the key. The module `verify`
 tells whether a key from elsewhere fits some packs.
 

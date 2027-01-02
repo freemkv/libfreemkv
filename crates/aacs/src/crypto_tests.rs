@@ -99,3 +99,28 @@ fn batched_cbc_decrypt_matches_block_at_a_time_and_skips_a_partial_tail() {
         assert_eq!(also, want, "{len} bytes under Aes128");
     }
 }
+
+// The four examples of RFC 4493, section 4.
+#[test]
+fn cmac_gives_the_values_of_its_standard() {
+    let hex = |text: &str| {
+        let digits = text.as_bytes().chunks(2);
+        let byte = |d| u8::from_str_radix(std::str::from_utf8(d).expect("hex"), 16);
+        digits.map(|d| byte(d).expect("hex")).collect::<Vec<u8>>()
+    };
+    let key: [u8; 16] = hex("2b7e151628aed2a6abf7158809cf4f3c")
+        .try_into()
+        .expect("key");
+    let message = hex(
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51\
+         30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+    );
+    for (len, mac) in [
+        (0, "bb1d6929e95937287fa37d129b756746"),
+        (16, "070a16b46b4d4144f79bdd9dd04a287c"),
+        (40, "dfa66747de9ae63030ca32611497c827"),
+        (64, "51f0bebf7e3b9d92fc49741779363cfe"),
+    ] {
+        assert_eq!(cmac(&key, &message[..len])[..], hex(mac), "{len}");
+    }
+}

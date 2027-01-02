@@ -42,13 +42,14 @@ fn decrypt_clip(
 
 | Module | What is in it |
 |---|---|
+| `keydb` | A key file that you have (`KEYDB.cfg`) |
 | `inf` | The key file (`Unit_Key_RO.inf`, HD DVD `VTKF`) and the content certificate |
 | `cci` | The copy control flags of a Blu-ray (`CPSUnitNNNNN.cci`) |
 | `mkb` | The Media Key Block: records, type, version, revoked hosts and drives |
 | `derive` | From a device, processing, media or volume key down to the unit keys |
 | `variant` | The Media Key of an AACS 2.1 disc |
 | `content` | Blu-ray and UHD: units of 6144 bytes, and the bus encryption of a UHD drive |
-| `hddvd` | HD DVD: packs of 2048 bytes |
+| `hddvd` | HD DVD: packs of 2048 bytes, and the files of its menus |
 | `segment` | The forensic segments of an AACS 2.1 disc |
 
 Part of [freemkv](https://github.com/freemkv/freemkv). MIT licence.

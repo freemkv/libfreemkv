@@ -196,6 +196,8 @@ const VTKF_ENTRY_LEN: usize = 0x24;
 const VTKF_KEY_OFF: usize = 4;
 /// Number of Title Key Entry slots in a VTKF (Table 3-8): a fixed 64.
 const VTKF_MAX_ENTRIES: usize = 64;
+/// Length of the whole file (Table 3-8), its MAC the last 16 bytes.
+const VTKF_LEN: usize = 2480;
 /// `BIFO` bit 7 (`AV_FLG`): set = this slot carries an available title key.
 const VTKF_AV_FLG: u8 = 0x80;
 
@@ -256,6 +258,35 @@ pub fn parse_vtkf(data: &[u8]) -> Option<UnitKeyFile> {
     })
 }
 
+/// The Title Keys of an HD DVD playlist (`VPLST000.XPL`) from its Title Key File and the Volume
+/// Unique Key, each with its number from 1. `None` when the file is damaged, belongs to another
+/// playlist, or has a MAC that is not made with this key, which tells a wrong key.
+/// A key that is bound to more than the volume, which a pressed disc has not, is left out.
+pub fn vtkf_title_keys(
+    file: &[u8],
+    playlist: &str,
+    vuk: &[u8; 16],
+) -> Option<Vec<(u32, [u8; 16])>> {
+    let (file, mac) = file.get(..VTKF_LEN)?.split_last_chunk::<16>()?;
+    if !file.starts_with(VTKF_MAGIC)
+        || file[0x0C..0x10] != (VTKF_LEN as u32).to_be_bytes()
+        || file[0x10..0x1C] != *playlist.as_bytes()
+        || crate::crypto::cmac(vuk, file) != *mac
+    {
+        return None;
+    }
+    let (entries, _) = file[VTKF_HEADER_LEN..].as_chunks::<VTKF_ENTRY_LEN>();
+    let entries = (1..).zip(entries).take(VTKF_MAX_ENTRIES);
+    // BIFO: AV_FLG, then three bits that say what the key is bound to.
+    let there = entries.filter(|(_, entry)| entry[0] & 0xF0 == VTKF_AV_FLG);
+    there
+        .map(|(number, entry)| {
+            let key = entry[VTKF_KEY_OFF..].first_chunk()?;
+            Some((number, crate::derive::decrypt_unit_key(vuk, key)))
+        })
+        .collect()
+}
+
 /// Parse a disc's title-key file, dispatching on the self-describing magic:
 /// an HD DVD `VTKF000.AACS` (`DVD_HD_V_TKF`) → [`parse_vtkf`]; anything else is a
 /// BD/UHD `Unit_Key_RO.inf` → [`parse_unit_key_ro`]. Both return the same
@@ -282,11 +313,14 @@ pub struct ContentCert {
     /// V20 from V21: only the MKB type does (`MkbType::CategoryC21`).
     pub version: AacsVersion,
     /// The Content Certificate ID: Applicant ID and Content Sequence Number (`[BD]` Table 2-1).
-    /// `None` for AACS 2, whose certificate has no published layout.
-    pub id: Option<[u8; 6]>,
+    /// No layout of an AACS 2 certificate is published; players rely on it being the same.
+    pub id: [u8; 6],
     /// The SHA-1 of the BD-J root certificate (`[BD]` §2.3.2.4). `None` when the disc has none,
     /// and for AACS 2.
     pub bdj_root_hash: Option<[u8; 20]>,
+    /// The SHA-256 of the BD-J root certificate of an AACS 2 disc, where players look for it: no
+    /// layout is published. `None` when the disc has none, and for AACS 1.
+    pub bdj_root_hash_v2: Option<[u8; 32]>,
 }
 
 /// Parse a Content Certificate (ContentXXX.cer) file.
@@ -313,13 +347,20 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
     // AacsBusKeyUnavailable fail-loud gate in disc/encrypt.rs.
     let bus_encryption = (data[1] >> 7) & 1 == 1;
 
-    let published = version == AacsVersion::V10;
     Some(ContentCert {
         bus_encryption,
         version,
-        id: data[14..20].try_into().ok().filter(|_| published),
-        bdj_root_hash: published.then(|| bdj_root_hash(data)).flatten(),
+        id: data[14..20].try_into().ok()?,
+        bdj_root_hash: bdj_root_hash(data).filter(|_| version == AacsVersion::V10),
+        bdj_root_hash_v2: bdj_root_hash_v2(data).filter(|_| version != AacsVersion::V10),
     })
+}
+
+// 34 bytes of zeros, the hash, 34 more, then the number of CPS units and a hash for each.
+fn bdj_root_hash_v2(cert: &[u8]) -> Option<[u8; 32]> {
+    let section = u16::from_be_bytes(*cert.get(24..)?.first_chunk()?);
+    let hash: [u8; 32] = *cert.get(60..)?.first_chunk()?;
+    (section >= 66 && hash != [0; 32]).then_some(hash)
 }
 
 // `[BD]` Table 2-1: the format-specific section (its length at byte 24) is a manifest hash, the

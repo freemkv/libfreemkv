@@ -107,6 +107,11 @@ impl FileEntry {
         self.icb[34] & 0x07 == 3
     }
 
+    // ICB Tag file type (ECMA-167 4/14.6.6): 12 is a symbolic link.
+    pub(super) fn is_link(&self) -> bool {
+        self.icb[27] == 12
+    }
+
     // The information length (ECMA-167 4/14.9, 4/14.17).
     pub(super) fn info_length(&self) -> u64 {
         le64(&self.icb, 56)

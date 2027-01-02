@@ -1,6 +1,6 @@
 # Roadmap
 
-What these libraries do not do yet, and where it would go. Nothing here is promised or dated. It is
+What these libraries do not do yet, and where it would go. Nothing here has a date. It is
 written down so that someone who wants to build a part knows where it fits and what exists already.
 
 There is no placeholder code for any of this. A part enters the code when it works.
@@ -23,12 +23,52 @@ There is no placeholder code for any of this. A part enters the code when it wor
 
 | Part | Library | State |
 |---|---|---|
+| [Playing menus](#playing-menus): DVD, then Blu-ray | a new one, above `menus` and `titles` | Next, after 1.9.0 |
+| [Java menus](#java-menus) | a new one, above that | After those, large |
+| [C libraries](#c-libraries) | `videolan_compat/` | Three exist, more follow |
 | [BD+](#bd) | a new one, `bdplus` | In progress |
 | [DVD recorder discs](#dvd-recorder-discs-dvd-vr) | `titles` | Open, good to start with |
 | [DVD-Audio](#dvd-audio) | `titles`, `packetizer`, and a new one for its encryption | Open |
 | [Jump to a time](#jump-to-a-time) | `titles` | Open, only a player needs it |
-| [Playing menus](#playing-menus) | a new one, above `menus` and `titles` | Open, only a player needs it |
-| [Java menus](#java-menus) | a new one, above that | Open, large |
+
+## Playing menus
+
+To show a disc's menu and let someone choose. First the menus of DVDs, then those of Blu-ray's HDMV mode,
+then [Java menus](#java-menus).
+
+- **Exists:** the command sets of DVD and of Blu-ray's HDMV mode, run from First Play until a title
+  starts. That is how freemkv finds the film that the disc itself would play.
+- **Missing on DVD:** a machine that keeps running: all domains (menu and title), resume, the button
+  data in the navigation packs, highlights, still pictures, and the player's settings.
+- **Missing on Blu-ray:** the interactive graphics stream with its buttons and pages, the player status
+  registers in full, and menu sounds (`sound.bdmv`).
+- **Where:** a library of its own. It takes the commands from `menus`, the titles from `titles` and the
+  pictures from `packetizer`, says what to show, and takes what the user pressed. `titles` uses `menus`
+  to find the film, so this cannot go into `menus` itself. Drawing is up to the player.
+
+## Java menus
+
+Most newer Blu-rays have menus written in Java (BD-J). They need a Java machine, the BD-J class
+library and graphics.
+
+- **Exists:** `bdjo` reads the files that start these programs, and the track names are found by
+  reading their class files, without running them.
+- **Where:** a library of its own on top of the one that plays menus. Nothing else should depend on it.
+
+## C libraries
+
+For programs in C that use one of VideoLAN's disc libraries. Each is an independent implementation with
+the functions of theirs, in [`videolan_compat`](videolan_compat), and stands on the libraries here.
+
+| In place of | State |
+|---|---|
+| libdvdcss, libudfread, libaacs | Exist, for images and folders. Logging in to drives follows |
+| libbluray, libdvdread | Further on, titles only: no menus |
+| libdvdnav | Far off: it needs DVD menus |
+| libbdplus | Far off: it needs BD+ decryption |
+
+- **Where:** a folder each in `videolan_compat`. It translates calls and nothing else: what it lacks goes
+  into the library below it.
 
 ## BD+
 
@@ -70,29 +110,6 @@ To start in the middle of a film without reading what comes before. A ripper nev
   today and leaves that section out.
 - **DVD:** the time map (`VTS_TMAPT`) and the address map in the IFO files.
 - **Where:** in `titles`, as a function from a time in a title to a sector. `udf::File` can already seek.
-
-## Playing menus
-
-To show a disc's menu and let someone choose.
-
-- **Exists:** the command sets of DVD and of Blu-ray's HDMV mode, run from First Play until a title
-  starts. That is how freemkv finds the film that the disc itself would play.
-- **Missing on DVD:** a machine that keeps running: all domains (menu and title), resume, the button
-  data in the navigation packs, highlights, still pictures, and the player's settings.
-- **Missing on Blu-ray:** the interactive graphics stream with its buttons and pages, the player status
-  registers in full, and menu sounds (`sound.bdmv`).
-- **Where:** a library of its own. It takes the commands from `menus`, the titles from `titles` and the
-  pictures from `packetizer`, says what to show, and takes what the user pressed. `titles` uses `menus`
-  to find the film, so this cannot go into `menus` itself. Drawing is up to the player.
-
-## Java menus
-
-Most newer Blu-rays have menus written in Java (BD-J). They need a Java machine, the BD-J class
-library and graphics.
-
-- **Exists:** `bdjo` reads the files that start these programs, and the track names are found by
-  reading their class files, without running them.
-- **Where:** a library of its own on top of the one that plays menus. Nothing else should depend on it.
 
 ## Not planned
 

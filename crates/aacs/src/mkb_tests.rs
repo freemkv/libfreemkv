@@ -437,3 +437,26 @@ fn a_damaged_revocation_list_has_no_count() {
     assert_eq!(host_revocation_list(&mkb), None);
     assert_eq!(host_revocation_list(&[0; 64]), None);
 }
+
+#[test]
+fn the_entries_of_a_revocation_list_and_an_mkb_of_them_alone() {
+    let mut mkb = type_and_version(MKB_TYPE_4_PRERECORDED, 68);
+    mkb.extend(rec(REC_MEDIA_KEY_DATA, &[7; 32]));
+    mkb.extend(revocation_list(&[
+        &[(0, host(5)), (3, host(9))],
+        &[(0, host(20))],
+    ]));
+    let ids: Vec<_> = [(0, 5), (3, 9), (0, 20)]
+        .map(|(range, n)| RevokedIds {
+            range,
+            first: host(n),
+        })
+        .into();
+    assert_eq!(revoked_ids(&mkb, Revoked::Hosts).as_ref(), Some(&ids));
+    assert_eq!(revoked_ids(&mkb, Revoked::Drives), None);
+    let excerpt = revocation_excerpt(&mkb, Revoked::Hosts).expect("excerpt");
+    assert_eq!(excerpt.len(), mkb.len() - 36);
+    assert_eq!(mkb_version(&excerpt), Some(68));
+    assert_eq!(revoked_ids(&excerpt, Revoked::Hosts), Some(ids));
+    assert_eq!(revocation_excerpt(&mkb, Revoked::Drives), None);
+}

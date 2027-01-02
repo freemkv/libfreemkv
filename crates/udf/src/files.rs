@@ -1,9 +1,9 @@
 //! A file by path or entry: its bytes, and the disc sectors that hold them.
 
-use super::extents::{AbsExtent, IcbExtent};
+use super::extents::{AbsExtent, FileEntry, IcbExtent};
 use super::{DirEntry, UdfFs, read_sector};
 use crate::error::{Error, Result};
-use crate::file::{Data, File};
+use crate::file::{Data, File, FileMap};
 use crate::image::MAX_FILE_BYTES;
 use crate::{SECTOR_BYTES, SECTOR_BYTES_U64, SectorRead};
 
@@ -35,8 +35,32 @@ impl UdfFs {
         path: &str,
     ) -> Result<File<'a, R>> {
         let entry = self.entry_at(path)?;
-        let (size, data) = self.data_of(&mut reader, entry)?;
-        Ok(File::new(reader, size, data))
+        let (held, map) = self.data_of(&mut reader, entry)?;
+        // A part of it is nowhere on the disc.
+        if held < map.size() {
+            return Err(Error::unread(self.meta_to_abs(entry.meta_lba)?));
+        }
+        Ok(File::new(reader, map))
+    }
+
+    /// Where the file `entry` is on the disc, to keep beside the reader. What its extents do not
+    /// cover reads as zeros.
+    pub fn file_map<R: SectorRead + ?Sized>(
+        &self,
+        mut reader: &mut R,
+        entry: &DirEntry,
+    ) -> Result<FileMap> {
+        Ok(self.data_of(&mut reader, entry)?.1)
+    }
+
+    /// Whether `entry` is a symbolic link, whose bytes are a path and not a file's.
+    pub fn is_link<R: SectorRead + ?Sized>(
+        &self,
+        mut reader: &mut R,
+        entry: &DirEntry,
+    ) -> Result<bool> {
+        let fe = FileEntry::read(&mut reader, self.meta_to_abs(entry.meta_lba)?)?;
+        Ok(fe.is_entry() && fe.is_link())
     }
 
     /// The first `max_bytes` bytes of a file, or all of it when shorter, without reading the
@@ -108,25 +132,22 @@ impl UdfFs {
         first.ok_or(Error::unread(self.partition_start)).map(Some)
     }
 
-    // A file's size and where each part of it is, for [`File`].
-    fn data_of(&self, reader: &mut dyn SectorRead, entry: &DirEntry) -> Result<(u64, Data)> {
+    // How many bytes of a file the disc holds, and where each part of it is.
+    fn data_of(&self, reader: &mut dyn SectorRead, entry: &DirEntry) -> Result<(u64, FileMap)> {
         let size = self.entry_size(reader, entry)?;
-        let (held, data) = match self.layout(reader, entry)? {
-            Layout::Inline(bytes) => (bytes.len() as u64, Data::Inline(bytes)),
+        Ok(match self.layout(reader, entry)? {
+            Layout::Inline(bytes) => (bytes.len() as u64, FileMap::new(size, Data::Inline(bytes))),
             Layout::Extents(extents) => {
-                let (mut runs, mut sectors) = (Vec::with_capacity(extents.len()), 0u64);
+                let (mut runs, mut sectors) = (Vec::with_capacity(extents.len() + 1), 0u64);
                 for ext in extents {
                     runs.push((sectors, self.data_start(&ext)?));
                     sectors += u64::from(ext.len).div_ceil(SECTOR_BYTES_U64);
                 }
-                (sectors * SECTOR_BYTES_U64, Data::Runs(runs))
+                runs.push((sectors, None));
+                let map = FileMap::new(size, Data::Runs(runs));
+                (sectors * SECTOR_BYTES_U64, map)
             }
-        };
-        // A part of it is nowhere on the disc.
-        if held < size {
-            return Err(Error::unread(self.meta_to_abs(entry.meta_lba)?));
-        }
-        Ok((size, data))
+        })
     }
 
     fn entry_bytes(

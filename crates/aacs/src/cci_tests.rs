@@ -98,3 +98,42 @@ fn a_damaged_usage_file_or_one_of_aacs_2_is_unknown() {
     ]);
     assert_eq!(parse_cps_unit_usage(&far, AacsVersion::V10), None);
 }
+
+#[test]
+fn the_data_of_the_basic_cci_is_given_as_recorded() {
+    let data = basic(2, 0x11, 9);
+    let f = usage_file(&[(0x0112, 0x0100, &[7; 9]), (0x0101, 0x0100, &data)]);
+    assert_eq!(basic_cci_data(&f, AacsVersion::V10), Some(&data));
+    assert_eq!(basic_cci_data(&f, AacsVersion::V20), None);
+    assert_eq!(basic_cci_data(&f[..40], AacsVersion::V10), None);
+}
+
+#[test]
+fn only_a_unit_without_any_limit_is_unencrypted() {
+    // Copies free, EPN and image constraint not asserted, basic titles alone.
+    let mut free = basic(0b100, 0b1_0000, 9);
+    (free[4], free[5]) = (0, 0);
+    let of = |blocks: &[(u16, u16, &[u8])]| is_unencrypted(&usage_file(blocks), AacsVersion::V10);
+    assert!(of(&[(0x0101, 0x0100, &free)]));
+    assert!(of(&[(0x0112, 0x0100, &[7; 9]), (0x0101, 0x0100, &free)]));
+    assert!(
+        !of(&[(0x0111, 0x0100, &[7; 9]), (0x0101, 0x0100, &free)]),
+        "online"
+    );
+    for (at, value) in [
+        (0, 0b101),
+        (0, 0),
+        (1, 0),
+        (1, 0b1_1000),
+        (1, 0b1_0001),
+        (5, 0x80),
+    ] {
+        let mut limited = free;
+        limited[at] = value;
+        assert!(!of(&[(0x0101, 0x0100, &limited)]), "byte {at}: {value:#b}");
+    }
+    let f = usage_file(&[(0x0101, 0x0100, &free)]);
+    assert!(!is_unencrypted(&f, AacsVersion::V20));
+    assert!(!is_unencrypted(&f[..100], AacsVersion::V10));
+    assert!(!of(&[]));
+}

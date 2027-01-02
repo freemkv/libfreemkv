@@ -342,6 +342,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "freemkv-compat-aacs"
+version = "0.1.0"
+dependencies = [
+ "freemkv-aacs",
+ "freemkv-udf",
+ "getrandom",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
+name = "freemkv-compat-dvdcss"
+version = "0.1.0"
+dependencies = [
+ "freemkv-css",
+ "freemkv-udf",
+ "tempfile",
+]
+
+[[package]]
+name = "freemkv-compat-tests"
+version = "0.1.0"
+dependencies = [
+ "freemkv-aacs",
+ "freemkv-css",
+]
+
+[[package]]
+name = "freemkv-compat-udfread"
+version = "0.1.0"
+dependencies = [
+ "freemkv-udf",
+ "tempfile",
+]
+
+[[package]]
 name = "freemkv-css"
 version = "0.1.0"
 dependencies = [

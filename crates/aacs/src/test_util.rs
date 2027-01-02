@@ -1,6 +1,7 @@
 //! Test fixtures: key files and HD DVD packs in the clear, and the counters that tell how often
 //! a key is expanded. Never in a release build.
 
+use crate::crypto::aes_ecb_encrypt;
 use crate::hddvd::{
     CPI_IN_GCI, Cpi, GCI_SUB_STREAM_ID, HLI_SUB_STREAM_ID, PACK_LEN, PACK_START, PRIVATE_STREAM_1,
     PRIVATE_STREAM_2, SYSTEM_HEADER,
@@ -134,4 +135,77 @@ pub fn hl_pack() -> Vec<u8> {
     v.extend_from_slice(&[0, 0, 1, PRIVATE_STREAM_2, 0x07, 0xEC, HLI_SUB_STREAM_ID]);
     v.resize(PACK_LEN, 0x5A);
     v
+}
+
+/// A record of an MKB.
+pub fn mkb_record(kind: u8, body: &[u8]) -> Vec<u8> {
+    let len = (body.len() as u32 + 4).to_be_bytes();
+    [&[kind, len[1], len[2], len[3]][..], body].concat()
+}
+
+/// An MKB of AACS 1.0 from which `processing_key` leads to `media_key`.
+pub fn mkb(version: u32, processing_key: &[u8; 16], media_key: &[u8; 16]) -> Vec<u8> {
+    const NODE: u32 = 0x400;
+    let sealed = u128::from_be_bytes(*media_key) ^ u128::from(NODE);
+    // The eight bytes that prove a media key, `[C]` §3.2.5.1.4.
+    let mut proof = [0x11; 16];
+    proof[..8].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]);
+    let mut kind = crate::mkb::MKB_TYPE_4_PRERECORDED.to_be_bytes().to_vec();
+    kind.extend(version.to_be_bytes());
+    let [a, b, c, d] = NODE.to_be_bytes();
+    [
+        mkb_record(0x10, &kind),
+        mkb_record(0x81, &aes_ecb_encrypt(media_key, &proof)),
+        mkb_record(0x04, &[0, a, b, c, d]),
+        mkb_record(
+            0x05,
+            &aes_ecb_encrypt(processing_key, &sealed.to_be_bytes()),
+        ),
+    ]
+    .concat()
+}
+
+/// `unit_key` as a key file has it: encrypted with the Volume Unique Key.
+pub fn sealed_key(vuk: &[u8; 16], unit_key: &[u8; 16]) -> [u8; 16] {
+    aes_ecb_encrypt(vuk, unit_key)
+}
+
+/// The Title Key File of an HD DVD playlist with `keys` (from 1), encrypted with `vuk`.
+pub fn vtkf(playlist: &str, vuk: &[u8; 16], keys: &[(u32, [u8; 16])]) -> Vec<u8> {
+    let mut file = crate::inf::VTKF_MAGIC.to_vec();
+    file.extend(2480u32.to_be_bytes());
+    file.extend(playlist.as_bytes());
+    file.resize(2480 - 16, 0);
+    for (number, key) in keys {
+        let at = 0x80 + 36 * (*number as usize - 1);
+        file[at] = 0x80;
+        file[at + 4..at + 20].copy_from_slice(&sealed_key(vuk, key));
+        file[at + 20..at + 36].fill(0xFF);
+    }
+    file.extend(crate::crypto::cmac(vuk, &file));
+    file
+}
+
+/// A file of an HD DVD's menus in an AACS container, not encrypted yet.
+pub fn container(kind: u8, title_key_ptr: u16, data: &[u8]) -> Vec<u8> {
+    let mut file = b"AACS".to_vec();
+    file.push(kind);
+    file.extend(title_key_ptr.to_be_bytes());
+    file.extend((data.len() as u32).to_be_bytes());
+    file.extend(b"MENU.XAS");
+    file.resize(crate::hddvd::FILE_DATA, 0);
+    file.extend(data);
+    file
+}
+
+/// A CPS Unit Usage File with the first two bytes of its Basic CCI and its number of titles,
+/// `enhanced` the first eight of them.
+pub fn cps_unit_usage(flags: [u8; 2], titles: u16, enhanced: u8) -> Vec<u8> {
+    let mut file = vec![0; 2048];
+    file[1] = 1;
+    file[16..22].copy_from_slice(&[0x01, 0x01, 0x01, 0x00, 0, 132]);
+    file[22..24].copy_from_slice(&flags);
+    file[24..26].copy_from_slice(&titles.to_be_bytes());
+    file[26] = enhanced;
+    file
 }

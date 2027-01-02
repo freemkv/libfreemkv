@@ -1,0 +1,69 @@
+name: VideoLAN compat
+
+# The C libraries in videolan_compat run the same programs as VideoLAN's own, which are built here
+# from fixed versions, and must print and read the same. Only when what they stand on changed.
+on:
+  push:
+    branches: [qa]
+    paths: ['videolan_compat/**', 'crates/aacs/**', 'crates/css/**', 'crates/udf/**', '.github/workflows/videolan-compat.yml']
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: ['videolan_compat/**', 'crates/aacs/**', 'crates/css/**', 'crates/udf/**', '.github/workflows/videolan-compat.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  videolan-compat:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: libfreemkv
+      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+        with:
+          checkout: freemkv-unlock
+          patch: freemkv-unlock
+          self: libfreemkv
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends genisoimage libgcrypt20-dev libgpg-error-dev
+      # theirs.sh names the commits, so a new one there builds them anew.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: theirs
+        with:
+          path: ${{ runner.temp }}/theirs
+          key: videolan-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('libfreemkv/videolan_compat/tests/theirs.sh') }}
+      - if: steps.theirs.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends autoconf automake bison flex libtool \
+            meson ninja-build pkg-config
+          videolan_compat/tests/theirs.sh "$RUNNER_TEMP/theirs" "$RUNNER_TEMP/theirs-build"
+        working-directory: libfreemkv
+      - id: msrv
+        run: echo "v=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+        working-directory: libfreemkv
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.v }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: libfreemkv
+      # doc-links leaves this crate out, as its library has the name of the crate `aacs`.
+      - run: cargo doc -p freemkv-compat-aacs --no-deps --document-private-items --lib
+        env:
+          RUSTDOCFLAGS: "-D rustdoc::broken_intra_doc_links"
+        working-directory: libfreemkv
+      - run: >-
+          cargo build --release -p freemkv-compat-dvdcss -p freemkv-compat-udfread
+          -p freemkv-compat-aacs -p freemkv-compat-tests
+        working-directory: libfreemkv
+      - run: videolan_compat/tests/run.sh target/release "$RUNNER_TEMP/theirs" "$RUNNER_TEMP/compare"
+        working-directory: libfreemkv

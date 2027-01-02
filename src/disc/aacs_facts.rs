@@ -19,9 +19,10 @@ pub struct AacsFacts {
     /// The copy control flags by CPS unit number; `None` for one whose flags cannot be read,
     /// which is every unit of an AACS 2 disc.
     pub copy_flags: Vec<(u32, Option<BasicCci>)>,
-    /// The ID of the content certificate.
+    /// The ID of the content certificate. That of an AACS 2 disc is read where players look for it,
+    /// as no layout of its certificate is published.
     pub content_cert_id: Option<[u8; 6]>,
-    /// The SHA-1 of the disc's BD-J root certificate.
+    /// The SHA-1 of the disc's BD-J root certificate; `None` for AACS 2, which has another hash.
     pub bdj_root_hash: Option<[u8; 20]>,
     /// The hosts (player programs) that a drive must refuse.
     pub revoked_hosts: Option<RevocationList>,
@@ -46,7 +47,7 @@ impl Disc {
             Ok(udf_fs.read_file(reader, p)?)
         });
         if let Some(cert) = cert.ok().as_deref().and_then(inf::parse_content_cert) {
-            facts.content_cert_id = cert.id;
+            facts.content_cert_id = Some(cert.id);
             // An HD DVD has no BD-J, and its certificate another section here.
             facts.bdj_root_hash = cert
                 .bdj_root_hash

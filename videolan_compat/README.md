@@ -1,0 +1,162 @@
+# C libraries in place of VideoLAN's
+
+Each folder is a C library with the functions of one of VideoLAN's disc libraries, on top of our
+crates. A program that was made for theirs runs with ours, without a change to it.
+
+These are independent implementations under the MIT licence. They are not made by VideoLAN, and
+nothing of VideoLAN's code is in them.
+
+| Their library | Ours | Stands on | What works | What does not |
+|---|---|---|---|---|
+| libdvdcss 1.6 | [`dvdcss`](dvdcss) | [`css`](../crates/css), [`udf`](../crates/udf) | Images, and discs that the program reads itself | Drives, DVD-Audio, recorders |
+| libudfread 1.3 | [`udfread`](udfread) | [`udf`](../crates/udf) | Images, devices, and discs that the program reads itself | |
+| libaacs 0.13 | [`aacs`](aacs) | [`aacs`](../crates/aacs), [`udf`](../crates/udf) | Folders, images, and files that the program opens, with a key file of yours | Logging in to a drive |
+
+The README in each folder lists what differs from theirs. The crates in `crates/` do not depend on
+anything here.
+
+## Build
+
+```sh
+cargo build --release -p freemkv-compat-dvdcss -p freemkv-compat-udfread -p freemkv-compat-aacs
+```
+
+Each gives a shared library and a static one in `target/release`. The C headers are in `include` of
+each folder.
+
+## Use one in place of theirs
+
+Programs look for a library by a file name with a version in it. Copy the file under that name to a
+folder of its own, so that theirs stays where it is.
+
+| | Linux, FreeBSD | macOS | Windows |
+|---|---|---|---|
+| Built as | `libNAME.so` | `libNAME.dylib` | `NAME.dll` |
+| dvdcss | `libdvdcss.so.2` | `libdvdcss.2.dylib` | `libdvdcss-2.dll` |
+| udfread | `libudfread.so.3` | `libudfread.3.dylib` | as the program asks for it, such as `libudfread-3.dll` |
+| aacs | `libaacs.so.0` | `libaacs.dylib` | `libaacs.dll` |
+
+**Linux, FreeBSD.** Start the program with the folder first in its search path:
+
+```sh
+mkdir -p ~/disc-libraries
+cp target/release/libdvdcss.so ~/disc-libraries/libdvdcss.so.2
+LD_LIBRARY_PATH=~/disc-libraries mpv dvd:// --dvd-device=disc.iso
+```
+
+**macOS.** The same with `DYLD_LIBRARY_PATH`. macOS removes that variable for programs with a
+hardened runtime, which most apps are: put the file where such a program looks, for libaacs also
+`/usr/local/lib`.
+
+**Windows.** Put the file beside the program's `.exe`, in place of the one that is there.
+
+For libaacs alone there is another way on every system: libbluray loads the library that
+`LIBAACS_PATH` names, without the ending and version (`/folder/libaacs` for `/folder/libaacs.so.0`).
+
+## Every function
+
+- **Works**: does what theirs does.
+- **Without a drive**: does so for images, folders and what the program reads, not for a disc in a
+  drive that has to be logged in to.
+- **Needs a drive**: the answer is only in a drive, so it says that there is none.
+
+Each has a test of our own in `src/tests.rs` of its folder. **Compared** means that
+[`tests`](tests) also gives the same program VideoLAN's library and ours, and every byte and every
+answer is the same. Where that says nothing about a case, the last column names it.
+
+### dvdcss
+
+| Function | | Compared | |
+|---|---|---|---|
+| `dvdcss_open` | Without a drive | Yes | |
+| `dvdcss_open_stream` | Works | Yes | |
+| `dvdcss_close` | Works | Yes | |
+| `dvdcss_seek` | Works | Yes | The key is worked out from the title's data |
+| `dvdcss_read` | Works | Yes | |
+| `dvdcss_readv` | Works | Yes | |
+| `dvdcss_error` | Works | No | The texts are our own |
+| `dvdcss_is_scrambled` | Without a drive | Yes | 1, as an image does not say |
+| `dvdcss_get_encryption_type` | Needs a drive | Yes | 0 |
+
+### udfread
+
+The images compared are of UDF 1.02, as on a DVD. UDF 2.50, as on a Blu-ray,
+is covered only by the tests of [`crates/udf`](../crates/udf).
+
+| Function | | Compared | |
+|---|---|---|---|
+| `udfread_init` | Works | Yes | |
+| `udfread_select_partition` | Works | The first partition | One of several: tests of `udf` |
+| `udfread_set_log` | Works | No | The texts are our own |
+| `udfread_set_log_level` | Works | No | |
+| `udfread_open` | Works | UDF 1.02 | UDF 2.50: tests of `udf` |
+| `udfread_open_input` | Works | UDF 1.02 | UDF 2.50: tests of `udf` |
+| `udfread_close` | Works | Yes | |
+| `udfread_get_volume_id` | Works | Yes | |
+| `udfread_get_volume_set_id` | Works | Yes | |
+| `udfread_opendir` | Works | Yes | |
+| `udfread_opendir_at` | Works | Yes | |
+| `udfread_readdir` | Works | Yes | |
+| `udfread_rewinddir` | Works | Yes | |
+| `udfread_closedir` | Works | Yes | |
+| `udfread_file_open` | Works | Yes | |
+| `udfread_file_openat` | Works | Yes | |
+| `udfread_file_close` | Works | Yes | |
+| `udfread_file_size` | Works | Yes | |
+| `udfread_file_lba` | Works | UDF 1.02 | UDF 2.50: tests of `udf` |
+| `udfread_read_blocks` | Works | Yes | |
+| `udfread_file_read` | Works | Yes | |
+| `udfread_file_tell` | Works | Yes | |
+| `udfread_file_seek` | Works | Yes | |
+| `udfread_get_version` | Works | Yes | |
+
+### aacs
+
+libaacs accepts only certificates with a valid signature, which a disc made for a test has not. What
+comes from one is covered by our own tests only.
+
+| Function | | Compared | |
+|---|---|---|---|
+| `aacs_error_str` | Works | Yes | |
+| `aacs_get_version` | Works | Yes | |
+| `aacs_init` | Works | Yes | |
+| `aacs_set_key_caching` | Works | No | |
+| `aacs_open_device` | Without a drive | AACS 1 | AACS 2 opens with a key of the disc itself: own tests |
+| `aacs_open` | Without a drive | The error | A disc that opens: own tests |
+| `aacs_open2` | Without a drive | AACS 1 | |
+| `aacs_close` | Works | Yes | |
+| `aacs_register_file` | Works | No | |
+| `aacs_set_fopen` | Works | Yes | |
+| `aacs_select_title` | Works | Yes | |
+| `aacs_decrypt_unit` | Without a drive | Yes | Not what a drive encrypted once more for the bus |
+| `aacs_decrypt_bus` | Needs a drive | Yes | Leaves the unit as it is |
+| `aacs_decrypt_file` | Works | Yes | Menu files of an HD DVD |
+| `aacs_get_mkb_version` | Works | Yes | |
+| `aacs_get_disc_id` | Works | Yes | |
+| `aacs_get_vid` | Without a drive | Yes | From the key file or the cache |
+| `aacs_get_pmsn` | Needs a drive | Yes | NULL |
+| `aacs_get_mk` | Works | Yes | NULL when the key file leads to none |
+| `aacs_get_content_cert_id` | Works | No certificate | The ID itself: own tests. For AACS 2 no layout is published |
+| `aacs_get_bdj_root_cert_hash` | Works | No certificate | The hash itself: own tests |
+| `aacs2_get_bdj_root_cert_hash` | Works | No certificate | The hash itself: own tests. No layout is published |
+| `aacs_get_device_binding_id` | Works | No | It is random |
+| `aacs_get_device_nonce` | Works | No | It is random |
+| `aacs_get_hrl` | Works | No list | A list with entries: own tests |
+| `aacs_get_drl` | Works | No list | A list with entries: own tests |
+| `aacs_free_rl` | Works | Yes | |
+| `aacs_get_bus_encryption` | Without a drive | No certificate | What the disc asks for: own tests. Not what the drive can do |
+| `aacs_get_basic_cci` | Works | No | It differs on purpose, see [aacs](aacs/README.md) |
+
+## Run the comparison
+
+On Linux, with what `tests/theirs.sh` needs to build VideoLAN's libraries (meson, autotools, flex,
+bison, libgcrypt) and with genisoimage:
+
+```sh
+cargo build --release -p freemkv-compat-dvdcss -p freemkv-compat-udfread -p freemkv-compat-aacs \
+    -p freemkv-compat-tests
+videolan_compat/tests/theirs.sh /tmp/theirs /tmp/theirs-build
+videolan_compat/tests/run.sh target/release /tmp/theirs /tmp/compare
+```
+
+VideoLAN's libraries are used in this comparison only and are not part of anything we publish.

@@ -6,6 +6,7 @@ mod crypto;
 pub mod derive;
 pub mod hddvd;
 pub mod inf;
+pub mod keydb;
 pub mod mkb;
 pub mod segment;
 #[doc(hidden)]

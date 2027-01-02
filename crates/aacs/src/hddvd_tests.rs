@@ -243,3 +243,48 @@ fn a_packet_without_a_pes_header_is_not_scrambled() {
         assert_eq!(classify(&pad_to_pack(v)), PackKind::Clear, "sid {sid:#x}");
     }
 }
+
+#[test]
+fn a_container_opens_with_its_title_key() {
+    let key = [0x3C; 16];
+    for len in [0, 1, 7, 8, 500] {
+        let data: Vec<u8> = (0..len).map(|i| i as u8 ^ 0x5A).collect();
+        let plain = crate::test_util::container(0x11, 3, &data);
+        let header = file_header(&plain).expect("header");
+        assert_eq!((header.title_key_ptr, header.len), (3, len));
+        let mut file = plain.clone();
+        // What follows the container is none of it.
+        file.extend([0xEE; 40]);
+        encrypt_file(&mut file, &key);
+        assert_ne!(file[11..27], plain[11..27]);
+        // Encrypted from byte 11 on, but for the last block when it is not whole.
+        let clear = (FILE_DATA + len - 11) % 16;
+        assert_eq!(
+            file[plain.len() - clear..][..clear],
+            plain[plain.len() - clear..]
+        );
+        assert!(PackCipher::new(&key).decrypt_file(&mut file));
+        assert!(file[..plain.len()] == plain[..] && file[plain.len()..] == [0xEE; 40]);
+    }
+}
+
+#[test]
+fn what_is_no_encrypted_container_is_left_alone() {
+    let container = crate::test_util::container;
+    let whole = container(0x01, 1, &[7; 64]);
+    let clear = container(0x00, 1, &[7; 64]);
+    let mut other = whole.clone();
+    other[0] = b'B';
+    for file in [
+        &whole[..whole.len() - 1],
+        &clear,
+        &other,
+        &whole[..282],
+        &[],
+    ] {
+        assert_eq!(file_header(file), None);
+        let mut same = file.to_vec();
+        assert!(!PackCipher::new(&[1; 16]).decrypt_file(&mut same));
+        assert!(same == file);
+    }
+}

@@ -145,6 +145,52 @@ fn content_key(title_key: &aes::Aes128, pack: &[u8], cpi: &Cpi) -> [u8; 16] {
     kc
 }
 
+// A file in an AACS container: "AACS", its kind, the number of its Title Key, the length of its
+// data, its name, then zeros up to the data. Not in `[HD]`: measured on discs.
+const FILE_KEY_PTR: usize = 5;
+const FILE_LEN: usize = 7;
+const FILE_CIPHERTEXT: usize = 11;
+/// Where the data of a file in an AACS container starts.
+pub const FILE_DATA: usize = 283;
+
+/// What an encrypted file of an HD DVD's menus says of itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileHeader {
+    /// The 1-based Title Key of the playlist it is used with.
+    pub title_key_ptr: u32,
+    /// The bytes of the file itself, from [`FILE_DATA`] on.
+    pub len: usize,
+}
+
+/// The header of `file`, a whole AACS container; `None` for anything else, a container that is not
+/// encrypted, and one that is cut short.
+pub fn file_header(file: &[u8]) -> Option<FileHeader> {
+    let head = file.get(..FILE_DATA)?;
+    // 0x11 is a text file that a content hash table lists.
+    if !head.starts_with(b"AACS") || !matches!(head[4], 0x01 | 0x11) {
+        return None;
+    }
+    let len = u32::from_be_bytes(*head[FILE_LEN..].first_chunk()?) as usize;
+    (len <= file.len() - FILE_DATA).then_some(FileHeader {
+        title_key_ptr: u16::from_be_bytes(*head[FILE_KEY_PTR..].first_chunk()?).into(),
+        len,
+    })
+}
+
+// What is encrypted of a container: its name on, in whole blocks. The last few bytes stay clear.
+fn file_ciphertext(file: &mut [u8]) -> Option<&mut [u8]> {
+    let end = FILE_DATA + file_header(file)?.len;
+    let blocks = (end - FILE_CIPHERTEXT) / 16;
+    file[FILE_CIPHERTEXT..].get_mut(..blocks * 16)
+}
+
+/// Test helper, the inverse of [`PackCipher::decrypt_file`].
+#[cfg(any(test, feature = "test-util"))]
+pub fn encrypt_file(file: &mut [u8], title_key: &[u8; 16]) {
+    let data = file_ciphertext(file).expect("an AACS container");
+    crate::crypto::aes_cbc_encrypt(title_key, data);
+}
+
 /// A Title Key made ready for use; make one per key, not one per pack.
 #[derive(Clone)]
 pub struct PackCipher(aes::Aes128);
@@ -164,6 +210,13 @@ impl PackCipher {
         let kc = content_key(&self.0, pack, cpi);
         cbc_decrypt_blocks(&new_decrypt_cipher(&kc), &mut pack[CLEAR_LEN..]);
         clear_scrambling(pack);
+    }
+
+    /// Decrypts a whole AACS container in place; its data is at [`FILE_DATA`]. `false` when
+    /// [`file_header`] finds none. Whether the key is the right one does not show.
+    pub fn decrypt_file(&self, file: &mut [u8]) -> bool {
+        let data = file_ciphertext(file);
+        data.map(|data| cbc_decrypt_blocks(&self.0, data)).is_some()
     }
 }
 

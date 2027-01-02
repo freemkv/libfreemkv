@@ -70,6 +70,33 @@ pub(crate) fn aes_ecb_encrypt(key: &[u8; 16], data: &[u8; 16]) -> [u8; 16] {
     out
 }
 
+/// AES-CMAC of `data` (NIST SP 800-38B, RFC 4493).
+pub(crate) fn cmac(key: &[u8; 16], data: &[u8]) -> [u8; 16] {
+    let cipher = new_cipher_for(key);
+    let encrypt = |n: u128| {
+        let mut block: Array<u8, _> = n.to_be_bytes().into();
+        cipher.encrypt_block(&mut block);
+        u128::from_be_bytes(block.into())
+    };
+    // A subkey is twice the one before it, in the field of the cipher.
+    let double = |n: u128| (n << 1) ^ if n >> 127 == 1 { 0x87 } else { 0 };
+    let whole = double(encrypt(0));
+    let blocks = data.len().div_ceil(16).max(1);
+    let (head, last) = data.split_at((blocks - 1) * 16);
+    let head = head.as_chunks::<16>().0.iter();
+    let mac = head.fold(0, |mac, block| encrypt(mac ^ u128::from_be_bytes(*block)));
+    let mut end = [0u8; 16];
+    end[..last.len()].copy_from_slice(last);
+    let subkey = match end.get_mut(last.len()) {
+        None => whole,
+        Some(pad) => {
+            *pad = 0x80;
+            double(whole)
+        }
+    };
+    encrypt(mac ^ subkey ^ u128::from_be_bytes(end)).to_be_bytes()
+}
+
 /// AES-128-ECB decrypt a single 16-byte block. `[C]` §2.1.1 (`AES-128D`).
 pub(crate) fn aes_ecb_decrypt(key: &[u8; 16], data: &[u8; 16]) -> [u8; 16] {
     let cipher = Aes128::new(&(*key).into());

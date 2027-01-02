@@ -397,6 +397,7 @@ pub fn fs_of(
             entries,
         },
         volume_id: String::new(),
+        volume_set_id: [0; 128],
         partition_start: 0,
         meta: crate::MetaMap::contiguous(meta_start),
         metadata_sectors,
