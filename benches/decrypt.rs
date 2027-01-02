@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{bench_mib, encrypted_units, measure, report};
+use common::{bench_mib, encrypted_units, measure, repeat, report, setup, wanted};
 use libfreemkv::decrypt::DecryptKeys;
 use libfreemkv::sector::{DecryptingSectorSource, SectorSource};
 use libfreemkv::test_util::{MemSource, decrypt_unit, keyed_reader};
@@ -18,7 +18,7 @@ const SECTOR: usize = 2048;
 
 fn main() {
     let mib = bench_mib(512);
-    let total = (mib * 1024 * 1024) as u64;
+    let total = (mib * 1024 * 1024 * repeat()) as u64;
     println!(
         "decrypt bench: {mib} MiB per case, {} decrypt threads by default",
         libfreemkv::decrypt_threads()
@@ -39,7 +39,11 @@ fn main() {
 
 // `decrypt_unit` over one buffer again and again: the per-unit cipher cost alone.
 fn unit_decrypt(total: u64) {
-    let mut buf = encrypted_units(1024, &KEY);
+    let name = "aacs decrypt_unit (serial)";
+    if !wanted(&format!("decrypt/{name}")) {
+        return;
+    }
+    let mut buf = setup(|| encrypted_units(1024, &KEY));
     let rounds = (total / buf.len() as u64).max(1);
     let (wall, cpu) = measure(|| {
         for _ in 0..rounds {
@@ -49,19 +53,18 @@ fn unit_decrypt(total: u64) {
         }
     });
     std::hint::black_box(&buf);
-    report(
-        "aacs decrypt_unit (serial)",
-        rounds * buf.len() as u64,
-        wall,
-        cpu,
-    );
+    report(name, rounds * buf.len() as u64, wall, cpu);
 }
 
 // The keyed whole-disc reader over an in-memory image, read in `batch`-sector reads.
 fn aacs_reader(total: u64, batch: u16, threads: usize) {
     libfreemkv::set_decrypt_threads(threads);
+    let name = format!("aacs reader batch {batch} threads {}", label(threads));
+    if !wanted(&format!("decrypt/{name}")) {
+        return;
+    }
     let units = 16 * 1024u32;
-    let image = encrypted_units(units, &KEY);
+    let image = setup(|| encrypted_units(units, &KEY));
     let sectors = units * 3;
     let mut r = keyed_reader(MemSource::new(image), KEY, &[(0, sectors)]);
     let mut buf = vec![0u8; batch as usize * SECTOR];
@@ -80,15 +83,18 @@ fn aacs_reader(total: u64, batch: u16, threads: usize) {
         }
     });
     std::hint::black_box(&buf);
-    let name = format!("aacs reader batch {batch} threads {}", label(threads));
     report(&name, done, wall, cpu);
 }
 
 // The CSS descramble behind a decrypting reader (the source copy restores the ciphertext).
 fn css_reader(total: u64, batch: u16, threads: usize) {
     libfreemkv::set_decrypt_threads(threads);
+    let name = format!("css reader batch {batch} threads {}", label(threads));
+    if !wanted(&format!("decrypt/{name}")) {
+        return;
+    }
     let sectors = 32 * 1024u32;
-    let image = scrambled_packs(sectors);
+    let image = setup(|| scrambled_packs(sectors));
     let keys = DecryptKeys::Css {
         title_key: [1, 2, 3, 4, 5],
     };
@@ -108,7 +114,6 @@ fn css_reader(total: u64, batch: u16, threads: usize) {
         }
     });
     std::hint::black_box(&buf);
-    let name = format!("css reader batch {batch} threads {}", label(threads));
     report(&name, done, wall, cpu);
 }
 

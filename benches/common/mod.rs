@@ -13,6 +13,39 @@ pub fn bench_mib(default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Whether to run the case `name`, for a bench with its own `main`: it answers the `--list` and
+/// `--exact NAME` of criterion, so the flamegraph step takes every bench alike.
+pub fn wanted(name: &str) -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--list") {
+        println!("{name}: benchmark");
+        return false;
+    }
+    let exact = args.iter().skip_while(|a| *a != "--exact").nth(1);
+    exact.is_none_or(|only| only == name)
+}
+
+/// How often a case does its work: `FREEMKV_BENCH_REPEAT`, else once. A profile needs more
+/// samples than one pass gives.
+pub fn repeat() -> usize {
+    std::env::var("FREEMKV_BENCH_REPEAT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+}
+
+/// Prepare a case on a thread named `setup`, which the flamegraphs leave out.
+pub fn setup<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("setup".into())
+            .spawn_scoped(s, f)
+            .expect("thread")
+            .join()
+            .expect("setup")
+    })
+}
+
 /// User plus system CPU seconds this process has used so far.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn cpu_seconds() -> f64 {
