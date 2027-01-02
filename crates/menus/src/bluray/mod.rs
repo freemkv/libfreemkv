@@ -10,8 +10,10 @@ use udf::SectorRead;
 use udf::UdfFs;
 
 /// The number of the playlist that First Play leads to, among those that `is_feature` accepts: a
-/// film and not a logo or trailer. `None` for a disc that starts a Java program, for damaged navigation
-/// files, and when the programs come to no end or depend on a setting of the player.
+/// film and not a logo or trailer. `None` for a disc that starts a Java program, for damaged
+/// navigation files, and when the programs come to no end or depend on the region, country, language
+/// or parental level set in the player. What the player can do (video, audio, 3D) is taken as usual
+/// values, and not tried.
 ///
 /// It reads `/BDMV/index.bdmv` and `/BDMV/MovieObject.bdmv`. It never panics.
 pub fn first_play(

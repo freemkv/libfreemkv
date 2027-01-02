@@ -9,11 +9,21 @@ use super::mobj::MovieObject;
 const PSR_FLAG: u32 = 0x8000_0000;
 /// Upper bound on VM steps before declaring non-convergence.
 const MAX_STEPS: usize = 1_000_000;
+/// The steps of all runs for one disc together. A dispatcher takes some thousand in a run.
+const MAX_ALL_STEPS: usize = 64 * MAX_STEPS;
+/// The steps of a run with a language or country in a region where the programs otherwise go on for
+/// ever, as those of a disc that refuses the region do.
+const FEW_STEPS: usize = MAX_STEPS / 64;
 /// Cap on object/title switches — a dispatcher runs in one object; this only
 /// bounds pathological jump chains.
 const MAX_SWITCHES: usize = 1024;
-// Language codes, and country codes, from the disc's own commands that the pick is re-run under.
-const MAX_CODES: usize = 32;
+// Language codes, and country codes, from the disc's own commands that the pick is re-run under. A
+// disc with more of one kind gets no answer.
+const MAX_CODES: usize = 256;
+// The player registers that SETSYSTEM commands set (streams, angle, timer, buttons, output mode),
+// and those that a playlist leaves at its end (chapter, play item, time).
+const SYSTEM_PSRS: [usize; 9] = [0, 1, 2, 3, 9, 10, 11, 14, 22];
+const PLAYED_PSRS: [usize; 3] = [5, 7, 8];
 
 // The player registers at power-on; unlisted = 0. Programs compare PSR4/5 = 0xffff (no title or
 // chapter yet) and PSR6/7/8 = 0. PSR4 then follows each title jump, PSR6 each playlist, and
@@ -59,8 +69,10 @@ struct Vm<'a> {
     index: &'a Index,
     gpr: [u32; 4096],
     psr: [u32; 128],
-    // Per-GPR: value derived from RND, so any branch on it is undecidable.
-    gpr_random: Box<[bool; 4096]>,
+    // Whether the value of a register is not known here, so that any branch on it is undecidable:
+    // it comes from RND, or the player has set it since.
+    gpr_unknown: Box<[bool; 4096]>,
+    psr_unknown: [bool; 128],
 }
 
 impl<'a> Vm<'a> {
@@ -70,17 +82,24 @@ impl<'a> Vm<'a> {
             index,
             gpr: [0; 4096],
             psr: psr_init(),
-            gpr_random: Box::new([false; 4096]),
+            gpr_unknown: Box::new([false; 4096]),
+            psr_unknown: [false; 128],
         }
     }
-    // Whether a non-immediate operand reads an RND-derived GPR.
-    fn random(&self, imm: bool, raw: u32) -> bool {
-        !imm && raw & PSR_FLAG == 0 && self.gpr_random[(raw & 0xfff) as usize]
+    // Whether a non-immediate operand reads a register of unknown value.
+    fn unknown(&self, imm: bool, raw: u32) -> bool {
+        !imm && match raw & PSR_FLAG {
+            0 => self.gpr_unknown[(raw & 0xfff) as usize],
+            _ => self.psr_unknown[(raw & 0x7f) as usize],
+        }
     }
-    fn set_random(&mut self, raw: u32, r: bool) {
+    fn set_unknown(&mut self, raw: u32, unknown: bool) {
         if raw & PSR_FLAG == 0 {
-            self.gpr_random[(raw & 0xfff) as usize] = r;
+            self.gpr_unknown[(raw & 0xfff) as usize] = unknown;
         }
+    }
+    fn lose_psrs(&mut self, psrs: &[usize]) {
+        psrs.iter().for_each(|&r| self.psr_unknown[r] = true);
     }
     fn rd(&self, val: u32) -> u32 {
         if val & PSR_FLAG != 0 {
@@ -100,18 +119,24 @@ impl<'a> Vm<'a> {
     // A call saves PSR4-8 in PSR36-40 and PSR10-12 in PSR42-44, where the called object may read
     // them.
     fn save_psrs(&mut self) {
-        self.psr.copy_within(4..9, 36);
-        self.psr.copy_within(10..13, 42);
+        for (from, to) in [(4..9, 36), (10..13, 42)] {
+            self.psr.copy_within(from.clone(), to);
+            self.psr_unknown.copy_within(from, to);
+        }
     }
     fn restore_psrs(&mut self) {
-        self.psr.copy_within(36..41, 4);
-        self.psr.copy_within(42..45, 10);
+        for (from, to) in [(36..41, 4), (42..45, 10)] {
+            self.psr.copy_within(from.clone(), to);
+            self.psr_unknown.copy_within(from, to);
+        }
         self.reset_saved_psrs();
     }
     fn reset_saved_psrs(&mut self) {
         let init = psr_init();
-        self.psr[36..41].copy_from_slice(&init[36..41]);
-        self.psr[42..45].copy_from_slice(&init[42..45]);
+        for saved in [36..41, 42..45] {
+            self.psr[saved.clone()].copy_from_slice(&init[saved.clone()]);
+            self.psr_unknown[saved].fill(false);
+        }
     }
     fn fetch(&self, imm: bool, raw: u32) -> u32 {
         if imm { raw } else { self.rd(raw) }
@@ -127,6 +152,16 @@ impl<'a> Vm<'a> {
     }
 }
 
+// Why a run plays no film.
+enum NoFilm {
+    /// Its commands end, or go where nothing is known of.
+    Ends,
+    /// It goes on for more steps than it has.
+    GoesOn,
+    /// It hangs on a register whose value is not known.
+    Unknown,
+}
+
 /// Run First-Play and return the first `PlayPL`/`PlayPL_PM`/`PlayPL_PI` whose
 /// playlist id passes `is_feature`. `None` = BD-J boundary, non-convergence,
 /// no approved feature playlist reached, or a pick that hangs on a player setting.
@@ -140,15 +175,22 @@ pub(crate) fn resolve(
         PlaybackObj::Hdmv { id_ref } if (id_ref as usize) < mobjs.len() => id_ref as usize,
         _ => return None,
     };
-    let pick = run(&mut Vm::new(mobjs, index), start, is_feature)?;
-    // A pick that hangs on a player setting (region, country, parental level, language) is no
-    // answer.
-    let differs = |regs: &[(usize, u32)]| {
+    let mut left = MAX_ALL_STEPS;
+    let mut vm = Vm::new(mobjs, index);
+    let pick = run(&mut vm, start, is_feature, MAX_STEPS, &mut left).ok()?;
+    // Whether the pick is or may be another with these player registers. `None` where the programs
+    // go on for more than `most` steps.
+    let mut differs = |regs: &[(usize, u32)], most: usize| {
         let mut vm = Vm::new(mobjs, index);
         for &(r, v) in regs {
             vm.psr[r] = v;
         }
-        run(&mut vm, start, is_feature).is_some_and(|id| id != pick)
+        match run(&mut vm, start, is_feature, most, &mut left) {
+            Ok(id) => Some(id != pick),
+            Err(NoFilm::Ends) => Some(false),
+            Err(NoFilm::Unknown) => Some(true),
+            Err(NoFilm::GoesOn) => (left == 0).then_some(true),
+        }
     };
     let (mut langs, mut countries): (Vec<u32>, Vec<u32>) = Default::default();
     // A compare may hold its code in either operand.
@@ -163,16 +205,29 @@ pub(crate) fn resolve(
             (&mut langs, is_language(v)),
             (&mut countries, is_country(v)),
         ] {
-            if fits && codes.len() < MAX_CODES && !codes.contains(&v) {
+            if fits && codes.len() <= MAX_CODES && !codes.contains(&v) {
                 codes.push(v);
             }
         }
     }
-    // PSR20 is the region (A = 1, B = 2, C = 4), PSR13 the parental level.
-    let settings = [(20, 1), (20, 4), (13, 0)];
-    if settings.iter().any(|&s| differs(&[s]))
-        || langs.iter().any(|&l| differs(&[(16, l), (17, l), (18, l)]))
-        || countries.iter().any(|&c| differs(&[(19, c)]))
+    // A pick that hangs on a player setting is no answer. Tried are the parental level (PSR13), and
+    // in each region (PSR20: A = 1, B = 2, C = 4) each language and each country that the programs
+    // name.
+    let mut differs_in = |region: u32| {
+        let region = (20, region);
+        let alone = differs(&[region], MAX_STEPS);
+        let most = match alone {
+            Some(_) => MAX_STEPS,
+            None => FEW_STEPS,
+        };
+        let mut other = |regs: &[(usize, u32)]| differs(regs, most) == Some(true);
+        alone == Some(true)
+            || (langs.iter()).any(|&l| other(&[region, (16, l), (17, l), (18, l)]))
+            || (countries.iter()).any(|&c| other(&[region, (19, c)]))
+    };
+    if langs.len().max(countries.len()) > MAX_CODES
+        || [1, 2, 4].into_iter().any(&mut differs_in)
+        || differs(&[(13, 0)], MAX_STEPS) == Some(true)
     {
         tracing::debug!(target: "menus", pick, "bdnav: the main title depends on a player setting");
         return None;
@@ -190,7 +245,14 @@ fn is_country(v: u32) -> bool {
     v <= 0xffff && v.to_be_bytes()[2..].iter().all(u8::is_ascii_uppercase)
 }
 
-fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Option<u16> {
+// The film that plays first from program `obj_id` on, within `most` steps, which come from `left`.
+fn run(
+    vm: &mut Vm,
+    mut obj_id: usize,
+    is_feature: &dyn Fn(u16) -> bool,
+    most: usize,
+    left: &mut usize,
+) -> Result<u16, NoFilm> {
     let mut pc = 0usize;
     // The caller a RESUME returns to: object and command. One level, as in a player.
     let mut suspended: Option<(usize, usize)> = None;
@@ -198,12 +260,13 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
     let mut switches = 0usize;
     loop {
         steps += 1;
-        if steps > MAX_STEPS {
-            return None;
+        *left = left.saturating_sub(1);
+        if steps > most || *left == 0 {
+            return Err(NoFilm::GoesOn);
         }
-        let obj = vm.mobjs.get(obj_id)?;
+        let obj = vm.mobjs.get(obj_id).ok_or(NoFilm::Ends)?;
         // Ran off the end without a feature PlayPL → abstain.
-        let c = *obj.cmds.get(pc)?;
+        let c = *obj.cmds.get(pc).ok_or(NoFilm::Ends)?;
         let mut npc = pc + 1;
         let dst = if c.op_cnt > 0 {
             vm.fetch(c.imm_op1, c.dst)
@@ -215,20 +278,20 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
         } else {
             0
         };
-        let dst_rnd = c.op_cnt > 0 && vm.random(c.imm_op1, c.dst);
-        let src_rnd = c.op_cnt > 1 && vm.random(c.imm_op2, c.src);
-        // A branch, play or compare on an RND-derived value is undecidable.
-        if (c.grp == 0 && dst_rnd) || (c.grp == 1 && (dst_rnd || src_rnd)) {
-            return None;
+        let dst_unknown = c.op_cnt > 0 && vm.unknown(c.imm_op1, c.dst);
+        let src_unknown = c.op_cnt > 1 && vm.unknown(c.imm_op2, c.src);
+        // A branch, play or compare on an unknown value is undecidable.
+        if (c.grp == 0 && dst_unknown) || (c.grp == 1 && (dst_unknown || src_unknown)) {
+            return Err(NoFilm::Unknown);
         }
         match c.grp {
             // BRANCH
             0 => match c.sub_grp {
                 // GOTO
                 0 => match c.branch_opt {
-                    0x01 => npc = dst as usize, // GOTO
-                    0x02 => return None,        // BREAK — terminate
-                    _ => {}                     // NOP / other
+                    0x01 => npc = dst as usize,       // GOTO
+                    0x02 => return Err(NoFilm::Ends), // BREAK — terminate
+                    _ => {}                           // NOP / other
                 },
                 // JUMP
                 1 => match c.branch_opt {
@@ -236,7 +299,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                         // JumpObject / CallObject (a call remembers its caller for RESUME).
                         switches += 1;
                         if switches > MAX_SWITCHES || dst as usize >= vm.mobjs.len() {
-                            return None;
+                            return Err(NoFilm::Ends);
                         }
                         if c.branch_opt == 0x02 {
                             vm.save_psrs();
@@ -250,7 +313,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                         // JumpTitle / CallTitle — resolve through the index table.
                         switches += 1;
                         if switches > MAX_SWITCHES {
-                            return None;
+                            return Err(NoFilm::Ends);
                         }
                         match vm.title_obj(dst) {
                             Some(PlaybackObj::Hdmv { id_ref })
@@ -269,7 +332,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                                 continue;
                             }
                             // BD-J / unknown / invalid title → abstain.
-                            _ => return None,
+                            _ => return Err(NoFilm::Ends),
                         }
                     }
                     // RESUME; with no caller it does nothing.
@@ -277,7 +340,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                         if let Some((obj, at)) = suspended.take() {
                             switches += 1;
                             if switches > MAX_SWITCHES {
-                                return None;
+                                return Err(NoFilm::Ends);
                             }
                             obj_id = obj;
                             pc = at;
@@ -294,10 +357,11 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                     // A playlist id is 16-bit; an operand that doesn't fit is not one.
                     if let Ok(id) = u16::try_from(dst) {
                         if is_feature(id) {
-                            return Some(id);
+                            return Ok(id);
                         }
                         // Played and over: a player keeps its id in PSR6.
                         vm.psr[6] = u32::from(id);
+                        vm.lose_psrs(&PLAYED_PSRS);
                     }
                 }
                 _ => {}
@@ -318,8 +382,9 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                     npc = pc + 2;
                 }
             }
-            // SET (sub_grp 0). SETSYSTEM (sub_grp 1) writes player registers (PSRs) and is skipped:
-            // it is assumed, not checked, that no feature path branches on one it wrote.
+            // SETSYSTEM: what it writes is the player's affair.
+            2 if c.sub_grp == 1 => vm.lose_psrs(&SYSTEM_PSRS),
+            // SET
             2 if c.sub_grp == 0 => {
                 let r: Option<u32> = match c.set_opt {
                     0x01 => Some(src), // MOVE
@@ -329,11 +394,11 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                         // PSR stores.
                         if !c.imm_op1 {
                             vm.wr(c.dst, src);
-                            vm.set_random(c.dst, src_rnd);
+                            vm.set_unknown(c.dst, src_unknown);
                         }
                         if !c.imm_op2 {
                             vm.wr(c.src, dst);
-                            vm.set_random(c.src, dst_rnd);
+                            vm.set_unknown(c.src, dst_unknown);
                         }
                         None
                     }
@@ -342,7 +407,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                     0x05 => Some(dst.saturating_mul(src)),
                     0x06 => Some(dst.checked_div(src).unwrap_or(0xffff_ffff)),
                     0x07 => Some(dst.checked_rem(src).unwrap_or(0xffff_ffff)),
-                    0x08 => Some(dst), // RND: value unknown, tainted below
+                    0x08 => Some(dst), // RND: value unknown, marked below
                     0x09 => Some(dst & src),
                     0x0a => Some(dst | src),
                     0x0b => Some(dst ^ src),
@@ -357,8 +422,9 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                     && !c.imm_op1
                 {
                     vm.wr(c.dst, r);
-                    let rnd = c.set_opt == 0x08 || src_rnd || (c.set_opt != 0x01 && dst_rnd);
-                    vm.set_random(c.dst, rnd);
+                    let unknown =
+                        c.set_opt == 0x08 || src_unknown || (c.set_opt != 0x01 && dst_unknown);
+                    vm.set_unknown(c.dst, unknown);
                 }
             }
             _ => {}

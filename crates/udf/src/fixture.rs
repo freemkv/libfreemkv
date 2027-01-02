@@ -406,7 +406,7 @@ pub fn fs_of(
         meta_file_lba: None,
         meta_mirror: None,
         mount_ranges: Vec::new(),
-        incomplete: Vec::new(),
+        incomplete: Default::default(),
     }
 }
 
@@ -441,7 +441,8 @@ pub enum AfterFault {
     Dead,
 }
 
-/// `inner`, except that a read covering a sector in `at` fails, which means `fault`.
+/// `inner`, except that a read covering a sector in `at` fails, which means `fault`, and leaves
+/// rubbish in the buffer.
 pub struct FaultyDisc<S> {
     after: AfterFault,
     /// `reads` up to the first failed one, that one included.
@@ -490,6 +491,7 @@ impl<S: SectorRead> SectorRead for FaultyDisc<S> {
         if fails {
             self.failed_at.get_or_insert(self.reads.len());
             self.failures += 1;
+            buf.fill(0xEE);
             return Err(failed(self.fault));
         }
         self.inner.read_sectors(lba, buf, retry)

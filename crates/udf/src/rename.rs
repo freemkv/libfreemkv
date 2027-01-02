@@ -2,12 +2,12 @@
 
 use super::directory::{Fid, fid_list_len};
 use super::extents::FileEntry;
-use super::{SECTOR_BYTES, SectorRead, UdfFs, parse_udf_name, read_sector};
+use super::{DirEntry, SECTOR_BYTES, SectorRead, UdfFs, parse_udf_name, read_sector};
+use crate::Fault;
 use crate::bytes::le16;
 use crate::error::{Error, Result};
 use crate::image::MAX_DIR_BYTES;
 use crate::mount::decode_metadata_file_extents;
-use crate::{Fault, MetaMap};
 
 /// Gives the file or folder `from` in the folder `dir` the name `to`, which must be as long.
 #[derive(Clone, Copy)]
@@ -93,7 +93,8 @@ fn encoded_like(old: &[u8], replacement: &str, lba: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The checksum of a descriptor tag (ECMA-167 3/7.2.3).
+/// The checksum of a descriptor tag (ECMA-167 3/7.2.3): of its first 16 bytes, which `tag` must
+/// have.
 pub fn tag_checksum(tag: &[u8]) -> u8 {
     tag[..16]
         .iter()
@@ -144,7 +145,8 @@ fn location(spans: &[Span], byte: usize, lba: u32) -> Result<(u32, usize, u32)> 
 }
 
 /// What to write where, so that every entry that one of `rules` names has its new name. `None` when
-/// there is no UDF file system. Names, and the checksums over them, are all that changes.
+/// there is no UDF file system by the anchor at sector 256: backups of it are not tried. Names, and
+/// the checksums over them, are all that changes.
 pub fn read_name_patches<R: SectorRead + ?Sized>(
     reader: &mut R,
     rules: &[NameRule],
@@ -181,14 +183,16 @@ impl UdfFs {
                 .filter(|e| e.name.eq_ignore_ascii_case(rule.from))
                 .count();
             if count == 0 {
+                if self.cut_short(dir).is_some() {
+                    tracing::warn!(target: "udf", dir = rule.dir, name = rule.from, "the folder's list is cut short; a file of this name may keep it");
+                }
                 continue;
             }
-            if count != 1
-                || dir
-                    .entries
-                    .iter()
-                    .any(|e| e.name.eq_ignore_ascii_case(rule.to))
-            {
+            // A name that changes its case alone is not in its own way.
+            let taken = |e: &DirEntry| {
+                e.name.eq_ignore_ascii_case(rule.to) && !e.name.eq_ignore_ascii_case(rule.from)
+            };
+            if count != 1 || dir.entries.iter().any(taken) {
                 return Err(Error::NameCollision {
                     path: format!("{}/{}", rule.dir.trim_end_matches('/'), rule.to),
                 });
@@ -302,9 +306,7 @@ impl UdfFs {
                 .ok_or_else(|| Error::unread(self.partition_start))?;
             let mut fe = [0u8; SECTOR_BYTES];
             read_sector(reader, fe_lba, &mut fe)?;
-            let (extents, _) =
-                decode_metadata_file_extents(&fe, self.partition_start, fe_lba, true)?;
-            let map = MetaMap(extents);
+            let map = decode_metadata_file_extents(&fe, self.partition_start, fe_lba, true)?.map;
             let mut ordered = patches;
             ordered.sort_by_key(|p| p.meta_lba);
             let mut previous = None;

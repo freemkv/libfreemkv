@@ -341,7 +341,7 @@ fn file_entry(
     put_impl_id(&mut s[128..160]);
     s[160..168].copy_from_slice(&unique_id.to_le_bytes());
     let l_ad = extents.len() * 8;
-    // A short AD is 8 bytes, leaving room for 234 extents (~200 GiB) before an
+    // A short AD is 8 bytes, leaving room for 234 extents (234 GiB) before an
     // Allocation Extent Descriptor chain would be needed; refuse rather than
     // write a truncated list.
     if 176 + l_ad > SECTOR {
@@ -446,7 +446,7 @@ fn write_dir(out: &mut MetaSectors, layout: &Layout, dir: &DirNode) -> Result<()
     let fids = dir_fids(dir);
     debug_assert_eq!(fids.len(), dir.data_bytes as usize);
 
-    // Its own entry in the parent, and the parent entry of each subfolder (`layout::MAX_SUBDIRS`).
+    // Its own entry in the parent, and the parent entry of each subfolder. `layout` bounds them.
     let link_count = (dir.dirs.len() as u16).saturating_add(1);
     let fe = file_entry(
         true,

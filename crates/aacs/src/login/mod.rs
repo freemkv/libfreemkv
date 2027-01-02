@@ -1,13 +1,15 @@
-//! The host certificate login of a Blu-ray or UHD drive: it gives the Volume ID and, on a drive
-//! that encrypts what it sends, the read data key.
+//! The host certificate login of a Blu-ray, UHD or HD DVD drive: it gives the Volume ID and, on a
+//! drive that encrypts what it sends, the read data key.
 //!
 //! The caller brings the certificates, and sends the commands through [`ScsiTransport`].
 
+mod disc;
 mod error;
 mod handshake;
 mod scsi;
 mod supply;
 
+pub use disc::DiscKind;
 #[cfg(any(test, feature = "test-util"))]
 pub use handshake::test_util;
 pub use handshake::{aacs1_host_cert_fault, aacs1_keypair_matches, bus_encryption_capable};
@@ -40,6 +42,7 @@ impl std::fmt::Debug for Unlocked {
 /// signed.
 #[derive(Default)]
 pub struct Login {
+    disc: DiscKind,
     // A made-up authority for tests, as no test can sign for the real one.
     #[cfg(any(test, feature = "test-util"))]
     test_v1_anchor: Option<([u8; 20], [u8; 20])>,
@@ -48,6 +51,12 @@ pub struct Login {
 impl Login {
     pub fn new() -> Self {
         Login::default()
+    }
+
+    /// The kind of disc in the drive; a Blu-ray or UHD unless you say so here.
+    pub fn disc(mut self, kind: DiscKind) -> Self {
+        self.disc = kind;
+        self
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -66,6 +75,10 @@ impl Login {
         if host_certs.is_empty() {
             return Err(CertRouteFailure::NoHostCert);
         }
+        let scsi = &mut disc::WithKind {
+            scsi,
+            kind: self.disc,
+        };
         #[cfg(any(test, feature = "test-util"))]
         if let Some((ax, ay)) = &self.test_v1_anchor {
             // allow_p256 = false keeps the native 2.0 path off, so its anchor is never read.
@@ -90,6 +103,10 @@ impl Login {
         scsi: &mut dyn ScsiTransport,
         supply: &mut dyn HostCertSupply,
     ) -> Result<Unlocked, CertRouteFailure> {
+        let scsi = &mut disc::WithKind {
+            scsi,
+            kind: self.disc,
+        };
         #[cfg(any(test, feature = "test-util"))]
         if let Some((ax, ay)) = &self.test_v1_anchor {
             return handshake::run_cert_route_with_anchors(
@@ -113,6 +130,10 @@ impl Login {
         scsi: &mut dyn ScsiTransport,
         supply: &mut dyn HostCertSupply,
     ) -> Result<Option<[u8; 16]>, CertRouteFailure> {
+        let scsi = &mut disc::WithKind {
+            scsi,
+            kind: self.disc,
+        };
         #[cfg(any(test, feature = "test-util"))]
         if let Some((ax, ay)) = &self.test_v1_anchor {
             return handshake::read_media_serial(scsi, supply, (ax, ay));

@@ -7,23 +7,30 @@ use crate::error::{Error, Result};
 use crate::{SECTOR_BYTES, SectorRead};
 
 /// Metadata-partition block → absolute sector, through the Metadata File's extents
-/// `(abs_start, sectors)` in file order; the last extent is open-ended.
+/// `(abs_start, sectors)` in file order.
 #[derive(Debug, Clone)]
-pub(crate) struct MetaMap(pub(super) Vec<(u32, u32)>);
+pub(crate) struct MetaMap {
+    pub(super) extents: Vec<(u32, u32)>,
+    // Whether the last extent runs on past its stated end.
+    pub(super) open: bool,
+}
 
 impl MetaMap {
     /// One open-ended extent: the metadata partition is contiguous from `start`.
     pub(crate) fn contiguous(start: u32) -> Self {
-        Self(vec![(start, 0)])
+        Self {
+            extents: vec![(start, 0)],
+            open: true,
+        }
     }
 
     pub(super) fn start(&self) -> u32 {
-        self.0.first().map_or(0, |e| e.0)
+        self.extents.first().map_or(0, |e| e.0)
     }
 
     // A write target must be backed by recorded sectors, including in the last extent.
     pub(super) fn to_abs_bounded(&self, mut rel: u32) -> Result<u32> {
-        for &(start, sectors) in &self.0 {
+        for &(start, sectors) in &self.extents {
             if rel < sectors {
                 return start.checked_add(rel).ok_or(Error::unread(start));
             }
@@ -33,14 +40,14 @@ impl MetaMap {
     }
 
     pub(super) fn to_abs(&self, mut rel: u32) -> Result<u32> {
-        let last = self.0.len().saturating_sub(1);
-        for (i, &(start, n)) in self.0.iter().enumerate() {
-            if rel < n || i == last {
+        let last = self.extents.len().saturating_sub(1);
+        for (i, &(start, n)) in self.extents.iter().enumerate() {
+            if rel < n || (i == last && self.open) {
                 return start.checked_add(rel).ok_or(Error::unread(start));
             }
             rel -= n;
         }
-        Err(Error::unread(0))
+        Err(Error::unread(self.start()))
     }
 }
 

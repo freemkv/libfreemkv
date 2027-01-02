@@ -6,7 +6,7 @@
 
 - **FreeBSD: optical drives work through CAM (freemkv#144).** Drives are listed, opened by `/dev/cdN` or `/dev/passN`, and found again after they left the bus, and the library builds and passes its tests on FreeBSD 15. New, and not yet tried on a real drive. A normal user needs a devfs rule for `/dev/pass*`; `/dev/xpt0` is not used.
 - **Parts of the library are libraries of their own.** This repository is a Cargo workspace now. Each crate in `crates/` needs nothing else of freemkv but the crates named here, and its README has an example. Only `drive` needs a drive. What libfreemkv offered from them stays where it was.
-  - `aacs` parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. `aacs::login` logs in to a Blu-ray or UHD drive with a host certificate you have; you send the commands. It holds no key and does not look for one. `libfreemkv::aacs` still gives no way to decrypt around the key check.
+  - `aacs` parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. `aacs::login` logs in to a Blu-ray, UHD or HD DVD drive with a host certificate you have; you send the commands. It holds no key and does not look for one. `libfreemkv::aacs` still gives no way to decrypt around the key check.
   - `css` recognises, cracks and descrambles CSS. `css::login` opens a DVD drive for scrambled sectors. It finds the title keys of a whole DVD image (`css::DiscKeys`), which it reads through `udf`.
   - `drive` lists the optical drives of a computer, opens one, tells what is in it, reads its sectors and ejects the disc, on Linux, macOS, Windows and FreeBSD. Every wait ends soon after a stop (`drive::Halt`). It has errors of its own and does not change a drive's firmware: `Drive::init` runs the unlock you give it. It uses `aacs` to take a drive's bus encryption off.
   - `menus` tells what a DVD, Blu-ray or UHD disc plays first, from its own navigation. It reads through `udf`.
@@ -34,6 +34,7 @@
 
 ### Fixed
 
+- **`aacs::login` can log in for an HD DVD.** `Login::disc` takes the kind of disc. The login always asked for the Volume ID and the serial number of a Blu-ray, which a drive can refuse for an HD DVD. Blu-ray and UHD discs get the same commands as before. The C library in place of libaacs uses it; a scan does not pass the kind of disc yet. It is tested with an imitated drive and was not tried on a real HD DVD drive.
 - **Much less CPU to decrypt.** DVD packs are descrambled eight bytes at a time, and every disc is decrypted on one thread, as sharing the work between cores cost more than it saved.
 - **Less CPU from disc to file.** Reading and decrypting share one thread, and small frames go to the writer in groups.
 - **Less memory during a rip.** Converting an image to MKV holds about 20 MB, where it held about 33 MB: the steps of a rip wait on fewer and smaller blocks, and a whole-disc copy is written without a buffer of its own.
@@ -328,6 +329,12 @@
 - A crafted disc can no longer fill the scan's read-ahead with unrelated data, or keep a copy busy re-reading one descriptor chain.
 - 32-bit builds: sizes of 4 GiB and more and crafted UDF offsets are handled correctly.
 - ISO images made from a folder now have directory checksums that follow the UDF standard. By Linux's `udf_verify_fi`, current kernels refused the folders of earlier ones (not confirmed by mounting).
+- Blu-ray: a disc whose menu program chooses the main title by region and language together, or by something the player sets while it runs, no longer gets a guessed main title from it.
+- A Blu-ray whose metadata file entry reads but makes no sense is opened through its mirror.
+- One bad sector in a disc's volume descriptors no longer hides what follows it. Only what was lost comes from the reserve copy, so the disc keeps its own name.
+- One damaged part of a fragmented metadata partition is reported as damage; wrong sectors are no longer read in its place.
+- A disc folder with an entry that cannot be listed (no name, or cut off by the end of the list) is reported as incomplete.
+- Preparing the read-ahead or the staging of a failing disc gives up after a few reads without an answer. It could wait for a timeout for every file.
 - Deluxe discs: commentary and other track labels go to the right track of each title. Tracks were numbered across all titles of the disc, so most labels were lost and some could land on the wrong track.
 - Deluxe discs with many audio tracks and few subtitles keep their subtitle labels.
 - An SDH, forced or commentary label of the film no longer goes to a short extra.

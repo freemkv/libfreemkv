@@ -33,17 +33,9 @@ const MAX_ENTRIES: usize = crate::image::MAX_TOTAL_DIR_ENTRIES;
 // 4/14.4).
 const MAX_CS0_NAME_BYTES: usize = 255;
 
-// Most subdirectories one directory may hold: link count is u16 (children + self), so `u16::MAX
-// - 1` is the last usable value. Lowered under cfg(test) only so the guard is actually
-// exercisable.
-#[cfg(not(test))]
-const MAX_SUBDIRS: usize = (u16::MAX - 1) as usize;
-#[cfg(test)]
-const MAX_SUBDIRS: usize = 4;
-
-// One entry per child plus the parent's own must fit the 16-bit field.
-#[cfg(not(test))]
-const _: () = assert!(MAX_SUBDIRS + 1 == u16::MAX as usize);
+// A folder's link count, its subfolders and one, has 16 bits. Each takes 40 bytes of its list or
+// more, so the cap on the list comes first.
+const _: () = assert!(crate::image::MAX_DIR_BYTES / 40 < u16::MAX as u32);
 
 // Largest image this planner will synthesize, in sectors (128 GiB). A
 // regenerated/hand-assembled folder can name a DVD VOB offset far beyond the content; without a
@@ -53,9 +45,6 @@ const MAX_IMAGE_SECTORS: u32 = (128u64 * 1024 * 1024 * 1024 / SECTOR as u64) as 
 // Most metadata held in memory (64 MiB): the entry cap alone permits ~205 MB, and a program may
 // have the folder open twice.
 const MAX_META_BYTES: u64 = 64 * 1024 * 1024;
-
-/// The fan-out cap must bite before the global entry cap, or it never fires.
-const _: () = assert!(MAX_SUBDIRS < MAX_ENTRIES);
 
 /// One contiguous run of a file's bytes at a partition-relative block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,13 +164,6 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     let mut names: Vec<(String, String)> = Vec::new();
-    let fanout = || Error::DirImageFanout {
-        path: if disc_path.is_empty() {
-            "/".to_string()
-        } else {
-            disc_path.to_string()
-        },
-    };
 
     let mut read = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(io_at(dir))? {
@@ -198,40 +180,38 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
     }
     // Deterministic order: the same folder must always produce the same image
     // (readdir order is filesystem- and even mount-dependent).
-    read.sort_by_key(|e| e.file_name());
+    read.sort_by_cached_key(|e| e.file_name());
 
     for entry in read {
-        let name = entry.file_name().to_string_lossy().into_owned();
         // `file_type()` does NOT follow symlinks; `metadata()` does. A symlink to
         // a file is materialized as that file; a symlink to a directory is
         // skipped — following one can loop, and UDF has no link this maps onto.
         let ft = entry.file_type().map_err(io_at(&entry.path()))?;
-        let child_path = format!("{}/{}", disc_path.trim_end_matches('/'), name);
-        // A FID records the encoded name length in one byte; a longer name would wrap it and
-        // desynchronise the directory. 255 ASCII bytes (legal on ext4, APFS and NTFS) are one too
-        // many: CS0 adds a byte.
-        let encoded = encode_cs0(&name);
-        if encoded.len() > MAX_CS0_NAME_BYTES {
-            return Err(Error::DirNameTooLong { path: child_path });
-        }
-        // The name as it reads back, without control characters: two names may become one.
-        let as_read = crate::parse_udf_name(&encoded);
+        // The name as it reads back, without control characters and outer spaces: what it is for
+        // everything below, as no reader knows another. Two names may become one.
+        let name = crate::parse_udf_name(&encode_cs0(&entry.file_name().to_string_lossy()));
         // Nothing is left of it, so no path would find it.
-        if as_read.is_empty() {
+        if name.is_empty() {
             tracing::warn!(
                 target: "udf",
-                path = %child_path.escape_debug(),
+                path = ?entry.path(),
                 "name is unrepresentable in UDF after encoding; entry omitted from the image"
             );
             continue;
         }
-        let key = as_read.to_ascii_uppercase();
+        let child_path = format!("{}/{}", disc_path.trim_end_matches('/'), name);
+        // A FID records the encoded name length in one byte; a longer name would wrap it and
+        // desynchronise the directory. 255 ASCII bytes (legal on ext4, APFS and NTFS) are one too
+        // many: CS0 adds a byte.
+        if encode_cs0(&name).len() > MAX_CS0_NAME_BYTES {
+            return Err(Error::DirNameTooLong { path: child_path });
+        }
+        let key = name.to_ascii_uppercase();
         if ft.is_dir() {
-            if dirs.len() >= MAX_SUBDIRS {
-                return Err(fanout());
-            }
+            let mut sub = walk(&entry.path(), &child_path, depth + 1, entries)?;
+            sub.name = name.clone();
+            dirs.push(sub);
             names.push((key, name));
-            dirs.push(walk(&entry.path(), &child_path, depth + 1, entries)?);
         } else {
             let meta = match std::fs::metadata(entry.path()) {
                 Ok(m) => m,
@@ -272,7 +252,8 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
     let dir_len = dir_bytes(&dirs, &files);
     if dir_len.div_ceil(SECTOR) > (crate::image::MAX_DIR_BYTES as usize) / SECTOR {
         // The UDF reader rejects a larger directory; refuse it here, naming it.
-        return Err(fanout());
+        let path = if disc_path.is_empty() { "/" } else { disc_path };
+        return Err(Error::DirImageFanout { path: path.into() });
     }
     // Paths are matched without regard to case: of two such names only the first would be found.
     names.sort();
@@ -284,11 +265,9 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         }
     }
 
+    // Its name is for the caller: the root has none.
     Ok(DirNode {
-        name: dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        name: String::new(),
         icb_lba: 0,
         parent_icb_lba: 0,
         data_lba: 0,
@@ -759,7 +738,6 @@ fn reject_ssif(root: &DirNode) -> Result<()> {
 // selects; it is the image's OWN size, never padded to a media tier.
 pub(super) fn plan(root: &Path) -> Result<Layout> {
     let mut tree = walk(root, "", 0, &mut 0)?;
-    tree.name = String::new();
 
     if child_dir(&tree, "BDMV").is_none() && child_dir(&tree, "VIDEO_TS").is_none() {
         return Err(Error::DirImageUnsupportedTree);

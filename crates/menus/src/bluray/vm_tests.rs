@@ -71,7 +71,9 @@ fn plays(objects: &[&[[u8; 12]]], titles: &[PlaybackObj], from: u16) -> Option<u
 fn run_once(program: &[[u8; 12]]) -> (Option<u16>, Vec<u32>) {
     let (mobjs, index) = (programs(&[program]), index(&[]));
     let mut vm = Vm::new(&mobjs, &index);
-    (run(&mut vm, 0, &|_| true), vm.gpr.to_vec())
+    let mut left = MAX_STEPS;
+    let played = run(&mut vm, 0, &|_| true, MAX_STEPS, &mut left);
+    (played.ok(), vm.gpr.to_vec())
 }
 
 #[test]
@@ -281,6 +283,9 @@ fn a_pick_that_depends_on_a_random_number_abstains() {
         &[rnd, cmp_regs, play_pl(1), play_pl(2)][..],
         &[rnd, play_pl_reg(0), play_pl(1)][..],
         &[rnd, set_reg(ADD, 1, 0), play_pl_reg(1), play_pl(1)][..],
+        &[rnd, set_imm(ADD, 0, 1), play_pl_reg(0), play_pl(1)][..],
+        &[rnd, set_reg(SWAP, 1, 0), play_pl_reg(1), play_pl(1)][..],
+        &[rnd, set_reg(SWAP, 0, 1), play_pl_reg(1), play_pl(1)][..],
     ] {
         assert_eq!(plays(&[program], &[], 0), None, "{program:?}");
     }
@@ -313,8 +318,12 @@ fn a_pick_that_depends_on_the_player_abstains() {
     let language_first = cmd((2 << 5) | (1 << 3), 0x80, EQ, 0, 0x66_7261, PSR | 16);
     for compare in [
         cmp_imm(EQ, PSR | 20, 1),
+        cmp_imm(EQ, PSR | 20, 4),
+        cmp_imm(EQ, PSR | 13, 0),
         cmp_imm(EQ, PSR | 19, 0x5553),
         cmp_imm(EQ, PSR | 16, 0x65_6e67),
+        cmp_imm(EQ, PSR | 17, 0x65_6e67),
+        cmp_imm(EQ, PSR | 18, 0x65_6e67),
         language_first,
     ] {
         let program = [compare, play_pl(800), play_pl(801)];
@@ -372,4 +381,132 @@ fn resume_clears_the_saved_registers() {
     ];
     let programs = [&[jump_title(1)][..], &title[..], &[resume()][..]];
     assert_eq!(plays(&programs, &[hdmv(1)], 0), Some(800));
+}
+
+// In region A the language decides, in region B nothing does. A player has both settings.
+#[test]
+fn a_pick_that_depends_on_two_settings_together_abstains() {
+    for (psr, code) in [(16, 0x66_7261), (19, 0x4652)] {
+        let program = [
+            cmp_imm(EQ, PSR | 20, 1),
+            goto(3),
+            play_pl(800),
+            cmp_imm(EQ, PSR | psr, code),
+            play_pl(801),
+            play_pl(800),
+        ];
+        assert_eq!(plays(&[&program], &[], 0), None, "PSR{psr}");
+    }
+}
+
+// Each language that the programs name is tried, however many there are. Where it is too many to
+// try, there is no answer.
+#[test]
+fn every_language_of_a_disc_is_tried() {
+    let code = |n: u32| 0x61_6161 + ((n / 26) << 8) + n % 26;
+    for (count, last_matters, want) in
+        [(60, false, Some(800)), (60, true, None), (600, false, None)]
+    {
+        let mut program = Vec::new();
+        for n in 0..count {
+            let other = if last_matters && n == count - 1 {
+                801
+            } else {
+                1
+            };
+            program.extend([cmp_imm(EQ, PSR | 16, code(n)), play_pl(other)]);
+        }
+        program.push(play_pl(800));
+        assert_eq!(plays(&[&program], &[], 800), want, "{count} {last_matters}");
+    }
+}
+
+// What the disc itself sets in a player register, and where a playlist leaves the player, is not
+// known here.
+#[test]
+fn a_pick_that_depends_on_a_register_written_since_abstains() {
+    let system = cmd((2 << 5) | (2 << 3) | 1, 0xC0, 0, 1, 0x8001_0000, 0);
+    for (first, psr) in [
+        (system, 0),
+        (system, 1),
+        (system, 2),
+        (system, 3),
+        (play_pl(1), 5),
+        (play_pl(1), 7),
+        (play_pl(1), 8),
+    ] {
+        let decides = [
+            first,
+            cmp_imm(EQ, PSR | psr, psr_init()[psr as usize]),
+            play_pl(800),
+            play_pl(801),
+        ];
+        assert_eq!(plays(&[&decides], &[], 800), None, "PSR{psr}");
+        // Without it the register is as at power-on.
+        assert_eq!(plays(&[&decides[1..]], &[], 800), Some(800), "PSR{psr}");
+    }
+    // A call hands on what is not known, and RESUME brings it back.
+    let called = [cmp_imm(EQ, PSR | 39, 0), play_pl(800), play_pl(801)];
+    let first = [play_pl(1), call_object(1)];
+    assert_eq!(plays(&[&first, &called], &[], 800), None);
+    let first = [
+        play_pl(1),
+        call_object(1),
+        cmp_imm(EQ, PSR | 7, 0),
+        play_pl(800),
+        play_pl(801),
+    ];
+    assert_eq!(plays(&[&first, &[resume()]], &[], 800), None);
+}
+
+// A jump to a title forgets the caller.
+#[test]
+fn resume_after_a_jump_to_a_title_does_nothing() {
+    let programs = [
+        &[call_object(1), play_pl(800)][..],
+        &[jump_title(1)][..],
+        &[resume(), play_pl(900)][..],
+    ];
+    assert_eq!(plays(&programs, &[hdmv(2)], 0), Some(900));
+}
+
+// In region A a logo leaves the player where nobody knows. What plays then is not known either.
+#[test]
+fn a_setting_under_which_the_pick_is_not_known_abstains() {
+    let program = [
+        cmp_imm(EQ, PSR | 20, 1),
+        goto(3),
+        play_pl(800),
+        play_pl(1),
+        cmp_imm(EQ, PSR | 7, 0),
+        play_pl(801),
+        play_pl(802),
+    ];
+    assert_eq!(plays(&[&program], &[], 800), None);
+}
+
+// In region A the programs wait for a language that they know.
+#[test]
+fn a_language_counts_where_the_programs_go_on_for_ever_without_it() {
+    let program = [
+        cmp_imm(EQ, PSR | 20, 1),
+        goto(3),
+        play_pl(800),
+        cmp_imm(EQ, PSR | 16, 0x66_7261),
+        play_pl(801),
+        goto(3),
+    ];
+    assert_eq!(plays(&[&program], &[], 800), None);
+}
+
+// The warning for a wrong region plays for ever. That leaves steps to try every language.
+#[test]
+fn a_disc_that_refuses_other_regions_keeps_the_pick() {
+    let mut program = vec![cmp_imm(EQ, PSR | 20, 2), goto(4), play_pl(1), goto(2)];
+    for n in 0..40 {
+        let code = 0x61_6161 + ((n / 26) << 8) + n % 26;
+        program.extend([cmp_imm(EQ, PSR | 16, code), play_pl(1)]);
+    }
+    program.push(play_pl(800));
+    assert_eq!(plays(&[&program], &[], 800), Some(800));
 }

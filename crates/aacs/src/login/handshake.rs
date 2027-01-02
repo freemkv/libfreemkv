@@ -913,7 +913,7 @@ fn cdb_send_key(agid: u8, format: u8, len: u16) -> [u8; 12] {
 fn cdb_report_disc_structure(agid: u8, format: u8, len: u16) -> [u8; 12] {
     let mut cdb = [0u8; 12];
     cdb[0] = super::scsi::SCSI_READ_DISC_STRUCTURE;
-    cdb[1] = 0x01; // Blu-ray
+    cdb[1] = 0x01; // Blu-ray; `WithKind` changes it
     cdb[7] = format;
     cdb[8] = (len >> 8) as u8;
     cdb[9] = (len & 0xFF) as u8;
