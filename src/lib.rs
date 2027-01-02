@@ -181,8 +181,6 @@ pub use event::{BatchSizeReason, Event, Events, NoEvents};
 #[cfg(feature = "rip")]
 pub use identity::DriveId;
 
-// ─── Unlock seam: `unlock_bridge` opens a drive by its firmware (`freemkv-unlock`) or by the login of its disc (`aacs`, `css`), and exposes only `init_drive`. ───
-
 // ─── Disc structure ─────────────────────────────────────────────────────────
 // `Disc::scan()` fully populates `Disc`; `Disc::identify()` is a UDF-only fast path
 // for name/format display. Codec enums are canonical; never compare display strings.
