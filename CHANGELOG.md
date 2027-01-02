@@ -41,6 +41,16 @@
 - **AACS: a later key source is asked for a host certificate only when the earlier ones did not open the drive.** All sources were read before the first login, also when the first certificate worked. A drive that its firmware already opened asks none.
 - **AACS: each key source gives one host certificate, checked before the drive sees it.** One with a bad length, type, AACS signature or private key is never sent, and one on the disc's own revocation list is used only when there is no other. One source's revoked certificates no longer use up all three attempts.
 - **AACS: a failed login now says why.** Certificates that are all invalid are E7033, a drive whose own certificate is bad is E7005, a login that gives no Volume ID is E7017, and a drive that gives no login session is E7025. All of these were reported as a rejected host certificate (E7015).
+- `css::DiscKeys::take_unopened` gives the packs of all reads since its last call. Each read dropped the count of the ones before.
+- DVD: a pack whose layout is broken on the disc itself no longer speaks against the key that opens it. It could be blanked, and a part with many of them got no key. In turn, the clear start of a sound pack no longer makes a wrong key look right.
+- DVD: when the key changes inside a part, every pack behind the first that shows it gets the new key. A few kept the old one and came out as noise.
+- `css::title_key_at` passes over a few damaged sectors and ends after a fixed number of good ones. It took a title with a damaged spot near its start for an unscrambled one, or read on for a whole side.
+- DVD: an image that was cut short is no longer refused as a whole when the little that is there of a part gives no key. Its packs are counted as lost.
+- DVD: a drive that refuses to say what disc is in it can still be read; the CSS login is left out instead of ending the scan.
+- **AACS: a `Unit_Key_RO.inf` that lost the sector with its keys to damage is refused**, not read as one without keys. The copy on the disc is used then.
+- AACS: the content of a disc unit is no longer said to be unencrypted when its usage file is cut short or asks for an online permission behind its copy control flags (`aacs::cci::is_unencrypted`).
+- AACS: a login that the drive ended for a reason of its own says so for each way to log in, and the same certificate given twice is tried once. A drive that answers with the newer error format is understood.
+- AACS: the serial number of a disc is read with the same certificates as the login tries, one from each key source.
 - **Linux: a read no longer exceeds what the drive's adapter takes in one command (libfreemkv#43).** The limit is read from the device's queue, by device number, and again when a drive comes back on another node. Many USB adapters take 120 KiB, and a 1 MiB read failed with EINVAL.
 - **Dolby Digital Plus 7.1: the extension is kept when the disc stores it in a separate packet from its 5.1 core.** It was dropped for the whole track.
 - **TrueHD comes back at the next restart point after a damaged spot**, not possibly seconds later, and at the right time. After a clip that starts at an earlier time it is no longer up to 3 seconds late.

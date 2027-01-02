@@ -28,7 +28,7 @@ pub enum CertRouteFailure {
     NoHostCert,
     /// Certificates were given, but all failed the host-side checks; the drive saw none.
     NoUsableHostCert,
-    /// The drive refused every certificate tried.
+    /// No certificate tried opened the drive: it refused them, or the login failed after that.
     HostCertRejected,
     /// The drive's own certificate failed, so no host certificate can help.
     DriveCertInvalid,

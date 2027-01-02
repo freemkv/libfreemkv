@@ -115,6 +115,7 @@ fn trim_mkb_keeps_only_the_framed_records() {
         content_len,
         "trim keeps the framed records, dropping the end marker and padding"
     );
+    assert!(trimmed.capacity() < 4096, "and gives their memory back");
 }
 
 // generation()/major()/is_uhd()/unit_key_stride() must agree per category:
