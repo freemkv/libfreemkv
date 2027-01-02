@@ -122,6 +122,7 @@ pub(super) struct WarnedOnce {
     pub(super) laced: bool,
     pub(super) untimed: bool,
     pub(super) unknown_element: bool,
+    pub(super) late_chapters: bool,
 }
 
 // True the first time only.

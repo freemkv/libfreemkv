@@ -879,7 +879,13 @@ fn a_sub_44100_sampling_frequency_is_unknown_not_48k() {
         let number = uint(ebml::TRACK_NUMBER, 1);
         let body = [number, uint(ebml::TRACK_TYPE, 2), codec, audio].concat();
         let mut inflate_left = MAX_CODEC_PRIVATE_TOTAL;
-        let track = parse_track(&mut &body[..], body.len() as u64, &mut inflate_left).unwrap();
+        let track = parse_track(
+            &mut &body[..],
+            body.len() as u64,
+            &mut inflate_left,
+            &mut false,
+        )
+        .unwrap();
         let Some(Stream::Audio(a)) = track.stream else {
             panic!("{rate}: no audio stream");
         };

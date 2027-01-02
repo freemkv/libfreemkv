@@ -17,7 +17,12 @@ pub enum Error {
     /// No frame came that a file can start with.
     Empty,
     /// A frame or a setting names a track that the output does not have.
-    TrackRange { track: usize, tracks: usize },
+    TrackRange {
+        /// The track that was named, counted from 0.
+        track: usize,
+        /// How many there are.
+        tracks: usize,
+    },
     /// The track headers are written: the setting comes too late.
     HeaderWritten,
     /// A write to a stream that was opened for reading.

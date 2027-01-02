@@ -6,7 +6,7 @@ use packetizer::timeline::{
 };
 use packetizer::{FitReport, Frame, FrameSink, SkipReason};
 use std::io::{self, Seek, SeekFrom, Write};
-use titles::{Codec, DiscTitle, FrameRate, Stream as DiscStream};
+use titles::{Codec, DiscTitle, FrameRate, HdrFormat, Stream as DiscStream};
 
 mod audio;
 mod boxes;
@@ -133,6 +133,7 @@ struct Track {
     /// Display shape, set only with a known coded size.
     aspect: Option<(u32, u32)>,
     colr: Option<(u16, u16, u16, bool)>,
+    dolby_vision: bool,
     language: [u8; 2],
     /// Audio sample entry (`ac-3`, `ec-3`, `dtsc`/`dtsh` or `mp4a`, with its config), built
     /// from the first frame that parses.
@@ -143,11 +144,13 @@ struct Track {
     samples: Vec<Sample>,
 }
 
-/// Compute the fit plan without opening a file. Video: the first HEVC/H.264 track, a secondary
-/// one only when the title has no primary video. Audio: every track `audio::audio_fits` carries
-/// (Dolby AC-3 / E-AC-3, DTS core / DTS-HD HRA / DTS-HD MA, AAC and MPEG audio).
-/// Everything else is skipped with a reason, except a DVD MPEG-2 multichannel extension track,
-/// which only [`Mp4Sink::final_report`] lists, and only once its packets arrived.
+/// Which streams of `title` an MP4 file can hold, and why the others are left out. Nothing is
+/// opened or written.
+///
+/// Video: the first HEVC or H.264 track, a secondary one only when the title has no primary video.
+/// Audio: Dolby Digital (Plus), DTS and DTS-HD, AAC and MPEG audio. Everything else is skipped with
+/// a reason, except a DVD MPEG-2 multichannel extension track, which only [`Mp4Sink::final_report`]
+/// lists, and only once its packets arrived.
 pub fn fit_report(title: &DiscTitle) -> FitReport {
     let mut included = Vec::new();
     let mut skipped = Vec::new();
@@ -212,8 +215,9 @@ fn pack_language(lang: &str) -> [u8; 2] {
     v.to_be_bytes()
 }
 
-/// Progressive MP4 sink. Owns a seekable writer so it can seek back to patch the
-/// `mdat` size once all samples are written. The writes are small: pass a buffered writer.
+/// Writes one MP4 file: `create`, then the frames through [`FrameSink`], then `finish`. It seeks
+/// back to fill in the index at the end. The writes are small: pass a buffered writer. After a
+/// failed write the file is not whole, and every later call fails.
 pub struct Mp4Sink<W: Write + Seek> {
     writer: W,
     tracks: Vec<Track>,
@@ -286,6 +290,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
                 height: 0,
                 aspect: None,
                 colr: video_colr(&title.streams[i]),
+                dolby_vision: false,
                 language: LANG_UND,
                 audio_entry: None,
                 audio_timescale: 0,
@@ -324,6 +329,7 @@ impl<W: Write + Seek> Mp4Sink<W> {
                         }
                         (None, _) => ((w, h), None),
                     };
+                    track.dolby_vision = v.hdr == HdrFormat::DolbyVision;
                     track.media = Media::Video;
                     track.codec = v.codec;
                     track.codec_private = cp;
@@ -482,11 +488,23 @@ impl<W: Write + Seek> Mp4Sink<W> {
         if self.tracks.is_empty() {
             return Err(Error::Empty.into());
         }
-        for t in &mut self.tracks {
-            let repaired = match t.media {
+        for i in 0..self.tracks.len() {
+            let t = &mut self.tracks[i];
+            let mut repaired = match t.media {
                 Media::Video => repair_far_pictures(&mut t.samples),
                 Media::Audio => repair_audio_times(&mut t.samples),
             };
+            if t.media == Media::Audio {
+                repaired += repair_early_start(&mut self.tracks, i);
+            }
+            let t = &self.tracks[i];
+            if t.dolby_vision {
+                tracing::warn!(
+                    target: "mp4",
+                    stream = t.stream_idx,
+                    "mp4: the track is not signalled as Dolby Vision"
+                );
+            }
             if repaired > 0 {
                 tracing::warn!(
                     target: "mp4",
@@ -516,6 +534,13 @@ impl<W: Write + Seek> Mp4Sink<W> {
             }
             _ => {
                 // `moov` goes to the end, and the hole stays the `free` box it is.
+                tracing::warn!(
+                    target: "mp4",
+                    bytes = moov_len,
+                    reserved = self.reserve,
+                    "mp4: the index does not fit the space kept for it at the front; it stands at \
+                     the end, and a player needs the whole file before it can start"
+                );
                 self.writer.seek(SeekFrom::End(0))?;
                 self.writer.write_all(&moov)?;
             }
@@ -580,7 +605,11 @@ impl<W: Write + Seek + Send> FrameSink for Mp4Sink<W> {
         self.damaged_units += u64::from(tail > 0);
         let data = &frame.data[..frame.data.len() - tail];
         let offset = self.mdat_start + 16 + self.mdat_payload;
-        self.writer.write_all(data)?;
+        if let Err(e) = self.writer.write_all(data) {
+            // Part of it may be written: nothing after it would be where the index says.
+            self.ended = Some(false);
+            return Err(e);
+        }
         self.mdat_payload += data.len() as u64;
         t.samples.push(Sample {
             offset,
@@ -605,15 +634,25 @@ impl<W: Write + Seek + Send> FrameSink for Mp4Sink<W> {
 
 // ── per-track box assembly ───────────────────────────────────────────────────
 
-/// Per-track start delay: how far each track's first sample lies after the earliest
-/// sample of all tracks (the shared t=0).
+/// Per-track start delay: how far each track starts after the first one to start (the shared
+/// t=0).
 fn start_delays_ns(tracks: &[Track]) -> Vec<i64> {
-    let first = |t: &Track| t.samples.iter().map(|s| s.pts_ns).min();
-    let origin = tracks.iter().filter_map(first).min().unwrap_or(0);
-    tracks
-        .iter()
-        .map(|t| first(t).map_or(0, |f| f.saturating_sub(origin)))
-        .collect()
+    let starts: Vec<_> = tracks.iter().map(track_start_ns).collect();
+    let origin = starts.iter().flatten().copied().min().unwrap_or(0);
+    let delay = |start: Option<i64>| start.map_or(0, |s| s.saturating_sub(origin));
+    starts.into_iter().map(delay).collect()
+}
+
+// Where a track starts: at its earliest sample, or at its first one where the durations count
+// from that.
+fn track_start_ns(t: &Track) -> Option<i64> {
+    if t.media == Media::Audio {
+        let ts = t.audio_timescale.max(1);
+        if counts_from_first(&audio_ticks(&t.samples, ts), ts) {
+            return t.samples.first().map(|s| s.pts_ns);
+        }
+    }
+    t.samples.iter().map(|s| s.pts_ns).min()
 }
 
 /// `edts` with an empty edit of `delay_ns` followed by the whole media; empty when no delay.
@@ -706,23 +745,33 @@ fn build_audio_mdia(t: &Track) -> (Vec<u8>, u32, u32, f64) {
 // Good pictures searched for the slot a damaged one left.
 const SLOT_SEARCH: usize = 128;
 
-/// Give each picture with a damaged far-ahead time the display slot the good ones left free,
+/// Give each picture with a damaged far-off time the display slot the good ones left free,
 /// searched from JUMP_RETURN_NS before the jump: a B picture belongs before the frontier.
 /// Returns how many.
 ///
-/// A picture over FORWARD_JUMP_NS ahead of all before it, when one of the next JUMP_PICTURES is
-/// back within JUMP_RETURN_NS of where it left, had a damaged time. A seam plan does not apply
-/// this rule of timeline.rs, so it is applied here.
+/// A picture over FORWARD_JUMP_NS away from the latest before it, when one of the next
+/// JUMP_PICTURES is back within JUMP_RETURN_NS of where it left, had a damaged time. A seam plan
+/// does not apply this rule of timeline.rs, so it is applied here.
 fn repair_far_pictures(samples: &mut [Sample]) -> usize {
     let Some(mut high) = samples.first().map(|s| s.pts_ns) else {
         return 0;
     };
+    // The last real gap: the frontier before it, and the picture that ends it.
+    let mut gap: Option<(i64, usize)> = None;
     // (the frontier it left, its damaged time, sample index)
     let mut bad: Vec<(i64, i64, usize)> = Vec::new();
     let mut i = 1;
     while i < samples.len() {
         let p = samples[i].pts_ns;
-        if p > high.saturating_add(FORWARD_JUMP_NS) {
+        let far = |q: i64| {
+            let off = q.saturating_sub(high);
+            off.saturating_abs() > FORWARD_JUMP_NS && (off > 0) == (p > high)
+        };
+        // B pictures from before or inside a real gap may follow the picture that ends it.
+        let across = gap.is_some_and(|(left, end)| {
+            i - end <= JUMP_PICTURES as usize && p >= left.saturating_sub(JUMP_RETURN_NS)
+        });
+        if far(p) && (p > high || !across) {
             let end = samples.len().min(i + 1 + JUMP_PICTURES as usize);
             let back = (i + 1..end).find(|&j| {
                 samples[j].pts_ns.saturating_sub(high).saturating_abs() <= JUMP_RETURN_NS
@@ -731,13 +780,23 @@ fn repair_far_pictures(samples: &mut [Sample]) -> usize {
             // after damage it goes on from where it left.
             let goes_on = |back: usize| {
                 let last = samples.len().min(back + 1 + JUMP_PICTURES as usize) - 1;
-                samples[last].pts_ns > high.saturating_add(FORWARD_JUMP_NS)
+                far(samples[last].pts_ns)
             };
-            if let Some(back) = back.filter(|&b| !goes_on(b)) {
+            // A step far back right before the end has nothing after it to return.
+            let tail = back.is_none()
+                && p < high
+                && end == samples.len()
+                && !far(samples[i - 1].pts_ns)
+                && samples[i..].iter().all(|s| far(s.pts_ns));
+            let back = back.filter(|&b| !goes_on(b));
+            if let Some(back) = back.or(tail.then_some(end)) {
                 bad.extend((i..back).map(|j| (high, samples[j].pts_ns, j)));
                 i = back;
                 continue;
             }
+        }
+        if far(p) && p > high {
+            gap = Some((high, i));
         }
         high = high.max(p);
         i += 1;
@@ -774,6 +833,8 @@ fn repair_far_pictures(samples: &mut [Sample]) -> usize {
             match good.get(n) {
                 // A pulldown step is 1.5 short steps, a missing picture leaves at least 2.
                 Some(&p) if p.saturating_sub(before) < frame + frame * 3 / 4 => before = p,
+                // A real gap that the film had left behind is no free slot.
+                Some(&p) if p <= high && p.saturating_sub(before) > FORWARD_JUMP_NS => before = p,
                 _ => {
                     slot = before.saturating_add(frame);
                     break;
@@ -929,42 +990,112 @@ fn repair_audio_times(samples: &mut [Sample]) -> usize {
     repaired
 }
 
-/// Per-sample audio decode durations; a backward PTS step is recovered from the samples
-/// after it. The last sample repeats the last non-zero duration.
-fn audio_sample_durations(samples: &[Sample], timescale: u32) -> Vec<u32> {
-    let ticks =
-        |ns: i64| (ns as i128 * timescale as i128 + NS as i128 / 2).div_euclid(NS as i128) as i64;
-    let mut durs = Vec::with_capacity(samples.len());
-    // Past the timeline's own discontinuity limit the overshoot is not paid back.
-    let slack = ticks(DISCONTINUITY_BACKSTEP_NS);
-    let at: Vec<i64> = samples.iter().map(|s| ticks(s.pts_ns)).collect();
-    // Where the next sample starts in the written track.
-    let start = at.iter().copied().min().unwrap_or(0);
-    let first = at.first().copied().unwrap_or(0);
-    let mut placed = start;
-    for w in at.windows(2) {
-        let next = w[1];
-        if placed.saturating_sub(next) > slack {
-            // A lone timestamp far before the first must not delay the track: plain deltas.
-            if start < first {
-                durs = at
-                    .windows(2)
-                    .map(|w| {
-                        let step = w[1].saturating_sub(w[0]);
-                        step.clamp(0, i64::from(u32::MAX)) as u32
-                    })
-                    .collect();
-                break;
-            }
-            placed = next;
-        }
-        let d = next.saturating_sub(placed).clamp(0, i64::from(u32::MAX));
-        placed = placed.saturating_add(d);
-        durs.push(d as u32);
+// Most sound samples that one damaged first time takes along: those of one packet.
+const EARLY_SAMPLES: usize = 4;
+
+// The sample of a sound track after a gap over FORWARD_JUMP_NS right behind its start.
+fn after_early_gap(t: &Track) -> Option<usize> {
+    let gap = |k: usize| {
+        let (before, after) = (t.samples[k - 1].pts_ns, t.samples[k].pts_ns);
+        after.saturating_sub(before)
+    };
+    let near_start = t.samples.len().min(EARLY_SAMPLES + 1);
+    (1..near_start).find(|&k| t.media == Media::Audio && gap(k) > FORWARD_JUMP_NS)
+}
+
+// Without clip marks a damaged first time leaves the sound of track `i` far ahead of all that
+// follows. Where no other track has anything in that gap, what lies ahead of it goes right
+// before the rest. Returns how many samples.
+fn repair_early_start(tracks: &mut [Track], i: usize) -> usize {
+    let Some(rest) = after_early_gap(&tracks[i]) else {
+        return 0;
+    };
+    let samples = &tracks[i].samples;
+    let resumes = samples[rest].pts_ns;
+    // Another sound track may have the same damage.
+    let starts = |t: &Track| match after_early_gap(t) {
+        Some(k) => Some(t.samples[k].pts_ns),
+        None => track_start_ns(t),
+    };
+    let others_later = (tracks.iter().enumerate()).all(|(k, t)| {
+        k == i || starts(t).is_none_or(|s| s > resumes.saturating_sub(FORWARD_JUMP_NS))
+    });
+    if !others_later {
+        return 0;
     }
+    let after: Vec<i64> = samples[rest..].iter().map(|s| s.pts_ns).collect();
+    let steps = sorted_steps(&after);
+    let step = steps.get(steps.len() / 2).copied().unwrap_or(NS / 30);
+    let gap = resumes.saturating_sub(samples[rest - 1].pts_ns);
+    let shift = gap.saturating_sub(step);
+    for s in &mut tracks[i].samples[..rest] {
+        s.pts_ns = s.pts_ns.saturating_add(shift);
+    }
+    rest
+}
+
+// The times of `samples` in ticks.
+fn audio_ticks(samples: &[Sample], timescale: u32) -> Vec<i64> {
+    samples
+        .iter()
+        .map(|s| ns_to_ticks(s.pts_ns, timescale))
+        .collect()
+}
+
+fn ns_to_ticks(ns: i64, timescale: u32) -> i64 {
+    let num = i128::from(ns) * i128::from(timescale) + i128::from(NS) / 2;
+    num.div_euclid(i128::from(NS)) as i64
+}
+
+// Whether a later sample lies so far back, before the first one, that it must not decide where
+// the track starts. Past the timeline's own discontinuity limit no step back is real.
+fn counts_from_first(at: &[i64], timescale: u32) -> bool {
+    let slack = ns_to_ticks(DISCONTINUITY_BACKSTEP_NS, timescale);
+    let (Some(&start), Some(&first)) = (at.iter().min(), at.first()) else {
+        return false;
+    };
+    let mut placed = start;
+    start < first
+        && at[1..].iter().any(|&next| {
+            let far = placed.saturating_sub(next) > slack;
+            placed = placed.max(next);
+            far
+        })
+}
+
+/// Per-sample audio decode durations; a backward PTS step is recovered from the samples
+/// after it. The last sample repeats the last non-zero duration, or the median one where that
+/// is a gap.
+fn audio_sample_durations(samples: &[Sample], timescale: u32) -> Vec<u32> {
+    let at = audio_ticks(samples, timescale);
+    let clamped = |d: i64| d.clamp(0, i64::from(u32::MAX));
+    let mut durs: Vec<u32> = if counts_from_first(&at, timescale) {
+        let steps = at.windows(2).map(|w| w[1].saturating_sub(w[0]));
+        steps.map(|d| clamped(d) as u32).collect()
+    } else {
+        // An overshoot past the limit is not paid back.
+        let slack = ns_to_ticks(DISCONTINUITY_BACKSTEP_NS, timescale);
+        // Where the next sample starts in the written track.
+        let mut placed = at.iter().copied().min().unwrap_or(0);
+        let mut step = |next: i64| {
+            if placed.saturating_sub(next) > slack {
+                placed = next;
+            }
+            let d = clamped(next.saturating_sub(placed));
+            placed = placed.saturating_add(d);
+            d as u32
+        };
+        at.iter().skip(1).map(|&next| step(next)).collect()
+    };
     if !samples.is_empty() {
         let last = durs.iter().rev().copied().find(|&d| d > 0);
-        durs.push(last.unwrap_or(timescale / 30));
+        let mut steps: Vec<u32> = durs.iter().copied().filter(|&d| d > 0).collect();
+        steps.sort_unstable();
+        let slack = ns_to_ticks(DISCONTINUITY_BACKSTEP_NS, timescale);
+        let usual = (steps.get(steps.len().saturating_sub(1) / 2).copied())
+            .filter(|&d| i64::from(d) <= slack)
+            .unwrap_or(timescale / 30);
+        durs.push(last.filter(|&d| d / 2 <= usual).unwrap_or(usual));
     }
     durs
 }
@@ -987,8 +1118,8 @@ pub(crate) fn nearest_std_rate(fps: f64) -> Option<FrameRate> {
 }
 
 /// Detect the constant frame rate from the median presentation delta, snapping
-/// to the nearest standard rate. Falls back to a 90 kHz timescale with a rounded
-/// duration when nothing matches (non-standard / too few samples).
+/// to the nearest standard rate. Falls back to a 90 kHz timescale and the duration in whole
+/// ticks when nothing matches (non-standard / too few samples).
 fn detect_rate(samples: &[Sample]) -> (u32, u32) {
     let mut pts: Vec<i64> = samples.iter().map(|s| s.pts_ns).collect();
     pts.sort_unstable();

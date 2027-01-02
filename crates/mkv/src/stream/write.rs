@@ -159,6 +159,13 @@ impl MkvStream {
                 None => Ok(()),
             };
         }
+        // The merge may keep the frame, and a file that failed takes none.
+        if matches!(
+            self.mode,
+            Mode::Write(WriteMode::Building | WriteMode::Failed)
+        ) {
+            return Err(muxer_unusable());
+        }
         // Blu-ray 3D: fold the dependent view into the base as BlockAdditional (paired
         // by PTS) and yield 0+ owned frames, so the `self.mvc` borrow ends before `emit`.
         let emits = mvc.ingest(frame.into_owned());

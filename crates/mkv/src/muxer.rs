@@ -30,8 +30,8 @@ use header::{
     write_video,
 };
 use state::{CuePoint, TrackMap, TrackTraits};
-pub(crate) use track::is_mappable;
 pub use track::{MkvTrack, fit_refusal};
+pub(crate) use track::{display_width, is_mappable};
 
 /// BlockAddIDType "dvcC": a Dolby Vision configuration record.
 pub(super) const BLOCK_ADD_ID_TYPE_DVCC: u64 = 0x6476_6343;
@@ -45,7 +45,9 @@ pub(super) const BLOCK_ADD_ID_TYPE_MVCC: u64 = 0x6D76_6343;
 /// BlockAddID of the dependent view's units. 1 means a plain BlockAdditional (RFC 9559).
 const BLOCK_ADD_ID_VALUE_MVC: u64 = 2;
 
-/// MKV muxer. Call `write_frame_at_with_padding` for each frame, then `finish` at the end.
+/// MKV muxer. Call `write_frame_at_with_padding` for each frame, then `finish` at the end. After
+/// an error of either the file may be cut anywhere: drop the muxer, do not go on. Only
+/// `Error::TrackRange` has written nothing.
 pub struct MkvMuxer<W: Write + Seek> {
     writer: W,
     segment_start: u64,
@@ -630,6 +632,14 @@ impl<W: Write + Seek> MkvMuxer<W> {
             src_byte,
             is_video.then_some(packetizer::timeline::SeamPic { keyframe, coding }),
         ) else {
+            // The lead is that of the first keyframe: left out by the marks, it has none.
+            let first_key = keyframe
+                && Some(track_idx) == self.primary_video_track
+                && self.base_pts_ticks.is_none()
+                && !(self.dts_hold.iter()).any(|h| h.keyframe && h.track_idx == track_idx);
+            if first_key {
+                self.origin_lead_ticks = 0;
+            }
             return Ok(());
         };
         // The timeline took a jump of the primary video back: what was written above it does

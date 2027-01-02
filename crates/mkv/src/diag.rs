@@ -1,7 +1,7 @@
 //! Diagnostic lines of the writer, and a side file with the first frames of each track.
 //!
 //! They go to the `tracing` target `freemkv::diag`, on which freemkv collects them, and start with
-//! `tag=mkv.`.
+//! `tag=`: `mkv.track`, `mkv.opening.open`, `mkv.opening.frame` and `mp2.channels`.
 
 const DIAG: &str = "freemkv::diag";
 
@@ -61,9 +61,10 @@ pub(crate) fn dump_mkv_track(track_number: u64, track: &crate::MkvTrack) {
     // sequence header / avcC prefix that matters for diagnosis is at the front).
     let cp = codec_private_hex(track.codec_private.as_deref());
     let field_order = match track.field_order {
-        crate::ebml::FIELD_ORDER_TFF => "TFF",
-        crate::ebml::FIELD_ORDER_BFF => "BFF",
-        _ => "—",
+        crate::ebml::FIELD_ORDER_TFF => "TFF".to_string(),
+        crate::ebml::FIELD_ORDER_BFF => "BFF".to_string(),
+        crate::ebml::FIELD_ORDER_UNDETERMINED => "—".to_string(),
+        other => other.to_string(),
     };
     // FlagInterlaced is only written for video tracks (1=interlaced/2=progressive);
     // report what the muxer will emit, or "—" for non-video tracks where the

@@ -3,8 +3,9 @@
 Writes and reads MP4 files. The library name is `mp4`.
 
 It stores HEVC and H.264 video, and Dolby Digital (Plus), DTS and DTS-HD, AAC and MPEG audio, one
-video track to a file. The index is at the front, so that playing can start before the whole file is
-there. Frames are stored as they are; nothing is encoded.
+video track to a file. Frames are stored as they are; nothing is encoded. The index goes to the front,
+so that playing can start before the whole file is there. Its space is kept from the length of the
+title; where that turns out too small, the index goes to the end and the log says so.
 
 ```rust,no_run
 use mp4::{Mp4Reader, Mp4Sink};
@@ -29,4 +30,10 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Files in fragments (`moof`) are not read.
+`final_report` tells after `finish` what the file really holds: a track without a frame is left out.
+A Dolby Vision track is not signalled as such, and the enhancement layer of a disc is left out.
+
+The reader goes on past damage and counts it in `errors` and `lost_bytes`. Files in fragments
+(`moof`) are not read. Give it a buffered reader: samples are small.
+
+Part of [freemkv](https://github.com/freemkv/freemkv). MIT licence.

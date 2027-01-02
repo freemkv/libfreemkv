@@ -125,6 +125,7 @@ fn track(media: Media, track_id: u32, pts: &[i64]) -> Track {
         height: 16,
         aspect: None,
         colr: None,
+        dolby_vision: false,
         language: LANG_UND,
         audio_entry,
         audio_timescale: 48_000,

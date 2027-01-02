@@ -43,7 +43,7 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
     let mut streams: Vec<titles::Stream> = Vec::new();
     let mut codec_privates: Vec<(u16, Vec<u8>)> = Vec::new();
     let mut codec_private_bytes = 0usize;
-    let mut inflate_left = MAX_CODEC_PRIVATE_TOTAL;
+    let (mut inflate_left, mut bad_text) = (MAX_CODEC_PRIVATE_TOTAL, false);
     let mut tracks = TrackTable::default();
     let mut declared: Vec<DeclaredTrack> = Vec::new();
     let r = &mut Counted {
@@ -91,13 +91,13 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
                         ebml::TIMESTAMP_SCALE => ts_scale = read_uint_or(r, cs, 1_000_000)?,
                         ebml::DURATION => duration_ticks = Some(read_float_bounded(r, cs)?),
                         ebml::TITLE => {
-                            if let Some(t) = read_header_text(r, cs)? {
+                            if let Some(t) = read_header_text(r, cs, &mut bad_text)? {
                                 title = t;
                                 title_seen = true;
                             }
                         }
-                        ebml::MUXING_APP => muxing_app = read_header_text(r, cs)?,
-                        ebml::WRITING_APP => writing_app = read_header_text(r, cs)?,
+                        ebml::MUXING_APP => muxing_app = read_header_text(r, cs, &mut bad_text)?,
+                        ebml::WRITING_APP => writing_app = read_header_text(r, cs, &mut bad_text)?,
                         _ => skip_bytes(r, cs)?,
                     }
                     Ok(())
@@ -110,7 +110,7 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
                     if cid != ebml::TRACK_ENTRY {
                         return skip_bytes(r, cs);
                     }
-                    let mut t = parse_track(r, cs, &mut inflate_left)?;
+                    let mut t = parse_track(r, cs, &mut inflate_left, &mut bad_text)?;
                     let number = t.row.num;
                     // This crate's writer leaves out a count it does not know, so the
                     // default of 1 is not meant. Info precedes Tracks in its files.

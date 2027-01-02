@@ -12,37 +12,49 @@ use std::io::{self, Read, Seek as _};
 ///
 /// `muxing_app` / `writing_app` name the program that wrote the file; for
 /// freemkv output they carry its version (see [`parse_freemkv_version`]).
-/// `duration_secs` is the Segment's declared Duration (absent when the file
-/// has none). `last_cue_secs` is only filled by [`probe_mkv_with_cues`].
+/// What the file does not state is `None`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MkvProbe {
+    /// The library that wrote the file.
     pub muxing_app: Option<String>,
+    /// The program that wrote the file.
     pub writing_app: Option<String>,
+    /// The length the file states, in seconds.
     pub duration_secs: Option<f64>,
+    /// The title of the film.
     pub title: Option<String>,
+    /// The tracks, in the order of the file.
     pub tracks: Vec<MkvProbeTrack>,
     /// TimestampScale in nanoseconds per tick (Matroska default 1 000 000).
     pub timestamp_scale: u64,
-    /// Timestamp of the last Cues entry, i.e. the start of the last indexed
-    /// cluster — a lower bound on the muxed runtime.
+    /// The latest time that the seek index names: the film is at least that long. Only
+    /// [`probe_mkv_with_cues`] looks for it.
     pub last_cue_secs: Option<f64>,
 }
 
 /// One TrackEntry as declared in the Tracks element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MkvProbeTrack {
+    /// TrackNumber, by which the blocks name it.
     pub number: u16,
+    /// Video, audio, subtitle or another type.
     pub kind: MkvTrackKind,
+    /// CodecID, such as `V_MPEGH/ISO/HEVC`.
     pub codec_id: String,
+    /// The language code; `eng` where the file states none, as Matroska has it.
     pub language: String,
 }
 
 /// Matroska TrackType.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MkvTrackKind {
+    /// Pictures.
     Video,
+    /// Sound.
     Audio,
+    /// Subtitles, as text or as pictures.
     Subtitle,
+    /// Any other TrackType, by its number.
     Other(u64),
 }
 

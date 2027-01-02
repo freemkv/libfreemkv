@@ -29,12 +29,12 @@ pub use probe::{
 use ebml_read::{Counted, MAX_REFUSED_INFLATE, cut_short};
 use header::{MkvHeader, parse_mkv_header};
 use read_state::{ReadState, WarnedOnce, vfw_pts_for};
-use track::canonical_audio_lang;
+use track::{canonical_audio_lang, is_own_app};
 use write_setup::{MvcMerge, PendingMux, apply_coded_size, apply_declared, declared};
 
-// Most frames buffered before the first video frame builds the muxer: over 20 s of a UHD
-// title's sound (TrueHD is 1200 frames a second). Past it the header is built with a warning,
-// and with nothing measured from the video.
+// Most frames buffered while the first video frame is awaited; past it the muxer is built with a
+// warning and nothing measured. Over 20 s of a UHD title's sound (TrueHD has 1200 a second).
+// On read-back, most frames that wait for the time of their Cluster.
 const MAX_PENDING_FRAMES: usize = 65_536;
 // Companion byte cap: a frame count alone does not bound memory.
 const MAX_PENDING_BYTES: usize = 64 << 20;
@@ -90,7 +90,9 @@ pub struct MkvStream {
 /// What a caller of [`MkvStream::create`] may choose.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WriteOptions<'a> {
-    /// Name of the writing program, as the file states it. By default this crate.
+    /// Name of the writing program, which the file states as `MuxingApp` and `WritingApp`. By
+    /// default this crate. [`MkvStream::open`] knows a file of this writer by the default name
+    /// or one of the form `freemkv 1.9.0`; under another it reads it as any other program's.
     pub app: Option<&'a str>,
     /// The language whose first primary audio track gets `FlagDefault=1`. When absent or
     /// unmatched, the first audio track the source container flags as default has it; for a
@@ -103,8 +105,8 @@ pub struct WriteOptions<'a> {
 }
 
 impl MkvStream {
-    // The muxer track of stream `i`: `None` for a stream the title does not have, `Some(None)`
-    // for one left out or folded into the 3D base.
+    // The muxer track of stream `i`: `Some(None)` for one left out or folded into the 3D base.
+    // `None` for a stream the title does not have, where a map shows that.
     fn track_of(&self, i: usize) -> Option<Option<usize>> {
         let mvc = self.mvc.as_ref().map(|m| &m.stream_to_track);
         match mvc.or(self.remap.as_ref()) {
@@ -139,7 +141,7 @@ impl MkvStream {
                 stream_to_track.push(None);
                 continue;
             }
-            // No Matroska CodecID: left out (fit_report plans it out), never mislabelled.
+            // No Matroska CodecID: left out (see `fit_refusal`), never mislabelled.
             let Some(mut track) = MkvTrack::from_stream(s) else {
                 tracing::warn!(target: "mkv", stream = idx, "codec has no Matroska mapping; left out");
                 unmapped = true;
@@ -273,6 +275,7 @@ impl MkvStream {
             cluster_end,
         } = parse_mkv_header(&mut reader, true).map_err(cut_short)?;
         let vfw_pts = vfw_pts_for(&disc_title, &codec_privates, &tracks, &probe);
+        let own_names = probe.muxing_app.as_deref().is_some_and(is_own_app);
         let mut stream = Self {
             disc_title,
             mvc: None,
@@ -315,7 +318,7 @@ impl MkvStream {
             })),
         };
         stream.resolve_pcm_depths()?;
-        stream.resolve_dts_variants()?;
+        stream.resolve_dts_variants(own_names)?;
         Ok(stream)
     }
 }
@@ -410,8 +413,8 @@ impl packetizer::FrameSink for MkvStream {
                 self.emit(f.track, Cow::Owned(f), additional.map(Cow::Owned))?;
             }
         }
-        // A title that produced no frames (or only buffered ones) is still
-        // finalized into a valid MKV: activate now with no measured coding.
+        // Frames may still wait for a first video frame: write them now. Without any frame the
+        // muxer's `finish` says `Error::Empty`.
         if matches!(self.mode, Mode::Write(WriteMode::Pending(_))) {
             // No video picture was ever measured for this title (it produced no
             // frames, or only buffered non-video ones): coding is legitimately
@@ -490,6 +493,9 @@ impl packetizer::FrameSink for MkvStream {
                     t.codec_private = Some(data.to_vec());
                     if let Some(s) = stream {
                         apply_coded_size(t, &self.disc_title, s, data);
+                        if matches!(s, Stream::Audio(a) if a.codec == Codec::Lpcm) {
+                            t.bit_depth = packetizer::codec::lpcm::output_depth(Some(data));
+                        }
                     }
                     Ok(true)
                 }
