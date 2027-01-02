@@ -18,8 +18,7 @@ fn clpi_packet_count_never_panics() {
 
 #[test]
 fn ifo_table_parsers_never_panic() {
-    // TT_SRPT, PGCIT (with PTT_SRPT) and PGC parse untrusted IFO bytes; the sweep
-    // aims each at a random in-buffer offset as well as offset 0.
+    // At a random offset in the buffer as well as at 0.
     sweep("ifo", b"DVDVIDEO", |b| {
         let off = b.get(8).map_or(0, |&o| o as usize * 16);
         let _ = crate::ifo::parse_tt_srpt(b, off);
@@ -28,26 +27,15 @@ fn ifo_table_parsers_never_panic() {
     });
 }
 
-// MEASURES how deep the generators actually reach instead of assuming: a
-// generator that never gets past a length/magic check exercises the first
-// ten lines and nothing else — the fuzzing equivalent of a test that cannot fail.
+// A generator whose cases all end at the length and magic checks would test only those.
 #[test]
 fn the_generators_actually_reach_the_parser_bodies() {
-    // mpls::parse rejects at: len < 40, bad magic, then playlist_start + 10 >
-    // len. Anything that returns Ok got all the way through the play-item loop.
-    let mut ok = 0usize;
-    let mut total = 0usize;
-    sweep_n("reach", b"MPLS", 20000, |b| {
-        total += 1;
-        if crate::mpls::parse(b).is_ok() {
-            ok += 1;
-        }
+    let mut parsed = 0;
+    sweep_n("reach", b"MPLS", 20_000, |b| {
+        parsed += usize::from(crate::mpls::parse(b).is_ok());
     });
     assert!(
-        ok > 0,
-        "not one of {total} generated cases parsed successfully — the generators \
-         are all being rejected at the entry guards, so this harness is testing \
-         the guards and nothing behind them"
+        parsed > 0,
+        "no generated playlist got past the entry checks"
     );
-    println!("mpls reach: {ok}/{total} cases parsed to completion");
 }

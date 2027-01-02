@@ -1,60 +1,18 @@
-//! Hand-rolled JVM `.class` file reader, tailored to the subset we need
-//! for BD-J label extraction (Deluxe / dbp / similar frameworks).
+//! A reader for the JVM `.class` files of a disc's menu programs: what the label parsers need of
+//! the constant pool, the methods and their bytecode (JVMS §4 and §6).
 //!
-//! Spec: JVMS §4 (class file format) and §6 (bytecode). Exposes: constant
-//! pool, methods, the `Code` attribute, and a non-allocating bytecode
-//! iterator.
-//!
-//! No external deps beyond `std`. No `unsafe`. No panics on malformed input — every parse fault
-//! is a typed [`Error`].
+//! No `unsafe`, and no panic on malformed input: a class that does not parse is `None`.
 
 use crate::bytes::{be16_at, be32_at};
 
 const CLASS_MAGIC: u32 = 0xCAFEBABE;
 
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "payloads are fault detail for Debug; callers match the variant"
-)]
-pub enum Error {
-    UnexpectedEof { needed: &'static str },
-    BadMagic(u32),
-    BadCpTag { index: u16, tag: u8 },
-    BadUtf8 { index: u16 },
-    BadCodeAttribute,
-    // NOTE: no `BadInstruction` variant. The bytecode iterator STOPS at the
-    // first malformed instruction (returns `None`) rather than surfacing a
-    // typed error, so nothing ever constructed one — it was dead and removed.
-}
-
-// No Display/std::error::Error impl: crate-internal typed error for `match`/`?`
-// within label parsers. Per the zero-English rule there is no user-facing
-// text; variant fields carry the structured detail.
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-// ---------------------------------------------------------------------------
-// Constant pool
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
-#[expect(
-    dead_code,
-    reason = "every JVMS 4.4 tag is decoded; label parsers read only some payloads"
-)]
 pub enum CpInfo {
-    /// Index 0 is unused per spec; the slot after Long/Double is also unused.
+    /// Index 0, the slot after a long or double, and every entry no label reads.
     Empty,
     Utf8(String),
     Integer(i32),
-    Float(f32),
-    Long(i64),
-    Double(f64),
     Class {
         name_index: u16,
     },
@@ -65,38 +23,14 @@ pub enum CpInfo {
         class_index: u16,
         name_and_type_index: u16,
     },
+    /// A method of a class or of an interface.
     Methodref {
-        class_index: u16,
-        name_and_type_index: u16,
-    },
-    InterfaceMethodref {
         class_index: u16,
         name_and_type_index: u16,
     },
     NameAndType {
         name_index: u16,
         descriptor_index: u16,
-    },
-    MethodHandle {
-        reference_kind: u8,
-        reference_index: u16,
-    },
-    MethodType {
-        descriptor_index: u16,
-    },
-    Dynamic {
-        bootstrap_method_attr_index: u16,
-        name_and_type_index: u16,
-    },
-    InvokeDynamic {
-        bootstrap_method_attr_index: u16,
-        name_and_type_index: u16,
-    },
-    Module {
-        name_index: u16,
-    },
-    Package {
-        name_index: u16,
     },
 }
 
@@ -105,21 +39,12 @@ pub struct ConstantPool {
 }
 
 impl ConstantPool {
-    // Test-only: build a pool directly from entries (real code goes through ClassFile::parse).
-    // Caller must prepend CpInfo::Empty at index 0 and after each Long/Double entry (2-slot
-    // quirk).
-    #[cfg(test)]
-    pub(crate) fn from_entries(entries: Vec<CpInfo>) -> Self {
-        ConstantPool { entries }
-    }
-
     #[inline]
     pub fn get(&self, index: u16) -> Option<&CpInfo> {
         self.entries.get(index as usize)
     }
 
-    /// Resolve `index` to its UTF-8 string content. Returns None unless
-    /// the entry is `CpInfo::Utf8`.
+    /// The text of a `Utf8` entry.
     pub fn utf8(&self, index: u16) -> Option<&str> {
         match self.get(index)? {
             CpInfo::Utf8(s) => Some(s.as_str()),
@@ -127,7 +52,7 @@ impl ConstantPool {
         }
     }
 
-    /// Resolve a `CONSTANT_Class` entry to the class's binary name.
+    /// The binary name of a `Class` entry.
     pub fn class_name(&self, index: u16) -> Option<&str> {
         match self.get(index)? {
             CpInfo::Class { name_index } => self.utf8(*name_index),
@@ -135,85 +60,32 @@ impl ConstantPool {
         }
     }
 
-    #[cfg(test)]
-    /// Resolve a `CONSTANT_String` entry to its underlying UTF-8.
-    pub fn string(&self, index: u16) -> Option<&str> {
-        match self.get(index)? {
-            CpInfo::String { string_index } => self.utf8(*string_index),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn integer(&self, index: u16) -> Option<i32> {
-        match self.get(index)? {
-            CpInfo::Integer(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    /// For `ldc` / `ldc_w` operands: resolve a constant-pool index to a
-    /// best-effort string. Supports Utf8, String, Integer, Float, Long,
-    /// Double, and Class.
-    pub fn load_constant_display(&self, index: u16) -> Option<String> {
-        Some(match self.get(index)? {
-            CpInfo::Utf8(s) => format!("utf8:{s:?}"),
-            CpInfo::String { string_index } => {
-                format!("str:{:?}", self.utf8(*string_index).unwrap_or("<?>"))
-            }
-            CpInfo::Integer(i) => format!("int:{i}"),
-            CpInfo::Float(v) => format!("float:{v}"),
-            CpInfo::Long(v) => format!("long:{v}"),
-            CpInfo::Double(v) => format!("double:{v}"),
-            CpInfo::Class { name_index } => {
-                format!("class:{:?}", self.utf8(*name_index).unwrap_or("<?>"))
-            }
-            _ => return None,
-        })
-    }
-
-    /// Resolve a `CONSTANT_Fieldref` / `Methodref` / `InterfaceMethodref`
-    /// to (owning_class_name, member_name, descriptor).
+    /// The field or method a `Fieldref` or `Methodref` entry names.
     pub fn member_ref(&self, index: u16) -> Option<MemberRef<'_>> {
-        let (class_index, nt_index) = match self.get(index)? {
-            CpInfo::Fieldref {
-                class_index,
-                name_and_type_index,
-            }
-            | CpInfo::Methodref {
-                class_index,
-                name_and_type_index,
-            }
-            | CpInfo::InterfaceMethodref {
-                class_index,
-                name_and_type_index,
-            } => (*class_index, *name_and_type_index),
-            _ => return None,
+        let (CpInfo::Fieldref {
+            class_index,
+            name_and_type_index,
+        }
+        | CpInfo::Methodref {
+            class_index,
+            name_and_type_index,
+        }) = self.get(index)?
+        else {
+            return None;
         };
-        let class_name = self.class_name(class_index)?;
-        let (name, descriptor) = match self.get(nt_index)? {
-            CpInfo::NameAndType {
-                name_index,
-                descriptor_index,
-            } => (self.utf8(*name_index)?, self.utf8(*descriptor_index)?),
-            _ => return None,
+        let class_name = self.class_name(*class_index)?;
+        let CpInfo::NameAndType {
+            name_index,
+            descriptor_index,
+        } = self.get(*name_and_type_index)?
+        else {
+            return None;
         };
         Some(MemberRef {
             class_name,
-            name,
-            descriptor,
+            name: self.utf8(*name_index)?,
+            descriptor: self.utf8(*descriptor_index)?,
         })
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u16, &CpInfo)> {
@@ -228,75 +100,40 @@ pub struct MemberRef<'a> {
     pub descriptor: &'a str,
 }
 
-// ---------------------------------------------------------------------------
-// ClassFile + Member + Attribute
-// ---------------------------------------------------------------------------
-
-#[expect(
-    dead_code,
-    reason = "walked in full per JVMS 4.1; label parsers read the pool and methods"
-)]
 pub struct ClassFile {
-    pub minor_version: u16,
-    pub major_version: u16,
     pub constant_pool: ConstantPool,
-    pub access_flags: u16,
     pub this_class: u16,
-    pub super_class: u16,
-    pub interfaces: Vec<u16>,
-    pub fields: Vec<Member>,
     pub methods: Vec<Member>,
-    pub attributes: Vec<Attribute>,
 }
 
-#[expect(
-    dead_code,
-    reason = "walked in full per JVMS 4.5/4.6; of the attributes only `Code` is kept"
-)]
+/// A field or method.
 pub struct Member {
-    pub access_flags: u16,
     pub name_index: u16,
-    pub descriptor_index: u16,
-    pub attributes: Vec<Attribute>,
-}
-
-pub struct Attribute {
-    pub name_index: u16,
-    pub info: Vec<u8>,
+    /// The body of its first `Code` attribute.
+    pub code: Option<Vec<u8>>,
 }
 
 impl ClassFile {
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(bytes);
-        let magic = r.u32("magic")?;
-        if magic != CLASS_MAGIC {
-            return Err(Error::BadMagic(magic));
+    /// Walks the whole class: one that is damaged anywhere is refused.
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        if r.u32()? != CLASS_MAGIC {
+            return None;
         }
-        let minor_version = r.u16("minor_version")?;
-        let major_version = r.u16("major_version")?;
+        r.slice(4)?; // minor and major version
         let constant_pool = read_constant_pool(&mut r)?;
-        let access_flags = r.u16("access_flags")?;
-        let this_class = r.u16("this_class")?;
-        let super_class = r.u16("super_class")?;
-        let interfaces_count = r.u16("interfaces_count")? as usize;
-        let mut interfaces = Vec::with_capacity(interfaces_count);
-        for _ in 0..interfaces_count {
-            interfaces.push(r.u16("interface")?);
-        }
-        let fields = read_members(&mut r, &constant_pool)?;
+        r.u16()?; // access flags
+        let this_class = r.u16()?;
+        r.u16()?; // super class
+        let interfaces = usize::from(r.u16()?);
+        r.slice(2 * interfaces)?;
+        read_members(&mut r, &constant_pool)?; // fields
         let methods = read_members(&mut r, &constant_pool)?;
-        let attributes = read_attributes(&mut r, &constant_pool)?;
-        Ok(ClassFile {
-            minor_version,
-            major_version,
+        read_attributes(&mut r, &constant_pool)?;
+        Some(ClassFile {
             constant_pool,
-            access_flags,
             this_class,
-            super_class,
-            interfaces,
-            fields,
             methods,
-            attributes,
         })
     }
 
@@ -306,73 +143,48 @@ impl ClassFile {
             const HEADER: usize = 16;
             if bytes == 0 { 0 } else { bytes + HEADER }
         }
-        fn attributes(list: &[Attribute]) -> usize {
-            block(size_of_val(list)) + list.iter().map(|a| block(a.info.len())).sum::<usize>()
-        }
-        fn members(list: &[Member]) -> usize {
-            let nested = list.iter().map(|m| attributes(&m.attributes));
-            block(size_of_val(list)) + nested.sum::<usize>()
-        }
         let pool = &self.constant_pool.entries;
         let text = pool.iter().map(|e| match e {
             CpInfo::Utf8(s) => block(s.capacity()),
             _ => 0,
         });
+        let code = self.methods.iter().flat_map(|m| &m.code);
         block(pool.capacity() * size_of::<CpInfo>())
             + text.sum::<usize>()
-            + block(size_of_val(&self.interfaces[..]))
-            + members(&self.fields)
-            + members(&self.methods)
-            + attributes(&self.attributes)
+            + block(size_of_val(&self.methods[..]))
+            + code.map(|c| block(c.len())).sum::<usize>()
     }
 
     pub fn this_class_name(&self) -> Option<&str> {
         self.constant_pool.class_name(self.this_class)
     }
 
-    #[cfg(test)]
-    pub fn super_class_name(&self) -> Option<&str> {
-        self.constant_pool.class_name(self.super_class)
-    }
-
-    /// Convenience: name of a `Member` belonging to this class.
+    /// The name of a `Member` of this class.
     pub fn member_name<'a>(&'a self, m: &Member) -> Option<&'a str> {
         self.constant_pool.utf8(m.name_index)
-    }
-
-    #[cfg(test)]
-    pub fn member_descriptor<'a>(&'a self, m: &Member) -> Option<&'a str> {
-        self.constant_pool.utf8(m.descriptor_index)
     }
 }
 
 impl Member {
-    /// Locate the `Code` attribute on this member (only methods have one).
-    /// Returns the parsed [`CodeAttribute`] for direct bytecode iteration.
-    pub fn code<'a>(&'a self, pool: &'a ConstantPool) -> Option<CodeAttribute<'a>> {
-        for attr in &self.attributes {
-            if pool.utf8(attr.name_index) == Some("Code") {
-                return parse_code_attribute(&attr.info).ok();
-            }
-        }
-        None
+    /// The method's bytecode, if it has any that is well formed.
+    pub fn code(&self) -> Option<CodeAttribute<'_>> {
+        let mut r = Reader(self.code.as_deref()?);
+        let max_stack = r.u16()?;
+        r.u16()?; // max_locals
+        // JVMS §4.7.3: code_length is less than 65536.
+        let length = u16::try_from(r.u32()?).ok()?;
+        let code = r.slice(length.into())?;
+        Some(CodeAttribute { max_stack, code })
     }
 }
 
 pub struct CodeAttribute<'a> {
     pub max_stack: u16,
-    #[expect(
-        dead_code,
-        reason = "parsed per JVMS 4.7.3; the decoder tracks only the stack"
-    )]
-    pub max_locals: u16,
     pub code: &'a [u8],
 }
 
 impl<'a> CodeAttribute<'a> {
-    /// Iterate instructions in this method's bytecode. The iterator
-    /// stops at the first malformed instruction, which is the safe
-    /// behavior for label extraction (we read straight-line `<clinit>`).
+    /// The instructions in order, up to the first malformed one.
     pub fn instructions(&self) -> Instructions<'a> {
         Instructions {
             code: self.code,
@@ -381,116 +193,62 @@ impl<'a> CodeAttribute<'a> {
     }
 }
 
-fn parse_code_attribute(info: &[u8]) -> Result<CodeAttribute<'_>> {
-    if info.len() < 8 {
-        return Err(Error::BadCodeAttribute);
-    }
-    let mut r = Reader::new(info);
-    let max_stack = r.u16("max_stack")?;
-    let max_locals = r.u16("max_locals")?;
-    let code_length = r.u32("code_length")? as usize;
-    // JVMS §4.7.3: code_length must be less than 65536.
-    if code_length > 65_535 {
-        return Err(Error::BadCodeAttribute);
-    }
-    let code = r.slice(code_length, "code bytes")?;
-    Ok(CodeAttribute {
-        max_stack,
-        max_locals,
-        code,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Constant pool reader
-// ---------------------------------------------------------------------------
-
-fn read_constant_pool(r: &mut Reader<'_>) -> Result<ConstantPool> {
-    let count = r.u16("constant_pool_count")? as usize;
-    let mut entries: Vec<CpInfo> = Vec::with_capacity(count);
-    entries.push(CpInfo::Empty); // index 0 unused per spec
-    let mut i = 1usize;
-    while i < count {
-        let tag = r.u8("cp tag")?;
+fn read_constant_pool(r: &mut Reader<'_>) -> Option<ConstantPool> {
+    let count = usize::from(r.u16()?);
+    let mut entries = Vec::with_capacity(count);
+    entries.push(CpInfo::Empty);
+    while entries.len() < count {
+        let [tag] = r.array()?;
         let entry = match tag {
             1 => {
-                // CONSTANT_Utf8
-                let length = r.u16("utf8 length")? as usize;
-                let bytes = r.slice(length, "utf8 bytes")?;
-                let s =
-                    decode_modified_utf8(bytes).map_err(|_| Error::BadUtf8 { index: i as u16 })?;
-                CpInfo::Utf8(s)
+                let length = r.u16()?;
+                CpInfo::Utf8(decode_modified_utf8(r.slice(length.into())?)?)
             }
-            3 => CpInfo::Integer(r.i32("integer")?),
-            4 => CpInfo::Float(f32::from_bits(r.u32("float")?)),
-            5 => CpInfo::Long(r.i64("long")?),
-            6 => CpInfo::Double(f64::from_bits(r.u64("double")?)),
+            3 => CpInfo::Integer(r.u32()? as i32),
             7 => CpInfo::Class {
-                name_index: r.u16("class name_index")?,
+                name_index: r.u16()?,
             },
             8 => CpInfo::String {
-                string_index: r.u16("string_index")?,
+                string_index: r.u16()?,
             },
             9 => CpInfo::Fieldref {
-                class_index: r.u16("fieldref class")?,
-                name_and_type_index: r.u16("fieldref nat")?,
+                class_index: r.u16()?,
+                name_and_type_index: r.u16()?,
             },
-            10 => CpInfo::Methodref {
-                class_index: r.u16("methodref class")?,
-                name_and_type_index: r.u16("methodref nat")?,
-            },
-            11 => CpInfo::InterfaceMethodref {
-                class_index: r.u16("imethodref class")?,
-                name_and_type_index: r.u16("imethodref nat")?,
+            10 | 11 => CpInfo::Methodref {
+                class_index: r.u16()?,
+                name_and_type_index: r.u16()?,
             },
             12 => CpInfo::NameAndType {
-                name_index: r.u16("nat name")?,
-                descriptor_index: r.u16("nat descriptor")?,
+                name_index: r.u16()?,
+                descriptor_index: r.u16()?,
             },
-            15 => CpInfo::MethodHandle {
-                reference_kind: r.u8("mh kind")?,
-                reference_index: r.u16("mh index")?,
-            },
-            16 => CpInfo::MethodType {
-                descriptor_index: r.u16("mt descriptor")?,
-            },
-            17 => CpInfo::Dynamic {
-                bootstrap_method_attr_index: r.u16("dynamic bootstrap")?,
-                name_and_type_index: r.u16("dynamic nat")?,
-            },
-            18 => CpInfo::InvokeDynamic {
-                bootstrap_method_attr_index: r.u16("invokedynamic bootstrap")?,
-                name_and_type_index: r.u16("invokedynamic nat")?,
-            },
-            19 => CpInfo::Module {
-                name_index: r.u16("module name")?,
-            },
-            20 => CpInfo::Package {
-                name_index: r.u16("package name")?,
-            },
-            other => {
-                return Err(Error::BadCpTag {
-                    index: i as u16,
-                    tag: other,
-                });
+            // Long and double: two slots (JVMS §4.4.5).
+            5 | 6 => {
+                r.slice(8)?;
+                entries.push(CpInfo::Empty);
+                CpInfo::Empty
             }
+            // Float, method handle, method type, dynamic, invokedynamic, module and package.
+            4 | 15..=20 => {
+                let size = match tag {
+                    15 => 3,
+                    16 | 19 | 20 => 2,
+                    _ => 4,
+                };
+                r.slice(size)?;
+                CpInfo::Empty
+            }
+            _ => return None,
         };
-        let is_long_or_double = matches!(entry, CpInfo::Long(_) | CpInfo::Double(_));
         entries.push(entry);
-        i += 1;
-        if is_long_or_double {
-            // JVMS §4.4.5: Long and Double occupy TWO slots; the slot
-            // immediately following must be skipped.
-            entries.push(CpInfo::Empty);
-            i += 1;
-        }
     }
-    Ok(ConstantPool { entries })
+    Some(ConstantPool { entries })
 }
 
 // Decode JVM "modified UTF-8" (JVMS §4.4.7): like UTF-8 but U+0000 is 0xC0 0x80, and
 // supplementary chars are two 3-byte surrogate halves, combined here into one char.
-fn decode_modified_utf8(bytes: &[u8]) -> std::result::Result<String, ()> {
+fn decode_modified_utf8(bytes: &[u8]) -> Option<String> {
     let low6 = |b: u8| u32::from(b & 0x3F);
     let mut out = String::with_capacity(bytes.len());
     let mut rest = bytes;
@@ -518,57 +276,42 @@ fn decode_modified_utf8(bytes: &[u8]) -> std::result::Result<String, ()> {
                 ((u32::from(b0 & 0x0F) << 12) | (low6(b1) << 6) | low6(b2), 3)
             }
             // Cut short, a bad continuation byte, or a lead byte modified UTF-8 does not have.
-            _ => return Err(()),
+            _ => return None,
         };
         // A lone surrogate is invalid in Rust: replacement char, not an error.
         out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
         rest = &rest[len..];
     }
-    Ok(out)
+    Some(out)
 }
 
-// ---------------------------------------------------------------------------
-// Fields, methods, attributes
-// ---------------------------------------------------------------------------
-
-fn read_members(r: &mut Reader<'_>, pool: &ConstantPool) -> Result<Vec<Member>> {
-    let count = r.u16("members_count")? as usize;
+fn read_members(r: &mut Reader<'_>, pool: &ConstantPool) -> Option<Vec<Member>> {
+    let count = usize::from(r.u16()?);
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        let access_flags = r.u16("member access")?;
-        let name_index = r.u16("member name")?;
-        let descriptor_index = r.u16("member descriptor")?;
-        let attributes = read_attributes(r, pool)?;
-        out.push(Member {
-            access_flags,
-            name_index,
-            descriptor_index,
-            attributes,
-        });
+        r.u16()?; // access flags
+        let name_index = r.u16()?;
+        r.u16()?; // descriptor
+        let code = read_attributes(r, pool)?.map(<[u8]>::to_vec);
+        out.push(Member { name_index, code });
     }
-    Ok(out)
+    Some(out)
 }
 
-// The attributes of one member or of the class. All are walked, but only the first `Code`, the
-// one `Member::code` reads, is kept: a crafted class can list millions of others.
-fn read_attributes(r: &mut Reader<'_>, pool: &ConstantPool) -> Result<Vec<Attribute>> {
-    let count = r.u16("attributes_count")? as usize;
+// Walks the attributes of one member or of the class, for the body of the first `Code`. No
+// other is kept: a crafted class can list millions of them.
+fn read_attributes<'a>(r: &mut Reader<'a>, pool: &ConstantPool) -> Option<Option<&'a [u8]>> {
     let mut code = None;
-    for _ in 0..count {
-        let name_index = r.u16("attribute name")?;
-        let length = r.u32("attribute length")? as usize;
-        let info = r.slice(length, "attribute info")?;
-        if code.is_none() && pool.utf8(name_index) == Some("Code") {
-            let info = info.to_vec();
-            code = Some(Attribute { name_index, info });
+    for _ in 0..r.u16()? {
+        let name = r.u16()?;
+        let length = usize::try_from(r.u32()?).ok()?;
+        let body = r.slice(length)?;
+        if code.is_none() && pool.utf8(name) == Some("Code") {
+            code = Some(body);
         }
     }
-    Ok(code.into_iter().collect())
+    Some(code)
 }
-
-// ---------------------------------------------------------------------------
-// Bytecode iterator
-// ---------------------------------------------------------------------------
 
 pub struct Instructions<'a> {
     code: &'a [u8],
@@ -583,12 +326,6 @@ pub struct Instruction<'a> {
 }
 
 impl Instruction<'_> {
-    #[cfg(test)]
-    /// Mnemonic for the opcodes this reader models (e.g. "ldc"); "?" for others.
-    pub fn name(&self) -> &'static str {
-        opcode_name(self.opcode)
-    }
-
     /// Operand as a single u8 (e.g. ldc cp index, bipush value).
     pub fn operand_u8(&self) -> Option<u8> {
         self.operands.first().copied()
@@ -600,11 +337,7 @@ impl Instruction<'_> {
         be16_at(self.operands, 0)
     }
 
-    /// For instructions whose operand is a constant-pool index — ldc,
-    /// ldc_w, ldc2_w, new, getstatic, putstatic, getfield, putfield,
-    /// invokevirtual, invokespecial, invokestatic, invokeinterface,
-    /// invokedynamic, checkcast, instanceof, anewarray, multianewarray,
-    /// ldc with cp index in `operands[0]` — return the index. Returns
+    /// The constant-pool index of an instruction that has one as its operand.
     /// None for opcodes whose operand is not a CP index.
     pub fn cp_index(&self) -> Option<u16> {
         match self.opcode {
@@ -622,18 +355,10 @@ impl<'a> Iterator for Instructions<'a> {
     type Item = Instruction<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.pos >= self.code.len() {
-            return None;
-        }
         let pc = self.pos;
-        let opcode = self.code[pc];
-        let size = instruction_size(self.code, pc)?;
-        // Defence in depth: a wrapped `end` would pass the bounds check below.
-        let end = pc.checked_add(size)?;
-        if end > self.code.len() {
-            return None;
-        }
-        let operands = &self.code[pc + 1..end];
+        let opcode = *self.code.get(pc)?;
+        let end = pc.checked_add(instruction_size(self.code, pc)?)?;
+        let operands = self.code.get(pc + 1..end)?;
         self.pos = end;
         Some(Instruction {
             pc,
@@ -643,9 +368,7 @@ impl<'a> Iterator for Instructions<'a> {
     }
 }
 
-/// Total size of the instruction at `pc` (opcode + operands). Returns
-/// None on malformed input. Handles all JVMS §6 opcodes including
-/// the variable-length `tableswitch`, `lookupswitch`, and `wide`.
+/// Size of the instruction at `pc` (JVMS §6), opcode included. None on malformed input.
 fn instruction_size(code: &[u8], pc: usize) -> Option<usize> {
     let op = *code.get(pc)?;
     Some(match op {
@@ -685,19 +408,15 @@ fn instruction_size(code: &[u8], pc: usize) -> Option<usize> {
             ILOAD..=ALOAD | ISTORE..=ASTORE | RET => 4,
             _ => return None,
         },
-        _ => return None, // unknown opcode → halt iteration
+        _ => return None,
     })
 }
 
-// Opcode table: named opcode constants for the ones we walk in the parser.
+// The opcodes named here and in the decoder of `deluxe`.
 pub(super) const NOP: u8 = 0x00;
 pub(super) const ACONST_NULL: u8 = 0x01;
 pub(super) const ICONST_M1: u8 = 0x02;
 pub(super) const ICONST_0: u8 = 0x03;
-pub(super) const ICONST_1: u8 = 0x04;
-pub(super) const ICONST_2: u8 = 0x05;
-pub(super) const ICONST_3: u8 = 0x06;
-pub(super) const ICONST_4: u8 = 0x07;
 pub(super) const ICONST_5: u8 = 0x08;
 pub(super) const BIPUSH: u8 = 0x10;
 pub(super) const SIPUSH: u8 = 0x11;
@@ -789,134 +508,30 @@ pub(super) const IFNULL: u8 = 0xC6;
 pub(super) const IFNONNULL: u8 = 0xC7;
 pub(super) const GOTO_W: u8 = 0xC8;
 
-#[cfg(test)]
-fn opcode_name(op: u8) -> &'static str {
-    match op {
-        0x00 => "nop",
-        0x01 => "aconst_null",
-        0x02 => "iconst_m1",
-        0x03 => "iconst_0",
-        0x04 => "iconst_1",
-        0x05 => "iconst_2",
-        0x06 => "iconst_3",
-        0x07 => "iconst_4",
-        0x08 => "iconst_5",
-        0x09 => "lconst_0",
-        0x0A => "lconst_1",
-        0x0B => "fconst_0",
-        0x0C => "fconst_1",
-        0x0D => "fconst_2",
-        0x0E => "dconst_0",
-        0x0F => "dconst_1",
-        0x10 => "bipush",
-        0x11 => "sipush",
-        0x12 => "ldc",
-        0x13 => "ldc_w",
-        0x14 => "ldc2_w",
-        0x15 => "iload",
-        0x16 => "lload",
-        0x17 => "fload",
-        0x18 => "dload",
-        0x19 => "aload",
-        0x36 => "istore",
-        0x37 => "lstore",
-        0x38 => "fstore",
-        0x39 => "dstore",
-        0x3A => "astore",
-        0x53 => "aastore",
-        0x57 => "pop",
-        0x58 => "pop2",
-        0x59 => "dup",
-        0x84 => "iinc",
-        0xA7 => "goto",
-        0xAA => "tableswitch",
-        0xAB => "lookupswitch",
-        0xAC => "ireturn",
-        0xAD => "lreturn",
-        0xAE => "freturn",
-        0xAF => "dreturn",
-        0xB0 => "areturn",
-        0xB1 => "return",
-        0xB2 => "getstatic",
-        0xB3 => "putstatic",
-        0xB4 => "getfield",
-        0xB5 => "putfield",
-        0xB6 => "invokevirtual",
-        0xB7 => "invokespecial",
-        0xB8 => "invokestatic",
-        0xB9 => "invokeinterface",
-        0xBA => "invokedynamic",
-        0xBB => "new",
-        0xBC => "newarray",
-        0xBD => "anewarray",
-        0xBE => "arraylength",
-        0xBF => "athrow",
-        0xC0 => "checkcast",
-        0xC1 => "instanceof",
-        0xC4 => "wide",
-        0xC5 => "multianewarray",
-        _ => "?",
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Internal cursor reader
-// ---------------------------------------------------------------------------
-
-struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
+// What is left of the bytes being read.
+struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Reader { data, pos: 0 }
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk()?;
+        self.0 = rest;
+        Some(*head)
     }
 
-    fn u8(&mut self, needed: &'static str) -> Result<u8> {
-        self.take(needed).map(u8::from_be_bytes)
+    fn u16(&mut self) -> Option<u16> {
+        self.array().map(u16::from_be_bytes)
     }
 
-    fn take<const N: usize>(&mut self, needed: &'static str) -> Result<[u8; N]> {
-        let rest = self.data.get(self.pos..).and_then(|d| d.first_chunk());
-        let b = *rest.ok_or(Error::UnexpectedEof { needed })?;
-        self.pos += N;
-        Ok(b)
+    fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_be_bytes)
     }
 
-    fn u16(&mut self, needed: &'static str) -> Result<u16> {
-        self.take(needed).map(u16::from_be_bytes)
-    }
-
-    fn u32(&mut self, needed: &'static str) -> Result<u32> {
-        self.take(needed).map(u32::from_be_bytes)
-    }
-
-    fn i32(&mut self, needed: &'static str) -> Result<i32> {
-        self.u32(needed).map(|v| v as i32)
-    }
-
-    fn u64(&mut self, needed: &'static str) -> Result<u64> {
-        self.take(needed).map(u64::from_be_bytes)
-    }
-
-    fn i64(&mut self, needed: &'static str) -> Result<i64> {
-        self.u64(needed).map(|v| v as i64)
-    }
-
-    // `n` is attacker-supplied (a JVMS u4/u2 length): `pos + n`, which can wrap on a 32-bit
-    // target, is never formed before `n` bytes are known to be there.
-    fn slice(&mut self, n: usize, needed: &'static str) -> Result<&'a [u8]> {
-        let s = self.data.get(self.pos..).and_then(|rest| rest.get(..n));
-        let s = s.ok_or(Error::UnexpectedEof { needed })?;
-        self.pos += n;
-        Ok(s)
+    fn slice(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 #[path = "class_reader_tests.rs"]

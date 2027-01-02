@@ -2,63 +2,20 @@
 //! independent of menu navigation.
 //!
 //! One play-all title must be the exact concatenation of standalone titles (exact
-//! segments, save an out-point within the scanner's `end_slack`). Ambiguous, competing, nested or implausible partitions leave every
-//! title Unknown. This proves an authored program partition, NOT TV semantics;
-//! Unknown is a review hold for Episodes, never a fallback.
+//! segments, save an out-point within the scanner's `end_slack`). Ambiguous, competing, nested or
+//! implausible partitions leave every title Unknown. This proves an authored program partition,
+//! NOT TV semantics; Unknown is a review hold for Episodes, never a fallback.
 
 use crate::{ContentSegment, DiscTitle, EpisodeEvidence};
-use std::collections::HashMap;
-use std::hash::Hash;
+use std::collections::{HashMap, HashSet};
 
 const MAX_TITLES: usize = 4096;
 const MAX_SEGMENTS: usize = 65_536;
 
-// Greedy unique-prefix decomposition of one group into others.
-struct Prefixes<'a, T> {
-    groups: &'a [Vec<T>],
-    by_first: HashMap<&'a T, Vec<usize>>,
-}
-
-impl<'a, T: Eq + Hash> Prefixes<'a, T> {
-    /// `None` when any group is empty: an empty program would match everywhere.
-    fn new(groups: &'a [Vec<T>]) -> Option<Self> {
-        let mut by_first: HashMap<&T, Vec<usize>> = HashMap::new();
-        for (i, group) in groups.iter().enumerate() {
-            by_first.entry(group.first()?).or_default().push(i);
-        }
-        Some(Self { groups, by_first })
-    }
-
-    /// Split `groups[whole]` into at least two OTHER groups, each used once, where
-    /// exactly one unused group is a prefix of the remainder at every position.
-    fn decompose(&self, whole: usize) -> Option<Vec<usize>> {
-        let sequence = self.groups.get(whole)?;
-        let mut used = vec![false; self.groups.len()];
-        let mut order = Vec::new();
-        let mut at = 0;
-        while let Some(rest) = sequence.get(at..).filter(|rest| !rest.is_empty()) {
-            let mut matches = self
-                .by_first
-                .get(&rest[0])?
-                .iter()
-                .filter(|&&g| g != whole && !used[g] && rest.starts_with(&self.groups[g]));
-            let next = *matches.next()?;
-            // Prefix ambiguity is rejected instead of searching for a preferred cut.
-            if matches.next().is_some() {
-                return None;
-            }
-            used[next] = true;
-            order.push(next);
-            at += self.groups[next].len();
-        }
-        (order.len() >= 2).then_some(order)
-    }
-}
-
 /// The most a title can play, for the rules that no undescribed title outlasts the
 /// play-all or reads its sectors.
 #[derive(Clone, Debug)]
-pub enum Reach {
+pub(crate) enum Reach {
     /// At most this long and this many sectors, reading its extents and `beyond`
     /// (half-open sector ranges).
     AtMost {
@@ -77,17 +34,15 @@ pub enum Reach {
 /// `reach[i]` bounds title `i`; a title past its end plays its duration and extents.
 /// `end_slack` is how far apart (in segment units) two out-points of one piece may be and
 /// still be the same piece; 0 compares exactly.
-pub fn annotate(
+pub(crate) fn annotate(
     titles: &mut [DiscTitle],
     producer: &str,
     complete: bool,
     reach: &[Reach],
     end_slack: u64,
 ) {
-    let Some((wrapper, ordinals)) = complete
-        .then(|| partition(titles, reach, end_slack))
-        .flatten()
-    else {
+    let proven = complete.then(|| partition(titles, reach, end_slack));
+    let Some((wrapper, ordinals)) = proven.flatten() else {
         tracing::debug!(
             target: "titles",
             producer,
@@ -107,9 +62,37 @@ pub fn annotate(
     }
 }
 
+// Splits `groups[whole]` into at least two other groups, each used once, where exactly one unused
+// group begins the rest at every position. No group is empty; `by_first` has them by their first
+// segment.
+fn decompose(
+    groups: &[Vec<usize>],
+    by_first: &HashMap<usize, Vec<usize>>,
+    whole: usize,
+) -> Option<Vec<usize>> {
+    let mut rest = &groups[whole][..];
+    let mut used = vec![false; groups.len()];
+    let mut order = Vec::new();
+    while let Some(first) = rest.first() {
+        let mut matches = by_first
+            .get(first)?
+            .iter()
+            .filter(|&&g| g != whole && !used[g] && rest.starts_with(&groups[g]));
+        let next = *matches.next()?;
+        // Prefix ambiguity is rejected instead of searching for a preferred cut.
+        if matches.next().is_some() {
+            return None;
+        }
+        used[next] = true;
+        order.push(next);
+        rest = &rest[groups[next].len()..];
+    }
+    (order.len() >= 2).then_some(order)
+}
+
 // A presentation that repeats an interval (menu loops) is never a wrapper or "longest".
 fn repeats(presentation: &[usize]) -> bool {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     !presentation.iter().all(|i| seen.insert(*i))
 }
 
@@ -146,22 +129,16 @@ fn slack_ends<'a>(
     for mut run in by_start.into_values() {
         run.sort_unstable_by_key(|s| s.end);
         run.dedup();
-        let mut from = 0;
-        for i in 1..=run.len() {
-            if i < run.len() && run[i].end - run[i - 1].end <= slack {
-                continue;
+        for chain in run.chunk_by(|a, b| b.end - a.end <= slack) {
+            let lowest = chain[0].end;
+            if chain.len() > 1 && chain[chain.len() - 1].end - lowest <= slack {
+                out.extend(chain.iter().map(|s| (*s, lowest)));
             }
-            let chain = &run[from..i];
-            if chain.len() > 1 && chain[chain.len() - 1].end - chain[0].end <= slack {
-                out.extend(chain.iter().map(|s| (*s, chain[0].end)));
-            }
-            from = i;
         }
     }
     out
 }
 
-// Lowest wrapper title id and per-title member ordinal.
 // Sorted, and joined where they overlap or touch.
 fn joined_ranges(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     v.sort_unstable();
@@ -175,6 +152,7 @@ fn joined_ranges(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     v
 }
 
+// Lowest wrapper title id and per-title member ordinal.
 fn partition(
     titles: &[DiscTitle],
     reach: &[Reach],
@@ -209,103 +187,82 @@ fn partition(
     }
     // Exact presentation aliases share one group; invalid presentations join none.
     let mut index = HashMap::new();
+    let mut by_first: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut group_ticks = Vec::new();
     let mut group_of = Vec::with_capacity(titles.len());
     for (i, title) in titles.iter().enumerate() {
-        let valid = !segments(title).is_empty() && segments(title).iter().all(|s| s.start < s.end);
-        group_of.push(valid.then(|| {
+        let first = raw[i].first().copied();
+        let first = first.filter(|_| segments(title).iter().all(|s| s.start < s.end));
+        group_of.push(first.map(|first| {
             *index.entry(&raw[i]).or_insert_with(|| {
+                by_first.entry(first).or_default().push(groups.len());
                 groups.push(raw[i].clone());
                 group_ticks.push(ticks[i]);
                 groups.len() - 1
             })
         }));
     }
-    let prefixes = Prefixes::new(&groups)?;
     let mut found = None;
     for (whole, group) in groups.iter().enumerate() {
         if group.len() < 2 || repeats(group) {
             continue;
         }
-        if let Some(order) = prefixes.decompose(whole)
+        if let Some(order) = decompose(&groups, &by_first, whole)
             && found.replace((whole, order)).is_some()
         {
             return None;
         }
     }
     let (wrapper, order) = found?;
-    let wrapper_intervals: std::collections::HashSet<_> = groups[wrapper].iter().collect();
+    let listed = |g: Option<usize>| g.is_some_and(|g| g == wrapper || order.contains(&g));
+    let wrapper_intervals: HashSet<_> = groups[wrapper].iter().collect();
     for (i, presentation) in raw.iter().enumerate() {
-        let listed = group_of[i].is_some_and(|g| g == wrapper || order.contains(&g));
         // Nested play-alls and segment playlists over the wrapper's clips compete with it.
-        if !listed
-            && presentation.len() >= 2
-            && !repeats(presentation)
-            && presentation.iter().any(|x| wrapper_intervals.contains(x))
-        {
-            return None;
-        }
+        let competes = || {
+            presentation.len() >= 2 && presentation.iter().any(|x| wrapper_intervals.contains(x))
+        };
         // The episode play-all is the longest program; an extras play-all is not.
-        if group_of[i] != Some(wrapper) && !repeats(presentation) && ticks[i] > group_ticks[wrapper]
-        {
+        let longer = group_of[i] != Some(wrapper) && ticks[i] > group_ticks[wrapper];
+        if (longer || (!listed(group_of[i]) && competes())) && !repeats(presentation) {
             return None;
         }
     }
-    // A title the scanner could not describe, yet reading the roster's sectors anywhere it
-    // can play, may be a longer or competing play-all: no roster can be proven.
-    let mut read: Vec<(u64, u64)> = Vec::new();
-    for (title, group) in titles.iter().zip(&group_of) {
-        if group.is_some_and(|g| g == wrapper || order.contains(&g)) {
-            read.extend(sector_ranges(title));
-        }
-    }
-    let merged = joined_ranges(read);
-    let blocked = (titles.iter().enumerate())
-        .zip(&group_of)
-        .filter(|(_, group)| group.is_none())
-        .flat_map(|((i, title), _)| {
-            let beyond = match reach.get(i) {
-                Some(Reach::AtMost { beyond, .. }) => &beyond[..],
-                _ => &[],
-            };
-            sector_ranges(title).chain(beyond.iter().copied())
-        })
-        .any(|(start, end)| {
-            let at = merged.partition_point(|r| r.0 < end);
-            at > 0 && merged[at - 1].1 > start
-        });
-    if blocked {
-        return None;
-    }
-    // Nor may an undescribed title play longer, by time or sectors, than the play-all
-    // (all it can play, not what was read of it): it could be the real one beside extras.
-    let sectors = |t: &DiscTitle| {
+    // A title the scanner could not describe may be a longer or competing play-all: when it can
+    // play longer than the play-all, by time or sectors (all it can play, not what was read of
+    // it), or read the roster's sectors anywhere. Then no roster can be proven.
+    let grouped = || titles.iter().zip(group_of.iter().copied());
+    let read = grouped().filter(|(_, g)| listed(*g));
+    let roster = joined_ranges(read.flat_map(|(t, _)| sector_ranges(t)).collect());
+    let in_roster = |(start, end): (u64, u64)| {
+        let at = roster.partition_point(|r| r.0 < end);
+        at > 0 && roster[at - 1].1 > start
+    };
+    let sector_count = |t: &DiscTitle| {
         sector_ranges(t)
             .map(|(start, end)| end - start)
             .sum::<u64>()
     };
-    let mut shortest = (f64::INFINITY, u64::MAX);
-    for (title, _) in titles
-        .iter()
-        .zip(&group_of)
-        .filter(|(_, g)| **g == Some(wrapper))
-    {
-        shortest = (
-            shortest.0.min(title.duration_secs),
-            shortest.1.min(sectors(title)),
-        );
-    }
-    let longer = |i: usize, t: &DiscTitle| match reach.get(i) {
-        None => t.duration_secs > shortest.0 || sectors(t) > shortest.1,
-        Some(Reach::AtMost { secs, sectors, .. }) => *secs > shortest.0 || *sectors > shortest.1,
-        Some(Reach::Unknown) => true,
-    };
-    if (titles.iter().enumerate())
-        .zip(&group_of)
-        .any(|((i, t), g)| g.is_none() && longer(i, t))
-    {
-        return None;
+    let wrappers = || grouped().filter(move |(_, g)| *g == Some(wrapper));
+    let most_secs = wrappers().fold(f64::INFINITY, |min, (t, _)| min.min(t.duration_secs));
+    let most_sectors = wrappers().map(|(t, _)| sector_count(t)).min()?;
+    for (i, (title, group)) in grouped().enumerate() {
+        if group.is_some() {
+            continue;
+        }
+        let (secs, sectors, beyond): (f64, u64, &[(u64, u64)]) = match reach.get(i) {
+            None => (title.duration_secs, sector_count(title), &[][..]),
+            Some(Reach::AtMost {
+                secs,
+                sectors,
+                beyond,
+            }) => (*secs, *sectors, &beyond[..]),
+            Some(Reach::Unknown) => return None,
+        };
+        let mut reads = sector_ranges(title).chain(beyond.iter().copied());
+        if secs > most_secs || sectors > most_sectors || reads.any(in_roster) {
+            return None;
+        }
     }
     // A recap, logo or diary inside the play-all would shift every later ordinal.
     let total: u128 = order.iter().map(|&g| u128::from(group_ticks[g])).sum();
@@ -316,17 +273,9 @@ fn partition(
     {
         return None;
     }
-    let first = titles
-        .iter()
-        .zip(&group_of)
-        .filter(|(_, g)| **g == Some(wrapper))
-        .map(|(t, _)| t.playlist_id)
-        .min()?;
-    let ordinals = group_of
-        .iter()
-        .map(|g| g.and_then(|g| order.iter().position(|&o| o == g)))
-        .collect();
-    Some((first, ordinals))
+    let first = wrappers().map(|(t, _)| t.playlist_id).min()?;
+    let ordinal = |g: Option<usize>| order.iter().position(|&o| Some(o) == g);
+    Some((first, group_of.into_iter().map(ordinal).collect()))
 }
 
 #[cfg(test)]
