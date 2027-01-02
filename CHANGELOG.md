@@ -38,6 +38,7 @@
 ### Fixed
 
 - **`aacs::login` can log in for an HD DVD.** `Login::disc` takes the kind of disc. The login always asked for the Volume ID and the serial number of a Blu-ray, which a drive can refuse for an HD DVD. Blu-ray and UHD discs get the same commands as before. The C library in place of libaacs uses it; a scan does not pass the kind of disc yet. It is tested with an imitated drive and was not tried on a real HD DVD drive.
+- **`aacs::container` makes the menu files of an HD DVD clear for a copy of the disc.** Pictures, fonts, sounds and scripts lie in containers of AACS. A container made clear has the size it had and says that it is not encrypted, as the specification has it. `aacs::hddvd` takes the number of a file's key from one byte, not from two.
 - **Much less CPU to decrypt.** DVD packs are descrambled eight bytes at a time, and every disc is decrypted on one thread, as sharing the work between cores cost more than it saved.
 - **Less CPU from disc to file.** Reading and decrypting share one thread, and small frames go to the writer in groups.
 - **M2TS is written faster, and a Blu-ray takes less CPU on Linux.** The packets of an M2TS file are filled straight from the picture, and the command-line build no longer starts a slow copy for every packet it reads or writes.

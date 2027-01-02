@@ -86,6 +86,8 @@ newest revocation lists.
 - A unit key of the key file is for the unit with its number, wherever it stands in the line.
 - When the disc asks for an encrypted bus and the drive does not say whether it can do that, the layer
   logs in to find out.
+- `aacs_decrypt_file` takes the number of a file's key from byte 6 alone. The byte before it is reserved,
+  and may have any value.
 - A media key block may end with its last record. libaacs needs the zeros that follow it on a disc.
 - `aacs_decrypt_unit` may be called from several threads at once.
 - Nothing is printed unless a variable above asks for it. libaacs prints errors by default. Messages

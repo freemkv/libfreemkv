@@ -80,6 +80,7 @@ certificate and no private key is among them.
 | `content` | Blu-ray and UHD: units of 6144 bytes, and the bus encryption of a UHD drive |
 | `bus_removal` | Takes the bus encryption off what a UHD drive sends, where there is some |
 | `hddvd` | HD DVD: packs of 2048 bytes, and the files of its menus |
+| `container` | HD DVD: the container around a file of its menus, for a decrypted copy |
 | `segment` | The forensic segments of an AACS 2.1 disc |
 | `types` | The keys and ids, each a type of its own that hides its bytes in debug output |
 | `hex` | Keys and ids from hexadecimal digits |

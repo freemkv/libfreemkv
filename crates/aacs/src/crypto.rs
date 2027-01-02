@@ -104,11 +104,14 @@ pub(crate) fn aes_ecb_decrypt_with_cipher(cipher: &Aes128, data: &[u8; 16]) -> [
 // AES-128-CBC encrypt in place under AACS_IV. Forward direction / exact inverse of
 // cbc_decrypt_blocks (`[C]` §2.1.2, AES-128CBCE).
 pub(crate) fn aes_cbc_encrypt(key: &[u8; 16], data: &mut [u8]) {
+    cbc_encrypt_blocks(&new_cipher_for(key), data);
+}
+
+pub(crate) fn cbc_encrypt_blocks(cipher: &Aes128, data: &mut [u8]) {
     debug_assert!(
         data.len().is_multiple_of(16),
-        "aes_cbc_encrypt requires a block-aligned slice"
+        "cbc_encrypt_blocks requires a block-aligned slice"
     );
-    let cipher = new_cipher_for(key);
     let mut prev = AACS_IV;
     for block in data.as_chunks_mut::<16>().0 {
         prev = std::array::from_fn(|i| block[i] ^ prev[i]);

@@ -593,7 +593,9 @@ fn a_menu_file_of_an_hd_dvd_opens_with_a_key_of_its_playlist() {
     for keys in [format!("| V | {}", hex(&vuk())), entry] {
         test.key_file("disc/AACS/VTKF000.AACS", &keys, "");
         let aacs = test.opened();
-        let plain = container(0x01, 5, b"<root>a menu of an HD DVD</root>");
+        let mut plain = container(0x01, 5, b"<root>a menu of an HD DVD</root>");
+        // Reserved, and no part of the key's number.
+        plain[5] = 1;
         let mut file = plain.clone();
         encrypt_file(&mut file, &TITLES[1].1);
         let sealed = file.clone();
