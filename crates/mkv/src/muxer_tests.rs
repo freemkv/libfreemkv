@@ -458,6 +458,18 @@ fn an_lpcm_track_states_24_bits_and_no_codec_private() {
     assert_eq!(find_child(&data, entry, ebml::CODEC_PRIVATE), None);
 }
 
+#[test]
+fn a_sound_track_of_which_nothing_is_known_has_no_audio_element() {
+    let track = MkvTrack {
+        codec_id: ebml::CODEC_AAC,
+        sample_rate: 0.0,
+        channels: 0,
+        bit_depth: 0,
+        ..make_audio_track()
+    };
+    assert!(track_path_body(&header_of(&[track]), &[ebml::AUDIO]).is_none());
+}
+
 // A_DTS is the one registered ID of the DTS family: strict parsers refuse A_DTS/MA.
 #[test]
 fn every_codec_gets_its_registered_codec_id() {
