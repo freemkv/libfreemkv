@@ -18,7 +18,6 @@ use packetizer::decode_ts::DtsDeriver;
 use packetizer::timeline::TimelineContinuity;
 // Named here so the `super::` paths in the child modules resolve.
 use crate::disc::{Chapter, Codec};
-use packetizer::{codec, timeline};
 // Production code reaches resolutions only through `VideoStream::resolution`;
 // the fixtures below name the variants directly.
 #[cfg(test)]

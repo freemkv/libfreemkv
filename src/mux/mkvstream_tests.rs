@@ -3779,7 +3779,7 @@ fn origin_lead_saturates_on_extreme_timestamps() {
         buffered_bytes: 1,
         origin_lead_ns: 0,
         dropped_pre_origin: 0,
-        flush: None,
+        lost: None,
     };
     p.set_origin(i64::MAX, None);
     assert_eq!(p.origin_lead_ns, i64::MAX);
