@@ -111,15 +111,17 @@ fn a_lost_usage_file_is_read_from_its_copy_or_unknown() {
     assert_eq!((facts.content_cert_id, facts.revoked_hosts), (None, None));
 }
 
-/// No published layout of these files for AACS 2: unknown, not guessed.
+/// No layout of these files is published for AACS 2. Players rely on the ID of the certificate; the
+/// rest is unknown, not guessed.
 #[test]
-fn a_uhd_has_only_the_facts_of_its_mkb() {
+fn a_uhd_has_the_facts_of_its_mkb_and_its_certificate_id() {
     let mut files = files();
     files[3].1[0] = 0x10;
     let disc = disc(Some(aacs_state().version(2).mkb(mkb()).build()));
     let facts = disc.aacs_facts(&mut image(&files)).expect("AACS");
     assert_eq!(facts.copy_flags, [(1, None), (2, None)]);
-    assert_eq!((facts.content_cert_id, facts.bdj_root_hash), (None, None));
+    assert_eq!(facts.content_cert_id, Some([1, 2, 3, 4, 5, 6]));
+    assert_eq!(facts.bdj_root_hash, None);
     assert!(facts.revoked_hosts.is_some());
 }
 
