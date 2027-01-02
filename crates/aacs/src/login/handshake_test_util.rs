@@ -1,9 +1,10 @@
 //! Synthetic AACS 1.0 certificates: a made-up authority signs them, so no drive accepts
-//! them, and only an unlocker from [`unlocker`] takes them for valid.
+//! them, and only the login from [`login`] takes them for valid.
 
 use super::{BigUint, to_bytes_be_padded};
 use super::{EC_A, EC_GX, EC_GY, EC_P, EcPoint, ec_mul, ecdsa_sign, generate_host_key_pair};
-use crate::{AacsUnlocker, HostCert};
+use crate::login::Login;
+use crate::types::HostCert;
 
 /// The made-up authority's private key, below the curve order.
 pub(super) const LA_KEY: [u8; 20] = *b"freemkv-test-la-key!";
@@ -48,8 +49,8 @@ pub fn sign(certificate: &mut [u8]) {
     certificate[72..92].copy_from_slice(&s);
 }
 
-/// An unlocker without certificates of its own that trusts the made-up authority alone.
-pub fn unlocker() -> AacsUnlocker {
+/// A login that trusts the made-up authority alone.
+pub fn login() -> Login {
     let (x, y) = la_anchor();
-    AacsUnlocker::new(Vec::new()).with_test_v1_anchor(x, y)
+    Login::new().with_test_v1_anchor(x, y)
 }

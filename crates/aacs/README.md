@@ -1,11 +1,10 @@
 # aacs
 
 Parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have,
-and decrypts the content, all in memory.
+and decrypts the content, all in memory. It also logs in to the drive, which gives the Volume ID.
 
-No key is included, and the crate does not look for one. It does not read discs or log in to a
-drive either: the Volume ID and, for UHD, the read data key come from a login, which is up to the
-caller.
+No key is included, and the crate does not look for one. It does not read discs or open a drive
+either: the caller does, and sends the few commands of the login.
 
 ```rust,no_run
 use aacs::{content, derive, inf, mkb};
@@ -40,8 +39,32 @@ fn decrypt_clip(
 }
 ```
 
+A Blu-ray or UHD drive gives the Volume ID only to a host that logs in with a certificate. You bring
+the certificate, and an implementation of `ScsiTransport` that sends one command to the drive:
+
+```rust,no_run
+use aacs::login::{CertRouteFailure, Login, ScsiTransport};
+use aacs::types::HostCert;
+
+fn log_in(
+    drive: &mut dyn ScsiTransport,
+    certificates: &[HostCert],
+) -> Result<[u8; 16], CertRouteFailure> {
+    let unlocked = Login::new().unlock(drive, certificates)?;
+    if unlocked.bus_key.is_some() {
+        println!("the drive encrypts what it sends: see `content` for how to undo it");
+    }
+    unlocked.vid.ok_or(CertRouteFailure::VidUnavailable)
+}
+```
+
+The constants in `login` are no secrets. They are the published parameters of the two elliptic
+curves, and the public keys with which the AACS authority's signatures are checked. No host
+certificate and no private key is among them.
+
 | Module | What is in it |
 |---|---|
+| `login` | The login with a host certificate: the Volume ID and the read data key of a UHD drive |
 | `keydb` | A key file that you have (`KEYDB.cfg`) |
 | `inf` | The key file (`Unit_Key_RO.inf`, HD DVD `VTKF`) and the content certificate |
 | `cci` | The copy control flags of a Blu-ray (`CPSUnitNNNNN.cci`) |

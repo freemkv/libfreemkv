@@ -6,9 +6,10 @@
 //! signatures, derive the bus key via ECDH, then read VID / Read Data Keys.
 //!
 //! Supports AACS 1.0 and AACS 2.0 cert chains.
-use crate::aacs::error::{Error, Result};
-use crate::aacs::supply::{CertRouteFailure, HostCertSupply, SupplyStopped};
-use crate::scsi::{AgidGuard, DataDirection, ScsiTransport};
+use super::error::{Error, Result};
+use super::scsi::{AgidGuard, DataDirection, ScsiTransport};
+use super::supply::{CertRouteFailure, HostCertSupply, SupplyStopped};
+use crate::types::HostCert;
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use sha1::{Digest, Sha1};
@@ -51,7 +52,7 @@ fn agid_alloc_err(err: Error) -> Error {
         sense: Some(sense),
         ..
     } = &err
-        && *status == crate::scsi::SCSI_STATUS_CHECK_CONDITION
+        && *status == super::scsi::SCSI_STATUS_CHECK_CONDITION
         && sense.is_incompatible_medium()
     {
         tracing::info!(
@@ -90,14 +91,14 @@ fn scsi_write(session: &mut dyn ScsiTransport, cdb: &[u8], data: &[u8]) -> Resul
 
 /// Turn a non-GOOD SCSI status into the structured `Scsi` error, carrying the
 /// parsed sense.
-fn check_status(cdb: &[u8], r: &crate::scsi::ScsiResult) -> Result<()> {
+fn check_status(cdb: &[u8], r: &super::scsi::ScsiResult) -> Result<()> {
     if r.status == 0 {
         return Ok(());
     }
     Err(Error::Scsi {
         opcode: cdb.first().copied().unwrap_or(0),
         status: r.status,
-        sense: Some(crate::scsi::ScsiSense::from_buf(&r.sense)),
+        sense: Some(super::scsi::ScsiSense::from_buf(&r.sense)),
     })
 }
 
@@ -701,7 +702,7 @@ fn compute_bus_key_p256(
 /// public key. Production verifies via [`verify_cert_with_anchor`] (the live
 /// path threads the real anchor there); this real-anchor convenience is
 /// exercised by the genuine-cert tests.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn verify_cert(cert: &[u8]) -> bool {
     verify_cert_with_anchor(cert, &AACS_LA_PUB_X, &AACS_LA_PUB_Y)
 }
@@ -921,8 +922,8 @@ fn aes_cmac_16(data: &[u8; 16], key: &[u8; 16]) -> [u8; 16] {
 /// Build REPORT KEY CDB (0xA4).
 fn cdb_report_key(agid: u8, format: u8, len: u16) -> [u8; 12] {
     let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_REPORT_KEY;
-    cdb[7] = crate::scsi::AACS_KEY_CLASS;
+    cdb[0] = super::scsi::SCSI_REPORT_KEY;
+    cdb[7] = super::scsi::AACS_KEY_CLASS;
     cdb[8] = (len >> 8) as u8;
     cdb[9] = (len & 0xFF) as u8;
     cdb[10] = (agid << 6) | (format & 0x3F);
@@ -932,8 +933,8 @@ fn cdb_report_key(agid: u8, format: u8, len: u16) -> [u8; 12] {
 /// Build SEND KEY CDB (0xA3).
 fn cdb_send_key(agid: u8, format: u8, len: u16) -> [u8; 12] {
     let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_SEND_KEY;
-    cdb[7] = crate::scsi::AACS_KEY_CLASS;
+    cdb[0] = super::scsi::SCSI_SEND_KEY;
+    cdb[7] = super::scsi::AACS_KEY_CLASS;
     cdb[8] = (len >> 8) as u8;
     cdb[9] = (len & 0xFF) as u8;
     cdb[10] = (agid << 6) | (format & 0x3F);
@@ -943,7 +944,7 @@ fn cdb_send_key(agid: u8, format: u8, len: u16) -> [u8; 12] {
 /// Build REPORT DISC STRUCTURE CDB (0xAD).
 fn cdb_report_disc_structure(agid: u8, format: u8, len: u16) -> [u8; 12] {
     let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_READ_DISC_STRUCTURE;
+    cdb[0] = super::scsi::SCSI_READ_DISC_STRUCTURE;
     cdb[1] = 0x01; // Blu-ray
     cdb[7] = format;
     cdb[8] = (len >> 8) as u8;
@@ -1001,7 +1002,7 @@ impl std::fmt::Debug for AacsAuth {
 /// from the KEYDB.cfg HC entry. The orchestration entry [`run_cert_handshake`]
 /// drives the live path via [`aacs_authenticate_with_anchor`]; this real-anchor
 /// convenience is exercised directly by the AKE tests.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn aacs_authenticate(
     session: &mut dyn ScsiTransport,
     host_priv_key: &[u8; 20],
@@ -1021,6 +1022,7 @@ pub fn aacs_authenticate(
 /// test LA key (the production anchor's private half doesn't exist). Production
 /// threads `AACS_LA_PUB_X/Y` via [`aacs_authenticate`]. Mirrors the P-256 twin
 /// [`aacs2_authenticate_p256_with_anchor`].
+#[cfg(test)]
 fn aacs_authenticate_with_anchor(
     session: &mut dyn ScsiTransport,
     host_priv_key: &[u8; 20],
@@ -1461,15 +1463,14 @@ pub fn read_data_keys(
     }
 
     // Decrypt with bus key (AES-ECB)
-    let read_data_key = crate::aacs::aes_ecb_decrypt(&auth.bus_key, &enc_rdk);
-    let write_data_key = crate::aacs::aes_ecb_decrypt(&auth.bus_key, &enc_wdk);
+    let read_data_key = crate::crypto::aes_ecb_decrypt(&auth.bus_key, &enc_rdk);
+    let write_data_key = crate::crypto::aes_ecb_decrypt(&auth.bus_key, &enc_wdk);
 
     auth.read_data_key = Some(read_data_key);
     Ok((read_data_key, write_data_key))
 }
 
-// ── Cert-handshake orchestration (shared by the in-tree path + the external
-//    freemkv-unlock-aacs plugin) ─────────────────────────────────────────────
+// ── Cert-handshake orchestration ────────────────────────────────────────────
 
 /// What a completed AACS host-certificate handshake learned: the Volume ID, the
 /// AACS 2.x bus key (`read_data_key`) when the drive served one, and — when the
@@ -1500,15 +1501,13 @@ impl std::fmt::Debug for CertHandshake {
 }
 
 /// Run the host-certificate mutual-auth handshake over `scsi` against the given
-/// host certs (already collected by the consumer) and, on success, read the
-/// Volume ID + `read_data_key`. This is the cert "remove bus encryption"
-/// primitive, shared by the in-tree path and the external `freemkv-unlock-aacs`
-/// plugin. Wedge-guarded: caps drive attempts and sleeps between them. Every
-/// no-VID outcome is a structured [`crate::UnlockError`].
+/// host certs (already collected by the caller) and, on success, read the
+/// Volume ID + `read_data_key`. Wedge-guarded: caps drive attempts and sleeps
+/// between them. Every no-VID outcome is a structured [`CertRouteFailure`].
 pub fn run_cert_handshake(
     scsi: &mut dyn ScsiTransport,
-    host_certs: &[crate::HostCert],
-) -> std::result::Result<CertHandshake, crate::UnlockError> {
+    host_certs: &[HostCert],
+) -> std::result::Result<CertHandshake, CertRouteFailure> {
     // Production threads the real LA anchors. The native P-256 (AACS 2.0) path
     // is DISABLED at this boundary while its cert offsets are provisional (see
     // `AACS2_P256_EXPERIMENTAL`), so it can't silently mis-verify a real disc.
@@ -1633,12 +1632,12 @@ enum CertOutcome {
 
 /// The cert's v1 creds pass every host-side check the 1.0 AKE makes before
 /// touching the drive: length, then `priv·G == cert pubkey`.
-fn v1_creds_usable(hc: &crate::HostCert) -> bool {
+fn v1_creds_usable(hc: &HostCert) -> bool {
     hc.certificate.len() >= 92 && aacs1_keypair_matches(&hc.private_key, &hc.certificate)
 }
 
 /// The cert carries v2 creds the P-256 AKE would accept host-side.
-fn v2_creds_usable(hc: &crate::HostCert, allow_p256: bool) -> bool {
+fn v2_creds_usable(hc: &HostCert, allow_p256: bool) -> bool {
     allow_p256
         && hc.private_key_v2.is_some()
         && hc.certificate_v2.as_ref().is_some_and(|c| c.len() >= 132)
@@ -1650,7 +1649,7 @@ fn v2_creds_usable(hc: &crate::HostCert, allow_p256: bool) -> bool {
 /// failed VID MAC. The caller guarantees `try_v1 || has_v2`.
 fn attempt_one_cert(
     scsi: &mut dyn ScsiTransport,
-    hc: &crate::HostCert,
+    hc: &HostCert,
     idx: usize,
     la: (&[u8; 20], &[u8; 20], &[u8; 32], &[u8; 32]),
     try_v1: bool,
@@ -1746,13 +1745,11 @@ const PER_CERT_BACKOFF_MS: u64 = 1000;
 /// real anchors + `AACS2_P256_EXPERIMENTAL` via [`run_cert_handshake`].
 pub(crate) fn run_cert_handshake_with_anchors(
     scsi: &mut dyn ScsiTransport,
-    host_certs: &[crate::HostCert],
+    host_certs: &[HostCert],
     la_v1: (&[u8; 20], &[u8; 20]),
     la_v2: (&[u8; 32], &[u8; 32]),
     allow_p256: bool,
-) -> std::result::Result<CertHandshake, crate::UnlockError> {
-    use crate::UnlockError;
-
+) -> std::result::Result<CertHandshake, CertRouteFailure> {
     let host_cert_count = host_certs.len();
     tracing::debug!(
         target: "freemkv::disc",
@@ -1816,7 +1813,7 @@ pub(crate) fn run_cert_handshake_with_anchors(
                 cert_index = idx,
                 "per-cert backoff interrupted (operation stopped); aborting"
             );
-            return Err(UnlockError::Transport);
+            return Err(CertRouteFailure::Transport);
         }
         drive_attempts += 1;
         match attempt_one_cert(scsi, hc, idx, la, v1_ok && !v1_drive_dead, has_v2) {
@@ -1828,9 +1825,9 @@ pub(crate) fn run_cert_handshake_with_anchors(
                     cert_index = idx,
                     "transport fault during AACS auth; aborting"
                 );
-                return Err(UnlockError::Transport);
+                return Err(CertRouteFailure::Transport);
             }
-            CertOutcome::VidUnavailable => return Err(UnlockError::VidUnavailable),
+            CertOutcome::VidUnavailable => return Err(CertRouteFailure::VidUnavailable),
             CertOutcome::Reject {
                 error,
                 v1_drive_dead: dead,
@@ -1851,7 +1848,7 @@ pub(crate) fn run_cert_handshake_with_anchors(
             "no host certificate was usable (all skipped as dead keydb pairings); \
              no drive round-trip was made"
         );
-        return Err(UnlockError::NoUsableHostCert);
+        return Err(CertRouteFailure::NoUsableHostCert);
     }
     tracing::info!(
         target: "freemkv::disc",
@@ -1862,14 +1859,14 @@ pub(crate) fn run_cert_handshake_with_anchors(
         drive_side = v1_drive_dead,
         "The drive rejected the AACS host certificate, so no Volume ID was obtained."
     );
-    Err(UnlockError::HandshakeRejected)
+    Err(CertRouteFailure::HostCertRejected)
 }
 
 // ── Certificates asked source by source ─────────────────────────────────────
 
 /// The first check a v1 certificate fails, or `None` when it is valid: what a drive would
 /// refuse it for, found without a drive command. Common book 0.953, 4.3 steps 8, 9 and 27.
-fn v1_cert_fault(hc: &crate::HostCert, la: (&[u8; 20], &[u8; 20])) -> Option<&'static str> {
+fn v1_cert_fault(hc: &HostCert, la: (&[u8; 20], &[u8; 20])) -> Option<&'static str> {
     let cert = &hc.certificate;
     if cert.len() < 92 {
         Some("length")
@@ -1888,7 +1885,7 @@ fn v1_cert_fault(hc: &crate::HostCert, la: (&[u8; 20], &[u8; 20])) -> Option<&'s
 
 /// The name of the first check an AACS 1.0 host certificate fails (length, type, length field,
 /// signature by the built-in AACS LA key, private key), or `None` when a drive can accept it.
-pub fn aacs1_host_cert_fault(hc: &crate::HostCert) -> Option<&'static str> {
+pub fn aacs1_host_cert_fault(hc: &HostCert) -> Option<&'static str> {
     v1_cert_fault(hc, AACS_LA)
 }
 
@@ -1896,12 +1893,12 @@ pub fn aacs1_host_cert_fault(hc: &crate::HostCert) -> Option<&'static str> {
 /// list names it. Among the valid ones: not listed before listed, then Bus Encryption
 /// Capable before not (a capable drive refuses a host that is not), then the source's order.
 fn pick_host_cert<'c>(
-    certs: &'c [crate::HostCert],
+    certs: &'c [HostCert],
     source: usize,
     la: (&[u8; 20], &[u8; 20]),
     supply: &dyn HostCertSupply,
-) -> Option<(&'c crate::HostCert, bool)> {
-    let mut best: Option<(&crate::HostCert, (bool, bool))> = None;
+) -> Option<(&'c HostCert, bool)> {
+    let mut best: Option<(&HostCert, (bool, bool))> = None;
     for (idx, hc) in certs.iter().enumerate() {
         if let Some(check) = v1_cert_fault(hc, la) {
             tracing::info!(
@@ -1929,7 +1926,7 @@ fn pick_host_cert<'c>(
 /// after it was sent, so another source's may still work. `Err`: no other can.
 fn try_host_cert(
     scsi: &mut dyn ScsiTransport,
-    hc: &crate::HostCert,
+    hc: &HostCert,
     source: usize,
     listed: bool,
     la: (&[u8; 20], &[u8; 20], &[u8; 32], &[u8; 32]),
@@ -2012,7 +2009,7 @@ pub(crate) fn run_cert_route_with_anchors(
     let mut offered = false;
     // The certificates sent so far, one per drive attempt.
     let mut tried: Vec<Vec<u8>> = Vec::new();
-    let mut first_listed: Option<(usize, crate::HostCert)> = None;
+    let mut first_listed: Option<(usize, HostCert)> = None;
     let mut sources = 0usize;
     while tried.len() < MAX_CERT_ATTEMPTS {
         let certs = match supply.next_source() {

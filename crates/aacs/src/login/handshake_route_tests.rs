@@ -3,9 +3,11 @@
 
 use super::tests::DriveEmu;
 use super::{aacs1_host_cert_fault, test_util, v1_cert_fault};
-use crate::scsi::ScsiTransport;
-use crate::scsi::mock::{Ev, MockTransport, Reply, StopFake, agid_ledger};
-use crate::{AacsUnlocker, CertRouteFailure, HostCert, HostCertSupply, SupplyStopped, Unlocked};
+use crate::login::scsi::mock::{Ev, MockTransport, Reply, StopFake, agid_ledger};
+use crate::login::{
+    CertRouteFailure, HostCertSupply, Login, ScsiTransport, SupplyStopped, Unlocked,
+};
+use crate::types::HostCert;
 use std::collections::VecDeque;
 
 const A: [u8; 6] = [0xFF, 0xFF, 0x80, 0x00, 0x00, 0x0A];
@@ -52,7 +54,7 @@ fn route(
     t: &mut dyn ScsiTransport,
     sources: &mut Sources,
 ) -> std::result::Result<Unlocked, CertRouteFailure> {
-    test_util::unlocker().unlock_from(t, sources)
+    test_util::login().unlock_from(t, sources)
 }
 
 /// A drive that serves everything once a login passes; the waits take no time.
@@ -150,12 +152,12 @@ fn a_valid_certificate_behind_an_invalid_one_is_picked() {
     assert_eq!(sent(&t), [&good.certificate[..]]);
 }
 
-/// The real authority is the only one a normal unlocker trusts.
+/// The real authority is the only one a normal login trusts.
 #[test]
-fn a_normal_unlocker_does_not_trust_the_synthetic_authority() {
+fn a_normal_login_does_not_trust_the_synthetic_authority() {
     let mut t = MockTransport::always(Reply::TransportFault);
     let mut s = Sources::new(vec![vec![test_util::host_cert(A, true)]]);
-    let r = AacsUnlocker::new(Vec::new()).unlock_from(&mut t, &mut s);
+    let r = Login::new().unlock_from(&mut t, &mut s);
     assert_eq!(r.unwrap_err(), CertRouteFailure::NoUsableHostCert);
     assert_eq!(t.calls(), 0);
 }
@@ -364,7 +366,7 @@ fn serial(
     t: &mut dyn ScsiTransport,
     sources: &mut Sources,
 ) -> std::result::Result<Option<[u8; 16]>, CertRouteFailure> {
-    test_util::unlocker().read_media_serial(t, sources)
+    test_util::login().read_media_serial(t, sources)
 }
 
 /// The READ DISC STRUCTURE formats the drive was asked for.

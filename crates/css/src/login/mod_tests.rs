@@ -87,19 +87,15 @@ fn no_key_bytes_in_instrumentation() {
         }
     }
 
-    // Scan this crate's `src` plus sibling workspace crates so the
+    // Scan every crate of the workspace and libfreemkv itself, so the
     // guard covers everything that can reach CSS/AACS internals.
-    // Missing sibling dirs (standalone builds) are simply skipped.
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace = manifest.parent().unwrap_or(manifest);
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut violations = Vec::new();
-    scan_dir(&manifest.join("src"), FORBIDDEN, &mut violations);
-    for sibling in ["autorip", "freemkv", "freemkv-keysources"] {
-        let dir = workspace.join(sibling).join("src");
-        if dir.is_dir() {
-            scan_dir(&dir, FORBIDDEN, &mut violations);
-        }
+    for dir in ["aacs/src", "css/src", "../src"].map(|d| crates.join(d)) {
+        assert!(dir.is_dir(), "{} is gone", dir.display());
     }
+    scan_dir(crates, FORBIDDEN, &mut violations);
+    scan_dir(&crates.join("../src"), FORBIDDEN, &mut violations);
     assert!(
         violations.is_empty(),
         "key material logged in instrumentation:\n{}",
@@ -288,33 +284,10 @@ fn report_key_cdb_alloc_len_is_16bit_big_endian() {
     assert_eq!(cdb[9], 0x04, "low byte of 2052-byte transfer");
 }
 
-// The unlocker's user-facing name is "DVD" (the medium), not "CSS" (the
-// scheme); apps render the unlocker report from this name, so it is a
-// stable contract.
+// Defense in depth: whatever the caller thinks is mounted, the login asks
+// GET CONFIGURATION; a BD profile must decline with no CSS CDB issued.
 #[test]
-fn dvd_unlocker_is_named_dvd() {
-    use crate::Unlocker;
-    assert_eq!(DvdUnlocker::new().name(), "DVD");
-}
-
-/// `Default` must delegate to `new()` — there is only one way to build a
-/// `DvdUnlocker` (it is a unit struct), so this pins the two never drift.
-#[test]
-#[allow(clippy::default_constructed_unit_structs)]
-fn default_matches_new() {
-    let _ = DvdUnlocker::default();
-    let _ = DvdUnlocker::new();
-}
-
-/// DvdUnlocker provides bus removal only — it never provides drive features.
-// Defense in depth: even when the caller declares `DiscKind::Css`,
-// DvdUnlocker self-verifies against GET CONFIGURATION; a BD profile
-// must yield NotApplicable with no CSS CDB issued.
-#[test]
-fn dvd_unlocker_self_guards_against_non_dvd() {
-    use crate::scsi::{DataDirection, ScsiResult};
-    use crate::{DiscKind, DriveId, UnlockCtx, Unlocker};
-
+fn the_login_self_guards_against_non_dvd() {
     /// Reports a BD-ROM profile (0x0040) to GET CONFIGURATION and counts any
     /// other CDB (i.e. CSS bus-auth activity).
     struct BdTransport {
@@ -327,8 +300,8 @@ fn dvd_unlocker_self_guards_against_non_dvd() {
             _dir: DataDirection,
             data: &mut [u8],
             _timeout_ms: u32,
-        ) -> crate::scsi::Result<ScsiResult> {
-            if cdb[0] == crate::scsi::SCSI_GET_CONFIGURATION {
+        ) -> scsi::Result<ScsiResult> {
+            if cdb[0] == scsi::SCSI_GET_CONFIGURATION {
                 if data.len() >= 8 {
                     data[6] = 0x00;
                     data[7] = 0x40; // BD-ROM current profile
@@ -348,15 +321,10 @@ fn dvd_unlocker_self_guards_against_non_dvd() {
         }
     }
 
-    let id = DriveId {
-        vendor_id: "FAKEVNDR".to_string(),
-        ..Default::default()
-    };
-
     let mut t = BdTransport { non_config_cdbs: 0 };
-    let r = DvdUnlocker::new().unlock(&mut t, &UnlockCtx::new(&id, DiscKind::Css));
+    let r = unlock(&mut t);
     assert!(
-        r.expect("BD profile declines, not a hard error").is_none(),
+        !r.expect("BD profile declines, not a hard error"),
         "a BD-profile drive must be refused"
     );
     assert_eq!(
@@ -366,18 +334,16 @@ fn dvd_unlocker_self_guards_against_non_dvd() {
 }
 // ── Transport-contract tests ────────────────────────────────────────────
 
-use crate::scsi::mock::{MockTransport, Reply};
-use crate::{DiscKind, DriveId, UnlockCtx, UnlockError, Unlocker};
+use scsi::mock::{MockTransport, Reply};
 
 // Defect-7 regression: a transport fault on the first probe command
 // must abort as Transport, not fall through to NotApplicable (which
 // let the consumer keep probing a dead bus).
 #[test]
 fn transport_fault_probing_for_a_dvd_aborts() {
-    let id = DriveId::default();
     let mut t = MockTransport::always(Reply::TransportFault);
-    let r = DvdUnlocker::new().unlock(&mut t, &UnlockCtx::new(&id, DiscKind::Css));
-    assert_eq!(r.unwrap_err(), UnlockError::Transport);
+    let r = unlock(&mut t);
+    assert!(r.unwrap_err().is_transport_failure());
     assert_eq!(
         t.calls(),
         1,
@@ -390,10 +356,9 @@ fn transport_fault_probing_for_a_dvd_aborts() {
 /// against over-correcting defect 7 into "any probe failure aborts the rip".
 #[test]
 fn check_condition_probing_for_a_dvd_declines() {
-    let id = DriveId::default();
     let mut t = MockTransport::always(Reply::illegal_request());
-    let r = DvdUnlocker::new().unlock(&mut t, &UnlockCtx::new(&id, DiscKind::Css));
-    assert!(r.expect("inconclusive probe declines").is_none());
+    let r = unlock(&mut t);
+    assert!(!r.expect("inconclusive probe declines"));
 }
 
 // Defect-2 regression: a DVD is mounted, then the bus dies mid
@@ -401,26 +366,24 @@ fn check_condition_probing_for_a_dvd_declines() {
 // NotApplicable.
 #[test]
 fn transport_fault_during_bus_auth_aborts() {
-    let id = DriveId::default();
     // GET CONFIGURATION reports a DVD-ROM profile (0x0010), then the bus dies.
     let mut config = vec![0u8; 8];
     config[6] = 0x00;
     config[7] = 0x10;
     let mut t = MockTransport::scripted(vec![Reply::good(config)], Reply::TransportFault);
-    let r = DvdUnlocker::new().unlock(&mut t, &UnlockCtx::new(&id, DiscKind::Css));
-    assert_eq!(r.unwrap_err(), UnlockError::Transport);
+    let r = unlock(&mut t);
+    assert!(r.unwrap_err().is_transport_failure());
 }
 
 /// The same shape with the drive REFUSING the bus-auth commands: a CSS
 /// auth failure is a fall-through, not an abort.
 #[test]
 fn drive_refusing_bus_auth_is_not_applicable() {
-    let id = DriveId::default();
     let mut config = vec![0u8; 8];
     config[7] = 0x10;
     let mut t = MockTransport::scripted(vec![Reply::good(config)], Reply::illegal_request());
-    let r = DvdUnlocker::new().unlock(&mut t, &UnlockCtx::new(&id, DiscKind::Css));
-    assert!(r.expect("a refused bus-auth declines").is_none());
+    let r = unlock(&mut t);
+    assert!(!r.expect("a refused bus-auth declines"));
 }
 
 // A CHECK CONDITION on AGID allocation must not let the handshake carry
@@ -459,7 +422,7 @@ fn a_failed_handshake_releases_the_agid_it_allocated() {
     );
     establish_authenticated_session(&mut t).expect_err("refused challenge");
     let last = t.cdbs.last().expect("commands were issued");
-    assert_eq!(last[0], crate::scsi::SCSI_REPORT_KEY);
+    assert_eq!(last[0], scsi::SCSI_REPORT_KEY);
     assert_eq!(last[10] & 0x3F, 0x3F, "AGID released on the failure path");
 }
 
@@ -536,9 +499,9 @@ fn drive_challenge_report_failure_fails_the_auth() {
             dir: DataDirection,
             data: &mut [u8],
             timeout_ms: u32,
-        ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
-            if cdb[0] == crate::scsi::SCSI_REPORT_KEY && cdb[10] & 0x3F == 0x01 {
-                return Ok(crate::scsi::ScsiResult {
+        ) -> scsi::Result<scsi::ScsiResult> {
+            if cdb[0] == scsi::SCSI_REPORT_KEY && cdb[10] & 0x3F == 0x01 {
+                return Ok(scsi::ScsiResult {
                     status: 0x02,
                     bytes_transferred: 0,
                     sense: [0u8; 32],
@@ -567,9 +530,9 @@ fn key2_send_failure_fails_the_auth() {
             dir: DataDirection,
             data: &mut [u8],
             timeout_ms: u32,
-        ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
-            if cdb[0] == crate::scsi::SCSI_SEND_KEY && cdb[10] & 0x3F == 0x03 {
-                return Ok(crate::scsi::ScsiResult {
+        ) -> scsi::Result<scsi::ScsiResult> {
+            if cdb[0] == scsi::SCSI_SEND_KEY && cdb[10] & 0x3F == 0x03 {
+                return Ok(scsi::ScsiResult {
                     status: 0x02,
                     bytes_transferred: 0,
                     sense: [0u8; 32],
@@ -623,20 +586,20 @@ impl ScsiTransport for FakeDvdDrive {
         _dir: DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
-        use crate::scsi::ScsiResult;
+    ) -> scsi::Result<scsi::ScsiResult> {
+        use scsi::ScsiResult;
         let ok = |bytes_transferred: usize| ScsiResult {
             status: 0,
             bytes_transferred,
             sense: [0u8; 32],
         };
         match cdb[0] {
-            crate::scsi::SCSI_GET_CONFIGURATION => {
+            scsi::SCSI_GET_CONFIGURATION => {
                 data[6] = 0x00;
                 data[7] = 0x10; // DVD-ROM current profile
                 Ok(ok(8))
             }
-            crate::scsi::SCSI_SEND_KEY => {
+            scsi::SCSI_SEND_KEY => {
                 let format = cdb[10] & 0x3F;
                 if format == 0x01 {
                     // Host challenge: capture it for the Key1 answer.
@@ -649,7 +612,7 @@ impl ScsiTransport for FakeDvdDrive {
                 // primitive (ASF=1 is set on the drive's own say-so).
                 Ok(ok(0))
             }
-            crate::scsi::SCSI_REPORT_KEY => {
+            scsi::SCSI_REPORT_KEY => {
                 match cdb[10] & 0x3F {
                     0x00 => {
                         // Allocate AGID 0.
@@ -675,7 +638,7 @@ impl ScsiTransport for FakeDvdDrive {
                     _ => Ok(ok(0)), // 0x3F release, best-effort
                 }
             }
-            crate::scsi::SCSI_READ_DISC_STRUCTURE => Ok(ok(2048 + 4)),
+            scsi::SCSI_READ_DISC_STRUCTURE => Ok(ok(2048 + 4)),
             _ => Ok(ok(0)),
         }
     }
@@ -696,25 +659,19 @@ fn full_bus_auth_and_disc_key_succeed() {
 }
 
 // The same happy path through the public `unlock` entry point, proving it
-// returns `Some(Unlocked::default())` on success — the path every
-// failure-injection test above deliberately avoids.
+// returns `true` on success — the path every failure-injection test above
+// deliberately avoids.
 #[test]
-fn dvd_unlocker_succeeds_end_to_end() {
-    let id = DriveId::default();
+fn unlock_succeeds_end_to_end() {
     let mut t = FakeDvdDrive {
         variant: 3,
         host_challenge: [0u8; 10],
     };
-    let r = DvdUnlocker::new().unlock(&mut t, &UnlockCtx::new(&id, DiscKind::Css));
-    let unlocked = r
-        .expect("full unlock succeeds")
-        .expect("DVD bus-auth unlocks the drive");
-    assert!(unlocked.vid.is_none(), "CSS yields no Volume ID");
-    assert!(unlocked.bus_key.is_none(), "CSS yields no AACS bus key");
+    let r = unlock(&mut t);
+    assert!(r.expect("full unlock succeeds"), "DVD bus-auth unlocks");
 }
 
-/// `unlock_css_reads` (the crate-level public entry point, distinct from
-/// the `DvdUnlocker` wrapper) also succeeds end to end.
+/// `unlock_css_reads`, without the check for a DVD, also succeeds end to end.
 #[test]
 fn unlock_css_reads_succeeds() {
     let mut t = FakeDvdDrive {
@@ -722,7 +679,7 @@ fn unlock_css_reads_succeeds() {
         host_challenge: [0u8; 10],
     };
     // unlock_css_reads doesn't probe GET CONFIGURATION itself (that's
-    // DvdUnlocker's job); it goes straight to bus-auth.
+    // `unlock`'s job); it goes straight to bus-auth.
     unlock_css_reads(&mut t, 0).expect("css bus-auth + best-effort disc key succeed");
 }
 
@@ -738,9 +695,9 @@ impl ScsiTransport for DiscKeyRefusingDrive {
         dir: DataDirection,
         data: &mut [u8],
         timeout_ms: u32,
-    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
-        if cdb[0] == crate::scsi::SCSI_READ_DISC_STRUCTURE {
-            return Ok(crate::scsi::ScsiResult {
+    ) -> scsi::Result<scsi::ScsiResult> {
+        if cdb[0] == scsi::SCSI_READ_DISC_STRUCTURE {
+            return Ok(scsi::ScsiResult {
                 status: 0x02,
                 bytes_transferred: 0,
                 sense: [0u8; 32],
@@ -794,23 +751,23 @@ impl ScsiTransport for CssEmu {
         _dir: DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
+    ) -> scsi::Result<scsi::ScsiResult> {
         let mut r = vec![0u8; data.len()];
         match (cdb[0], cdb[10] & 0x3F) {
-            (crate::scsi::SCSI_REPORT_KEY, 0x00) => r[7] = 1 << 6, // AGID 1
-            (crate::scsi::SCSI_REPORT_KEY, 0x02) if !self.bad_key1 => {
+            (scsi::SCSI_REPORT_KEY, 0x00) => r[7] = 1 << 6, // AGID 1
+            (scsi::SCSI_REPORT_KEY, 0x02) if !self.bad_key1 => {
                 let k = crypt_key(0, self.variant, &self.host_challenge);
                 (0..5).for_each(|j| r[4 + j] = k[4 - j]);
             }
-            (crate::scsi::SCSI_SEND_KEY, 0x01) => {
+            (scsi::SCSI_SEND_KEY, 0x01) => {
                 (0..10).for_each(|i| self.host_challenge[i] = data[4 + 9 - i]);
             }
             _ => {}
         }
-        if cdb[0] != crate::scsi::SCSI_SEND_KEY {
+        if cdb[0] != scsi::SCSI_SEND_KEY {
             data.copy_from_slice(&r);
         }
-        Ok(crate::scsi::ScsiResult {
+        Ok(scsi::ScsiResult {
             status: 0,
             bytes_transferred: data.len(),
             sense: [0u8; 32],
@@ -831,7 +788,7 @@ fn css_emu() -> CssEmu {
 // Per design D9; do not change without a design citation proving otherwise.
 #[test]
 fn css_success_keeps_agid() {
-    use crate::scsi::mock::{StopFake, agid_ledger, is_agid_release};
+    use scsi::mock::{StopFake, agid_ledger, is_agid_release};
     let mut t = StopFake::new(css_emu());
     unlock_css_reads(&mut t, 0).expect("the bus-auth completes");
     let (allocs, held) = agid_ledger(&t.log);
@@ -861,9 +818,9 @@ fn css_success_keeps_agid() {
 // AGID exactly once, through `execute_cleanup`, even when a Stop caused it.
 #[test]
 fn css_failed_challenge_releases_agid_once_via_cleanup() {
-    use crate::scsi::mock::{StopFake, agid_ledger};
+    use scsi::mock::{StopFake, agid_ledger};
     let stop_at_challenge: fn(&[u8]) -> bool =
-        |c| c[0] == crate::scsi::SCSI_SEND_KEY && c[10] & 0x3F == 0x01;
+        |c| c[0] == scsi::SCSI_SEND_KEY && c[10] & 0x3F == 0x01;
     for cancel in [false, true] {
         let mut emu = css_emu();
         if !cancel {
@@ -888,7 +845,7 @@ fn css_failed_challenge_releases_agid_once_via_cleanup() {
 // pre-allocation invalidate loop uses `execute`, so a Stop refuses it.
 #[test]
 fn invalidate_loops_refused_after_cancel() {
-    use crate::scsi::mock::StopFake;
+    use scsi::mock::StopFake;
     let mut t = StopFake::new(css_emu());
     t.cancelled = true;
     let e = establish_authenticated_session(&mut t).expect_err("cancelled");
@@ -920,10 +877,10 @@ impl ScsiTransport for ProfileDrive {
         _dir: DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
+    ) -> scsi::Result<scsi::ScsiResult> {
         data[6] = self.hi;
         data[7] = self.lo;
-        Ok(crate::scsi::ScsiResult {
+        Ok(scsi::ScsiResult {
             status: self.status,
             bytes_transferred: self.transferred,
             sense: [0u8; 32],
@@ -970,7 +927,7 @@ fn disc_key_read_requests_2052_bytes_under_the_held_agid() {
     let mut t = MockTransport::always(Reply::good(vec![0u8; 2052]));
     read_disc_key(&mut t, 2).expect("disc key read");
     let cdb = &t.cdbs[0];
-    assert_eq!(cdb[0], crate::scsi::SCSI_READ_DISC_STRUCTURE);
+    assert_eq!(cdb[0], scsi::SCSI_READ_DISC_STRUCTURE);
     assert_eq!(cdb[7], 0x02);
     assert_eq!([cdb[8], cdb[9]], [0x08, 0x04]);
     assert_eq!(cdb[10], 2 << 6);
@@ -995,8 +952,8 @@ impl ScsiTransport for KeyRecorder {
         dir: DataDirection,
         data: &mut [u8],
         timeout_ms: u32,
-    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
-        if cdb[0] == crate::scsi::SCSI_SEND_KEY && cdb[10] & 0x3F == 0x03 {
+    ) -> scsi::Result<scsi::ScsiResult> {
+        if cdb[0] == scsi::SCSI_SEND_KEY && cdb[10] & 0x3F == 0x03 {
             self.key2_payload = Some(data.to_vec());
         }
         self.inner.execute(cdb, dir, data, timeout_ms)

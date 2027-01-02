@@ -23,16 +23,6 @@ pub(crate) enum Reply {
     /// `Err` with the transport-failure status and no sense — a genuine
     /// transport-layer fault (bridge crash / disconnect). MUST abort.
     TransportFault,
-    /// `Err` carrying a real status + parsed sense. This is what a
-    /// NON-conforming transport does (libfreemkv's adapter returns `Err` for
-    /// any non-zero SCSI status); classification must still treat it as a
-    /// drive rejection, not a dead bus.
-    ErrWithSense {
-        status: u8,
-        sense_key: u8,
-        asc: u8,
-        ascq: u8,
-    },
 }
 
 impl Reply {
@@ -62,27 +52,6 @@ impl Reply {
     /// command) — the ordinary way a drive refuses a vendor command.
     pub(crate) fn illegal_request() -> Reply {
         Reply::Sense {
-            status: SCSI_STATUS_CHECK_CONDITION,
-            sense_key: 0x05,
-            asc: 0x20,
-            ascq: 0x00,
-        }
-    }
-    /// `Ok` + CHECK CONDITION / ILLEGAL REQUEST with ASC 0x30 (incompatible
-    /// medium/format) — how a drive refuses the AACS login for a disc whose
-    /// format it cannot authenticate (a UHD disc in an AACS 1.0 drive).
-    pub(crate) fn incompatible_medium() -> Reply {
-        Reply::Sense {
-            status: SCSI_STATUS_CHECK_CONDITION,
-            sense_key: 0x05,
-            asc: 0x30,
-            ascq: 0x02,
-        }
-    }
-    /// `Err` + CHECK CONDITION / ILLEGAL REQUEST — the same drive refusal as
-    /// seen through a non-conforming transport.
-    pub(crate) fn illegal_request_as_err() -> Reply {
-        Reply::ErrWithSense {
             status: SCSI_STATUS_CHECK_CONDITION,
             sense_key: 0x05,
             asc: 0x20,
@@ -171,15 +140,6 @@ impl ScsiTransport for MockTransport {
                 status: SCSI_STATUS_TRANSPORT_FAILURE,
                 sense: None,
             }),
-            Reply::ErrWithSense {
-                status,
-                sense_key,
-                asc,
-                ascq,
-            } => Err(ScsiError {
-                status,
-                sense: Some(sense_buf(sense_key, asc, ascq)),
-            }),
         }
     }
 }
@@ -193,26 +153,18 @@ pub(crate) enum Ev {
     Refused(Vec<u8>),
     /// `execute_cleanup` reached the drive.
     Cleanup(Vec<u8>),
-    Pause(std::time::Duration),
-    PauseRefused(std::time::Duration),
-    Begin,
-    BeginRefused,
-    End,
 }
 
 /// A cancellable host, as libfreemkv's adapter behaves (stop-design-v5 §2.3,
-/// §2.4): after a cancel, `execute` refuses with 0xFF / no sense unless a
-/// critical span opened BEFORE the cancel is still open; `begin_critical` and
-/// `pause` fail; `execute_cleanup` still runs. Wraps a drive emulator `inner`.
+/// §2.4): after a cancel, `execute` refuses with 0xFF / no sense and
+/// `execute_cleanup` still runs. Wraps a drive emulator `inner`.
 pub(crate) struct StopFake<T> {
     pub(crate) inner: T,
     pub(crate) cancelled: bool,
-    critical: u32,
     /// Cancel right after a CDB matching this predicate reaches the drive
     /// (a Stop that lands while that CDB is in flight).
     pub(crate) cancel_after: Option<fn(&[u8]) -> bool>,
-    /// Cancel when the next `pause` starts (a Stop during the wait).
-    pub(crate) cancel_on_pause: bool,
+
     pub(crate) log: Vec<Ev>,
 }
 
@@ -228,9 +180,9 @@ impl<T> StopFake<T> {
         StopFake {
             inner,
             cancelled: false,
-            critical: 0,
+
             cancel_after: None,
-            cancel_on_pause: false,
+
             log: Vec::new(),
         }
     }
@@ -264,7 +216,7 @@ impl<T: ScsiTransport> ScsiTransport for StopFake<T> {
         data: &mut [u8],
         timeout_ms: u32,
     ) -> Result<ScsiResult> {
-        if self.cancelled && self.critical == 0 {
+        if self.cancelled {
             self.log.push(Ev::Refused(cdb.to_vec()));
             return Err(refused());
         }
@@ -275,30 +227,7 @@ impl<T: ScsiTransport> ScsiTransport for StopFake<T> {
         }
         r
     }
-    fn pause(&mut self, d: std::time::Duration) -> Result<()> {
-        if self.cancel_on_pause {
-            self.cancelled = true;
-        }
-        if self.cancelled {
-            self.log.push(Ev::PauseRefused(d));
-            return Err(refused());
-        }
-        self.log.push(Ev::Pause(d)); // no real sleep: tests run in microseconds
-        Ok(())
-    }
-    fn begin_critical(&mut self) -> Result<()> {
-        if self.cancelled {
-            self.log.push(Ev::BeginRefused);
-            return Err(refused());
-        }
-        self.critical += 1;
-        self.log.push(Ev::Begin);
-        Ok(())
-    }
-    fn end_critical(&mut self) {
-        self.critical -= 1;
-        self.log.push(Ev::End);
-    }
+
     fn execute_cleanup(
         &mut self,
         cdb: &[u8],

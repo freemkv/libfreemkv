@@ -1,16 +1,18 @@
-//! CSS drive bus-authentication — read-unlock primitive.
+//! The login of a DVD drive: without it the drive returns no scrambled sectors.
 //!
-//! A CSS-enforcing DVD drive refuses to return scrambled sectors until a
-//! CSS bus-auth handshake has set its Authentication Success Flag (ASF=1).
-//! [`unlock_css_reads`] runs that bus-auth challenge-response (which is what
-//! actually opens scrambled-sector reads), then a best-effort, non-fatal
-//! disc-key REPORT KEY. The bytes are NOT used as keys: descrambling here is
-//! keyless — the descramble title key is recovered directly from the stream,
-//! so no device or player key is derived or needed.
+//! [`unlock`] runs the CSS bus authentication, which sets the drive's Authentication Success
+//! Flag (ASF=1) and so opens the reads, then a best-effort read of the disc key. Those bytes are
+//! not used: the title keys are found in the packs themselves, so no device or player key is
+//! needed. The caller sends the commands through [`ScsiTransport`].
 
 mod error;
-use crate::css::error::{Error, Result, step_err};
-use crate::scsi::{AgidGuard, DataDirection, ScsiTransport};
+mod scsi;
+
+pub use error::Error;
+pub use scsi::{DataDirection, ScsiError, ScsiResult, ScsiTransport};
+
+use error::{Result, step_err};
+use scsi::AgidGuard;
 
 // Issue ONE CSS bus-auth CDB, honouring the transport contract: treats a
 // non-zero status as CssAuthFailed and checks bytes_transferred >= min_bytes
@@ -161,7 +163,7 @@ const PERM_VARIANT: [[u8; 32]; 2] = [
 /// from the data, so no device key is derived) and its hard failure on some
 /// USB bridges used to abort the whole unlock (the 7014 bug). The bytes are
 /// discarded.
-pub fn unlock_css_reads(scsi: &mut dyn ScsiTransport, lba: u32) -> Result<()> {
+fn unlock_css_reads(scsi: &mut dyn ScsiTransport, lba: u32) -> Result<()> {
     let t0 = std::time::Instant::now();
     tracing::info!(target: "freemkv::css", phase = "unlock_css_reads", lba, "begin");
     let r = unlock_css_reads_inner(scsi, lba);
@@ -176,77 +178,33 @@ pub fn unlock_css_reads(scsi: &mut dyn ScsiTransport, lba: u32) -> Result<()> {
     r
 }
 
-/// The DVD unlocker (registry name `"DVD"`) — the DVD peer of the firmware and
-/// AACS-cert unlockers in the uniform [`crate::Unlocker`] registry. It removes
-/// the DVD scrambled-read barrier (drive ASF=1) via bus-auth and learns no VID
-/// or bus key — descrambling is keyless: the key is recovered directly from
-/// the data downstream. Named for the medium it unlocks (DVD), not the CSS
-/// scheme: the bus-auth is required to read a CSS-protected DVD at all, whether
-/// or not any given sector turns out to be scrambled. Lives in the `css` module
-/// beside the CSS-scheme primitives it drives.
-pub struct DvdUnlocker;
-
-impl DvdUnlocker {
-    pub fn new() -> Self {
-        DvdUnlocker
+/// Opens the reads of scrambled sectors. `Ok(false)`: the disc is no DVD, and no login was tried,
+/// or the drive refused. An error with [`Error::is_transport_failure`] is a dead bus: stop using
+/// the drive.
+pub fn unlock(scsi: &mut dyn ScsiTransport) -> Result<bool> {
+    // Self-guard against the hardware, not just the caller's word: no CSS CDB when the
+    // drive doesn't report a DVD profile.
+    if !mounted_disc_is_dvd(scsi)? {
+        tracing::debug!(
+            target: "freemkv::css",
+            phase = "dvd_unlocker_not_dvd",
+            "DvdUnlocker invoked on a non-DVD profile; declining"
+        );
+        return Ok(false);
+    }
+    match unlock_css_reads(scsi, 0) {
+        Ok(()) => Ok(true),
+        Err(e) if e.is_transport_failure() => Err(e),
+        Err(_) => Ok(false),
     }
 }
 
-impl Default for DvdUnlocker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl crate::Unlocker for DvdUnlocker {
-    fn name(&self) -> &'static str {
-        // "DVD" names the medium this bus-auth unlocks, not the CSS scheme:
-        // the bus-auth runs on any DVD regardless of whether the content is
-        // actually scrambled.
-        "DVD"
-    }
-
-    /// CSS removes the scrambled-sector barrier via bus-auth. Self-guards
-    /// against the hardware (below), so it declines cleanly (`Ok(None)`) when the
-    /// consumer iterates it on a non-DVD. `Some` once the bus-auth runs;
-    /// `Err(Transport)` on a dead bus. Yields no VID and no bus key (descrambling
-    /// is keyless — the returned `Unlocked` is empty).
-    fn unlock(
-        &self,
-        scsi: &mut dyn ScsiTransport,
-        _ctx: &crate::UnlockCtx,
-    ) -> std::result::Result<Option<crate::Unlocked>, crate::UnlockError> {
-        // Self-guard against the hardware, not just the caller-declared
-        // DiscKind: decline without issuing any CSS CDB when the drive doesn't
-        // report a DVD profile.
-        if !mounted_disc_is_dvd(scsi)? {
-            tracing::debug!(
-                target: "freemkv::css",
-                phase = "dvd_unlocker_not_dvd",
-                "DvdUnlocker invoked on a non-DVD profile; declining"
-            );
-            return Ok(None);
-        }
-        // Bus-auth unlocks scrambled-sector reads (the lba isn't consumed here;
-        // the disc-key REPORT KEY is best-effort). A refused handshake falls
-        // through (`fallthrough` → `Ok(None)`); only a dead bus is an `Err`.
-        crate::fallthrough(
-            unlock_css_reads(scsi, 0)
-                .map(|()| crate::Unlocked::default())
-                .map_err(crate::UnlockError::from),
-        )
-    }
-}
-
-// Probes GET CONFIGURATION current-profile (DVD family 0x0010..=0x001F) so
-// DvdUnlocker can self-verify against the drive rather than trust the
-// caller's DiscKind.
-fn mounted_disc_is_dvd(
-    scsi: &mut dyn ScsiTransport,
-) -> std::result::Result<bool, crate::UnlockError> {
+// Probes GET CONFIGURATION current-profile (DVD family 0x0010..=0x001F), to trust the drive
+// rather than the caller.
+fn mounted_disc_is_dvd(scsi: &mut dyn ScsiTransport) -> Result<bool> {
     // RT=0: the 8-byte feature header carries the Current Profile in bytes 6-7.
     let cdb = [
-        crate::scsi::SCSI_GET_CONFIGURATION,
+        scsi::SCSI_GET_CONFIGURATION,
         0x00,
         0x00,
         0x00,
@@ -276,7 +234,7 @@ fn mounted_disc_is_dvd(
             Ok(false)
         }
         Err(e) => {
-            let err = crate::css::error::step_err(e);
+            let err = step_err(e);
             tracing::warn!(
                 target: "freemkv::css",
                 phase = "dvd_profile_probe_failed",
@@ -284,7 +242,7 @@ fn mounted_disc_is_dvd(
                 transport_failure = err.is_transport_failure(),
                 "GET CONFIGURATION failed while probing for a DVD"
             );
-            Err(crate::UnlockError::from(err))
+            Err(err)
         }
     }
 }
@@ -342,7 +300,7 @@ fn establish_authenticated_session(scsi: &mut dyn ScsiTransport) -> Result<u8> {
 /// REPORT KEY key format 0x3F for `agid` (invalidate / release it).
 fn agid_release_cdb(agid: u8) -> [u8; 12] {
     let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_REPORT_KEY;
+    cdb[0] = scsi::SCSI_REPORT_KEY;
     cdb[10] = (agid << 6) | 0x3F;
     cdb
 }
@@ -452,7 +410,7 @@ fn read_disc_key(scsi: &mut dyn ScsiTransport, agid: u8) -> Result<()> {
     // READ DVD STRUCTURE, format 0x02 (disc key), 2048+4 bytes
     let alloc_len: u16 = 2048 + 4;
     let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_READ_DISC_STRUCTURE;
+    cdb[0] = scsi::SCSI_READ_DISC_STRUCTURE;
     // bytes 2-5: address = 0
     cdb[6] = 0; // layer
     cdb[7] = 0x02; // format = disc key
@@ -605,7 +563,7 @@ fn crypt_key(key_type: usize, variant: u8, challenge: &[u8; 10]) -> [u8; 5] {
 
 fn report_key_cdb(agid: u8, format: u8, alloc_len: u16) -> [u8; 12] {
     let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_REPORT_KEY;
+    cdb[0] = scsi::SCSI_REPORT_KEY;
     cdb[8] = (alloc_len >> 8) as u8;
     cdb[9] = alloc_len as u8;
     cdb[10] = (agid << 6) | (format & 0x3F);
@@ -614,7 +572,7 @@ fn report_key_cdb(agid: u8, format: u8, alloc_len: u16) -> [u8; 12] {
 
 fn send_key_cdb(agid: u8, format: u8, param_len: u16) -> [u8; 12] {
     let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_SEND_KEY;
+    cdb[0] = scsi::SCSI_SEND_KEY;
     cdb[8] = (param_len >> 8) as u8;
     cdb[9] = param_len as u8;
     cdb[10] = (agid << 6) | (format & 0x3F);

@@ -58,11 +58,10 @@ fn is_drive_unlocker_credits_only_the_firmware_set() {
             u.name()
         );
     }
-    for (u, _) in disc_unlockers() {
+    for (name, _) in DISC_LOGINS {
         assert!(
-            !is_drive_unlocker(u.name()),
-            "{} is disc-keyed, not a drive unlock",
-            u.name()
+            !is_drive_unlocker(name),
+            "{name} is disc-keyed, not a drive unlock"
         );
     }
     assert!(!is_drive_unlocker(""), "no match is not a drive unlock");
@@ -106,21 +105,67 @@ fn disc_read_preserves_status_and_sense() {
     assert_eq!((sense[2], sense[12], sense[13]), (0x05, 0x24, 0x01));
 }
 
-/// Each host-cert field lands in its own slot: v1 and v2 material never swap.
+/// The logins get what the unlockers get: the answer, its sense and a dead bus, unchanged.
 #[test]
-fn host_certs_map_field_for_field() {
-    let cert = crate::aacs::types::HostCert {
-        private_key: [1; 20],
-        certificate: vec![2; 92],
-        private_key_v2: Some([3; 32]),
-        certificate_v2: Some(vec![4; 8]),
+fn the_logins_see_the_drive_as_the_unlockers_do() {
+    type Fail = fn() -> crate::error::Error;
+    let refused: Fail = || crate::error::Error::ScsiError {
+        opcode: 0xA3,
+        status: 0x02,
+        sense: Some(crate::scsi::ScsiSense {
+            sense_key: 0x05,
+            asc: 0x30,
+            ascq: 0x02,
+        }),
     };
-    let mapped = map_host_certs(std::slice::from_ref(&cert));
-    assert_eq!(mapped.len(), 1);
-    assert_eq!(mapped[0].private_key, [1; 20]);
-    assert_eq!(mapped[0].certificate, vec![2; 92]);
-    assert_eq!(mapped[0].private_key_v2, Some([3; 32]));
-    assert_eq!(mapped[0].certificate_v2, Some(vec![4; 8]));
+    let dead: Fail = || crate::error::Error::DeviceNotFound {
+        path: "/dev/sg9".into(),
+    };
+    for (error, status, asc) in [(refused, 0x02, Some(0x30)), (dead, 0xFF, None)] {
+        let drive = || crate::drive::Drive::from_transport(Box::new(ErrTransport(error)));
+        let mut d = drive();
+        let mut a = ScsiAdapter::new(&mut d);
+        let from = aacs::DataDirection::FromDevice;
+        let e = aacs::ScsiTransport::execute(&mut a, &[0xA4; 12], from, &mut [0; 8], 1_000)
+            .expect_err("error path");
+        assert_eq!((e.status, e.sense.map(|s| s[12])), (status, asc));
+        let mut d = drive();
+        let mut a = ScsiAdapter::new(&mut d);
+        let from = css::DataDirection::FromDevice;
+        let e = css::ScsiTransport::execute(&mut a, &[0xA4; 12], from, &mut [0; 8], 1_000)
+            .expect_err("error path");
+        assert_eq!((e.status, e.sense.map(|s| s[12])), (status, asc));
+    }
+}
+
+/// The commands of both logins reach the drive, and a Stop ends them and the wait.
+#[test]
+fn the_logins_send_and_stop_as_the_unlockers_do() {
+    use crate::test_util::FakeTransport;
+    let h = crate::halt::Halt::new();
+    let (t, fake) = FakeTransport::new();
+    let mut d = crate::drive::Drive::from_transport_with(Box::new(t.watch(&h)), &h);
+    let mut a = ScsiAdapter::new(&mut d);
+    let report = [0xA4, 0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 0];
+    let from = aacs::DataDirection::FromDevice;
+    aacs::ScsiTransport::execute(&mut a, &report, from, &mut [0; 8], 5_000).expect("sent");
+    let from = css::DataDirection::FromDevice;
+    css::ScsiTransport::execute(&mut a, &report, from, &mut [0; 8], 5_000).expect("sent");
+    assert_eq!(fake.count(|c| c == report), 2);
+    h.cancel();
+    let t0 = std::time::Instant::now();
+    let ten = std::time::Duration::from_secs(10);
+    let e = aacs::ScsiTransport::pause(&mut a, ten).expect_err("stopped");
+    assert_eq!((e.status, e.sense), (0xFF, None));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+    let e = css::ScsiTransport::execute(&mut a, &report, from, &mut [0; 8], 5_000)
+        .expect_err("refused after a Stop");
+    assert_eq!((e.status, e.sense), (0xFF, None));
+    assert_eq!(
+        fake.count(|c| c == report),
+        2,
+        "nothing more reached the drive"
+    );
 }
 
 /// A drive-tagged transport fault (status 0xFF) crosses unchanged.
@@ -191,7 +236,7 @@ fn adapter_critical_and_pause() {
     assert!(t0.elapsed() < std::time::Duration::from_secs(1));
     let allow = [0x1E, 0, 0, 0, 0, 0];
     assert!(
-        a.execute_cleanup(&allow, fu::scsi::DataDirection::None, &mut buf, 5_000)
+        a.send_cleanup(&allow, crate::scsi::DataDirection::None, &mut buf, 5_000)
             .is_ok()
     );
     assert_eq!(fake.count(|c| c[0] == 0x00), 1, "one TUR, inside the span");
@@ -205,6 +250,6 @@ fn a_command_the_system_refuses_is_no_dead_bus() {
     let refused = crate::error::Error::DevicePermission {
         path: String::new(),
     };
-    let e = to_fu_result(&[0x3B], Err(refused)).expect_err("refused");
-    assert_eq!(e.status, crate::scsi::SCSI_STATUS_CHECK_CONDITION);
+    let (status, _) = answer(&[0x3B], Err(refused)).expect_err("refused");
+    assert_eq!(status, crate::scsi::SCSI_STATUS_CHECK_CONDITION);
 }

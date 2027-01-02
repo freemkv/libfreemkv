@@ -195,19 +195,14 @@ pub(crate) enum Ev {
     Cleanup(Vec<u8>),
     Pause(std::time::Duration),
     PauseRefused(std::time::Duration),
-    Begin,
-    BeginRefused,
-    End,
 }
 
 /// A cancellable host, as libfreemkv's adapter behaves (stop-design-v5 §2.3,
-/// §2.4): after a cancel, `execute` refuses with 0xFF / no sense unless a
-/// critical span opened BEFORE the cancel is still open; `begin_critical` and
-/// `pause` fail; `execute_cleanup` still runs. Wraps a drive emulator `inner`.
+/// §2.4): after a cancel, `execute` refuses with 0xFF / no sense, `pause`
+/// fails and `execute_cleanup` still runs. Wraps a drive emulator `inner`.
 pub(crate) struct StopFake<T> {
     pub(crate) inner: T,
     pub(crate) cancelled: bool,
-    critical: u32,
     /// Cancel right after a CDB matching this predicate reaches the drive
     /// (a Stop that lands while that CDB is in flight).
     pub(crate) cancel_after: Option<fn(&[u8]) -> bool>,
@@ -228,7 +223,7 @@ impl<T> StopFake<T> {
         StopFake {
             inner,
             cancelled: false,
-            critical: 0,
+
             cancel_after: None,
             cancel_on_pause: false,
             log: Vec::new(),
@@ -264,7 +259,7 @@ impl<T: ScsiTransport> ScsiTransport for StopFake<T> {
         data: &mut [u8],
         timeout_ms: u32,
     ) -> Result<ScsiResult> {
-        if self.cancelled && self.critical == 0 {
+        if self.cancelled {
             self.log.push(Ev::Refused(cdb.to_vec()));
             return Err(refused());
         }
@@ -286,19 +281,7 @@ impl<T: ScsiTransport> ScsiTransport for StopFake<T> {
         self.log.push(Ev::Pause(d)); // no real sleep: tests run in microseconds
         Ok(())
     }
-    fn begin_critical(&mut self) -> Result<()> {
-        if self.cancelled {
-            self.log.push(Ev::BeginRefused);
-            return Err(refused());
-        }
-        self.critical += 1;
-        self.log.push(Ev::Begin);
-        Ok(())
-    }
-    fn end_critical(&mut self) {
-        self.critical -= 1;
-        self.log.push(Ev::End);
-    }
+
     fn execute_cleanup(
         &mut self,
         cdb: &[u8],

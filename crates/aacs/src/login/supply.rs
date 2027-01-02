@@ -1,6 +1,6 @@
 //! What the certificate route asks its caller for, and how it says why it failed.
 
-use crate::HostCert;
+use crate::types::HostCert;
 
 /// Gives the certificate route its candidates, one key source at a time. A source is
 /// asked only when the ones before it did not open the drive.
@@ -20,7 +20,7 @@ pub trait HostCertSupply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SupplyStopped;
 
-/// Why [`AacsUnlocker::unlock_from`](crate::AacsUnlocker::unlock_from) did not open the drive.
+/// Why a [`Login`](super::Login) did not open the drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CertRouteFailure {

@@ -1,14 +1,10 @@
-//! aacs's internal error for the cert-handshake SCSI/crypto code. Mirrors the
-//! handshake's original libfreemkv error surface (the specific Aacs* failure
-//! points + a structured SCSI error), so the moved handshake body is unchanged.
+//! The step of the login that failed. Internal: the caller gets a `CertRouteFailure`, and the log
+//! the code.
 
-use crate::scsi::{SCSI_STATUS_TRANSPORT_FAILURE, ScsiSense};
+use super::scsi::{SCSI_STATUS_TRANSPORT_FAILURE, ScsiError, ScsiSense};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-// A few variants are matched (defensive arms in the handshake) but never
-// constructed in the wired path — kept for completeness.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum Error {
     AacsAgidAlloc,
@@ -31,15 +27,13 @@ pub enum Error {
     /// disc in an AACS 1.0 Blu-ray drive does this. No host certificate can change it, so
     /// the cert route is over for this disc — distinct from a generic drive fault.
     AacsDriveIncompatible,
-    AacsNoKeys,
     AacsVidMac,
     AacsVidRead,
-    HandshakeRejected,
-    VidUnavailable,
     /// A handshake step returned FEWER bytes than the protocol step requires.
     /// The buffer the step would have parsed is the caller's own zero fill, so
     /// consuming it would turn a failed command into a "successful" handshake
     /// step built entirely out of zeros.
+    #[expect(dead_code, reason = "detail for Debug; the login matches the case")]
     ShortTransfer {
         opcode: u8,
         expected: usize,
@@ -49,7 +43,7 @@ pub enum Error {
     /// `sense: None` is a transport-layer fault; a CHECK CONDITION carries the
     /// parsed [`ScsiSense`].
     Scsi {
-        /// CDB opcode that failed — diagnostic, carried for future logging.
+        /// CDB opcode that failed, for the log.
         opcode: u8,
         status: u8,
         sense: Option<ScsiSense>,
@@ -71,11 +65,10 @@ impl Error {
             Error::AacsKeyVerify => 7009,
             Error::AacsHostSignVerify => 7016,
             Error::AacsDriveIncompatible => 7017,
-            Error::AacsNoKeys => 7010,
+
             Error::AacsVidMac => 7011,
             Error::AacsVidRead => 7012,
-            Error::HandshakeRejected => 7013,
-            Error::VidUnavailable => 7014,
+
             Error::ShortTransfer { .. } => 7015,
             Error::Scsi { .. } => 7099,
         }
@@ -101,8 +94,8 @@ impl Error {
 
 /// A generic transport fault from the SCSI contract converts in (opcode unknown
 /// at the transport level; sense parsed from the raw buffer when present).
-impl From<crate::scsi::ScsiError> for Error {
-    fn from(e: crate::scsi::ScsiError) -> Self {
+impl From<ScsiError> for Error {
+    fn from(e: ScsiError) -> Self {
         Error::Scsi {
             opcode: 0,
             status: e.status,

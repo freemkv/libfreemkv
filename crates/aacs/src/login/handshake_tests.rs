@@ -1,5 +1,5 @@
 use super::*;
-use crate::scsi::mock::{MockTransport, Reply};
+use crate::login::scsi::mock::{MockTransport, Reply};
 
 /// Offline self-test of every host cert in a keydb: does its AACS-LA
 /// signature verify (the exact `verify_cert` check the DRIVE performs at
@@ -80,13 +80,13 @@ fn keydb_host_certs_la_sig_selftest() {
 /// step-7 self-verify guard accepts it — a mispaired fixture would now be
 /// rejected before the SCSI steps under test are reached. See
 /// [`mispaired_host_cert`] for the deliberately-broken counterpart.
-pub(crate) fn dummy_cert() -> crate::HostCert {
+pub(crate) fn dummy_cert() -> HostCert {
     let (private_key, px, py) = generate_host_key_pair();
     let mut certificate = vec![0u8; 92];
     certificate[0] = 0x02; // AACS 1.0 host cert type
     certificate[12..32].copy_from_slice(&px);
     certificate[32..52].copy_from_slice(&py);
-    crate::HostCert {
+    HostCert {
         private_key,
         certificate,
         private_key_v2: None,
@@ -98,7 +98,7 @@ pub(crate) fn dummy_cert() -> crate::HostCert {
 /// key — the exact shape of the corrupt `ffff80000210` keydb entry (its
 /// stored `pk` is a duplicate of another entry's, so `priv·G` yields the
 /// wrong public key). Used to prove the step-7 self-verify guard fires.
-pub(crate) fn mispaired_host_cert() -> crate::HostCert {
+pub(crate) fn mispaired_host_cert() -> HostCert {
     // Two independent keypairs: certificate carries keypair A's public key,
     // private_key is keypair B's secret. priv_B·G != pub_A.
     let (_priv_a, ax, ay) = generate_host_key_pair();
@@ -107,7 +107,7 @@ pub(crate) fn mispaired_host_cert() -> crate::HostCert {
     certificate[0] = 0x02;
     certificate[12..32].copy_from_slice(&ax);
     certificate[32..52].copy_from_slice(&ay);
-    crate::HostCert {
+    HostCert {
         private_key: priv_b,
         certificate,
         private_key_v2: None,
@@ -204,7 +204,7 @@ fn transport_fault_aborts_the_cert_loop_immediately() {
     let certs = vec![dummy_cert(), dummy_cert(), dummy_cert()];
     let started = std::time::Instant::now();
     let err = run_cert_handshake(&mut t, &certs).expect_err("dead bus");
-    assert_eq!(err, crate::UnlockError::Transport);
+    assert_eq!(err, CertRouteFailure::Transport);
     // 4 AGID invalidations + the AGID allocation that faulted. A second cert
     // attempt would show up as more calls AND a 1 s backoff.
     assert_eq!(t.calls(), 5, "must not try the remaining certs");
@@ -224,7 +224,7 @@ fn drive_rejection_is_still_handshake_rejected_not_transport() {
     let mut t = MockTransport::always(Reply::illegal_request());
     let certs = vec![dummy_cert()];
     let err = run_cert_handshake(&mut t, &certs).expect_err("rejected");
-    assert_eq!(err, crate::UnlockError::HandshakeRejected);
+    assert_eq!(err, CertRouteFailure::HostCertRejected);
 }
 
 // A cert-level rejection of the FIRST cert must roll on to the second,
@@ -236,7 +236,7 @@ fn a_rejected_first_cert_backs_off_and_tries_the_second() {
     let certs = vec![dummy_cert(), dummy_cert()];
     let started = std::time::Instant::now();
     let err = run_cert_handshake(&mut t, &certs).expect_err("both certs rejected");
-    assert_eq!(err, crate::UnlockError::HandshakeRejected);
+    assert_eq!(err, CertRouteFailure::HostCertRejected);
     assert!(
         started.elapsed() >= std::time::Duration::from_millis(900),
         "must have slept the per-cert backoff before the second attempt"
@@ -275,8 +275,8 @@ fn v1_synth_cert(
 // cannot sign for). P-256 stays disabled (unused v2 anchor placeholder).
 fn run_handshake_v1(
     emu: &mut DriveEmu,
-    certs: &[crate::HostCert],
-) -> std::result::Result<CertHandshake, crate::UnlockError> {
+    certs: &[HostCert],
+) -> std::result::Result<CertHandshake, CertRouteFailure> {
     let (lax, lay) = (emu.la_x, emu.la_y);
     run_cert_handshake_with_anchors(emu, certs, (&lax, &lay), (&[0u8; 32], &[0u8; 32]), false)
 }
@@ -289,7 +289,7 @@ fn transport_fault_reading_the_volume_id_is_transport_not_vid_unavailable() {
     let mut t = DriveEmu::new();
     t.fault_on_vid_read = true;
     let err = run_handshake_v1(&mut t, &[dummy_cert()]).expect_err("dead bus on VID read");
-    assert_eq!(err, crate::UnlockError::Transport);
+    assert_eq!(err, CertRouteFailure::Transport);
 }
 
 // Counterpart: a bad-MAC VID read really is VidUnavailable — the defect-9
@@ -300,12 +300,12 @@ fn bad_volume_id_mac_is_still_vid_unavailable() {
     let mut t = DriveEmu::new();
     t.bad_vid_mac = true;
     let err = run_handshake_v1(&mut t, &[dummy_cert()]).expect_err("bad MAC");
-    assert_eq!(err, crate::UnlockError::VidUnavailable);
+    assert_eq!(err, CertRouteFailure::VidUnavailable);
 
     // Defect 18: the AGID we authenticated with must be released on the way
     // out, not abandoned. REPORT KEY (0xA4) with format 0x3F in CDB byte 10.
     let last = t.cdbs.last().expect("commands were issued");
-    assert_eq!(last[0], crate::scsi::SCSI_REPORT_KEY);
+    assert_eq!(last[0], crate::login::scsi::SCSI_REPORT_KEY);
     assert_eq!(last[10] & 0x3F, 0x3F, "AGID released on the failure path");
 }
 
@@ -367,12 +367,12 @@ fn read_data_keys_unwraps_rdk_by_ecb_decrypt_under_the_bus_key() {
     let (rdk, wdk) = read_data_keys(&mut t, &mut auth).expect("decrypts");
     assert_eq!(
         rdk,
-        crate::aacs::aes_ecb_decrypt(&bus_key, &enc_rdk),
+        crate::crypto::aes_ecb_decrypt(&bus_key, &enc_rdk),
         "read_data_key must be AES-ECB-decrypt(bus_key, enc_rdk)"
     );
     assert_eq!(
         wdk,
-        crate::aacs::aes_ecb_decrypt(&bus_key, &enc_wdk),
+        crate::crypto::aes_ecb_decrypt(&bus_key, &enc_wdk),
         "write_data_key must be AES-ECB-decrypt(bus_key, enc_wdk)"
     );
     assert_eq!(auth.read_data_key, Some(rdk), "the rdk must be recorded");
@@ -566,19 +566,19 @@ impl ScsiTransport for DriveEmu {
         _dir: DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
+    ) -> crate::login::scsi::Result<crate::login::scsi::ScsiResult> {
         self.cdbs.push(cdb.to_vec());
         let ok = |payload: Vec<u8>, data: &mut [u8]| {
             let n = payload.len().min(data.len());
             data[..n].copy_from_slice(&payload[..n]);
-            Ok(crate::scsi::ScsiResult {
+            Ok(crate::login::scsi::ScsiResult {
                 status: 0,
                 bytes_transferred: n,
                 sense: [0u8; 32],
             })
         };
         match cdb[0] {
-            crate::scsi::SCSI_REPORT_KEY => match cdb[10] & 0x3F {
+            crate::login::scsi::SCSI_REPORT_KEY => match cdb[10] & 0x3F {
                 0x3F => ok(vec![0u8; 2], data), // invalidate
                 0x00 => ok(vec![0u8; 8], data), // AGID alloc → agid 0
                 0x01 if self.zero_drive_cert_reads > 0 => {
@@ -613,7 +613,7 @@ impl ScsiTransport for DriveEmu {
                 }
                 _ => ok(vec![0u8; 2], data),
             },
-            crate::scsi::SCSI_SEND_KEY => {
+            crate::login::scsi::SCSI_SEND_KEY => {
                 if cdb[10] & 0x3F == 0x01 {
                     // Step 4: host cert + nonce. Capture the host nonce (the
                     // drive signs it at step 6) and record the cert bytes so a
@@ -628,8 +628,8 @@ impl ScsiTransport for DriveEmu {
                         sense[2] = 0x05; // ILLEGAL REQUEST
                         sense[12] = 0x6F; // copy-protection key-exchange failure
                         sense[13] = 0x00;
-                        return Ok(crate::scsi::ScsiResult {
-                            status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
+                        return Ok(crate::login::scsi::ScsiResult {
+                            status: crate::login::scsi::SCSI_STATUS_CHECK_CONDITION,
                             bytes_transferred: 0,
                             sense,
                         });
@@ -662,11 +662,11 @@ impl ScsiTransport for DriveEmu {
                 }
                 ok(vec![], data)
             }
-            crate::scsi::SCSI_READ_DISC_STRUCTURE => match cdb[7] {
+            crate::login::scsi::SCSI_READ_DISC_STRUCTURE => match cdb[7] {
                 0x80 | 0x81 if cdb[7] == 0x80 || self.serial.is_some() => {
                     if self.fault_on_vid_read {
-                        return Err(crate::scsi::ScsiError {
-                            status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                        return Err(crate::login::scsi::ScsiError {
+                            status: crate::login::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
                             sense: None,
                         });
                     }
@@ -690,8 +690,8 @@ impl ScsiTransport for DriveEmu {
                 _ if self.bus_key.take().is_none() || cdb[7] == 0x81 => {
                     let mut sense = [0u8; 32];
                     (sense[2], sense[12], sense[13]) = (0x05, 0x6F, 0x01);
-                    Ok(crate::scsi::ScsiResult {
-                        status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
+                    Ok(crate::login::scsi::ScsiResult {
+                        status: crate::login::scsi::SCSI_STATUS_CHECK_CONDITION,
                         bytes_transferred: 0,
                         sense,
                     })
@@ -709,8 +709,8 @@ impl ScsiTransport for DriveEmu {
                         r[20..36].copy_from_slice(&[0x7Cu8; 16]); // enc write data key
                         ok(r, data)
                     } else {
-                        Err(crate::scsi::ScsiError {
-                            status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                        Err(crate::login::scsi::ScsiError {
+                            status: crate::login::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
                             sense: None,
                         })
                     }
@@ -729,7 +729,7 @@ fn transport_fault_reading_data_keys_is_transport_not_success() {
     let mut t = DriveEmu::new();
     let err = run_handshake_v1(&mut t, &[dummy_cert()])
         .expect_err("dead bus on the read-data-keys command");
-    assert_eq!(err, crate::UnlockError::Transport);
+    assert_eq!(err, CertRouteFailure::Transport);
 }
 
 /// Constant-time compare must still be a CORRECT compare.
@@ -746,7 +746,7 @@ fn ct_eq_16_matches_ordinary_equality() {
 
 #[test]
 fn handshake_err_preserves_transport_failure() {
-    use crate::scsi::{SCSI_STATUS_CHECK_CONDITION, SCSI_STATUS_TRANSPORT_FAILURE};
+    use crate::login::scsi::{SCSI_STATUS_CHECK_CONDITION, SCSI_STATUS_TRANSPORT_FAILURE};
 
     // A transport wedge mid-handshake must NOT be reported as a cert/key
     // rejection — the operator needs to see the real (replug) cause, not
@@ -767,7 +767,7 @@ fn handshake_err_preserves_transport_failure() {
     let rejected = Error::Scsi {
         opcode: 0xA3,
         status: SCSI_STATUS_CHECK_CONDITION,
-        sense: Some(crate::scsi::ScsiSense {
+        sense: Some(crate::login::scsi::ScsiSense {
             sense_key: 0x05, // ILLEGAL REQUEST
             asc: 0x24,
             ascq: 0x00,
@@ -1117,7 +1117,7 @@ fn no_usable_host_cert_when_no_cert_reaches_the_drive() {
     // Empty list: never touches the drive.
     let mut t = MockTransport::always(Reply::TransportFault);
     let err = run_cert_handshake(&mut t, &[]).expect_err("no certs at all");
-    assert_eq!(err, crate::UnlockError::NoUsableHostCert);
+    assert_eq!(err, CertRouteFailure::NoUsableHostCert);
     assert_eq!(t.calls(), 0, "an empty cert list issues no SCSI command");
 
     // A list of only dead pairings is likewise NoUsableHostCert (all skipped
@@ -1125,7 +1125,7 @@ fn no_usable_host_cert_when_no_cert_reaches_the_drive() {
     let mut t2 = MockTransport::always(Reply::illegal_request());
     let err2 = run_cert_handshake(&mut t2, &[mispaired_host_cert(), mispaired_host_cert()])
         .expect_err("only dead pairings");
-    assert_eq!(err2, crate::UnlockError::NoUsableHostCert);
+    assert_eq!(err2, CertRouteFailure::NoUsableHostCert);
     assert_eq!(t2.calls(), 0, "dead pairings issue no SCSI command");
 }
 
@@ -1221,8 +1221,8 @@ fn cdb_report_key_layout() {
     // 0xA4 opcode; AACS key class at byte 7; BE16 length at 8/9;
     // (agid<<6)|format at byte 10. Pin the exact bit packing.
     let cdb = cdb_report_key(0b10, 0x02, 0x0054);
-    assert_eq!(cdb[0], crate::scsi::SCSI_REPORT_KEY);
-    assert_eq!(cdb[7], crate::scsi::AACS_KEY_CLASS);
+    assert_eq!(cdb[0], crate::login::scsi::SCSI_REPORT_KEY);
+    assert_eq!(cdb[7], crate::login::scsi::AACS_KEY_CLASS);
     assert_eq!(cdb[8], 0x00);
     assert_eq!(cdb[9], 0x54);
     // agid=2 → bits 7:6 = 10b = 0x80; format 0x02 in low 6 bits.
@@ -1240,8 +1240,8 @@ fn cdb_report_key_format_masked_to_6_bits() {
 #[test]
 fn cdb_send_key_layout() {
     let cdb = cdb_send_key(0b11, 0x01, 116);
-    assert_eq!(cdb[0], crate::scsi::SCSI_SEND_KEY);
-    assert_eq!(cdb[7], crate::scsi::AACS_KEY_CLASS);
+    assert_eq!(cdb[0], crate::login::scsi::SCSI_SEND_KEY);
+    assert_eq!(cdb[7], crate::login::scsi::AACS_KEY_CLASS);
     assert_eq!(cdb[8], (116u16 >> 8) as u8);
     assert_eq!(cdb[9], (116u16 & 0xFF) as u8);
     assert_eq!(cdb[10], (0b11 << 6) | 0x01);
@@ -1252,7 +1252,7 @@ fn cdb_report_disc_structure_layout() {
     // 0xAD opcode; byte 1 = 0x01 (Blu-ray); format at byte 7; BE16 length;
     // agid<<6 at byte 10 (no format bits here).
     let cdb = cdb_report_disc_structure(0b01, 0x80, 36);
-    assert_eq!(cdb[0], crate::scsi::SCSI_READ_DISC_STRUCTURE);
+    assert_eq!(cdb[0], crate::login::scsi::SCSI_READ_DISC_STRUCTURE);
     assert_eq!(cdb[1], 0x01);
     assert_eq!(cdb[7], 0x80);
     assert_eq!(cdb[8], 0x00);
@@ -1593,18 +1593,18 @@ impl ScsiTransport for DriveEmuP256 {
         _dir: DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
+    ) -> crate::login::scsi::Result<crate::login::scsi::ScsiResult> {
         let ok = |payload: Vec<u8>, data: &mut [u8]| {
             let n = payload.len().min(data.len());
             data[..n].copy_from_slice(&payload[..n]);
-            Ok(crate::scsi::ScsiResult {
+            Ok(crate::login::scsi::ScsiResult {
                 status: 0,
                 bytes_transferred: n,
                 sense: [0u8; 32],
             })
         };
         match cdb[0] {
-            crate::scsi::SCSI_REPORT_KEY => match cdb[10] & 0x3F {
+            crate::login::scsi::SCSI_REPORT_KEY => match cdb[10] & 0x3F {
                 0x3F => ok(vec![0u8; 2], data),
                 0x00 => ok(vec![0u8; 8], data),
                 0x01 => {
@@ -1640,7 +1640,7 @@ impl ScsiTransport for DriveEmuP256 {
                 }
                 _ => ok(vec![0u8; 2], data),
             },
-            crate::scsi::SCSI_SEND_KEY => {
+            crate::login::scsi::SCSI_SEND_KEY => {
                 match cdb[10] & 0x3F {
                     0x01 => {
                         // host cert + nonce arrives; capture the host nonce.
@@ -2079,7 +2079,7 @@ fn run_cert_handshake_succeeds_end_to_end() {
     // used to leak, slowly draining the drive's 4-AGID pool across discs).
     // The last CDB is a REPORT KEY (0xA4) with format 0x3F in byte 10.
     let last = t.cdbs.last().expect("commands were issued");
-    assert_eq!(last[0], crate::scsi::SCSI_REPORT_KEY);
+    assert_eq!(last[0], crate::login::scsi::SCSI_REPORT_KEY);
     assert_eq!(
         last[10] & 0x3F,
         0x3F,
@@ -2169,11 +2169,11 @@ impl ScsiTransport for HybridDrive {
         _dir: DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> crate::scsi::Result<crate::scsi::ScsiResult> {
+    ) -> crate::login::scsi::Result<crate::login::scsi::ScsiResult> {
         let ok = |payload: Vec<u8>, data: &mut [u8]| {
             let n = payload.len().min(data.len());
             data[..n].copy_from_slice(&payload[..n]);
-            Ok(crate::scsi::ScsiResult {
+            Ok(crate::login::scsi::ScsiResult {
                 status: 0,
                 bytes_transferred: n,
                 sense: [0u8; 32],
@@ -2181,7 +2181,7 @@ impl ScsiTransport for HybridDrive {
         };
         let len = ((cdb[8] as usize) << 8) | cdb[9] as usize;
         match cdb[0] {
-            crate::scsi::SCSI_REPORT_KEY => match cdb[10] & 0x3F {
+            crate::login::scsi::SCSI_REPORT_KEY => match cdb[10] & 0x3F {
                 0x3F => ok(vec![0u8; 2], data),
                 0x00 => ok(vec![0u8; 8], data),
                 0x01 if len >= 156 => {
@@ -2228,7 +2228,7 @@ impl ScsiTransport for HybridDrive {
                 }
                 _ => ok(vec![0u8; 2], data),
             },
-            crate::scsi::SCSI_SEND_KEY => {
+            crate::login::scsi::SCSI_SEND_KEY => {
                 match cdb[10] & 0x3F {
                     0x01 if len >= 156 => {
                         self.reached_p256 = true;
@@ -2256,7 +2256,7 @@ impl ScsiTransport for HybridDrive {
                 }
                 ok(vec![], data)
             }
-            crate::scsi::SCSI_READ_DISC_STRUCTURE => match cdb[7] {
+            crate::login::scsi::SCSI_READ_DISC_STRUCTURE => match cdb[7] {
                 0x80 => {
                     // v2 VID authenticates (good MAC under bus2); the v1 VID
                     // does NOT (corrupted MAC under bus1) → the fallback.
@@ -2300,7 +2300,7 @@ fn vid_mac_failure_on_the_1_0_path_falls_through_to_p256() {
     let v1 = dummy_cert();
     let (hv2_priv, hv2_x, hv2_y) = generate_host_key_pair_p256();
     let (throwaway_la, _, _) = generate_host_key_pair_p256();
-    let host_cert = crate::HostCert {
+    let host_cert = HostCert {
         private_key: v1.private_key,
         certificate: v1.certificate.clone(),
         private_key_v2: Some(hv2_priv),
@@ -2435,7 +2435,7 @@ fn host_sign_guard_rejects_a_mispaired_host_cert() {
     assert!(
         emu.cdbs
             .iter()
-            .all(|c| !(c[0] == crate::scsi::SCSI_SEND_KEY && c[10] & 0x3F == 0x02)),
+            .all(|c| !(c[0] == crate::login::scsi::SCSI_SEND_KEY && c[10] & 0x3F == 0x02)),
         "the doomed signature must not have been shipped"
     );
 }
@@ -2506,14 +2506,16 @@ fn only_a_mispaired_cert_fails_without_any_drive_round_trip() {
     let mut t = MockTransport::always(Reply::illegal_request());
     let err = run_cert_handshake(&mut t, &[mispaired_host_cert()])
         .expect_err("a lone mispaired cert cannot authenticate");
-    assert!(matches!(err, crate::UnlockError::NoUsableHostCert));
+    assert!(matches!(err, CertRouteFailure::NoUsableHostCert));
     assert_eq!(
         t.calls(),
         0,
         "no SCSI command may be issued for a locally-dead pairing"
     );
     assert!(
-        t.cdbs.iter().all(|c| c[0] != crate::scsi::SCSI_SEND_KEY),
+        t.cdbs
+            .iter()
+            .all(|c| c[0] != crate::login::scsi::SCSI_SEND_KEY),
         "no SEND KEY cert-send round-trip for a locally-dead cert"
     );
 }
@@ -2831,7 +2833,7 @@ fn keydb_entry_ffff80000210_is_mispaired_with_a_duplicate_private_key() {
 
 /// `v1` plus usable v2 creds: a 0x11 host cert embedding the host's own
 /// P-256 key, so the P-256 step-7 self-verify passes.
-fn with_v2_creds(v1: crate::HostCert) -> crate::HostCert {
+fn with_v2_creds(v1: HostCert) -> HostCert {
     let (hv2_priv, hv2_x, hv2_y) = generate_host_key_pair_p256();
     let (throwaway_la, _, _) = generate_host_key_pair_p256();
     let mut hc = v1;
@@ -2849,7 +2851,7 @@ fn illegal_request_rejections_roll_to_the_next_cert_within_the_cap() {
     let certs = vec![dummy_cert(), dummy_cert(), dummy_cert(), dummy_cert()];
     let started = std::time::Instant::now();
     let err = run_cert_handshake(&mut t, &certs).expect_err("every cert rejected");
-    assert_eq!(err, crate::UnlockError::HandshakeRejected);
+    assert_eq!(err, CertRouteFailure::HostCertRejected);
     // 5 CDBs per attempt (4 invalidates + the refused AGID alloc), 3 attempts.
     assert_eq!(
         t.calls(),
@@ -2877,7 +2879,7 @@ fn drive_cert_verify_failure_ends_the_loop_after_one_attempt() {
         false,
     )
     .expect_err("the drive cert never verifies");
-    assert_eq!(err, crate::UnlockError::HandshakeRejected);
+    assert_eq!(err, CertRouteFailure::HostCertRejected);
     assert_eq!(
         emu.certs_sent.len(),
         1,
@@ -3024,7 +3026,7 @@ fn short_v2_cert_is_skipped_up_front_under_p256() {
     let err =
         run_cert_handshake_with_anchors(&mut t, &[short_v2()], (&l1x, &l1y), (&l2x, &l2y), true)
             .expect_err("a short v2 cert cannot authenticate");
-    assert_eq!(err, crate::UnlockError::NoUsableHostCert);
+    assert_eq!(err, CertRouteFailure::NoUsableHostCert);
     assert_eq!(t.calls(), 0);
 }
 
@@ -3048,7 +3050,7 @@ fn non_bec_drive_is_not_asked_for_the_read_data_key() {
     assert!(
         emu.cdbs
             .iter()
-            .all(|c| !(c[0] == crate::scsi::SCSI_READ_DISC_STRUCTURE && c[7] == 0x84)),
+            .all(|c| !(c[0] == crate::login::scsi::SCSI_READ_DISC_STRUCTURE && c[7] == 0x84)),
         "format 0x84 must not be issued to a non-BEC drive"
     );
 }
@@ -3099,7 +3101,7 @@ fn truncated_v1_cert_is_skipped_up_front() {
     let mut t = MockTransport::always(Reply::illegal_request());
     let err = run_cert_handshake(&mut t, std::slice::from_ref(&short))
         .expect_err("a truncated cert cannot authenticate");
-    assert_eq!(err, crate::UnlockError::NoUsableHostCert);
+    assert_eq!(err, CertRouteFailure::NoUsableHostCert);
     assert_eq!(t.calls(), 0);
 }
 
@@ -3126,7 +3128,7 @@ fn p256_host_sign_guard_rejects_a_mispaired_host_cert() {
 
 // ── Stop (stop-design-v5 §2.3, ST-U1): AGID guard + halt-aware backoff ──
 
-use crate::scsi::mock::{Ev, StopFake, agid_ledger, is_agid_release};
+use crate::login::scsi::mock::{Ev, StopFake, agid_ledger, is_agid_release};
 
 /// (case, setup, cancel after this CDB, expected outcome).
 type AkeCase<S> = (&'static str, S, Option<fn(&[u8]) -> bool>, &'static str);
@@ -3142,13 +3144,13 @@ fn outcome_name(o: &CertOutcome) -> &'static str {
 
 fn send_key_fmt(fmt: u8) -> fn(&[u8]) -> bool {
     match fmt {
-        0x01 => |c| c[0] == crate::scsi::SCSI_SEND_KEY && c[10] & 0x3F == 0x01,
-        _ => |c| c[0] == crate::scsi::SCSI_SEND_KEY && c[10] & 0x3F == 0x02,
+        0x01 => |c| c[0] == crate::login::scsi::SCSI_SEND_KEY && c[10] & 0x3F == 0x01,
+        _ => |c| c[0] == crate::login::scsi::SCSI_SEND_KEY && c[10] & 0x3F == 0x02,
     }
 }
 
 fn is_vid_read(c: &[u8]) -> bool {
-    c[0] == crate::scsi::SCSI_READ_DISC_STRUCTURE && c[7] == 0x80
+    c[0] == crate::login::scsi::SCSI_READ_DISC_STRUCTURE && c[7] == 0x80
 }
 
 /// Asserts `logins` allocations, each released exactly once through `execute_cleanup`.
@@ -3276,7 +3278,7 @@ fn agid_released_exactly_once_on_every_ake_error_v2() {
         let (lt_priv, lt_x, lt_y) = generate_host_key_pair_p256();
         let mut cert = p256_synth_cert(0x11, &lt_x, &lt_y, &la_priv);
         let (host_priv, hx, hy) = generate_host_key_pair_p256();
-        let hc = crate::HostCert {
+        let hc = HostCert {
             private_key: [0u8; 20],
             certificate: Vec::new(),
             private_key_v2: Some(host_priv),
@@ -3303,7 +3305,7 @@ fn agid_released_before_p256_fallthrough() {
     let v1 = dummy_cert();
     let (hv2_priv, hv2_x, hv2_y) = generate_host_key_pair_p256();
     let (throwaway_la, _, _) = generate_host_key_pair_p256();
-    let hc = crate::HostCert {
+    let hc = HostCert {
         private_key: v1.private_key,
         certificate: v1.certificate.clone(),
         private_key_v2: Some(hv2_priv),
@@ -3345,7 +3347,7 @@ fn aacs_invalidate_loop_refused_after_cancel() {
         (&[0; 32], &[0; 32]),
         false,
     );
-    assert_eq!(r.unwrap_err(), crate::UnlockError::Transport);
+    assert_eq!(r.unwrap_err(), CertRouteFailure::Transport);
     assert!(
         t.execs().is_empty(),
         "no CDB reached the drive: {:?}",
@@ -3380,11 +3382,7 @@ fn per_cert_backoff_uses_pause() {
         t0.elapsed() < std::time::Duration::from_secs(1),
         "returns ≤ 1 s"
     );
-    assert_eq!(
-        r.unwrap_err(),
-        crate::UnlockError::Transport,
-        "a Stop aborts"
-    );
+    assert_eq!(r.unwrap_err(), CertRouteFailure::Transport, "a Stop aborts");
     let backoff = std::time::Duration::from_millis(1000);
     assert_eq!(
         t.log.last(),

@@ -1,10 +1,9 @@
 use super::*;
-use crate::UnlockError;
-use crate::scsi::{SCSI_STATUS_CHECK_CONDITION, SCSI_STATUS_TRANSPORT_FAILURE, ScsiError};
+use crate::login::scsi::{SCSI_STATUS_CHECK_CONDITION, SCSI_STATUS_TRANSPORT_FAILURE};
 
 /// Catches restoring the `.map_err(|_| CssAuthFailed)` that made the
-/// `Transport` arm unreachable: a dead bus must classify as `Transport`
-/// (consumer aborts), a drive rejection as `NotApplicable` (fall through).
+/// transport fault unreachable: a dead bus must stay one (the caller
+/// aborts), a drive rejection is `CssAuthFailed`.
 #[test]
 fn transport_fault_survives_the_step_mapping() {
     let dead = step_err(ScsiError {
@@ -12,14 +11,12 @@ fn transport_fault_survives_the_step_mapping() {
         sense: None,
     });
     assert!(dead.is_transport_failure());
-    assert_eq!(UnlockError::from(dead), UnlockError::Transport);
 
     let refused = step_err(ScsiError {
         status: SCSI_STATUS_CHECK_CONDITION,
         sense: Some([0u8; 32]),
     });
     assert!(matches!(refused, Error::CssAuthFailed));
-    assert_eq!(UnlockError::from(refused), UnlockError::NotApplicable);
 }
 
 /// Each variant has its own stable numeric code.

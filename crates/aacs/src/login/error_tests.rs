@@ -1,8 +1,6 @@
 use super::*;
 
-/// Every variant has its own stable numeric code. Constructing all 17
-/// arms also exercises the `#[allow(dead_code)]` variants that the
-/// wired handshake path never builds.
+/// Every variant has its own stable numeric code.
 #[test]
 fn code_is_stable_per_variant() {
     assert_eq!(Error::AacsAgidAlloc.code(), 7001);
@@ -16,11 +14,10 @@ fn code_is_stable_per_variant() {
     assert_eq!(Error::AacsKeyVerify.code(), 7009);
     assert_eq!(Error::AacsHostSignVerify.code(), 7016);
     assert_eq!(Error::AacsDriveIncompatible.code(), 7017);
-    assert_eq!(Error::AacsNoKeys.code(), 7010);
+
     assert_eq!(Error::AacsVidMac.code(), 7011);
     assert_eq!(Error::AacsVidRead.code(), 7012);
-    assert_eq!(Error::HandshakeRejected.code(), 7013);
-    assert_eq!(Error::VidUnavailable.code(), 7014);
+
     assert_eq!(
         Error::ShortTransfer {
             opcode: 0xA4,
@@ -68,7 +65,7 @@ fn scsi_sense_returns_the_parsed_sense_only_for_scsi_variant() {
     };
     assert!(without_sense.scsi_sense().is_none());
 
-    assert!(Error::AacsNoKeys.scsi_sense().is_none());
+    assert!(Error::AacsVidRead.scsi_sense().is_none());
 }
 
 /// `is_scsi_transport_failure` is true only for a `Scsi` error with the
@@ -94,14 +91,14 @@ fn is_scsi_transport_failure_true_and_false_paths() {
     };
     assert!(!check_condition.is_scsi_transport_failure());
 
-    assert!(!Error::AacsNoKeys.is_scsi_transport_failure());
+    assert!(!Error::AacsVidRead.is_scsi_transport_failure());
 }
 
 /// `From<ScsiError>` maps a raw transport-layer error into `Error::Scsi`,
 /// parsing the sense buffer when present and leaving it `None` otherwise.
 #[test]
 fn from_scsi_error_maps_status_and_parses_sense() {
-    let e = Error::from(crate::scsi::ScsiError {
+    let e = Error::from(crate::login::scsi::ScsiError {
         status: SCSI_STATUS_TRANSPORT_FAILURE,
         sense: None,
     });
@@ -122,7 +119,7 @@ fn from_scsi_error_maps_status_and_parses_sense() {
     buf[2] = 0x05;
     buf[12] = 0x24;
     buf[13] = 0x01;
-    let e = Error::from(crate::scsi::ScsiError {
+    let e = Error::from(crate::login::scsi::ScsiError {
         status: 0x02,
         sense: Some(buf),
     });

@@ -384,8 +384,14 @@ fn no_thread_sleep_on_op_paths() {
         "src/sector/",
         "src/io/",
         "src/mux/",
+        "crates/",
     ];
     const ALLOW: &[Allow] = &[
+        (
+            "crates/aacs/src/login/scsi.rs",
+            "pause",
+            "the default for a caller that cannot cancel; libfreemkv brings its own",
+        ),
         (
             "src/io/tree_sink.rs",
             "probe_case_insensitive",
@@ -554,6 +560,11 @@ fn no_is_finished_spins_outside_halt() {
 // The `#[allow]` / `#[expect]` sites present when ST-X2 landed, per (file, attribute):
 // each is a §5.8 violation awaiting a per-site fix. The list only shrinks.
 const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
+    (
+        "crates/aacs/src/login/error.rs",
+        r#"expect(dead_code,reason="detailforDebug;theloginmatchesthecase")"#,
+        1,
+    ),
     (
         "src/disc/extract.rs",
         r#"allow(clippy::too_many_arguments)"#,

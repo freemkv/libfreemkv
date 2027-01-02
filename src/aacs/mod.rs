@@ -346,6 +346,8 @@ where
 // The module structure IS the public API — consumers import from the owning module
 // (e.g. `aacs::content::is_clean`). A small set of flat re-exports below is kept
 // for the unit length, the VUK derivation and the typed key primitives downstream crates name.
+/// Every check the login makes on an AACS 1.0 host certificate: the first that fails.
+pub use ::aacs::login::aacs1_host_cert_fault;
 pub use content::ALIGNED_UNIT_LEN;
 pub use derive::derive_vuk;
 pub use types::{DeviceKey, HostCert, MediaKey, MediaSerial, ProcessingKey, UnitKey, Vid, Vuk};

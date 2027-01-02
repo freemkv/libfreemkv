@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Find the title keys of a DVD-Video disc and descramble CSS"
+description = "Log in to a DVD drive, find the title keys of a DVD-Video disc and descramble CSS"
 repository = "https://github.com/freemkv/libfreemkv"
 publish = false
 
@@ -16,6 +16,8 @@ name = "css"
 test-util = []
 
 [dependencies]
+# The challenge of the drive login.
+rand = "0.10"
 tracing = "0.1"
 udf = { workspace = true }
 
