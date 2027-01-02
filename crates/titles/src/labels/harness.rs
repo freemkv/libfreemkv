@@ -141,9 +141,18 @@ fn deluxe_bytecode_decode_never_panics() {
 
 #[test]
 fn fox_dcx_labels_never_panics() {
+    const DCX: &str = r#"<dcx><disc><playlist id="00800" name="feature" durs="7628">
+        <audio id="01" lang="eng" type="rnib"/><subtitle id="02" lang="spa" form="sdh"/>
+        </playlist></disc></dcx>"#;
+    let mut labelled = 0usize;
     // Lossy UTF-8 puts multi-byte characters inside tags and attributes.
     sweep("fox_dcx", b"<", |b| {
-        let text = String::from_utf8_lossy(b);
-        let _ = super::fox::labels_from_dcx(&text);
+        let noise = String::from_utf8_lossy(b);
+        let _ = super::fox::labels_from_dcx(&noise);
+        // The noise somewhere in a real manifest.
+        let (before, after) = DCX.split_at(b.len() % (DCX.len() + 1));
+        let text = [before, &*noise, after].concat();
+        labelled += usize::from(!super::fox::labels_from_dcx(&text).is_empty());
     });
+    assert!(labelled > 0, "no label was ever reached");
 }

@@ -8,6 +8,10 @@ fn scan(reader: &mut dyn SectorRead, fs: &UdfFs) -> Vec<DiscTitle> {
     scan_hddvd_titles(reader, fs).expect("scan")
 }
 
+fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
+    parse_xpl(xpl).unwrap_or_default()
+}
+
 fn names(titles: &[DiscTitle]) -> Vec<&str> {
     titles.iter().map(|t| t.playlist.as_str()).collect()
 }
@@ -608,6 +612,27 @@ fn the_parser_gets_no_xml_past_its_limits() {
             .repeat(2),
             false,
         ),
+        (
+            "nested, with values in single quotes",
+            tags(over, "<n a='/>'>"),
+            false,
+        ),
+        // Tags in CDATA are text: they neither open an element nor close one.
+        (
+            "open tags in CDATA",
+            format!("<r><![CDATA[{}]]></r>", "<a>".repeat(over)),
+            true,
+        ),
+        (
+            "nested around close tags in CDATA",
+            format!(
+                "{}<![CDATA[{}]]>",
+                "<a>".repeat(MAX_XPL_DEPTH),
+                "</a>".repeat(MAX_XPL_DEPTH)
+            )
+            .repeat(2),
+            false,
+        ),
         ("attributes", attributes("a"), false),
         ("namespaces of one element", attributes("xmlns:n"), false),
         ("namespaces of many", tags(300, "<a xmlns:n=\"b\"/>"), false),
@@ -678,7 +703,9 @@ fn title_of_clips(clips: &[&str]) -> XplTitle {
         .iter()
         .map(|attributes| format!("<PrimaryAudioVideoClip {attributes}/>"))
         .collect();
-    let xpl = format!(r#"<Playlist><Title titleNumber="1">{clips}</Title></Playlist>"#);
+    let xpl = format!(
+        r#"<Playlist><Title titleNumber="1" titleDuration="00:00:10:00">{clips}</Title></Playlist>"#
+    );
     parse_xpl_titles(xpl.as_bytes()).remove(0)
 }
 
@@ -917,4 +944,62 @@ fn a_playlist_without_a_playable_title_leaves_the_clips() {
     let xpl = br#"<Playlist><Title><PrimaryAudioVideoClip src="GONE.EVO"/></Title></Playlist>"#;
     let fs = make_hddvd_fs_xpl(&mut disc, &[("REAL.EVO", 100, 5000)], xpl);
     assert_eq!(names(&scan(&mut disc, &fs)), ["REAL.EVO"]);
+}
+
+// Its clips are not in order of time, and its frames are exact at a base of 50.
+#[test]
+fn a_title_without_a_readable_duration_lasts_as_long_as_its_clips() {
+    for duration in ["", r#"titleDuration="long""#] {
+        let xpl = format!(
+            r#"<Playlist><TitleSet timeBase="50fps"><Title titleNumber="3" {duration}>
+              <PrimaryAudioVideoClip titleTimeBegin="00:10:00:00" titleTimeEnd="00:30:00:00" src="B.MAP"/>
+              <PrimaryAudioVideoClip titleTimeBegin="00:00:00:00" titleTimeEnd="00:10:00:00" src="A.MAP"/>
+              </Title></TitleSet></Playlist>"#
+        );
+        let mut disc = MemDisc::new();
+        let clips = [("A.EVO", 1, 5000), ("B.EVO", 2, 6000)];
+        let fs = make_hddvd_fs_xpl(&mut disc, &clips, xpl.as_bytes());
+        let (titles, warned) = warnings(|| scan(&mut disc, &fs));
+        let found: Vec<_> = (titles.iter())
+            .map(|t| (t.playlist_id, t.duration_secs))
+            .collect();
+        assert_eq!(found, [(3, 1800.0)], "{duration}");
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert_eq!(warned[0].field("title"), Some("3"));
+    }
+}
+
+// The clips then stand in for the disc's own titles.
+#[test]
+fn a_playlist_that_gives_no_title_is_logged_once() {
+    let no_xml = "<Playlist>";
+    for xpl in ["<Playlist/>", "<Playlist><Title/></Playlist>", no_xml] {
+        let mut disc = MemDisc::new();
+        let fs = make_hddvd_fs_xpl(&mut disc, &[("REAL.EVO", 100, 5000)], xpl.as_bytes());
+        let (titles, warned) = warnings(|| scan(&mut disc, &fs));
+        assert_eq!(names(&titles), ["REAL.EVO"], "{xpl}");
+        assert_eq!(warned.len(), 1, "{xpl}: {warned:?}");
+    }
+}
+
+// A playlist that gives titles has no use for the clip table.
+#[test]
+fn the_vti_is_read_only_when_no_playlist_title_is_composed() {
+    let reads_vti = |xpl: &str| {
+        let mut clips = evo_files(&[("A.EVO", 1, 5000)]);
+        let order = vti(&["A.EVO"]);
+        clips.push(file_with("HVA00001.VTI", 90, 4500, order, true));
+        let xpl = file_with("VPLST000.XPL", 40, 4000, xpl.into(), true);
+        let folders = vec![
+            dir("HVDVD_TS", 20, clips, vec![]),
+            dir("ADV_OBJ", 30, vec![xpl], vec![]),
+        ];
+        let (disc, fs) = mount(&dir("", 10, vec![], folders));
+        let mut src = FaultyDisc::new(disc, &[], Fault::Sector, 0);
+        assert_eq!(scan(&mut src, &fs).len(), 1);
+        src.reads.contains(&(PART_START + 4500))
+    };
+    let title = |src: &str| format!("<Title><PrimaryAudioVideoClip src='{src}'/></Title>");
+    assert!(reads_vti(&title("GONE.EVO")));
+    assert!(!reads_vti(&title("A.EVO")));
 }

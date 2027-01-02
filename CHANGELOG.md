@@ -96,6 +96,7 @@
 - **HD DVD: a feature with a missing part is no longer offered as if it were whole**, and a part named twice is used once.
 - **HD DVD: one bad spot at the start of a clip no longer costs the title all its tracks.**
 - HD DVD: tracks, titles and playlists freemkv cannot use are reported in the log instead of missing silently, and so is a "not encrypted" verdict that rests on the small clips alone. Control characters are removed from title names.
+- HD DVD: a title whose playlist gives no readable length is as long as its clips, no longer 0 seconds.
 - **Crafted Blu-ray, HD DVD and DVD images can no longer crash a scan, exhaust memory during a scan or an extract, or hang the disc-title reading.**
 - Blu-ray: the disc title falls back to another language when the English one is missing or unreadable.
 - Blu-ray: SD video whose shape is unknown, and clips with no data, are reported in the log. A damaged clip file is no longer read again for every playlist that names it.
@@ -116,8 +117,20 @@
 - **Blu-ray: the main title is no longer picked by a branch that depends on the player's region, parental level or language.** Menus that share one object between titles, or call one and return, lead to the right main title.
 - DVD: a navigation "go to line 0" no longer stops the search for the main title.
 - DVD: a damaged part table can no longer give a title parts that are not its own, and the backup copy of the navigation files is used in three more cases of damage.
+- DVD: an interleaved scene whose chain of pieces breaks off early is read whole, so its end is no longer missing.
+- DVD: chapter names are left out when their number does not match the chapters, instead of naming the wrong ones.
+- DVD: a title whose cells are all marked as another angle's has its chapters at the right times.
 - DVD: MPEG-1 video is labelled as MPEG-1; reduced picture sizes are reported in the log.
 - Blu-ray: chapters stay in the right clip when an unreadable play item is dropped. A playlist with a cut stream table is treated as incomplete. A cut chapter table, and tracks stored in a clip that is not read, are reported in the log.
+- Blu-ray: a track that a playlist lists twice is one track, and a playlist file listed twice on the disc is one title.
+- Blu-ray: a damaged clip file that states an impossible size no longer makes its title the largest of the disc and hides the film.
+- **The main film is found on discs that also carry a very long but tiny looping title.** Before, the disc's own hint to the film could be ignored.
+- **Blu-ray: when a disc's menu file names a main film that is not on the disc, freemkv looks for the film in the disc's other menu data** instead of giving up.
+- The main film is found on more Blu-rays with Java menus that name many short clips, with fewer reads of the disc, and on those whose menu settings write the playlist address with escaped colons.
+- Blu-ray: on some discs with Deluxe menus, audio and subtitle tracks could get the wrong language or purpose label; they get the right one.
+- Blu-ray: track names and the main film are also read from menu files stored as UTF-16 text.
+- On some Warner discs, subtitles made for descriptive service are marked as such.
+- Dolby Atmos and DTS:X are named on audio tracks that also show a region, such as "(Castilian) Dolby Atmos".
 - 32-bit systems: crafted offsets in disc files can no longer crash the parsers.
 - **`demux://` writes AAC as playable ADTS files, and FLAC with its header.** AAC or Opus that cannot be framed is reported.
 - **`demux://` and `sub://` write VobSub `.sub` files as real program streams**, with index positions players accept, and the `.idx` names the correct two-letter language.

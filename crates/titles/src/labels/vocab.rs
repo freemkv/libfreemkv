@@ -164,6 +164,19 @@ pub fn qualifier(text: &str) -> LabelQualifier {
     }
 }
 
+/// The object audio a text names, "Dolby Atmos" or "DTS:X", else "": no codec of a stream
+/// states it.
+pub fn object_audio(text: &str) -> &'static str {
+    let says = |needle: &str| super::contains_ci(text, needle);
+    if says("atmos") {
+        "Dolby Atmos"
+    } else if says("dts:x") || says("dts-x") || says("dtsx") {
+        "DTS:X"
+    } else {
+        ""
+    }
+}
+
 // Whether the lower-case ASCII `needle` is a whole word of `haystack`. Any letter or digit
 // beside it, an accented or CJK one too, makes it part of a longer word.
 fn has_word(haystack: &str, needle: &str) -> bool {

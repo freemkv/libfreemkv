@@ -106,6 +106,10 @@ fn a_button_states_its_stream() {
             "subtitle_1.streamNumber=1\nsubtitle_1.audioLanguage=deu",
             "S1 deu",
         ),
+        (
+            "audio_1.streamNumber=1\naudio_1.subtitleLanguage=fra\naudio_1.audioLanguage=eng",
+            "A1 eng",
+        ),
         ("subtitle_3.audioStream=1\nsubtitle_3.name=English", ""),
         ("audio_2.subtitleStream=4\naudio_2.name=French", ""),
         ("audio_1.class=AudioButton\naudio_1.streamNumber=0", ""),
@@ -293,6 +297,11 @@ fn the_buttons_add_names_and_streams_to_the_stream_list() {
             "1,audio_production,1,eng",
             "audio_commentary_off.streamNumber=1",
             "A1 eng",
+        ),
+        (
+            "1,subtitle_production,1,eng",
+            "subtitle_1.streamNumber=1\nsubtitle_1.name=English Descriptive Service",
+            "S1 eng Descriptive DescriptiveService 'English Descriptive Service'",
         ),
     ] {
         let got = parsed(&[(STREAMS, streams), (BUTTONS, buttons)]);

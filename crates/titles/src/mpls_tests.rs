@@ -514,9 +514,16 @@ fn a_short_item_is_dropped_with_its_marks() {
 
 #[test]
 fn an_item_that_ends_inside_its_stream_table_is_damage() {
-    let mut item = play_item(b"00001", 0..9000, [0; 8], &[]);
-    item.truncate(40);
-    assert!(playlist(&[item]).truncated);
+    let mut cut = play_item(b"00001", 0..9000, [0; 8], &[]);
+    cut.truncate(40);
+    // 255 angles, which would put the table far past the item.
+    let mut angles = play_item(b"00001", 0..9000, VIDEO, &[video(0x1011)]);
+    (angles[10], angles[32]) = (0x10, 0xFF);
+    for item in [cut, angles] {
+        let pl = playlist(&[item]);
+        assert!(pl.truncated && pl.streams.is_empty(), "{pl:?}");
+        assert_eq!(pl.play_items.len(), 1);
+    }
 }
 
 #[test]
@@ -648,6 +655,95 @@ fn a_later_items_entry_replaces_only_an_unusable_one() {
     );
 }
 
+// A PID names one stream of a clip: the first usable entry says what it is. Another keeps its
+// number.
+#[test]
+fn a_pid_listed_twice_in_one_table_is_one_stream() {
+    for (entries, want) in [
+        (
+            [
+                audio(0x1100, 0x83, "eng"),
+                audio(0x1100, 0x81, "deu"),
+                audio(0x1101, 0x81, "fra"),
+            ],
+            &[
+                (0x1100, 0x83, false),
+                (0x1100, 0x81, true),
+                (0x1101, 0x81, false),
+            ][..],
+        ),
+        // Padding gives way to the entry behind it.
+        (
+            [
+                audio(0x1100, 0, "und"),
+                audio(0x1100, 0x83, "eng"),
+                audio(0x1101, 0x81, "fra"),
+            ],
+            &[(0x1100, 0x83, false), (0x1101, 0x81, false)],
+        ),
+    ] {
+        let pl = one_item([0, 3, 0, 0, 0, 0, 0, 0], &entries);
+        let streams = pl.streams.iter();
+        let got: Vec<_> = streams.map(|s| (s.pid, s.coding_type, s.repeat)).collect();
+        assert_eq!(got, want);
+        assert_eq!(pl.stream_items, vec![0; want.len()]);
+    }
+}
+
+// Each kind has numbers of its own, and an entry without a PID takes none.
+#[test]
+fn a_repeated_entry_takes_a_number_of_its_kind() {
+    let entries = [
+        audio(0x1100, 0x81, "eng"),
+        audio(0x1100, 0x81, "eng"),
+        audio(0, 0x81, "eng"),
+        audio(0x1101, 0x81, "fra"),
+        pg(0x1200, "eng"),
+        pg(0x1201, "fra"),
+        pg(0x1200, "eng"),
+        pg(0x1201, "fra"),
+        pg(0x1202, "deu"),
+    ];
+    let mut kept = Playlists::default();
+    kept.keep_title("00800.mpls", &one_item([0, 4, 5, 0, 0, 0, 0, 0], &entries));
+    for (name, kind, repeats, numbers) in [
+        ("00800.mpls", CodecKind::Audio, &[2][..], [1, 3, 4]),
+        ("00800.mpls", CodecKind::Subtitle, &[3, 4], [1, 2, 5]),
+        ("00801.mpls", CodecKind::Audio, &[], [1, 2, 3]),
+    ] {
+        assert!(kept.repeats(name, kind).eq(repeats.iter().copied()));
+        assert!(
+            kept.numbers(name, kind).take(3).eq(numbers),
+            "{name} {kind:?}"
+        );
+    }
+}
+
+// Every text subtitle has PID 0x1800, each in a clip of its own: two languages are two streams.
+#[test]
+fn text_subtitles_share_a_pid_and_stay_apart() {
+    let text = |clip: u8, lang: &str| {
+        let attributes = [&[5, 0x92, 1][..], lang.as_bytes()].concat();
+        [&[5, 2, clip, 0, 0x18, 0][..], &attributes].concat()
+    };
+    let entries = [text(1, "eng"), text(2, "fra"), pg(0x1200, "eng")];
+    let pl = one_item([0, 0, 3, 0, 0, 0, 0, 0], &entries);
+    let got: Vec<_> = pl
+        .streams
+        .iter()
+        .map(|s| (s.pid, &s.language[..]))
+        .collect();
+    assert_eq!(got, [(0x1800, "eng"), (0x1800, "fra"), (0x1200, "eng")]);
+    assert_eq!(pl.stream_items, [0, 0, 0]);
+}
+
+// Only the videos of other items are left out.
+#[test]
+fn the_primary_item_keeps_a_second_video_of_its_own() {
+    let pl = one_item([2, 0, 0, 0, 0, 0, 0, 0], &[video(0x1011), video(0x1012)]);
+    assert_eq!(pids(&pl), [0x1011, 0x1012]);
+}
+
 #[test]
 fn an_audio_only_primary_item_takes_one_video() {
     let pl = playlist(&[
@@ -771,4 +867,11 @@ fn the_kept_playlists_stop_at_their_entry_cap() {
         playlists.keep("00800.mpls", two_clip_playlist(1..2, 0));
         assert_eq!(playlists.streams("00800.mpls").is_some(), kept, "{entries}");
     }
+    // The room of entries that were dropped is not kept with the others.
+    let mut wide = two_clip_playlist(1..2, 0);
+    wide.streams.reserve(1000);
+    let mut playlists = Playlists::default();
+    playlists.keep("00800.mpls", wide);
+    let kept = playlists.streams("00800.mpls").expect("room for it");
+    assert!(kept.streams.capacity() < 1000);
 }

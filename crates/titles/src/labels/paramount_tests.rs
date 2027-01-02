@@ -1,4 +1,4 @@
-use super::super::bdj_feature::tests::{loose_disc, shown};
+use super::super::bdj_feature::tests::{build_disc_with, shown, utf16};
 use super::super::{FeaturePlaylistHint, stated_duration_secs};
 use super::*;
 
@@ -306,12 +306,15 @@ fn a_duration_is_a_number_of_seconds() {
 
 #[test]
 fn parse_surfaces_the_feature_playlist() {
-    let xml = br#"<playlist name="Feature" id="00800" aud="eng" duration="7000" />"#;
-    let (mut disc, udf) = loose_disc(&[("playlists.xml", xml)]);
-    let got = parse(&mut disc, &udf).expect("labels");
-    assert_eq!(shown(&got.labels), "A1 eng");
-    assert_eq!(got.confidence, crate::labels::Confidence::High);
-    let hint = got.feature_playlist.expect("hint");
-    assert_eq!(hint.playlist_id, Some(800));
-    assert_eq!(hint.filename.as_deref(), Some("00800.mpls"));
+    let xml = r#"<playlist name="Feature" id="00800" aud="eng" duration="7000" />"#;
+    for (encoding, xml) in [("UTF-8", xml.as_bytes().to_vec()), ("UTF-16", utf16(xml))] {
+        let (playlists, loose) = (vec![("00800.mpls", vec![0])], vec![("playlists.xml", xml)]);
+        let (mut disc, udf) = build_disc_with(playlists, vec![], vec![], loose);
+        let got = parse(&mut disc, &udf).expect(encoding);
+        assert_eq!(shown(&got.labels), "A1 eng");
+        assert_eq!(got.confidence, crate::labels::Confidence::High);
+        let hint = got.feature_playlist.expect("hint");
+        assert_eq!(hint.playlist_id, Some(800));
+        assert_eq!(hint.filename.as_deref(), Some("00800.mpls"));
+    }
 }
