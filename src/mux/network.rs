@@ -213,7 +213,7 @@ enum Mode {
     Write {
         writer: BufWriter<TcpStream>,
         header_written: bool,
-        timings: Vec<crate::pes::TrackTiming>,
+        timings: Vec<crate::packetizer::TrackTiming>,
         padded: bool,
         // Set once `finish` sent the clean end; until then the socket's close is a reset.
         ended: bool,
@@ -370,7 +370,7 @@ fn ensure_header_written(
     writer: &mut BufWriter<TcpStream>,
     header_written: &mut bool,
     disc_title: &DiscTitle,
-    timings: &[crate::pes::TrackTiming],
+    timings: &[crate::packetizer::TrackTiming],
     padded: &mut bool,
 ) -> io::Result<()> {
     if !*header_written {
@@ -382,13 +382,11 @@ fn ensure_header_written(
     Ok(())
 }
 
-impl crate::pes::FrameSource for NetworkStream {
-    fn read(&mut self) -> io::Result<Option<crate::pes::Frame>> {
+impl crate::packetizer::FrameSource for NetworkStream {
+    fn read(&mut self) -> io::Result<Option<crate::packetizer::Frame>> {
         match &mut self.mode {
-            Mode::Read { reader, meta } => {
-                crate::pes::Frame::deserialize_ext(reader, meta.frame_padding)
-                    .map_err(|e| reader.get_ref().get_ref().halted_or(e))
-            }
+            Mode::Read { reader, meta } => crate::pes::deserialize_ext(reader, meta.frame_padding)
+                .map_err(|e| reader.get_ref().get_ref().halted_or(e)),
             _ => Err(crate::error::Error::StreamWriteOnly.into()),
         }
     }
@@ -397,7 +395,7 @@ impl crate::pes::FrameSource for NetworkStream {
         &self.disc_title
     }
 
-    fn track_timing(&self, track: usize) -> crate::pes::TrackTiming {
+    fn track_timing(&self, track: usize) -> crate::packetizer::TrackTiming {
         match &self.mode {
             Mode::Read { meta, .. } => meta.timing(track),
             Mode::Write { .. } => Default::default(),
@@ -410,8 +408,8 @@ impl crate::pes::FrameSource for NetworkStream {
     }
 }
 
-impl crate::pes::FrameSink for NetworkStream {
-    fn write(&mut self, frame: &crate::pes::Frame) -> io::Result<()> {
+impl crate::packetizer::FrameSink for NetworkStream {
+    fn write(&mut self, frame: &crate::packetizer::Frame) -> io::Result<()> {
         match &mut self.mode {
             Mode::Write {
                 writer,
@@ -421,7 +419,7 @@ impl crate::pes::FrameSink for NetworkStream {
                 ..
             } => {
                 ensure_header_written(writer, header_written, &self.disc_title, timings, padded)?;
-                frame.serialize_ext(writer, *padded)
+                crate::pes::serialize_ext(frame, writer, *padded)
             }
             _ => Err(crate::error::Error::StreamReadOnly.into()),
         }
@@ -464,7 +462,7 @@ impl crate::pes::FrameSink for NetworkStream {
     fn set_track_timing(
         &mut self,
         track: usize,
-        timing: crate::pes::TrackTiming,
+        timing: crate::packetizer::TrackTiming,
     ) -> io::Result<()> {
         match &mut self.mode {
             Mode::Write {
@@ -481,9 +479,9 @@ impl crate::pes::FrameSink for NetworkStream {
 
 // Record `timing` for stream `track` of a `tracks`-stream title.
 pub(crate) fn set_timing(
-    timings: &mut Vec<crate::pes::TrackTiming>,
+    timings: &mut Vec<crate::packetizer::TrackTiming>,
     track: usize,
-    timing: crate::pes::TrackTiming,
+    timing: crate::packetizer::TrackTiming,
     tracks: usize,
 ) -> io::Result<()> {
     if track >= tracks {

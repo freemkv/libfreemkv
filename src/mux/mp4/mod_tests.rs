@@ -1579,7 +1579,7 @@ fn a_seam_plan_that_drops_most_of_the_mux_fails() {
 
 #[test]
 fn a_moov_larger_than_the_hole_goes_to_the_end() {
-    use crate::pes::FrameSource as _;
+    use crate::packetizer::FrameSource as _;
     let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     s.reserve = 16; // the `free` header on disk keeps its size
@@ -1723,7 +1723,7 @@ fn a_damaged_picture_time_inside_the_clip_marks_takes_its_free_slot() {
             n == 0,
             nal(8, 0xAB),
         );
-        f.source = Some(crate::pes::SourcePos::at_byte(byte as u64));
+        f.source = Some(crate::packetizer::SourcePos::at_byte(byte as u64));
         s.write(&f).unwrap();
     }
     s.finish().unwrap();
@@ -1742,7 +1742,7 @@ fn audio_with_one_bad_time(start_ns: i64, bad_ns: i64) -> Mp4Sink<std::io::Curso
     }];
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     let mut key = frame(0, 100_000_000_000, true, nal(8, 0xAB));
-    key.source = Some(crate::pes::SourcePos::at_byte(0));
+    key.source = Some(crate::packetizer::SourcePos::at_byte(0));
     s.write(&key).unwrap();
     for n in 0..400u32 {
         let pts = if n == 300 {
@@ -1751,7 +1751,7 @@ fn audio_with_one_bad_time(start_ns: i64, bad_ns: i64) -> Mp4Sink<std::io::Curso
             start_ns + i64::from(n) * 32_000_000
         };
         let mut f = frame(1, pts, true, ac3_frame());
-        f.source = Some(crate::pes::SourcePos::at_byte(u64::from(n) + 1));
+        f.source = Some(crate::packetizer::SourcePos::at_byte(u64::from(n) + 1));
         s.write(&f).unwrap();
     }
     s
@@ -1952,14 +1952,14 @@ fn video_ahead_of_the_first_keyframe_is_said() {
 fn stored_video(frames: Vec<(i64, bool, Vec<u8>)>) -> (Vec<u32>, u64) {
     let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    let flush = crate::io::FlushProgress::default();
-    s.set_flush(flush.clone());
+    let lost = crate::packetizer::LostUnits::default();
+    s.set_lost(lost.clone());
     for (ms, key, data) in frames {
         s.write(&frame(0, ms * 1_000_000, key, data)).unwrap();
     }
     s.finish().unwrap();
     let sizes = s.tracks[0].samples.iter().map(|x| x.size).collect();
-    (sizes, flush.lost())
+    (sizes, lost.get())
 }
 
 #[test]

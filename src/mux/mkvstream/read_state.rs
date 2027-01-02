@@ -33,7 +33,7 @@ pub(super) struct ReadState {
     /// A Cluster has stated its time.
     pub(super) timed: bool,
     /// Blocks ahead of their Cluster's Timestamp, each with its size.
-    pub(super) untimed: Vec<(u64, Vec<crate::pes::Frame>)>,
+    pub(super) untimed: Vec<(u64, Vec<crate::packetizer::Frame>)>,
     /// Frames and payload bytes in `untimed`.
     pub(super) untimed_load: (usize, usize),
     /// TimestampScale in nanoseconds per tick (Matroska INFO/TimestampScale,
@@ -49,7 +49,7 @@ pub(super) struct ReadState {
     /// Frames decoded from a LACED Block that have not been handed out yet. One
     /// Block can carry many frames (RFC 9559 §10.3) while `FrameSource::read` yields
     /// one at a time, so the surplus waits here.
-    pub(super) pending: std::collections::VecDeque<crate::pes::Frame>,
+    pub(super) pending: std::collections::VecDeque<crate::packetizer::Frame>,
     /// Units dropped on read-back: `BlockAdditions` of a track with a known codec (a 3D rip's
     /// dependent view, which `Frame` cannot carry), BlockGroups without a Block, malformed or
     /// unusable blocks, frames that do not inflate, and a missing end of file. See `errors()`.
@@ -277,7 +277,7 @@ impl ReadState {
     }
 
     // Queue a block's frames, or hold them until their Cluster states its time.
-    pub(super) fn deliver(&mut self, bytes: u64, frames: Vec<crate::pes::Frame>) {
+    pub(super) fn deliver(&mut self, bytes: u64, frames: Vec<crate::packetizer::Frame>) {
         if frames.is_empty() {
             return;
         }

@@ -194,7 +194,7 @@ fn flush_adds_no_phantom_frame_after_the_last_real_packet() {
 fn an_emitted_frame_carries_the_packets_source_offset() {
     let mut p = FlacParser::new();
     let mut pes = make_pes(make_flac_frame(100), Some(90_000));
-    pes.source = Some(crate::pes::SourcePos::at_byte(7_777));
+    pes.source = Some(crate::packetizer::SourcePos::at_byte(7_777));
     let f = p.parse(&pes);
     assert!(!f.is_empty(), "the frame is emitted");
     assert_eq!(f[0].source.map(|s| s.byte), Some(7_777));

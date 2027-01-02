@@ -142,16 +142,6 @@ fn vfw_fourcc_is_foreign(codec_private: Option<&[u8]>) -> bool {
     }
 }
 
-// WMV3 is VC-1 Simple/Main profile: no start codes and no sequence header (SMPTE 421M), so only
-// a container that carries the BITMAPINFOHEADER can hold it. A private with a header is not it.
-pub(in crate::mux) fn vfw_is_wmv3(codec_private: Option<&[u8]>) -> bool {
-    codec_private.is_some_and(|cp| {
-        cp.get(16..20)
-            .is_some_and(|f| f.eq_ignore_ascii_case(b"WMV3"))
-            && super::super::codec::vc1::seq_header_in(cp).is_none()
-    })
-}
-
 // ISO 639-2 code for a BCP 47 tag's primary language subtag ("und" when unmappable).
 fn iso639_2_from_bcp47(tag: &str) -> String {
     let primary = tag.split('-').next().unwrap_or_default();
@@ -196,7 +186,7 @@ pub(super) fn parse_track(
     /// would only skew laced-frame spacing, so treat it as absent.
     const MAX_DEFAULT_DURATION_NS: u64 = 60 * 1_000_000_000;
     let mut default_dur: Option<u64> = None;
-    let mut timing = crate::pes::TrackTiming::default();
+    let mut timing = crate::packetizer::TrackTiming::default();
     // RFC 9559 5.1.4.1.19: Language defaults to "eng".
     let (mut codec_id, mut lang, mut name) = (String::new(), String::from("eng"), String::new());
     let mut bcp47: Option<Option<String>> = None;
@@ -520,7 +510,7 @@ pub(super) struct TrackRow {
     /// Used to space the frames of a LACED Block, whose second and later frames
     /// carry an "underdetermined" timestamp per RFC 9559 §10.3.5.
     pub(super) default_duration_ns: Option<u64>,
-    pub(super) timing: crate::pes::TrackTiming,
+    pub(super) timing: crate::packetizer::TrackTiming,
     /// PCM whose samples are rewritten to 24-bit big-endian on read.
     pub(super) pcm: Option<PcmIn>,
     /// PCM whose depth is still to be inferred from its blocks.

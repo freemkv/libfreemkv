@@ -529,7 +529,7 @@ impl StopReason {
 
 // Parse demuxed packets into display sets, each shown to its track's tracker.
 fn observe(
-    packets: Vec<crate::mux::ts::Packet>,
+    packets: Vec<crate::packetizer::Packet>,
     parsers: &mut HashMap<u16, PgsParser>,
     trackers: &mut HashMap<u16, ForcedTracker>,
 ) {

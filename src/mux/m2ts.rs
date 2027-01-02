@@ -29,13 +29,13 @@ pub(crate) fn aac_adts_template(cp: Option<&[u8]>) -> Option<[u8; 7]> {
 
 // The pre-mux plan's reason `m2ts://` leaves stream `i` of `title` out: an AAC or LPCM track
 // `create` cannot re-frame, or VC-1 with no start codes (the same predicates it applies).
-pub(crate) fn fit_refusal(title: &DiscTitle, i: usize) -> Option<super::fit::SkipReason> {
+pub(crate) fn fit_refusal(title: &DiscTitle, i: usize) -> Option<crate::packetizer::SkipReason> {
     let cp = title.codec_privates.get(i).and_then(|c| c.as_deref());
     match title.streams.get(i)? {
         DiscStream::Video(v)
-            if v.codec == crate::disc::Codec::Vc1 && super::mkvstream::vfw_is_wmv3(cp) =>
+            if v.codec == crate::disc::Codec::Vc1 && super::codec::vc1::vfw_is_wmv3(cp) =>
         {
-            Some(super::fit::SkipReason::UnmappableVideo)
+            Some(crate::packetizer::SkipReason::UnmappableVideo)
         }
         DiscStream::Audio(a) => {
             let carried = match a.codec {
@@ -43,7 +43,7 @@ pub(crate) fn fit_refusal(title: &DiscTitle, i: usize) -> Option<super::fit::Ski
                 crate::disc::Codec::Lpcm => lpcm_bd_header(a, cp).is_some(),
                 _ => true,
             };
-            (!carried).then_some(super::fit::SkipReason::UnmappableAudio)
+            (!carried).then_some(crate::packetizer::SkipReason::UnmappableAudio)
         }
         _ => None,
     }
@@ -126,7 +126,7 @@ pub struct M2tsStream {
     /// Per input track: output track index (None = dropped at create) and its re-framing.
     route: Vec<Option<(usize, Repack)>>,
     /// MPEG-2 multichannel extension tracks: no PMT descriptor binds them to their base.
-    excluded: super::ps::UnstoredExtensions,
+    excluded: crate::packetizer::UnstoredExtensions,
     /// Clip-join PTS correction shared with the other sinks: a multi-clip playlist's
     /// source PTS resets or jumps at each join, and one TS carries one timeline.
     timeline: super::timeline::TimelineContinuity,
@@ -138,7 +138,7 @@ pub struct M2tsStream {
     too_long: Vec<u64>,
     written: Vec<bool>,
     // The mux's counters, told at finish what was left out.
-    flush: Option<crate::io::FlushProgress>,
+    lost: Option<crate::packetizer::LostUnits>,
 }
 
 impl M2tsStream {
@@ -154,7 +154,7 @@ impl M2tsStream {
         out.streams.clear();
         out.codec_privates.clear();
         let mut route = Vec::with_capacity(title.streams.len());
-        let excluded = super::ps::UnstoredExtensions::new(title, "M2TS");
+        let excluded = crate::packetizer::UnstoredExtensions::new(title, "M2TS");
         // Keep each carriable source PID (first use wins); the rest are remapped below and
         // the header records the PID actually written.
         let mut used = vec![false; 0x2000];
@@ -208,7 +208,7 @@ impl M2tsStream {
                 }
                 DiscStream::Video(v)
                     if v.codec == crate::disc::Codec::Vc1
-                        && super::mkvstream::vfw_is_wmv3(cp.as_deref()) =>
+                        && super::codec::vc1::vfw_is_wmv3(cp.as_deref()) =>
                 {
                     tracing::warn!(
                         target: "mux",
@@ -291,21 +291,21 @@ impl M2tsStream {
             frames_mapped: 0,
             too_long: vec![0; title.streams.len()],
             written: vec![false; title.streams.len()],
-            flush: None,
+            lost: None,
         })
     }
 
-    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
-        self.flush = Some(flush);
+    pub(crate) fn set_lost(&mut self, lost: crate::packetizer::LostUnits) {
+        self.lost = Some(lost);
     }
 }
 
-impl crate::pes::FrameSink for M2tsStream {
-    fn write(&mut self, frame: &crate::pes::Frame) -> io::Result<()> {
+impl crate::packetizer::FrameSink for M2tsStream {
+    fn write(&mut self, frame: &crate::packetizer::Frame) -> io::Result<()> {
         self.write_frame(frame, None)
     }
 
-    fn write_owned(&mut self, mut frame: crate::pes::Frame) -> io::Result<()> {
+    fn write_owned(&mut self, mut frame: crate::packetizer::Frame) -> io::Result<()> {
         let data = std::mem::take(&mut frame.data);
         self.write_frame(&frame, Some(data))
     }
@@ -350,7 +350,11 @@ impl crate::pes::FrameSink for M2tsStream {
 impl M2tsStream {
     // One frame; `owned` is its payload when the caller gave it up (then `frame.data` is
     // empty and unread), so a frame the muxer's start-up hold keeps is moved, not copied.
-    fn write_frame(&mut self, frame: &crate::pes::Frame, owned: Option<Vec<u8>>) -> io::Result<()> {
+    fn write_frame(
+        &mut self,
+        frame: &crate::packetizer::Frame,
+        owned: Option<Vec<u8>>,
+    ) -> io::Result<()> {
         let data: &[u8] = owned.as_deref().unwrap_or(&frame.data);
         if self.excluded.drop_frame(frame.track) {
             return Ok(());
@@ -362,7 +366,7 @@ impl M2tsStream {
             let stream = self.disc_title.streams.get(frame.track);
             let video = match stream {
                 Some(DiscStream::Video(v)) => {
-                    let anchor = || v.is_mvc_dependent() && super::resync::mvc_anchor(data);
+                    let anchor = || v.is_mvc_dependent() && super::codec::h264::mvc_anchor(data);
                     Some(frame.keyframe || anchor())
                 }
                 _ => None,
@@ -419,7 +423,7 @@ impl M2tsStream {
     }
 
     fn finish_inner(&mut self) -> io::Result<()> {
-        self.timeline.report_damaged(None, self.flush.as_ref());
+        self.timeline.report_damaged(None, self.lost.as_ref());
         self.timeline
             .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
         // The muxer's start-up hold is written here, so its counts are whole only after it.
@@ -433,8 +437,8 @@ impl M2tsStream {
             );
         }
         // Taken, so a second `finish` adds nothing.
-        if let Some(flush) = self.flush.take() {
-            flush.add_lost(self.too_long.iter().sum::<u64>() + self.muxer.cut_frames());
+        if let Some(lost) = self.lost.take() {
+            lost.add(self.too_long.iter().sum::<u64>() + self.muxer.cut_frames());
         }
         done
     }

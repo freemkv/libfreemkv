@@ -17,9 +17,13 @@ pub mod coding;
 pub(crate) mod crc;
 /// Which pictures decode from the pictures the output holds (start, join, gap).
 pub(crate) mod decodable;
+/// What a whole Dolby Digital (Plus) access unit says of itself.
+pub(crate) mod dolby;
 pub(crate) mod dropgate;
 /// DTS / DTS-HD elementary-stream parser.
 pub mod dts;
+/// What the core header of a DTS access unit says of itself.
+pub(crate) mod dts_core;
 /// DVD bitmap subtitle (VobSub) parser.
 pub mod dvdsub;
 
@@ -53,8 +57,8 @@ pub mod vc1;
 
 pub use coding::{FieldOrder, Hdr10Metadata, PictureInfo};
 
-use super::ts::Packet;
 use crate::disc::Codec;
+use crate::packetizer::Packet;
 
 /// A single frame ready for MKV muxing.
 #[derive(Default)]
@@ -81,15 +85,15 @@ pub struct AccessUnit {
     /// Codec-agnostic per-picture coding info, set by the video parsers that
     /// decode it (MPEG-2 fully; H.264/HEVC/VC-1 coding-type only); `None` for
     /// audio/subtitle frames. Carried additively through the highway and
-    /// forwarded onto [`crate::pes::Frame::coding`] so the muxer can read
+    /// forwarded onto [`crate::packetizer::Frame::coding`] so the muxer can read
     /// field order / pulldown off the frame instead of assuming it. Default
     /// `None` keeps non-video frames paying nothing.
     pub coding: Option<PictureInfo>,
     /// Source position of this frame's first byte, carried from the demux seam
     /// (where each PES is stamped) through the parser. `None` for synthetic
     /// sources / parsers that don't track it. Forwarded onto
-    /// [`crate::pes::Frame::source`].
-    pub source: Option<crate::pes::SourcePos>,
+    /// [`crate::packetizer::Frame::source`].
+    pub source: Option<crate::packetizer::SourcePos>,
 }
 
 /// Largest parameter set repeated in front of every keyframe. Real ones are under 1 KiB;

@@ -20,7 +20,7 @@ fn a_truncated_frame_does_not_allocate_its_declared_length() {
     buf.extend_from_slice(&(64 * 1024 * 1024u32).to_le_bytes()); // len
     buf.extend_from_slice(&[0xAB; 10]);
     let mut src = std::io::Cursor::new(buf);
-    let (_, requested, result) = alloc::measure(|| libfreemkv::PesFrame::deserialize(&mut src));
+    let (_, requested, result) = alloc::measure(|| libfreemkv::pes::deserialize(&mut src));
     assert!(result.is_err(), "a truncated body is an error");
     assert!(requested < 4 * 1024 * 1024, "requested {requested} bytes");
 }

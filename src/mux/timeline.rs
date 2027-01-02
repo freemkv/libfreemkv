@@ -905,7 +905,7 @@ impl TimelineContinuity {
     pub(crate) fn report_damaged(
         &mut self,
         tracks: Option<&[usize]>,
-        flush: Option<&crate::io::FlushProgress>,
+        lost: Option<&crate::packetizer::LostUnits>,
     ) {
         let Some(plan) = &mut self.seams else { return };
         let mut damaged = 0u64;
@@ -923,8 +923,8 @@ impl TimelineContinuity {
             "pictures with a damaged timestamp were dropped, with the pictures that predict \
              from them"
         );
-        if let Some(f) = flush {
-            f.add_lost(damaged);
+        if let Some(lost) = lost {
+            lost.add(damaged);
         }
     }
 
@@ -949,7 +949,7 @@ impl TimelineContinuity {
     /// track, else whether the picture is an entry point.
     pub(crate) fn map_frame(
         &mut self,
-        frame: &crate::pes::Frame,
+        frame: &crate::packetizer::Frame,
         drives_epoch: bool,
         video: Option<bool>,
     ) -> Option<i64> {

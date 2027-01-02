@@ -315,7 +315,7 @@ pub fn input(
     url: &str,
     opts: &InputOptions,
     ctx: &crate::ctx::Ctx,
-) -> io::Result<Box<dyn crate::pes::FrameSource>> {
+) -> io::Result<Box<dyn crate::packetizer::FrameSource>> {
     let source = super::source::open_source(url, crate::disc::ScanOptions::default(), ctx)?;
     let mux = super::driver::MuxOptions {
         raw: opts.raw,
@@ -336,7 +336,7 @@ pub(crate) fn open_stream_url(
     url: &str,
     opts: &InputOptions,
     ctx: &crate::ctx::Ctx,
-) -> io::Result<Box<dyn crate::pes::FrameSource>> {
+) -> io::Result<Box<dyn crate::packetizer::FrameSource>> {
     // A container or stream holds one title: it is opened whatever the index says.
     if let Some(index @ 1..) = opts.title_index {
         tracing::warn!(target: "mux", index, "this input has one title; opening it instead of the one asked for");
@@ -374,7 +374,7 @@ fn open_container(
     url: &str,
     opts: &InputOptions,
     ctx: &crate::ctx::Ctx,
-) -> io::Result<Box<dyn crate::pes::FrameSource>> {
+) -> io::Result<Box<dyn crate::packetizer::FrameSource>> {
     let parsed = parse_url(url);
     match parsed {
         StreamUrl::M2ts { ref path } => {
@@ -559,7 +559,7 @@ pub fn output(
     url: &str,
     title: &crate::disc::DiscTitle,
     source: Option<&super::videomap::SourceInfo>,
-) -> io::Result<Box<dyn crate::pes::FrameSink>> {
+) -> io::Result<Box<dyn crate::packetizer::FrameSink>> {
     let parsed = parse_url(url);
     Ok(super::pes_output::PesOutput::of(&parsed)?
         .open(title, source, None)?

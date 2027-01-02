@@ -27,7 +27,7 @@ const READ_BUFFERS: usize = 2;
 pub enum DemuxBatch {
     /// Demuxed transport-stream packets; may be empty (sent so a consumer that is gone is
     /// noticed).
-    Ts(Vec<super::ts::Packet>),
+    Ts(Vec<crate::packetizer::Packet>),
     /// Demuxed program-stream packets; may be empty, as for `Ts`.
     Ps(Vec<super::ps::PsPacket>),
     /// Underlying reader returned an error. Terminal.

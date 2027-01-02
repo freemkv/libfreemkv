@@ -83,7 +83,7 @@ fn two_aus_emit_when_the_second_boundary_arrives() {
 fn au_merges_pts_and_source_from_different_fragments() {
     // One fragment may carry the source stamp while a later fragment of the same
     // AU carries the PTS; the AU must keep both, not just the front mark's field.
-    let src = crate::pes::SourcePos::at_byte(4242);
+    let src = crate::packetizer::SourcePos::at_byte(4242);
     let mut a = AuAssembler::for_codec(Codec::H264);
     let full = au(0xAB, 80);
     // Fragment 1: source only, no PTS.
@@ -916,7 +916,7 @@ fn a_merged_second_field_keeps_its_gap_flag() {
             data.extend_from_slice(&[0, 0, 1]);
             data.extend(n);
         }
-        crate::mux::ts::Packet {
+        crate::packetizer::Packet {
             discontinuity,
             ..pes_packet(0x1011, pts, data)
         }

@@ -1317,7 +1317,7 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
     let frame = make_ac3_frame(0, 4);
 
     let mut p1 = Packet {
-        source: Some(crate::pes::SourcePos::at_byte(1_000)),
+        source: Some(crate::packetizer::SourcePos::at_byte(1_000)),
         ..pes_packet(0x1100, Some(90_000), frame[..frame.len() / 2].to_vec())
     };
     p1.data.truncate(frame.len() / 2);
@@ -1326,7 +1326,7 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
     let mut rest = frame[frame.len() / 2..].to_vec();
     rest.extend_from_slice(&make_ac3_frame(0, 4));
     let p2 = Packet {
-        source: Some(crate::pes::SourcePos::at_byte(9_000)),
+        source: Some(crate::packetizer::SourcePos::at_byte(9_000)),
         ..pes_packet(0x1100, Some(180_000), rest)
     };
     let frames = parser.parse(&p2);

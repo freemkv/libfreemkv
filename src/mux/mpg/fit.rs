@@ -2,7 +2,7 @@
 //! §2.1-§2.2 as narrowed by J24 to the DVD core the 2000 edition of H.222.0 covers).
 
 use crate::disc::{Codec, DiscTitle, Stream};
-use crate::mux::fit::{FitReport, SkipReason};
+use crate::packetizer::{FitReport, SkipReason};
 use std::ops::RangeInclusive;
 
 /// How one carried track is packetized.
@@ -149,7 +149,7 @@ pub(crate) fn plan(title: &DiscTitle) -> Plan {
         if !matches!(w, Ok(Want::Extension)) {
             continue;
         }
-        let base_pid = crate::mux::select::mp2_base_pid(title.streams[i].pid());
+        let base_pid = crate::packetizer::mp2_base_pid(title.streams[i].pid());
         let base = title.streams.iter().position(
             |s| matches!(s, Stream::Audio(a) if !a.is_mp2_extension() && a.pid == base_pid),
         );

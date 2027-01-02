@@ -415,6 +415,16 @@ pub(crate) fn parse_vc1_resolution(sh: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+// WMV3 is VC-1 Simple/Main profile: no start codes and no sequence header (SMPTE 421M), so only
+// a container that carries the BITMAPINFOHEADER can hold it. A private with a header is not it.
+pub(crate) fn vfw_is_wmv3(codec_private: Option<&[u8]>) -> bool {
+    codec_private.is_some_and(|cp| {
+        cp.get(16..20)
+            .is_some_and(|f| f.eq_ignore_ascii_case(b"WMV3"))
+            && seq_header_in(cp).is_none()
+    })
+}
+
 #[cfg(test)]
 #[path = "vc1_tests.rs"]
 mod tests;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::mux::ts::Packet;
+use crate::packetizer::Packet;
 use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
@@ -1328,12 +1328,12 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
     let unit = make_truehd_unit(512);
 
     let mut p1 = make_pes(unit[..200].to_vec(), Some(90_000));
-    p1.source = Some(crate::pes::SourcePos::at_byte(1_000));
+    p1.source = Some(crate::packetizer::SourcePos::at_byte(1_000));
     let first = parser.parse(&p1);
     assert!(first.is_empty(), "partial unit held");
 
     let mut p2 = make_pes(unit[200..].to_vec(), Some(180_000));
-    p2.source = Some(crate::pes::SourcePos::at_byte(9_000));
+    p2.source = Some(crate::packetizer::SourcePos::at_byte(9_000));
     let frames = parser.parse(&p2);
     assert!(!frames.is_empty(), "the completed unit is emitted");
     assert_eq!(

@@ -10,7 +10,7 @@
 
 use crate::disc::Codec;
 use crate::mux::codec::startcode;
-use crate::pes::SourcePos;
+use crate::packetizer::SourcePos;
 use std::collections::VecDeque;
 
 /// Safety cap on a single in-progress access unit. A real coded picture is far
@@ -45,7 +45,7 @@ pub(crate) struct SecondFieldMerge {
     sps: Option<crate::mux::codec::h264::SpsDtsInfo>,
     /// The last AU, held until the next shows whether it is its second field, and its
     /// first slice's field info (`None` once paired or when not a field picture).
-    held: Option<(crate::mux::ts::Packet, Option<(u32, bool)>)>,
+    held: Option<(crate::packetizer::Packet, Option<(u32, bool)>)>,
 }
 
 impl SecondFieldMerge {
@@ -72,7 +72,7 @@ impl SecondFieldMerge {
     }
 
     /// Feed one assembled AU; returns the AUs now complete, in order.
-    pub(crate) fn push(&mut self, au: crate::mux::ts::Packet) -> Vec<crate::mux::ts::Packet> {
+    pub(crate) fn push(&mut self, au: crate::packetizer::Packet) -> Vec<crate::packetizer::Packet> {
         let field = self.field_of(&au.data);
         if au.pts.is_none()
             && let (Some((frame, bottom)), Some((held, held_field))) = (field, self.held.as_mut())
@@ -91,7 +91,7 @@ impl SecondFieldMerge {
     }
 
     /// The AU still held at the end of the stream.
-    pub(crate) fn flush(&mut self) -> Option<crate::mux::ts::Packet> {
+    pub(crate) fn flush(&mut self) -> Option<crate::packetizer::Packet> {
         self.held.take().map(|(au, _)| au)
     }
 }

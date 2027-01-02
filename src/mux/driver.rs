@@ -16,7 +16,8 @@ use crate::event::Event;
 use crate::halt::{Halt, WAIT_SLICE};
 use crate::io::FlushProgress;
 use crate::io::pipeline::{Flow, Pipeline, Sink, WRITE_PIPELINE_DEPTH};
-use crate::pes::{CountingStream, Frame, FrameSink, FrameSource};
+use crate::packetizer::{Frame, FrameSink, FrameSource};
+use crate::pes::CountingStream;
 use crate::sector::{FileSectorSource, SectorSource};
 use crate::session::DiscSession;
 
@@ -100,14 +101,14 @@ pub struct MuxOutcome {
     /// `CountingStream::bytes_written`).
     pub bytes_written: u64,
     /// Cumulative damage events: read errors skipped, blanked units, and frames or units left
-    /// out by the source (`FrameSource::errors`) or, where they cannot be framed, by the output.
+    /// out by the source (`PesSource::errors`) or, where they cannot be framed, by the output.
     pub errors: u64,
-    /// Cumulative bytes zero-filled past read errors (`FrameSource::lost_bytes`).
+    /// Cumulative bytes zero-filled past read errors (`PesSource::lost_bytes`).
     pub lost_bytes: u64,
     /// Number of streams in the muxed title.
     pub streams: usize,
     /// `title.streams` indices the output planned to carry but could not, or wrote unplayable
-    /// (`FrameSink::undelivered_streams`), a late LPCM track whose layout did not match its header,
+    /// (`PesSink::undelivered_streams`), a late LPCM track whose layout did not match its header,
     /// a track whose decoder configuration came too late or changed mid-track,
     /// a track its reader lists but does not read. What the plan leaves out beforehand is in
     /// [`crate::fit_report`].

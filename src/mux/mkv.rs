@@ -17,7 +17,7 @@ use super::ebml;
 // `demux://` sink.
 use super::timeline::TimelineContinuity;
 // Named here so the `super::` paths in the child modules resolve.
-use super::{codec, fit, mp4, timeline};
+use super::{codec, timeline};
 use crate::disc::{Chapter, Codec};
 // Production code reaches resolutions only through `VideoStream::resolution`;
 // the fixtures below name the variants directly.
@@ -119,7 +119,7 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Cross-clip timeline-continuity corrector (clip-boundary PTS rebasing).
     continuity: TimelineContinuity,
     /// The run's counters, told what damaged timestamps cost at finish.
-    flush: Option<crate::io::FlushProgress>,
+    lost: Option<crate::packetizer::LostUnits>,
     cues: Vec<CuePoint>,
     /// Cues were dropped to bound memory; said once.
     cues_thinned: bool,
@@ -287,7 +287,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     pub(crate) fn new_with_timing(
         writer: W,
         tracks: &[MkvTrack],
-        timings: &[crate::pes::TrackTiming],
+        timings: &[crate::packetizer::TrackTiming],
         title: Option<&str>,
         duration_secs: f64,
         chapters: &[Chapter],
@@ -302,7 +302,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     fn new_with_app(
         mut writer: W,
         tracks: &[MkvTrack],
-        timings: &[crate::pes::TrackTiming],
+        timings: &[crate::packetizer::TrackTiming],
         title: Option<&str>,
         duration_secs: f64,
         chapters: &[Chapter],
@@ -745,7 +745,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 .position(|t| t.track_type == ebml::TRACK_TYPE_VIDEO),
             track_has_mvc_mapping,
             continuity: TimelineContinuity::new(),
-            flush: None,
+            lost: None,
             cues: Vec::new(),
             cues_thinned: false,
             frame_count: 0,
@@ -863,8 +863,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.continuity = TimelineContinuity::with_clips(clips);
     }
 
-    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
-        self.flush = Some(flush);
+    pub(crate) fn set_lost(&mut self, lost: crate::packetizer::LostUnits) {
+        self.lost = Some(lost);
     }
 
     /// Write a single frame. `duration_ns = Some` emits a `BlockGroup` with

@@ -8,19 +8,18 @@
 //! One video track plus every audio track with a clean MP4 mapping; codecs MP4
 //! can't carry are **excluded, never silently dropped** — [`fit_report`] says why.
 
-use super::fit::{FitReport, SkipReason};
 use crate::disc::{Codec, DiscTitle, Stream as DiscStream};
 use crate::mux::hevc::{KeyLoss, cut_tail, nal_length_size};
 use crate::mux::timeline::{
     DISCONTINUITY_BACKSTEP_NS, FORWARD_JUMP_NS, JUMP_PICTURES, JUMP_RETURN_NS,
 };
-use crate::pes::{Frame, FrameSink};
+use crate::packetizer::{FitReport, SkipReason};
+use crate::packetizer::{Frame, FrameSink};
 use std::io::{self, Seek, SeekFrom, Write};
 
 mod audio;
 mod boxes;
 mod read;
-pub(in crate::mux) use audio::{dolby_channels, dts_hd_codec};
 use boxes::{bx, counted, fullbox, one_entry};
 pub use read::Mp4Reader;
 
@@ -256,7 +255,7 @@ pub struct Mp4Sink<W: Write + Seek> {
     /// extension tracks whose packets arrived (the plan never lists those).
     dropped: Vec<(usize, SkipReason)>,
     /// MPEG-2 multichannel extension tracks (no MP4 mapping), reported once packets arrive.
-    excluded: super::ps::UnstoredExtensions,
+    excluded: crate::packetizer::UnstoredExtensions,
     /// Clip-join PTS correction, shared with the MKV muxer and the demux sink: a
     /// multi-clip playlist's source PTS resets or jumps at each join.
     timeline: crate::mux::timeline::TimelineContinuity,
@@ -271,7 +270,7 @@ pub struct Mp4Sink<W: Write + Seek> {
     // Damaged video access units, and those left out behind a lost keyframe.
     damaged_units: u64,
     /// The run's counters, told what damaged timestamps cost at finish.
-    flush: Option<crate::io::FlushProgress>,
+    lost: Option<crate::packetizer::LostUnits>,
 }
 
 impl<W: Write + Seek> Mp4Sink<W> {
@@ -400,14 +399,14 @@ impl<W: Write + Seek> Mp4Sink<W> {
             reserve,
             ended: None,
             plan: report,
-            excluded: super::ps::UnstoredExtensions::new(title, "MP4"),
+            excluded: crate::packetizer::UnstoredExtensions::new(title, "MP4"),
             timeline: crate::mux::timeline::TimelineContinuity::with_clips(&title.clips),
             ref_video,
             frames_mapped: 0,
             dropped_pre_key: 0,
             key_loss,
             damaged_units: 0,
-            flush: None,
+            lost: None,
             dropped: Vec::new(),
         })
     }
@@ -459,12 +458,12 @@ impl<W: Write + Seek> Mp4Sink<W> {
         bx(b"moov", &moov)
     }
 
-    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
-        self.flush = Some(flush);
+    pub(crate) fn set_lost(&mut self, lost: crate::packetizer::LostUnits) {
+        self.lost = Some(lost);
     }
 
     fn finish_inner(&mut self) -> io::Result<()> {
-        self.timeline.report_damaged(None, self.flush.as_ref());
+        self.timeline.report_damaged(None, self.lost.as_ref());
         if self.damaged_units > 0 {
             tracing::warn!(
                 target: "mux",
@@ -472,8 +471,8 @@ impl<W: Write + Seek> Mp4Sink<W> {
                 "mp4: damaged video access units; what was not a whole NAL, and what predicted \
                  from a lost keyframe, was left out"
             );
-            if let Some(f) = &self.flush {
-                f.add_lost(self.damaged_units);
+            if let Some(lost) = &self.lost {
+                lost.add(self.damaged_units);
             }
         }
         self.timeline
@@ -640,7 +639,7 @@ impl<W: Write + Seek + Send> FrameSink for Mp4Sink<W> {
 
     fn finish(&mut self) -> io::Result<()> {
         // Not re-run on retry: the drops would be recorded twice.
-        crate::pes::finish_once(self, |s| &mut s.ended, Self::finish_inner)
+        crate::packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
     }
 
     // The streams finish() had to drop — see final_report() for reasons. Folded into

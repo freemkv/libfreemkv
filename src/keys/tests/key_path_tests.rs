@@ -1332,7 +1332,7 @@ fn hddvd_extract_counts_the_bytes_of_blanked_packs() {
 
 #[test]
 fn hddvd_mux_counts_the_bytes_of_blanked_packs() {
-    use crate::pes::FrameSource;
+    use crate::packetizer::FrameSource;
     let (fx, set) = hddvd_lost_nav_fx();
     let _serial = crate::sector::prefetched::holder_test_lock();
     let policy = crate::sector::read_stage::ReadPolicy::Image { batch: 30 };

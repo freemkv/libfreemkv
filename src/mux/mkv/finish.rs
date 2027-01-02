@@ -76,7 +76,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         for (track, layout) in settled {
             self.settle_channels(track, layout)?;
         }
-        self.continuity.report_damaged(None, self.flush.as_ref());
+        self.continuity.report_damaged(None, self.lost.as_ref());
         // Order matters: a title the seam plan dropped ENTIRELY also has zero frames,
         // and `MkvInvalid` is classified as a skippable empty nav/menu stub — so that
         // case must be decided FIRST, or a real feature silently drops at exit 0.

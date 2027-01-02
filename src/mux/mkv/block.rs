@@ -634,7 +634,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 ChannelSource::Ac3 => super::codec::ac3::acmod_channels(data).map(|c| (c, 0)),
                 ChannelSource::MpegLayerII(t) => t.observe(data).map(|c| (c, 0)),
                 ChannelSource::Dts => super::codec::dts::au_channels(data).map(|c| (c, 0)),
-                ChannelSource::Eac3 => super::mp4::dolby_channels(data).map(|c| (c, 0)),
+                ChannelSource::Eac3 => super::codec::dolby::dolby_channels(data).map(|c| (c, 0)),
                 // Every access unit is looked at but few hold a major sync: find it with the
                 // vectorised search, then parse from there.
                 ChannelSource::TrueHd => {

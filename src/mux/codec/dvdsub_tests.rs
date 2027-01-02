@@ -1,5 +1,5 @@
 use super::*;
-use crate::mux::ts::Packet;
+use crate::packetizer::Packet;
 use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
@@ -323,7 +323,7 @@ fn an_emitted_frame_carries_the_packets_source_offset() {
         vec![0x00, 0x0A, 0x00, 0x08, 0x01, 0xFF, 0x02, 0x03, 0x04, 0x05],
         Some(90_000),
     );
-    pes.source = Some(crate::pes::SourcePos::at_byte(7_777));
+    pes.source = Some(crate::packetizer::SourcePos::at_byte(7_777));
     let frames = parser.parse(&pes);
     assert!(!frames.is_empty(), "the segment is emitted");
     assert_eq!(frames[0].source.map(|s| s.byte), Some(7_777));

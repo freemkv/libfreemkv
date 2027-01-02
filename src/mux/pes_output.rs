@@ -6,7 +6,7 @@
 //! [`open`]: PesOutput::open
 
 use super::demux_sink::{DemuxOptions, DemuxSink, TrackKind};
-use super::fit::{FitReport, keep_fit};
+use super::fit::keep_fit;
 use super::network::NetworkStream;
 use super::null::NullStream;
 use super::resolve::{
@@ -18,7 +18,7 @@ use super::videomap::SourceInfo;
 use super::{M2tsStream, MkvStream};
 use crate::disc::DiscTitle;
 use crate::error::Error;
-use crate::pes::FrameSink;
+use crate::packetizer::{FitReport, FrameSink};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -207,7 +207,7 @@ impl<'u> PesOutput<'u> {
                         default_audio_language,
                     )?;
                     if let Some(f) = flush {
-                        sink.set_flush(f.progress.clone());
+                        sink.set_lost(f.progress.lost_units().clone());
                     }
                     Ok((Box::new(sink), id))
                 })
@@ -224,7 +224,7 @@ impl<'u> PesOutput<'u> {
                     let writer = std::io::BufWriter::with_capacity(IO_BUF_SIZE, file);
                     let mut sink = super::mp4::Mp4Sink::create(writer, title)?;
                     if let Some(f) = flush {
-                        sink.set_flush(f.progress.clone());
+                        sink.set_lost(f.progress.lost_units().clone());
                     }
                     Ok((Box::new(sink), id))
                 })
@@ -240,7 +240,7 @@ impl<'u> PesOutput<'u> {
                     let writer = std::io::BufWriter::with_capacity(IO_BUF_SIZE, file);
                     let mut sink = super::mpg::MpgSink::create(writer, title)?;
                     if let Some(f) = flush {
-                        sink.set_flush(f.progress.clone());
+                        sink.set_lost(f.progress.lost_units().clone());
                     }
                     Ok((Box::new(sink), id))
                 })
@@ -256,7 +256,7 @@ impl<'u> PesOutput<'u> {
                     let writer = std::io::BufWriter::with_capacity(IO_BUF_SIZE, file);
                     let mut sink = M2tsStream::create(writer, title)?;
                     if let Some(f) = flush {
-                        sink.set_flush(f.progress.clone());
+                        sink.set_lost(f.progress.lost_units().clone());
                     }
                     Ok((Box::new(sink), id))
                 })

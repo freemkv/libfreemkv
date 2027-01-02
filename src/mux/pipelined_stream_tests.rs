@@ -6,7 +6,7 @@ use crate::disc::{
 use crate::mux::demux_thread::DemuxBatch;
 use crate::mux::demux_thread::tests::spawn_over;
 use crate::mux::ps::PsPacket;
-use crate::mux::ts::Packet;
+use crate::packetizer::Packet;
 use crate::test_util::parts::{
     audio_stream, clip, extent, pes_packet, subtitle_stream, video_stream,
 };
@@ -109,7 +109,7 @@ fn three_cell_feed(
         parsers,
         vec![(crate::mux::ps::DVD_VIDEO_PID, 0usize)],
     );
-    let at = |sector: u64| Some(crate::pes::SourcePos::at_byte(sector * 2048));
+    let at = |sector: u64| Some(crate::packetizer::SourcePos::at_byte(sector * 2048));
     let packet = |sector, stream_id, data: Vec<u8>, pts| PsPacket {
         source: at(sector),
         stream_id,
@@ -705,7 +705,7 @@ fn skip_parse_bypasses_the_ps_parsers() {
 // are not lost read bytes: lost_bytes stays the blanked-unit total.
 #[test]
 fn errors_include_frames_the_resync_gate_dropped() {
-    use crate::pes::FrameSource as _;
+    use crate::packetizer::FrameSource as _;
     let (mut stream, _tx) = make_stream(DiscTitle::empty(), Vec::new(), Vec::new());
     stream.resync.push(super::super::resync::ResyncGate::new());
     let gate = stream.resync.last_mut().unwrap();
@@ -863,7 +863,7 @@ fn a_pts_less_second_field_merges_into_its_first() {
 // Single-video-stream title on `codec` + CountingParser; feeds three 0xE0
 // PS fragments forming TWO AUD-delimited AUs (only AU-start has a PTS).
 // Returns every emitted frame.
-fn run_ps_fragments(codec: Codec) -> Vec<crate::pes::Frame> {
+fn run_ps_fragments(codec: Codec) -> Vec<crate::packetizer::Frame> {
     let mut title = DiscTitle::empty();
     title.streams.push(crate::disc::Stream::Video(video_stream(
         crate::mux::ps::DVD_VIDEO_PID,
@@ -1448,7 +1448,7 @@ fn dvd_join_types(
         vec![(crate::mux::ps::DVD_VIDEO_PID, 0usize)],
     );
     let packet = |sector: u64, stream_id, data: Vec<u8>, pts| PsPacket {
-        source: Some(crate::pes::SourcePos::at_byte(sector * 2048)),
+        source: Some(crate::packetizer::SourcePos::at_byte(sector * 2048)),
         stream_id,
         sub_stream_id: None,
         pts,
@@ -1726,8 +1726,8 @@ fn a_dvd_picture_flushed_at_eof_is_not_gated() {
 fn drain_stream(
     stream: &mut PipelinedPesStream,
     tx: &Sender<DemuxBatch>,
-) -> Vec<crate::pes::Frame> {
-    use crate::pes::FrameSource as _;
+) -> Vec<crate::packetizer::Frame> {
+    use crate::packetizer::FrameSource as _;
     tx.send(DemuxBatch::Eof).unwrap();
     let mut out = Vec::new();
     while let Some(f) = stream.read().unwrap() {
@@ -1749,7 +1749,7 @@ fn ac3_128() -> Vec<u8> {
 fn run_one_track(
     parser: Box<dyn CodecParser>,
     packets: Vec<Packet>,
-) -> (PipelinedPesStream, Vec<crate::pes::Frame>) {
+) -> (PipelinedPesStream, Vec<crate::packetizer::Frame>) {
     let (mut stream, tx) = make_stream(
         DiscTitle::empty(),
         vec![(0x1100, parser)],
@@ -1762,7 +1762,7 @@ fn run_one_track(
 
 #[test]
 fn a_damaged_audio_frame_is_an_error() {
-    use crate::pes::FrameSource as _;
+    use crate::packetizer::FrameSource as _;
     let mut bad = ac3_128();
     bad[60] ^= 0xFF;
     let packets = [ac3_128(), bad, ac3_128()]
@@ -1779,7 +1779,7 @@ fn a_damaged_audio_frame_is_an_error() {
 #[test]
 fn pictures_the_parser_drops_after_a_gap_are_errors() {
     use crate::mux::codec::mpeg2::Mpeg2Parser;
-    use crate::pes::FrameSource as _;
+    use crate::packetizer::FrameSource as _;
     let gop = [(1, 2), (3, 0), (3, 1), (2, 5)];
     let pic = |head: Vec<u8>, ct, tr| ts_pes(0x1011, [head, m2_pic(ct, tr)].concat());
     let mut packets = Vec::new();
@@ -1811,7 +1811,7 @@ fn pictures_the_parser_drops_after_a_gap_are_errors() {
 
 #[test]
 fn a_subtitle_cut_by_a_gap_is_an_error() {
-    use crate::pes::FrameSource as _;
+    use crate::packetizer::FrameSource as _;
     let mut pcs = vec![0x16, 0x00, 0x0B];
     pcs.resize(14, 0);
     let mut end = ts_pes(0x1100, vec![0x80, 0x00, 0x00]);
@@ -1824,7 +1824,7 @@ fn a_subtitle_cut_by_a_gap_is_an_error() {
 
 #[test]
 fn a_title_ending_inside_a_truehd_unit_is_not_an_error() {
-    use crate::pes::FrameSource as _;
+    use crate::packetizer::FrameSource as _;
     let mut unit = [0x11u8; 16];
     unit[..4].copy_from_slice(&[0x00, 0x08, 0x00, 0x00]);
     let data = [&unit[..], &unit[..8]].concat();
@@ -1836,9 +1836,9 @@ fn a_title_ending_inside_a_truehd_unit_is_not_an_error() {
 
 #[test]
 fn an_audio_frame_cut_where_a_dvd_title_skips_a_cell_is_not_an_error() {
-    use crate::pes::FrameSource as _;
+    use crate::packetizer::FrameSource as _;
     let packet = |sector: u64, stream_id, sub_stream_id, data: Vec<u8>, pts| PsPacket {
-        source: Some(crate::pes::SourcePos::at_byte(sector * 2048)),
+        source: Some(crate::packetizer::SourcePos::at_byte(sector * 2048)),
         stream_id,
         sub_stream_id,
         pts,
@@ -1892,9 +1892,9 @@ fn an_audio_frame_cut_where_a_dvd_title_skips_a_cell_is_not_an_error() {
 
 #[test]
 fn a_subtitle_cut_where_a_dvd_title_skips_a_cell_is_not_an_error() {
-    use crate::pes::FrameSource as _;
+    use crate::packetizer::FrameSource as _;
     let packet = |sector: u64, stream_id, sub_stream_id, data: Vec<u8>, pts| PsPacket {
-        source: Some(crate::pes::SourcePos::at_byte(sector * 2048)),
+        source: Some(crate::packetizer::SourcePos::at_byte(sector * 2048)),
         stream_id,
         sub_stream_id,
         pts,
@@ -1965,7 +1965,7 @@ fn a_subtitle_cut_where_a_dvd_title_skips_a_cell_is_not_an_error() {
 
 #[test]
 fn video_the_assembler_gives_up_is_an_error() {
-    use crate::pes::FrameSource as _;
+    use crate::packetizer::FrameSource as _;
     let errors = |data: Vec<u8>| {
         let mut title = DiscTitle::empty();
         title.streams.push(crate::disc::Stream::Video(video_stream(

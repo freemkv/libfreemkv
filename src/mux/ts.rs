@@ -9,6 +9,7 @@
 use crate::consts::BD_SOURCE_PACKET_BYTES;
 
 use crate::consts::TS_PACKET_BYTES;
+use crate::packetizer::{Packet, SourcePos};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -24,32 +25,6 @@ const NULL_PID: u16 = 0x1FFF;
 pub(crate) const PIP_VIDEO_PIDS: std::ops::RangeInclusive<u16> = 0x1B00..=0x1B1F;
 // A continuity_counter repeats every 16 packets (4 bits).
 const CC_CYCLE: usize = 16;
-
-/// A reassembled PES packet with timestamp info.
-#[derive(Debug, Clone)]
-pub struct Packet {
-    /// MPEG-TS PID this packet belongs to.
-    pub pid: u16,
-    /// Presentation timestamp in 90kHz ticks (if present).
-    pub pts: Option<i64>,
-    /// Decode timestamp in 90kHz ticks (if present).
-    pub dts: Option<i64>,
-    /// Elementary stream data (video frame, audio frame, subtitle segment, etc.).
-    pub data: Vec<u8>,
-    /// Source position of this PES's first ES byte, stamped at the demux seam
-    /// from the producer's known stream offset. `None` when the demuxer was fed
-    /// without a base offset (callers that don't need provenance).
-    pub source: Option<crate::pes::SourcePos>,
-    /// True when one or more packets for this stream were lost before this PES —
-    /// a continuity break (CC gap, zeroed stretch or short PES) on a tracked PID,
-    /// or an externally-authored NULL-TS concealment marker (the mux itself no
-    /// longer emits such markers). This PES is the FIRST whose data is entirely
-    /// after the gap: a mid-frame loss drops the truncated partial and flags the
-    /// next complete PES; a loss on a PES boundary flags the PES starting after
-    /// it. Inter-coded video may reference lost data up to the next IRAP/IDR;
-    /// codec-parse consumers should drop forward to the next keyframe.
-    pub discontinuity: bool,
-}
 
 /// Per-PID PES reassembly state.
 struct PesAssembler {
@@ -110,7 +85,7 @@ struct PesAssembler {
     /// PUSI packet that began it), or `None` when no source base is threaded.
     /// Stamped at PES start, emitted on the completed packet — provenance is
     /// carried, never reconstructed downstream.
-    pes_source: Option<crate::pes::SourcePos>,
+    pes_source: Option<SourcePos>,
     /// Sticky "a gap occurred on this PID" flag. Set by a CC gap, a dropped
     /// partial PES, or the concealment marker; consumed by the NEXT
     /// PES this assembler completes — the first whose data is entirely post-gap —
@@ -174,7 +149,7 @@ impl PesAssembler {
         &mut self,
         pts: Option<i64>,
         dts: Option<i64>,
-        source: Option<crate::pes::SourcePos>,
+        source: Option<SourcePos>,
     ) -> Option<Packet> {
         let completed = if self.active && !self.buffer.is_empty() {
             let discontinuity = self.pending_discontinuity;
@@ -459,7 +434,7 @@ impl TsDemuxer {
 
     /// Like [`feed`](Self::feed) but records the absolute source byte offset of
     /// `data[0]` first, so every PES this batch completes is stamped with a
-    /// [`crate::pes::SourcePos`]. The single provenance-stamping entry point;
+    /// [`crate::packetizer::SourcePos`]. The single provenance-stamping entry point;
     /// the highway calls this with each batch's known source offset.
     pub fn feed_at(&mut self, base_offset: u64, data: &[u8]) -> Vec<Packet> {
         self.feed_base = base_offset;
@@ -469,9 +444,9 @@ impl TsDemuxer {
 
     /// Source position for a packet whose first byte is at `buf_offset` within
     /// the current feed buffer — `None` until a base has been threaded.
-    fn pkt_source(&self, buf_offset: usize) -> Option<crate::pes::SourcePos> {
+    fn pkt_source(&self, buf_offset: usize) -> Option<SourcePos> {
         self.has_base
-            .then(|| crate::pes::SourcePos::at_byte(self.feed_base + buf_offset as u64))
+            .then(|| SourcePos::at_byte(self.feed_base + buf_offset as u64))
     }
 
     fn feed_inner(&mut self, data: &[u8]) -> Vec<Packet> {
@@ -499,9 +474,9 @@ impl TsDemuxer {
             // The boundary packet's first byte sat `rem_len` bytes before the
             // current feed_base (in the previous buffer). Stamp it there — not
             // at `feed_base - 1`, which would be wrong by `rem_len - 1` bytes.
-            let src = self.has_base.then(|| {
-                crate::pes::SourcePos::at_byte(self.feed_base.saturating_sub(rem_len as u64))
-            });
+            let src = self
+                .has_base
+                .then(|| SourcePos::at_byte(self.feed_base.saturating_sub(rem_len as u64)));
             self.process_packet(&boundary, None, data, src, &mut completed);
             offset = need;
         }
@@ -594,7 +569,7 @@ impl TsDemuxer {
         packet: &[u8],
         at: Option<usize>,
         feed: &[u8],
-        source: Option<crate::pes::SourcePos>,
+        source: Option<SourcePos>,
         completed: &mut Vec<Packet>,
     ) {
         // Sync byte check skips malformed packets.

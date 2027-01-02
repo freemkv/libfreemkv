@@ -100,6 +100,8 @@ pub mod keysource;
 #[cfg(feature = "rip")]
 pub mod mux;
 #[cfg(feature = "rip")]
+pub(crate) mod packetizer;
+#[cfg(feature = "rip")]
 pub mod pes;
 #[cfg(feature = "rip")]
 pub(crate) mod platform;

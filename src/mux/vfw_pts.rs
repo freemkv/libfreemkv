@@ -12,7 +12,7 @@
 //! frame read after a waiting anchor waits with it.
 
 use crate::mux::codec::vc1;
-use crate::pes::Frame;
+use crate::packetizer::Frame;
 use std::collections::VecDeque;
 
 // Frames held behind one waiting anchor before it is placed from the frame period: high

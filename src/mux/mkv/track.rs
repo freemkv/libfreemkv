@@ -95,8 +95,8 @@ pub(crate) fn is_mappable(s: &crate::disc::Stream) -> bool {
 }
 
 // The pre-mux plan's reason `mkv://` leaves stream `s` out: no Matroska CodecID.
-pub(crate) fn fit_refusal(s: &crate::disc::Stream) -> Option<super::fit::SkipReason> {
-    use super::fit::SkipReason;
+pub(crate) fn fit_refusal(s: &crate::disc::Stream) -> Option<crate::packetizer::SkipReason> {
+    use crate::packetizer::SkipReason;
     (!is_mappable(s)).then_some(match s {
         crate::disc::Stream::Video(_) => SkipReason::UnmappableVideo,
         crate::disc::Stream::Audio(_) => SkipReason::UnmappableAudio,

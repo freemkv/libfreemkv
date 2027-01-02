@@ -15,7 +15,10 @@ use crate::disc::{
     MeasuredCicp, Resolution, SampleRate, Stream as DiscStream, VideoStream,
 };
 use crate::labels::LabelPurpose;
-use crate::pes::{Frame, FrameSource};
+use crate::mux::codec::ac3::ACMOD_CHANNELS;
+use crate::mux::codec::dolby::chan_loc_channels;
+use crate::mux::codec::dts_core::dts_hd_codec;
+use crate::packetizer::{Frame, FrameSource};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Display;
@@ -1373,7 +1376,7 @@ fn read_descriptor_len(b: &[u8], pos: &mut usize) -> usize {
     for _ in 0..4 {
         let Some(&byte) = b.get(*pos) else { break };
         *pos += 1;
-        // `|`↔`^` is equivalent here (same shape as `audio.rs`'s `BitReader::read`):
+        // `|`↔`^` is equivalent here (same shape as `dolby.rs`'s `BitReader::read`):
         // `len << 7` has zeros in its low 7 bits and `byte & 0x7F` is masked to
         // exactly those bits, so the operands never share a set bit.
         len = (len << 7) | (byte & 0x7F) as usize;
@@ -1439,7 +1442,7 @@ fn ac3_channels(b: &[u8]) -> Option<(u16, u16)> {
     // fscod(2) bsid(5) bsmod(3) acmod(3) lfeon(1) bit_rate_code(5) reserved(5)
     let b1 = *b.get(1)?;
     Some((
-        u16::from(super::audio::ACMOD_CHANNELS[usize::from((b1 >> 3) & 7)]),
+        u16::from(ACMOD_CHANNELS[usize::from((b1 >> 3) & 7)]),
         u16::from((b1 >> 2) & 1),
     ))
 }
@@ -1450,13 +1453,13 @@ fn ec3_channels(b: &[u8]) -> Option<(u16, u16)> {
     // data_rate(13) num_ind_sub(3), then fscod(2) bsid(5) res(1) asvc(1) bsmod(3)
     // acmod(3) lfeon(1) res(3) num_dep_sub(4) chan_loc-or-res(9 | 1).
     let b3 = *b.get(3)?;
-    let mut full = u16::from(super::audio::ACMOD_CHANNELS[usize::from((b3 >> 1) & 7)]);
+    let mut full = u16::from(ACMOD_CHANNELS[usize::from((b3 >> 1) & 7)]);
     let mut lfe = u16::from(b3 & 1);
     let b4 = *b.get(4)?;
     if (b4 >> 1) & 0x0F != 0 {
         let loc = ((b4 as u16 & 1) << 8) | *b.get(5)? as u16;
         let lfe2 = (loc >> 8) & 1;
-        full += super::audio::chan_loc_channels(loc) - lfe2;
+        full += chan_loc_channels(loc) - lfe2;
         lfe += lfe2;
     }
     Some((full, lfe))
@@ -1524,7 +1527,7 @@ fn dts_hd_variant<R: Read + Seek>(
     file.seek(SeekFrom::Start(offset))?;
     let mut au = vec![0u8; len as usize];
     file.read_exact(&mut au)?;
-    Ok(super::audio::dts_hd_codec(&au))
+    Ok(dts_hd_codec(&au))
 }
 
 /// Nearest standard frame rate (the muxer's table) to the mean `stts` delta, else `Unknown`.

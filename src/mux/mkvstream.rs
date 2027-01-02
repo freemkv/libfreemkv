@@ -27,7 +27,6 @@ pub(crate) use block::split_lacing;
 pub use probe::{
     MkvProbe, MkvProbeTrack, MkvTrackKind, parse_freemkv_version, probe_mkv, probe_mkv_with_cues,
 };
-pub(super) use track::vfw_is_wmv3;
 
 use ebml_read::{Counted, MAX_REFUSED_INFLATE, cut_short};
 use header::{MkvHeader, parse_mkv_header};
@@ -111,7 +110,7 @@ pub struct MkvStream {
     remap: Option<Vec<Option<usize>>>,
     /// DVD MPEG-2 multichannel extension tracks Matroska cannot store (no registered codec or
     /// BlockAddIDType carries 13818-3 `ext_frame`s); reported once their packets arrive.
-    excluded: super::ps::UnstoredExtensions,
+    excluded: crate::packetizer::UnstoredExtensions,
     /// Per muxer track: a frame for it arrived to be written.
     arrived: Vec<bool>,
     /// `title.streams` indices of the tracks whose every frame was left out.
@@ -171,7 +170,7 @@ impl MkvStream {
         // `title.streams` index → muxer track index (`None` = the dependent view,
         // which has no track). Streams after the dependent shift down by one.
         let mut stream_to_track: Vec<Option<usize>> = Vec::with_capacity(title.streams.len());
-        let excluded = super::ps::UnstoredExtensions::new(title, "Matroska");
+        let excluded = crate::packetizer::UnstoredExtensions::new(title, "Matroska");
         let mut unmapped = false;
         let declared = |s: &Stream| {
             let pid = s.pid();
@@ -318,7 +317,7 @@ impl MkvStream {
             arrived: vec![false; title.streams.len()],
             emptied: Vec::new(),
             mode: Mode::Write(WriteMode::Pending(Box::new(PendingMux {
-                timings: vec![crate::pes::TrackTiming::default(); tracks.len()],
+                timings: vec![crate::packetizer::TrackTiming::default(); tracks.len()],
                 writer,
                 tracks,
                 video_track,
@@ -327,7 +326,7 @@ impl MkvStream {
                 buffered_bytes: 0,
                 origin_lead_ns: 0,
                 dropped_pre_origin: 0,
-                flush: None,
+                lost: None,
             }))),
         })
     }
@@ -392,8 +391,8 @@ impl MkvStream {
     }
 }
 
-impl crate::pes::FrameSource for MkvStream {
-    fn read(&mut self) -> io::Result<Option<crate::pes::Frame>> {
+impl crate::packetizer::FrameSource for MkvStream {
+    fn read(&mut self) -> io::Result<Option<crate::packetizer::Frame>> {
         let read = self.read_ordered()?;
         // A damaged file that gave no frame must not pass for an empty title.
         if read.is_none()
@@ -410,7 +409,7 @@ impl crate::pes::FrameSource for MkvStream {
         &self.disc_title
     }
 
-    fn track_timing(&self, track: usize) -> crate::pes::TrackTiming {
+    fn track_timing(&self, track: usize) -> crate::packetizer::TrackTiming {
         let Mode::Read(rs) = &self.mode else {
             return Default::default();
         };
@@ -457,12 +456,12 @@ impl crate::pes::FrameSource for MkvStream {
     }
 }
 
-impl crate::pes::FrameSink for MkvStream {
-    fn write(&mut self, frame: &crate::pes::Frame) -> io::Result<()> {
+impl crate::packetizer::FrameSink for MkvStream {
+    fn write(&mut self, frame: &crate::packetizer::Frame) -> io::Result<()> {
         self.write_frame(Cow::Borrowed(frame))
     }
 
-    fn write_owned(&mut self, frame: crate::pes::Frame) -> io::Result<()> {
+    fn write_owned(&mut self, frame: crate::packetizer::Frame) -> io::Result<()> {
         self.write_frame(Cow::Owned(frame))
     }
 
@@ -534,7 +533,7 @@ impl crate::pes::FrameSink for MkvStream {
     fn set_track_timing(
         &mut self,
         track: usize,
-        timing: crate::pes::TrackTiming,
+        timing: crate::packetizer::TrackTiming,
     ) -> io::Result<()> {
         let p = match &mut self.mode {
             Mode::Write(WriteMode::Pending(p)) => p,

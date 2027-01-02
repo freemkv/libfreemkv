@@ -11,7 +11,7 @@ use super::coding::{CodingType, Mpeg2Coding, PictureInfo};
 use super::decodable::{DropCount, WRAP_NS};
 use super::startcode::{find_code, find_start_code};
 use super::{AccessUnit, CodecParser, pts_to_ns};
-use crate::mux::ts::Packet;
+use crate::packetizer::Packet;
 
 /// Sequence header start code suffix.
 const SEQ_HEADER_CODE: u8 = 0xB3;

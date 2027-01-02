@@ -1,24 +1,7 @@
 use super::*;
-
-/// A synthetic legacy AC-3 header: syncword, crc, fscod=0 (48k),
-/// frmsizecod, bsid=8, bsmod=0, acmod=7 (3/2), lfeon=1 → 5.1.
-// Underscores here mark BITFIELD boundaries in the header being built (e.g. a
-// 5-bit field then a 3-bit field), not thousands-style digit groups — regrouping
-// them uniformly would satisfy the lint by destroying the only thing they encode.
-#[allow(clippy::unusual_byte_groupings)]
-fn ac3_frame_5_1() -> Vec<u8> {
-    let mut f = vec![0x0B, 0x77, 0x00, 0x00];
-    // byte4: fscod(2)=0 | frmsizecod(6)=0b010110 (22)
-    f.push(0b00_010110);
-    // byte5: bsid(5)=8 (0b01000) | bsmod(3)=0
-    f.push(0b01000_000);
-    // byte6: acmod(3)=7 (0b111) | cmixlev(2) | surmixlev(2) | lfeon(1)...
-    // acmod=7 has centre (needs cmixlev) and surround (needs surmixlev):
-    // 111 | 00 | 00 | 1(lfeon) = 0b111_00_00_1
-    f.push(0b111_00_00_1);
-    f.push(0x00);
-    f
-}
+use crate::mux::codec::dolby::parse_dolby;
+use crate::mux::codec::dolby::tests::{ac3_frame_5_1, ac3_frame_distinct, eac3_frame_distinct};
+use crate::mux::codec::dts_core::dts_channel_layout;
 
 #[test]
 fn aac_config_maps_channel_configurations() {
@@ -358,31 +341,6 @@ fn dts_ext_sync_at_core_end_is_detected() {
 }
 
 #[test]
-fn dts_high_amode_channel_counts_are_declared() {
-    // DTS_AMODE_CH must declare the true count for AMODE 13→7, 14→8, 15→8 (ETSI
-    // TS 102 114 §5.3.1) — the old 10-entry table fell through `unwrap_or(6)`.
-    // Frame layout mirrors dts_core_5_1_and_ddts; AMODE splits f[7]<<2 | f[8]>>6.
-    let frame = |f7: u8, f8: u8| {
-        vec![
-            0x7F, 0xFE, 0x80, 0x01, 0x00, 0x05, 0xF2, f7, f8, 0x00, 0x00, 0x00,
-        ]
-    };
-    // AMODE 13 → base 7 channels.
-    let c = parse_dts(&frame(0xF3, 0x74)).expect("amode 13 parses");
-    assert_eq!(c.amode, 13);
-    assert!(!c.lfe);
-    assert_eq!(c.channels, 7, "AMODE 13 core is 7 channels, not 6");
-    // AMODE 14 → base 8 channels.
-    let c = parse_dts(&frame(0xF3, 0xB4)).expect("amode 14 parses");
-    assert_eq!(c.amode, 14);
-    assert_eq!(c.channels, 8, "AMODE 14 core is 8 channels, not 6");
-    // AMODE 15 → base 8 channels.
-    let c = parse_dts(&frame(0xF3, 0xF4)).expect("amode 15 parses");
-    assert_eq!(c.amode, 15);
-    assert_eq!(c.channels, 8, "AMODE 15 core is 8 channels, not 6");
-}
-
-#[test]
 fn ddts_core_size_clamps_instead_of_wrapping_to_zero() {
     // core_size = FSIZE + 1 with FSIZE 14 bits, so its maximum is 16384 — one
     // past the 14-bit ddts CoreSize field. Masking wrapped that to 0, telling a
@@ -436,99 +394,6 @@ fn ddts_multi_asset_flag_is_clear_for_a_single_asset_with_an_extension() {
     );
 }
 
-#[test]
-// The loop variable is the DOMAIN VALUE being checked (a DTS AMODE), not a cursor
-// into a collection — it's what the table is keyed by and the assertion names.
-// `.iter().enumerate()` would rename the thing under test to `i` and read worse.
-#[allow(clippy::needless_range_loop)]
-fn ddts_channel_layout_speaker_count_matches_declared_channels() {
-    // The `ddts` box carries BOTH a channel count and a 16-bit speaker mask; a
-    // decoder may trust either, so they must agree for all 16 AMODEs. Paired
-    // mask bits (ETSI TS 102 114) contribute 2 speakers, single bits 1; LFE (bit3) is added separately.
-    const SPEAKERS_PER_BIT: [u8; 16] = [
-        1, // bit0  C
-        2, // bit1  L/R
-        2, // bit2  Ls/Rs
-        0, // bit3  LFE      (counted separately)
-        1, // bit4  Cs
-        2, // bit5  Lh/Rh
-        2, // bit6  Lsr/Rsr
-        1, // bit7  Ch
-        1, // bit8  Oh
-        2, // bit9  Lc/Rc
-        2, // bit10 Lw/Rw
-        2, // bit11 Lss/Rss
-        0, // bit12 LFE2     (counted separately)
-        2, // bit13 Lhs/Rhs
-        1, // bit14 Chr
-        2, // bit15 Lhr/Rhr
-    ];
-    let speakers = |mask: u16| -> u8 {
-        (0..16)
-            .filter(|b| mask & (1 << b) != 0)
-            .map(|b| SPEAKERS_PER_BIT[b])
-            .sum()
-    };
-
-    for amode in 0..=15usize {
-        let mask = dts_channel_layout(amode, false);
-        assert_eq!(
-            speakers(mask),
-            DTS_AMODE_CH[amode],
-            "AMODE {amode}: mask {mask:#06x} describes {} speakers but \
-                 DTS_AMODE_CH declares {} — the ddts box contradicts itself",
-            speakers(mask),
-            DTS_AMODE_CH[amode],
-        );
-        // LFE must be additive: same speakers plus the LFE bit, nothing else.
-        let with_lfe = dts_channel_layout(amode, true);
-        assert_eq!(
-            with_lfe,
-            mask | 0x0008,
-            "AMODE {amode}: LFE must only set bit3"
-        );
-    }
-}
-
-// Pins each AMODE's exact speaker mask (ETSI TS 102 114 table); the count
-// check above cannot tell two same-count AMODEs (11 vs 12) apart.
-#[test]
-fn ddts_channel_layout_masks_are_exact_per_amode() {
-    let expect: [u16; 16] = [
-        0x0001, 0x0002, 0x0002, 0x0002, 0x0002, 0x0003, 0x0012, 0x0013, 0x0006, 0x0007, 0x0206,
-        0x0143, 0x0053, 0x0207, 0x0246, 0x0217,
-    ];
-    for (amode, want) in expect.iter().enumerate() {
-        assert_eq!(dts_channel_layout(amode, false), *want, "AMODE {amode}");
-        assert_eq!(
-            dts_channel_layout(amode, true),
-            *want | 0x0008,
-            "AMODE {amode}+LFE"
-        );
-    }
-}
-
-#[test]
-fn dts_reserved_amode_is_rejected_not_guessed() {
-    // AMODE (6 bits) 16..=63 are RESERVED — no channel count/mask is known; the
-    // old code guessed 6 channels. amode = (f[7]&0x0F)<<2 | (f[8]>>6); f[7] low
-    // nibble 0b0100 gives amode 16..19 depending on f[8]'s top bits (SFREQ stays 13).
-    let frame = |f7: u8, f8: u8| {
-        vec![
-            0x7F, 0xFE, 0x80, 0x01, 0x00, 0x05, 0xF2, f7, f8, 0x00, 0x00, 0x00,
-        ]
-    };
-    for (f7, f8, amode) in [(0xF4, 0x34, 16), (0xF4, 0xF4, 19), (0xFF, 0xF4, 63)] {
-        assert!(
-            parse_dts(&frame(f7, f8)).is_none(),
-            "reserved AMODE {amode} must not parse"
-        );
-    }
-    // The boundary below it still parses, so the guard is not over-broad.
-    let c = parse_dts(&frame(0xF3, 0xF4)).expect("AMODE 15 is valid and must parse");
-    assert_eq!(c.amode, 15);
-}
-
 // ── (E-)AC-3 bit-field extraction ──────────────────────────────────────
 // Fixtures give every BSI field a DISTINCT value (unlike `ac3_frame_5_1`, which
 // hides a dropped bit/wrong-lane read), read back from the EMITTED payload.
@@ -543,29 +408,6 @@ fn dac3_payload(b: &[u8]) -> [u8; 3] {
 fn dec3_payload(b: &[u8]) -> [u8; 5] {
     assert_eq!(&b[4..8], b"dec3");
     [b[8], b[9], b[10], b[11], b[12]]
-}
-
-/// AC-3 syncframe with every BSI field distinct: fscod=1 (44.1 kHz),
-/// frmsizecod=37 (bit_rate_code 18), bsid=8, bsmod=5, acmod=6 (2/2),
-/// lfeon=1 -> 4.1 = 5 channels.
-fn ac3_frame_distinct() -> Vec<u8> {
-    vec![0x0B, 0x77, 0x00, 0x00, 0x65, 0x45, 0xC4, 0x00]
-}
-
-#[test]
-fn ac3_bsi_fields_are_extracted_from_their_own_lanes() {
-    let c = parse_dolby(&ac3_frame_distinct()).expect("parsed");
-    // fscod is byte4 bits 7-6: shifting the other way yields 0 → 48 kHz.
-    assert_eq!(c.fscod, 1, "fscod = byte4 >> 6");
-    assert_eq!(c.sample_rate, 44_100, "FSCOD_RATES[1]");
-    assert_eq!(c.bsid, 8);
-    // bsmod is byte5 bits 2-0, MASKED off bsid: `|` instead of `&` leaks
-    // bsid into it (0x45 | 0x07 = 71, not 5).
-    assert_eq!(c.bsmod, 5, "bsmod = byte5 & 0x07");
-    assert_eq!(c.acmod, 6, "2/2");
-    assert!(c.lfeon);
-    assert_eq!(c.channels, 5, "2/2 + LFE");
-    assert_eq!(c.bit_rate_code, 18, "frmsizecod 37 >> 1");
 }
 
 #[test]
@@ -605,111 +447,12 @@ fn dac3_truncates_an_oversized_field_instead_of_bleeding_into_its_neighbour() {
 }
 
 #[test]
-fn ac3_optional_mix_level_fields_are_skipped_exactly_when_present() {
-    // A/52 §5.4.2: cmixlev present iff (acmod&0x1) && acmod!=0x1; surmixlev iff
-    // acmod&0x4. A wrongly skipped/kept 2-bit field shifts `lfeon`, reading LFE
-    // and channel count from the wrong lane. acmod=3: byte6=011|cmixlev01|lfeon1|00=0x6C.
-    let c = parse_dolby(&[0x0B, 0x77, 0x00, 0x00, 0x00, 0x40, 0x6C, 0x00]).expect("parsed");
-    assert_eq!(c.acmod, 3);
-    assert!(c.lfeon, "acmod 3 has no surmixlev to skip");
-    assert_eq!(c.channels, 4, "3/0 + LFE");
-    // acmod=4 (2/1): surround, no centre → surmixlev present, cmixlev not.
-    // byte6 = 100 | surmixlev 01 | lfeon 1 | pad 00 = 0x8C
-    let c = parse_dolby(&[0x0B, 0x77, 0x00, 0x00, 0x00, 0x40, 0x8C, 0x00]).expect("parsed");
-    assert_eq!(c.acmod, 4);
-    assert!(c.lfeon, "acmod 4's surmixlev must be skipped");
-    assert_eq!(c.channels, 4, "2/1 + LFE");
-    // acmod=6 (2/2): surround, no centre — same rule, LFE still found.
-    let c = parse_dolby(&ac3_frame_distinct()).expect("parsed");
-    assert!(c.lfeon);
-}
-
-#[test]
-fn dolby_syncword_needs_both_bytes() {
-    // 0x0B alone is not a syncframe. Matching on either byte anchors the parse
-    // two bytes early, so every BSI field reads from the wrong offset — bsid 0
-    // instead of 8, an entirely different stream description from the same buffer.
-    let mut f = vec![0x0B, 0x00];
-    f.extend_from_slice(&ac3_frame_5_1());
-    let c = parse_dolby(&f).expect("parsed at the real syncword");
-    assert_eq!(c.bsid, 8, "sync is 0x0B77, not 0x0B or 0x77");
-    assert_eq!(c.acmod, 7);
-    assert_eq!(c.channels, 6);
-}
-
-#[test]
-fn dolby_frame_shorter_than_the_bsi_is_refused_not_indexed() {
-    // The length guard is `< 6` because byte 5 (bsid) is read immediately
-    // after it. Five bytes must be refused; six must still parse.
-    assert!(
-        parse_dolby(&[0x0B, 0x77, 0x00, 0x00, 0x00]).is_none(),
-        "5 bytes cannot hold the bsid byte"
-    );
-    // Exactly 6 bytes is the smallest E-AC-3 header this can read, and it
-    // must NOT be refused: the guard is `<`, not `<=`.
-    let c = parse_dolby(&eac3_frame_fscod3()).expect("6 bytes is enough for the Annex-E BSI");
-    assert_eq!(c.bsid, 16);
-}
-
-#[test]
-fn parse_eac3_refuses_a_frame_shorter_than_its_own_header() {
-    // `parse_dolby` guards this today, but `parse_eac3` reads f[5] and so
-    // owns the same precondition independently; if the caller's guard ever
-    // moves, this one must still refuse rather than panic.
-    assert!(parse_eac3(&[0x0B, 0x77, 0x00, 0x00, 0x00]).is_none());
-    assert!(parse_eac3(&eac3_frame_fscod3()).is_some(), "6 bytes parses");
-}
-
-/// Annex-E syncframe with every field distinct: frmsiz=0x123 (292 words
-/// -> 584 bytes), fscod=1 (44.1 kHz), numblkscod=0 (1 block -> 256 samples),
-/// acmod=5 (3/1), lfeon=1 -> 5 channels, bsid=16.
-fn eac3_frame_distinct() -> Vec<u8> {
-    vec![0x0B, 0x77, 0x01, 0x23, 0x4B, 0x80, 0x00]
-}
-
-/// Annex-E syncframe with fscod=3 — the reduced-sample-rate path, which no
-/// other fixture reaches. fscod2=2 -> 16 kHz, 6 blocks; acmod=2, lfeon=0.
-fn eac3_frame_fscod3() -> Vec<u8> {
-    vec![0x0B, 0x77, 0x00, 0x0F, 0xE4, 0x80]
-}
-
-#[test]
-fn eac3_bsi_fields_are_extracted_from_their_own_lanes() {
-    let c = parse_dolby(&eac3_frame_distinct()).expect("parsed");
-    assert_eq!(c.bsid, 16);
-    assert_eq!(c.fscod, 1, "byte4 bits 7-6");
-    assert_eq!(c.sample_rate, 44_100);
-    assert_eq!(c.acmod, 5, "3/1: byte4 bits 3-1");
-    assert!(c.lfeon, "byte4 bit 0");
-    assert_eq!(c.channels, 5, "3/1 + LFE");
-    // data_rate exercises frmsiz (11 bits across bytes 2-3) and numblkscod (byte4
-    // bits 5-4) together: 584B/256 samples @44.1kHz = 584·8·44100/256/1000 = 804 kbit/s.
-    // Dropping frmsiz's high 3 bits, or reading numblkscod as 3 blocks not 1, moves it.
-    assert_eq!(c.data_rate_kbps, 804);
-}
-
-#[test]
 fn dec3_payload_packs_each_field_at_its_spec_offset() {
     // ETSI TS 102 366 Annex F.6.1, EC3SpecificBox (40 bits, one independent
     // substream): data_rate(13)=804 num_ind_sub(3)=0 fscod(2)=1 bsid(5)=16
     // reserved/asvc/bsmod(3)=0 acmod(3)=5 lfeon(1)=1 num_dep_sub(4)=0 → 19 20 60 0B 00.
     let c = parse_dolby(&eac3_frame_distinct()).expect("parsed");
     assert_eq!(dec3_payload(&dec3_box(&c)), [0x19, 0x20, 0x60, 0x0B, 0x00]);
-}
-
-#[test]
-fn eac3_fscod3_selects_the_reduced_rate_table_by_fscod2() {
-    // ETSI TS 102 366 Annex E.1.3.4: when fscod==3, the numblkscod bits become
-    // fscod2 instead, indexing a DIFFERENT rate table (frame always 6 blocks).
-    // fscod2=2 → 16 kHz; read as numblkscod or wrong-masked, this lands on 24 kHz.
-    let c = parse_dolby(&eac3_frame_fscod3()).expect("parsed");
-    assert_eq!(c.fscod, 3);
-    assert_eq!(c.sample_rate, 16_000, "EAC3_REDUCED_RATES[fscod2=2]");
-    assert_eq!(c.acmod, 2);
-    assert!(!c.lfeon);
-    assert_eq!(c.channels, 2);
-    // 6 blocks (1536 samples), 32 bytes → 32·8·16000/1536/1000 = 2 kbit/s.
-    assert_eq!(c.data_rate_kbps, 2, "fscod3 frames are always 6 blocks");
 }
 
 // ── DTS core header + ddts arithmetic ────────────────────────────────────
@@ -730,68 +473,6 @@ fn ddts_bitrates(b: &[u8]) -> (u32, u32) {
         u32::from_be_bytes([b[12], b[13], b[14], b[15]]),
         u32::from_be_bytes([b[16], b[17], b[18], b[19]]),
     )
-}
-
-#[test]
-fn dts_core_sync_needs_all_four_bytes() {
-    // 0x7FFE8001 is a 32-bit sync; a partial match (leading 0x7F or trailing
-    // 0x8001) anchors the parse wrong, so every field after it is read from the
-    // wrong offset: AMODE 4 (2 ch) instead of 9 (5.1) out of the same buffer.
-    let mut f = vec![0x7F, 0x00, 0x80, 0x01];
-    f.extend_from_slice(&[
-        0x7F, 0xFE, 0x80, 0x01, 0x00, 0x3C, 0x05, 0xF2, 0x77, 0x00, 0x02, 0x00,
-    ]);
-    let c = parse_dts(&f).expect("parsed at the real core sync");
-    assert_eq!(c.amode, 9, "sync is 0x7FFE8001, not a prefix of it");
-    assert_eq!(c.channels, 6);
-    assert_eq!(c.sample_rate, 48_000);
-    assert_eq!(c.core_size, 96);
-}
-
-#[test]
-fn dts_frame_shorter_than_the_core_header_is_refused_not_indexed() {
-    // The guard is `< 11` because byte 10 (LFF) is read after it. Ten bytes
-    // must be refused; eleven — the exact header length — must still parse.
-    let short = vec![0x7F, 0xFE, 0x80, 0x01, 0x01, 0x3F, 0x00, 0x02, 0x74, 0x00];
-    assert_eq!(short.len(), 10);
-    assert!(parse_dts(&short).is_none(), "10 bytes cannot hold LFF");
-    let exact = vec![
-        0x7F, 0xFE, 0x80, 0x01, 0x01, 0x3F, 0x00, 0x02, 0x74, 0x00, 0x0A,
-    ];
-    assert_eq!(exact.len(), 11);
-    let c = parse_dts(&exact).expect("11 bytes is the full core header");
-    assert!(c.lfe, "LFF is the last field the guard covers");
-}
-
-/// A DTS core whose split fields all have their high parts set, so a lost
-/// high bit is visible: NBLKS=79 -> 2560 samples; FSIZE=0x3000 -> core 12289.
-fn dts_frame_high_bits_set() -> Vec<u8> {
-    vec![
-        0x7F, 0xFE, 0x80, 0x01, 0x01, 0x3F, 0x00, 0x02, 0x74, 0x00, 0x0A, 0x00,
-    ]
-}
-
-#[test]
-fn dts_split_fields_keep_their_high_bits() {
-    // NBLKS (7 bits, bytes 4-5) and FSIZE (14 bits, bytes 5-7; ETSI TS 102 114
-    // §5.3.1) straddle byte boundaries. Shifting the high part wrong drops it
-    // silently: 79 blocks becomes 15, a 12289-byte core becomes 1 — into the bitrate.
-    let c = parse_dts(&dts_frame_high_bits_set()).expect("parsed");
-    assert_eq!(c.frame_samples, 2560, "NBLKS 79 → (79+1)·32");
-    assert_eq!(c.core_size, 12_289, "FSIZE 0x3000 + 1");
-    assert_eq!(c.amode, 9);
-    assert_eq!(c.sample_rate, 48_000);
-}
-
-#[test]
-fn dts_lff_is_masked_out_of_its_neighbours_not_xored() {
-    // LFF is 2 bits at byte10 bits 2-1; byte10=0x0A also sets bit3, so `>>1`
-    // gives 0b101 and only a MASK isolates LFF=1. The 5.1 fixtures can't catch
-    // an XOR bug here (0b110=2 is also "LFE present"); this drops a channel instead.
-    let c = parse_dts(&dts_frame_high_bits_set()).expect("parsed");
-    assert!(c.lfe, "LFF = 1");
-    assert_eq!(c.channels, 6, "AMODE 9 (5 ch) + LFE");
-    assert_eq!(c.channel_layout & 0x0008, 0x0008, "LFE bit in the mask");
 }
 
 #[test]
@@ -961,33 +642,10 @@ fn an_ac3_core_with_a_dependent_is_ec3() {
 }
 
 #[test]
-#[allow(clippy::unusual_byte_groupings)]
-fn ac3_dsurmod_and_mono_mix_fields_are_handled() {
-    let parse = |byte6: u8| {
-        let c = parse_dolby(&[0x0B, 0x77, 0x00, 0x00, 0x00, 0x40, byte6, 0x00]).expect("parsed");
-        (c.acmod, c.lfeon, c.channels)
-    };
-    // acmod 2 carries dsurmod before lfeon.
-    assert_eq!(parse(0b010_10_0_00), (2, false, 2));
-    // acmod 1 has no cmixlev: lfeon follows it directly.
-    assert_eq!(parse(0b001_1_0000), (1, true, 2));
-}
-
-#[test]
 fn e_ac3_labelled_as_ac3_is_written_as_ec3() {
     let e = dolby_dts_sample_entry(Codec::Ac3, &eac3_frame_5_1(), 48_000).expect("entry built");
     assert_eq!(&e[4..8], b"ec-3");
     assert!(e.windows(4).any(|w| w == b"dec3"));
-}
-
-// DTS-ES: the XCh extension adds a rear centre to the core.
-#[test]
-fn a_dts_es_rear_centre_is_declared() {
-    use crate::mux::codec::dts::tests::dts_au;
-    let es = parse_dts(&dts_au(9, 1, true, None)).expect("parsed");
-    assert_eq!((es.channels, es.channel_layout & 0x0010), (7, 0x0010));
-    let core = parse_dts(&dts_au(9, 1, false, None)).expect("parsed");
-    assert_eq!((core.channels, core.channel_layout & 0x0010), (6, 0));
 }
 
 #[test]

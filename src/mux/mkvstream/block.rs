@@ -191,7 +191,7 @@ pub(super) fn parse_block(
     ts_scale_ns: i64,
     tracks: &TrackTable,
     duration_ns: Option<u64>,
-) -> io::Result<Vec<crate::pes::Frame>> {
+) -> io::Result<Vec<crate::packetizer::Frame>> {
     let mut refused_left = MAX_REFUSED_INFLATE;
     parse_block_counted(
         block.to_vec(),
@@ -206,7 +206,7 @@ pub(super) fn parse_block(
 }
 
 // A block's frames, and the sizes of those that could not be undone.
-pub(super) type Undone = (Vec<crate::pes::Frame>, Vec<u64>);
+pub(super) type Undone = (Vec<crate::packetizer::Frame>, Vec<u64>);
 
 // `parse_block_raw` plus the encoded sizes of frames whose ContentEncoding could not be undone
 // (corrupt zlib, past the size cap): those frames are dropped, never passed on raw.
@@ -287,7 +287,7 @@ fn parse_block_raw(
     tracks: &TrackTable,
     duration_ns: Option<u64>,
     warned: &mut bool,
-) -> io::Result<Vec<crate::pes::Frame>> {
+) -> io::Result<Vec<crate::packetizer::Frame>> {
     if block.len() < 4 {
         return Ok(Vec::new());
     }
@@ -325,7 +325,7 @@ fn parse_block_raw(
         // The block's own buffer becomes the frame: only its header is taken off.
         let mut data = block;
         data.drain(..vl + 3);
-        return Ok(vec![crate::pes::Frame {
+        return Ok(vec![crate::packetizer::Frame {
             discard_padding_ns: 0,
             coding: None,
             source: None,
@@ -378,7 +378,7 @@ fn parse_block_raw(
             .unwrap_or(0)
             .saturating_mul(i as u64)
             .min(i64::MAX as u64) as i64;
-        out.push(crate::pes::Frame {
+        out.push(crate::packetizer::Frame {
             discard_padding_ns: 0,
             coding: None,
             source: None,

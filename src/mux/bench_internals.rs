@@ -7,11 +7,12 @@ use std::io::{self, Seek, Write};
 
 use super::codec::{CodecParser, parser_for_codec};
 use super::mkv::{MkvMuxer, MkvTrack};
-use super::ts::{Packet, TsDemuxer};
+use super::ts::TsDemuxer;
 use crate::disc::{
     AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose, Resolution,
     SampleRate, Stream, VideoStream,
 };
+use crate::packetizer::Packet;
 
 /// BD-TS demuxer: counts what each feed completes instead of handing the packets out.
 pub struct TsDemux(TsDemuxer);

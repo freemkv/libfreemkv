@@ -1,5 +1,5 @@
-//! The PES half of the pipeline: inputs implement [`crate::pes::FrameSource`] (read a format →
-//! PES frames), outputs [`crate::pes::FrameSink`] (write PES frames → a format). Every input
+//! The frame half of the pipeline: inputs implement [`crate::pes::PesSource`] (read a format →
+//! frames), outputs [`crate::pes::PesSink`] (write frames → a format). Every input
 //! scheme opens through [`open_source`] / [`input`], every output through [`output`].
 //!
 //! ```no_run
@@ -84,8 +84,9 @@ pub mod __bench;
 // `demux://`/`fvi://` sinks are built internally by `output()`; not public API.
 // The provenance types ARE public: `output()` takes a `SourceInfo` so an `fvi://`
 // destination records the INPUT it was built from (§6.2), not the file written.
+pub use crate::packetizer::{FitReport, SkipReason};
 pub use driver::{MuxOptions, MuxOutcome, mux_url, mux_with_keys};
-pub use fit::{FitReport, SkipReason, fit_report};
+pub use fit::fit_report;
 pub use m2ts::M2tsStream;
 pub use mkvstream::{
     MkvProbe, MkvProbeTrack, MkvStream, MkvTrackKind, parse_freemkv_version, probe_mkv,

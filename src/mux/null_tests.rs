@@ -1,5 +1,5 @@
 use super::*;
-use crate::pes::FrameSink;
+use crate::packetizer::FrameSink;
 use crate::test_util::parts::pes_frame;
 
 /// Verify NullStream routes through the `Stream` trait object cleanly.
@@ -20,7 +20,7 @@ fn finish_is_idempotent_and_write_after_finish_ok() {
     let mut sink = NullStream;
     sink.finish().unwrap();
     sink.finish().unwrap();
-    let frame = crate::pes::Frame {
+    let frame = crate::packetizer::Frame {
         duration_ns: Some(1000),
         ..pes_frame(3, 42, false, vec![0xFF; 4096])
     };

@@ -1,5 +1,5 @@
 use super::*;
-use crate::mux::ts::Packet;
+use crate::packetizer::Packet;
 use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
@@ -665,7 +665,7 @@ fn h264_populates_measured_coding_type_and_source() {
     use super::super::coding::CodingType;
     // Slice-header body = first_mb_in_slice=0 ('1') then slice_type ue(v):
     // 0x88='1 0001000'->I (7); 0x98='1 00110..'->P (5); 0x9C='1 00111..'->B (6).
-    let src = crate::pes::SourcePos::at_byte(8192);
+    let src = crate::packetizer::SourcePos::at_byte(8192);
     let parse = |nal_type: u8, body: u8| {
         let mut p = primed();
         let mut pe = make_pes(h264_nal(nal_type, &[body]), Some(0));
@@ -2622,4 +2622,24 @@ fn a_keyframe_repeats_all_its_parameter_sets_or_none() {
     assert!(bare < 16, "{bare}");
     let lengths = frames.iter().map(|f| f.data.len());
     assert_eq!(lengths.filter(|&n| n != full && n != bare).max(), None);
+}
+
+#[test]
+fn an_mvc_anchor_is_read_from_the_first_nal_type_20() {
+    let au = |nals: &[&[u8]]| {
+        let mut out = Vec::new();
+        for n in nals {
+            out.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            out.extend_from_slice(n);
+        }
+        out
+    };
+    // anchor_pic_flag, then a non-IDR that is no anchor, then an IDR, then an SVC NAL.
+    assert!(mvc_anchor(&au(&[&[0x14, 0x40, 0x00, 0x04]])));
+    assert!(!mvc_anchor(&au(&[&[0x14, 0x40, 0x00, 0x00]])));
+    assert!(mvc_anchor(&au(&[&[0x14, 0x00, 0x00, 0x00]])));
+    assert!(!mvc_anchor(&au(&[&[0x14, 0x80, 0x00, 0x04]])));
+    assert!(mvc_anchor(&au(&[&[0x18], &[0x14, 0x40, 0x00, 0x04]])));
+    assert!(!mvc_anchor(&au(&[&[0x65, 0x00, 0x00, 0x04]])));
+    assert!(!mvc_anchor(&[0, 0, 0, 9, 0x14]));
 }

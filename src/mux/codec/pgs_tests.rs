@@ -6,7 +6,7 @@ use super::*;
 use crate::disc::Codec;
 use crate::mux::mkv::{MkvMuxer, MkvTrack};
 use crate::mux::mkvstream::MkvStream;
-use crate::pes::{Frame, FrameSource, SourcePos};
+use crate::packetizer::{Frame, FrameSource, SourcePos};
 use crate::test_util::parts::{pes_frame, pes_packet, subtitle_stream};
 use std::io::Cursor;
 use std::path::Path;
@@ -520,8 +520,10 @@ fn pes_wire_roundtrip_preserves_clear_payload_and_zero_duration() {
             ..pes_frame(2, frame.pts_ns, true, frame.data.clone())
         };
         let mut wire = Vec::new();
-        pes.serialize(&mut wire).unwrap();
-        let result = Frame::deserialize(&mut wire.as_slice()).unwrap().unwrap();
+        crate::pes::serialize(&pes, &mut wire).unwrap();
+        let result = crate::pes::deserialize(&mut wire.as_slice())
+            .unwrap()
+            .unwrap();
         assert_eq!(result.track, 2);
         assert_eq!(result.pts, frame.pts_ns);
         assert_eq!(result.data, frame.data);

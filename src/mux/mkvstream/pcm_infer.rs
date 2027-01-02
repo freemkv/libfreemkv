@@ -42,7 +42,7 @@ enum PcmFit {
 
 // Which of 2/3 bytes per sample fits every block's size and the bytes over the
 // measured span, allowing two timestamp ticks of quantisation error.
-fn pcm_depth_fit(frames: &[&crate::pes::Frame], info: PcmInfer, tick_ns: i64) -> PcmFit {
+fn pcm_depth_fit(frames: &[&crate::packetizer::Frame], info: PcmInfer, tick_ns: i64) -> PcmFit {
     let ch = u64::from(info.channels.max(1));
     let mut fits = [2u64, 3].map(|w| {
         frames
@@ -71,7 +71,7 @@ fn pcm_depth_fit(frames: &[&crate::pes::Frame], info: PcmInfer, tick_ns: i64) ->
 // `(bytes, ns)` of the longest run without a gap whose end time is known: a later frame's
 // timestamp, or the last frame's plus its duration. A step longer than the frames before it
 // last at 16 bits (`slowest` bytes per ns, `err` ns of rounding) is a gap.
-fn pcm_span(frames: &[&crate::pes::Frame], slowest: f64, err: i64) -> Option<(u64, i64)> {
+fn pcm_span(frames: &[&crate::packetizer::Frame], slowest: f64, err: i64) -> Option<(u64, i64)> {
     let mut start = frames.first()?.pts;
     let mut prev = start;
     // Bytes of the run, and of its frames since the last timestamp step.
@@ -147,7 +147,7 @@ impl MkvStream {
         let mut open: Vec<bool> = (self.disc_title.streams.iter())
             .map(|s| matches!(s, crate::disc::Stream::Audio(a) if a.codec == Codec::Dts))
             .collect();
-        let mut buffered: Vec<crate::pes::Frame> = Vec::new();
+        let mut buffered: Vec<crate::packetizer::Frame> = Vec::new();
         let mut bytes = 0usize;
         while open.contains(&true) && bytes < DTS_PROBE_BYTES && buffered.len() < PROBE_MAX_FRAMES {
             let Some(f) = self.read_ahead()? else { break };
@@ -155,7 +155,7 @@ impl MkvStream {
             if !f.data.is_empty()
                 && let Some(slot) = open.get_mut(f.track)
                 && std::mem::replace(slot, false)
-                && let Some(codec) = super::super::mp4::dts_hd_codec(&f.data)
+                && let Some(codec) = crate::mux::codec::dts_core::dts_hd_codec(&f.data)
                 && let Some(crate::disc::Stream::Audio(a)) =
                     self.disc_title.streams.get_mut(f.track)
             {
@@ -174,7 +174,7 @@ impl MkvStream {
     // Decide the depth of each PCM track without BitDepth from its first blocks. Read-ahead
     // stops at PCM_PROBE_BYTES, PROBE_MAX_FRAMES in all, or PCM_PROBE_FRAMES of the track.
     pub(super) fn resolve_pcm_depths(&mut self) -> io::Result<()> {
-        let mut buffered: Vec<crate::pes::Frame> = Vec::new();
+        let mut buffered: Vec<crate::packetizer::Frame> = Vec::new();
         // Indices into `buffered` per track, so a probe step never rescans every frame.
         let mut by_track: Vec<Vec<usize>> = Vec::new();
         // Track of the last frame read; `None` = consider every track.
@@ -232,7 +232,7 @@ impl MkvStream {
     // track `only` when set). Past the budget, an ambiguous span takes the common 16-bit default.
     fn try_infer_pcm(
         &self,
-        frames: &[crate::pes::Frame],
+        frames: &[crate::packetizer::Frame],
         by_track: &[Vec<usize>],
         end: ProbeEnd,
         only: Option<usize>,
@@ -279,7 +279,7 @@ impl MkvStream {
     fn apply_pcm_decisions(
         &mut self,
         decided: &[(usize, Option<u64>)],
-        buffered: &mut [crate::pes::Frame],
+        buffered: &mut [crate::packetizer::Frame],
     ) {
         let Mode::Read(rs) = &mut self.mode else {
             return;

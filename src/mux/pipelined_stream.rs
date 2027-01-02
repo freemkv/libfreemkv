@@ -1,7 +1,7 @@
 //! `PipelinedPesStream` — the read-side of the freemkv mux highway.
 //!
 //! Given the demux thread's batches and a set of codec
-//! parsers, this struct implements [`crate::pes::FrameSource`] by running codec
+//! parsers, this struct implements [`crate::packetizer::FrameSource`] by running codec
 //! parse on the caller's thread and emitting `Frame`s one at a time.
 //!
 //! ```text
@@ -12,9 +12,9 @@
 
 use super::codec::CodecParser;
 use super::demux_thread::DemuxBatch;
-use super::ts::Packet;
 use crate::disc::DiscTitle;
-use crate::pes::{Frame, FrameSource};
+use crate::packetizer::Packet;
+use crate::packetizer::{Frame, FrameSource};
 use crate::sector::prefetched::PrefetchShell;
 use crossbeam_channel::Receiver;
 use std::io;
@@ -385,10 +385,10 @@ impl PipelinedPesStream {
         let is_mvc = self.is_mvc.get(track).copied().unwrap_or(false);
         for frame in self.parsed.drain(..) {
             let gate = self.resync.get_mut(track).filter(|_| gated);
-            let anchor = is_mvc && super::resync::mvc_anchor(&frame.data);
+            let anchor = is_mvc && super::codec::h264::mvc_anchor(&frame.data);
             if gate_admits(gate, track, pid, is_video, anchor, &frame) {
                 self.pending_frames
-                    .push_back(Frame::from_codec_frame(track, frame));
+                    .push_back(Frame::from_unit(track, frame));
             }
         }
     }

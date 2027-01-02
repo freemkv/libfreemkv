@@ -1,5 +1,5 @@
 use super::*;
-use crate::pes::{FrameSink as _, FrameSource as _};
+use crate::packetizer::{FrameSink as _, FrameSource as _};
 use crate::test_util::parts::{pes_frame, video_stream};
 
 // The pub type keeps the auto traits it had when it held Stdin/Stdout.
@@ -91,7 +91,7 @@ fn input_default_title_is_empty() {
     assert_eq!(s.codec_private(0), None);
 }
 
-fn frame(data: &[u8]) -> crate::pes::Frame {
+fn frame(data: &[u8]) -> crate::packetizer::Frame {
     pes_frame(0, 7, true, data.to_vec())
 }
 
@@ -121,7 +121,7 @@ impl Write for Shared {
 fn header_round_trips_and_gates_readiness() {
     let out = Shared::default();
     let mut w = StdioStream::from_writer(&title_with_codec_privates(), Box::new(out.clone()));
-    let timing = crate::pes::TrackTiming {
+    let timing = crate::packetizer::TrackTiming {
         codec_delay_ns: 5,
         seek_preroll_ns: 9,
     };
@@ -162,7 +162,7 @@ fn frame_padding_follows_the_header_version() {
         let out = Shared::default();
         let mut w = StdioStream::from_writer(&title_with_codec_privates(), Box::new(out.clone()));
         if timed {
-            let timing = crate::pes::TrackTiming {
+            let timing = crate::packetizer::TrackTiming {
                 codec_delay_ns: 5,
                 seek_preroll_ns: 9,
             };
@@ -222,7 +222,7 @@ fn empty_input_has_no_metadata() {
 fn non_fmkv_input_is_no_metadata() {
     for lead in [&[0x00u8][..], b"FMKX\0\x01\0\0"] {
         let mut bytes = lead.to_vec();
-        frame(&[4, 5]).serialize(&mut bytes).unwrap();
+        crate::pes::serialize(&frame(&[4, 5]), &mut bytes).unwrap();
         let e = reader(bytes).read().unwrap_err();
         assert_eq!(code(&e), Some(crate::error::E_NO_METADATA), "{lead:?}");
     }
@@ -234,7 +234,7 @@ fn non_fmkv_input_is_no_metadata() {
 fn failed_header_is_not_retried_as_frames() {
     let mut bytes = b"FMKV\0\x01\0\0".to_vec();
     bytes.extend_from_slice(&u32::MAX.to_be_bytes()); // over the JSON size cap
-    frame(&[4, 5]).serialize(&mut bytes).unwrap();
+    crate::pes::serialize(&frame(&[4, 5]), &mut bytes).unwrap();
     let mut r = reader(bytes);
     assert_eq!(
         code(&r.read().unwrap_err()),

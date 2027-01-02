@@ -1,6 +1,6 @@
 use super::*;
 use crate::mux::au_assembly::MAX_AU_BUFFER;
-use crate::mux::ts::Packet;
+use crate::packetizer::Packet;
 use crate::test_util::parts::pes_packet;
 
 /// Build a picture coding extension (`00 00 01 B5`, ext-id 1000) carrying the
@@ -145,7 +145,7 @@ fn parser_populates_full_pictureinfo_and_source() {
     // facet, each in its OWN PES with its OWN source stamp (realistic DVD
     // shape), asserting byte-exact provenance rides every frame.
     let mk_pes = |data: Vec<u8>, byte: u64| Packet {
-        source: Some(crate::pes::SourcePos::at_byte(byte)),
+        source: Some(crate::packetizer::SourcePos::at_byte(byte)),
         ..pes_packet(0x1011, None, data)
     };
     let mut p = Mpeg2Parser::new();

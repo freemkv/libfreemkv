@@ -155,7 +155,7 @@ fn mpeg2_video() -> crate::disc::Stream {
     })
 }
 
-fn keyframe(track: usize, data: Vec<u8>) -> crate::pes::Frame {
+fn keyframe(track: usize, data: Vec<u8>) -> crate::packetizer::Frame {
     pes_frame(track, 0, true, data)
 }
 
@@ -587,7 +587,7 @@ fn a_damaged_time_is_counted_by_every_file_output() {
             let hour = i64::from(i == 126) * 3_600_000_000_000;
             f.pts = i as i64 * 40_000_000 + hour;
             f.keyframe = i % 12 == 0;
-            f.source = Some(crate::pes::SourcePos::at_byte(i * 100));
+            f.source = Some(crate::packetizer::SourcePos::at_byte(i * 100));
             sink.write(&f).unwrap();
         }
         sink.finish().unwrap();

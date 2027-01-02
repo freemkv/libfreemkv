@@ -1,6 +1,6 @@
 use super::*;
 use crate::mux::codec::pts_to_ns;
-use crate::mux::ts::Packet;
+use crate::packetizer::Packet;
 use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
@@ -1844,7 +1844,7 @@ fn an_access_unit_carries_the_source_of_the_packet_its_core_arrived_in() {
 
     // The core starts here, at byte 1000 of the feed.
     let mut p1 = make_pes(core[..256].to_vec(), Some(90_000));
-    p1.source = Some(crate::pes::SourcePos::at_byte(1_000));
+    p1.source = Some(crate::packetizer::SourcePos::at_byte(1_000));
     assert!(parser.parse(&p1).is_empty(), "partial core held");
 
     // The rest arrives later, at byte 9_000, together with the next core
@@ -1852,7 +1852,7 @@ fn an_access_unit_carries_the_source_of_the_packet_its_core_arrived_in() {
     let mut rest = core[256..].to_vec();
     rest.extend_from_slice(&make_dts_core(512));
     let mut p2 = make_pes(rest, Some(180_000));
-    p2.source = Some(crate::pes::SourcePos::at_byte(9_000));
+    p2.source = Some(crate::packetizer::SourcePos::at_byte(9_000));
     let frames = parser.parse(&p2);
 
     assert!(!frames.is_empty(), "the completed unit is emitted");
@@ -1876,7 +1876,7 @@ fn a_self_contained_access_unit_carries_its_own_packets_source() {
     let mut data = make_dts_core(512);
     data.extend_from_slice(&make_dts_core(512));
     let mut p = make_pes(data, Some(90_000));
-    p.source = Some(crate::pes::SourcePos::at_byte(4_242));
+    p.source = Some(crate::packetizer::SourcePos::at_byte(4_242));
     let frames = parser.parse(&p);
     assert!(!frames.is_empty());
     assert_eq!(frames[0].source.map(|s| s.byte), Some(4_242));

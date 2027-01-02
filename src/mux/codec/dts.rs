@@ -138,7 +138,7 @@ impl DtsParser {
         au: Vec<u8>,
         au_pts: i64,
         dur_ns: i64,
-        src: Option<crate::pes::SourcePos>,
+        src: Option<crate::packetizer::SourcePos>,
         fault: Option<DropReason>,
         out: &mut Vec<AccessUnit>,
     ) {
@@ -543,7 +543,7 @@ impl DtsParser {
 
     /// Source offset for that same unit — from the SAME packet as its PTS,
     /// which is the property the shared buffer exists to guarantee.
-    fn front_source(&self) -> Option<crate::pes::SourcePos> {
+    fn front_source(&self) -> Option<crate::packetizer::SourcePos> {
         self.acc.front().source
     }
 }

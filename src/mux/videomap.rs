@@ -5,7 +5,7 @@
 use crate::disc::{ColorSpace, DiscTitle, Resolution, Stream as DiscStream, VideoStream};
 use crate::mux::codec::PictureInfo;
 use crate::mux::codec::coding::{CodingType, FieldOrder};
-use crate::pes::SourcePos;
+use crate::packetizer::SourcePos;
 
 // ── Format constants  ───────────────────────────────.
 
@@ -250,7 +250,7 @@ fn display_aspect_ratio(v: &VideoStream, w: u32, h: u32) -> (u32, u32) {
     }
 }
 
-/// One per-picture index record, distilled from a video [`Frame`](crate::pes::Frame).
+/// One per-picture index record, distilled from a video [`Frame`](crate::packetizer::Frame).
 ///
 /// `coding` is the codec-agnostic per-picture truth ([`PictureInfo`], set by
 /// EVERY video parser that decodes coding — MPEG-2 fully, H.264/HEVC/VC-1 as

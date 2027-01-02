@@ -2,7 +2,7 @@
 //! stream file (per-codec ES, PGS `.sup`, VobSub `.idx`/`.sub`, LPCM raw PCM),
 //! plus a chapters file and per-audio-track delay metadata.
 //!
-//! This is a write-only [`crate::pes::FrameSink`] that routes each frame's payload to the file for
+//! This is a write-only [`crate::packetizer::FrameSink`] that routes each frame's payload to the file for
 //! `frame.track`, post-processing where the codec's internal `AccessUnit` form differs from the
 //! on-disk ES form (HEVC/H.264 Annex-B, PGS `.sup`, VobSub `.idx`).
 
@@ -19,7 +19,7 @@ use crate::mux::mpg::pack::{
     padding_pes, pes_header, stuff_pes_header,
 };
 use crate::mux::timeline::TimelineContinuity;
-use crate::pes::{Frame, FrameSink};
+use crate::packetizer::{Frame, FrameSink};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -943,7 +943,7 @@ fn es_writer_for(
         (Codec::Aac, _) => Box::new(AdtsWriter::new(codec_private)),
         (Codec::Opus, _) => raw("Ogg container"),
         (Codec::Av1, _) => raw("AV1 temporal delimiters"),
-        (Codec::Vc1, _) if super::mkvstream::vfw_is_wmv3(codec_private) => {
+        (Codec::Vc1, _) if super::codec::vc1::vfw_is_wmv3(codec_private) => {
             raw("VC-1 start codes and a sequence header")
         }
         (Codec::Flac, _) => match codec_private.filter(|c| c.starts_with(b"fLaC")) {
@@ -1129,7 +1129,7 @@ pub struct DemuxSink {
     /// are not counted, matching `timeline.dropped_for(persisted_tracks)` in `finish()`.
     frames_mapped: u64,
     /// MPEG-2 multichannel extension tracks (no ES file form), reported once packets arrive.
-    excluded: super::ps::UnstoredExtensions,
+    excluded: crate::packetizer::UnstoredExtensions,
     /// The mux's flush counters, told each track's bytes at finish.
     flush: Option<crate::io::FlushProgress>,
     /// What the sidecar files share with the mux.
@@ -1181,7 +1181,7 @@ impl DemuxSink {
         let mut tracks: Vec<Option<TrackOut>> = title.streams.iter().map(|_| None).collect();
         let mut ref_video_track = None;
         let mut video_tracks: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let excluded = super::ps::UnstoredExtensions::new(title, "elementary-stream file");
+        let excluded = crate::packetizer::UnstoredExtensions::new(title, "elementary-stream file");
 
         for (idx, stream) in title.streams.iter().enumerate() {
             let selection = opts.selection.as_ref();
@@ -1377,8 +1377,8 @@ impl DemuxSink {
             .enumerate()
             .filter_map(|(i, slot)| slot.as_ref().map(|_| i))
             .collect();
-        self.timeline
-            .report_damaged(Some(&persisted_tracks), self.flush.as_ref());
+        let lost = self.flush.as_ref().map(|f| f.lost_units());
+        self.timeline.report_damaged(Some(&persisted_tracks), lost);
         let steady: Vec<usize> = (persisted_tracks.iter().copied())
             .filter(|&i| {
                 let t = self.tracks[i].as_ref();
@@ -1434,7 +1434,7 @@ impl DemuxSink {
             }
         }
         if let Some(f) = &self.flush {
-            f.add_lost(self.tracks.iter().flatten().map(|t| t.writer.lost()).sum());
+            (f.lost_units()).add(self.tracks.iter().flatten().map(|t| t.writer.lost()).sum());
         }
         if self.gave_up() {
             return Err(failed
@@ -1563,7 +1563,7 @@ impl FrameSink for DemuxSink {
         let dependent = matches!(self.title.streams.get(frame.track), Some(DiscStream::Video(v)) if v.is_mvc_dependent());
         // See `MkvMuxer::write_frame`: `None` is material outside the
         // playlist's clip marks and is dropped rather than emitted.
-        let entry = frame.keyframe || (dependent && super::resync::mvc_anchor(&frame.data));
+        let entry = frame.keyframe || (dependent && super::codec::h264::mvc_anchor(&frame.data));
         let video = is_video.then_some(entry);
         let Some(pts) = self.timeline.map_frame(frame, drives, video) else {
             return Ok(());
@@ -1594,7 +1594,7 @@ impl FrameSink for DemuxSink {
 
     fn finish(&mut self) -> io::Result<()> {
         // Not re-run on retry: DELAY files would be renamed twice.
-        crate::pes::finish_once(self, |s| &mut s.ended, Self::finish_inner)
+        crate::packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
     }
 }
 

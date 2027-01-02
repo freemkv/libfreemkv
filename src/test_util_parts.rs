@@ -3,8 +3,8 @@
 
 pub(crate) use titles::test_util::*;
 
-use crate::mux::ts::Packet;
-use crate::pes::Frame;
+use crate::packetizer::Frame;
+use crate::packetizer::Packet;
 
 pub(crate) fn pes_frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> Frame {
     Frame {

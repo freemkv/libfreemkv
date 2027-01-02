@@ -1,5 +1,5 @@
 use super::*;
-use crate::mux::ts::Packet;
+use crate::packetizer::Packet;
 use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
@@ -15,7 +15,7 @@ fn vc1_populates_measured_coding_type_and_source() {
     // Frame: 00 00 01 0D then the PTYPE VLC as the first RBSP bits:
     //   0xC0 = '110' → I; 0x00 = '0' → P; 0x80 = '10' → B.
     let frame = |ptype: u8| vec![0x00, 0x00, 0x01, SC_FRAME, ptype];
-    let src = crate::pes::SourcePos::at_byte(2048);
+    let src = crate::packetizer::SourcePos::at_byte(2048);
     let mut p = Vc1Parser::new();
 
     // I-frame carrying the seq header → keyframe, sets the active seq header.

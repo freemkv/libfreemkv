@@ -3,7 +3,7 @@ use crate::disc::{Codec, ColorSpace, ContentFormat, FrameRate, Resolution, Video
 use crate::mux::codec::PictureInfo;
 use crate::mux::codec::coding::{CodingType, Mpeg2Coding};
 use crate::mux::videomap::Medium;
-use crate::pes::SourcePos;
+use crate::packetizer::SourcePos;
 use crate::test_util::parts::{pes_frame, video_stream};
 use std::fs::File;
 

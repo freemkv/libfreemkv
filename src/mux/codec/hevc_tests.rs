@@ -1,6 +1,6 @@
 use super::*;
 use crate::mux::codec::pts_to_ns;
-use crate::mux::ts::Packet;
+use crate::packetizer::Packet;
 use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
@@ -622,7 +622,7 @@ fn hevc_populates_measured_coding_type_and_source() {
         v.push(body);
         v
     };
-    let src = crate::pes::SourcePos::at_byte(16384);
+    let src = crate::packetizer::SourcePos::at_byte(16384);
     let run = |slice_body: u8| {
         let mut p = primed();
         let mut data = nal(NAL_PPS, 0xC0); // active PPS first (sets num_extra)

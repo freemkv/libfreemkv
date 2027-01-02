@@ -7,6 +7,7 @@
 
 use crate::disc::{DiscTitle, Stream};
 use crate::error::{Error, Result};
+use crate::packetizer::mp2_base_pid;
 
 /// Which PIDs to keep for one stream class (audio or subtitle). Video is always
 /// kept, so it has no filter.
@@ -158,11 +159,6 @@ pub(crate) fn prune(title: &mut DiscTitle, keep: &[bool]) {
         j += 1;
         k
     });
-}
-
-/// The base track `0xC0|n` of a DVD MPEG-2 multichannel extension track's PID `0xD0|n`.
-pub(crate) fn mp2_base_pid(extension: u16) -> u16 {
-    0x00C0 | (extension & 0x07)
 }
 
 fn filter_keeps(filter: &PidFilter, pid: u16) -> bool {

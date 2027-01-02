@@ -9,9 +9,9 @@ use std::io;
 
 impl MkvStream {
     // The run's counters, for the losses the muxer reports at finish.
-    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
+    pub(crate) fn set_lost(&mut self, lost: crate::packetizer::LostUnits) {
         if let Mode::Write(WriteMode::Pending(p)) = &mut self.mode {
-            p.flush = Some(flush);
+            p.lost = Some(lost);
         }
     }
 
@@ -80,8 +80,8 @@ impl MkvStream {
         }
         // Seam correction from the playlist's marks where the title has them.
         muxer.set_clips(&self.disc_title.clips);
-        if let Some(flush) = pending.flush.take() {
-            muxer.set_flush(flush);
+        if let Some(lost) = pending.lost.take() {
+            muxer.set_lost(lost);
         }
         muxer.set_origin_lead_ns(pending.origin_lead_ns, pending.dropped_pre_origin);
         if let Some(path) = &pending.opening_capture_path {
@@ -137,7 +137,10 @@ impl MkvStream {
 
     // `FrameSink::write` / `write_owned`: an owned frame is moved through the MVC merge and
     // the pre-activation buffer; a borrowed one is cloned only where it must be kept.
-    pub(super) fn write_frame(&mut self, frame: Cow<'_, crate::pes::Frame>) -> io::Result<()> {
+    pub(super) fn write_frame(
+        &mut self,
+        frame: Cow<'_, crate::packetizer::Frame>,
+    ) -> io::Result<()> {
         if matches!(self.mode, Mode::Read(_)) {
             return Err(crate::error::Error::StreamReadOnly.into());
         }
@@ -186,7 +189,7 @@ impl MkvStream {
     pub(super) fn emit(
         &mut self,
         track: usize,
-        frame: Cow<'_, crate::pes::Frame>,
+        frame: Cow<'_, crate::packetizer::Frame>,
         additional: Option<Cow<'_, [u8]>>,
     ) -> io::Result<()> {
         if let Some(arrived) = self.arrived.get_mut(track) {

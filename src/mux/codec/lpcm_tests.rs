@@ -1,5 +1,5 @@
 use super::*;
-use crate::mux::ts::Packet;
+use crate::packetizer::Packet;
 use crate::test_util::parts::{audio_stream, pes_packet};
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
@@ -512,7 +512,7 @@ fn bd_16bit_repack_round_trips_at_16_bit() {
 fn an_emitted_frame_carries_the_packets_source_offset() {
     let mut p = LpcmParser::new();
     let mut pes = make_pes(bd(3, 1, &[0xDE, 0xAD, 0xBE, 0xEF]), Some(90_000));
-    pes.source = Some(crate::pes::SourcePos::at_byte(7_777));
+    pes.source = Some(crate::packetizer::SourcePos::at_byte(7_777));
     let f = p.parse(&pes);
     assert!(!f.is_empty(), "the frame is emitted");
     assert_eq!(f[0].source.map(|s| s.byte), Some(7_777));
