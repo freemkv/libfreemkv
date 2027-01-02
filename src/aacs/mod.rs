@@ -7,6 +7,9 @@ pub mod crypto;
 pub mod derive;
 // HD DVD per-pack content encryption (`[HD]` §4.3).
 pub(crate) mod hddvd;
+// No production caller; not the live FMTS path.
+#[doc(hidden)]
+pub mod index_select;
 pub mod inf;
 pub mod mkb;
 pub mod segment;

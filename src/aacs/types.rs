@@ -87,6 +87,11 @@ impl UnitKey {
             index_number,
         }
     }
+
+    /// Whether this key decrypts ordinary (non-forensic) content (index 0).
+    pub const fn is_default_index(&self) -> bool {
+        self.index_number == 0
+    }
 }
 
 // ── Redacting `Debug` impls: types above carry AACS secrets; derived `Debug`
@@ -151,6 +156,10 @@ impl std::fmt::Debug for UnitKey {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "types_unit_key_tests.rs"]
+mod unit_key_tests;
 
 #[cfg(test)]
 #[path = "types_redaction_tests.rs"]
