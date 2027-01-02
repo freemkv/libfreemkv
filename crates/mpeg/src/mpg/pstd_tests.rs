@@ -571,3 +571,53 @@ fn held_units_count_toward_the_byte_cap() {
     m.push(1, au(9_000 + 2 * 3_600 * 90_000, 100, 0));
     assert!(m.streams[1].far.is_empty());
 }
+
+// A damaged time in reach of the others is taken for real until the next unit of its track, which
+// must not wait behind it.
+#[test]
+fn a_damaged_audio_time_in_reach_does_not_hold_up_its_track() {
+    // Units damaged from `at` on, and how many are timed again and left out.
+    let cases: [(u64, u64, u64, u64); 4] =
+        [(50, 0, 0, 0), (50, 1, 1, 0), (50, 3, 3, 0), (0, 1, 0, 1)];
+    for (at, damaged, again, dropped) in cases {
+        let mut m = two_stream_mux();
+        for k in 0..400u64 {
+            let pts = TEN_MIN + k * 3_600;
+            let jump = if (at..at + damaged).contains(&k) {
+                9
+            } else {
+                0
+            };
+            m.push(0, au(pts, 100, 0));
+            m.push(1, au(pts + jump * 90_000, 100, 0));
+            m.pump(false).unwrap();
+        }
+        let queued = m.streams.iter().flat_map(|s| &s.queue);
+        let (cost, last): (usize, u64) = queued.fold((0usize, 0u64), |(c, l), q| {
+            (c + queue_cost(&q.au), l.max(q.dec27))
+        });
+        assert_eq!(m.queued_bytes, cost, "{damaged} from {at}");
+        assert_eq!(m.streams[1].last_dec27, last, "{damaged} from {at}");
+        m.finish().unwrap();
+        assert!(m.due.is_empty(), "{damaged} from {at}");
+        let want = PstdCounters {
+            far_aus: again,
+            far_dropped: dropped,
+            ..PstdCounters::default()
+        };
+        assert_eq!(m.counters(), want, "{damaged} from {at}");
+    }
+}
+
+#[test]
+fn a_damaged_time_in_reach_takes_its_place_between_its_neighbours() {
+    let mut m = two_stream_mux();
+    m.push(0, au(TEN_MIN, 100, 0));
+    for k in 0..5u64 {
+        let jump = if k == 2 || k == 3 { 5 * 90_000 } else { 0 };
+        m.push(1, au(TEN_MIN + k * 2_880 + jump, 100, 0));
+    }
+    let got: Vec<u64> = m.streams[1].queue.iter().map(|q| q.au.pts).collect();
+    let want = [0, 2_880, 5_760, 8_640, 11_520].map(|t| TEN_MIN + t);
+    assert_eq!(got, want);
+}

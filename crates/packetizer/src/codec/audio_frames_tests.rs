@@ -142,8 +142,10 @@ fn a_lock_waiting_for_a_timestamp_is_not_searched_again() {
 fn lock_placement_work_is_bounded() {
     use crate::codec::CodecParser;
     let good = adts(400, 4);
-    // A CRC and several raw data blocks: sized, but refused.
-    let refused = [0xFF, 0xF0, 0x50, 0x80, 0x01, 0x3F, 0xFD, 0, 0].repeat(3000);
+    // Two frames with a CRC and several raw data blocks, sized but refused, and a byte that opens
+    // a new run.
+    let frame = [0xFF, 0xF0, 0x50, 0x80, 0x01, 0x5F, 0xFD, 0, 0, 0];
+    let refused = [&frame[..], &frame, &[0]].concat().repeat(1500);
     let fed = 3 * good.len() + refused.len();
     let mut parser = crate::codec::adts::AdtsParser::new();
     WALKED.with(|c| c.set(0));
@@ -156,6 +158,24 @@ fn lock_placement_work_is_bounded() {
         walked <= 64 * fed + 64 * 1024,
         "{walked} bytes walked for {fed} fed"
     );
+}
+
+// A packet past the bound in which nothing can be framed is dropped and counted.
+#[test]
+fn a_packet_that_frames_nothing_is_dropped_at_the_bound() {
+    let mut af = AudioFrames::new("test", no_frame_spec());
+    let pes = pes_packet(0x1100, Some(0), vec![0xFF; MAX_BUFFERED + 1]);
+    let frames = af.parse(&pes, |_| {
+        Some(Header {
+            bytes: usize::MAX,
+            skip: 0,
+            samples: 1,
+            rate: 1_000_000,
+        })
+    });
+    assert!(frames.is_empty());
+    assert_eq!(af.tally.dropped_frames(), 1);
+    assert!(af.buf.is_empty());
 }
 
 #[test]

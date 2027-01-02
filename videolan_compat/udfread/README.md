@@ -30,9 +30,9 @@ Without them nothing is printed until the program calls `udfread_set_log` or
 
 ## What differs from libudfread
 
-- All folders are read when the image is opened, and not one by one. A damaged folder shows up as
-  one that cannot be opened.
-- Folders nested deeper than 8, and entries after the first 100,000, are not listed.
+- The volume ID and the volume set ID are those of the main volume descriptors. The reserve copy counts
+  only when the main one is damaged.
+- A folder whose list is longer than 32 MiB cannot be opened.
 - Control characters are left out of names, and blanks at their ends.
 - `UDFREAD_PARTITION_FIRST` takes the partition that the volume names as its own, which is the first
   on every disc we know of.

@@ -194,6 +194,34 @@ fn a_selected_title_uses_the_key_of_its_unit() {
 }
 
 #[test]
+fn a_search_leaves_a_title_that_was_selected_meanwhile() {
+    let test = Test::blu_ray();
+    test.keys(&format!("| V | {}", hex(&vuk())));
+    let aacs = test.opened();
+    unsafe { aacs_select_title(aacs.0, 1) };
+    let keys = UNITS.map(|key| Some(UnitCipher::new(&key)));
+    let (mut sealed, plain) = unit(&UNITS[1], 5);
+    assert!(unsafe { &*aacs.0 }.search(&keys, &mut sealed));
+    assert!(sealed == plain);
+    assert!(plays(&aacs, &UNITS[0], 5));
+}
+
+#[test]
+fn a_handle_that_opens_again_starts_anew() {
+    let test = Test::blu_ray();
+    let (aacs, error) = test.open();
+    assert_eq!(error, disc::NO_CONFIG);
+    test.keys(&format!("| V | {}", hex(&vuk())));
+    let disc = c_path(&test.path("disc"));
+    let open = || unsafe { aacs_open_device(aacs.0, disc.as_ptr(), null()) };
+    assert_eq!(open(), 0);
+    unsafe { aacs_select_title(aacs.0, 2) };
+    assert!(plays(&aacs, &UNITS[1], 5));
+    assert_eq!(open(), 0);
+    assert!(plays(&aacs, &UNITS[0], 5));
+}
+
+#[test]
 fn a_disc_opens_with_any_of_the_keys_of_its_entry() {
     let test = Test::blu_ray();
     let [a, b] = UNITS.map(|key| hex(&key));
@@ -295,6 +323,25 @@ fn a_disc_without_limits_and_keys_opens_when_its_usage_files_say_so() {
     let aacs = test.opened();
     let mut clear = unit(&UNITS[0], 1).1;
     assert_eq!(unsafe { aacs_decrypt_unit(aacs.0, clear.as_mut_ptr()) }, 1);
+}
+
+// Whatever their order is in the key file.
+#[test]
+fn a_unit_key_of_the_key_file_is_for_the_unit_of_its_number() {
+    let test = Test::blu_ray();
+    let [a, b] = UNITS.map(|key| hex(&key));
+    test.keys(&format!("| U | 2-{b} | 1-{a}"));
+    let aacs = test.opened();
+    for (key, title) in UNITS.iter().zip(1..) {
+        unsafe { aacs_select_title(aacs.0, title) };
+        assert!(plays(&aacs, key, 1), "{title}");
+    }
+    test.keys(&format!("| U | 2-{b}"));
+    let aacs = test.opened();
+    for (key, title) in UNITS.iter().zip(1..) {
+        unsafe { aacs_select_title(aacs.0, title) };
+        assert_eq!(plays(&aacs, key, 1), title == 2, "{title}");
+    }
 }
 
 #[test]
@@ -402,6 +449,34 @@ fn the_copy_control_flags_of_a_title() {
     assert_eq!(cci(0xFFFF), cci(1));
     assert_eq!(cci(3), None);
     assert_eq!(size_of::<BasicCci>(), 136);
+}
+
+// The files are numbered from 1, and `digital_only` is the bit 0x08 alone.
+#[test]
+fn the_copy_control_flags_are_those_of_the_title_s_own_unit() {
+    let test = Test::empty();
+    let digital_only = |titles: &[u16], title| {
+        let sealed: Vec<_> = titles
+            .iter()
+            .map(|_| sealed_key(&vuk(), &UNITS[0]))
+            .collect();
+        test.put(
+            "disc/AACS/Unit_Key_RO.inf",
+            &unit_key_ro(AacsVersion::V10, &sealed, titles),
+        );
+        let (aacs, _) = test.open();
+        let cci = unsafe { aacs_get_basic_cci(aacs.0, title) };
+        let flag = unsafe { cci.as_ref() }.map(|cci| cci.digital_only);
+        unsafe { libc::free(cci.cast()) };
+        flag
+    };
+    for (file, flags) in [("CPSUnit00001.cci", 0x08), ("CPSUnit00002.cci", 0x40)] {
+        let usage = cps_unit_usage([0, flags], 1, 0);
+        test.put(&format!("disc/AACS/{file}"), &usage);
+    }
+    assert_eq!(digital_only(&[1], 1), Some(1), "the only unit");
+    assert_eq!(digital_only(&[1, 2], 1), Some(1));
+    assert_eq!(digital_only(&[1, 2], 2), Some(0), "the second of two");
 }
 
 #[test]

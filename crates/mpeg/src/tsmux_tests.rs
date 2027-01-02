@@ -1622,3 +1622,186 @@ fn leading_pictures_behind_a_lost_keyframe_are_left_out() {
     assert_eq!(run(&p), (2, 2));
     assert_eq!(run(&idr), (3, 1));
 }
+
+const AC3: [u8; 4] = [0x0B, 0x77, 0, 0];
+
+// Every PES in `packets` arrives at most 1 s ahead of its decode time and never past it.
+fn assert_paced(packets: &[TsPacket]) {
+    let pes = |p: &&TsPacket| p.pusi && (p.pid == VIDEO_PID || p.pid == AUDIO_PID);
+    for p in packets.iter().filter(pes) {
+        let (dts, ats) = (decode_time(&p.payload) * 300, u64::from(p.ats));
+        assert!(
+            ats <= dts && dts - ats <= 27_000_000,
+            "PID {:#x}: ATS {ats} vs DTS {dts}",
+            p.pid
+        );
+    }
+}
+
+// Where the `n`-th PES of `pid` starts.
+fn nth_pes(packets: &[TsPacket], pid: u16, n: usize) -> usize {
+    let starts = packets.iter().enumerate();
+    starts
+        .filter(|(_, p)| p.pusi && p.pid == pid)
+        .nth(n)
+        .map(|(i, _)| i)
+        .expect("a PES")
+}
+
+// Sound ahead of the video with a damaged time: the title keeps its own times and clock.
+#[test]
+fn a_damaged_first_time_does_not_set_the_origin() {
+    const HOUR: i64 = 3_600_000_000_000;
+    // One damaged PES time stamps every frame of its PES.
+    for n in [1usize, 2] {
+        let packets = muxed(&[VIDEO_PID, AUDIO_PID], |mux| {
+            mux.set_program(vec![0x24, 0x81]);
+            for k in 0..n as i64 {
+                mux.write_frame(1, HOUR + k * 32_000_000, true, &AC3)
+                    .unwrap();
+            }
+            for i in 0..10i64 {
+                let pts = 500_000_000 + i * 40_000_000;
+                let nal = fake_hevc_nal(if i == 0 { 19 } else { 1 }, 3_000);
+                mux.write_frame(0, pts, i == 0, &nal).unwrap();
+                mux.write_frame(1, pts, true, &AC3).unwrap();
+            }
+        });
+        let want: Vec<u64> = (0..10).map(|i| H + i * 3_600).collect();
+        assert_eq!(all_pts_90k(&packets, VIDEO_PID), want, "{n} damaged");
+        let sound = all_pts_90k(&packets, AUDIO_PID);
+        assert_eq!(sound[n..], want, "{n} damaged");
+        assert_paced(&packets[nth_pes(&packets, VIDEO_PID, 0)..]);
+    }
+}
+
+// Only a time that nothing confirms gives the origin up: a picture's stands, as does one that
+// another track is near.
+#[test]
+fn a_damaged_low_time_does_not_move_a_sure_origin() {
+    const S: i64 = 1_000_000_000;
+    let times = |frames: &[(usize, i64)]| {
+        let packets = muxed(&[VIDEO_PID, AUDIO_PID], |mux| {
+            for &(track, pts) in frames {
+                let idr = fake_hevc_nal(19, 50);
+                let data = if track == 0 { &idr[..] } else { &AC3[..] };
+                mux.write_frame(track, pts, true, data).unwrap();
+            }
+        });
+        (
+            all_pts_90k(&packets, VIDEO_PID),
+            all_pts_90k(&packets, AUDIO_PID),
+        )
+    };
+    let got = times(&[(0, 100 * S), (1, S), (0, 101 * S)]);
+    assert_eq!(got, (vec![H, H + 90_000], vec![0]));
+    let got = times(&[(1, 100 * S), (0, 101 * S), (1, S), (1, 101 * S)]);
+    assert_eq!(got, (vec![H + 90_000], vec![H, 0, H + 90_000]));
+}
+
+// One damaged sound time within the reset window moves the clock and the PAT/PMT schedule ahead;
+// the next unit of its track brings both back.
+#[test]
+fn a_clock_moved_by_a_damaged_sound_time_comes_back() {
+    let packets = muxed(&[VIDEO_PID, AUDIO_PID], |mux| {
+        mux.set_program(vec![0x24, 0x81]);
+        for i in 0..100i64 {
+            let pts = i * 40_000_000;
+            let nal = fake_hevc_nal(if i == 0 { 19 } else { 1 }, 3_000);
+            mux.write_frame(0, pts, i == 0, &nal).unwrap();
+            let damage = if i == 20 { 9_000_000_000 } else { 0 };
+            mux.write_frame(1, pts + damage, true, &AC3).unwrap();
+        }
+    });
+    let (damaged, next) = (
+        nth_pes(&packets, AUDIO_PID, 20),
+        nth_pes(&packets, AUDIO_PID, 21),
+    );
+    assert_paced(&packets[..damaged]);
+    assert_paced(&packets[next..]);
+    let flagged = |p: &&TsPacket| p.pid == PCR_PID && p.af.as_ref().unwrap()[0] & 0x80 != 0;
+    assert_eq!(packets.iter().filter(flagged).count(), 1);
+    assert_eq!(packets[damaged..next].iter().filter(flagged).count(), 1);
+    let pats = packets[next..].iter().filter(|p| p.pid == 0).count();
+    assert!(pats >= 20, "{pats} PATs in the 3 s after the return");
+}
+
+// PCR packets fill a clock step, but never to many times the input: crafted times restart the
+// clock instead. Stills 9.9 s apart keep theirs.
+#[test]
+fn clock_steps_do_not_multiply_the_input() {
+    let stepped = |frames: i64, size: usize| {
+        let packets = muxed(&[AUDIO_PID], |mux| {
+            mux.set_program(vec![0x81]);
+            for i in 0..frames {
+                mux.write_frame(0, i * 9_900_000_000, true, &vec![0x0B; size])
+                    .unwrap();
+            }
+        });
+        let pcr = packets.iter().filter(|p| p.pid == PCR_PID);
+        let flags: Vec<bool> = pcr.map(|p| p.af.as_ref().unwrap()[0] & 0x80 != 0).collect();
+        (packets.len(), flags)
+    };
+    let (packets, flags) = stepped(1_000, 2);
+    assert!(packets < 8_000, "{packets} packets for 1000 tiny frames");
+    assert!(flags.contains(&true));
+    let (_, flags) = stepped(100, 20_000);
+    assert!(flags.len() >= 99 * 99, "{} PCRs", flags.len());
+    assert!(!flags.contains(&true), "a real gap restarted the clock");
+}
+
+// The times written for a base view of `frames` 40 ms apart and for its dependent view, which
+// has a unit for each, and the units counted as lost.
+fn mvc_written(frames: &[(bool, &[u8])], dependent_first: bool) -> (Vec<u64>, Vec<u64>, u64) {
+    let sps = es::sps_with_reorder(0);
+    let dependent = es::length_prefixed(&[vec![0x74, 0x11, 0x22]]);
+    let pids = [VIDEO_PID, VIDEO_PID + 1];
+    let mut sink = Vec::new();
+    let lost = {
+        let mut mux = TsMuxer::new(&mut sink, &pids);
+        for track in [0, 1] {
+            mux.set_video_codec(track, Codec::H264).unwrap();
+        }
+        mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
+        mux.set_mvc_base(1, 0);
+        for (i, &(key, data)) in frames.iter().enumerate() {
+            let pts = i as i64 * 40_000_000;
+            if dependent_first {
+                mux.write_frame(1, pts, false, &dependent).unwrap();
+            }
+            mux.write_frame(0, pts, key, data).unwrap();
+            if !dependent_first {
+                mux.write_frame(1, pts, false, &dependent).unwrap();
+            }
+        }
+        mux.finish().unwrap();
+        mux.cut_frames()
+    };
+    let packets = parse_bd_ts(&sink);
+    let times = |pid| all_pts_90k(&packets, pid);
+    (times(pids[0]), times(pids[1]), lost)
+}
+
+// A dependent unit predicts from the base picture of its time: it goes with one that was left
+// out. Ahead of its base picture, only the unit of the lost keyframe itself is written by then.
+#[test]
+fn dependent_units_go_with_the_lost_base_pictures() {
+    let p = es::length_prefixed(&[vec![0x41, 0x9A, 0x11]]);
+    let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
+    let zeros = [0u8; 64];
+    let (key, p, bad) = ((true, &idr[..]), (false, &p[..]), (true, &zeros[..]));
+    let at = |shown: &[u64]| shown.iter().map(|i| H + i * 3_600).collect::<Vec<_>>();
+
+    let frames = [key, p, bad, p, p, key, p];
+    let got = mvc_written(&frames, false);
+    assert_eq!(got, (at(&[0, 1, 5, 6]), at(&[0, 1, 5, 6]), 6));
+    let got = mvc_written(&frames, true);
+    assert_eq!(got, (at(&[0, 1, 5, 6]), at(&[0, 1, 2, 5, 6]), 5));
+
+    // Without a keyframe at the start; the first time written is the origin.
+    let frames = [p, p, key, p];
+    let got = mvc_written(&frames, false);
+    assert_eq!(got, (at(&[0, 1]), at(&[0, 1]), 0));
+    let got = mvc_written(&frames, true);
+    assert_eq!(got, (at(&[2, 3]), at(&[0, 2, 3]), 0));
+}

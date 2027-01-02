@@ -6,6 +6,7 @@
 //!
 //! This demuxer extracts PES packets from selected PIDs, with PTS/DTS timestamps.
 
+use crate::consts::pes_stream_id::PADDING_STREAM;
 use crate::consts::{BD_SOURCE_PACKET_BYTES, TS_PACKET_BYTES, TS_PAYLOAD_BYTES};
 use packetizer::{Packet, SourcePos};
 use std::sync::{
@@ -59,6 +60,8 @@ struct PesAssembler {
     ended: bool,
     /// Packets lost since this PID's last packet, whatever their PID.
     hole: usize,
+    /// The last `hole` has zero-filled bytes, which the read stage counted.
+    blank: bool,
     /// The open PES continued across a hole of `CC_CYCLE` or more.
     spliced: bool,
     /// 4-bit continuity_counter of the last payload-bearing TS packet seen
@@ -85,6 +88,8 @@ struct PesAssembler {
     /// then cleared. A gap detected on a PUSI sets it AFTER `start()` so it rides
     /// the new PES, not the one just flushed. Drives B1 drop-to-keyframe.
     pending_discontinuity: bool,
+    /// [`TsDemuxer::lost_packets`].
+    lost: Arc<AtomicU64>,
 }
 
 // Initial PES buffer cap: covers common audio/subtitle PES outright (~16 KB);
@@ -179,12 +184,7 @@ impl PesAssembler {
     fn push(&mut self, data: &[u8]) {
         if self.active {
             if self.buffer.len().saturating_add(data.len()) > self.cap {
-                tracing::trace!(
-                    target: "mpeg",
-                    pid = self.pid,
-                    bytes = self.buffer.len(),
-                    "PES buffer cap exceeded; dropping partial PES and resyncing on next PUSI",
-                );
+                self.note_lost(0, "over the buffer cap");
                 self.drop_partial();
                 return;
             }
@@ -208,7 +208,21 @@ impl PesAssembler {
         if !self.active || self.buffer.is_empty() || self.header_remaining > 0 || !whole {
             return None;
         }
-        self.start(None, None, None)
+        self.start(None, None, self.pes_source)
+    }
+
+    // The open PES is lost or cut; `hole` is what was lost ahead of this packet. Not counted: a
+    // zero-filled hole (the read stage did), a subtitle (its parser counts the display set), and
+    // a probe's (no source).
+    fn note_lost(&self, hole: usize, why: &'static str) {
+        let blanked = self.blank && (hole > 0 || self.spliced);
+        let counted = !blanked && !self.by_length && self.pes_source.is_some();
+        let bytes = self.buffer.len();
+        if counted && self.lost.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(target: "mpeg", pid = self.pid, bytes, why, "bd-ts: a PES was lost or cut by damage in the input; more are only counted");
+        } else {
+            tracing::debug!(target: "mpeg", pid = self.pid, bytes, why, counted, "bd-ts: a PES was lost or cut");
+        }
     }
 
     // Drop the open PES (its data has a hole) and flag the next one; resyncs on the next PUSI.
@@ -236,14 +250,23 @@ impl PesAssembler {
 
     // Take PUSI payload bytes into the PES header; once `pes_header_complete` has what it needs,
     // set the timestamps and pass the rest on as ES. A payload that is not a PES start opens no
-    // PES and flags the loss.
+    // PES and flags the loss; nor does padding, which is none.
     fn take_head(&mut self, bytes: &[u8]) {
         self.head.extend_from_slice(bytes);
+        if self.head.starts_with(&[0, 0, 1, PADDING_STREAM]) {
+            self.head.clear();
+            self.active = false;
+            return;
+        }
         let Some((pts, dts, header_len)) = pes_header_complete(&self.head) else {
             return;
         };
         let head = std::mem::take(&mut self.head);
         if header_len == 0 {
+            // All zeros: the read stage filled this packet from its payload on, and counted it.
+            if head.iter().any(|&b| b != 0) {
+                self.note_lost(0, "no PES header");
+            }
             self.drop_partial();
         } else {
             // PES_packet_length counts from the byte after it (offset 6).
@@ -278,7 +301,19 @@ impl PesAssembler {
     // At the end of the input: the open PES states more bytes than came. One with a hole is left
     // to `cut_short`, and one of no stated length may just end here.
     fn short_at_end(&self) -> bool {
-        self.active && self.hole == 0 && !self.spliced && self.buffer.len() < self.declared_len
+        self.unfilled() && self.hole == 0 && !self.spliced
+    }
+
+    // The open PES states more bytes than came so far.
+    fn unfilled(&self) -> bool {
+        self.active && self.buffer.len() < self.declared_len
+    }
+
+    // At the end of the input: a hole behind the open PES took its tail. A non-video PES of no
+    // stated length can hold whole frames: the hole does not judge it.
+    fn hole_at_end(&self) -> bool {
+        (self.video || self.declared_len > 0)
+            && self.cut_short(self.hole, self.hole > 0, self.ended)
     }
 
     // Whether `payload` is the last packet's once more.
@@ -304,10 +339,7 @@ impl PesAssembler {
                 return None;
             }
         }
-        // A non-video PES of no stated length can hold whole frames: the hole does not judge it.
-        if (self.video || self.declared_len > 0)
-            && self.cut_short(self.hole, self.hole > 0, self.ended)
-        {
+        if self.hole_at_end() {
             tracing::warn!(target: "mpeg", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, "bd-ts: the last PES lost its tail; it is left out");
             self.drop_partial();
             return None;
@@ -335,10 +367,9 @@ pub struct TsDemuxer {
     assemblers: Vec<PesAssembler>,
     pid_index: Vec<i32>, // PID → index into assemblers, -1 = not tracked
     remainder: Vec<u8>,  // leftover bytes from previous feed() call
-    /// Absolute source byte offset of the NEXT byte to be fed — the running
-    /// base that turns an in-buffer packet offset into a source position.
-    /// Advanced by each `feed` by the bytes consumed; `feed` (no base) leaves
-    /// it at 0 so non-provenance callers stamp `None`.
+    /// Absolute source byte offset of the first byte of the buffer being fed: turns an
+    /// in-buffer packet offset into a source position. Set by each `feed_at`; `feed` (no
+    /// base) sets it to 0.
     feed_base: u64,
     /// True once a caller has threaded a source base via [`Self::feed_at`]. Until
     /// then no `SourcePos` is stamped (keeps existing callers byte-identical).
@@ -347,8 +378,9 @@ pub struct TsDemuxer {
     sync_lost_logged: bool,
     /// Bytes stepped over without a sync byte since the last packet.
     skipped: usize,
-    /// 1 once the input proved cut at its end (in a packet, a PES header or a PES of stated
-    /// length), shared with the reader.
+    /// Zero-filled bytes are among `skipped`.
+    blank: bool,
+    /// [`Self::lost_packets`], shared with the assemblers and the reader.
     lost: Arc<AtomicU64>,
     /// The input is one whole file, so its end is no clip's or title's end.
     file_end: bool,
@@ -371,9 +403,12 @@ impl TsDemuxer {
         // caps were per-PID only and never saw the total, so a disc-declared stream
         // list could multiply 64 MiB by its own length.
         let pes_cap = (MAX_PES_BUFFER_TOTAL / pids.len().max(1)).min(MAX_PES_BUFFER);
+        let lost: Arc<AtomicU64> = Arc::default();
         for (i, &pid) in pids.iter().enumerate() {
             pid_index[pid as usize] = i as i32;
-            assemblers.push(PesAssembler::new(pid, pes_cap));
+            let mut asm = PesAssembler::new(pid, pes_cap);
+            asm.lost = lost.clone();
+            assemblers.push(asm);
         }
         Self {
             assemblers,
@@ -383,19 +418,27 @@ impl TsDemuxer {
             has_base: false,
             sync_lost_logged: false,
             skipped: 0,
-            lost: Arc::default(),
+            blank: false,
+            lost,
             file_end: false,
         }
     }
 
-    /// The count of losses at a cut end, shared with the reader. Losses before it are the read
-    /// stage's to count.
+    /// The count of PES packets lost or cut by damage in the input, shared with the reader. It
+    /// grows with each [`feed_at`](Self::feed_at), and by one more in [`flush`](Self::flush) when
+    /// damage or a cut at the end of the input took the last PES or a part of it.
+    /// [`feed`](Self::feed) counts nothing.
+    ///
+    /// Not counted: a PES broken by a zero-filled stretch or a concealment marker, which the read
+    /// stage has counted; whole PES missing between two others, which looks like a clip join;
+    /// and a PES of a [`complete_by_length`](Self::complete_by_length) PID.
     pub fn lost_packets(&self) -> Arc<AtomicU64> {
         self.lost.clone()
     }
 
     /// Pass each PES of `pid` on with its last packet when it declares its length. For a
-    /// sparse stream (subtitles): the next PES may be minutes away.
+    /// sparse stream (subtitles): the next PES may be minutes away. Its lost PES are not in
+    /// [`lost_packets`](Self::lost_packets): the subtitle parser counts the display set they cut.
     pub fn complete_by_length(&mut self, pid: u16) {
         for a in self.assemblers.iter_mut().filter(|a| a.pid == pid) {
             a.by_length = true;
@@ -410,6 +453,9 @@ impl TsDemuxer {
     /// short, an extent tail or another source's chunk need not be. Such a remainder is not
     /// joined with the next input into a combined Vec: one boundary packet is spliced from
     /// a stack buffer, then the rest of `data` is processed in place.
+    ///
+    /// Feed at least 384 bytes at a time: after a byte slip the packet grid is found again only
+    /// where one feed holds two packet starts.
     pub fn feed(&mut self, data: &[u8]) -> Vec<Packet> {
         // Reset any base a prior `feed_at` left behind, so mixing the two entry
         // points is safe and a stale running base can't leak into the next packet.
@@ -474,6 +520,10 @@ impl TsDemuxer {
                 // surface as CC gaps on their PIDs.
                 let next = self.resync(data, offset);
                 self.skipped += next - offset;
+                // The read stage leaves zeros where a sync byte belongs; other bytes came damaged.
+                self.blank |= data[offset..next]
+                    .chunks(BD_SOURCE_PACKET_BYTES)
+                    .any(is_blank);
                 offset = next;
                 continue;
             }
@@ -483,11 +533,6 @@ impl TsDemuxer {
             offset += BD_SOURCE_PACKET_BYTES;
         }
         self.own_last_payloads(data);
-        // Advance the running base past every byte consumed this feed so the
-        // next batch stamps from the correct absolute offset.
-        if self.has_base {
-            self.feed_base += offset as u64;
-        }
 
         // Save leftover bytes for next call (cap at one packet to
         // prevent unbounded growth on a desynchronised stream).
@@ -541,7 +586,9 @@ impl TsDemuxer {
     fn spread_hole(&mut self) {
         if self.skipped > 0 {
             let lost = std::mem::take(&mut self.skipped).div_ceil(BD_SOURCE_PACKET_BYTES);
+            let blank = std::mem::take(&mut self.blank);
             for a in self.assemblers.iter_mut().filter(|a| a.last_cc.is_some()) {
+                a.blank = blank || (a.hole > 0 && a.blank);
                 a.hole = a.hole.saturating_add(lost);
             }
         }
@@ -561,6 +608,7 @@ impl TsDemuxer {
         // Sync byte check skips malformed packets.
         if packet[4] != SYNC_BYTE {
             self.skipped += BD_SOURCE_PACKET_BYTES;
+            self.blank |= is_blank(packet);
             return;
         }
         self.spread_hole();
@@ -578,9 +626,9 @@ impl TsDemuxer {
             && (ts[5] & 0x80) != 0
         {
             for a in &mut self.assemblers {
-                // A concealed unit may have dropped packets from any open PES, leaving a
-                // hole mid-access-unit. Drop it like a mid-PES continuity break and flag
-                // pending so the next completed PES resyncs (mirrors the non-PUSI cc_gap path).
+                // A concealed unit may have held packets of any open PES: drop it like a mid-PES
+                // continuity break and flag the next one. Not counted here: who put the marker in
+                // has counted what it stands for.
                 let ended = a.ended;
                 completed.extend(a.take_whole(ended));
                 a.drop_partial();
@@ -602,7 +650,15 @@ impl TsDemuxer {
             let asm = &mut self.assemblers[idx as usize];
             let ended = asm.ended;
             completed.extend(asm.take_whole(ended));
+            if asm.active {
+                asm.note_lost(asm.hole, "transport_error_indicator");
+            }
             asm.drop_partial();
+            // A damaged start is a PES more, whatever was lost ahead of it.
+            if pusi {
+                asm.pes_source = asm.pes_source.or(source);
+                asm.note_lost(0, "transport_error_indicator");
+            }
             return;
         }
         // adaptation_field_control == 0b00 is reserved (ISO 13818-1) and
@@ -667,14 +723,13 @@ impl TsDemuxer {
             // Flush the previous PES first — a gap on this PUSI packet belongs to the PES
             // starting now (as does a lost PES whose header never completed). Set
             // `pending_discontinuity` after start(), else it stamps the pre-gap frame.
-            let lost_head = !asm.head.is_empty();
-            let short = hole > 0 && asm.active && asm.buffer.len() < asm.declared_len;
-            if asm.cut_short(hole, gap, ended) {
-                tracing::trace!(
-                    target: "mpeg",
-                    pid = asm.pid,
-                    "PES lost its tail; dropping it",
-                );
+            let lost_head = !asm.head.is_empty() || asm.header_remaining > 0;
+            let short = (hole > 0 || gap) && asm.unfilled();
+            let cut = asm.cut_short(hole, gap, ended);
+            if lost_head || short || cut {
+                asm.note_lost(hole, "cut before the next start");
+            }
+            if cut {
                 asm.drop_partial();
             }
             if let Some(prev) = asm.start(None, None, source) {
@@ -694,11 +749,7 @@ impl TsDemuxer {
                 // pending (consumed at the next completed PES) and drop the partial.
                 asm.pending_discontinuity = true;
                 if asm.active {
-                    tracing::trace!(
-                        target: "mpeg",
-                        pid = asm.pid,
-                        "TS continuity break on non-PUSI continuation; dropping partial PES",
-                    );
+                    asm.note_lost(hole, "continuity gap");
                     asm.drop_partial();
                     return;
                 }
@@ -733,7 +784,12 @@ impl TsDemuxer {
     pub fn flush(&mut self) -> Vec<Packet> {
         // The mux (`feed_at`) reads to the end, so an input that ends inside a packet lost that
         // one. Left-over bytes without a sync byte are padding. A probe (`feed`) stops anywhere.
-        let cut = self.has_base && self.remainder.get(4) == Some(&SYNC_BYTE);
+        let cut = self.has_base
+            && match self.remainder.get(4) {
+                Some(&b) => b == SYNC_BYTE,
+                // Too short to show one: padding only behind a stretch that had none.
+                None => !self.remainder.is_empty() && self.skipped == 0,
+            };
         if cut {
             self.skipped += self.remainder.len();
         }
@@ -748,14 +804,28 @@ impl TsDemuxer {
                 tracing::warn!(target: "mpeg", pid = a.pid, "bd-ts: the last PES was cut in its header; it is left out");
             }
         }
-        if cut || headless || short {
+        // Sound that a hole cut is passed on.
+        let has_base = self.has_base;
+        let hole = has_base
+            && self.assemblers.iter().any(|a| {
+                (a.hole_at_end() || (a.hole > 0 && a.unfilled())) && !a.blank && !a.by_length
+            });
+        if cut || headless || short || hole {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
         self.assemblers
             .iter_mut()
-            .filter_map(|a| a.flush(judge && a.short_at_end()))
+            .filter_map(|a| {
+                let torn = has_base && a.hole > 0 && a.unfilled();
+                a.flush(torn || (judge && a.short_at_end()))
+            })
             .collect()
     }
+}
+
+// Whether the read stage filled this packet: zeros where the sync byte and TS header belong.
+fn is_blank(slot: &[u8]) -> bool {
+    (slot.get(4..12)).is_some_and(|s| s.iter().all(|&b| b == 0))
 }
 
 // Stream ids whose PES has no header extension (ISO 13818-1 Table 2-22: program_stream_map,
@@ -926,9 +996,18 @@ fn next_source_packet<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     None
 }
 
-// Per PID, the stream_id and audio sync opening its first PES in `data` (`None` when that
-// PES has no PES/sync header), found in one walk over `data`.
-fn first_pes_heads(data: &[u8]) -> std::collections::HashMap<u16, Option<(u8, Option<AudioSync>)>> {
+// The PES that starts in a packet: its stream_id, the audio sync its ES opens with, and the ES in
+// that packet.
+#[derive(Clone, Copy)]
+struct PesHead<'a> {
+    id: u8,
+    sync: Option<AudioSync>,
+    es: &'a [u8],
+}
+
+// Per PID, its first PES in `data` (`None` when that has no PES header), found in one walk over
+// `data`.
+fn first_pes_heads(data: &[u8]) -> std::collections::HashMap<u16, Option<PesHead<'_>>> {
     let mut heads = std::collections::HashMap::new();
     let mut pos = 0;
     while let Some(pkt) = next_source_packet(data, &mut pos) {
@@ -940,26 +1019,79 @@ fn first_pes_heads(data: &[u8]) -> std::collections::HashMap<u16, Option<(u8, Op
     heads
 }
 
-// stream_id and audio sync of the PES that starts in `pkt`.
-fn first_pes_head(pkt: &[u8]) -> Option<(u8, Option<AudioSync>)> {
+fn first_pes_head(pkt: &[u8]) -> Option<PesHead<'_>> {
     let pes = &pkt[ts_payload_base(pkt)?..];
     if pes.get(..3)? != [0, 0, 1] {
         return None;
     }
     let id = *pes.get(3)?;
-    let es = pes.get(9 + *pes.get(8)? as usize..);
-    let sync = es.and_then(|es| {
-        let (b0, b1) = (*es.first()?, *es.get(1)?);
-        if b0 != 0xFF || b1 & 0xE0 != 0xE0 {
-            return None;
-        }
-        match (b1 >> 1) & 0x03 {
+    let es = pes.get(9 + *pes.get(8)? as usize..).unwrap_or(&[]);
+    let sync = match es {
+        [0xFF, b1, ..] if b1 & 0xE0 == 0xE0 => match (b1 >> 1) & 0x03 {
             0 if b1 & 0xF0 == 0xF0 => Some(AudioSync::Adts),
             0 => None,
             l => Some(AudioSync::Layer(4 - l)),
+        },
+        _ => None,
+    };
+    Some(PesHead { id, sync, es })
+}
+
+// Channels and sample rate from the frame header a PES's ES opens with.
+fn stated_audio(
+    codec: titles::Codec,
+    head: PesHead<'_>,
+) -> Option<(titles::AudioChannels, titles::SampleRate)> {
+    use titles::{AudioChannels, Codec, SampleRate};
+    let layout = |channels: u16, lfe: bool| {
+        let count = u8::try_from(channels).unwrap_or(0);
+        match AudioChannels::from_layout(count.saturating_sub(u8::from(lfe)), u8::from(lfe)) {
+            AudioChannels::Unknown => AudioChannels::from_count(count),
+            named => named,
         }
-    });
-    Some((id, sync))
+    };
+    let es = head.es;
+    match (codec, head.sync) {
+        (Codec::Ac3 | Codec::Ac3Plus, _) if es.starts_with(&[0x0B, 0x77]) => {
+            let c = packetizer::codec::dolby::parse_dolby(es)?;
+            Some((
+                layout(c.channels, c.lfeon),
+                SampleRate::from_hz(c.sample_rate),
+            ))
+        }
+        (Codec::Dts | Codec::DtsHdHr | Codec::DtsHdMa, _)
+            if es.starts_with(&[0x7F, 0xFE, 0x80, 0x01]) =>
+        {
+            let c = packetizer::codec::dts_core::parse_dts(es)?;
+            Some((
+                layout(c.channels, c.lfe),
+                SampleRate::from_hz(c.sample_rate),
+            ))
+        }
+        (Codec::Aac, Some(AudioSync::Adts)) => {
+            let (b2, b3) = (*es.get(2)?, *es.get(3)?);
+            // sampling_frequency_index: the rates a title can name.
+            let hz = match (b2 >> 2) & 0x0F {
+                0 => 96_000,
+                1 => 88_200,
+                3 => 48_000,
+                4 => 44_100,
+                _ => 0,
+            };
+            // channel_configuration: 6 is 5.1 and 7 is 7.1; 0 leaves it to the frame data.
+            let channels = match ((b2 & 1) << 2) | (b3 >> 6) {
+                6 => layout(6, true),
+                7 => layout(8, true),
+                n => layout(u16::from(n), false),
+            };
+            Some((channels, SampleRate::from_hz(hz)))
+        }
+        (Codec::Mp2 | Codec::Mp3, Some(AudioSync::Layer(_))) => {
+            let (_, channels, rate) = crate::mpg::scan::probe_mpeg_audio(es);
+            Some((channels, rate))
+        }
+        _ => None,
+    }
 }
 
 // A section failing its CRC_32 is still better than no streams, but never silent.
@@ -1168,14 +1300,14 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<titles::Stream>> {
                 0x01 => Codec::Mpeg1,
                 // MPEG-1/2 audio covers Layers I-III; only the ES says which.
                 STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO
-                    if head().and_then(|h| h.1) == Some(AudioSync::Layer(3)) =>
+                    if head().and_then(|h| h.sync) == Some(AudioSync::Layer(3)) =>
                 {
                     Codec::Mp3
                 }
                 STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO => Codec::Mp2,
                 // PES private data (as other m2ts muxers write it): an MPEG-audio stream_id plus the ES
                 // sync names AAC/MP2/MP3 (13818-1 Table 2-22); anything else stays unknown.
-                0x06 => match head() {
+                0x06 => match head().map(|h| (h.id, h.sync)) {
                     Some((0xC0..=0xDF, Some(AudioSync::Adts))) => Codec::Aac,
                     Some((0xC0..=0xDF, Some(AudioSync::Layer(3)))) => Codec::Mp3,
                     Some((0xC0..=0xDF, Some(AudioSync::Layer(_)))) => Codec::Mp2,
@@ -1202,7 +1334,11 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<titles::Stream>> {
                         resolution,
                         frame_rate: FrameRate::Unknown,
                         hdr: HdrFormat::Sdr,
-                        color_space: ColorSpace::Bt709,
+                        // The PMT does not say, and HEVC is as often BT.2020.
+                        color_space: match codec {
+                            Codec::Hevc | Codec::Mpeg1 => ColorSpace::Unknown,
+                            _ => ColorSpace::Bt709,
+                        },
                         // TS is a passthrough container — aspect stays in the ES.
                         display_aspect: None,
                         secondary: false,
@@ -1210,17 +1346,26 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<titles::Stream>> {
                         measured_cicp: None,
                     }))
                 }
-                CodecKind::Audio => Some(Stream::Audio(AudioStream {
-                    pid: es_pid,
-                    codec,
-                    channels: AudioChannels::Surround51,
-                    language: "und".into(),
-                    sample_rate: SampleRate::S48,
-                    // BD-ROM's secondary audio stream types.
-                    secondary: matches!(stream_type, c::AC3_PLUS_SECONDARY | c::DTS_HD_SECONDARY),
-                    purpose: titles::LabelPurpose::Normal,
-                    label: Default::default(),
-                })),
+                CodecKind::Audio => {
+                    let stated = head().and_then(|h| stated_audio(codec, h));
+                    // Without a header, the usual Blu-ray track.
+                    let (channels, sample_rate) =
+                        stated.unwrap_or((AudioChannels::Surround51, SampleRate::S48));
+                    Some(Stream::Audio(AudioStream {
+                        pid: es_pid,
+                        codec,
+                        channels,
+                        language: "und".into(),
+                        sample_rate,
+                        // BD-ROM's secondary audio stream types.
+                        secondary: matches!(
+                            stream_type,
+                            c::AC3_PLUS_SECONDARY | c::DTS_HD_SECONDARY
+                        ),
+                        purpose: titles::LabelPurpose::Normal,
+                        label: Default::default(),
+                    }))
+                }
                 CodecKind::Subtitle => Some(Stream::Subtitle(SubtitleStream {
                     pid: es_pid,
                     codec,

@@ -152,6 +152,17 @@ struct Stream {
     /// AUs whose timestamp is far past every stream, held until one in reach follows or the
     /// wait ends.
     far: Vec<Au>,
+    /// The last AU over 1 s ahead of its stream, until the stream goes on 1 s past it.
+    leap: Option<Leap>,
+}
+
+// An AU far ahead of the one before it: damaged if a later one of its stream steps back.
+struct Leap {
+    id: u64,
+    dec27: u64,
+    /// `last_dec27` and `last_pts` of the stream before it.
+    from27: u64,
+    from_pts: Option<u64>,
 }
 
 struct Open {
@@ -265,6 +276,7 @@ impl<W: Write> Mux<W> {
                     lagging_counted: false,
                     open: None,
                     far: Vec::new(),
+                    leap: None,
                 })
                 .collect(),
             held: buffers.iter().map(|_| Held::default()).collect(),
@@ -339,12 +351,43 @@ impl<W: Write> Mux<W> {
                     damaged.push(au);
                     continue;
                 }
-                self.place_damaged(si, std::mem::take(&mut damaged), dec);
+                let mut before = self.take_leapt(si, dec);
+                before.append(&mut damaged);
+                self.place_damaged(si, before, dec);
                 self.enqueue(si, au);
             }
             // The furthest stream may have moved: look at every stream again.
             si = 0;
         }
+    }
+
+    // The AUs of stream `si` from its leap on, out of the queue, when one at `dec` is over 1 s
+    // behind the leap: its time was damaged. An AU with bytes sent stays.
+    fn take_leapt(&mut self, si: usize, dec: u64) -> Vec<Au> {
+        let s = &mut self.streams[si];
+        let Some(leap) = (s.leap).take_if(|l| dec.saturating_add(HZ27) < l.dec27) else {
+            return Vec::new();
+        };
+        let kept = (s.queue.iter())
+            .rposition(|q| q.id < leap.id || q.sent > 0)
+            .map_or(0, |i| i + 1);
+        let taken: Vec<QAu> = s.queue.drain(kept..).collect();
+        // Once the first is sent, the stream did reach that time.
+        if taken.first().is_some_and(|q| q.id == leap.id) {
+            s.last_dec27 = leap.from27;
+            s.last_pts = leap.from_pts;
+            // The step was no gap of the content.
+            let gap = u64::from(leap.from_pts.is_some());
+            self.counters.pts_gaps = self.counters.pts_gaps.saturating_sub(gap);
+        }
+        for q in &taken {
+            self.queued_bytes -= queue_cost(&q.au);
+            if let Some(d) = self.due.get_mut(&q.dec27) {
+                d.1 = d.1.saturating_sub(q.au.data.len() as u64);
+            }
+            undue(&mut self.due, q.dec27);
+        }
+        taken.into_iter().map(|q| q.au).collect()
     }
 
     // AUs with damaged times ahead of a good one at `dec`. A steady track's go evenly between the
@@ -367,7 +410,23 @@ impl<W: Write> Mux<W> {
 
     fn enqueue(&mut self, si: usize, au: Au) {
         let dec27 = dec27(&au);
+        // A stream with no AU yet is measured against the furthest one.
+        let after = match self.streams[si].last_pts {
+            Some(_) => self.streams[si].last_dec27,
+            None => self.streams.iter().map(|s| s.last_dec27).max().unwrap_or(0),
+        };
         let s = &mut self.streams[si];
+        if (s.leap.as_ref()).is_some_and(|l| dec27 >= l.dec27.saturating_add(HZ27)) {
+            s.leap = None;
+        }
+        if s.leap.is_none() && !s.spec.sparse && after > 0 && dec27 > after.saturating_add(HZ27) {
+            s.leap = Some(Leap {
+                id: self.next_id,
+                dec27,
+                from27: s.last_dec27,
+                from_pts: s.last_pts,
+            });
+        }
         // MS-18 / MPG2-11: a gap over 0.7 s is the content's own (a still or slideshow); count it.
         if !s.spec.sparse
             && let Some(prev) = s.last_pts
@@ -885,6 +944,11 @@ impl<W: Write> Mux<W> {
             s.last_pts = s.last_pts.map(|p| p.saturating_sub(d90));
             for au in &mut s.far {
                 shift_back(au, d90);
+            }
+            if let Some(l) = &mut s.leap {
+                l.dec27 = l.dec27.saturating_sub(d27);
+                l.from27 = l.from27.saturating_sub(d27);
+                l.from_pts = l.from_pts.map(|p| p.saturating_sub(d90));
             }
             for q in &mut s.queue {
                 q.dec27 = q.dec27.saturating_sub(d27);

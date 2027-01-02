@@ -129,10 +129,7 @@ fn a_pes_ending_in_a_bare_start_code_prefix_passes_through_without_panicking() {
 
 /// Build a VC-1 PES with sequence header + entry point + frame start code.
 fn build_vc1_iframe_pes() -> Vec<u8> {
-    let mut data = Vec::new();
-    // Sequence header: 00 00 01 0F + payload
-    data.extend_from_slice(&[0x00, 0x00, 0x01, SC_SEQUENCE_HEADER]);
-    data.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+    let mut data = make_ap_seq_header(1280, 720);
     // Entry point: 00 00 01 0E + payload
     data.extend_from_slice(&[0x00, 0x00, 0x01, SC_ENTRY_POINT]);
     data.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
@@ -303,13 +300,13 @@ fn codec_private_bitmapinfoheader() {
     // biCompression = "WVC1" at offset 16
     assert_eq!(&cp[16..20], b"WVC1", "FOURCC should be WVC1");
 
-    // biWidth at offset 4 (little-endian u32) = 1920
+    // biWidth at offset 4 (little-endian u32)
     let width = u32::from_le_bytes([cp[4], cp[5], cp[6], cp[7]]);
-    assert_eq!(width, 1920);
+    assert_eq!(width, 1280);
 
-    // biHeight at offset 8 (little-endian u32) = 1080
+    // biHeight at offset 8 (little-endian u32)
     let height = u32::from_le_bytes([cp[8], cp[9], cp[10], cp[11]]);
-    assert_eq!(height, 1080);
+    assert_eq!(height, 720);
 }
 
 // The record needs a sequence header and an entry point.
@@ -487,17 +484,15 @@ fn codec_private_extra_data_is_seq_header_then_entry_point() {
 #[test]
 fn frame_data_anchors_at_first_frame_sc_includes_later_codes() {
     // frame_start is set once (the first 0x0D). Frame data runs from there to
-    // the end, INCLUDING any later start codes (e.g. slice/field codes). It
-    // must not be re-anchored by a second 0x0D.
+    // the end, INCLUDING any later start codes: a second 0x0D must not
+    // re-anchor it.
     let mut parser = Vc1Parser::new();
     let mut data = Vec::new();
     data.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME, 0xAA]); // frame 1 SC
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0x0B, 0xBB]); // slice code 0x0B
-    let f = parser.parse(&make_pes(data, Some(0)));
+    data.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME, 0xBB]); // a second one
+    let f = parser.parse(&make_pes(data.clone(), Some(0)));
     assert_eq!(f.len(), 1);
-    // Data begins at the first frame SC and includes everything after.
-    assert_eq!(&f[0].data[0..4], &[0x00, 0x00, 0x01, SC_FRAME]);
-    assert_eq!(f[0].data.len(), 10, "all bytes from first 0x0D to end kept");
+    assert_eq!(f[0].data, data, "all bytes from first 0x0D to end kept");
 }
 
 #[test]
@@ -1014,4 +1009,19 @@ fn a_keyframe_repeats_all_its_parameter_sets_or_none() {
     .concat();
     let first = [seq, tiny.clone()].concat();
     crate::codec::tests::assert_repeats_all_sets_or_none(&mut Vc1Parser::new(), first, tiny);
+}
+
+// What no sequence header states is not guessed.
+#[test]
+fn codec_private_states_no_size_when_the_stream_does_not() {
+    let au = [
+        &[0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0][..],
+        &[0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x40, 0x00],
+        &[0x00, 0x00, 0x01, SC_FRAME, 0xC0],
+    ]
+    .concat();
+    let mut p = Vc1Parser::new();
+    p.parse(&make_pes(au, Some(0)));
+    let cp = p.codec_private().expect("BITMAPINFOHEADER");
+    assert_eq!(cp[4..12], [0; 8]);
 }

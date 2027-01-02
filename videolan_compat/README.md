@@ -118,7 +118,7 @@ Partition, as on a Blu-ray. Our own test code writes the second one.
 | `udfread_open_input` | Works | Yes | |
 | `udfread_close` | Works | Yes | |
 | `udfread_get_volume_id` | Works | Yes | |
-| `udfread_get_volume_set_id` | Works | Yes | |
+| `udfread_get_volume_set_id` | Works | Yes | It is that of the main descriptors, see [udfread](udfread/README.md) |
 | `udfread_opendir` | Works | Yes | |
 | `udfread_opendir_at` | Works | Yes | |
 | `udfread_readdir` | Works | Yes | |
@@ -172,12 +172,44 @@ On macOS these functions log in to no drive, see [aacs](aacs/README.md).
 | `aacs_get_drl` | Works | No list | A list with entries: own tests |
 | `aacs_free_rl` | Works | Yes | |
 | `aacs_get_bus_encryption` | Works, drive imitated | No certificate | What disc and drive say: own tests |
-| `aacs_get_basic_cci` | Works | No | It differs on purpose, see [aacs](aacs/README.md) |
+| `aacs_get_basic_cci` | Works | No | Own tests; what it returns is in [aacs](aacs/README.md) |
+
+## The headers
+
+The headers in each `include` folder are written anew and offer a program the same as VideoLAN's. The
+comparison checks that against theirs: every function with its type, every struct with its size and
+offsets, every constant with its value, and the version.
+
+## VideoLAN's own tests and programs
+
+The comparison also runs these: with VideoLAN's library, with ours in its place, and, but for those of
+libbluray and VLC, built with our header. All must print and write the same, and nothing of them is in
+this repository.
+
+| From | Runs | On |
+|---|---|---|
+| libdvdcss | `csstest` | Two scrambled titles and a clear one |
+| libudfread | `test_udfread_api`, `test_udf_conformance`, `abi_check.sh` | Images that the tests make |
+| libudfread | `udfls`, `udfcat` | DVD and Blu-ray images, UDF 1.02 and 2.50 |
+| libaacs | `aacs_info` | Two Blu-ray folders and one of an HD DVD |
+| libbluray | `bd_info`, `bd_list_titles`, `bd_splice` | An encrypted Blu-ray with a film |
+| VLC 3 | VLC itself, without a screen | The film on a DVD and a Blu-ray, both encrypted |
+
+What `bd_splice` and VLC give must also be the film before it was encrypted. VLC is the one that Ubuntu
+has, with its own libdvdread and libbluray; it does not decode, so what is compared is the picture and
+the sound as they are on the disc.
+
+These are left out:
+
+- libudfread's `test_ecma167`, `test_udf_volume`, `test_udf_fs` and `test_udfread` are built out of the
+  source files of libudfread and test its inside. They would never call our library.
+- libaacs's `parser_test`, `mkb_dump`, `uk_dump` and `cci_dump` likewise.
+- libdvdcss's `dvd_region` reads and sets the region of a drive.
 
 ## Run the comparison
 
 On Linux, with what `tests/theirs.sh` needs to build VideoLAN's libraries (meson, autotools, flex,
-bison, libgcrypt) and with genisoimage:
+bison, libgcrypt) and with genisoimage, ffmpeg, dvdauthor and VLC:
 
 ```sh
 cargo build --release -p freemkv-compat-dvdcss -p freemkv-compat-udfread -p freemkv-compat-aacs \
