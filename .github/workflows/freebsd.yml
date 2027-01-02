@@ -5,10 +5,10 @@ name: FreeBSD
 on:
   push:
     branches: [qa]
-    paths: ['src/**', 'crates/**', 'tests/**', 'build.rs', 'Cargo.toml', '.github/workflows/freebsd.yml']
+    paths: ['crates/**', 'tests/**', 'Cargo.toml', '.github/workflows/freebsd.yml']
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ['crates/drive/**', 'src/io/**', 'src/platform/**', 'src/mux/network*', 'Cargo.toml', '.github/workflows/freebsd.yml']
+    paths: ['crates/drive/**', 'Cargo.toml', '.github/workflows/freebsd.yml']
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -27,11 +27,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: libfreemkv
-      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
-        with:
-          checkout: freemkv-unlock
-          patch: freemkv-unlock
-          self: libfreemkv
       - uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1.6.2
         with:
           release: '15.2'
@@ -56,4 +51,4 @@ jobs:
             # A virtual CD drive, which only root can make. It fails if the drive does not appear.
             cd libfreemkv
             CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never \
-              cargo test --test freebsd_virtual_drive -- --ignored --test-threads=1 --nocapture
+              cargo test -p freemkv-drive --test freebsd_virtual_drive -- --ignored --test-threads=1 --nocapture

@@ -1,8 +1,8 @@
 [package]
 name = "freemkv-menus"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "MIT"
 description = "Find out what a DVD, Blu-ray or UHD disc plays first, from its own navigation"
 repository = "https://github.com/freemkv/libfreemkv"

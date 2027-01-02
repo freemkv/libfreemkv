@@ -2,11 +2,13 @@
 
 ## [1.9.0] — UNRELEASED
 
+**The crate `libfreemkv` is gone. This repository is ten crates now, and [freemkv-engine](https://github.com/freemkv/freemkv-engine) puts them together.** What was `libfreemkv::X` is `freemkv_engine::X`, with the same behaviour, error codes and texts. What is said below of `Disc`, `ResolveCtx`, `init_drive`, scans and rips is true of the engine. The crates have the version of the release, not 0.1.
+
 ### Added
 
 - **FreeBSD: optical drives work through CAM (freemkv#144).** Drives are listed, opened by `/dev/cdN` or `/dev/passN`, and found again after they left the bus, and the library builds and passes its tests on FreeBSD 15. New, and not yet tried on a real drive. A normal user needs a devfs rule for `/dev/pass*`; `/dev/xpt0` is not used.
-- **Parts of the library are libraries of their own.** This repository is a Cargo workspace now. Each crate in `crates/` needs nothing else of freemkv but the crates named here, and its README has an example. Only `drive` needs a drive. What libfreemkv offered from them stays where it was.
-  - `aacs` parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. `aacs::login` logs in to a Blu-ray, UHD or HD DVD drive with a host certificate you have; you send the commands. It holds no key and does not look for one. `libfreemkv::aacs` still gives no way to decrypt around the key check.
+- **Parts of the library are libraries of their own.** This repository is a Cargo workspace now. Each crate in `crates/` needs nothing else of freemkv but the crates named here, and its README has an example. Only `drive` needs a drive.
+  - `aacs` parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. `aacs::login` logs in to a Blu-ray, UHD or HD DVD drive with a host certificate you have; you send the commands. It holds no key and does not look for one. `freemkv_engine::aacs` still gives no way to decrypt around the key check.
   - `css` recognises, cracks and descrambles CSS. `css::login` opens a DVD drive for scrambled sectors. It finds the title keys of a whole DVD image (`css::DiscKeys`), which it reads through `udf`.
   - `drive` lists the optical drives of a computer, opens one, tells what is in it, reads its sectors and ejects the disc, on Linux, macOS, Windows and FreeBSD. Every wait ends soon after a stop (`drive::Halt`). It has errors of its own and does not change a drive's firmware: `Drive::init` runs the unlock you give it. It uses `aacs` to take a drive's bus encryption off.
   - `menus` tells what a DVD, Blu-ray or UHD disc plays first, from its own navigation. It reads through `udf`.

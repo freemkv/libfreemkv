@@ -1,8 +1,10 @@
-//! `spec_quotes_match_registry`: every `libfreemkv::spec` quote (all prefixes)
+//! `spec_quotes_match_registry`: every quote of `tests/spec` (all prefixes)
 //! against `tests/spec_quotes.txt`. It proves const == registry only; registry ==
 //! source document is a PR-review item (the reviewer opens the PDF page or URL).
 
-use libfreemkv::spec::{self, SpecQuote};
+#[allow(dead_code)]
+mod spec;
+use spec::SpecQuote;
 use std::collections::{HashMap, HashSet};
 
 const REGISTRY: &str = include_str!("spec_quotes.txt");
@@ -80,11 +82,11 @@ fn spec_quotes_match_registry() {
     assert!(n > 0, "spec::ALL is empty");
 }
 
-/// Every `pub const <PREFIX>_<n>_<SHORT>: SpecQuote` in `src/spec/` carries `id: "<PREFIX>-<n>"`
+/// Every `pub const <PREFIX>_<n>_<SHORT>: SpecQuote` in `tests/spec/` carries `id: "<PREFIX>-<n>"`
 /// (KU design §3.6.1 rule 3), and the source defines exactly the quotes `spec::ALL` lists.
 #[test]
 fn const_names_agree_with_ids() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/spec");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec");
     let mut consts = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
         let src = std::fs::read_to_string(entry.unwrap().path()).unwrap();
@@ -194,7 +196,7 @@ fn fn_body<'a>(src: &'a str, name: &str) -> Result<&'a str, String> {
 /// KU design §3.6.1 rule 11: every listed spec-governed site names its quote ID.
 #[test]
 fn spec_governed_sites_cite_the_spec() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let ids: HashSet<&str> = spec::quotes().map(|q| q.id).collect();
     let mut rows = 0;
     for line in SITES
