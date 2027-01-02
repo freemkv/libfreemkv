@@ -189,3 +189,16 @@ pub(super) fn assert_repeats_all_sets_or_none(
     let lengths = frames.iter().map(|f| f.data.len());
     assert_eq!(lengths.filter(|&n| n != full && n != bare).max(), None);
 }
+
+#[test]
+fn a_prefix_goes_in_front_of_data_of_any_length() {
+    for len in [0, 1, 4095, 4096, 4097, 8192, 10_000] {
+        for by in [0, 1, 30, 4096, 5000] {
+            let old: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let prefix: Vec<u8> = (0..by).map(|i| (i % 241) as u8 ^ 0xFF).collect();
+            let mut data = old.clone();
+            insert_front(&mut data, &prefix);
+            assert!(data == [prefix, old].concat(), "{by} bytes before {len}");
+        }
+    }
+}

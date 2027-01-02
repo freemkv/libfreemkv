@@ -251,12 +251,28 @@ pub(crate) fn lead_with_param_sets<const N: usize>(
         // per keyframe would cost 14-28 GB over the ~7,200 keyframes of a 2h UHD title.
         #[cfg(test)]
         let cap_before = frame_data.capacity();
-        frame_data.splice(0..0, prefix);
+        insert_front(frame_data, &prefix);
         #[cfg(test)]
         if frame_data.capacity() != cap_before {
             PARAM_REASSERT_REALLOCS.with(|c| c.set(c.get() + 1));
         }
     }
+}
+
+/// Put `prefix` in front of `data`, which moves back in blocks by way of the stack: musl moves
+/// overlapping data backwards eight bytes at a time, 2% to 4% of a Blu-ray rip.
+fn insert_front(data: &mut Vec<u8>, prefix: &[u8]) {
+    let mut block = [0; 4096];
+    let (mut end, by) = (data.len(), prefix.len());
+    data.resize(end + by, 0);
+    while end > 0 {
+        let start = end.saturating_sub(block.len());
+        let held = &mut block[..end - start];
+        held.copy_from_slice(&data[start..end]);
+        data[start + by..end + by].copy_from_slice(held);
+        end = start;
+    }
+    data[..by].copy_from_slice(prefix);
 }
 
 /// The PTS of a frame: its own, else the last one again. Time 0 would read as a jump back to
