@@ -159,8 +159,8 @@ pub const E_KEY_SERVICE_HOST_NOT_FOUND: u16 = 7037;
 pub const E_KEY_SERVICE_TLS: u16 = 7038;
 /// The key service was connected, then moved no data until the wait ran out. Transient.
 pub const E_KEY_SERVICE_TIMEOUT: u16 = 7039;
-/// The key service failed on its own side (HTTP 5xx, 408 or 425), so it gave no verdict
-/// about the disc. Transient.
+/// The key service failed on its own side (HTTP 5xx), so it gave no verdict about the
+/// disc. Transient.
 pub const E_KEY_SERVICE_SERVER_ERROR: u16 = 7040;
 /// What answered at the key service's URL gave no usable reply: a redirect or a status with
 /// no meaning here (a wrong URL), or a body that is damaged, too large, not JSON or holds a

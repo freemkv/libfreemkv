@@ -122,7 +122,6 @@ pub(crate) struct AacsEvidence {
     pub(crate) vid: Option<[u8; 16]>,
     // `Num_of_CPS_Unit` the title-key file declares (KS-14); `None` if unparseable.
     pub(crate) n_declared: Option<usize>,
-    pub(crate) volume_label: Option<String>,
 }
 
 // The main feature: the samples a sample-independent request carries.
@@ -251,7 +250,6 @@ impl KeyEvidence {
             unit_key_ro: inputs.unit_key_ro,
             vid: Some(inputs.volume_id).filter(|v| *v != [0u8; 16]),
             n_declared,
-            volume_label: inputs.volume_label,
         });
         // A sector of the filesystem that only hangs the drive is damage, as it is to the scan.
         let mut reads = ScanReads::new(reader).with_halt(Some(&ctx.halt));
