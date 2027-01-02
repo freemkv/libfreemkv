@@ -1,13 +1,5 @@
-//! DVD-Video navigation executor — the DVD arm of "mimic a real player" title selection (issue
-//! #40).
-//!
-//! Reads the First-Play PGC pre-command list from `VIDEO_TS.IFO`, executes it
-//! on a minimal register machine, and when it deterministically reaches a
-//! title dispatch (`JumpTT`), maps the VMG title through `TT_SRPT` to
-//! `(VTS number, title-in-set)` coordinates.
-//!
-//! Contract: any parse error, menu-only entry, or non-convergence yields
-//! `None`; [`first_play`] never panics on any input.
+//! Runs the commands of the First-Play program chain of `VIDEO_TS.IFO` until they jump to a title,
+//! and looks that title up in the title table.
 
 use super::command::{self, Compare, Instr};
 use super::{
@@ -17,10 +9,7 @@ use super::{
 use crate::bytes::{be16_at, be32_at};
 use udf::SECTOR_BYTES;
 
-// ── VMGI management-table byte offsets into VIDEO_TS.IFO (DVD-Video spec) ─────
-// The VMGI_MAT header carries these fixed offsets: per-disc values live at
-// disc-constant offsets.
-/// u32 **byte** offset (from the start of VIDEO_TS.IFO) of the First-Play PGC.
+// Where VIDEO_TS.IFO has the place of its First-Play program chain, in bytes from its start (u32).
 const VMGI_FP_PGC_PTR: usize = 0x84;
 
 /// Upper bound on commands executed before declaring non-convergence. A
@@ -33,7 +22,7 @@ const STEP_BUDGET: usize = 1024;
 /// untrusted u16, so it is clamped to this format maximum.
 const MAX_CMDS: usize = 128;
 
-// Compare ops (libdvdnav eval_compare).
+// Compare ops.
 const CMP_AND: u8 = 1;
 const CMP_EQ: u8 = 2;
 const CMP_NE: u8 = 3;
@@ -42,7 +31,7 @@ const CMP_GT: u8 = 5;
 const CMP_LE: u8 = 6;
 const CMP_LT: u8 = 7;
 
-// Set-op codes (libdvdnav eval_set_op).
+// Set ops.
 const SET_MOV: u8 = 1;
 const SET_SWAP: u8 = 2;
 const SET_ADD: u8 = 3;
@@ -76,11 +65,10 @@ fn is_sprm(idx: u8) -> bool {
 
 // ── Minimal navigation register machine ──────────────────────────────────────
 
-// Minimal VM register file (GPRMs + SPRMs) for the First-Play resolver, cold (all-zero) at
-// start.
+// The general registers, all zero at the start. The system registers hold the player's own state,
+// which is not known here: they read as 0, and what comes of one is tainted.
 struct Vm {
     gprm: [u16; 16],
-    sprm: [u16; 24],
     // Per-GPRM taint: set when SPRM-derived (or random).
     gprm_tainted: [bool; 16],
     // Counter-mode GPRMs count elapsed time, so their value is never decidable.
@@ -91,7 +79,6 @@ impl Vm {
     fn new() -> Self {
         Self {
             gprm: [0; 16],
-            sprm: [0; 24],
             gprm_tainted: [false; 16],
             gprm_counter: [false; 16],
         }
@@ -101,12 +88,8 @@ impl Vm {
     /// always undecidable at scan time; a GPRM read is undecidable only when the
     /// register currently holds an SPRM-derived (tainted) value.
     fn reg_tainted(&self, idx: u8) -> bool {
-        if is_sprm(idx) {
-            true
-        } else {
-            let i = (idx & 0x0F) as usize;
-            self.gprm_tainted[i] || self.gprm_counter[i]
-        }
+        let i = (idx & 0x0F) as usize;
+        is_sprm(idx) || self.gprm_tainted[i] || self.gprm_counter[i]
     }
 
     /// Mark a GPRM's post-state as unknown. Used when a store to it was guarded
@@ -116,13 +99,12 @@ impl Vm {
         self.gprm_tainted[(reg & 0x0F) as usize] = true;
     }
 
-    /// Read a register operand. `>= 128` names SPRM `idx - 128` (0 past SPRM 23); anything
-    /// below is a GPRM by its low four bits, so 16..=127 alias GPRMs too.
+    /// Read a register operand. A general register goes by its low four bits, so 16..=127 name
+    /// one too.
     fn reg(&self, idx: u8) -> u16 {
-        if idx >= 128 {
-            self.sprm.get((idx - 128) as usize).copied().unwrap_or(0)
-        } else {
-            self.gprm.get((idx & 0x0F) as usize).copied().unwrap_or(0)
+        match is_sprm(idx) {
+            true => 0,
+            false => self.gprm[(idx & 0x0F) as usize],
         }
     }
 
@@ -150,9 +132,8 @@ impl Vm {
         (result, tainted)
     }
 
-    /// Apply a `SetGPRM` per libdvdnav eval_set_op (reverse-engineered player
-    /// behaviour): add/mul saturate at 0xFFFF, sub clamps at 0, ÷0 and mod 0
-    /// yield 0xFFFF, swap also writes the source register, rnd taints.
+    /// Apply a `SetGPRM` as players do: add and mul saturate at 0xFFFF, sub clamps at 0, division
+    /// by 0 and its remainder give 0xFFFF, swap also writes the source register, rnd taints.
     fn set(&mut self, reg: u8, op: u8, immediate: bool, imm: u16, src: u8) {
         let idx = (reg & 0x0F) as usize;
         let v = if immediate { imm } else { self.reg(src) };
@@ -176,7 +157,7 @@ impl Vm {
             }
             SET_ADD => (cur.saturating_add(v), t),
             SET_SUB => (cur.saturating_sub(v), t),
-            SET_MUL => (cur.saturating_mul(v), t), // libdvdnav's i32 product overflows (C UB) past 0x7FFF_FFFF
+            SET_MUL => (cur.saturating_mul(v), t),
             SET_DIV => (cur.checked_div(v).unwrap_or(0xFFFF), t),
             SET_MOD => (cur.checked_rem(v).unwrap_or(0xFFFF), t),
             SET_RND => (cur, true), // rnd: non-deterministic
@@ -192,10 +173,9 @@ impl Vm {
 
 // ── VMGI structure readers ───────────────────────────────────────────────────
 
-/// Extract the First-Play PGC pre-command list from VMGI bytes. Returns `None`
-/// when there is no First-Play PGC, no command table, or the table is out of
-/// bounds — all of which mean "nothing to execute" → fall back.
-fn fp_pre_commands(vmg: &[u8]) -> Option<Vec<[u8; 8]>> {
+/// The commands First Play runs before anything else. `None` when it has none. Of a table that is
+/// cut short, those that are there.
+fn fp_pre_commands(vmg: &[u8]) -> Option<&[[u8; 8]]> {
     let pgc = be32_at(vmg, VMGI_FP_PGC_PTR)? as usize;
     if pgc == 0 {
         return None; // no First-Play PGC on this disc
@@ -205,40 +185,22 @@ fn fp_pre_commands(vmg: &[u8]) -> Option<Vec<[u8; 8]>> {
         return None; // First-Play PGC carries no command table
     }
     let tbl = pgc.checked_add(cmd_ptr)?;
-    // Command table header: nr_of_pre (u16) at +0, then pre-commands at +8.
+    // The table starts with the number of these commands (u16), which start at byte 8.
     let nr_pre = (be16_at(vmg, tbl)? as usize).min(MAX_CMDS);
-    let base = tbl.checked_add(8)?;
-    let mut cmds = Vec::with_capacity(nr_pre);
-    for i in 0..nr_pre {
-        let o = base.checked_add(i.checked_mul(8)?)?;
-        if o.checked_add(8)? > vmg.len() {
-            break; // truncated table — execute what parsed
-        }
-        let mut c = [0u8; 8];
-        c.copy_from_slice(&vmg[o..o + 8]);
-        cmds.push(c);
-    }
-    Some(cmds)
+    let held = vmg.get(tbl.checked_add(8)?..)?.as_chunks().0;
+    Some(&held[..nr_pre.min(held.len())])
 }
 
-/// Parse TT_SRPT into a per-title `(vtsn, vts_ttn)` list indexed by 1-based VMG
-/// title number. This is the mapping `JumpTT` needs: a title number → the VTS
-/// title-set coordinates that identify the corresponding scanned title.
-/// Unlike `titles::ifo` this drops no entry: a `JumpTT` names one by its place in the table.
-fn tt_srpt_titles(vmg: &[u8]) -> Option<Vec<(u8, u8)>> {
+/// Where title `ttn` is by the title table: its title set and its number there. `None` for one
+/// that the table does not have.
+fn title_at(vmg: &[u8], ttn: u8) -> Option<(u8, u8)> {
     let sector = be32_at(vmg, VMG_TT_SRPT_PTR)? as usize;
-    let base = sector.checked_mul(SECTOR_BYTES)?;
-    let n = (be16_at(vmg, base)? as usize).min(MAX_TT_SRPT_TITLES);
-    let entries = base.checked_add(TT_SRPT_HEADER_LEN)?;
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let e = entries.checked_add(i.checked_mul(TT_SRPT_ENTRY_LEN)?)?;
-        if e.checked_add(TT_SRPT_ENTRY_LEN)? > vmg.len() {
-            break; // truncated — map what parsed
-        }
-        out.push((vmg[e + TT_SRPT_VTSN], vmg[e + TT_SRPT_VTS_TTN]));
-    }
-    Some(out)
+    let table = vmg.get(sector.checked_mul(SECTOR_BYTES)?..)?;
+    let n = (be16_at(table, 0)? as usize).min(MAX_TT_SRPT_TITLES);
+    let i = usize::from(ttn).checked_sub(1).filter(|&i| i < n)?;
+    let entry = table.get(TT_SRPT_HEADER_LEN + i * TT_SRPT_ENTRY_LEN..)?;
+    let entry = entry.get(..TT_SRPT_ENTRY_LEN)?;
+    Some((entry[TT_SRPT_VTSN], entry[TT_SRPT_VTS_TTN]))
 }
 
 // ── First-Play executor ──────────────────────────────────────────────────────
@@ -266,8 +228,7 @@ fn run_first_play(cmds: &[[u8; 8]]) -> Option<u8> {
             None => (true, false),
         };
 
-        // SetGPRMMD sets the register mode even when its predicate is false
-        // (libdvdnav eval_system_set; reverse-engineered).
+        // SetGPRMMD sets the register mode even when its predicate is false.
         if let Instr::SetGprmMd { reg, counter, .. } = cmd.instr {
             vm.gprm_counter[(reg & 0x0F) as usize] = counter;
         }
@@ -366,8 +327,6 @@ fn run_first_play(cmds: &[[u8; 8]]) -> Option<u8> {
     None
 }
 
-// ── Public entry points ──────────────────────────────────────────────────────
-
 /// The title that First Play leads to, from the bytes of `VIDEO_TS.IFO` or its copy
 /// `VIDEO_TS.BUP`. `None` for a disc that opens in a menu, for a damaged file, and when the
 /// commands reach no title. It never panics.
@@ -375,13 +334,8 @@ pub fn first_play(vmg: &[u8]) -> Option<FirstPlay> {
     if vmg.len() < VMG_MIN_LEN || &vmg[0..12] != VMG_MAGIC {
         return None;
     }
-    let cmds = fp_pre_commands(vmg)?;
-    let ttn = run_first_play(&cmds)?;
-    if ttn == 0 {
-        return None; // title 0 is not addressable
-    }
-    let titles = tt_srpt_titles(vmg)?;
-    let (vtsn, vts_ttn) = titles.get((ttn as usize) - 1).copied()?;
+    let ttn = run_first_play(fp_pre_commands(vmg)?)?;
+    let (vtsn, vts_ttn) = title_at(vmg, ttn)?;
     if vtsn == 0 || vts_ttn == 0 {
         return None; // invalid TT_SRPT entry, as in titles::ifo
     }
