@@ -620,7 +620,7 @@ fn a_file_that_cannot_be_opened_is_an_io_error() {
         let mut disc = s.open();
         let (path, f) = backing(&s, CLIP);
         if denied {
-            f.set_permissions(std::fs::Permissions::from_mode(0))
+            f.set_permissions(std::fs::Permissions::from_mode(0o000))
                 .unwrap();
             if std::fs::File::open(&path).is_ok() {
                 continue; // the superuser may open it
@@ -660,7 +660,7 @@ fn an_unreadable_ifo_is_an_io_error_not_placement() {
     use std::os::unix::fs::PermissionsExt;
     let s = dvd(&[("VTS_01_0.IFO", &[0; SECTOR])]);
     let (path, f) = backing(&s, "/VIDEO_TS/VTS_01_0.IFO");
-    f.set_permissions(std::fs::Permissions::from_mode(0))
+    f.set_permissions(std::fs::Permissions::from_mode(0o000))
         .unwrap();
     if std::fs::File::open(&path).is_ok() {
         return; // the superuser may open it

@@ -2,8 +2,8 @@
 //! its BD-J objects, read as data, and a bounded interpreter of the programs.
 
 pub mod bdjo;
-pub mod index;
-pub mod mobj;
+pub(crate) mod index;
+pub(crate) mod mobj;
 pub(crate) mod vm;
 
 use udf::SectorRead;
