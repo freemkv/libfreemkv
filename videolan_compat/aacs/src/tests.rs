@@ -301,7 +301,7 @@ fn a_damaged_file_is_read_from_its_copy() {
     for name in ["Unit_Key_RO.inf", "MKB_RO.inf", "CPSUnit00001.cci"] {
         let data = std::fs::read(test.path(&format!("disc/AACS/{name}"))).expect("read");
         test.put(&format!("disc/AACS/DUPLICATE/{name}"), &data);
-        test.put(&format!("disc/AACS/{name}"), &[0; 40]);
+        test.put(&format!("disc/AACS/{name}"), &[0xFF; 40]);
     }
     let aacs = test.opened();
     assert!(plays(&aacs, &UNITS[1], 1));
