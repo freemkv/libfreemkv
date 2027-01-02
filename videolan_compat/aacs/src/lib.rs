@@ -528,8 +528,11 @@ pub unsafe extern "C" fn aacs_get_bus_encryption(aacs: *mut Aacs) -> u32 {
     let get = |disc: &mut Disc| {
         let asks = disc.cert.as_ref().is_some_and(|cert| cert.bus_encryption);
         let enabled = if asks { BUS_ENCRYPTION_ENABLED } else { 0 };
-        let capable = disc.bus_capable().then_some(BUS_ENCRYPTION_CAPABLE);
-        enabled | capable.unwrap_or(0)
+        let capable = match disc.bus_capable() {
+            Some(true) => BUS_ENCRYPTION_CAPABLE,
+            _ => 0,
+        };
+        enabled | capable
     };
     // SAFETY: as in `aacs_set_key_caching`.
     unsafe { ask(aacs, 0, get) }

@@ -59,9 +59,10 @@ impl Drive {
         found.map_err(failed)?.ok_or(MMC_FAILURE)
     }
 
-    /// Whether it can encrypt what it sends; it does for a disc that asks for it.
-    pub fn encrypts_bus(&mut self) -> bool {
-        login::bus_encryption_capable(self).unwrap_or(false)
+    /// Whether it can encrypt what it sends; it does for a disc that asks for it. `None`: it does
+    /// not say without a login.
+    pub fn encrypts_bus(&mut self) -> Option<bool> {
+        login::bus_encryption_capable(self)
     }
 }
 

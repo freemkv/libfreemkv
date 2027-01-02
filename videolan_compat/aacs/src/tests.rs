@@ -368,6 +368,34 @@ fn the_copy_control_flags_of_a_title() {
     assert_eq!(size_of::<BasicCci>(), 136);
 }
 
+// The files are numbered from 1, and `digital_only` is the bit 0x08 alone.
+#[test]
+fn the_copy_control_flags_are_those_of_the_title_s_own_unit() {
+    let test = Test::empty();
+    let digital_only = |titles: &[u16], title| {
+        let sealed: Vec<_> = titles
+            .iter()
+            .map(|_| sealed_key(&vuk(), &UNITS[0]))
+            .collect();
+        test.put(
+            "disc/AACS/Unit_Key_RO.inf",
+            &unit_key_ro(AacsVersion::V10, &sealed, titles),
+        );
+        let (aacs, _) = test.open();
+        let cci = unsafe { aacs_get_basic_cci(aacs.0, title) };
+        let flag = unsafe { cci.as_ref() }.map(|cci| cci.digital_only);
+        unsafe { libc::free(cci.cast()) };
+        flag
+    };
+    for (file, flags) in [("CPSUnit00001.cci", 0x08), ("CPSUnit00002.cci", 0x40)] {
+        let usage = cps_unit_usage([0, flags], 1, 0);
+        test.put(&format!("disc/AACS/{file}"), &usage);
+    }
+    assert_eq!(digital_only(&[1], 1), Some(1), "the only unit");
+    assert_eq!(digital_only(&[1, 2], 1), Some(1));
+    assert_eq!(digital_only(&[1, 2], 2), Some(0), "the second of two");
+}
+
 #[test]
 fn the_facts_of_the_content_certificate() {
     let test = Test::blu_ray();

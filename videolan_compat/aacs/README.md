@@ -78,8 +78,10 @@ newest revocation lists.
   certificates are.
 - A disc opens without a key only when its usage files say that it is not encrypted. libaacs also
   opens it when they cannot be read, and then fails to decrypt.
-- `aacs_get_basic_cci` reads the usage file of the title's own CPS unit, and `digital_only` from the
-  bit that the specification gives.
+- `aacs_get_basic_cci` returns the flags of the title's own CPS unit, from `CPSUnit00001.cci` for the
+  first one, and its `digital_only` is 1 when bit 0x08 is set there and 0 when it is not.
+- When the disc asks for an encrypted bus and the drive does not say whether it can do that, the layer
+  logs in to find out.
 - A media key block may end with its last record. libaacs needs the zeros that follow it on a disc.
 - `aacs_decrypt_unit` may be called from several threads at once.
 - Nothing is printed unless a variable above asks for it. libaacs prints errors by default. Messages

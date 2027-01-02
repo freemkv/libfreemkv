@@ -10,8 +10,12 @@ use std::sync::Arc;
 const BUS_KEY: [u8; 16] = [0xB5; 16];
 const HOSTS: [[u8; 6]; 2] = [[0xFF, 0xFF, 0x80, 0, 0, 1], [0xFF, 0xFF, 0x80, 0, 0, 2]];
 
-// The drive of `aacs` as one of the crate `drive`.
-struct Wire(Arc<Mutex<DriveEmu>>);
+// The drive of `aacs` as one of the crate `drive`. With `silent` it does not give out its certificate
+// without a login.
+struct Wire {
+    drive: Arc<Mutex<DriveEmu>>,
+    silent: bool,
+}
 
 impl scsi::ScsiTransport for Wire {
     fn execute(
@@ -30,7 +34,11 @@ impl scsi::ScsiTransport for Wire {
             status,
             sense,
         };
-        let r = lock(&self.0).execute(cdb, way, data, timeout_ms);
+        // REPORT KEY of the drive's certificate.
+        if self.silent && cdb[0] == 0xA4 && cdb[10] & 0x3F == 0x38 {
+            return Err(failed(2, None));
+        }
+        let r = lock(&self.drive).execute(cdb, way, data, timeout_ms);
         let r = r.map_err(|e| failed(e.status, None))?;
         if r.status != 0 {
             let sense = scsi::ScsiSense {
@@ -50,11 +58,18 @@ impl scsi::ScsiTransport for Wire {
 
 // A drive that has the disc of this test, whatever its path is.
 fn drive(bus_encryption_capable: bool) -> Arc<Mutex<DriveEmu>> {
+    insert(bus_encryption_capable, false)
+}
+
+fn insert(bus_encryption_capable: bool, silent: bool) -> Arc<Mutex<DriveEmu>> {
     let mut drive = DriveEmu::with_bec(bus_encryption_capable);
     (drive.vid, drive.read_data_key) = (VOLUME_ID, Some(BUS_KEY));
     let drive = Arc::new(Mutex::new(drive));
     let wire = drive.clone();
-    let open = move || -> Box<dyn scsi::ScsiTransport> { Box::new(Wire(wire.clone())) };
+    let open = move || -> Box<dyn scsi::ScsiTransport> {
+        let drive = wire.clone();
+        Box::new(Wire { drive, silent })
+    };
     crate::drive::TEST_DRIVE.set(Some(Box::new(open)));
     drive
 }
@@ -230,6 +245,23 @@ fn a_bus_is_encrypted_only_when_disc_and_drive_want_it() {
         let aacs = test.opened();
         assert_eq!(unsafe { aacs_get_bus_encryption(aacs.0) }, says);
         assert!(plays(&aacs, &UNITS[0], 1));
+    }
+}
+
+#[test]
+fn a_drive_that_does_not_say_whether_it_encrypts_the_bus_is_logged_in_to() {
+    for capable in [true, false] {
+        insert(capable, true);
+        let test = blu_ray(&[host_cert(HOSTS[0], true)]);
+        ask_for_bus_encryption(&test);
+        let aacs = test.opened();
+        let (mut wire, plain) = unit(&UNITS[0], 1);
+        if capable {
+            content::encrypt_bus(&mut wire, &BUS_KEY);
+        }
+        unsafe { aacs_select_title(aacs.0, 1) };
+        assert_eq!(unsafe { aacs_decrypt_unit(aacs.0, wire.as_mut_ptr()) }, 1);
+        assert!(wire == plain, "{capable}");
     }
 }
 
