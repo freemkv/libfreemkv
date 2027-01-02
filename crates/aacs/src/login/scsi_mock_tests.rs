@@ -24,7 +24,7 @@ pub(crate) enum Reply {
     /// transport-layer fault (bridge crash / disconnect). MUST abort.
     TransportFault,
     /// `Err` carrying a real status + parsed sense. This is what a
-    /// NON-conforming transport does (libfreemkv's adapter returns `Err` for
+    /// NON-conforming transport does (the engine's adapter returns `Err` for
     /// any non-zero SCSI status); classification must still treat it as a
     /// drive rejection, not a dead bus.
     ErrWithSense {
@@ -197,7 +197,7 @@ pub(crate) enum Ev {
     PauseRefused(std::time::Duration),
 }
 
-/// A cancellable host, as libfreemkv's adapter behaves (stop-design-v5 §2.3,
+/// A cancellable host, as the engine's adapter behaves (stop-design-v5 §2.3,
 /// §2.4): after a cancel, `execute` refuses with 0xFF / no sense, `pause`
 /// fails and `execute_cleanup` still runs. Wraps a drive emulator `inner`.
 pub(crate) struct StopFake<T> {

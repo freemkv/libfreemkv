@@ -1,8 +1,8 @@
 [package]
 name = "freemkv-mpeg"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "MIT"
 description = "Read and write MPEG transport streams, Blu-ray M2TS and DVD program streams"
 repository = "https://github.com/freemkv/libfreemkv"
@@ -23,7 +23,15 @@ titles = { workspace = true }
 tracing = "0.1"
 
 [dev-dependencies]
+# Micro-benches; no plotting.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+# The app's allocator, so that the benches measure what it does. Never a dependency of a crate.
+mimalloc = "0.1"
 css = { workspace = true }
 packetizer = { workspace = true, features = ["test-util"] }
 sha2 = "0.11"
 titles = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "mux_ts_demux"
+harness = false

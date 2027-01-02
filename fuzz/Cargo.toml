@@ -1,5 +1,5 @@
 [package]
-name = "libfreemkv-fuzz"
+name = "freemkv-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-libfreemkv = { path = ".." }
+aacs = { package = "freemkv-aacs", path = "../crates/aacs" }
 
 [[bin]]
 name = "parsers"

@@ -1339,7 +1339,7 @@ fn build_visual_stsd(
 }
 
 #[cfg(test)]
-#[path = "../../../src/testlog.rs"]
+#[path = "../../../tests/testlog.rs"]
 mod testlog;
 #[cfg(test)]
 #[path = "write_tests.rs"]

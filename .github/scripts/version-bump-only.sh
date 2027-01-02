@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Succeeds only if a commit is a release bump and nothing more (the changelog, the crate's version
-# and the freemkv-unlock pin in Cargo.toml and Cargo.lock) on a parent this workflow passed in
-# full. In any doubt it fails, and CI runs.
+# Succeeds only if a commit is a release bump and nothing more (the changelog, and the version of
+# the crates in Cargo.toml and Cargo.lock) on a parent this workflow passed in full. In any doubt
+# it fails, and CI runs.
 set -euo pipefail
 commit=${1:-HEAD}
 
@@ -13,9 +13,7 @@ fi
 # A file of a revision, with the version text a bump may change blanked.
 blanked() {
   git show "$1:$2" | sed -E \
-    -e '/^name = "(libfreemkv|freemkv-unlock)"$/{' -e n -e 's/^version = "[0-9.]+"$/version = V/' -e '}' \
-    -e '/^freemkv-unlock = \{/s/(version|tag) = "v?[0-9.]+"/\1 = V/' \
-    -e 's|^(source = "git\+https://github\.com/freemkv/freemkv-unlock)\?tag=v[0-9.]+#[0-9a-f]{40}"$|\1 V|'
+    -e '/^(name = "freemkv-[a-z0-9-]+"|\[workspace\.package\])$/{' -e n -e 's/^version = "[0-9.]+"$/version = V/' -e '}'
 }
 
 # `set -e` is off inside an `if`: every step says so itself.

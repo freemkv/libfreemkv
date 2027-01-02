@@ -22,5 +22,5 @@ pub use frame::{Frame, FrameSink, FrameSource, Packet, SourcePos, TrackTiming, f
 pub use lost::LostUnits;
 
 #[cfg(test)]
-#[path = "../../../src/testlog.rs"]
+#[path = "../../../tests/testlog.rs"]
 mod testlog;

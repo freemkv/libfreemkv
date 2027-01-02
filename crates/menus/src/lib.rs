@@ -7,8 +7,8 @@ pub mod dvd;
 mod harness;
 
 #[cfg(test)]
-#[path = "../../../src/sweep.rs"]
+#[path = "../../../tests/sweep.rs"]
 mod sweep;
 #[cfg(test)]
-#[path = "../../../src/testlog.rs"]
+#[path = "../../../tests/testlog.rs"]
 mod testlog;

@@ -1,8 +1,8 @@
 [package]
 name = "freemkv-drive"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "MIT"
 description = "Talk to an optical drive: list, open, identify, read and eject, on Linux, macOS, Windows and FreeBSD"
 repository = "https://github.com/freemkv/libfreemkv"
@@ -26,6 +26,7 @@ tracing = "0.1"
 libc = "0.2"
 
 [dev-dependencies]
+udf = { workspace = true }
 aacs = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 

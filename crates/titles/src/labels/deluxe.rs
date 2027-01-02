@@ -1530,6 +1530,10 @@ fn title_labels(
             };
             tracing::debug!(playlist, "deluxe: a title's list is bound to its playlist");
             for (label, (_, stream, _)) in labels.iter().zip(placed) {
+                // An entry that is no stream.
+                if stream.pid == 0 {
+                    continue;
+                }
                 let full = bound.len() >= MAX_CONSTRUCTIONS;
                 match bound.entry((t, stream.clip_id.clone(), stream.pid)) {
                     Entry::Vacant(_) if full => exact = false,

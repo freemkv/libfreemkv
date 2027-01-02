@@ -1385,6 +1385,22 @@ fn a_list_binds_to_the_playlist_of_its_title() {
     assert_eq!(bound(&r, "fra"), [(2, Some(0x1101))]);
 }
 
+// The list counts an entry without a PID, as a player does, and its label names no stream.
+#[test]
+fn a_list_binds_behind_an_entry_that_is_no_stream() {
+    let list: &[Listing] = &[
+        (1, "English", None),
+        (2, "Spanish", None),
+        (3, "French", None),
+    ];
+    let streams = [(0x1100, "eng"), (0, "spa"), (0x1101, "fra")];
+    let playlist = audio_playlist(b"00001", &streams);
+    let jar = title_jar(&[MENU, list], &[(20, 0), (800, 1)]);
+    let r = read(&[&jar], &[("00800.mpls", playlist)]).expect("labels");
+    assert_eq!(bound(&r, "fra"), [(3, Some(0x1101))]);
+    assert!(bound(&r, "spa").is_empty());
+}
+
 // The streams and the arrays of one class do not stand for those of another.
 #[test]
 fn a_title_of_a_second_class_keeps_its_own_list() {

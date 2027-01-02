@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
 
-// Items hidden from the documentation are for libfreemkv alone.
+// Items hidden from the documentation are for the engine and the other crates.
 
 mod bluray;
 mod bytes;
@@ -71,8 +71,8 @@ pub(crate) use title::numbered_chapters;
 pub use title::{Chapter, Clip, ContentFormat, DiscTitle, Extent};
 
 #[cfg(test)]
-#[path = "../../../src/sweep.rs"]
+#[path = "../../../tests/sweep.rs"]
 mod sweep;
 #[cfg(test)]
-#[path = "../../../src/testlog.rs"]
+#[path = "../../../tests/testlog.rs"]
 mod testlog;

@@ -1,8 +1,8 @@
 [package]
 name = "freemkv-packetizer"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "MIT"
 description = "Cut elementary streams into frames and read what each frame says of itself"
 repository = "https://github.com/freemkv/libfreemkv"
@@ -22,4 +22,16 @@ titles = { workspace = true }
 tracing = "0.1"
 
 [dev-dependencies]
+# Micro-benches; no plotting.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+# The app's allocator, so that the benches measure what it does. Never a dependency of a crate.
+mimalloc = "0.1"
 titles = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "mux_audio_framers"
+harness = false
+
+[[bench]]
+name = "mux_video_parsers"
+harness = false

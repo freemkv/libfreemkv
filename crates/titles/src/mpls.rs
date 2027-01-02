@@ -109,8 +109,8 @@ pub struct StreamEntry {
     pub hdr_plus: bool,
     /// Whether this is a secondary stream (commentary, PiP, DV EL)
     pub secondary: bool,
-    /// Whether an entry before it in the table has its PID: it is no stream of its own, but
-    /// has a number, by which a menu counts the ones behind it.
+    /// Whether an entry before it in the table has its PID: it is no stream of its own, but it has
+    /// a number.
     pub repeat: bool,
 }
 
@@ -157,9 +157,10 @@ impl Defects {
 /// [`Playlist::streams`] is the STN table of the longest PlayItem that lists a usable
 /// stream (so a short intro bumper never hides feature tracks), plus the PIDs only other
 /// PlayItems list. The PID alone is the key: of entries with one PID the first usable one is
-/// the stream, and the others of that table are [repeats](StreamEntry::repeat). Only streams in
-/// sub-path clips may share one, as text subtitles do. A primary video of another PlayItem is
-/// added only when there is none yet.
+/// the stream, and the others of that table are [repeats](StreamEntry::repeat). That table keeps
+/// every entry in its place, also one that is no stream. Only streams in sub-path clips may share
+/// a PID, as text subtitles do. A primary video of another PlayItem is added only when there is
+/// none yet.
 pub fn parse(data: &[u8]) -> Result<Playlist> {
     if data.len() < 40 || !data.starts_with(b"MPLS") {
         return Err(Error::Mpls);
@@ -242,10 +243,11 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
                 }
                 unreadable.note(item_idx);
             }
-            let listed = parsed.len();
-            stn_entries += listed;
-            parsed.retain(|e| e.pid <= MAX_STREAM_PID);
-            impossible_pids += listed - parsed.len();
+            stn_entries += parsed.len();
+            for entry in parsed.iter_mut().filter(|e| e.pid > MAX_STREAM_PID) {
+                entry.pid = 0;
+                impossible_pids += 1;
+            }
             if stn_entries > MAX_STN_ENTRIES {
                 tracing::warn!(
                     target: "titles",
@@ -284,7 +286,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         tracing::warn!(
             target: "titles",
             dropped = impossible_pids,
-            "stream entries naming a PID above 0x1FFE are dropped"
+            "stream entries naming a PID above 0x1FFE are not used"
         );
     }
     if no_pid > 0 {
@@ -460,7 +462,7 @@ fn merge_play_item_stns(
         let own = item == primary;
         for entry in entries {
             if !entry.is_assigned() {
-                // The primary item's padding keeps its place.
+                // The primary item's entries all keep their place.
                 if own {
                     at.entry(entry.pid).or_insert(out.len());
                     out.push(entry);
@@ -473,26 +475,23 @@ fn merge_play_item_stns(
                 continue;
             }
             match at.entry(entry.pid) {
-                // Each text subtitle has a clip of its own, and all have PID 0x1800.
-                Entry::Occupied(_) if own && subclip.contains(&entry.pid) => {
-                    out.push(entry);
-                    items.push(item);
-                }
-                Entry::Occupied(known) => {
+                Entry::Occupied(mut known) => {
                     let pos = *known.get();
-                    if out[pos].is_usable() || !entry.is_usable() {
-                        // Its number in the table stays taken.
-                        if own {
-                            out.push(StreamEntry {
-                                repeat: true,
-                                ..entry
-                            });
-                            items.push(item);
+                    let first = entry.is_usable() && !out[pos].is_usable();
+                    if own {
+                        if first {
+                            known.insert(out.len());
                         }
+                        // Each text subtitle has a clip of its own, and all have PID 0x1800.
+                        let repeat = !first && !subclip.contains(&entry.pid);
+                        out.push(StreamEntry { repeat, ..entry });
+                        items.push(item);
+                    } else if first {
+                        out[pos] = entry;
+                        items[pos] = item;
+                    } else {
                         continue;
                     }
-                    out[pos] = entry;
-                    items[pos] = item;
                 }
                 Entry::Vacant(new) => {
                     new.insert(out.len());
@@ -613,14 +612,44 @@ fn decode_bd_lang(raw: &[u8]) -> String {
     }
 }
 
+/// The audio and subtitle entries of a playlist, each with the list it stands in and its number
+/// there. A player counts from 1 and counts every entry, also one that is no stream.
+pub fn numbered(streams: &[StreamEntry]) -> impl Iterator<Item = (CodecKind, usize, &StreamEntry)> {
+    let (mut audio, mut subtitles) = (0, 0);
+    streams.iter().filter_map(move |s| {
+        let (list, last) = match s.stream_type {
+            STREAM_CATEGORY_AUDIO | STREAM_CATEGORY_SECONDARY_AUDIO => {
+                (CodecKind::Audio, &mut audio)
+            }
+            STREAM_CATEGORY_PG_SUBTITLE if !s.secondary => (CodecKind::Subtitle, &mut subtitles),
+            _ => return None,
+        };
+        *last += 1;
+        Some((list, *last, s))
+    })
+}
+
+/// The numbers of a title's streams of one kind in the list of its playlist.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StreamNumbers {
+    // Of each stream, in order; 0 for one that stands in the other list.
+    streams: Vec<usize>,
+    /// How many entries the list has.
+    pub entries: usize,
+}
+
+fn index_of(kind: CodecKind) -> usize {
+    usize::from(kind == CodecKind::Subtitle)
+}
+
 /// The clip that carries each stream of one playlist: the one whose STN table lists it, as a PID
 /// names a stream only within one clip. A stream of a sub-path clip counts as its play item's.
 #[derive(Clone, Debug)]
 pub struct StreamClips {
     primary: ClipId,
     added: HashMap<u16, ClipId>,
-    // The repeated entries: the kind of each, and its number among those of its kind.
-    repeats: Vec<(CodecKind, usize)>,
+    // Of the audio and of the subtitles; `None` when they are 1, 2, 3 and so on to the end.
+    numbers: [Option<StreamNumbers>; 2],
 }
 
 impl StreamClips {
@@ -634,23 +663,19 @@ impl StreamClips {
                 added.entry(s.pid).or_insert_with(|| ClipId::from(clip));
             }
         }
-        let mut repeats = Vec::new();
-        let (mut audio, mut subtitles) = (0, 0);
-        for s in &playlist.streams {
-            let (kind, number) = match crate::stream_kind(s) {
-                Some(kind @ CodecKind::Audio) => (kind, &mut audio),
-                Some(kind @ CodecKind::Subtitle) => (kind, &mut subtitles),
-                _ => continue,
-            };
-            *number += 1;
-            if s.repeat {
-                repeats.push((kind, *number));
+        let mut numbers = [StreamNumbers::default(), StreamNumbers::default()];
+        for (list, number, s) in numbered(&playlist.streams) {
+            numbers[index_of(list)].entries = number;
+            if let Some(kind) = crate::stream_kind(s).filter(|_| !s.repeat) {
+                let number = if kind == list { number } else { 0 };
+                numbers[index_of(kind)].streams.push(number);
             }
         }
+        let uneven = |n: &StreamNumbers| !n.streams.iter().copied().eq(1..=n.entries);
         Some(StreamClips {
             primary: primary.into(),
             added,
-            repeats,
+            numbers: numbers.map(|n| Some(n).filter(uneven)),
         })
     }
 
@@ -659,7 +684,7 @@ impl StreamClips {
         StreamClips {
             primary: id,
             added: HashMap::new(),
-            repeats: Vec::new(),
+            numbers: [None, None],
         }
     }
 
@@ -704,7 +729,7 @@ pub struct Playlists {
     entries: usize,
     // The playlists that are titles: the clips carrying their streams.
     titles: HashMap<String, StreamClips>,
-    // PIDs those records name besides their primary clip's, and their repeats.
+    // PIDs those records name besides their primary clip's, and the numbers they hold.
     title_pids: usize,
     // Files whose play item list was cut short.
     cut: HashSet<String>,
@@ -724,18 +749,18 @@ impl Playlists {
         self.titles.get(name)
     }
 
-    /// The numbers of the [repeated](StreamEntry::repeat) entries of `kind` in the title read from
-    /// the file `name`, from 1 up.
-    pub fn repeats(&self, name: &str, kind: CodecKind) -> impl Iterator<Item = usize> {
-        let all = self.titles.get(name).map_or(&[][..], |t| &t.repeats[..]);
-        all.iter().filter(move |r| r.0 == kind).map(|r| r.1)
+    /// The numbers of the streams of `kind` in the title read from the file `name`; `None` when
+    /// they are 1, 2, 3 and so on to the end of the list, or not known.
+    pub fn stream_numbers(&self, name: &str, kind: CodecKind) -> Option<&StreamNumbers> {
+        self.titles.get(name)?.numbers[index_of(kind)].as_ref()
     }
 
-    /// The number that each stream of `kind` has in its table, for the title read from the file
-    /// `name`. Goes on without end.
+    /// The number of each stream of `kind` in the title read from the file `name`. Goes on without
+    /// end.
     pub fn numbers(&self, name: &str, kind: CodecKind) -> impl Iterator<Item = usize> {
-        let mut repeats = self.repeats(name, kind).peekable();
-        (1..).filter(move |n| repeats.next_if_eq(n).is_none())
+        let uneven = self.stream_numbers(name, kind);
+        let uneven = uneven.map_or(&[][..], |n| &n.streams[..]);
+        uneven.iter().copied().chain(uneven.len() + 1..)
     }
 
     /// Whether the playlist file `name` was cut short ([`Playlist::truncated`]).
@@ -757,7 +782,8 @@ impl Playlists {
     /// of that title's streams are then not known.
     pub fn keep_title(&mut self, name: &str, playlist: &Playlist) {
         if let Some(clips) = StreamClips::of(playlist) {
-            let pids = clips.added.len() + clips.repeats.len();
+            let numbers = clips.numbers.iter().flatten().map(|n| n.streams.len());
+            let pids = clips.added.len() + numbers.sum::<usize>();
             let pids = self.title_pids.saturating_add(pids);
             if pids <= MAX_TITLE_PIDS {
                 self.title_pids = pids;

@@ -463,10 +463,12 @@ fn slots_of<'a>(
     slots.map(|((pid, language), n)| (slot_number(n), pid, language))
 }
 
-// How many slots of `stream_type` the title's table has: its streams and the repeats of them.
+// How many slots of `stream_type` the title's table has.
 fn slot_count(title: &DiscTitle, playlists: &Playlists, stream_type: StreamLabelType) -> usize {
-    let repeats = playlists.repeats(&title.playlist, kind_of(stream_type));
-    slots_of(title, playlists, stream_type).count() + repeats.count()
+    match playlists.stream_numbers(&title.playlist, kind_of(stream_type)) {
+        Some(numbers) => numbers.entries,
+        None => slots_of(title, playlists, stream_type).count(),
+    }
 }
 
 // Find the title the label list is actually describing, for one stream type: of the titles whose
@@ -588,13 +590,13 @@ fn tables_of(
         .iter()
         .map(|c| c.clip_id.as_str())
         .collect();
-    let repeats = |t: usize| playlists.repeats(&titles[t].playlist, kind_of(stream_type));
+    let numbers = |t: usize| playlists.stream_numbers(&titles[t].playlist, kind_of(stream_type));
     let more = titles.iter().enumerate().filter(|(i, t)| {
         *i != base
             && (t.duration_secs >= half
                 || t.clips.iter().any(|c| clips.contains(c.clip_id.as_str())))
             && table(t).eq(table(&titles[base]))
-            && repeats(*i).eq(repeats(base))
+            && numbers(*i) == numbers(base)
     });
     std::iter::once(base).chain(more.map(|(i, _)| i)).collect()
 }

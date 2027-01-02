@@ -79,11 +79,11 @@ fn the_streams_of_a_playlist_become_labels() {
             vec![audio(0x1100, 0x83, 6, 1, "xyz")],
             "A1 xyz [TrueHD]",
         ),
-        // The title has no such stream either, so it holds no slot.
+        // No stream, but a player counts it.
         (
             "padding",
             vec![eng(), audio(0x1102, 0, 0, 0, ""), fra()],
-            "A1 eng [TrueHD] 'English', A2 fra [AC-3] 'French'",
+            "A1 eng [TrueHD] 'English', A3 fra [AC-3] 'French'",
         ),
         (
             "a PiP subtitle",
@@ -94,7 +94,8 @@ fn the_streams_of_a_playlist_become_labels() {
             ],
             "S1 eng [PG] 'English', S2 fra [PG] 'French'",
         ),
-        // What a real table can have: the title takes it as a subtitle.
+        // What a real table can have: the title takes it as a subtitle, but it stands among the
+        // audio and has no number among the subtitles.
         (
             "a PG stream among the audio",
             vec![
@@ -103,8 +104,8 @@ fn the_streams_of_a_playlist_become_labels() {
                 fra(),
                 pg(0x1201, "deu"),
             ],
-            "A1 eng [TrueHD] 'English', S1 spa [PG] 'Spanish', A2 fra [AC-3] 'French', \
-             S2 deu [PG] 'German'",
+            "A1 eng [TrueHD] 'English', S0 spa [PG] 'Spanish', A3 fra [AC-3] 'French', \
+             S1 deu [PG] 'German'",
         ),
         (
             "secondary audio",
