@@ -1,24 +1,24 @@
 //! Drive session — open, identify, and read from optical drives.
 //!
-//! A `Drive` is opened from a device path, identifies itself via INQUIRY,
-//! optionally unlocks/initializes via the `freemkv-unlock` dispatch
-//! (through `crate::unlock_bridge`), and reads sectors.
+//! A `Drive` is opened from a device path, identifies itself via INQUIRY, is set up by
+//! [`Drive::init`] with an unlock the caller brings, and reads sectors.
 
 pub(crate) mod allow;
 #[cfg(test)]
 mod stop_tests;
+mod unlock;
 
 use crate::error::{Error, Result};
 use crate::halt::{Halt, Liveness};
 use crate::identity::DriveId;
 use crate::scsi::{DataDirection, SCSI_TEST_UNIT_READY, ScsiResult, ScsiTransport};
-use crate::sector::SectorSource;
-use crate::sector::bus_removal::{BusGate, BusMap, BusStage};
+use aacs::bus_removal::{BusGate, BusMap, BusStage, UnmappedStreamFile, debus_read};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub(crate) use allow::CleanupCtx;
+pub use allow::CleanupCtx;
+pub use unlock::{Unlock, UnlockOutcome};
 
 /// The SCSI status and sense behind `e`. Status 0 means the error carries no SCSI context; an
 /// I/O error or a missing device counts as a transport failure (`FFh`), never as a bad sector.
@@ -49,6 +49,9 @@ pub enum DriveStatus {
     /// Could not determine status
     Unknown,
 }
+
+// The number a failed read has in the log.
+const DISC_READ_CODE: u16 = 6000;
 
 // SCSI opcodes used in drive control
 const SCSI_START_STOP_UNIT: u8 = allow::START_STOP_UNIT;
@@ -126,10 +129,10 @@ pub struct Drive {
     /// compares it across the unlock to leave a just-faulted drive alone (#75).
     transport_faults: u64,
     /// The SINGLE AACS bus-encryption removal point. Decided ONCE from the
-    /// unlock/handshake result during [`crate::disc::Disc::scan`] and applied on
+    /// unlock/handshake result while the disc is scanned and applied on
     /// every read below this drive, so every reader above (sampler, mux, sweep,
     /// validation) sees already-de-bussed content and never threads a bus key.
-    /// Defaults to [`BusStage::Passthrough`](crate::sector::bus_removal::BusStage)
+    /// Defaults to [`BusStage::Passthrough`]
     /// (firmware/vendor unlock de-busses at the drive, or the disc carries no bus
     /// encryption).
     bus_stage: BusStage,
@@ -152,12 +155,12 @@ pub struct Drive {
     #[cfg(target_os = "linux")]
     block_node: Option<crate::scsi::linux::CurrentNode>,
     /// Test-only: every [`Drive::pause`] lasts `1 / time_scale` of the asked time.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     time_scale: u32,
 }
 
 /// A Drive's bus stage and the map that gates it.
-pub(crate) type BusWiring = (
+pub type BusWiring = (
     BusStage,
     Option<BusGate>,
     u32,                            // `power_events` when they were taken off
@@ -212,7 +215,7 @@ impl Slot {
 
 /// While alive, the Drive checks a `ScanOptions.halt` alias; dropping it (on every
 /// exit, unwind included) restores the slot it replaced (§2.2).
-pub(crate) struct AliasGuard<'a> {
+pub struct AliasGuard<'a> {
     drive: &'a mut Drive,
     saved: Option<Slot>,
 }
@@ -252,7 +255,7 @@ impl Drive {
 
     fn open_slot(device: &Path, slot: Slot) -> Result<Self> {
         let t0 = std::time::Instant::now();
-        tracing::info!(target: "freemkv::drive", phase = "open", device = %device.display(), "begin");
+        tracing::info!(target: "drive", phase = "open", device = %device.display(), "begin");
         #[cfg(target_os = "linux")]
         let (transport, block_node) = {
             let transport = crate::scsi::linux::SgIoTransport::open(device)?;
@@ -267,7 +270,7 @@ impl Drive {
         let mut drive = Self::bare(transport, device.to_string_lossy().to_string(), slot);
         drive.drive_id = DriveId::identify(&mut |cdb, dir, buf, t| drive.exec(cdb, dir, buf, t))?;
         tracing::info!(
-            target: "freemkv::drive",
+            target: "drive",
             phase = "open",
             device = %device.display(),
             vendor = %drive.drive_id.vendor_id.trim(),
@@ -321,14 +324,14 @@ impl Drive {
             block_dev_stale: false,
             #[cfg(target_os = "linux")]
             block_node: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             time_scale: 1,
         }
     }
 
     // Test-only: run every pause (wait_ready's, an unlocker's) `divisor` times faster.
-    #[cfg(test)]
-    pub(crate) fn scale_time_for_test(&mut self, divisor: u32) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn scale_time_for_test(&mut self, divisor: u32) {
         self.time_scale = divisor.max(1);
     }
 
@@ -346,14 +349,14 @@ impl Drive {
 
     /// Take the bus stage and map off: metadata is never bus-encrypted, and the wired ones may
     /// be another disc's.
-    pub(crate) fn take_bus_stage(&mut self) -> BusWiring {
+    pub fn take_bus_stage(&mut self) -> BusWiring {
         let stage = std::mem::replace(&mut self.bus_stage, BusStage::Passthrough);
         let untold = self.untold_change.take();
         (stage, self.bus_gate.take(), self.power_events, untold)
     }
 
     /// Put back what [`take_bus_stage`](Self::take_bus_stage) took.
-    pub(crate) fn restore_bus_stage(&mut self, (stage, gate, events, untold): BusWiring) {
+    pub fn restore_bus_stage(&mut self, (stage, gate, events, untold): BusWiring) {
         self.set_bus_stage(stage);
         self.bus_gate = gate;
         // The drive was away, or lost power, while they were off.
@@ -364,7 +367,7 @@ impl Drive {
     }
 
     /// An AACS handshake begins: what happened to the drive before does not touch its session.
-    pub(crate) fn begin_session(&mut self) {
+    pub fn begin_session(&mut self) {
         self.returned = false;
         self.session_events = self.power_events;
     }
@@ -415,7 +418,7 @@ impl Drive {
     }
 
     /// Gate host-key de-bussing with the disc's stream-file bus map (built by
-    /// [`crate::disc::Disc::scan`]); unset means every read sector is content.
+    /// the scan of the disc); unset means every read sector is content.
     pub fn set_bus_map(&mut self, map: Arc<BusMap>) {
         self.bus_gate = Some(BusGate::new(map));
     }
@@ -424,7 +427,7 @@ impl Drive {
     /// host-key stage, de-bus the `data` that a raw read landed at `lba`, gated
     /// by the bus map. `Passthrough` is a no-op, so the raw
     /// `read`/`read_fua` used by internal callers stay bus-encrypted while
-    /// `SectorSource` readers above see plaintext content.
+    /// `read_sectors` and the readers above it see plaintext content.
     fn remove_bus_encryption(&mut self, lba: u32, data: &mut [u8]) -> Result<()> {
         let BusStage::AacsHostKey(rdk) = self.bus_stage.clone() else {
             return Ok(());
@@ -433,7 +436,7 @@ impl Drive {
         let mut ended = None;
         // Fast timeout, never recovery. A damaged head is taken as encrypted; a Stop, a lost drive
         // or a report of the drive ends the read.
-        crate::sector::bus_removal::debus_read(gate.as_mut(), data, &rdk, lba, &mut |h| {
+        debus_read(gate.as_mut(), data, &rdk, lba, &mut |h| {
             if ended.is_some() {
                 return None;
             }
@@ -480,16 +483,16 @@ impl Drive {
 
     /// Test-only: mark the drive as claimed by a named firmware unlocker at
     /// init(), so the do_handshake_cert anti-poison guard can be exercised.
-    #[cfg(test)]
-    pub(crate) fn set_unlocker_name_for_test(&mut self, name: &'static str) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_unlocker_name_for_test(&mut self, name: &'static str) {
         self.unlocked_by = Some(name);
     }
 
     /// Test-only: stash the OEM Volume ID a matching unlocker would have
     /// returned at init(), so `do_handshake_cert`'s OEM-VID short-circuit
     /// (skip the cert handshake, credit `drive_unlocked`) can be exercised.
-    #[cfg(test)]
-    pub(crate) fn set_oem_vid_for_test(&mut self, vid: [u8; 16]) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_oem_vid_for_test(&mut self, vid: [u8; 16]) {
         self.oem_vid = Some(vid);
     }
 
@@ -536,20 +539,20 @@ impl Drive {
         self.progress = Some(p.clone());
     }
 
-    pub(crate) fn progress(&self) -> Option<&Liveness> {
+    pub fn progress(&self) -> Option<&Liveness> {
         self.progress.as_ref()
     }
 
     /// The `ScanOptions.halt` alias rule (§2.2): over the Drive's own token (or none),
     /// check `alias` until the guard drops, then restore; over a caller's attached
     /// token, that token wins and a different alias is logged.
-    pub(crate) fn alias(&mut self, alias: Option<&Halt>) -> AliasGuard<'_> {
+    pub fn alias(&mut self, alias: Option<&Halt>) -> AliasGuard<'_> {
         let saved = match (alias, &self.slot) {
             (None, _) => None,
             (Some(a), Slot::Attached { token, own: false }) => {
                 if !Arc::ptr_eq(a.as_arc(), token.as_arc()) {
                     tracing::warn!(
-                        target: "freemkv::drive",
+                        target: "drive",
                         phase = "halt_alias",
                         "ScanOptions.halt differs from the op token attached to this drive; the attached token wins"
                     );
@@ -561,18 +564,18 @@ impl Drive {
         AliasGuard { drive: self, saved }
     }
 
-    pub(crate) fn is_halted(&self) -> bool {
+    pub fn is_halted(&self) -> bool {
         self.slot.token().is_some_and(Halt::is_cancelled)
     }
 
     /// `Err(Halted)` once the attached token is cancelled.
-    pub(crate) fn check_token(&self) -> Result<()> {
+    pub fn check_token(&self) -> Result<()> {
         self.slot.token().map_or(Ok(()), Halt::check)
     }
 
     /// Wait `d` on the attached token: `Err(Halted)` within one slice of a Stop.
-    pub(crate) fn pause(&self, d: Duration) -> Result<()> {
-        #[cfg(test)]
+    pub fn pause(&self, d: Duration) -> Result<()> {
+        #[cfg(any(test, feature = "test-util"))]
         let d = d / self.time_scale;
         match self.slot.token() {
             Some(t) => t.wait(d),
@@ -590,14 +593,14 @@ impl Drive {
         static WARNED: std::sync::Once = std::sync::Once::new();
         debug_assert!(false, "Drive::exec on a detached drive");
         WARNED.call_once(|| {
-            tracing::warn!(target: "freemkv::drive", phase = "exec", "CDB on a detached drive runs uncancellably");
+            tracing::warn!(target: "drive", phase = "exec", "CDB on a detached drive runs uncancellably");
         });
     }
 
     /// Every CDB this Drive issues goes through here (§2.2): the token is checked
     /// before dispatch (a cancelled op issues nothing), and a READ-class CDB is
     /// checked again on completion so its buffer is never returned as good.
-    pub(crate) fn exec(
+    pub fn exec(
         &mut self,
         cdb: &[u8],
         dir: DataDirection,
@@ -655,7 +658,7 @@ impl Drive {
         if self.setup == Setup::Doubtful {
             let kept = self.kept_its_settings()?;
             tracing::warn!(
-                target: "freemkv::drive",
+                target: "drive",
                 phase = "drive_returned",
                 kept,
                 "the drive left the bus or lost power; without its settings it must be set up again"
@@ -683,7 +686,7 @@ impl Drive {
             let on = self.reads_per_on();
             self.check_token()?;
             if self.transport_faults != faults {
-                return Err(crate::unlock_bridge::unlock_transport_error());
+                return Err(Error::transport(0));
             }
             if let Some(on) = on {
                 return Ok(on);
@@ -764,7 +767,7 @@ impl Drive {
 
     /// A CDB inside a critical section entered before any cancel (§2.4 row 4): not
     /// checked against the token.
-    pub(crate) fn exec_uncancellable(
+    pub fn exec_uncancellable(
         &mut self,
         cdb: &[u8],
         dir: DataDirection,
@@ -778,7 +781,7 @@ impl Drive {
     /// A clean-up CDB (§2.4): runs as usual until a cancel, then only if the
     /// allow-list admits it from `ctx` with this Drive's ledger; refused with
     /// `Halted` (and not sent) otherwise.
-    pub(crate) fn exec_cleanup(
+    pub fn exec_cleanup(
         &mut self,
         cdb: &[u8],
         dir: DataDirection,
@@ -822,7 +825,7 @@ impl Drive {
                 self.returned = true;
                 self.power_events += 1;
                 tracing::warn!(
-                    target: "freemkv::drive",
+                    target: "drive",
                     phase = "drive_reopened",
                     "the drive left the bus and was opened again; a disc changed meanwhile may go unnoticed"
                 );
@@ -860,7 +863,7 @@ impl Drive {
         if dispatched && r.as_ref().is_err_and(crate::scsi::reports_reset) && !self.reset_logged {
             self.reset_logged = true;
             tracing::warn!(
-                target: "freemkv::drive",
+                target: "drive",
                 phase = "drive_reset",
                 opcode = cdb.first().copied().unwrap_or(0),
                 setup_at_risk = self.counts_on_setup(),
@@ -938,38 +941,25 @@ impl Drive {
         }
     }
 
-    /// The firmware unlocker that claims this drive by identity (the first in
-    /// dispatch order), or `None`. A pure lookup: no drive I/O, and `init()`
-    /// need not have run. The identity fact; see [`unlocked_by`](Self::unlocked_by).
-    pub fn claimed_by(&self) -> Option<&'static str> {
-        crate::unlock_bridge::claimed_by(&self.drive_id)
-    }
-
     /// The firmware unlocker that ACTUALLY unlocked this drive at `init()`, or
-    /// `None` if none applied (unsupported drive, or the unlock failed). The
-    /// runtime fact; see [`claimed_by`](Self::claimed_by).
+    /// `None` if none applied (unsupported drive, or the unlock failed).
     pub fn unlocked_by(&self) -> Option<&'static str> {
         self.unlocked_by
     }
 
-    // Whether the last scan's CSS bus-auth succeeded on this drive.
-    pub(crate) fn css_unlocked(&self) -> bool {
+    /// Whether the last scan's CSS bus-auth succeeded on this drive.
+    pub fn css_unlocked(&self) -> bool {
         self.css_unlocked
     }
 
-    pub(crate) fn set_css_unlocked(&mut self, done: bool) {
+    /// Records how the CSS bus-auth of a scan ended.
+    pub fn set_css_unlocked(&mut self, done: bool) {
         self.css_unlocked = done;
     }
 
-    /// Whether an unlocker claims this drive by identity:
-    /// [`claimed_by`](Self::claimed_by)`.is_some()`.
-    pub fn has_profile(&self) -> bool {
-        self.claimed_by().is_some()
-    }
-
-    // The OEM Volume ID a matching unlocker returned at Drive::init, if any.
-    // AACS uses it to skip the cert handshake. None if no unlocker matched.
-    pub(crate) fn oem_vid(&self) -> Option<[u8; 16]> {
+    /// The OEM Volume ID a matching unlocker returned at [`Drive::init`], if any.
+    /// AACS uses it to skip the cert handshake. None if no unlocker matched.
+    pub fn oem_vid(&self) -> Option<[u8; 16]> {
         self.oem_vid
     }
 
@@ -986,8 +976,8 @@ impl Drive {
 
     pub(crate) fn wait_ready_with(&mut self, timing: WaitReadyTiming) -> Result<()> {
         let t0 = std::time::Instant::now();
-        tracing::info!(target: "freemkv::drive", phase = "wait_ready", "begin");
-        let mut hb = crate::progress::Heartbeat::new("wait_ready");
+        tracing::info!(target: "drive", phase = "wait_ready", "begin");
+        let mut hb = crate::Heartbeat::new("wait_ready");
         let ceiling_hit: bool;
         // T6: the answers seen so far and the highest progress indicator; either
         // growing re-arms the no-progress window.
@@ -1009,7 +999,7 @@ impl Drive {
             match self.test_unit_ready() {
                 Ok(_) => {
                     tracing::info!(
-                        target: "freemkv::drive",
+                        target: "drive",
                         phase = "wait_ready",
                         attempts = attempt,
                         elapsed_ms = t0.elapsed().as_millis() as u64,
@@ -1024,11 +1014,11 @@ impl Drive {
                 Err(e) if e.is_scsi_transport_failure() || is_refused(&e) => {
                     empty_run = 0;
                     if faulted {
-                        tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error = %e, "no command gets through after settling either: polling stops");
+                        tracing::warn!(target: "drive", phase = "wait_ready", error = %e, "no command gets through after settling either: polling stops");
                         return Err(e);
                     }
                     faulted = true;
-                    tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error = %e, settle_ms = timing.dead_bus.as_millis() as u64, "the command did not get through: settling with no commands, then one re-check");
+                    tracing::warn!(target: "drive", phase = "wait_ready", error = %e, settle_ms = timing.dead_bus.as_millis() as u64, "the command did not get through: settling with no commands, then one re-check");
                     self.pause(timing.dead_bus)?;
                     continue;
                 }
@@ -1072,7 +1062,7 @@ impl Drive {
                                 // T5, as for a faulted TUR: silence, then one re-check.
                                 Err(e) if e.is_scsi_transport_failure() => {
                                     faulted = true;
-                                    tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error = %e, settle_ms = timing.dead_bus.as_millis() as u64, "transport fault on START UNIT: settling with no commands, then one re-check");
+                                    tracing::warn!(target: "drive", phase = "wait_ready", error = %e, settle_ms = timing.dead_bus.as_millis() as u64, "transport fault on START UNIT: settling with no commands, then one re-check");
                                     self.pause(timing.dead_bus)?;
                                     continue;
                                 }
@@ -1091,7 +1081,7 @@ impl Drive {
             self.pause(timing.poll)?;
         }
         tracing::warn!(
-            target: "freemkv::drive",
+            target: "drive",
             phase = "wait_ready",
             elapsed_ms = t0.elapsed().as_millis() as u64,
             window_ms = timing.window.as_millis() as u64,
@@ -1140,7 +1130,7 @@ impl Drive {
                     Some(buf[5])
                 } else {
                     tracing::debug!(
-                        target: "freemkv::drive",
+                        target: "drive",
                         nea = buf[2] & NEA != 0,
                         class,
                         descriptor_len,
@@ -1153,7 +1143,7 @@ impl Drive {
             // #75: nothing more to a bus that just faulted.
             Err(e) if e.is_scsi_transport_failure() => {
                 tracing::warn!(
-                    target: "freemkv::drive",
+                    target: "drive",
                     phase = "drive_status",
                     error = %e,
                     "transport fault on GET EVENT STATUS; the status is unknown"
@@ -1205,14 +1195,6 @@ impl Drive {
         }
     }
 
-    /// Name of the unlocker handling this drive: [`unlocked_by`](Self::unlocked_by),
-    /// else [`claimed_by`](Self::claimed_by), else `"Unknown"`.
-    pub fn platform_name(&self) -> &str {
-        self.unlocked_by
-            .or_else(|| self.claimed_by())
-            .unwrap_or("Unknown")
-    }
-
     /// The path the drive was opened by. After a reconnect the drive may have another one, and
     /// the system may give this one to another drive: list the drives before opening it again.
     pub fn device_path(&self) -> &str {
@@ -1242,7 +1224,7 @@ impl Drive {
             // #75: silence after a transport fault, then ask once more.
             if e.is_scsi_transport_failure() && !faulted {
                 faulted = true;
-                tracing::warn!(target: "freemkv::drive", phase = "current_profile", error = %e, "transport fault: settling with no commands, then asking once more");
+                tracing::warn!(target: "drive", phase = "current_profile", error = %e, "transport fault: settling with no commands, then asking once more");
                 self.pause(WAIT_READY_DEAD_BUS_BUDGET)?;
                 continue;
             }
@@ -1252,7 +1234,7 @@ impl Drive {
                 attentions += 1;
                 continue;
             }
-            tracing::warn!(target: "freemkv::drive", phase = "current_profile", error = %e, "the drive does not tell the disc type; going on as for a disc that is no DVD");
+            tracing::warn!(target: "drive", phase = "current_profile", error = %e, "the drive does not tell the disc type; going on as for a disc that is no DVD");
             // #75: silence again before the commands that follow.
             if e.is_scsi_transport_failure() {
                 self.pause(WAIT_READY_DEAD_BUS_BUDGET)?;
@@ -1263,7 +1245,7 @@ impl Drive {
 
     /// True when the mounted disc is a DVD (profile family `0x0010..=0x001F`,
     /// plus DVD+RW DL `0x002A` and DVD+R DL `0x002B`).
-    pub(crate) fn disc_is_dvd(&mut self) -> Result<bool> {
+    pub fn disc_is_dvd(&mut self) -> Result<bool> {
         Ok(
             matches!(self.current_profile()?, Some(p) if (0x0010..=0x001F).contains(&p) || p == 0x002A || p == 0x002B),
         )
@@ -1276,13 +1258,14 @@ impl Drive {
     ///
     /// An unlock or AACS session can be lost when the drive leaves the bus or reports a power-on.
     /// Unless shown to be kept, reads then fail with [`Error::DeviceNotFound`] until this has
-    /// run again. The disc must then be scanned again.
-    pub fn init(&mut self) -> Result<()> {
+    /// run again. The disc must then be scanned again. `unlock` sends its commands with
+    /// [`exec`](Self::exec). It runs again if the drive left the bus and came back meanwhile.
+    pub fn init(&mut self, unlock: &mut dyn FnMut(&mut Drive) -> Unlock) -> Result<()> {
         let was_lost = self.setup != Setup::InPlace;
         if was_lost {
             self.forget_setup();
         }
-        let r = self.init_drive(true);
+        let r = self.init_drive(unlock, true);
         if r.is_err() && was_lost {
             self.setup = Setup::Lost;
         }
@@ -1293,7 +1276,11 @@ impl Drive {
     }
 
     // `may_repeat`: an unlock the drive lost during this run may be made once more.
-    fn init_drive(&mut self, mut may_repeat: bool) -> Result<()> {
+    fn init_drive(
+        &mut self,
+        unlock: &mut dyn FnMut(&mut Drive) -> Unlock,
+        mut may_repeat: bool,
+    ) -> Result<()> {
         let per_before = self.per_at_init;
         self.per_at_init = false;
         self.returned = false;
@@ -1301,60 +1288,59 @@ impl Drive {
         // The disc may be another one: only this run's Volume ID counts.
         self.oem_vid = None;
         let t0 = std::time::Instant::now();
-        tracing::info!(target: "freemkv::drive", phase = "init", "begin");
+        tracing::info!(target: "drive", phase = "init", "begin");
         // Drive-prep runs for EVERY disc, DVD INCLUDED — drive features are
         // disc-independent; AACS/CSS handshakes run LATER, gated on disc kind. A
         // transport fault aborts init (v1.1.0 invariant); other errors fall through.
-        let drive_id = self.drive_id.clone();
         let faults_before = self.transport_faults;
-        let (mut matched, mut unlock_res) = crate::unlock_bridge::run_features(self, &drive_id);
+        let mut unlocked = unlock(self);
         // The drive left the bus and came back under the unlock, and no Volume ID shows that the
         // unlock outlived it (LD goes on after a fault on its last SET CD SPEED): once more.
-        if may_repeat && self.returned && matches!(&unlock_res, Ok(Some(u)) if u.vid.is_none()) {
+        if may_repeat && self.returned && unlocked.unproven() {
             may_repeat = false;
             self.returned = false;
-            (matched, unlock_res) = crate::unlock_bridge::run_features(self, &drive_id);
+            unlocked = unlock(self);
         }
         // It left the bus again under the repeat, or under the one run that was left.
-        let unproven = self.returned && matches!(&unlock_res, Ok(Some(u)) if u.vid.is_none());
+        let unproven = self.returned && unlocked.unproven();
+        let Unlock {
+            by: matched,
+            outcome,
+        } = unlocked;
         let unlock_faults = self.transport_faults - faults_before;
         // §2.3 reclassification: a Stop is `Halted` before any other result mapping, so
         // the refused CDBs it caused never read as a dead bus.
         self.check_token()?;
         // Power events counted up to here do not touch the unlock.
         let mut kept_until = self.power_events;
-        let mut unlocked_now = matches!(unlock_res, Ok(Some(_)));
-        let r: Result<()> = match unlock_res {
-            Ok(Some(unlocked)) => {
+        let mut unlocked_now = matches!(outcome, UnlockOutcome::Unlocked { .. });
+        let r: Result<()> = match outcome {
+            UnlockOutcome::Unlocked { vid } => {
                 // Record which firmware unlocker ran, not the id-only lookup.
                 self.unlocked_by = Some(matched);
                 // Stash the OEM Volume ID (best-effort: a transient miss leaves
                 // the drive unlocked with no VID). do_handshake_cert reads `oem_vid()`.
-                if let Some(vid) = unlocked.vid {
+                if let Some(vid) = vid {
                     self.oem_vid = Some(vid);
                 }
                 Ok(())
             }
-            // No firmware unlocker claimed the drive — a stock/cert-only drive;
+            // A stock/cert-only drive, or a failed unlock;
             // the AACS cert route runs later at the handshake phase.
-            Ok(None) => {
-                self.note_not_unlocked(None);
+            UnlockOutcome::NotUnlocked { claimed_by, error } => {
+                self.note_not_unlocked(claimed_by, error.as_deref());
                 Ok(())
             }
-            Err(freemkv_unlock::UnlockError::Transport) => {
+            UnlockOutcome::NoAnswer => {
                 self.forget_unlock();
                 // The faulting command and its real error were logged by the unlock adapter.
                 tracing::warn!(
-                    target: "freemkv::drive",
+                    target: "drive",
                     phase = "init",
                     unlocker = matched,
                     "firmware unlock aborted on a transport fault; the drive is not unlocked"
                 );
-                Err(crate::unlock_bridge::unlock_transport_error())
-            }
-            Err(e) => {
-                self.note_not_unlocked(Some(&e));
-                Ok(())
+                Err(Error::transport(0))
             }
         };
         // Max read speed and recovered-error reporting for any disc, best-effort. #75: not
@@ -1362,7 +1348,7 @@ impl Drive {
         // commands can wedge a just-faulted USB drive, and its defaults still read.
         if r.is_ok() && unlock_faults > 0 {
             tracing::warn!(
-                target: "freemkv::drive",
+                target: "drive",
                 phase = "init",
                 unlocker = matched,
                 transport_faults = unlock_faults,
@@ -1402,7 +1388,7 @@ impl Drive {
             // #75: no second unlock on a bus that faulted in this run.
             let repeat = may_repeat && self.transport_faults == faults_before;
             tracing::warn!(
-                target: "freemkv::drive",
+                target: "drive",
                 phase = "init_unlock_lost",
                 unlocker = matched,
                 repeat,
@@ -1410,7 +1396,7 @@ impl Drive {
             );
             if repeat {
                 self.forget_setup();
-                let r = self.init_drive(false);
+                let r = self.init_drive(unlock, false);
                 if r.is_err() {
                     self.setup = Setup::Lost;
                 }
@@ -1430,7 +1416,7 @@ impl Drive {
             self.setup = Setup::InPlace;
         }
         tracing::info!(
-            target: "freemkv::drive",
+            target: "drive",
             phase = "init",
             ok = r.is_ok(),
             unlocker = self.unlocked_by.unwrap_or("none"),
@@ -1442,11 +1428,11 @@ impl Drive {
 
     // The unlock of this run did not happen: one of an earlier run no longer counts. A drive an
     // unlocker claims by identity then runs in stock mode, and the log says so.
-    fn note_not_unlocked(&mut self, error: Option<&freemkv_unlock::UnlockError>) {
+    fn note_not_unlocked(&mut self, claimed_by: Option<&str>, error: Option<&dyn std::fmt::Debug>) {
         self.forget_unlock();
-        if let Some(unlocker) = self.claimed_by() {
+        if let Some(unlocker) = claimed_by {
             tracing::warn!(
-                target: "freemkv::drive",
+                target: "drive",
                 phase = "init_not_unlocked",
                 unlocker,
                 error = ?error,
@@ -1462,12 +1448,12 @@ impl Drive {
     /// `probe_disc_without_unlocker_is_ok_noop` test need not change.
     pub fn probe_disc(&mut self) -> Result<()> {
         let t0 = std::time::Instant::now();
-        tracing::info!(target: "freemkv::drive", phase = "probe_disc", "begin");
+        tracing::info!(target: "drive", phase = "probe_disc", "begin");
         // Disc-speed calibration is unlocker-specific and now lives inside
         // the unlocker's `unlock()` (run at `init()`, for every disc including
         // DVD). Nothing to do here — no disc-type branch.
         tracing::info!(
-            target: "freemkv::drive",
+            target: "drive",
             phase = "probe_disc",
             elapsed_ms = t0.elapsed().as_millis() as u64,
             "end (calibration handled by unlocker at init)"
@@ -1522,11 +1508,11 @@ impl Drive {
     /// once the drive accepted the page.
     fn select_recovered_error_reporting(&mut self) -> Option<bool> {
         let Some(sense) = self.mode_sense_page(MODE_PAGE_ERROR_RECOVERY) else {
-            tracing::debug!(target: "freemkv::drive", "MODE SENSE error-recovery page unavailable; leaving drive defaults");
+            tracing::debug!(target: "drive", "MODE SENSE error-recovery page unavailable; leaving drive defaults");
             return None;
         };
         let Some(payload) = build_error_recovery_select_payload(&sense) else {
-            tracing::debug!(target: "freemkv::drive", "error-recovery page malformed/short; leaving drive defaults");
+            tracing::debug!(target: "drive", "error-recovery page malformed/short; leaving drive defaults");
             return None;
         };
         let was_on = sense[error_recovery_flags_at(&sense)?] & ERP_FLAG_PER != 0;
@@ -1540,12 +1526,12 @@ impl Drive {
         let mut buf = payload;
         match self.exec(&cdb, DataDirection::ToDevice, &mut buf, 5_000) {
             Ok(_) => {
-                tracing::info!(target: "freemkv::drive", phase = "error_recovery", "recovered-error reporting enabled (PER=1) — marginal reads will surface instead of committing silently");
+                tracing::info!(target: "drive", phase = "error_recovery", "recovered-error reporting enabled (PER=1) — marginal reads will surface instead of committing silently");
                 Some(was_on)
             }
             Err(e) => {
                 self.keep_change_once_read(&e);
-                tracing::debug!(target: "freemkv::drive", error = %e, "MODE SELECT error-recovery page rejected; leaving drive defaults");
+                tracing::debug!(target: "drive", error = %e, "MODE SELECT error-recovery page rejected; leaving drive defaults");
                 None
             }
         }
@@ -1574,7 +1560,7 @@ impl Drive {
     /// [`read`], but with an explicit Force Unit Access request: `fua = true`
     /// sets the READ(10) FUA bit so the drive re-fetches the medium instead of
     /// returning a cached copy — the Pass-N marginal-sector lever (see
-    /// [`crate::sector::SectorSource::read_sectors_fua`]). The bulk sweep always
+    /// [`read_sectors_fua`](Self::read_sectors_fua)). The bulk sweep always
     /// passes `false`; only a per-sector recovery handler asks for FUA.
     ///
     /// [`read`]: Drive::read
@@ -1594,7 +1580,7 @@ impl Drive {
         // TRACE, not DEBUG: this fires on every read (hundreds of thousands per
         // rip). At DEBUG it floods a bug-report log and buries the real events.
         tracing::trace!(
-            target: "freemkv::drive",
+            target: "drive",
             lba,
             count,
             recovery,
@@ -1697,12 +1683,12 @@ impl Drive {
             // data — and log it, so it isn't indistinguishable from a scratched disc.
             Ok(result) => {
                 tracing::warn!(
-                    target: "freemkv::drive",
+                    target: "drive",
                     lba,
                     count,
                     transferred = result.bytes_transferred,
                     expected = count as usize * 2048,
-                    code = crate::error::E_DISC_READ,
+                    code = DISC_READ_CODE,
                     "READ(10) returned GOOD status with a residual underrun; refusing the short transfer"
                 );
                 Err(Error::unread(lba))
@@ -1710,13 +1696,13 @@ impl Drive {
             Err(Error::Halted) => Err(Error::Halted),
             // No sector failed, so this must not pass for a bad one, which readers may blank.
             Err(e) if is_refused(&e) => {
-                tracing::warn!(target: "freemkv::drive", lba, count, error = %e, "the system refused the READ");
+                tracing::warn!(target: "drive", lba, count, error = %e, "the system refused the READ");
                 Err(Error::transport(crate::scsi::SCSI_READ_10))
             }
             Err(e) => {
                 let (status, sense) = extract_scsi_context(&e);
                 tracing::warn!(
-                    target: "freemkv::drive",
+                    target: "drive",
                     lba,
                     count,
                     inner_error = %e,
@@ -1746,7 +1732,7 @@ impl Drive {
                     })?;
                     if n == len as isize {
                         tracing::info!(
-                            target: "freemkv::drive",
+                            target: "drive",
                             lba,
                             count,
                             bytes = len,
@@ -1760,7 +1746,7 @@ impl Drive {
                         self.block_dev_stale = true;
                     }
                     tracing::debug!(
-                        target: "freemkv::drive",
+                        target: "drive",
                         lba,
                         count,
                         pread_ret = n as i64,
@@ -1811,7 +1797,7 @@ impl Drive {
                 return;
             }
             self.keep_change(&e);
-            tracing::warn!(target: "freemkv::drive", error = %e, "SET STREAMING not accepted");
+            tracing::warn!(target: "drive", error = %e, "SET STREAMING not accepted");
             // #75: nothing more to a bus that just faulted.
             if e.is_scsi_transport_failure() {
                 return;
@@ -1823,7 +1809,7 @@ impl Drive {
                 return;
             }
             self.keep_change(&e);
-            tracing::warn!(target: "freemkv::drive", error = %e, "SET CD SPEED failed");
+            tracing::warn!(target: "drive", error = %e, "SET CD SPEED failed");
         }
     }
 
@@ -1841,7 +1827,7 @@ impl Drive {
 
     /// Raise the read speed to the drive's maximum and return the speed it then reports. A bus
     /// that faults on the way gets its silence (#75) and is asked nothing more: `None`.
-    pub(crate) fn raise_speed(&mut self) -> Result<Option<u32>> {
+    pub fn raise_speed(&mut self) -> Result<Option<u32>> {
         let faults_before = self.transport_faults;
         self.set_speed(Self::SPEED_MAX_KBPS);
         let mut kbs = None;
@@ -1849,7 +1835,7 @@ impl Drive {
             kbs = self.read_speed_kbs();
         }
         if self.transport_faults != faults_before {
-            tracing::warn!(target: "freemkv::drive", phase = "raise_speed", "transport fault while setting the speed: settling with no commands");
+            tracing::warn!(target: "drive", phase = "raise_speed", "transport fault while setting the speed: settling with no commands");
             self.pause(WAIT_READY_DEAD_BUS_BUDGET)?;
         }
         // A scan follows, and reads the disc that is there now.
@@ -1876,7 +1862,7 @@ impl Drive {
         match r {
             Ok(_) | Err(Error::Halted) => {}
             Err(e) => {
-                tracing::warn!(target: "freemkv::drive", error = %e, "PREVENT MEDIUM REMOVAL failed")
+                tracing::warn!(target: "drive", error = %e, "PREVENT MEDIUM REMOVAL failed")
             }
         }
     }
@@ -1897,9 +1883,9 @@ impl Drive {
             Err(e) => {
                 self.keep_change_once_read(&e);
                 tracing::warn!(
-                    target: "freemkv::drive",
+                    target: "drive",
                     phase = "unlock_tray",
-                    error_code = e.code(),
+                    error = %e,
                     "Failed to clear the medium-removal PREVENT lock; the tray may stay locked until the drive is power-cycled."
                 )
             }
@@ -1917,7 +1903,7 @@ impl Drive {
     /// `DiscSession::finish(Finish::Eject)` (§2.4 row 2): the ALLOW, whoever locked the tray,
     /// then the eject. Both are clean-up CDBs, so a Stop never refuses them; the eject is the one
     /// START STOP UNIT a Stop still admits.
-    pub(crate) fn finish_eject(&mut self) -> Result<()> {
+    pub fn finish_eject(&mut self) -> Result<()> {
         self.unlock_tray();
         // SS-6 MMC-6 Table 633: LoEj 1, Start 0 = "Eject the disc if permitted".
         let (dir, ctx) = (DataDirection::None, CleanupCtx::FinishEject);
@@ -1934,7 +1920,7 @@ impl Drive {
             Err(e) if matches!(e, Error::Halted) || e.is_scsi_transport_failure() => Err(e),
             Err(e) => {
                 self.keep_change_once_read(&e);
-                tracing::warn!(target: "freemkv::drive", phase = "wait_ready", error_code = e.code(), "START UNIT rejected");
+                tracing::warn!(target: "drive", phase = "wait_ready", error = %e, "START UNIT rejected");
                 Ok(())
             }
             Ok(_) => Ok(()),
@@ -2021,7 +2007,7 @@ fn warn_other_drive(sg_path: &Path, block_path: &str) {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
         tracing::warn!(
-            target: "freemkv::drive",
+            target: "drive",
             sg = %sg_path.display(),
             block_path,
             "the block node by that name is another drive's; no block fallback"
@@ -2043,7 +2029,7 @@ fn open_block_device_for_sg(sg_path: &Path) -> Option<std::os::unix::io::RawFd> 
     let fd = crate::scsi::linux::open_block_ro(block_path);
     if fd < 0 {
         tracing::debug!(
-            target: "freemkv::drive",
+            target: "drive",
             sg = %sg_path.display(),
             block_path,
             errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
@@ -2057,7 +2043,7 @@ fn open_block_device_for_sg(sg_path: &Path) -> Option<std::os::unix::io::RawFd> 
         None
     } else {
         tracing::info!(
-            target: "freemkv::drive",
+            target: "drive",
             sg = %sg_path.display(),
             block_path,
             fd,
@@ -2067,10 +2053,9 @@ fn open_block_device_for_sg(sg_path: &Path) -> Option<std::os::unix::io::RawFd> 
     }
 }
 
-// `capacity_sectors` stays at its default 0: key acquisition tells a drive from an image file
-// by it (`keys::evidence::fatal_read_of`), so a dead bus is never taken for an unreadable unit.
-impl SectorSource for Drive {
-    fn read_sectors(
+impl Drive {
+    /// [`read`](Self::read), with the bus encryption taken off.
+    pub fn read_sectors(
         &mut self,
         lba: u32,
         count: u16,
@@ -2082,7 +2067,8 @@ impl SectorSource for Drive {
         Ok(n)
     }
 
-    fn read_sectors_fua(
+    /// [`read_fua`](Self::read_fua), with the bus encryption taken off.
+    pub fn read_sectors_fua(
         &mut self,
         lba: u32,
         count: u16,
@@ -2095,12 +2081,9 @@ impl SectorSource for Drive {
         Ok(n)
     }
 
-    fn set_speed(&mut self, kbs: u16) {
-        Drive::set_speed(self, kbs);
-    }
-
+    /// The stream files whose place on the disc is unknown, so their sectors stay bus-encrypted.
     // Only a host-key stage leaves sectors bus-encrypted; firmware de-busses at the drive.
-    fn unmapped_stream_files(&self) -> &[crate::sector::bus_removal::UnmappedStreamFile] {
+    pub fn unmapped_stream_files(&self) -> &[UnmappedStreamFile] {
         match (&self.bus_stage, &self.bus_gate) {
             (BusStage::AacsHostKey(_), Some(g)) => g.map().unmapped(),
             _ => &[],
@@ -2121,7 +2104,7 @@ pub fn find_drive() -> Option<Drive> {
 
 /// [`find_drive`] under an op token, saying why no drive opened: `Halted` after a Stop, else
 /// the first drive's open error, else `DeviceNotFound` with an empty path.
-pub(crate) fn autodetect(halt: Option<&Halt>) -> Result<Drive> {
+pub fn autodetect(halt: Option<&Halt>) -> Result<Drive> {
     // Before the listing: on Windows it sends commands to each drive.
     if let Some(h) = halt {
         h.check()?;
@@ -2148,7 +2131,7 @@ fn autodetect_from(
             Ok(drive) if drive.drive_id.is_optical() => Some(drive),
             Ok(mut drive) => {
                 tracing::debug!(
-                    target: "freemkv::drive",
+                    target: "drive",
                     path,
                     "skipping non-optical SCSI device during drive selection"
                 );
@@ -2158,7 +2141,7 @@ fn autodetect_from(
             }
             Err(error) => {
                 tracing::warn!(
-                    target: "freemkv::drive",
+                    target: "drive",
                     path,
                     error = %error,
                     "drive open failed during autodetection"

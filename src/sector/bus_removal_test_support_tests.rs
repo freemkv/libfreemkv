@@ -1,4 +1,6 @@
 use super::*;
+use crate::consts::SECTOR_BYTES;
+use ::aacs::bus_removal::debus_read;
 
 /// A leaf source reporting a fixed unmapped list; reads return zeroed sectors.
 pub(crate) struct Reports(pub Vec<UnmappedStreamFile>);
@@ -44,29 +46,11 @@ pub(crate) fn assert_forwards<S: SectorSource>(over_reports: S) {
 pub(crate) struct BusRemovalSectorSource<S: SectorSource> {
     inner: S,
     stage: BusStage,
-    gate: Option<BusGate>,
 }
 
 impl<S: SectorSource> BusRemovalSectorSource<S> {
     pub(crate) fn new(inner: S, stage: BusStage) -> Self {
-        Self {
-            inner,
-            stage,
-            gate: None,
-        }
-    }
-
-    pub(crate) fn with_bus_map(mut self, map: Arc<BusMap>) -> Self {
-        self.gate = Some(BusGate::new(map));
-        self
-    }
-
-    pub(crate) fn with_content_ranges(self, ranges: Arc<[(u32, u32)]>) -> Self {
-        self.with_bus_map(Arc::new(BusMap::from_ranges(&ranges)))
-    }
-
-    pub(crate) fn inner(&self) -> &S {
-        &self.inner
+        Self { inner, stage }
     }
 }
 
@@ -83,17 +67,8 @@ impl<S: SectorSource> SectorSource for BusRemovalSectorSource<S> {
         recovery: bool,
     ) -> Result<usize> {
         let n = self.inner.read_sectors(lba, count, buf, recovery)?;
-        if let BusStage::AacsHostKey(rdk) = self.stage.clone() {
-            let mut gate = self.gate.take();
-            let inner = &mut self.inner;
-            debus_read(gate.as_mut(), &mut buf[..n], &rdk, lba, &mut |h| {
-                let mut s = [0u8; SECTOR_BYTES];
-                match inner.read_sectors_fua(h, 1, &mut s, false, false) {
-                    Ok(got) if got >= SECTOR_BYTES => Some(s[0]),
-                    _ => None,
-                }
-            });
-            self.gate = gate;
+        if let BusStage::AacsHostKey(rdk) = &self.stage {
+            debus_read(None, &mut buf[..n], rdk, lba, &mut |_| None);
         }
         Ok(n)
     }

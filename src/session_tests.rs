@@ -226,7 +226,7 @@ impl crate::scsi::ScsiTransport for NoopTransport {
         _direction: crate::scsi::DataDirection,
         _data: &mut [u8],
         _timeout_ms: u32,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> ::drive::Result<crate::scsi::ScsiResult> {
         Ok(crate::scsi::ScsiResult {
             status: 0,
             bytes_transferred: 0,

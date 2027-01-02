@@ -107,7 +107,10 @@ struct Batches {
 impl Batches {
     fn next(&mut self, halt: &Halt, buf: &mut Vec<u8>) -> std::io::Result<bool> {
         let _ = self.drained.try_send(std::mem::take(buf));
-        match halt.recv_timeout(&self.filled, Duration::MAX)? {
+        match halt
+            .recv_timeout(&self.filled, Duration::MAX)
+            .map_err(Error::from)?
+        {
             Recv::Item(batch) => *buf = batch?,
             _ => return Ok(false),
         }

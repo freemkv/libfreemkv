@@ -1,9 +1,16 @@
+use super::stop_tests::stock;
 use super::*;
 use crate::scsi::{DataDirection, ScsiResult, ScsiTransport};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-fn ranges_map(ranges: &[(u32, u32)]) -> std::sync::Arc<crate::sector::bus_removal::BusMap> {
-    std::sync::Arc::new(crate::sector::bus_removal::BusMap::from_ranges(ranges))
+fn ranges_map(ranges: &[(u32, u32)]) -> std::sync::Arc<BusMap> {
+    std::sync::Arc::new(BusMap::from_ranges(ranges))
+}
+
+// What a scan wires in at its end.
+fn wire(d: &mut Drive, read_data_key: Option<[u8; 16]>, map: BusMap) {
+    d.set_bus_stage(BusStage::from_read_data_key(read_data_key));
+    d.set_bus_map(Arc::new(map));
 }
 
 // Minimal MODE SENSE(10) reply carrying the Error Recovery page (0x01)
@@ -164,7 +171,6 @@ fn clear_bus_content(sectors: usize) -> Vec<u8> {
 // even when the wire happens to be clear content.
 #[test]
 fn bus_passthrough_read_returns_bytes_unchanged() {
-    use crate::sector::SectorSource;
     let clear = clear_bus_content(3);
     let mut d = drive_with(clear.clone());
     let mut got = vec![0u8; clear.len()];
@@ -178,15 +184,14 @@ fn bus_passthrough_read_returns_bytes_unchanged() {
 // de-bus call) returns ciphertext, so this goes red.
 #[test]
 fn bus_host_key_removes_bus_encryption_at_read() {
-    use crate::sector::SectorSource;
     let rdk = [0x5Au8; 16];
     let clear = clear_bus_content(3);
     let mut wire = clear.clone();
-    crate::aacs::content::encrypt_bus(&mut wire, &rdk); // model the drive's forward bus transform
+    aacs::content::encrypt_bus(&mut wire, &rdk); // model the drive's forward bus transform
     assert_ne!(wire, clear, "fixture must actually be bus-encrypted");
 
     let mut d = drive_with(wire);
-    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
+    d.set_bus_stage(BusStage::AacsHostKey(rdk));
     let mut got = vec![0u8; clear.len()];
     let n = d.read_sectors(0, 3, &mut got, false).unwrap();
     assert_eq!(n, clear.len());
@@ -200,14 +205,13 @@ fn bus_host_key_removes_bus_encryption_at_read() {
 // recovery lever must not ship ciphertext).
 #[test]
 fn bus_host_key_removes_bus_encryption_on_fua_read() {
-    use crate::sector::SectorSource;
     let rdk = [0x5Au8; 16];
     let clear = clear_bus_content(3);
     let mut wire = clear.clone();
-    crate::aacs::content::encrypt_bus(&mut wire, &rdk);
+    aacs::content::encrypt_bus(&mut wire, &rdk);
 
     let mut d = drive_with(wire);
-    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
+    d.set_bus_stage(BusStage::AacsHostKey(rdk));
     let mut got = vec![0u8; clear.len()];
     let n = d.read_sectors_fua(0, 3, &mut got, false, true).unwrap();
     assert_eq!(n, clear.len());
@@ -219,11 +223,10 @@ fn bus_host_key_removes_bus_encryption_on_fua_read() {
 // corrupt plaintext. LBA 0 is outside content [300,303).
 #[test]
 fn bus_content_ranges_pass_through_sectors_outside_content() {
-    use crate::sector::SectorSource;
     let rdk = [0x5Au8; 16];
     let clear = clear_bus_content(1); // clear filesystem sector on the wire
     let mut d = drive_with(clear.clone());
-    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
+    d.set_bus_stage(BusStage::AacsHostKey(rdk));
     d.set_bus_map(ranges_map(&[(300, 3)]));
     let mut got = vec![0u8; clear.len()];
     // LBA 0 is outside content → no de-bus → bytes unchanged.
@@ -238,13 +241,12 @@ fn bus_content_ranges_pass_through_sectors_outside_content() {
 // The complement: a bus-encrypted sector INSIDE the content map is de-bussed.
 #[test]
 fn bus_content_ranges_debus_sectors_inside_content() {
-    use crate::sector::SectorSource;
     let rdk = [0x33u8; 16];
     let clear = clear_bus_content(3);
     let mut wire = clear.clone();
-    crate::aacs::content::encrypt_bus(&mut wire, &rdk);
+    aacs::content::encrypt_bus(&mut wire, &rdk);
     let mut d = drive_with(wire);
-    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
+    d.set_bus_stage(BusStage::AacsHostKey(rdk));
     d.set_bus_map(ranges_map(&[(300, 3)]));
     let mut got = vec![0u8; clear.len()];
     // Read the 3 content sectors at LBA 300 → all inside → de-bussed to plaintext.
@@ -258,17 +260,16 @@ fn bus_content_ranges_debus_sectors_inside_content() {
 // clear neighbours (300, 302) pass through untouched.
 #[test]
 fn bus_content_ranges_gate_per_sector_within_a_read() {
-    use crate::sector::SectorSource;
     let rdk = [0x44u8; 16];
     // Sector 1 is bus-encrypted content; sectors 0 and 2 are clear on the wire.
     let clear = clear_bus_content(3);
     let mut wire = clear.clone();
     let mut mid = clear[2048..4096].to_vec();
-    crate::aacs::content::encrypt_bus(&mut mid, &rdk); // encrypt only the middle sector's body
+    aacs::content::encrypt_bus(&mut mid, &rdk); // encrypt only the middle sector's body
     wire[2048..4096].copy_from_slice(&mid);
 
     let mut d = drive_with(wire);
-    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
+    d.set_bus_stage(BusStage::AacsHostKey(rdk));
     d.set_bus_map(ranges_map(&[(301, 1)]));
     let mut got = vec![0u8; clear.len()];
     d.read_sectors(300, 3, &mut got, false).unwrap();
@@ -285,13 +286,12 @@ fn bus_content_ranges_gate_per_sector_within_a_read() {
 // map now, so a host-key disc that parsed no titles leaves clear sectors alone.
 #[test]
 fn bus_empty_content_ranges_debus_nothing() {
-    use crate::sector::SectorSource;
     let rdk = [0x7Eu8; 16];
     let clear = clear_bus_content(2);
     let mut wire = clear.clone();
-    crate::aacs::content::encrypt_bus(&mut wire, &rdk);
+    aacs::content::encrypt_bus(&mut wire, &rdk);
     let mut d = drive_with(wire.clone());
-    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
+    d.set_bus_stage(BusStage::AacsHostKey(rdk));
     // Empty map = "no content anywhere" → de-bus nothing (fail-safe).
     d.set_bus_map(ranges_map(&[]));
     let mut got = vec![0u8; clear.len()];
@@ -308,84 +308,31 @@ fn bus_empty_content_ranges_debus_nothing() {
 // unit untouched. MUTATION: skipping the fetch de-busses it into garbage.
 #[test]
 fn bus_gate_fetches_unit_head_raw_for_a_mid_unit_read() {
-    use crate::sector::SectorSource;
     let rdk = [0x19u8; 16];
     let mut wire = clear_bus_content(1);
     wire[0] &= !0xC0; // CPI=0: a clear unit, never bus-encrypted
     let mut d = drive_with(wire.clone());
-    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(rdk));
+    d.set_bus_stage(BusStage::AacsHostKey(rdk));
     d.set_bus_map(ranges_map(&[(299, 3)]));
     let mut got = vec![0u8; wire.len()];
     d.read_sectors(300, 1, &mut got, false).unwrap();
     assert_eq!(got, wire, "CPI=0 unit read mid-unit must pass through");
 }
 
-// scan()'s handshake→bus_stage wiring, via the `wire_bus_removal` seam. CERT
-// route: a Some(rdk) handshake arms AacsHostKey + installs the content map, so
-// an in-range bus-encrypted sector is de-bussed to plaintext.
-#[test]
-fn wire_bus_removal_cert_route_arms_host_key_and_ranges() {
-    use crate::sector::SectorSource;
-    let rdk = [0x6Bu8; 16];
-    let clear = clear_bus_content(1);
-    let mut wire = clear.clone();
-    crate::aacs::content::encrypt_bus(&mut wire, &rdk);
-    let mut d = drive_with(wire);
-    crate::disc::Disc::wire_bus_removal(
-        &mut d,
-        Some(rdk),
-        crate::sector::bus_removal::BusMap::from_ranges(&[(300, 3)]),
-    );
-    let mut got = vec![0u8; clear.len()];
-    d.read_sectors(300, 1, &mut got, false).unwrap();
-    assert_eq!(
-        got, clear,
-        "Some(read_data_key) must arm AacsHostKey + ranges so content is de-bussed"
-    );
-}
-
-// FIRMWARE/vendor route: a None handshake maps to Passthrough, so even an
-// in-range sector is NOT de-bussed. MUTATION: mapping None to AacsHostKey
-// would corrupt these bytes here.
-#[test]
-fn wire_bus_removal_firmware_route_is_passthrough() {
-    use crate::sector::SectorSource;
-    let rdk = [0x6Bu8; 16];
-    let clear = clear_bus_content(1);
-    let mut wire = clear.clone();
-    crate::aacs::content::encrypt_bus(&mut wire, &rdk); // still bus-encrypted on the wire
-    let mut d = drive_with(wire.clone());
-    crate::disc::Disc::wire_bus_removal(
-        &mut d,
-        None,
-        crate::sector::bus_removal::BusMap::from_ranges(&[(300, 3)]),
-    );
-    let mut got = vec![0u8; clear.len()];
-    d.read_sectors(300, 1, &mut got, false).unwrap();
-    assert_eq!(
-        got, wire,
-        "None must map to Passthrough — no host-side de-bus, bytes returned verbatim"
-    );
-}
-
 // Only a host-key stage leaves sectors bus-encrypted, so only it reports unmapped files.
 #[test]
 fn unmapped_stream_files_are_reported_only_under_a_host_key_stage() {
-    use crate::sector::SectorSource;
-    let file = crate::sector::bus_removal::UnmappedStreamFile::new(
+    let file = UnmappedStreamFile::new(
         "/BDMV/STREAM/00001.m2ts".into(),
         40,
-        &crate::error::Error::UdfAdChainTooLong,
+        &"too many descriptors",
     );
-    let map = || {
-        crate::sector::bus_removal::BusMap::from_ranges(&[(300, 3)])
-            .with_unmapped(vec![file.clone()])
-    };
+    let map = || BusMap::from_ranges(&[(300, 3)]).with_unmapped(vec![file.clone()]);
     let mut d = drive_with(Vec::new());
     assert!(d.unmapped_stream_files().is_empty(), "no stage wired");
-    crate::disc::Disc::wire_bus_removal(&mut d, Some([0x6B; 16]), map());
+    wire(&mut d, Some([0x6B; 16]), map());
     assert_eq!(d.unmapped_stream_files(), std::slice::from_ref(&file));
-    crate::disc::Disc::wire_bus_removal(&mut d, None, map());
+    wire(&mut d, None, map());
     assert!(
         d.unmapped_stream_files().is_empty(),
         "firmware route de-busses at the drive"
@@ -706,10 +653,9 @@ fn read_transport_failure_status_preserved_for_marginal_routing() {
     let err = d.read(7, 1, &mut buf, false).unwrap_err();
     assert!(err.is_scsi_transport_failure());
     assert!(err.scsi_sense().is_none());
-    assert_eq!(
-        err.code(),
-        crate::error::E_SCSI_ERROR,
-        "a dead-bus transport failure must surface as E4000, not dirty-disc E6000: got {err}"
+    assert!(
+        matches!(err, Error::ScsiError { .. }),
+        "a dead-bus transport failure must not surface as a dirty disc: got {err}"
     );
 }
 
@@ -2067,7 +2013,7 @@ fn read_logs_a_good_status_short_transfer() {
     );
     let line = events
         .iter()
-        .find(|e| e.target == "freemkv::drive" && e.field("transferred").is_some())
+        .find(|e| e.target == "drive" && e.field("transferred").is_some())
         .unwrap_or_else(|| {
             panic!("a silently refused short transfer is the defect; got {events:?}")
         });
@@ -2079,10 +2025,7 @@ fn read_logs_a_good_status_short_transfer() {
         Some("2048"),
         "the underrun is only legible as transferred-vs-expected"
     );
-    assert_eq!(
-        line.field("code"),
-        Some(crate::error::E_DISC_READ.to_string().as_str())
-    );
+    assert_eq!(line.field("code"), Some("6000"));
 }
 
 // ── report_key / mode_sense / read_buffer empty-vs-some ─────────
@@ -2140,7 +2083,7 @@ fn init_without_unlocker_is_ok_oem_fallback() {
     // OEM fallback, not a failure.
     let mut d = drive_with(vec![]);
     assert!(
-        d.init().is_ok(),
+        d.init(&mut stock).is_ok(),
         "no-match init must succeed (OEM fallback)"
     );
     assert!(
@@ -2337,36 +2280,6 @@ fn recovered_error_reporting_sends_mode_select10_with_payload_length() {
     assert_eq!(&c[7..9], &[0x00, 20], "parameter list length");
 }
 
-/// `SectorSource for Drive` must actually forward to `Drive`'s own
-/// methods, not silently become a no-op / stub return.
-#[test]
-fn sector_source_impl_forwards_to_drive_methods() {
-    let RecordingHarness {
-        drive: mut d,
-        cdb,
-        timeouts: _to,
-    } = recording(TransportOutcome::Ok(2048));
-    let mut buf = vec![0u8; 2048];
-    let n = SectorSource::read_sectors(&mut d, 0, 1, &mut buf, false).unwrap();
-    assert_eq!(n, 2048, "read_sectors must forward to Drive::read");
-    assert_eq!(cdb.lock().unwrap()[0], crate::scsi::SCSI_READ_10);
-
-    let n2 = SectorSource::read_sectors_fua(&mut d, 0, 1, &mut buf, false, true).unwrap();
-    assert_eq!(n2, 2048, "read_sectors_fua must forward to Drive::read_fua");
-    assert_eq!(
-        cdb.lock().unwrap()[1],
-        0x08,
-        "fua=true must reach the CDB via the trait method"
-    );
-
-    SectorSource::set_speed(&mut d, 0xFFFF);
-    assert_eq!(
-        cdb.lock().unwrap()[0],
-        crate::scsi::SCSI_SET_CD_SPEED,
-        "SectorSource::set_speed must forward to Drive::set_speed"
-    );
-}
-
 // ── decode_read_capacity additional boundaries ──────────────────
 
 #[test]
@@ -2512,7 +2425,7 @@ type SharedDrive = std::sync::Arc<std::sync::Mutex<DriveState>>;
 // A session on `state`'s drive, initialized, with a firmware unlock in force if `unlocked`.
 fn session(state: &SharedDrive, unlocked: bool) -> Drive {
     let mut d = Drive::from_transport(Box::new(ResettableDrive(state.clone())));
-    d.init().expect("init");
+    d.init(&mut stock).expect("init");
     if unlocked {
         d.set_unlocker_name_for_test("TEST");
     }
@@ -2619,7 +2532,6 @@ fn a_changed_disc_still_fails_the_read_it_is_reported_to() {
 // What it then reads could be bus-encrypted and look good, so nothing is read.
 #[test]
 fn a_drive_that_left_and_lost_its_setup_is_not_read_on() {
-    use crate::sector::bus_removal::BusStage;
     let state = SharedDrive::default();
     let mut d = session(&state, true);
     lose_power(&state);
@@ -2677,13 +2589,12 @@ fn a_drive_that_left_and_kept_its_setup_is_read_on() {
 // more: a new scan has to make the next one.
 #[test]
 fn init_ends_the_lost_state() {
-    use crate::sector::bus_removal::BusStage;
     let state = SharedDrive::default();
     let mut d = session(&state, true);
     d.set_bus_stage(BusStage::from_read_data_key(Some([7; 16])));
     lose_power(&state);
     assert_reads_as_lost(&mut d, &state);
-    d.init().expect("init after the loss");
+    d.init(&mut stock).expect("init after the loss");
     assert!(matches!(d.bus_stage, BusStage::Passthrough));
     assert_eq!(d.unlocked_by(), None, "this init unlocked nothing");
     let r = read_a_sector(&mut d);
@@ -2697,7 +2608,7 @@ fn an_init_that_finds_the_drive_was_away_forgets_the_old_unlock() {
     let state = SharedDrive::default();
     let mut d = session(&state, true);
     lose_power(&state);
-    d.init().expect("init");
+    d.init(&mut stock).expect("init");
     assert_eq!(d.unlocked_by(), None, "this init unlocked nothing");
     assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
 }
@@ -2706,7 +2617,6 @@ fn an_init_that_finds_the_drive_was_away_forgets_the_old_unlock() {
 // longer has that session; one that was away before it does.
 #[test]
 fn a_session_the_drive_left_before_it_was_wired_in_is_not_counted_on() {
-    use crate::sector::bus_removal::BusStage;
     for left_after_the_handshake in [false, true] {
         let state = SharedDrive::default();
         let mut d = session(&state, false);
@@ -2736,10 +2646,10 @@ fn a_failed_init_does_not_end_the_lost_state() {
     lose_power(&state);
     assert_reads_as_lost(&mut d, &state);
     d.halt();
-    assert!(matches!(d.init(), Err(Error::Halted)));
+    assert!(matches!(d.init(&mut stock), Err(Error::Halted)));
     d.attach(&Halt::new());
     assert_reads_as_lost(&mut d, &state);
-    d.init().expect("init");
+    d.init(&mut stock).expect("init");
     assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
 }
 
@@ -2771,7 +2681,7 @@ impl ScsiTransport for FaultySense {
         if cdb[0] == SCSI_MODE_SENSE {
             match &*self.1.lock().unwrap() {
                 Some(SenseFault::Bus) => {
-                    return Err(crate::unlock_bridge::unlock_transport_error());
+                    return Err(Error::transport(0));
                 }
                 Some(SenseFault::Stop(halt)) => {
                     halt.cancel();
@@ -2793,7 +2703,7 @@ fn a_returned_drive_that_could_not_be_asked_is_asked_again() {
         let fault = SharedFault::default();
         let drive = FaultySense(ResettableDrive(state.clone()), fault.clone());
         let mut d = Drive::from_transport(Box::new(drive));
-        d.init().expect("init");
+        d.init(&mut stock).expect("init");
         d.set_unlocker_name_for_test("TEST");
         assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
         let halt = Halt::new();
@@ -2820,15 +2730,12 @@ fn a_returned_drive_that_could_not_be_asked_is_asked_again() {
 // The unit head outside the read is fetched on the fast path, whatever the read asked for.
 #[test]
 fn the_unit_head_is_fetched_with_the_short_timeout() {
-    use crate::sector::SectorSource;
     let RecordingHarness {
         drive: mut d,
         cdb,
         timeouts: to,
     } = recording(TransportOutcome::Ok(2048));
-    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(
-        [0x5A; 16],
-    ));
+    d.set_bus_stage(BusStage::AacsHostKey([0x5A; 16]));
     d.set_bus_map(ranges_map(&[(299, 3)]));
     let mut buf = vec![0u8; 2048];
     d.read_sectors(300, 1, &mut buf, true).unwrap();
@@ -2888,7 +2795,7 @@ fn the_block_device_of_before_a_return_is_closed() {
 fn init_forgets_the_volume_id_of_the_last_disc() {
     let mut d = drive_with(vec![]);
     d.set_oem_vid_for_test([1; 16]);
-    d.init().expect("init");
+    d.init(&mut stock).expect("init");
     assert_eq!(d.oem_vid(), None);
 }
 
@@ -3061,7 +2968,7 @@ fn a_stop_after_the_second_fault_on_the_disc_type_is_a_stop() {
 #[test]
 fn a_second_init_without_an_unlock_forgets_the_first() {
     let mut d = session(&SharedDrive::default(), true);
-    d.init().expect("init");
+    d.init(&mut stock).expect("init");
     assert_eq!(d.unlocked_by(), None);
 }
 
@@ -3118,7 +3025,7 @@ fn autodetect_names_no_path_for_a_node_that_is_gone() {
 fn a_power_on_while_the_bus_key_is_off_is_checked_when_it_goes_back() {
     let state = SharedDrive::default();
     let mut d = session(&state, false);
-    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey([7; 16]));
+    d.set_bus_stage(BusStage::AacsHostKey([7; 16]));
     let wired = d.take_bus_stage();
     {
         let mut drive = state.lock().unwrap();
@@ -3135,7 +3042,7 @@ fn a_power_on_while_the_bus_key_is_off_is_checked_when_it_goes_back() {
 fn a_new_handshake_does_not_vouch_for_the_key_taken_off_before_it() {
     let state = SharedDrive::default();
     let mut d = session(&state, false);
-    d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey([7; 16]));
+    d.set_bus_stage(BusStage::AacsHostKey([7; 16]));
     let wired = d.take_bus_stage();
     lose_power(&state);
     d.drive_status();
@@ -3155,8 +3062,8 @@ fn a_power_on_between_the_handshake_and_the_wiring_is_checked() {
         drive.reports_recovered = false;
     }
     d.drive_status();
-    let map = crate::sector::bus_removal::BusMap::from_ranges(&[(300, 3)]);
-    crate::disc::Disc::wire_bus_removal(&mut d, Some([7; 16]), map);
+    let map = BusMap::from_ranges(&[(300, 3)]);
+    wire(&mut d, Some([7; 16]), map);
     assert_reads_as_lost(&mut d, &state);
 }
 
@@ -3273,7 +3180,7 @@ fn a_disc_change_before_a_scan_fails_no_read() {
     let state = SharedDrive::default();
     let mut d = session(&state, false);
     state.lock().unwrap().attentions = vec![0x28];
-    d.init().expect("init");
+    d.init(&mut stock).expect("init");
     assert_eq!(read_a_sector(&mut d).ok(), Some(2048));
     state.lock().unwrap().attentions = vec![0x28];
     d.raise_speed().expect("raise_speed");
@@ -3619,7 +3526,6 @@ impl ScsiTransport for HeadFault {
 
 #[test]
 fn a_head_read_that_ends_the_reading_is_not_a_guess() {
-    use crate::sector::SectorSource;
     fn sense(sense_key: u8, asc: u8) -> Error {
         Error::ScsiError {
             opcode: crate::scsi::SCSI_READ_10,
@@ -3659,9 +3565,7 @@ fn a_head_read_that_ends_the_reading_is_not_a_guess() {
             failed: false,
         }));
         *flag.lock().unwrap() = Some(d.halt_flag());
-        d.set_bus_stage(crate::sector::bus_removal::BusStage::AacsHostKey(
-            [0x19; 16],
-        ));
+        d.set_bus_stage(BusStage::AacsHostKey([0x19; 16]));
         d.set_bus_map(ranges_map(&[(299, 3)]));
         let mut got = vec![0u8; 2048];
         d.read_sectors(300, 1, &mut got, false)

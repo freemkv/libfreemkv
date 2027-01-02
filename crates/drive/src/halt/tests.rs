@@ -181,8 +181,8 @@ fn recv_send_timeout_without_cancel() {
     assert_eq!(h.send_timeout(&stx, 4, WINDOW), Err(Halted(4)));
 }
 
-#[cfg(feature = "rip")]
 #[test]
+#[cfg(feature = "crossbeam-channel")]
 fn crossbeam_channels_are_timed() {
     let h = Halt::new();
     let (tx, rx) = crossbeam_channel::bounded::<u32>(1);
@@ -460,11 +460,12 @@ fn idle_only_is_constructed_only_at_the_t29_site() {
             }
         }
     }
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = repo.join("src");
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates = here.parent().unwrap();
     let mut hits = Vec::new();
-    walk(&root, &mut hits);
-    walk(&repo.join("crates"), &mut hits);
+    walk(&crates.parent().unwrap().join("src"), &mut hits);
+    walk(crates, &mut hits);
+    let root = here.join("src");
     let halt = root.join("halt");
     hits.retain(|h| h != &root.join("halt.rs").display().to_string());
     hits.retain(|h| !h.starts_with(&halt.display().to_string()));
@@ -546,20 +547,18 @@ fn no_blocking_scope_trips_on_exec_sleep_join() {
             "join"
         );
         assert!(catch(move || holder.join()).is_err(), "holder join");
-        #[cfg(feature = "rip")]
         assert!(catch(scoped_exec).is_err(), "exec");
         assert!(catch(|| h.wait(Duration::ZERO)).is_ok());
         assert!(matches!(join_finished(finished), Ok(1)));
     }
     assert!(!NoBlockingScope::active());
     assert!(h.wait(Duration::from_millis(1)).is_ok());
-    #[cfg(feature = "rip")]
     assert!(catch(scoped_exec_outside).unwrap());
     drop((release, hold));
     settle_holders(before);
 }
 
-#[cfg(all(debug_assertions, feature = "rip"))]
+#[cfg(debug_assertions)]
 fn test_drive() -> crate::drive::Drive {
     use crate::scsi::{DataDirection, ScsiResult, ScsiTransport};
     struct Ok0;
@@ -581,14 +580,14 @@ fn test_drive() -> crate::drive::Drive {
     crate::drive::Drive::from_transport(Box::new(Ok0))
 }
 
-#[cfg(all(debug_assertions, feature = "rip"))]
+#[cfg(debug_assertions)]
 fn scoped_exec() {
     let mut d = test_drive();
     let tur = [0u8; 6];
     let _ = d.exec(&tur, crate::scsi::DataDirection::None, &mut [], 1000);
 }
 
-#[cfg(all(debug_assertions, feature = "rip"))]
+#[cfg(debug_assertions)]
 fn scoped_exec_outside() -> bool {
     let mut d = test_drive();
     let tur = [0u8; 6];
@@ -655,44 +654,6 @@ fn every_halt_aware_wait_wakes_within_a_slice() {
         target.join().unwrap();
         took
     });
-    #[cfg(feature = "rip")]
-    median_wake("Pipeline::send_with_halt", pipeline_send_wake);
-}
-
-// A depth-1 pipeline whose consumer holds its first item until released, so the
-// next sends fill the channel and the one after blocks.
-#[cfg(feature = "rip")]
-fn pipeline_send_wake(h: &Halt) -> Duration {
-    use crate::io::pipeline::{Flow, Pipeline, Sink};
-    struct Gate(mpsc::Receiver<()>);
-    impl Sink<u32> for Gate {
-        type Output = ();
-        fn apply(&mut self, _: u32) -> Result<Flow> {
-            let _ = self.0.recv();
-            Ok(Flow::Continue)
-        }
-        fn close(self) -> Result<()> {
-            Ok(())
-        }
-    }
-    let (open, gate) = mpsc::channel::<()>();
-    let pipe = Arc::new(Pipeline::spawn(1, Gate(gate)).unwrap());
-    let idle = Halt::new();
-    pipe.send_with_halt(1, &idle, BUDGET).unwrap();
-    // Fill the channel: the consumer may or may not have taken item 1 yet.
-    while pipe
-        .send_with_halt(2, &idle, Duration::from_millis(50))
-        .is_ok()
-    {}
-    let (p2, h2) = (pipe.clone(), h.clone());
-    let (r, took) = cancel_during(h, LT7_CANCEL_AFTER, move || {
-        p2.send_with_halt(3, &h2, BUDGET)
-    });
-    assert_eq!(r, Err(3));
-    drop(open);
-    let pipe = Arc::try_unwrap(pipe).ok().expect("sole owner");
-    pipe.finish().unwrap();
-    took
 }
 
 /// per spec; do not change without a spec citation proving otherwise — SS-23: the

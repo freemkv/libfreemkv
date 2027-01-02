@@ -1,17 +1,17 @@
 //! Integration tests for the SCSI error-decoding contract.
 //!
-//! Pins how the error type classifies pre-built outcomes handed back by a mock
+//! Pins how the library's error classifies pre-built outcomes handed back by a mock
 //! `ScsiTransport`; no backend or sense parser runs here (see `scsi::parse_sense` tests).
 //! The contract a backend must satisfy:
 //! healthy result → `Ok(ScsiResult { .. })`; transport-level failure →
-//! `Error::ScsiError { status: SCSI_STATUS_TRANSPORT_FAILURE, sense: None }`
+//! `scsi::Error::ScsiError { status: SCSI_STATUS_TRANSPORT_FAILURE, sense: None }`
 //! ([`Error::is_scsi_transport_failure`] true); SCSI-level failure (CHECK
-//! CONDITION) → `Error::ScsiError` with parsed key/ASC/ASCQ, checked via
+//! CONDITION) → `scsi::Error::ScsiError` with parsed key/ASC/ASCQ, checked via
 //! [`ScsiSense::is_*`].
 
 use libfreemkv::error::Error;
 use libfreemkv::scsi::{
-    DataDirection, SCSI_STATUS_CHECK_CONDITION, SCSI_STATUS_TRANSPORT_FAILURE,
+    self, DataDirection, SCSI_STATUS_CHECK_CONDITION, SCSI_STATUS_TRANSPORT_FAILURE,
     SENSE_KEY_HARDWARE_ERROR, SENSE_KEY_ILLEGAL_REQUEST, SENSE_KEY_MEDIUM_ERROR,
     SENSE_KEY_NOT_READY, SENSE_KEY_UNIT_ATTENTION, ScsiResult, ScsiSense, ScsiTransport,
 };
@@ -52,7 +52,7 @@ impl ScsiTransport for MockTransport {
         _direction: DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> libfreemkv::error::Result<ScsiResult> {
+    ) -> scsi::Result<ScsiResult> {
         let i = self.next;
         self.next += 1;
         let outcome = self
@@ -71,12 +71,12 @@ impl ScsiTransport for MockTransport {
                     sense: [0u8; 32],
                 })
             }
-            MockOutcome::TransportFailure => Err(Error::ScsiError {
+            MockOutcome::TransportFailure => Err(scsi::Error::ScsiError {
                 opcode: cdb[0],
                 status: SCSI_STATUS_TRANSPORT_FAILURE,
                 sense: None,
             }),
-            MockOutcome::ScsiFailure { status, sense } => Err(Error::ScsiError {
+            MockOutcome::ScsiFailure { status, sense } => Err(scsi::Error::ScsiError {
                 opcode: cdb[0],
                 status,
                 sense: Some(sense),
@@ -114,7 +114,7 @@ fn test_healthy_inquiry_returns_ok_with_full_transfer() {
         resid: 0,
     }]);
 
-    let r = libfreemkv::scsi::inquiry(&mut transport).expect("inquiry should succeed");
+    let r = scsi::inquiry(&mut transport).expect("inquiry should succeed");
     assert_eq!(r.vendor_id, "TEST-VND");
     assert_eq!(r.model, "TEST-MODEL");
     assert_eq!(r.firmware, "1.00");
@@ -126,7 +126,7 @@ fn test_healthy_inquiry_returns_ok_with_full_transfer() {
 fn test_transport_failure_surfaces_with_sense_none() {
     let mut transport = MockTransport::new(vec![MockOutcome::TransportFailure]);
 
-    let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
+    let err = Error::from(scsi::inquiry(&mut transport).unwrap_err());
     assert!(
         err.is_scsi_transport_failure(),
         "TransportFailure must satisfy is_scsi_transport_failure()"
@@ -149,7 +149,7 @@ fn test_transport_failure_surfaces_with_sense_none() {
 #[test]
 fn test_check_cond_illegal_request_carries_sense() {
     let mut transport = MockTransport::new(vec![check_cond(SENSE_KEY_ILLEGAL_REQUEST)]);
-    let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
+    let err = Error::from(scsi::inquiry(&mut transport).unwrap_err());
 
     let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
     assert_eq!(sense.sense_key, SENSE_KEY_ILLEGAL_REQUEST);
@@ -162,7 +162,7 @@ fn test_check_cond_illegal_request_carries_sense() {
 #[test]
 fn test_check_cond_not_ready_predicate() {
     let mut transport = MockTransport::new(vec![check_cond(SENSE_KEY_NOT_READY)]);
-    let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
+    let err = Error::from(scsi::inquiry(&mut transport).unwrap_err());
 
     let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
     assert!(sense.is_not_ready(), "sense_key 2 ⇒ is_not_ready");
@@ -173,7 +173,7 @@ fn test_check_cond_not_ready_predicate() {
 #[test]
 fn test_check_cond_hardware_error_predicate() {
     let mut transport = MockTransport::new(vec![check_cond(SENSE_KEY_HARDWARE_ERROR)]);
-    let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
+    let err = Error::from(scsi::inquiry(&mut transport).unwrap_err());
 
     let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
     assert!(sense.is_hardware_error());
@@ -184,7 +184,7 @@ fn test_check_cond_hardware_error_predicate() {
 #[test]
 fn test_check_cond_unit_attention_predicate() {
     let mut transport = MockTransport::new(vec![check_cond(SENSE_KEY_UNIT_ATTENTION)]);
-    let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
+    let err = Error::from(scsi::inquiry(&mut transport).unwrap_err());
 
     let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
     assert!(sense.is_unit_attention());
@@ -203,7 +203,7 @@ fn test_asc_ascq_round_trip_through_error() {
         },
     };
     let mut transport = MockTransport::new(vec![outcome]);
-    let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
+    let err = Error::from(scsi::inquiry(&mut transport).unwrap_err());
 
     let sense = err.scsi_sense().expect("must carry sense");
     assert_eq!(sense.sense_key, SENSE_KEY_MEDIUM_ERROR);

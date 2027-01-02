@@ -117,7 +117,7 @@ fn the_report_of_a_reset_after_a_side_read_ends_the_read() {
         let reset = FaultyDisc::new(src, &beside, fault, 0).after(AfterFault::Reset);
         let mut r = set.title_reader(&fx.disc, 0, reset).unwrap();
         let got = read(&mut r, &fx, 1, 5, 1);
-        assert!(got.is_err_and(|e| crate::scsi::reports_reset(&e)));
+        assert!(got.is_err_and(|e| e.reports_reset()));
     }
 }
 

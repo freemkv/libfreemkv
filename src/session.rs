@@ -153,7 +153,7 @@ impl DiscSession {
     pub fn open(target: DeviceTarget, spec: KeySpec) -> Result<DiscSession> {
         let drive = match target {
             DeviceTarget::Path(ref path) => Drive::open(path)?,
-            DeviceTarget::Autodetect => crate::drive::autodetect(None)?,
+            DeviceTarget::Autodetect => ::drive::autodetect(None)?,
         };
         Self::bring_up(drive, spec, None)
     }
@@ -165,7 +165,7 @@ impl DiscSession {
     pub fn open_with(target: DeviceTarget, spec: KeySpec, halt: &Halt) -> Result<DiscSession> {
         let drive = match target {
             DeviceTarget::Path(ref path) => Drive::open_with(path, halt)?,
-            DeviceTarget::Autodetect => crate::drive::autodetect(Some(halt))?,
+            DeviceTarget::Autodetect => ::drive::autodetect(Some(halt))?,
         };
         Self::bring_up(drive, spec, Some(halt.clone()))
     }
@@ -206,9 +206,9 @@ impl DiscSession {
         // advisory semantics are preserved identically; only the sink moved here.
         type Step = fn(&mut Drive) -> Result<()>;
         let steps: [(&str, Step); 3] = [
-            ("wait_ready", Drive::wait_ready),
-            ("init", Drive::init),
-            ("probe_disc", Drive::probe_disc),
+            ("wait_ready", |d| Ok(d.wait_ready()?)),
+            ("init", crate::init_drive),
+            ("probe_disc", |d| Ok(d.probe_disc()?)),
         ];
         for (step, run) in steps {
             match run(&mut drive) {
@@ -302,7 +302,7 @@ impl DiscSession {
             None => Err(not_held(&self.device)),
         };
         let scanned = scanned.and_then(|d| match &last {
-            Some(h) => h.check().map(|()| d),
+            Some(h) => Ok(h.check().map(|()| d)?),
             None => Ok(d),
         });
         restore_key_sources(&mut self.spec, &mut opts, took);
@@ -332,7 +332,7 @@ impl DiscSession {
                 drive.unlock_tray();
                 Ok(())
             }
-            Finish::Eject => drive.finish_eject(),
+            Finish::Eject => Ok(drive.finish_eject()?),
         }
     }
 

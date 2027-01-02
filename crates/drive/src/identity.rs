@@ -100,7 +100,7 @@ impl DriveId {
             }
             Err(crate::error::Error::Halted) => return Err(crate::error::Error::Halted),
             Err(e) if e.is_scsi_transport_failure() => {
-                tracing::warn!(target: "freemkv::drive", error = %e,
+                tracing::warn!(target: "drive", error = %e,
                         "GET CONFIGURATION ended on a transport fault: firmware date and serial number unknown");
                 bus_ok = false;
                 (String::new(), Vec::new())
@@ -121,7 +121,7 @@ impl DriveId {
                     .unwrap_or_default(),
                 Err(crate::error::Error::Halted) => return Err(crate::error::Error::Halted),
                 Err(e) if e.is_scsi_transport_failure() => {
-                    tracing::warn!(target: "freemkv::drive", error = %e,
+                    tracing::warn!(target: "drive", error = %e,
                         "GET CONFIGURATION ended on a transport fault: serial number unknown");
                     String::new()
                 }

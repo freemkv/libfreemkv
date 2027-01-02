@@ -179,7 +179,7 @@ impl Scan {
                 Ok(_) => {}
                 Err(libc::ENXIO | libc::ENODEV | libc::ENOENT) => {}
                 Err(errno) => {
-                    tracing::debug!(target: "freemkv::scsi", node, errno, "pass device not opened");
+                    tracing::debug!(target: "drive::scsi", node, errno, "pass device not opened");
                     scan.refused = true;
                 }
             }
@@ -287,7 +287,7 @@ impl CamTransport {
         let found = self.target.find(&seen)?;
         let drive = scan.take_drive(|d| d.node == found.node)?;
         tracing::info!(
-            target: "freemkv::scsi",
+            target: "drive::scsi",
             old_node = self.node,
             new_node = drive.node,
             "drive reopened after a transport fault"
@@ -314,7 +314,7 @@ impl CamTransport {
         let Some(device) = found else {
             let path = format!("{DEV}/{}", self.node);
             tracing::warn!(
-                target: "freemkv::scsi",
+                target: "drive::scsi",
                 device = %path,
                 waited_ms = started.elapsed().as_millis() as u64,
                 "no device handle after a transport fault; the drive was not found again or could not be opened"
@@ -379,7 +379,7 @@ impl ScsiTransport for CamTransport {
             Ok(reply) => reply,
             Err(errno) => {
                 tracing::warn!(
-                    target: "freemkv::scsi",
+                    target: "drive::scsi",
                     phase = "ioctl_err",
                     opcode,
                     errno,
@@ -403,7 +403,7 @@ impl ScsiTransport for CamTransport {
                     self.prevent_held = false;
                 }
                 tracing::trace!(
-                    target: "freemkv::scsi",
+                    target: "drive::scsi",
                     phase = "ok",
                     opcode,
                     bytes,
@@ -421,7 +421,7 @@ impl ScsiTransport for CamTransport {
                 self.last_progress =
                     sense.and_then(|_| super::parse_sense_progress(&reply.sense, sense_len));
                 tracing::trace!(
-                    target: "freemkv::scsi",
+                    target: "drive::scsi",
                     phase = "scsi_err",
                     opcode,
                     status,
@@ -437,7 +437,7 @@ impl ScsiTransport for CamTransport {
             }
             Outcome::NotSent | Outcome::Failed => {
                 tracing::warn!(
-                    target: "freemkv::scsi",
+                    target: "drive::scsi",
                     phase = "transport_err",
                     opcode,
                     cam_status = reply.cam_status,
@@ -467,7 +467,7 @@ impl Drop for CamTransport {
         match run_bounded(DROP_UNLOCK_WAIT, move || unlock(&theirs), || {}) {
             Ok(true) => {}
             Ok(false) => {
-                tracing::warn!(target: "freemkv::scsi", phase = "drop_unlock", "the drive has not answered the tray unlock yet; the tray may stay locked");
+                tracing::warn!(target: "drive::scsi", phase = "drop_unlock", "the drive has not answered the tray unlock yet; the tray may stay locked");
             }
             // No thread was started, and closing the handle does not unlock the tray.
             Err(_) => unlock(&device),
@@ -478,7 +478,7 @@ impl Drop for CamTransport {
 // The tray unlock at teardown.
 fn unlock(device: &Device) {
     if let Err(e) = device.simple(&ALLOW_MEDIUM_REMOVAL, DROP_UNLOCK_TIMEOUT_MS) {
-        tracing::warn!(target: "freemkv::scsi", phase = "drop_unlock", error = %e, "the tray could not be unlocked; it may stay locked until the drive is power-cycled");
+        tracing::warn!(target: "drive::scsi", phase = "drop_unlock", error = %e, "the tray could not be unlocked; it may stay locked until the drive is power-cycled");
     }
 }
 

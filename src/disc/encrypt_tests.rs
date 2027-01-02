@@ -815,9 +815,7 @@ fn bus_route_none_when_nothing_did_work() {
 #[test]
 fn claimed_by_is_the_identity_fact_and_unlocked_by_the_runtime_one() {
     let mut drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
-    assert_eq!(drive.claimed_by(), None);
-    assert!(!drive.has_profile());
-    assert_eq!(drive.platform_name(), "Unknown");
+    assert_eq!(crate::claimed_by(&drive.drive_id), None);
     let catalog = freemkv_unlock::ld::profiles().expect("bundled catalog parses");
     let p = &catalog.mt1959_b[0].identity;
     let id = &mut drive.drive_id;
@@ -826,13 +824,10 @@ fn claimed_by_is_the_identity_fact_and_unlocked_by_the_runtime_one() {
     id.product_revision = p.product_revision.clone();
     id.vendor_specific = p.vendor_specific.clone();
     id.firmware_date = p.firmware_date.clone();
-    assert_eq!(drive.claimed_by(), Some("LD"));
-    assert!(drive.has_profile());
+    assert_eq!(crate::claimed_by(&drive.drive_id), Some("LD"));
     assert_eq!(drive.unlocked_by(), None, "claiming is not unlocking");
-    assert_eq!(drive.platform_name(), "LD");
     drive.set_unlocker_name_for_test("freemkv");
     assert_eq!(drive.unlocked_by(), Some("freemkv"));
-    assert_eq!(drive.platform_name(), "freemkv", "what ran wins");
 }
 
 /// AACS 1.0 (bus off): a failed handshake does not block keys, so it is not recorded;
@@ -880,7 +875,7 @@ impl crate::scsi::ScsiTransport for NullScsi {
         _dir: crate::scsi::DataDirection,
         _buf: &mut [u8],
         _timeout_ms: u32,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> ::drive::Result<crate::scsi::ScsiResult> {
         Ok(crate::scsi::ScsiResult {
             status: 0,
             sense: [0u8; 32],
@@ -1029,7 +1024,7 @@ impl crate::scsi::ScsiTransport for CountingTransport {
         _direction: crate::scsi::DataDirection,
         _data: &mut [u8],
         _timeout_ms: u32,
-    ) -> crate::Result<crate::scsi::ScsiResult> {
+    ) -> ::drive::Result<crate::scsi::ScsiResult> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(crate::scsi::ScsiResult {
             status: 2,
@@ -1504,10 +1499,10 @@ impl crate::scsi::ScsiTransport for RefusingDrive {
         _direction: crate::scsi::DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> crate::Result<crate::scsi::ScsiResult> {
+    ) -> ::drive::Result<crate::scsi::ScsiResult> {
         if cdb[0] == 0xA3 && cdb[10] & 0x3F == 0x01 {
             self.0.lock().unwrap().push(data[24..116].to_vec());
-            return Err(Error::ScsiError {
+            return Err(::drive::Error::ScsiError {
                 opcode: cdb[0],
                 status: 2,
                 sense: Some(crate::scsi::ScsiSense {

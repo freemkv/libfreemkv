@@ -394,6 +394,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "freemkv-drive"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "freemkv-aacs",
+ "libc",
+ "loom",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "freemkv-menus"
 version = "0.1.0"
 dependencies = [
@@ -569,13 +581,13 @@ dependencies = [
  "flate2",
  "freemkv-aacs",
  "freemkv-css",
+ "freemkv-drive",
  "freemkv-packetizer",
  "freemkv-titles",
  "freemkv-udf",
  "freemkv-unlock",
  "libc",
  "libfreemkv",
- "loom",
  "memchr",
  "mimalloc",
  "rustix",

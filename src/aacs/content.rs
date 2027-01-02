@@ -8,7 +8,7 @@ use ::aacs::content as ts;
 
 pub use ::aacs::content::{ALIGNED_UNIT_LEN, encrypt_unit, ts_sync_count};
 // Decrypting stays inside this crate: `keys::public_api_cannot_decrypt_aacs`.
-pub(crate) use ::aacs::content::{BusCipher, UnitCipher, ts_key_opens};
+pub(crate) use ::aacs::content::{UnitCipher, ts_key_opens};
 #[cfg(test)]
 pub(crate) use ::aacs::content::{cpi_cleared, encrypt_bus};
 

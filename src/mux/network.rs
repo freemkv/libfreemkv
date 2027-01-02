@@ -181,7 +181,7 @@ fn connect_first(addrs: &[SocketAddr], halt: Option<&Halt>) -> io::Result<TcpStr
     let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
     for a in addrs {
         if let Some(h) = halt {
-            h.check()?;
+            h.check().map_err(crate::Error::from)?;
         }
         match TcpStream::connect_timeout(a, CONNECT_TIMEOUT) {
             Ok(stream) => return Ok(stream),
@@ -197,7 +197,7 @@ fn stoppable<T: Send + 'static>(
     halt: &Halt,
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    halt.check()?;
+    halt.check().map_err(crate::Error::from)?;
     let worker = std::thread::Builder::new()
         .name("freemkv-connect".into())
         .spawn(work)?;

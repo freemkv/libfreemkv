@@ -4,8 +4,6 @@
 //! `FREEMKV_HARNESS_CASES` sets cases per generator per target (default 256).
 //! `FREEMKV_HARNESS_SEED` overrides the seed to reproduce a CI failure locally.
 
-#![cfg(test)]
-
 /// Marsaglia xorshift64. Not cryptographic and does not need to be: the job is
 /// a reproducible spread of bytes, and a named algorithm beats an ad-hoc LCG
 /// whose period nobody has checked.

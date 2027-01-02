@@ -9,7 +9,7 @@
 //!
 //! The protocol is platform-independent and tested with Loom's atomics:
 //! ```text
-//! RUSTFLAGS="--cfg loom" cargo test --lib --no-default-features --features scsi fd_handoff
+//! RUSTFLAGS="--cfg loom" cargo test -p freemkv-drive --lib fd_handoff
 //! ```
 //! Under `all(loom, test)`, callers must execute inside `loom::model`.
 

@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 use super::flush::{DurableTiming, FlushOps, FlushProgress, FlushTiming};
 use super::writeback::WritebackPipeline;
+use crate::error::Error;
 use crate::halt::Halt;
 use flusher::Flusher;
 
@@ -242,7 +243,7 @@ impl WritebackFile {
     fn before_write(&mut self) -> io::Result<()> {
         self.check_writeback()?;
         if self.flush.refuses_writes() {
-            return Err(crate::error::Error::SyncTimeout.into());
+            return Err(Error::SyncTimeout.into());
         }
         self.ensure_flusher();
         let abort = self.halt.as_ref().filter(|_| !self.flush.is_closing());
@@ -446,7 +447,7 @@ impl WritebackFile {
         self.flush_with(halt.as_ref())?;
         // With no flusher a Stop only ends the waits: the caller must not go on.
         match halt {
-            Some(h) => h.check().map_err(io::Error::from),
+            Some(h) => h.check().map_err(|e| Error::from(e).into()),
             None => Ok(()),
         }
     }

@@ -358,7 +358,7 @@ struct StopRead<R> {
 
 impl<R: io::Read> io::Read for StopRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.halt.check()?;
+        self.halt.check().map_err(crate::Error::from)?;
         self.inner.read(buf)
     }
 }

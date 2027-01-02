@@ -1,0 +1,40 @@
+[package]
+name = "freemkv-drive"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Talk to an optical drive: list, open, identify, read and eject, on Linux, macOS, Windows and FreeBSD"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "drive"
+
+[features]
+# `drive::test_util`, and settings of a `Drive` that only a test makes by hand. Never in a release.
+test-util = []
+# `Halt` can wait on the channels of this crate too, not only on those of `std`.
+crossbeam-channel = ["dep:crossbeam-channel"]
+
+[dependencies]
+aacs = { workspace = true }
+crossbeam-channel = { version = "0.5", optional = true }
+tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+aacs = { workspace = true, features = ["test-util"] }
+tempfile = "3"
+
+# Model checker for the memory orderings of `scsi::fd_handoff` and `halt`, which no ordinary test
+# can catch: they compile to the same instructions on x86_64. Only the `loom` job sets `cfg(loom)`:
+#
+#     RUSTFLAGS="--cfg loom" cargo test -p freemkv-drive --lib loom
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

@@ -9,9 +9,8 @@
 //! runs them as root, and there a drive that does not appear is a failure.
 #![cfg(target_os = "freebsd")]
 
-use libfreemkv::error::Error;
 use libfreemkv::scsi::{
-    self, DataDirection, DiscPresence, DriveInfo, SCSI_READ_10, SCSI_READ_TOC, ScsiTransport,
+    self, DataDirection, DiscPresence, DriveInfo, Error, SCSI_READ_10, SCSI_READ_TOC, ScsiTransport,
 };
 use libfreemkv::{Disc, Drive, Halt, ScanOptions};
 use std::os::unix::process::CommandExt;
@@ -129,11 +128,7 @@ fn open(path: &str) -> Transport {
 }
 
 // A command, past the reports of a reset or a new disc that come first.
-fn send(
-    scsi: &mut Transport,
-    cdb: &[u8],
-    buf: &mut [u8],
-) -> libfreemkv::error::Result<scsi::ScsiResult> {
+fn send(scsi: &mut Transport, cdb: &[u8], buf: &mut [u8]) -> scsi::Result<scsi::ScsiResult> {
     let direction = match buf.is_empty() {
         true => DataDirection::None,
         false => DataDirection::FromDevice,

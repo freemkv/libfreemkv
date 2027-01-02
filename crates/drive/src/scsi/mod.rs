@@ -6,17 +6,6 @@
 //!   - `windows.rs` — SPTI (SCSI Pass-Through Interface)
 //!   - `freebsd.rs` — CAM pass-through (libcam)
 
-#[cfg(all(
-    not(feature = "scsi"),
-    any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows",
-        target_os = "freebsd"
-    )
-))]
-compile_error!("libfreemkv needs its `scsi` feature on this platform");
-
 #[cfg(target_os = "freebsd")]
 mod freebsd;
 #[cfg(target_os = "linux")]
@@ -116,24 +105,18 @@ pub const SCSI_GET_PERFORMANCE: u8 = 0xAC;
 pub const SCSI_SEND_KEY: u8 = 0xA3;
 pub const SCSI_REPORT_KEY: u8 = 0xA4;
 pub const SCSI_READ_12: u8 = 0xA8;
-#[cfg(feature = "rip")]
 pub(crate) const SCSI_READ_16: u8 = 0x88;
-#[cfg(feature = "rip")]
 pub(crate) const SCSI_READ_CD: u8 = 0xBE;
-#[cfg(feature = "rip")]
 pub(crate) const SCSI_READ_CD_MSF: u8 = 0xB9;
 pub const SCSI_READ_DISC_STRUCTURE: u8 = 0xAD;
-#[cfg(any(feature = "rip", target_os = "macos"))]
-pub(crate) const SCSI_START_STOP_UNIT: u8 = 0x1B;
-pub(crate) const SCSI_PREVENT_ALLOW: u8 = 0x1E;
+pub const SCSI_START_STOP_UNIT: u8 = 0x1B;
+pub const SCSI_PREVENT_ALLOW: u8 = 0x1E;
 
 /// AACS key class for REPORT KEY / SEND KEY commands.
 pub const AACS_KEY_CLASS: u8 = 0x02;
 
 // Timeout for TEST UNIT READY: cheapest SCSI op, no data transfer, 5s is generous. Used by the
-// Linux, FreeBSD and Windows presence probes and by `Drive::wait_ready` on every platform; a macOS
-// build without `rip` has no user.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+// Linux, FreeBSD and Windows presence probes and by `Drive::wait_ready` on every platform.
 pub(crate) const TUR_TIMEOUT_MS: u32 = 5_000;
 
 // How many UNIT ATTENTIONs in a row are asked past: a drive can report a reset and a new disc
@@ -142,12 +125,10 @@ pub(crate) const MAX_ATTENTION_RETRIES: u32 = 4;
 
 // Timeout for content READ (READ_10/12) on the ripping fast path
 // (`freemkv_engine::recovery::copy`). 10s, calibrated on an LG BU40N + Initio 1618L bridge.
-#[cfg(feature = "rip")]
 pub(crate) const READ_TIMEOUT_MS: u32 = 10_000;
 
 // Timeout for content READ on the recovery path (`recovery::patch`'s targeted retries). Matches
 // sg_dd's 60s ceiling; failed reads usually return in 1-4s.
-#[cfg(feature = "rip")]
 pub(crate) const READ_RECOVERY_TIMEOUT_MS: u32 = 60_000;
 
 // ── SCSI status bytes (SPC-4 §4.5.5) ────────────────────────────────────────
@@ -311,6 +292,11 @@ impl ScsiSense {
         self.sense_key == SENSE_KEY_UNIT_ATTENTION
     }
 
+    /// `true` for UNIT ATTENTION with ASC 29h: the drive was reset or lost its power.
+    pub fn is_reset(&self) -> bool {
+        self.is_unit_attention() && self.asc == ASC_RESET_OCCURRED
+    }
+
     /// `true` if `sense_key == ILLEGAL REQUEST (5)` — typically a bug
     /// in the CDB we sent (LBA out of range, reserved bit, etc.). Don't
     /// retry.
@@ -401,22 +387,18 @@ const ASC_RESET_OCCURRED: u8 = 0x29;
 
 /// The report of a reset. From `execute` it is the drive's own; from `prepare` it is
 /// `came_back`'s.
-#[cfg(any(feature = "rip", test))]
 pub(crate) fn reports_reset(e: &Error) -> bool {
-    e.scsi_sense()
-        .is_some_and(|s| s.is_unit_attention() && s.asc == ASC_RESET_OCCURRED)
+    e.scsi_sense().is_some_and(ScsiSense::is_reset)
 }
 
 /// 06/29/01, POWER ON OCCURRED: the drive lost its power, and with it an unlock or a session.
 /// 29/00 and the others also follow a reset, which an unlock in drive RAM outlives.
-#[cfg(feature = "rip")]
 pub(crate) fn reports_power_on(e: &Error) -> bool {
     e.scsi_sense()
         .is_some_and(|s| s.is_unit_attention() && s.asc == ASC_RESET_OCCURRED && s.ascq == 0x01)
 }
 
 /// 06/28, NOT READY TO READY CHANGE, MEDIUM MAY HAVE CHANGED: the disc may be another one.
-#[cfg(feature = "rip")]
 pub(crate) fn reports_medium_change(e: &Error) -> bool {
     e.scsi_sense()
         .is_some_and(|s| s.is_unit_attention() && s.asc == ASC_MEDIUM_MAY_HAVE_CHANGED)
@@ -506,14 +488,6 @@ pub trait ScsiTransport: Send {
 /// Selects the right backend for the current platform.
 pub fn open(device: &Path) -> Result<Box<dyn ScsiTransport>> {
     open_with(device, &crate::halt::Halt::new())
-}
-
-// Held by a test that opens a real drive, so it cannot race the shim selftests.
-#[cfg(all(test, target_os = "macos", feature = "rip"))]
-pub(crate) fn shim_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    macos::SHIM_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
 }
 
 // `open` whose waits observe `halt`: the macOS shim's open waits are sliced and cancellable
@@ -710,7 +684,6 @@ pub(crate) fn gc_reply_len(buf: &[u8], transferred: usize) -> usize {
 /// The descriptor for `feature` in a GET CONFIGURATION (RT=10b) reply, feature
 /// header included, bounded by [`gc_reply_len`] and its Additional Length. `None`
 /// when the drive answered header-only (feature absent) or with another feature.
-#[cfg_attr(not(feature = "rip"), allow(dead_code))]
 pub(crate) fn gc_feature_descriptor(buf: &[u8], transferred: usize, feature: u16) -> Option<&[u8]> {
     let reply = &buf[..gc_reply_len(buf, transferred)];
     let desc = reply.get(8..)?;
@@ -808,7 +781,6 @@ pub fn build_read10_fua(lba: u32, count: u16) -> [u8; 10] {
 
 /// True if INQUIRY byte 0's peripheral device type (low 5 bits; the high 3
 /// are the qualifier) is 05h, an MMC optical drive (SPC-4 §6.4.2).
-#[cfg_attr(not(any(feature = "rip", target_os = "windows")), allow(dead_code))]
 pub(crate) fn is_optical_peripheral(inquiry: &[u8]) -> bool {
     const PERIPHERAL_TYPE_MASK: u8 = 0x1F;
     const PERIPHERAL_TYPE_OPTICAL: u8 = 0x05;

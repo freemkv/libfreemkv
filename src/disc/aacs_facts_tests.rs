@@ -1,5 +1,4 @@
 use super::*;
-use crate::Result;
 use crate::aacs::cci::CopyControl;
 use crate::disc::{AacsState, ContentFormat, DiscRegion};
 use crate::test_util::{BdFile, MemSource, aacs_state, encrypted_bd_image};
@@ -141,7 +140,7 @@ impl crate::scsi::ScsiTransport for ZeroDrive {
         _: crate::scsi::DataDirection,
         data: &mut [u8],
         _: u32,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> ::drive::Result<crate::scsi::ScsiResult> {
         self.0.lock().unwrap().push(cdb.to_vec());
         data.fill(0);
         Ok(crate::scsi::ScsiResult {

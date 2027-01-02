@@ -6,16 +6,17 @@
 use crate::disc::BusRoute;
 use ::aacs::login as aacs;
 use ::css::login as css;
+use ::drive::{Unlock, UnlockOutcome};
 use freemkv_unlock as fu;
 
 /// Sets up a drive: unlocks it where its firmware has to be, freemkv before LD, and removes the
 /// limit on its read speed. See [`Drive::init`](crate::Drive::init).
 pub fn init_drive(drive: &mut crate::Drive) -> crate::Result<()> {
-    drive.init()
+    Ok(drive.init(&mut run_features)?)
 }
 
 /// Map libfreemkv's drive identity to the unlock contract's `DriveId`.
-fn to_fu_drive_id(drive_id: &crate::identity::DriveId) -> fu::DriveId {
+fn to_fu_drive_id(drive_id: &crate::DriveId) -> fu::DriveId {
     fu::DriveId {
         vendor_id: drive_id.vendor_id.clone(),
         product_id: drive_id.product_id.clone(),
@@ -28,7 +29,7 @@ fn to_fu_drive_id(drive_id: &crate::identity::DriveId) -> fu::DriveId {
 /// Name of the first firmware unlocker, in dispatch order, that claims the drive with this
 /// identity ([`Drive::drive_id`](crate::Drive::drive_id)), or `None`. A pure lookup: no command
 /// is sent.
-pub fn claimed_by(drive_id: &crate::identity::DriveId) -> Option<&'static str> {
+pub fn claimed_by(drive_id: &crate::DriveId) -> Option<&'static str> {
     let id = to_fu_drive_id(drive_id);
     firmware_unlockers()
         .into_iter()
@@ -73,9 +74,9 @@ impl<'a> ScsiAdapter<'a> {
         timeout_ms: u32,
     ) -> Answer {
         let ctx = if self.critical > 0 {
-            crate::drive::CleanupCtx::Critical
+            ::drive::CleanupCtx::Critical
         } else {
-            crate::drive::CleanupCtx::Plain
+            ::drive::CleanupCtx::Plain
         };
         let r = self.drive.exec_cleanup(cdb, dir, data, timeout_ms, ctx);
         answer(cdb, r)
@@ -103,12 +104,13 @@ fn to_lib_dir(dir: fu::scsi::DataDirection) -> crate::scsi::DataDirection {
     }
 }
 
-// libfreemkv's result → an unlocker's. `Halted` is a refusal (0xFF). A fault the
+// The drive's result → an unlocker's. `Halted` is a refusal (0xFF). A fault the
 // unlocker will read as a dead bus is logged here, the only place its real cause is known.
-fn answer(cdb: &[u8], r: crate::error::Result<crate::scsi::ScsiResult>) -> Answer {
+fn answer(cdb: &[u8], r: ::drive::Result<crate::scsi::ScsiResult>) -> Answer {
+    use ::drive::Error;
     match r {
         Ok(r) => Ok(r),
-        Err(crate::error::Error::Halted) => Err(refused()),
+        Err(Error::Halted) => Err(refused()),
         // Transport Err covers both real faults and a normal CHECK CONDITION
         // status; preserve status+sense so AACS's wedge guard and diagnosis can
         // tell a cert rejection from a dead bus (sense_key@2, asc@12, ascq@13).
@@ -117,11 +119,11 @@ fn answer(cdb: &[u8], r: crate::error::Result<crate::scsi::ScsiResult>) -> Answe
             // any other variant is a non-SCSI transport/IO fault (dead bus, not a
             // drive rejection) — surface transport-failure status so unlock bails.
             let (status, sense) = match &e {
-                crate::error::Error::ScsiError { .. } | crate::error::Error::DiscRead { .. } => {
-                    crate::drive::extract_scsi_context(&e)
+                Error::ScsiError { .. } | Error::DiscRead { .. } => {
+                    ::drive::extract_scsi_context(&e)
                 }
                 // The system refused this one command; the drive and its bus are fine.
-                crate::error::Error::DevicePermission { .. } => {
+                Error::DevicePermission { .. } => {
                     tracing::warn!(
                         target: "freemkv::unlock",
                         opcode = cdb.first().copied().unwrap_or(0),
@@ -284,32 +286,38 @@ pub(crate) fn unlock_transport_error() -> crate::error::Error {
     crate::error::Error::transport(0)
 }
 
-// (matched_name, result): `Ok(Some)` = that unlocker unlocked; `Ok(None)` = nobody claimed the
-// drive; `Err(Transport)` = dead bus.
-type Dispatch = (
-    &'static str,
-    std::result::Result<Option<fu::Unlocked>, fu::UnlockError>,
-);
-
 /// Drive-prep: run the FIRMWARE unlockers (freemkv, including Pioneer runtime / LD) in order,
 /// stopping at the first that claims the drive. They key off the drive rather than the disc, so
 /// `kind` is `Unknown`. Each removes bus encryption at the drive and reads the OEM Volume
 /// ID best-effort.
-pub(crate) fn run_features(
-    drive: &mut crate::drive::Drive,
-    drive_id: &crate::identity::DriveId,
-) -> Dispatch {
-    let id = to_fu_drive_id(drive_id);
+pub(crate) fn run_features(drive: &mut crate::drive::Drive) -> Unlock {
+    let drive_id = drive.drive_id.clone();
+    let id = to_fu_drive_id(&drive_id);
     let ctx = fu::UnlockCtx::new(&id, fu::DiscKind::Unknown);
     let mut adapter = ScsiAdapter::new(drive);
     for u in &firmware_unlockers() {
-        match u.unlock(&mut adapter, &ctx) {
+        let outcome = match u.unlock(&mut adapter, &ctx) {
             Ok(None) => continue, // not this one's drive
-            Ok(Some(unlocked)) => return (u.name(), Ok(Some(unlocked))),
-            Err(e) => return (u.name(), Err(e)), // no further unlocker is tried
-        }
+            Ok(Some(unlocked)) => UnlockOutcome::Unlocked { vid: unlocked.vid },
+            Err(fu::UnlockError::Transport) => UnlockOutcome::NoAnswer,
+            Err(e) => UnlockOutcome::NotUnlocked {
+                claimed_by: claimed_by(&drive_id),
+                error: Some(Box::new(e)),
+            },
+        };
+        // No further unlocker is tried after one that failed.
+        return Unlock {
+            by: u.name(),
+            outcome,
+        };
     }
-    ("", Ok(None))
+    Unlock {
+        by: "",
+        outcome: UnlockOutcome::NotUnlocked {
+            claimed_by: claimed_by(&drive_id),
+            error: None,
+        },
+    }
 }
 
 /// The FIRMWARE/drive unlockers, in dispatch order. These key off the DRIVE and

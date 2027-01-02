@@ -22,6 +22,7 @@ exclude = ["fuzz"]
 [workspace.dependencies]
 aacs = { package = "freemkv-aacs", path = "crates/aacs" }
 css = { package = "freemkv-css", path = "crates/css" }
+drive = { package = "freemkv-drive", path = "crates/drive" }
 menus = { package = "freemkv-menus", path = "crates/menus" }
 packetizer = { package = "freemkv-packetizer", path = "crates/packetizer" }
 titles = { package = "freemkv-titles", path = "crates/titles" }
@@ -32,20 +33,15 @@ lto = "thin"
 codegen-units = 1
 
 # ── Feature layout ───────────────────────────────────────────────────────────
-# `scsi`  — the SCSI passthrough transport layer ONLY (`src/scsi/` + `error`):
-#           ScsiTransport/execute, ScsiResult/ScsiSense, DriveInfo,
-#           list_drives, drive_has_disc, CDB builders, the per-OS backends and
-#           the raw-`cc` macOS and FreeBSD shims (built by build.rs). Pulls only `tracing`
-#           (transport instrumentation) plus the always-on `libc` target dep —
+# `scsi`  — the crate `drive` ONLY, under this crate's paths (`scsi`, `halt`), and `error`:
 #           none of the ripping dependency tree.
-# `rip`   — the full ripping tree (drive lifecycle, disc/UDF/MPLS/CLPI parsing,
+# `rip`   — the full ripping tree (disc/UDF/MPLS/CLPI parsing,
 #           AACS/CSS decrypt, PES/mux pipeline, freemkv-unlock seam). All
 #           heavy deps (the crates beside this one, serde, flate2, crossbeam, memchr,
 #           sha2, base64, socket2, rustix, freemkv-unlock, serde_json) live here.
 # `default = ["rip", "scsi"]` preserves today's full build byte-for-byte;
 # consumers wanting transport only use `default-features = false, features =
 # ["scsi"]`. `rip` implies `scsi` because the ripping tree reads through it.
-# Without `scsi` the crate does not build on Linux, macOS, Windows or FreeBSD.
 [features]
 default = ["rip", "scsi"]
 scsi = ["dep:tracing"]
@@ -63,6 +59,7 @@ rip = [
     "dep:flate2",
     "dep:base64",
     "dep:crossbeam-channel",
+    "drive/crossbeam-channel",
     "dep:memchr",
     "dep:socket2",
     "dep:rustix",
@@ -70,7 +67,7 @@ rip = [
 # `test-util`: `libfreemkv::test_util` fixtures for consumers' tests (dev-dependency
 # only; never in a release build). Implies the rip tree the fixtures build on.
 # Mux sinks use a fixed application stamp so parity goldens survive version bumps.
-test-util = ["rip", "aacs/test-util", "css/test-util", "packetizer/test-util", "titles/test-util", "udf/test-util"]
+test-util = ["rip", "aacs/test-util", "css/test-util", "drive/test-util", "packetizer/test-util", "titles/test-util", "udf/test-util"]
 # `keyproof`: exposes `aacs::content::unit_key_opens` — a data-free check
 # (one bit, never plaintext) for an offline tool that checks candidate keys.
 # NOT in `default`, so the open public API still cannot decrypt AACS (KU §2.2;
@@ -84,6 +81,7 @@ bench-internals = ["rip"]
 [dependencies]
 aacs = { workspace = true, optional = true }
 css = { workspace = true, optional = true }
+drive = { workspace = true }
 packetizer = { workspace = true, optional = true }
 titles = { workspace = true, optional = true }
 udf = { workspace = true, optional = true }
@@ -104,8 +102,6 @@ socket2 = { version = "0.6", features = ["all"], optional = true }
 # Safe readiness poll (poll/WSAPoll) so a halt-aware `network://` receive never
 # arms SO_RCVTIMEO, which on Windows can drop data when it cancels a recv.
 rustix = { version = "1", default-features = false, features = ["std", "event"], optional = true }
-# Trace-level instrumentation for the read/transport path (SgIoTransport::execute
-# and friends). Part of the `scsi` feature — the transport layer traces here.
 # Debug/trace logging is the permitted string output. Consumers (autorip) wire a
 # tracing subscriber and pipe events into the JSONL debug log.
 tracing = { version = "0.1", optional = true }
@@ -135,27 +131,6 @@ libfreemkv = { path = ".", features = ["test-util", "bench-internals"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # The app's allocator, so that the benches measure what it does. Never a dependency of the library.
 mimalloc = "0.1"
-
-# Permutation model checker for the `scsi::fd_handoff` atomics — the fd
-# hand-off between a Linux recovery thread and `SgIoTransport::drop`. A normal
-# test cannot see a missing release edge there: the orderings compile to the
-# same instructions on x86_64, so the wrong ones pass every time. loom
-# enumerates the executions the C++20 model permits and reports the leaked
-# descriptor directly.
-#
-# Behind `cfg(loom)`, which nothing sets unless you ask for it, so this is out
-# of the graph for every ordinary build and for every CI job but the dedicated
-# `loom` one. Run it with:
-#
-#     RUSTFLAGS="--cfg loom" cargo test --lib --no-default-features \
-#         --features scsi fd_handoff
-#
-# `cargo test --lib` specifically: as a DEV-dependency loom is only in scope for
-# test targets, which is why `fd_handoff` gates its import on `all(loom, test)`
-# and falls back to std elsewhere. Without that, `--cfg loom` would break plain
-# `cargo build`/`clippy` with an unresolved-crate error.
-[target.'cfg(loom)'.dev-dependencies]
-loom = "0.7"
 
 [[bench]]
 name = "sgio_read"
@@ -200,9 +175,6 @@ harness = false
 [patch.crates-io]
 freemkv-unlock = { git = "https://github.com/freemkv/freemkv-unlock", tag = "v1.8.15" }
 
-[lints.rust]
-# `loom` is set by RUSTFLAGS for the model checker above, never by a feature.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [lints.clippy]
 uninlined_format_args = "allow"

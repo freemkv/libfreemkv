@@ -1,10 +1,12 @@
 #![doc = include_str!("../README.md")]
 
+pub mod bus_removal;
 pub mod cci;
 pub mod content;
 mod crypto;
 pub mod derive;
 pub mod hddvd;
+pub mod hex;
 pub mod inf;
 pub mod keydb;
 pub mod login;

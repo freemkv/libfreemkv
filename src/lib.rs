@@ -5,11 +5,11 @@
 //! # Quick Start
 //!
 //! ```no_run
-//! use libfreemkv::{Drive, Disc, ScanOptions, find_drive};
+//! use libfreemkv::{Disc, ScanOptions, find_drive, init_drive};
 //!
 //! let mut drive = find_drive().expect("no optical drive found");
 //! drive.wait_ready().unwrap();
-//! drive.init().unwrap();
+//! init_drive(&mut drive).unwrap();
 //! let disc = Disc::scan(&mut drive, &ScanOptions::default()).unwrap();
 //!
 //! for title in &disc.titles {
@@ -53,12 +53,9 @@ pub(crate) const MUX_APP: &str = concat!("freemkv ", env!("FREEMKV_VERSION"), en
 // Transport-only surface (`--features scsi`, `default-features = false`): `error`
 // = SCSI error variants, `scsi` = passthrough. Rip tree (heavy deps) gated below.
 pub mod error;
-#[cfg(feature = "rip")]
 mod error_from;
-// `halt` is std-only; ungated so the `loom` job (`--features scsi`) can model it.
-pub mod halt;
-pub mod scsi;
 pub mod spec;
+pub use ::drive::{halt, scsi};
 
 // ─── Ripping tree (feature = "rip") ─────────────────────────────────────────
 // Drive lifecycle, disc/UDF/MPLS/CLPI parsing, AACS/CSS decrypt, PES/mux and the
@@ -87,10 +84,6 @@ pub mod drive;
 pub mod event;
 #[cfg(all(test, feature = "rip"))]
 mod harness;
-#[cfg(feature = "rip")]
-pub mod hex;
-#[cfg(feature = "rip")]
-pub(crate) mod identity;
 #[cfg(feature = "rip")]
 pub mod io;
 #[cfg(feature = "rip")]
@@ -123,6 +116,8 @@ pub(crate) mod unlock_bridge;
 pub mod whole_disc;
 
 #[cfg(feature = "rip")]
+pub use ::aacs::hex;
+#[cfg(feature = "rip")]
 pub(crate) use titles::clpi;
 #[cfg(all(test, feature = "rip"))]
 pub(crate) use titles::ifo;
@@ -130,7 +125,7 @@ pub(crate) use titles::ifo;
 pub use titles::labels;
 
 // ─── Drive lifecycle ────────────────────────────────────────────────────────
-// `Drive::open(path)` → `wait_ready()` → `init()` → `Disc::scan()`. `Drive` owns
+// `Drive::open(path)` → `wait_ready()` → `init_drive()` → `Disc::scan()`. `Drive` owns
 // the SCSI session.
 #[cfg(feature = "rip")]
 pub use drive::{Drive, DriveStatus, extract_scsi_context, find_drive};
@@ -175,11 +170,11 @@ pub use io::WritebackFile;
 
 // ─── Run context: halt, events, loss counters (pipeline design §2.5) ────────
 #[cfg(feature = "rip")]
+pub use ::drive::DriveId;
+#[cfg(feature = "rip")]
 pub use ctx::{Ctx, Diag, LossReport, Stats};
 #[cfg(feature = "rip")]
 pub use event::{BatchSizeReason, Event, Events, NoEvents};
-#[cfg(feature = "rip")]
-pub use identity::DriveId;
 
 // ─── Disc structure ─────────────────────────────────────────────────────────
 // `Disc::scan()` fully populates `Disc`; `Disc::identify()` is a UDF-only fast path
