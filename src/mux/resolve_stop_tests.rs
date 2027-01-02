@@ -25,8 +25,8 @@ where
     }
     image_input_scanned(reader, disc, opts, ctx)
 }
-use crate::pes::PesSource as _;
 use crate::sector::SectorSource;
+use packetizer::FrameSource as _;
 use std::sync::mpsc;
 use std::time::Duration;
 

@@ -13,7 +13,7 @@ const I: u8 = 0xC0;
 const P: u8 = 0x00;
 const B: u8 = 0x80;
 
-fn frame(track: usize, pts: i64, data: Vec<u8>) -> PesFrame {
+fn frame(track: usize, pts: i64, data: Vec<u8>) -> Frame {
     pes_frame(track, pts, false, data)
 }
 

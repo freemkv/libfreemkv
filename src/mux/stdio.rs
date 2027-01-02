@@ -124,7 +124,7 @@ pub struct StdioStream {
     header_read: bool,
     /// Write side: per-track decoder timing, sent in the header. Read side: the
     /// header's timing.
-    timings: Vec<crate::pes::TrackTiming>,
+    timings: Vec<packetizer::TrackTiming>,
     /// Frames carry the DiscardPadding extension (FMKV header v2).
     padded: bool,
     /// The write side's output was ended, complete or cut short.
@@ -246,11 +246,11 @@ impl StdioStream {
     }
 }
 
-impl crate::pes::PesSource for StdioStream {
-    fn read(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+impl packetizer::FrameSource for StdioStream {
+    fn read(&mut self) -> io::Result<Option<packetizer::Frame>> {
         self.ensure_header_read()?;
         let frame = match &mut self.reader {
-            Some(r) => crate::pes::PesFrame::deserialize_ext(r, self.padded),
+            Some(r) => crate::pes::deserialize_ext(r, self.padded),
             None => Err(crate::error::Error::StreamWriteOnly.into()),
         };
         frame.map_err(|e| self.halted_or(e))
@@ -261,7 +261,7 @@ impl crate::pes::PesSource for StdioStream {
     }
 
     // Read side: the header's timing, available once the first read parsed it.
-    fn track_timing(&self, track: usize) -> crate::pes::TrackTiming {
+    fn track_timing(&self, track: usize) -> packetizer::TrackTiming {
         self.timings.get(track).copied().unwrap_or_default()
     }
 
@@ -280,14 +280,14 @@ impl crate::pes::PesSource for StdioStream {
     }
 }
 
-impl crate::pes::PesSink for StdioStream {
-    fn write(&mut self, frame: &crate::pes::PesFrame) -> io::Result<()> {
+impl packetizer::FrameSink for StdioStream {
+    fn write(&mut self, frame: &packetizer::Frame) -> io::Result<()> {
         if self.writer.is_none() {
             return Err(crate::error::Error::StreamReadOnly.into());
         }
         self.ensure_header_written()?;
         match &mut self.writer {
-            Some(w) => frame.serialize_ext(w, self.padded),
+            Some(w) => crate::pes::serialize_ext(frame, w, self.padded),
             None => Err(crate::error::Error::StreamReadOnly.into()),
         }
     }
@@ -321,7 +321,7 @@ impl crate::pes::PesSink for StdioStream {
     fn set_track_timing(
         &mut self,
         track: usize,
-        timing: crate::pes::TrackTiming,
+        timing: packetizer::TrackTiming,
     ) -> io::Result<()> {
         if self.writer.is_none() {
             return Err(crate::error::Error::StreamReadOnly.into());
@@ -338,7 +338,7 @@ impl crate::pes::PesSink for StdioStream {
 impl Drop for StdioStream {
     fn drop(&mut self) {
         if self.header_written {
-            let _ = crate::pes::PesSink::finish_incomplete(self);
+            let _ = packetizer::FrameSink::finish_incomplete(self);
         }
     }
 }

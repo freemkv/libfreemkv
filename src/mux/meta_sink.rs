@@ -8,7 +8,7 @@
 
 use crate::disc::{Chapter, ContentFormat, DiscTitle, TitleProfile};
 use crate::mux::pes_output::TextFile;
-use crate::pes::{PesFrame, PesSink};
+use packetizer::{Frame, FrameSink};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -25,7 +25,7 @@ pub(super) fn vtt_time(secs: f64) -> String {
 fn vtt_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     // A chapter name is disc text: other controls are written escaped.
-    for ch in super::demux_sink::escape_controls(s, &['\r', '\n', '\t']).chars() {
+    for ch in titles::text::escape_controls(s, &['\r', '\n', '\t']).chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -111,8 +111,8 @@ impl MetaSink {
     }
 }
 
-impl PesSink for MetaSink {
-    fn write(&mut self, _frame: &PesFrame) -> io::Result<()> {
+impl FrameSink for MetaSink {
+    fn write(&mut self, _frame: &Frame) -> io::Result<()> {
         Ok(()) // whole file written at create()
     }
 

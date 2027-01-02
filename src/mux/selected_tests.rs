@@ -3,10 +3,10 @@ use crate::disc::{Codec, Stream};
 use crate::mux::select::{PidFilter, StreamSelection};
 use crate::test_util::parts::{audio_stream, pes_frame};
 
-struct Frames(DiscTitle, std::collections::VecDeque<PesFrame>);
+struct Frames(DiscTitle, std::collections::VecDeque<Frame>);
 
-impl PesSource for Frames {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl FrameSource for Frames {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Ok(self.1.pop_front())
     }
     fn info(&self) -> &DiscTitle {
@@ -21,7 +21,7 @@ fn audio(pid: u16) -> Stream {
     Stream::Audio(audio_stream(pid, Codec::Ac3))
 }
 
-fn frame(track: usize) -> PesFrame {
+fn frame(track: usize) -> Frame {
     pes_frame(track, 0, true, vec![track as u8])
 }
 
@@ -45,8 +45,8 @@ fn a_container_keeps_the_selected_tracks_renumbered() {
 
 struct Rich(Frames);
 
-impl PesSource for Rich {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl FrameSource for Rich {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         self.0.read()
     }
     fn info(&self) -> &DiscTitle {

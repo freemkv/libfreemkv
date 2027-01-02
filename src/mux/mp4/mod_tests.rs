@@ -134,7 +134,7 @@ fn no_video_track_is_an_error() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
 
-fn frame(track: usize, pts_ns: i64, key: bool, data: Vec<u8>) -> PesFrame {
+fn frame(track: usize, pts_ns: i64, key: bool, data: Vec<u8>) -> Frame {
     pes_frame(track, pts_ns, key, data)
 }
 
@@ -576,7 +576,7 @@ fn colr_transfer_is_bt470bg_for_a_pal_dvd_not_bt601() {
 #[test]
 fn colr_agrees_with_the_shared_cicp_resolver_for_every_color_space() {
     // One resolver, every sink: the `colr` box must carry exactly what
-    // `mkv::cicp_for_video` returns for the same stream, so an mp4:// rip and
+    // `cicp_for_video` returns for the same stream, so an mp4:// rip and
     // an mkv:// rip of one title can never describe different colour.
     for cs in [
         ColorSpace::Bt709,
@@ -594,7 +594,7 @@ fn colr_agrees_with_the_shared_cicp_resolver_for_every_color_space() {
             let mut v = video_stream();
             v.color_space = cs;
             v.hdr = hdr;
-            let (m, t, p, r) = crate::mux::mkv::cicp_for_video(&v);
+            let (m, t, p, r) = titles::cicp::cicp_for_video(&v);
             assert_eq!(
                 colr_of(&v).expect("colr written"),
                 (p as u16, t as u16, m as u16, r == 2),
@@ -1405,7 +1405,7 @@ fn muxed_geometry(
 }
 
 fn avcc_of(width_mbs: u32, height_map_units: u32) -> Vec<u8> {
-    use crate::mux::decode_ts::test_es::{H264Sps, avcc};
+    use packetizer::decode_ts::test_es::{H264Sps, avcc};
     let sps = H264Sps {
         width_mbs,
         height_map_units,
@@ -1579,7 +1579,7 @@ fn a_seam_plan_that_drops_most_of_the_mux_fails() {
 
 #[test]
 fn a_moov_larger_than_the_hole_goes_to_the_end() {
-    use crate::pes::PesSource as _;
+    use packetizer::FrameSource as _;
     let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     s.reserve = 16; // the `free` header on disk keeps its size
@@ -1723,7 +1723,7 @@ fn a_damaged_picture_time_inside_the_clip_marks_takes_its_free_slot() {
             n == 0,
             nal(8, 0xAB),
         );
-        f.source = Some(crate::pes::SourcePos::at_byte(byte as u64));
+        f.source = Some(packetizer::SourcePos::at_byte(byte as u64));
         s.write(&f).unwrap();
     }
     s.finish().unwrap();
@@ -1742,7 +1742,7 @@ fn audio_with_one_bad_time(start_ns: i64, bad_ns: i64) -> Mp4Sink<std::io::Curso
     }];
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     let mut key = frame(0, 100_000_000_000, true, nal(8, 0xAB));
-    key.source = Some(crate::pes::SourcePos::at_byte(0));
+    key.source = Some(packetizer::SourcePos::at_byte(0));
     s.write(&key).unwrap();
     for n in 0..400u32 {
         let pts = if n == 300 {
@@ -1751,7 +1751,7 @@ fn audio_with_one_bad_time(start_ns: i64, bad_ns: i64) -> Mp4Sink<std::io::Curso
             start_ns + i64::from(n) * 32_000_000
         };
         let mut f = frame(1, pts, true, ac3_frame());
-        f.source = Some(crate::pes::SourcePos::at_byte(u64::from(n) + 1));
+        f.source = Some(packetizer::SourcePos::at_byte(u64::from(n) + 1));
         s.write(&f).unwrap();
     }
     s
@@ -1920,7 +1920,7 @@ fn square_1088_lines_are_kept_by_every_writer() {
         v.codec = Codec::H264;
         v.resolution = Resolution::R1080p;
         v.display_aspect = Some(aspect);
-        crate::mux::decode_ts::settled_picture(&v, &avcc_of(120, 68))
+        packetizer::picture::settled_picture(&v, &avcc_of(120, 68))
     };
     assert_eq!(settled((30, 17)), Some(((1920, 1088), (30, 17))));
     assert_eq!(settled((16, 9)), Some(((1920, 1080), (16, 9))));
@@ -1952,14 +1952,14 @@ fn video_ahead_of_the_first_keyframe_is_said() {
 fn stored_video(frames: Vec<(i64, bool, Vec<u8>)>) -> (Vec<u32>, u64) {
     let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
-    let flush = crate::io::FlushProgress::default();
-    s.set_flush(flush.clone());
+    let lost = packetizer::LostUnits::default();
+    s.set_lost(lost.clone());
     for (ms, key, data) in frames {
         s.write(&frame(0, ms * 1_000_000, key, data)).unwrap();
     }
     s.finish().unwrap();
     let sizes = s.tracks[0].samples.iter().map(|x| x.size).collect();
-    (sizes, flush.lost())
+    (sizes, lost.get())
 }
 
 #[test]

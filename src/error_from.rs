@@ -58,6 +58,27 @@ impl From<::css::Error> for Error {
     }
 }
 
+impl From<packetizer::Error> for Error {
+    fn from(e: packetizer::Error) -> Self {
+        use packetizer::Error as P;
+        match e {
+            P::Closed => Error::StreamClosed,
+            P::NothingWritten => Error::SinkWroteNothing,
+            P::MostDropped { dropped, written } => Error::SeamPlanDroppedMost { dropped, written },
+            // `packetizer::Error` can grow.
+            _ => Error::IoError { source: e.into() },
+        }
+    }
+}
+
+/// The error of an output that could not be finished, with one of `packetizer` in it as ours.
+pub(crate) fn of_output(e: std::io::Error) -> std::io::Error {
+    match e.downcast::<packetizer::Error>() {
+        Ok(e) => Error::from(e).into(),
+        Err(e) => e,
+    }
+}
+
 /// The error of a failed read of an image file or folder, which has one of `udf` in it.
 pub(crate) fn of_image(e: std::io::Error) -> Error {
     match e.downcast::<udf::Error>() {

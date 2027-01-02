@@ -46,7 +46,7 @@ fn src(medium: Medium, path: &str, title: usize) -> SourceInfo {
     }
 }
 
-use crate::mux::codec::coding::Mpeg2Coding;
+use packetizer::codec::coding::Mpeg2Coding;
 
 /// An interlaced (tff) MPEG-2 frame picture of the given coding type.
 fn mpeg2_pic(ct: CodingType) -> PictureInfo {
@@ -274,7 +274,7 @@ fn header_audio_only_title_is_neutral_not_panic() {
 // A 1440x1080 stream in the 1080 bucket states its own size and the 16:9 shape.
 #[test]
 fn the_header_states_the_coded_size() {
-    use crate::mux::decode_ts::test_es::{H264Sps, avcc};
+    use packetizer::decode_ts::test_es::{H264Sps, avcc};
     let mut t = video_title(
         Codec::H264,
         Resolution::R1080p,
@@ -287,7 +287,7 @@ fn the_header_states_the_coded_size() {
         ..Default::default()
     };
     let cp = avcc(&sps.nal());
-    let (w, h) = crate::mux::picture::coded_picture_size(Codec::H264, &cp).expect("SPS size");
+    let (w, h) = packetizer::picture::coded_picture_size(Codec::H264, &cp).expect("SPS size");
     assert_eq!(w, 1440);
     t.codec_privates = vec![Some(cp)];
     let header = MapHeader::from_title(&t, SourceInfo::default());

@@ -173,7 +173,7 @@ fn ac3_frame(track: u8, n: u32) -> Vec<u8> {
             .wrapping_add(track * 61)
             | 1;
     }
-    let c = crate::mux::codec::crc::crc16_ansi(&f[2..254]);
+    let c = packetizer::codec::crc::crc16_ansi(&f[2..254]);
     f[254..].copy_from_slice(&c.to_be_bytes());
     f
 }

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use super::bounded::{BoundedError, bounded_syscall_stall};
 use crate::error::Error;
 use crate::halt::{Halt, Liveness, StallTimer};
+use packetizer::LostUnits;
 
 /// T12's window on a network folder, which can hang for good: this long with no flush
 /// progress is `SyncTimeout` (E9056).
@@ -38,7 +39,7 @@ pub struct FlushProgress {
     durable: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     // Damaged units the output left out.
-    lost: Arc<AtomicU64>,
+    lost: LostUnits,
     closing: Arc<AtomicBool>,
     // A wait on this output's storage was given up: closing any of its files may hang.
     gave_up: Arc<AtomicBool>,
@@ -92,13 +93,13 @@ impl FlushProgress {
         self.total.load(Ordering::Relaxed)
     }
 
-    // `n` damaged units were left out of the output.
-    pub(crate) fn add_lost(&self, n: u64) {
-        self.lost.fetch_add(n, Ordering::Relaxed);
+    // The count of damaged units, for the writer of the output.
+    pub(crate) fn lost_units(&self) -> &LostUnits {
+        &self.lost
     }
 
     pub(crate) fn lost(&self) -> u64 {
-        self.lost.load(Ordering::Relaxed)
+        self.lost.get()
     }
 
     // `n` more bytes are durable: one unit of progress.

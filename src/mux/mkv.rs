@@ -11,13 +11,12 @@ mod fixups;
 mod state;
 mod track;
 
-use super::decode_ts::DtsDeriver;
 use super::ebml;
+use packetizer::decode_ts::DtsDeriver;
 // Clip-boundary timeline-continuity corrector — shared verbatim with the
 // `demux://` sink.
-use super::timeline::TimelineContinuity;
+use packetizer::timeline::TimelineContinuity;
 // Named here so the `super::` paths in the child modules resolve.
-use super::{codec, fit, mp4, timeline};
 use crate::disc::{Chapter, Codec};
 // Production code reaches resolutions only through `VideoStream::resolution`;
 // the fixtures below name the variants directly.
@@ -33,13 +32,7 @@ use block::{
 };
 use block::{BlockRef, ForwardJump, HeldBlock, NS_PER_SEC, VFW_DTS_BIAS_90K};
 #[cfg(test)]
-use color::{
-    CICP_MATRIX_BT709, CICP_MATRIX_BT2020NC, CICP_MATRIX_UNSPECIFIED, CICP_PRIMARIES_BT709,
-    CICP_PRIMARIES_BT2020, CICP_PRIMARIES_UNSPECIFIED, CICP_TRANSFER_BT709,
-    CICP_TRANSFER_BT2020_10, CICP_TRANSFER_HLG, CICP_TRANSFER_PQ, CICP_TRANSFER_UNSPECIFIED,
-    COLOUR_RANGE_LIMITED, dolby_vision_config,
-};
-pub(crate) use color::{cicp_for_color_space, cicp_for_video};
+use color::dolby_vision_config;
 use color::{mvc_codec_private, mvc_decoder_config_record, write_hdr10};
 use fixups::{
     ChannelFixup, ChannelSource, ChannelTally, FlagInterlacedFixup, FrameRateFixup, PgsForcedFixup,
@@ -47,7 +40,7 @@ use fixups::{
 };
 use state::{CuePoint, TrackMap};
 pub use track::MkvTrack;
-pub(crate) use track::{fit_refusal, is_mappable, language_or_und};
+pub(crate) use track::{fit_refusal, is_mappable};
 
 /// BlockAddIDType "dvcC" — the DOVIDecoderConfigurationRecord fourcc, big-endian
 /// ASCII 'd''v''c''C'. Matroska BlockAdditionMapping/BlockAddIDType for a Dolby
@@ -125,7 +118,7 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Cross-clip timeline-continuity corrector (clip-boundary PTS rebasing).
     continuity: TimelineContinuity,
     /// The run's counters, told what damaged timestamps cost at finish.
-    flush: Option<crate::io::FlushProgress>,
+    lost: Option<packetizer::LostUnits>,
     cues: Vec<CuePoint>,
     /// Cues were dropped to bound memory; said once.
     cues_thinned: bool,
@@ -205,7 +198,7 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// track). At `finish()` the reserved byte is promoted to 1 for such tracks —
     /// so forced subs are flagged even on discs without vendor label metadata.
     /// A vendor forced flag is cleared only under the cross-track guard in
-    /// `finish()` (see `super::codec::pgs::demotable`).
+    /// `finish()` (see `packetizer::codec::pgs::demotable`).
     pgs_forced_fixups: TrackMap<PgsForcedFixup>,
     /// Deferred `FlagInterlaced` correction. A video track's scan type is written
     /// up-front from the FIRST coded picture, but MPEG-2 `progressive_frame` is a
@@ -228,10 +221,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Per MPEG-2 video track: the DefaultDuration measured from the kept frames.
     frame_rate_fixups: TrackMap<FrameRateFixup>,
     /// Per track: the DTS deriver of a `V_MS/VFW/FOURCC` video track (VC-1), else `None`.
-    /// A VfW-compatibility track stores decode-order timestamps, the AVI convention:
-    /// FFmpeg (`matroskadec` `ms_compat`, `matroskaenc` `write_dts`), VLC (`b_dts_only`),
-    /// GStreamer and mkvmerge (`m_use_dts` for VC-1) all write and read DTS there. A PTS
-    /// in display order reads back as a DTS going backwards at every B-picture.
+    /// A VfW-compatibility track stores decode-order timestamps, the AVI convention: muxers
+    /// write and players read DTS there. A PTS in display order reads back as a DTS going
+    /// backwards at every B-picture.
     vfw_dts: Vec<Option<DtsDeriver>>,
     /// Kept frames of every track, in arrival order, held while a VfW deriver's
     /// start-up window waits for the unit that resolves it.
@@ -293,7 +285,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     pub(crate) fn new_with_timing(
         writer: W,
         tracks: &[MkvTrack],
-        timings: &[crate::pes::TrackTiming],
+        timings: &[packetizer::TrackTiming],
         title: Option<&str>,
         duration_secs: f64,
         chapters: &[Chapter],
@@ -308,7 +300,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     fn new_with_app(
         mut writer: W,
         tracks: &[MkvTrack],
-        timings: &[crate::pes::TrackTiming],
+        timings: &[packetizer::TrackTiming],
         title: Option<&str>,
         duration_secs: f64,
         chapters: &[Chapter],
@@ -454,7 +446,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     PgsForcedFixup {
                         value_offset,
                         initial_forced: track.is_forced,
-                        tracker: super::codec::pgs::ForcedTracker::new(),
+                        tracker: packetizer::codec::pgs::ForcedTracker::new(),
                     },
                 );
             } else if track.is_forced {
@@ -751,7 +743,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 .position(|t| t.track_type == ebml::TRACK_TYPE_VIDEO),
             track_has_mvc_mapping,
             continuity: TimelineContinuity::new(),
-            flush: None,
+            lost: None,
             cues: Vec::new(),
             cues_thinned: false,
             frame_count: 0,
@@ -869,8 +861,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.continuity = TimelineContinuity::with_clips(clips);
     }
 
-    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
-        self.flush = Some(flush);
+    pub(crate) fn set_lost(&mut self, lost: packetizer::LostUnits) {
+        self.lost = Some(lost);
     }
 
     /// Write a single frame. `duration_ns = Some` emits a `BlockGroup` with
@@ -913,9 +905,9 @@ impl<W: Write + Seek> MkvMuxer<W> {
         duration_ns: Option<u64>,
         block_additional: Option<&[u8]>,
         src_byte: Option<u64>,
-        scan: Option<super::codec::FieldOrder>,
+        scan: Option<packetizer::codec::FieldOrder>,
     ) -> io::Result<()> {
-        use super::codec::{FieldOrder, PictureInfo, coding::CodingType, coding::Mpeg2Coding};
+        use packetizer::codec::{FieldOrder, PictureInfo, coding::CodingType, coding::Mpeg2Coding};
         // A P frame picture carrying `scan`.
         let coding = scan.map(|o| {
             PictureInfo::mpeg2(
@@ -958,7 +950,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         duration_ns: Option<u64>,
         block_additional: Option<&[u8]>,
         src_byte: Option<u64>,
-        coding: Option<super::codec::PictureInfo>,
+        coding: Option<packetizer::codec::PictureInfo>,
         discard_padding_ns: i64,
     ) -> io::Result<()> {
         // This picture's measured scan type, tallied for the FlagInterlaced majority.
@@ -1001,7 +993,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             track_idx,
             is_video,
             src_byte,
-            is_video.then_some(super::timeline::SeamPic { keyframe, coding }),
+            is_video.then_some(packetizer::timeline::SeamPic { keyframe, coding }),
         ) else {
             return Ok(());
         };
@@ -1024,7 +1016,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         if let Some(scan) = scan
             && let Some(fixup) = self.flag_interlaced_fixups.get_mut(&track_idx)
         {
-            use super::codec::FieldOrder;
+            use packetizer::codec::FieldOrder;
             match scan {
                 FieldOrder::Progressive => fixup.progressive_pics += 1,
                 FieldOrder::Tff => {
@@ -1055,7 +1047,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         // A VfW-compatibility track is stamped with DTS: its deriver takes every kept
         // frame in decode order, on the continuous timeline (so a clip join is one clock).
         if let Some(d) = self.vfw_dts.get_mut(track_idx).and_then(Option::as_mut) {
-            let ticks = |ns| super::codec::ns_to_ticks(ns) + VFW_DTS_BIAS_90K;
+            let ticks = |ns| packetizer::codec::ns_to_ticks(ns) + VFW_DTS_BIAS_90K;
             let jumps = self.jumps.get_mut(track_idx);
             let jumped = jumps.and_then(|(pts, _)| pts.push(pts_ns, NS_PER_SEC));
             if let Some(limit) = damaged.or(jumped) {

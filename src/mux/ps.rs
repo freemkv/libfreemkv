@@ -12,9 +12,9 @@ pub(crate) use titles::dvd_streams::{
     dvd_audio_pid, dvd_mpeg_audio_extension_pid, dvd_mpeg_audio_pid, dvd_subtitle_pid,
 };
 
-use super::codec::startcode::find_start_code;
 use crate::bytes::{be16_at, be32_at};
 use memchr::memmem::Finder;
+use packetizer::codec::startcode::find_start_code;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
@@ -61,7 +61,7 @@ pub struct PsPacket {
     /// Source position of this PES's start code, stamped at the demux seam
     /// from the producer's known stream offset. `None` when the demuxer was fed
     /// without a base offset.
-    pub source: Option<crate::pes::SourcePos>,
+    pub source: Option<packetizer::SourcePos>,
 }
 
 /// Canonical DVD video PID. DVD-Video carries a single MPEG-2 video elementary stream; both
@@ -417,76 +417,6 @@ pub(crate) fn warn_undeclared_extensions(packets: &[u64; 8]) {
     }
 }
 
-/// The DVD MPEG-2 multichannel extension tracks of a title that a sink cannot store. IFO
-/// coding mode 3 only declares them; the loss is reported (warned once, then listed by
-/// `undelivered_streams`) only for a track whose `0xD0|n` packets actually arrived.
-#[derive(Debug, Default)]
-pub(crate) struct UnstoredExtensions {
-    /// (`title.streams` index, PID, frames seen).
-    tracks: Vec<(usize, u16, bool)>,
-    container: &'static str,
-}
-
-impl UnstoredExtensions {
-    /// Every extension track of `title`, for a sink writing `container`.
-    pub(crate) fn new(title: &crate::disc::DiscTitle, container: &'static str) -> Self {
-        let tracks = (title.streams.iter().enumerate())
-            .filter_map(|(i, s)| match s {
-                crate::disc::Stream::Audio(a) if a.is_mp2_extension() => Some((i, a.pid, false)),
-                _ => None,
-            })
-            .collect();
-        Self { tracks, container }
-    }
-
-    /// Whether `track` is an extension track (never written).
-    pub(crate) fn contains(&self, track: usize) -> bool {
-        self.tracks.iter().any(|&(i, _, _)| i == track)
-    }
-
-    /// Whether the title has no extension track at all.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.tracks.is_empty()
-    }
-
-    /// Notes a frame for `track`; `true` when it is an extension track the sink must drop.
-    /// The first frame of each one warns.
-    pub(crate) fn drop_frame(&mut self, track: usize) -> bool {
-        let Some(t) = self.tracks.iter_mut().find(|t| t.0 == track) else {
-            return false;
-        };
-        if !t.2 {
-            t.2 = true;
-            tracing::warn!(
-                target: "mux",
-                track,
-                "MPEG-2 multichannel extension {:#04x} has no {} mapping; left out (the stereo \
-                 base is kept; an ISO copy keeps the surround)",
-                t.1,
-                self.container,
-            );
-        }
-        true
-    }
-
-    /// Add extension track `track` (PID `pid`) as one this sink does not write.
-    pub(crate) fn add(&mut self, track: usize, pid: u16) {
-        if !self.contains(track) {
-            self.tracks.push((track, pid, false));
-        }
-    }
-
-    /// Keep only the extension tracks `unstored` says this sink does not write.
-    pub(crate) fn retain(&mut self, unstored: impl Fn(usize) -> bool) {
-        self.tracks.retain(|t| unstored(t.0));
-    }
-
-    /// Extension tracks whose packets arrived and were left out.
-    pub(crate) fn seen(&self) -> Vec<usize> {
-        (self.tracks.iter()).filter(|t| t.2).map(|t| t.0).collect()
-    }
-}
-
 /// Canonical PID for an HD-DVD extended-stream-id (`0xFD`) stream, keyed by its
 /// `stream_id_extension`: `0xFD00 | ext`. Disjoint from the DVD video (`0xE0`) and
 /// `private_stream_1` (`0xBD00..`) PID spaces, so several elementary streams
@@ -544,7 +474,7 @@ impl PsPacket {
 pub struct PsDemuxer {
     buffer: Vec<u8>,
     /// Absolute source byte offset of `buffer[0]` — the running base that turns
-    /// an in-buffer unit position into a [`crate::pes::SourcePos`]. Advanced as
+    /// an in-buffer unit position into a [`packetizer::SourcePos`]. Advanced as
     /// the buffer drains. `has_base` gates stamping so non-provenance callers
     /// stay byte-identical.
     buffer_base: u64,
@@ -614,7 +544,7 @@ impl PsDemuxer {
 
     /// Like [`feed`](Self::feed) but records the absolute source byte offset of
     /// `data[0]`, so every PES this call completes is stamped with a
-    /// [`crate::pes::SourcePos`]. The provenance-stamping entry point; the
+    /// [`packetizer::SourcePos`]. The provenance-stamping entry point; the
     /// highway calls this with each batch's known source offset.
     pub fn feed_at(&mut self, base_offset: u64, data: &[u8]) -> Vec<PsPacket> {
         if !self.has_base {
@@ -835,7 +765,7 @@ impl PsDemuxer {
                         }
                         if self.has_base {
                             pkt.source =
-                                Some(crate::pes::SourcePos::at_byte(self.buffer_base + sc as u64));
+                                Some(packetizer::SourcePos::at_byte(self.buffer_base + sc as u64));
                         }
                         packets.push(pkt);
                     } else if id != crate::consts::pes_stream_id::PADDING_STREAM {

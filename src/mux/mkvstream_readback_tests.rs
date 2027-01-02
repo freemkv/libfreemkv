@@ -1,5 +1,5 @@
 use super::*;
-use crate::pes::PesSource as _;
+use packetizer::FrameSource as _;
 use std::io::Cursor;
 
 const DISPLAY_UNIT: u32 = 0x54B2;
@@ -89,12 +89,6 @@ fn display_unit_unknown_ignores_the_declared_display_size() {
     let res = Resolution::R1080p;
     assert_eq!(meta(0).display_aspect(res), Some((4, 3)));
     assert_eq!(meta(DISPLAY_UNIT_UNKNOWN).display_aspect(res), None);
-}
-
-#[test]
-fn primaries_map_to_their_color_spaces() {
-    assert_eq!(color_space_from_primaries(5), ColorSpace::Bt470bg);
-    assert_eq!(color_space_from_primaries(6), ColorSpace::Smpte170m);
 }
 
 #[test]
@@ -236,7 +230,7 @@ fn hdr10_colour_is_read_back_and_rewritten() {
     );
     assert_eq!(v.hdr, HdrFormat::Hdr10);
     assert_eq!(v.color_space, ColorSpace::Bt2020);
-    assert_eq!(super::super::mkv::cicp_for_video(&v), (9, 16, 9, 1));
+    assert_eq!(titles::cicp::cicp_for_video(&v), (9, 16, 9, 1));
 }
 
 #[test]
@@ -251,7 +245,7 @@ fn no_colour_element_measures_nothing() {
     assert_eq!(v.measured_cicp, None);
     assert_eq!(v.hdr, HdrFormat::Sdr);
     assert_eq!(v.color_space, ColorSpace::Unknown);
-    assert_eq!(crate::mux::mkv::cicp_for_video(&v), (2, 2, 2, 1));
+    assert_eq!(titles::cicp::cicp_for_video(&v), (2, 2, 2, 1));
 }
 
 #[test]
@@ -628,7 +622,7 @@ fn a_cropped_square_pixel_frame_declares_no_display_aspect() {
     assert_eq!(video_with(&video, &[]).display_aspect, None);
 }
 
-fn drain_all(s: &mut MkvStream) -> Vec<crate::pes::PesFrame> {
+fn drain_all(s: &mut MkvStream) -> Vec<packetizer::Frame> {
     let mut out = Vec::new();
     while let Some(f) = s.read().expect("no read error") {
         out.push(f);
@@ -1489,7 +1483,7 @@ fn a_bad_lace_past_its_cluster_is_an_error() {
 
 #[test]
 fn dts_hd_without_our_name_is_recognised() {
-    use crate::mux::codec::dts::tests::dts_au;
+    use packetizer::test_util::dts::dts_au;
     let core_and_exss = dts_au(9, 1, false, Some(8));
     let lossless = [core_and_exss.clone(), vec![0x41, 0xA2, 0x95, 0x47]].concat();
     for (au, want) in [
@@ -1638,7 +1632,7 @@ fn ac3_clusters(clusters: &[Vec<u8>]) -> MkvStream {
     ))
 }
 
-fn pts_ms(frames: &[crate::pes::PesFrame]) -> Vec<i64> {
+fn pts_ms(frames: &[packetizer::Frame]) -> Vec<i64> {
     frames.iter().map(|f| f.pts / 1_000_000).collect()
 }
 

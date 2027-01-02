@@ -25,3 +25,17 @@ pub fn display_text(s: &str) -> String {
     }
     out
 }
+
+/// Disc-derived text for a line-oriented or XML file: control characters (and U+FFFE / U+FFFF)
+/// outside `allow` are written in their `escape_debug()` form instead of raw.
+pub fn escape_controls(s: &str, allow: &[char]) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if (c.is_control() && !allow.contains(&c)) || matches!(c, '\u{FFFE}' | '\u{FFFF}') {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

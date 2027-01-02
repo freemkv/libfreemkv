@@ -1,10 +1,10 @@
 use super::*;
 use crate::disc::{Codec, ColorSpace, ContentFormat, FrameRate, Resolution, VideoStream};
-use crate::mux::codec::PictureInfo;
-use crate::mux::codec::coding::{CodingType, Mpeg2Coding};
 use crate::mux::videomap::Medium;
-use crate::pes::SourcePos;
 use crate::test_util::parts::{pes_frame, video_stream};
+use packetizer::SourcePos;
+use packetizer::codec::PictureInfo;
+use packetizer::codec::coding::{CodingType, Mpeg2Coding};
 use std::fs::File;
 
 fn fvi_at(path: &std::path::Path, title: &DiscTitle, source: SourceInfo) -> io::Result<FviSink> {
@@ -49,7 +49,7 @@ fn i_pic() -> PictureInfo {
     )
 }
 
-fn vframe(track: usize, coding: Option<PictureInfo>, source: Option<SourcePos>) -> PesFrame {
+fn vframe(track: usize, coding: Option<PictureInfo>, source: Option<SourcePos>) -> Frame {
     let keyframe = coding.map(|c| c.keyframe()).unwrap_or(false);
     vframe_kf(track, coding, keyframe, source)
 }
@@ -59,8 +59,8 @@ fn vframe_kf(
     coding: Option<PictureInfo>,
     keyframe: bool,
     source: Option<SourcePos>,
-) -> PesFrame {
-    PesFrame {
+) -> Frame {
+    Frame {
         source,
         coding,
         ..pes_frame(track, 0, keyframe, vec![0u8; 4])

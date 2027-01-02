@@ -6,9 +6,9 @@
 //! the PGC's AST_CTL, the map every player follows.
 
 use crate::disc::Stream;
-use crate::mux::codec::ac3;
 use crate::mux::ps::PsDemuxer;
 use crate::sector::SectorSource;
+use packetizer::codec::ac3;
 use std::collections::BTreeMap;
 
 // Sectors of the first feature extent to probe. 512 (1 MiB) was too short on a real disc; 1024

@@ -2,7 +2,7 @@
 //! §2.1-§2.2 as narrowed by J24 to the DVD core the 2000 edition of H.222.0 covers).
 
 use crate::disc::{Codec, DiscTitle, Stream};
-use crate::mux::fit::{FitReport, SkipReason};
+use packetizer::{FitReport, SkipReason};
 use std::ops::RangeInclusive;
 
 /// How one carried track is packetized.
@@ -76,7 +76,7 @@ fn want(s: &Stream, have_video: bool) -> Result<Want, SkipReason> {
             Codec::Lpcm => {
                 let channels = usize::from(a.channels.count());
                 let rate = a.sample_rate.hz() as u32;
-                crate::mux::codec::lpcm::dvd_header(channels, rate, 16)
+                packetizer::codec::lpcm::dvd_header(channels, rate, 16)
                     .map(|_| Want::Private(PrivateKind::Lpcm { channels, rate }))
                     .ok_or(SkipReason::UnmappableAudio)
             }
@@ -88,14 +88,6 @@ fn want(s: &Stream, have_video: bool) -> Result<Want, SkipReason> {
             Codec::Pgs => Err(SkipReason::BitmapSubtitle),
             _ => Err(SkipReason::UnmappableSubtitle),
         },
-    }
-}
-
-fn pid(s: &Stream) -> u16 {
-    match s {
-        Stream::Video(v) => v.pid,
-        Stream::Audio(a) => a.pid,
-        Stream::Subtitle(s) => s.pid,
     }
 }
 
@@ -120,7 +112,7 @@ pub(crate) fn plan(title: &DiscTitle) -> Plan {
     // Pass 2: everything else, lowest free id in track order.
     for keep_source_ids in [true, false] {
         for (i, w) in wants.iter().enumerate() {
-            let p = pid(&title.streams[i]);
+            let p = title.streams[i].pid();
             let (used, mut range, source_id) = match w {
                 _ if carriage[i].is_some() => continue,
                 Ok(Want::MpegAudio) => (&mut used[0], 0xC0..=0xC7, p),
@@ -157,7 +149,7 @@ pub(crate) fn plan(title: &DiscTitle) -> Plan {
         if !matches!(w, Ok(Want::Extension)) {
             continue;
         }
-        let base_pid = crate::mux::select::mp2_base_pid(pid(&title.streams[i]));
+        let base_pid = packetizer::mp2_base_pid(title.streams[i].pid());
         let base = title.streams.iter().position(
             |s| matches!(s, Stream::Audio(a) if !a.is_mp2_extension() && a.pid == base_pid),
         );

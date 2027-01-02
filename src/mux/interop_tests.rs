@@ -386,9 +386,11 @@ fn ffmpeg_eac3_parser_preserves_audio_packet_boundaries() {
 }
 
 fn validate_audio_parser(encoder: &str, format: &str, codec: crate::disc::Codec) {
-    use super::codec::{CodecParser, ac3::Ac3Parser, adts::AdtsParser, mpegaudio::MpegAudioParser};
     use super::mkv::{MkvMuxer, MkvTrack};
     use crate::disc::{AudioChannels, AudioStream};
+    use packetizer::codec::{
+        CodecParser, ac3::Ac3Parser, adts::AdtsParser, mpegaudio::MpegAudioParser,
+    };
     let dir = fixture_dir(&format!("{encoder}-parser"));
     let input = dir.path().join(format!("input.{format}"));
     run(

@@ -1,0 +1,25 @@
+[package]
+name = "freemkv-packetizer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Cut elementary streams into frames and read what each frame says of itself"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "packetizer"
+
+[features]
+# `packetizer::test_util`: packets, frames and streams for tests, never in a release.
+test-util = ["titles/test-util"]
+
+[dependencies]
+# Finds start codes and sync words.
+memchr = "2"
+titles = { workspace = true }
+tracing = "0.1"
+
+[dev-dependencies]
+titles = { workspace = true, features = ["test-util"] }

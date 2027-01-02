@@ -1,5 +1,5 @@
-//! The PES half of the pipeline: inputs implement [`crate::pes::PesSource`] (read a format →
-//! PES frames), outputs [`crate::pes::PesSink`] (write PES frames → a format). Every input
+//! The frame half of the pipeline: inputs implement [`crate::pes::PesSource`] (read a format →
+//! frames), outputs [`crate::pes::PesSink`] (write frames → a format). Every input
 //! scheme opens through [`open_source`] / [`input`], every output through [`output`].
 //!
 //! ```no_run
@@ -26,12 +26,6 @@ mod selected;
 pub mod source;
 
 // Internal-only modules (referenced only via `crate::mux::…`; not public API).
-// `#[allow(dead_code)]`: narrowing `pub`→`pub(crate)` surfaces helpers only
-// reachable as unused public API — kept as tested scaffolding, not deleted.
-pub(crate) mod au_assembly;
-#[allow(dead_code)]
-pub(crate) mod codec;
-pub(crate) mod decode_ts;
 pub(crate) mod demux_sink;
 pub(crate) mod demux_thread;
 
@@ -51,7 +45,6 @@ pub mod meta;
 pub(crate) mod meta_sink;
 
 pub(crate) mod fit;
-pub(crate) mod hevc;
 pub(crate) mod mkv;
 pub(crate) mod mkvstream;
 pub(crate) mod mp4;
@@ -59,14 +52,8 @@ pub(crate) mod mpg;
 pub(crate) mod network;
 pub(crate) mod null;
 pub(crate) mod pes_output;
-pub(crate) mod picture;
 pub(crate) mod ps;
-pub(crate) mod resync;
 pub(crate) mod stdio;
-// Shared clip-boundary timeline-continuity corrector (used by the MKV muxer
-// and the `demux://` sink). Own `//!` docs live in timeline.rs; keep this a
-// plain `//` so rustdoc resolves those links in the module's own scope.
-pub(crate) mod timeline;
 pub(crate) mod ts;
 pub(crate) mod tsmux;
 // PTS of VC-1 read from a Matroska VfW-compatibility (decode-order) track.
@@ -74,6 +61,14 @@ pub(crate) mod vfw_pts;
 // Per-picture video index (FVI model) consumed by fvi_sink; pure data,
 // serialization-independent.
 pub(crate) mod videomap;
+
+// `bench.yml` also builds `bench_internals.rs` in older versions, so it uses their names.
+#[cfg(feature = "bench-internals")]
+mod codec {
+    pub(super) use packetizer::codec::{
+        AccessUnit as Frame, CodecParser, ac3, crc, parser_for_codec,
+    };
+}
 
 /// Bench-only wrappers over the crate-private mux stages. Not API.
 #[cfg(feature = "bench-internals")]
@@ -85,12 +80,13 @@ pub mod __bench;
 // The provenance types ARE public: `output()` takes a `SourceInfo` so an `fvi://`
 // destination records the INPUT it was built from (§6.2), not the file written.
 pub use driver::{MuxOptions, MuxOutcome, mux_url, mux_with_keys};
-pub use fit::{FitReport, SkipReason, fit_report};
+pub use fit::fit_report;
 pub use m2ts::M2tsStream;
 pub use mkvstream::{
     MkvProbe, MkvProbeTrack, MkvStream, MkvTrackKind, parse_freemkv_version, probe_mkv,
     probe_mkv_with_cues,
 };
+pub use packetizer::{FitReport, SkipReason};
 pub use source::{ScannedTitle, Source, open_source};
 pub use videomap::{Medium, SourceInfo};
 // `Mp4Sink` is public so a caller driving the sink can ask `final_report()` what
@@ -124,6 +120,8 @@ mod fvi_pipeline_tests;
 pub(crate) mod interop_tests;
 #[cfg(test)]
 pub(crate) mod parity_tests;
+#[cfg(test)]
+mod pgs_tests;
 #[cfg(test)]
 mod stage_tests;
 

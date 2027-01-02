@@ -1904,7 +1904,7 @@ fn pes_buffer_cap_resets_on_overflow_and_recovers_on_next_pusi() {
     // feed() processes one 192-byte BD-TS packet.
     let payload = [0xCCu8; 184];
     let packets_needed = MAX_PES_BUFFER / 184 + 2;
-    let mut mid_out: Vec<PesPacket> = Vec::new();
+    let mut mid_out: Vec<Packet> = Vec::new();
     for _ in 0..packets_needed {
         mid_out.extend(demux.feed(&data_packet(pid, false, &payload)));
         // Verify the internal buffer is bounded: no assembler may hold

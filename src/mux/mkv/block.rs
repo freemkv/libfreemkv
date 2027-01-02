@@ -82,14 +82,15 @@ const SOUND_WAIT_NS: i64 = 1_000_000_000;
 // How far ahead a timestamp must jump to be suspected of damage: in a VfW track's pictures, and
 // in the blocks of every track except a PTS-stamped primary video (so a second video track too).
 // A corrupt one is off by minutes, sparse WVC1 by seconds.
-const TS_JUMP_SECS: i64 = super::timeline::FORWARD_JUMP_NS / NS_PER_SEC;
+const TS_JUMP_SECS: i64 = packetizer::timeline::FORWARD_JUMP_NS / NS_PER_SEC;
 pub(super) const NS_PER_SEC: i64 = 1_000_000_000;
 
 // A seam-planned title whose first sample lies further than this after its IN lost its opening.
-const LOST_OPENING_TICKS: i64 = super::timeline::DISCONTINUITY_BACKSTEP_NS / TIMESTAMP_SCALE_NS;
+const LOST_OPENING_TICKS: i64 =
+    packetizer::timeline::DISCONTINUITY_BACKSTEP_NS / TIMESTAMP_SCALE_NS;
 
 // Blocks after which a jump that has not come back is a real gap; damage runs are short.
-const TS_JUMP_BLOCKS: u32 = super::timeline::JUMP_PICTURES;
+const TS_JUMP_BLOCKS: u32 = packetizer::timeline::JUMP_PICTURES;
 
 /// Finds a damaged timestamp far ahead in one track's decode-order timestamps: they jump
 /// forward by more than [`TS_JUMP_SECS`], then come back to within a second of where the
@@ -110,7 +111,7 @@ impl ForwardJump {
         self.max = Some(max.max(ts));
         if let Some((before, seen)) = self.jump {
             if ts.saturating_sub(before).saturating_abs()
-                <= second * super::timeline::JUMP_RETURN_NS / NS_PER_SEC
+                <= second * packetizer::timeline::JUMP_RETURN_NS / NS_PER_SEC
             {
                 self.jump = None;
                 self.max = Some(before.max(ts));
@@ -278,7 +279,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             "a VfW frame is written only once its DTS is resolved"
         );
         match resolved.flatten() {
-            Some(dts) => super::codec::pts_to_ns(dts - VFW_DTS_BIAS_90K),
+            Some(dts) => packetizer::codec::pts_to_ns(dts - VFW_DTS_BIAS_90K),
             None => pts_ns,
         }
     }
@@ -631,14 +632,16 @@ impl<W: Write + Seek> MkvMuxer<W> {
             && !fixup.settled
         {
             let actual = match &mut fixup.source {
-                ChannelSource::Ac3 => super::codec::ac3::acmod_channels(data).map(|c| (c, 0)),
+                ChannelSource::Ac3 => packetizer::codec::ac3::acmod_channels(data).map(|c| (c, 0)),
                 ChannelSource::MpegLayerII(t) => t.observe(data).map(|c| (c, 0)),
-                ChannelSource::Dts => super::codec::dts::au_channels(data).map(|c| (c, 0)),
-                ChannelSource::Eac3 => super::mp4::dolby_channels(data).map(|c| (c, 0)),
+                ChannelSource::Dts => packetizer::codec::dts::au_channels(data).map(|c| (c, 0)),
+                ChannelSource::Eac3 => {
+                    packetizer::codec::dolby::dolby_channels(data).map(|c| (c, 0))
+                }
                 // Every access unit is looked at but few hold a major sync: find it with the
                 // vectorised search, then parse from there.
                 ChannelSource::TrueHd => {
-                    memchr::memmem::find(data, &super::codec::truehd::MAJOR_SYNC)
+                    memchr::memmem::find(data, &packetizer::codec::truehd::MAJOR_SYNC)
                         .and_then(|at| truehd_layout(&data[at..]))
                 }
             };
@@ -648,7 +651,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
                     self.settle_channels(track_idx, actual)?;
                 } else {
                     let core_only = matches!(fixup.source, ChannelSource::Dts)
-                        && super::codec::dts::lacks_channel_total(data);
+                        && packetizer::codec::dts::lacks_channel_total(data);
                     // A core's count is written only while nothing else was read.
                     let is_first = fixup.tally.first.is_none()
                         && !(core_only && fixup.core_tally.first.is_some());

@@ -3,7 +3,7 @@
 //! The inverse of the writer in [`super`]: parse `moov`/`trak`/`stbl`, rebuild a
 //! [`DiscTitle`] and each track's sample tables (offset/size/timing/sync from
 //! `stsc`+`stco`/`co64`+`stsz`, `stts`+`ctts`, `stss`), then stream each sample
-//! out as a [`PesFrame`] in decode order. Video NALs are length-prefixed in MP4,
+//! out as a [`Frame`] in decode order. Video NALs are length-prefixed in MP4,
 //! so `mp4://` → any sink needs no reframing.
 //!
 //! Scope: progressive MP4 (`moov` + `mdat`); fragmented MP4 (`moof`, samples in
@@ -15,12 +15,15 @@ use crate::disc::{
     MeasuredCicp, Resolution, SampleRate, Stream as DiscStream, VideoStream,
 };
 use crate::labels::LabelPurpose;
-use crate::mux::mkvstream::{color_space_from_primaries, hdr_from_transfer};
-use crate::pes::{PesFrame, PesSource};
+use packetizer::codec::ac3::ACMOD_CHANNELS;
+use packetizer::codec::dolby::chan_loc_channels;
+use packetizer::codec::dts_core::dts_hd_codec;
+use packetizer::{Frame, FrameSource};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Display;
 use std::io::{self, Read, Seek, SeekFrom};
+use titles::cicp::{color_space_from_primaries, hdr_from_transfer};
 
 const NS: i128 = 1_000_000_000;
 
@@ -237,7 +240,7 @@ impl Plan {
 }
 
 // Tracks and tables the reader could not take as written, surfaced through
-// `PesSource::errors` / `lost_bytes`.
+// `FrameSource::errors` / `lost_bytes`.
 #[derive(Default)]
 struct Damage {
     errors: u64,
@@ -251,7 +254,7 @@ impl Damage {
     }
 }
 
-/// MP4 reader: a [`PesSource`] that emits a file's samples as PES frames.
+/// MP4 reader: a [`FrameSource`] that emits a file's samples as PES frames.
 /// Generic over the backing reader so it works over a `File` (the `mp4://`
 /// source) or an in-memory `Cursor` (round-trip tests).
 pub struct Mp4Reader<R: Read + Seek> {
@@ -521,7 +524,7 @@ impl Shared {
                      listed without them",
                 );
                 (self.title.selection_evidence.declared).push(DeclaredTrack {
-                    pid: crate::mux::m2ts::stream_pid(&stream),
+                    pid: stream.pid(),
                     unread: true,
                     ..Default::default()
                 });
@@ -732,9 +735,9 @@ impl Shared {
         // A coded size the resolution does not stand for is carried to a remux.
         if let DiscStream::Video(v) = &stream {
             let (w, h) = (u32::from(width), u32::from(height));
-            let coded = (w, crate::mux::picture::picture_lines(w, h));
+            let coded = (w, packetizer::picture::picture_lines(w, h));
             if width != 0 && height != 0 && v.resolution.pixels() != Some(coded) {
-                let shown = (w, crate::mux::picture::shown_lines(w, h, v.display_aspect));
+                let shown = (w, packetizer::picture::shown_lines(w, h, v.display_aspect));
                 (self.title.selection_evidence.declared).push(DeclaredTrack {
                     pid: v.pid,
                     pixels: Some(shown),
@@ -787,8 +790,8 @@ fn declared_bytes(stbl: &[u8], file_len: u64) -> u64 {
     total.min(file_len)
 }
 
-impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
-    fn read(&mut self) -> io::Result<Option<PesFrame>> {
+impl<R: Read + Seek + Send> FrameSource for Mp4Reader<R> {
+    fn read(&mut self) -> io::Result<Option<Frame>> {
         let s = loop {
             match self.plan.pop(&self.tracks) {
                 Some(s) if s.readable(self.file_len) => break s,
@@ -803,7 +806,7 @@ impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
         self.file.seek(SeekFrom::Start(s.offset))?;
         let mut data = vec![0u8; s.size as usize];
         self.file.read_exact(&mut data)?;
-        Ok(Some(PesFrame {
+        Ok(Some(Frame {
             discard_padding_ns: 0,
             track: s.track,
             pts: s.pts_ns,
@@ -1373,7 +1376,7 @@ fn read_descriptor_len(b: &[u8], pos: &mut usize) -> usize {
     for _ in 0..4 {
         let Some(&byte) = b.get(*pos) else { break };
         *pos += 1;
-        // `|`↔`^` is equivalent here (same shape as `audio.rs`'s `BitReader::read`):
+        // `|`↔`^` is equivalent here (same shape as `dolby.rs`'s `BitReader::read`):
         // `len << 7` has zeros in its low 7 bits and `byte & 0x7F` is masked to
         // exactly those bits, so the operands never share a set bit.
         len = (len << 7) | (byte & 0x7F) as usize;
@@ -1439,7 +1442,7 @@ fn ac3_channels(b: &[u8]) -> Option<(u16, u16)> {
     // fscod(2) bsid(5) bsmod(3) acmod(3) lfeon(1) bit_rate_code(5) reserved(5)
     let b1 = *b.get(1)?;
     Some((
-        u16::from(super::audio::ACMOD_CHANNELS[usize::from((b1 >> 3) & 7)]),
+        u16::from(ACMOD_CHANNELS[usize::from((b1 >> 3) & 7)]),
         u16::from((b1 >> 2) & 1),
     ))
 }
@@ -1450,13 +1453,13 @@ fn ec3_channels(b: &[u8]) -> Option<(u16, u16)> {
     // data_rate(13) num_ind_sub(3), then fscod(2) bsid(5) res(1) asvc(1) bsmod(3)
     // acmod(3) lfeon(1) res(3) num_dep_sub(4) chan_loc-or-res(9 | 1).
     let b3 = *b.get(3)?;
-    let mut full = u16::from(super::audio::ACMOD_CHANNELS[usize::from((b3 >> 1) & 7)]);
+    let mut full = u16::from(ACMOD_CHANNELS[usize::from((b3 >> 1) & 7)]);
     let mut lfe = u16::from(b3 & 1);
     let b4 = *b.get(4)?;
     if (b4 >> 1) & 0x0F != 0 {
         let loc = ((b4 as u16 & 1) << 8) | *b.get(5)? as u16;
         let lfe2 = (loc >> 8) & 1;
-        full += super::audio::chan_loc_channels(loc) - lfe2;
+        full += chan_loc_channels(loc) - lfe2;
         lfe += lfe2;
     }
     Some((full, lfe))
@@ -1524,7 +1527,7 @@ fn dts_hd_variant<R: Read + Seek>(
     file.seek(SeekFrom::Start(offset))?;
     let mut au = vec![0u8; len as usize];
     file.read_exact(&mut au)?;
-    Ok(super::audio::dts_hd_codec(&au))
+    Ok(dts_hd_codec(&au))
 }
 
 /// Nearest standard frame rate (the muxer's table) to the mean `stts` delta, else `Unknown`.

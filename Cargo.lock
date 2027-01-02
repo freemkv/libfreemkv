@@ -359,6 +359,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "freemkv-packetizer"
+version = "0.1.0"
+dependencies = [
+ "freemkv-titles",
+ "memchr",
+ "tracing",
+]
+
+[[package]]
 name = "freemkv-titles"
 version = "0.1.0"
 dependencies = [
@@ -517,6 +526,7 @@ dependencies = [
  "flate2",
  "freemkv-aacs",
  "freemkv-css",
+ "freemkv-packetizer",
  "freemkv-titles",
  "freemkv-udf",
  "freemkv-unlock",

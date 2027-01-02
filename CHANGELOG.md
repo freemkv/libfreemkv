@@ -9,6 +9,7 @@
   - `aacs` parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. It holds no key and does not look for one. `libfreemkv::aacs` still gives no way to decrypt around the key check.
   - `css` recognises, cracks and descrambles CSS. It finds the title keys of a whole DVD image (`css::DiscKeys`), which it reads through `udf`.
   - `menus` tells what a DVD, Blu-ray or UHD disc plays first, from its own navigation. It reads through `udf`.
+  - `packetizer` cuts H.264, HEVC, VC-1, MPEG video, Dolby, DTS, MPEG audio, AAC, FLAC, LPCM, PGS and DVD subtitles into frames, and reads their times, picture types and channels. It decodes nothing. It uses the track types of `titles`.
   - `titles` finds the titles of a DVD, HD DVD, Blu-ray or UHD disc and its main film. It holds `DiscTitle` with its streams, chapters and extents, and the parsers of DVD IFO files, Blu-ray playlists and clip information. It names the disc and its streams, and `titles::labels` adds the names that publishers put in their Blu-ray menus. It reads through `udf` and uses `menus`.
   - `udf` reads the file system of a DVD, HD DVD, Blu-ray or UHD disc from anything that reads sectors, such as an open image file: the directory tree, whole files, and a file to seek in (`UdfFs::open`). It also reads a folder with the files of a disc as if it were an image (`udf::DirImage`).
 - **A key source can ask for the BD+ files of a disc.** `ResolveCtx::bdplus_files` gives every `*.svm` file of `BDSVM`, unchanged, and not those of `BDSVM/BACKUP`. They are read only when a source calls it: from a drive at once, from an image or a folder one by one while they are used (`SectorSource::reopen`). A file that cannot be read whole is an error, never a part of it. An `OnlineSource` of freemkv-keysources sends them to the key service the user entered, when that service asks for them.
@@ -19,6 +20,7 @@
 ### Changed
 
 - `DiscInputs::volume_label` is removed, as no key source is given the title of a disc any more. `ResolveCtx::title` has a default and goes next.
+- `PesFrame::serialize` and `PesFrame::deserialize` are the functions `pes::serialize` and `pes::deserialize`. The bytes are the same.
 
 ### Fixed
 
@@ -869,7 +871,7 @@
 ### Changed
 
 - **DVD: in a whole-disc copy, packs that no key opens are blanked (zero-filled) and counted as lost, as HD DVD packs already are.** They were counted but left scrambled. The log names the file, the place and the number of packs.
-- Log lines of the crates carry the crate's name as their target: `aacs` for the key derivation (was `freemkv::disc`), `css` for the cipher (was `freemkv::css`), `menus` for disc navigation (was `freemkv::scan` or `freemkv::dvdnav`), `titles` for titles, playlists, IFO files and labels (was `freemkv::disc`, `freemkv::scan`, `freemkv::mpls` or `libfreemkv::labels`) and `udf` for the file system and folders read as an image (was `freemkv::udf` or `freemkv::dirimage`). They say what failed (`error`) where they had a `code`. A log filter that names `freemkv` needs these names too, such as `titles=warn`.
+- Log lines of the crates carry the crate's name as their target: `aacs` for the key derivation (was `freemkv::disc`), `css` for the cipher (was `freemkv::css`), `menus` for disc navigation (was `freemkv::scan` or `freemkv::dvdnav`), `packetizer` for the frames of a stream and the time across clips (was `mux`), `titles` for titles, playlists, IFO files and labels (was `freemkv::disc`, `freemkv::scan`, `freemkv::mpls` or `libfreemkv::labels`) and `udf` for the file system and folders read as an image (was `freemkv::udf` or `freemkv::dirimage`). They say what failed (`error`) where they had a `code`. A log filter that names `freemkv` needs these names too, such as `titles=warn`.
 - `disc::ContentFormat` may gain formats: a `match` on it outside the library needs a `_` arm.
 - The methods of `UdfFs` return `udf::Error`. `libfreemkv::Error` is made from it with `?` or `Error::from`, with the code it always had. They take any `udf::SectorRead`: `dyn SectorSource`, `Drive`, `FileSectorSource` and `DirImage` are ones.
 - `aacs::variant::{derive_media_key_variant, media_key_variant_from_kp}` take the key correction data as a last argument (`&[0; 16]` is what they used), as the library holds none.

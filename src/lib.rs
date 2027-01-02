@@ -209,9 +209,7 @@ pub use keysource::{DiscInputs, KeySource, read_encrypted_units};
 // Inputs implement `PesSource`, outputs `PesSink`. Prefer `input()`/`output()` URL
 // resolvers over direct construction.
 #[cfg(feature = "rip")]
-pub use pes::PesFrame;
-#[cfg(feature = "rip")]
-pub use pes::{PesSink, PesSource};
+pub use pes::{PesFrame, PesSink, PesSource};
 
 #[cfg(feature = "rip")]
 pub use mux::M2tsStream;

@@ -1,8 +1,10 @@
 //! Track definitions built from disc stream metadata, and which codecs Matroska carries.
 
-use super::color::{cicp_for_video, dolby_vision_config, dv_level_2160p};
+use super::color::{dolby_vision_config, dv_level_2160p};
 use super::ebml;
 use crate::disc::{AudioStream, Codec, CodecKind, HdrFormat, SubtitleStream, VideoStream};
+use titles::cicp::cicp_for_video;
+use titles::language::language_or_und;
 
 /// MKV track definition (built from disc stream metadata).
 pub struct MkvTrack {
@@ -42,7 +44,7 @@ pub struct MkvTrack {
     /// uses), NOT at construction — the SEI is only known once the elementary
     /// stream is parsed. When `Some`, the serializer emits MasteringMetadata +
     /// MaxCLL/MaxFALL inside Colour; when `None` they are omitted entirely.
-    pub hdr10: Option<crate::mux::codec::Hdr10Metadata>,
+    pub hdr10: Option<packetizer::codec::Hdr10Metadata>,
     /// Blu-ray 3D (MVC): the dependent (right-eye) view's `(subset_sps, pps)`
     /// NAL units, from which the serializer builds the `mvcC`
     /// MVCDecoderConfigurationRecord (ISO/IEC 14496-15 §7.6.2) for the track's
@@ -51,16 +53,6 @@ pub struct MkvTrack {
     /// `Some`, the per-frame dependent view rides as a `BlockAdditional`. (No
     /// `StereoMode`: RFC 9559 assigns none to MVC-in-BlockAdditional.)
     pub mvc_params: Option<(Vec<u8>, Vec<u8>)>,
-}
-
-// RFC 9559 §12 Language is ISO 639-2; empty means "no language stated" → `und`. Single decision
-// point so every scanner doesn't repeat the default.
-pub(crate) fn language_or_und(lang: &str) -> String {
-    if lang.is_empty() {
-        "und".to_string()
-    } else {
-        lang.to_string()
-    }
 }
 
 /// Matroska CodecID for `codec` carried as a `kind` track, or `None` when Matroska has no ID
@@ -103,8 +95,8 @@ pub(crate) fn is_mappable(s: &crate::disc::Stream) -> bool {
 }
 
 // The pre-mux plan's reason `mkv://` leaves stream `s` out: no Matroska CodecID.
-pub(crate) fn fit_refusal(s: &crate::disc::Stream) -> Option<super::fit::SkipReason> {
-    use super::fit::SkipReason;
+pub(crate) fn fit_refusal(s: &crate::disc::Stream) -> Option<packetizer::SkipReason> {
+    use packetizer::SkipReason;
     (!is_mappable(s)).then_some(match s {
         crate::disc::Stream::Video(_) => SkipReason::UnmappableVideo,
         crate::disc::Stream::Audio(_) => SkipReason::UnmappableAudio,

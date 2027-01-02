@@ -8,11 +8,11 @@ use crate::disc::{
     AudioChannels, AudioStream, ColorSpace, FrameRate, LabelQualifier, Resolution, SubtitleStream,
     VideoStream,
 };
-use crate::mux::codec::CodecParser;
-use crate::mux::decode_ts::test_es;
 use crate::test_util::parts::{
     audio_stream, clip, pes_frame, pes_packet, subtitle_stream, video_stream,
 };
+use packetizer::codec::CodecParser;
+use packetizer::decode_ts::test_es;
 use std::collections::BTreeMap;
 
 const MS: i64 = 1_000_000;
@@ -76,7 +76,7 @@ impl Default for Opts {
 
 struct Fx {
     title: DiscTitle,
-    frames: Vec<PesFrame>,
+    frames: Vec<Frame>,
     /// Input ES per track, frame by frame.
     input: BTreeMap<usize, Vec<(i64, Vec<u8>)>>,
     aus: Aus,
@@ -127,10 +127,10 @@ fn fixture(o: &Opts) -> Fx {
         streams,
         ..DiscTitle::empty()
     };
-    let mut ev: Vec<(i64, usize, PesFrame)> = Vec::new();
+    let mut ev: Vec<(i64, usize, Frame)> = Vec::new();
     let mut input: BTreeMap<usize, Vec<(i64, Vec<u8>)>> = BTreeMap::new();
     let mut aus: Aus = BTreeMap::new();
-    let mut add = |ev: &mut Vec<(i64, usize, PesFrame)>,
+    let mut add = |ev: &mut Vec<(i64, usize, Frame)>,
                    key_ns: i64,
                    track: usize,
                    pts: i64,
@@ -218,7 +218,7 @@ fn fixture(o: &Opts) -> Fx {
         // A decodable AC-3 syncframe: 48 kHz, frmsizecod 30 (448 kbit/s, 1792 B), bsid 8, CRC.
         let mut f = vec![0x0B, 0x77, 0, 0, 0x1E, 0x40];
         f.resize(1_792, 0x66);
-        let c = crate::mux::codec::crc::crc16_ansi(&f[2..1_790]);
+        let c = packetizer::codec::crc::crc16_ansi(&f[2..1_790]);
         f[1_790..].copy_from_slice(&c.to_be_bytes());
         let t = a0 + k * 32 * MS;
         add(&mut ev, t, 3, t, true, f, Some(((0xBD, Some(0x80)), 0)));
@@ -479,7 +479,7 @@ fn es_bytes_and_pts_round_trip_exactly() {
     }
     // LPCM: the DVD re-pack decodes back to the IR exactly (G8).
     for (track, sub) in [(5usize, 0xA0u8), (6, 0xA1)] {
-        let mut parser = crate::mux::codec::lpcm::LpcmParser::new_dvd();
+        let mut parser = packetizer::codec::lpcm::LpcmParser::new_dvd();
         let mut ir = Vec::new();
         for x in r.parsed.pes.iter().filter(|x| x.key == (0xBD, Some(sub))) {
             let mut data = x.sub_hdr[4..7].to_vec();
@@ -932,7 +932,7 @@ fn a_slideshow_is_counted_not_refused() {
         spu_tracks: 0,
         ..Opts::default()
     });
-    let mut frames: Vec<PesFrame> = base
+    let mut frames: Vec<Frame> = base
         .frames
         .iter()
         .filter(|f| f.track != 0)
@@ -1056,7 +1056,7 @@ fn a_lagging_audio_interleave_is_waited_for() {
         ..Opts::default()
     });
     let mut frames = base.frames.clone();
-    let key = |f: &PesFrame| {
+    let key = |f: &Frame| {
         if f.track == 0 {
             f.pts
         } else {
@@ -1090,7 +1090,7 @@ fn skipped_tracks_are_dropped_and_an_orphan_extension_is_reported() {
     for f in &fx.frames {
         sink.write(f).unwrap();
     }
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         track: 5,
         ..fx.frames[0].clone()
     })
@@ -1150,7 +1150,7 @@ fn a_declared_only_extension_is_neither_waited_for_nor_described() {
         spu_tracks: 0,
         ..Opts::default()
     });
-    let frames: Vec<PesFrame> = late
+    let frames: Vec<Frame> = late
         .frames
         .iter()
         .filter(|f| f.track != 2 || f.pts > VIDEO_START_NS + 3_000 * MS)
@@ -1229,7 +1229,7 @@ fn temp_path(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("fmkv-mpg-{tag}-{}-{n}.mpg", std::process::id()))
 }
 
-fn read_all(path: &std::path::Path) -> std::io::Result<(DiscTitle, Vec<PesFrame>)> {
+fn read_all(path: &std::path::Path) -> std::io::Result<(DiscTitle, Vec<Frame>)> {
     // The sector pipeline spawns a prefetcher (a Drive holder).
     let _g = crate::sector::prefetched::holder_test_lock();
     let url = format!("mpg://{}", path.display());
@@ -1244,7 +1244,7 @@ fn read_all(path: &std::path::Path) -> std::io::Result<(DiscTitle, Vec<PesFrame>
 
 // 24-bit IR of a 16-bit source reads back at its native 16-bit depth.
 fn native_depth(ir: Vec<u8>) -> Vec<u8> {
-    if crate::mux::codec::lpcm::dvd_bits_needed(&ir) != 16 {
+    if packetizer::codec::lpcm::dvd_bits_needed(&ir) != 16 {
         return ir;
     }
     ir.as_chunks::<3>()
@@ -1254,19 +1254,15 @@ fn native_depth(ir: Vec<u8>) -> Vec<u8> {
         .collect()
 }
 
-fn by_track(frames: &[PesFrame]) -> BTreeMap<usize, Vec<&PesFrame>> {
-    let mut m: BTreeMap<usize, Vec<&PesFrame>> = BTreeMap::new();
+fn by_track(frames: &[Frame]) -> BTreeMap<usize, Vec<&Frame>> {
+    let mut m: BTreeMap<usize, Vec<&Frame>> = BTreeMap::new();
     for f in frames {
         m.entry(f.track).or_default().push(f);
     }
     m
 }
 
-fn tracks_match(
-    fx_frames: &BTreeMap<usize, Vec<(i64, Vec<u8>)>>,
-    got: &[PesFrame],
-    lpcm: &[usize],
-) {
+fn tracks_match(fx_frames: &BTreeMap<usize, Vec<(i64, Vec<u8>)>>, got: &[Frame], lpcm: &[usize]) {
     let got = by_track(got);
     let mut offset = None;
     for (t, want) in fx_frames {
@@ -1280,7 +1276,7 @@ fn tracks_match(
             continue;
         }
         let mut w: Vec<&(i64, Vec<u8>)> = want.iter().collect();
-        let mut g: Vec<&&PesFrame> = g.iter().collect();
+        let mut g: Vec<&&Frame> = g.iter().collect();
         w.sort_by_key(|f| f.0);
         g.sort_by_key(|f| f.pts);
         assert_eq!(g.len(), w.len(), "track {t} frame count");
@@ -1364,7 +1360,7 @@ fn ps_to_ir_to_mpg_to_ir_is_exact() {
         let fb = &b[t];
         if matches!(&t1.streams[*t], DiscStream::Audio(x) if x.codec == Codec::Lpcm) {
             // LPCM IR frames follow the PES they came in; the samples are what round-trips.
-            let cat = |f: &Vec<&PesFrame>| {
+            let cat = |f: &Vec<&Frame>| {
                 f.iter()
                     .flat_map(|x| x.data.iter().copied())
                     .collect::<Vec<u8>>()
@@ -1980,7 +1976,7 @@ fn the_map_pairs_an_extension_by_its_embedded_layer_index() {
 // its main programme's channel count, not the 2 of its MPEG-1 header.
 #[test]
 fn mpeg_audio_channels_come_from_the_mc_header() {
-    use crate::mux::codec::mp2_channels::tests::{MC_3_2_LFE, STEREO_256, Spec, write};
+    use packetizer::test_util::mp2::{MC_3_2_LFE, STEREO_256, Spec, write};
     let f = write(Spec {
         mc: Some(MC_3_2_LFE),
         ..STEREO_256
@@ -2106,7 +2102,7 @@ fn an_mpg_source_remuxes_to_mkv() {
         DiscStream::Subtitle(s) => s.codec,
     };
     let mkv_title = input.info().clone();
-    let pick = |frames: &[PesFrame], title: &DiscTitle, c: Codec| -> Vec<(i64, Vec<u8>)> {
+    let pick = |frames: &[Frame], title: &DiscTitle, c: Codec| -> Vec<(i64, Vec<u8>)> {
         frames
             .iter()
             .filter(|f| codec_of(title, f.track) == c)
@@ -2396,7 +2392,7 @@ fn a_partial_lpcm_unit_at_eof_is_padded_not_lost() {
     });
     let last = fx.frames.iter().rfind(|f| f.track == 6).unwrap();
     // Three stereo 24-bit sample frames: under any packing unit.
-    let tail = PesFrame {
+    let tail = Frame {
         pts: last.pts + 10 * MS,
         data: vec![0x21; 3 * 6],
         ..last.clone()
@@ -2409,7 +2405,7 @@ fn a_partial_lpcm_unit_at_eof_is_padded_not_lost() {
         .filter(|f| f.track == 6)
         .map(|f| f.data.len())
         .sum();
-    let mut parser = crate::mux::codec::lpcm::LpcmParser::new_dvd();
+    let mut parser = packetizer::codec::lpcm::LpcmParser::new_dvd();
     let mut got = 0;
     for x in r.parsed.pes.iter().filter(|x| x.key == (0xBD, Some(0xA1))) {
         let mut data = x.sub_hdr[4..7].to_vec();
@@ -2704,7 +2700,7 @@ fn video_that_never_reached_a_keyframe_is_undelivered() {
 
 #[test]
 fn a_mapped_aac_stream_is_left_out_with_a_warning() {
-    use crate::mux::codec::mp2_channels::tests::{STEREO_256, write};
+    use packetizer::test_util::mp2::{STEREO_256, write};
     let entry = |stream_type, stream_id| pack::PsmEntry {
         stream_type,
         stream_id,
@@ -2906,8 +2902,8 @@ fn a_run_of_early_timestamps_is_not_the_start() {
             f.pts += 199_500 * MS;
         }
         let sound = fx.frames.iter().find(|f| f.track == 1).unwrap().clone();
-        let stamped: Vec<PesFrame> = (0..n)
-            .map(|k| PesFrame {
+        let stamped: Vec<Frame> = (0..n)
+            .map(|k| Frame {
                 pts: from + k * 24 * MS,
                 ..sound.clone()
             })

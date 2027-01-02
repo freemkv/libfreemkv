@@ -17,6 +17,26 @@ export FREEMKV_BENCH_REPEAT=${FREEMKV_BENCH_REPEAT:-6}
 # Where criterion calls the code it measures.
 ITERATIONS=criterion::bencher::Bencher
 
+# Code that moved: a pattern of its old path, and its new path. Both sides get the new one, so that
+# the graphs compare a function with itself. A step that moves code adds its line here.
+moved=$(awk '{ printf "s~\\b%s\\b~%s~g\n", $1, $2 }' <<'MOVED'
+libfreemkv::(aacs|css|udf) \1
+libfreemkv::dirimage udf::dirimage
+libfreemkv::io::file_sector_source udf::file_sector_source
+libfreemkv::bdnav menus::bluray
+libfreemkv::dvdnav menus::dvd
+libfreemkv::(clpi|ifo|labels|mpls) titles::\1
+libfreemkv::disc::selection titles::selection
+libfreemkv::disc::(DiscTitle|Extent) titles::title::\1
+libfreemkv::mux::codec::Frame packetizer::codec::AccessUnit
+libfreemkv::mux::ts::PesPacket packetizer::frame::Packet
+libfreemkv::pes::PesFrame packetizer::frame::Frame
+libfreemkv::pes::Pes(Sink|Source) packetizer::frame::Frame\1
+libfreemkv::pes::SourcePos packetizer::frame::SourcePos
+libfreemkv::mux::(au_assembly|codec|decode_ts|hevc|picture|resync|timeline) packetizer::\1
+MOVED
+)
+
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 failed=0
@@ -53,7 +73,7 @@ profile() {
   timeout 900 perf script -i "$data" >"$text" 2>"$work/log" || { tail -20 "$work/log"; return 1; }
   rm "$data"
   grep -q '(inlined)' "$text" || warn "$3 ($2): no inlined calls in the stacks"
-  inferno-collapse-perf --kernel -q "$text" | c++filt | sed -E 's/::h[0-9a-f]{16}//g' |
+  inferno-collapse-perf --kernel -q "$text" | c++filt | sed -E -e 's/::h[0-9a-f]{16}//g' -e "$moved" |
     grep -v '^setup;' >"$text.folded"
   if grep -q "$ITERATIONS" "$text.folded"; then
     sed -n "s/^.*;\\(<\\{0,1\\}$ITERATIONS\\)/\\1/p" "$text.folded" >"$work/$2/folded"

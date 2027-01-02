@@ -6,7 +6,7 @@ use super::{AudioChannels, AudioStream, SampleRate};
 /// 5.1): channels, sample rate and label from the first major sync in `payload`. Returns
 /// `false` when `payload` holds no major sync yet.
 pub(crate) fn correct_truehd_stream(a: &mut AudioStream, payload: &[u8]) -> bool {
-    use crate::mux::codec::truehd::{
+    use packetizer::codec::truehd::{
         truehd_channels, truehd_lfe, truehd_sample_rate_hz, truehd_sync_info_from_stream,
     };
     // One major-sync read yields channels, sample rate and the Atmos signal.

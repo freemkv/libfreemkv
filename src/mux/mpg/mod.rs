@@ -1,5 +1,5 @@
 //! `mpg://`: an ISO/IEC 13818-1 program stream written from the PES IR (mpg-output-design
-//! v5 §2, L2), one more `PesSink`.
+//! v5 §2, L2), one more `FrameSink`.
 //!
 //! The pack layer is regenerated: packs, SCR, mux rate, system header, PSM, PES headers
 //! and DTS. ES bytes are kept (DVD LPCM is re-packed losslessly, G8); PTS is kept exactly,
@@ -22,9 +22,9 @@ use pack::{PsmEntry, SubStreamInfo};
 use pstd::{Au, BufferSpec, Mux, Payload, PstdCounters, StreamSpec};
 
 use crate::disc::{Codec, DiscTitle, Stream as DiscStream};
-use crate::mux::codec::ns_to_ticks;
-use crate::mux::decode_ts::{DtsCounters, DtsDeriver};
-use crate::pes::{PesFrame, PesSink};
+use packetizer::codec::ns_to_ticks;
+use packetizer::decode_ts::{DtsCounters, DtsDeriver};
+use packetizer::{Frame, FrameSink};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 
@@ -125,16 +125,16 @@ pub struct MpgSink<W: Write + Send> {
     lpcm: Vec<LpcmState>,
     writer: Option<W>,
     mux: Option<Mux<W>>,
-    excluded: super::ps::UnstoredExtensions,
+    excluded: packetizer::UnstoredExtensions,
     /// Clip-join PTS correction shared with the MKV muxer and the other sinks: a
     /// multi-clip playlist's source PTS resets or jumps at each join.
-    timeline: crate::mux::timeline::TimelineContinuity,
+    timeline: packetizer::timeline::TimelineContinuity,
     origin_saturated: u64,
     frames: u64,
     /// Whether `finish()` succeeded, once it ran: a retry must not report success.
     ended: Option<bool>,
     /// The run's counters, told what damaged timestamps cost at finish.
-    flush: Option<crate::io::FlushProgress>,
+    lost: Option<packetizer::LostUnits>,
 }
 
 // The offset of the first picture start code (`00 00 01 00`): where a video AU commences
@@ -305,9 +305,9 @@ impl<W: Write + Send> MpgSink<W> {
             .get(video_track)
             .and_then(|c| c.as_deref());
         let video_out = route[video_track].ok_or(crate::error::Error::MpgNoVideoTrack)?;
-        let mut excluded = super::ps::UnstoredExtensions::new(title, "MPG");
+        let mut excluded = packetizer::UnstoredExtensions::new(title, "MPG");
         excluded.retain(|i| route[i].is_none());
-        let mut timeline = crate::mux::timeline::TimelineContinuity::with_clips(&title.clips);
+        let mut timeline = packetizer::timeline::TimelineContinuity::with_clips(&title.clips);
         // The pack clock only moves forward, so a return has to land after what is written.
         timeline.forward_only = true;
         Ok(Self {
@@ -341,7 +341,7 @@ impl<W: Write + Send> MpgSink<W> {
             timeline,
             origin_saturated: 0,
             frames: 0,
-            flush: None,
+            lost: None,
             ended: None,
         })
     }
@@ -418,8 +418,8 @@ impl<W: Write + Send> MpgSink<W> {
         // `dvd_bits_needed` packs back to 16-bit.
         let cp = self.title.codec_privates.get(self.outs[out].track);
         let wide;
-        let data = if crate::mux::codec::lpcm::output_depth(cp.and_then(|c| c.as_deref())) == 16 {
-            wide = crate::mux::codec::lpcm::widen_16(data);
+        let data = if packetizer::codec::lpcm::output_depth(cp.and_then(|c| c.as_deref())) == 16 {
+            wide = packetizer::codec::lpcm::widen_16(data);
             &wide
         } else {
             data
@@ -434,8 +434,8 @@ impl<W: Write + Send> MpgSink<W> {
         st.carry.extend_from_slice(data);
         st.bits = st
             .bits
-            .max(crate::mux::codec::lpcm::dvd_bits_needed(&st.carry));
-        let unit = crate::mux::codec::lpcm::dvd_unit_frames(channels, st.bits) * frame;
+            .max(packetizer::codec::lpcm::dvd_bits_needed(&st.carry));
+        let unit = packetizer::codec::lpcm::dvd_unit_frames(channels, st.bits) * frame;
         if flush && !st.carry.len().is_multiple_of(unit) {
             // EOF: pad the last partial unit (< 4 sample frames) with silence.
             let pad = unit - st.carry.len() % unit;
@@ -446,7 +446,7 @@ impl<W: Write + Send> MpgSink<W> {
             return Vec::new();
         }
         let mut es = Vec::with_capacity(whole);
-        crate::mux::codec::lpcm::dvd_pack(&st.carry[..whole], channels, st.bits, &mut es);
+        packetizer::codec::lpcm::dvd_pack(&st.carry[..whole], channels, st.bits, &mut es);
         let au = RelAu {
             pts: st.carry_pts,
             data: es,
@@ -699,18 +699,19 @@ impl<W: Write + Send> MpgSink<W> {
     }
 }
 
-impl<W: Write + Send> PesSink for MpgSink<W> {
-    fn write(&mut self, frame: &PesFrame) -> io::Result<()> {
+impl<W: Write + Send> FrameSink for MpgSink<W> {
+    fn write(&mut self, frame: &Frame) -> io::Result<()> {
         self.write_frame(frame, None)
     }
 
-    fn write_owned(&mut self, mut frame: PesFrame) -> io::Result<()> {
+    fn write_owned(&mut self, mut frame: Frame) -> io::Result<()> {
         let data = std::mem::take(&mut frame.data);
         self.write_frame(&frame, Some(data))
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        crate::pes::finish_once(self, |s| &mut s.ended, Self::finish_inner)
+        packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
+            .map_err(crate::error_from::of_output)
     }
 
     fn undelivered_streams(&self) -> Vec<usize> {
@@ -738,7 +739,7 @@ impl<W: Write + Send> PesSink for MpgSink<W> {
 impl<W: Write + Send> MpgSink<W> {
     // One frame; `owned` is its payload when the caller gave it up (then `frame.data` is
     // empty and is not read), so a kept frame is moved, not cloned.
-    fn write_frame(&mut self, frame: &PesFrame, mut owned: Option<Vec<u8>>) -> io::Result<()> {
+    fn write_frame(&mut self, frame: &Frame, mut owned: Option<Vec<u8>>) -> io::Result<()> {
         if self.ended.is_some() {
             return Err(crate::error::Error::StreamClosed.into());
         }
@@ -814,8 +815,8 @@ impl<W: Write + Send> MpgSink<W> {
         Ok(())
     }
 
-    pub(crate) fn set_flush(&mut self, flush: crate::io::FlushProgress) {
-        self.flush = Some(flush);
+    pub(crate) fn set_lost(&mut self, lost: packetizer::LostUnits) {
+        self.lost = Some(lost);
     }
 
     fn finish_inner(&mut self) -> io::Result<()> {
@@ -830,7 +831,7 @@ impl<W: Write + Send> MpgSink<W> {
             }
         }
         // Design §2.3 EOF: a short input is written, not failed; zero frames is MuxEmpty.
-        self.timeline.report_damaged(None, self.flush.as_ref());
+        self.timeline.report_damaged(None, self.lost.as_ref());
         self.timeline
             .check_drops(self.timeline.dropped_total(), self.frames)?;
         if self.unkeyed > 0 {

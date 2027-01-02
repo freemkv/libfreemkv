@@ -3,9 +3,9 @@
 //! It knows no output format: `fvi_sink` serializes it.
 
 use crate::disc::{ColorSpace, DiscTitle, Resolution, Stream as DiscStream, VideoStream};
-use crate::mux::codec::PictureInfo;
-use crate::mux::codec::coding::{CodingType, FieldOrder};
-use crate::pes::SourcePos;
+use packetizer::SourcePos;
+use packetizer::codec::PictureInfo;
+use packetizer::codec::coding::{CodingType, FieldOrder};
 
 // ── Format constants  ───────────────────────────────.
 
@@ -44,13 +44,13 @@ pub struct Colour {
 
 impl Colour {
     /// Derive the FVI CICP code points from a full [`VideoStream`], using the
-    /// SAME precedence as the MKV muxer ([`crate::mux::mkv::cicp_for_video`]):
+    /// SAME precedence as the MKV muxer ([`titles::cicp::cicp_for_video`]):
     /// measured CICP (authoritative) → coarse `color_space` enum + HDR-driven
     /// transfer override. This is what the sidecar must use so it never reports
     /// an SDR transfer (14) for an HDR10 BT.2020 title while the MKV container
     /// reports PQ (16) — the two sinks of one title must agree.
     pub fn from_video(v: &VideoStream) -> Self {
-        let (matrix, transfer, primaries, range) = crate::mux::mkv::cicp_for_video(v);
+        let (matrix, transfer, primaries, range) = titles::cicp::cicp_for_video(v);
         Self {
             primaries,
             transfer,
@@ -65,7 +65,7 @@ impl Colour {
     /// the title path uses [`Colour::from_video`]. Unknown colorimetry maps to
     /// code point 2 ("unspecified"), the CICP convention.
     pub fn from_color_space(cs: ColorSpace) -> Self {
-        let (matrix, transfer, primaries, range) = super::mkv::cicp_for_color_space(cs);
+        let (matrix, transfer, primaries, range) = titles::cicp::cicp_for_color_space(cs);
         Self {
             primaries,
             transfer,
@@ -195,7 +195,7 @@ impl MapHeader {
                 let (width, height) = (title.codec_privates.get(i))
                     .and_then(|c| c.as_deref())
                     .and_then(|cp| {
-                        use crate::mux::picture::{coded_picture_size, settled_picture};
+                        use packetizer::picture::{coded_picture_size, settled_picture};
                         coded_picture_size(v.codec, cp)
                             .or_else(|| settled_picture(v, cp).map(|(size, _)| size))
                     })
@@ -250,7 +250,7 @@ fn display_aspect_ratio(v: &VideoStream, w: u32, h: u32) -> (u32, u32) {
     }
 }
 
-/// One per-picture index record, distilled from a video [`PesFrame`](crate::pes::PesFrame).
+/// One per-picture index record, distilled from a video [`Frame`](packetizer::Frame).
 ///
 /// `coding` is the codec-agnostic per-picture truth ([`PictureInfo`], set by
 /// EVERY video parser that decodes coding — MPEG-2 fully, H.264/HEVC/VC-1 as
@@ -266,7 +266,7 @@ pub struct PictureRecord {
     /// coding-type only); `None` for audio/subtitle/synthetic frames.
     pub coding: Option<PictureInfo>,
     /// Random-access / keyframe flag carried for EVERY codec on the frame
-    /// (`PesFrame::keyframe`): IDR/IRAP for HEVC/H.264, the I-picture flag for
+    /// (`Frame::keyframe`): IDR/IRAP for HEVC/H.264, the I-picture flag for
     /// MPEG-2/VC-1. Drives the codec-agnostic `key` member.
     pub keyframe: bool,
     /// Presentation timestamp in `timescale` ticks (nanoseconds).

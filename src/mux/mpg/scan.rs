@@ -8,8 +8,8 @@ use crate::disc::{
     AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose,
     LabelQualifier, Resolution, SampleRate, Stream, SubtitleStream, VideoStream,
 };
-use crate::mux::codec::mpegaudio::mpa_frame_len;
 use crate::mux::ps::{PsDemuxer, PsPacket};
+use packetizer::codec::mpegaudio::mpa_frame_len;
 use std::collections::{BTreeMap, BTreeSet};
 
 // Sub-ids of E-AC-3 in private_stream_1; this crate never writes them.
@@ -194,7 +194,7 @@ fn probe_video(es: &[u8], map_type: Option<u8>) -> Option<Probed> {
 // Design §4 step 3 "MPEG audio | header + mc_header": Layer II frames from `at` go through
 // the M1 channel tracker (a CRC-verified 13818-3 mc_header run), else `None`.
 fn mc_channels(es: &[u8], at: usize) -> Option<AudioChannels> {
-    use crate::mux::codec::mp2_channels::{ChannelTracker, Header};
+    use packetizer::codec::mp2_channels::{ChannelTracker, Header};
     let mut t = ChannelTracker::default();
     let mut pos = at;
     while let Some(n) = es
@@ -274,7 +274,7 @@ fn probe_mpeg_audio(es: &[u8]) -> (Codec, AudioChannels, SampleRate) {
 fn probe_lpcm(es: &[u8]) -> (AudioChannels, SampleRate) {
     match es {
         [_, b, ..] => {
-            let hz = crate::mux::codec::lpcm::DVD_RATES[usize::from(b >> 4 & 3)];
+            let hz = packetizer::codec::lpcm::DVD_RATES[usize::from(b >> 4 & 3)];
             (
                 AudioChannels::from_count((b & 7) + 1),
                 SampleRate::from_hz(hz),

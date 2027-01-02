@@ -200,7 +200,7 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
     }
     assign_free_pids(&mut streams);
     for (d, s) in declared.iter_mut().zip(&streams) {
-        d.pid = super::super::m2ts::stream_pid(s);
+        d.pid = s.pid();
     }
 
     // Clamp the (untrusted) scale to a positive i64 for the tick→ns multiply on

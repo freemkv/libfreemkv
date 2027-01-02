@@ -6,7 +6,7 @@ use crate::consts::BD_SOURCE_PACKET_BYTES as PKT;
 use crate::error::{E_CSS_KEY_MISSING, E_MP4_INVALID, E_NO_DISC_KEY, E_NO_STREAMS, error_code};
 use crate::keys::KeyRing;
 use crate::mux::resolve::{InputOptions, input};
-use crate::pes::PesFrame;
+use packetizer::Frame;
 
 // A synthetic test key, not key material from any disc.
 const KEY: [u8; 16] = [0x5A; 16];
@@ -86,7 +86,7 @@ fn path(tag: &str) -> std::path::PathBuf {
 }
 
 // Every frame of `bytes` read as `scheme://`, and the stream's blanked-unit count.
-fn read(scheme: &str, bytes: &[u8], opts: &InputOptions) -> std::io::Result<(Vec<PesFrame>, u64)> {
+fn read(scheme: &str, bytes: &[u8], opts: &InputOptions) -> std::io::Result<(Vec<Frame>, u64)> {
     let p = path(scheme);
     std::fs::write(&p, bytes).unwrap();
     let got = (|| {
@@ -112,7 +112,7 @@ fn keyed() -> InputOptions {
     }
 }
 
-fn data(frames: &[PesFrame]) -> Vec<Vec<u8>> {
+fn data(frames: &[Frame]) -> Vec<Vec<u8>> {
     frames.iter().map(|f| f.data.clone()).collect()
 }
 

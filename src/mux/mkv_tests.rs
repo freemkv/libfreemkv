@@ -2,6 +2,7 @@ use super::*;
 use crate::test_util::parts;
 use crate::test_util::parts::{pes_frame, pes_packet, video_stream};
 use std::io::Cursor;
+use titles::cicp::*;
 
 // Keyframe flags must survive a write→read round-trip for frames that carry a per-frame
 // DURATION (the BlockGroup path). Regression test.
@@ -71,17 +72,17 @@ fn keyframe_survives_roundtrip_for_duration_bearing_frames() {
     }
 
     let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
-    let f0 = crate::pes::PesSource::read(&mut s).unwrap().unwrap();
+    let f0 = packetizer::FrameSource::read(&mut s).unwrap().unwrap();
     assert!(
         f0.keyframe,
         "BlockGroup I-frame must read back keyframe=true"
     );
-    let f1 = crate::pes::PesSource::read(&mut s).unwrap().unwrap();
+    let f1 = packetizer::FrameSource::read(&mut s).unwrap().unwrap();
     assert!(
         !f1.keyframe,
         "BlockGroup P-frame must read back keyframe=false"
     );
-    let f2 = crate::pes::PesSource::read(&mut s).unwrap().unwrap();
+    let f2 = packetizer::FrameSource::read(&mut s).unwrap().unwrap();
     assert!(
         !f2.keyframe,
         "BlockGroup B-frame must read back keyframe=false"
@@ -109,12 +110,12 @@ fn keyframe_survives_roundtrip_for_simple_blocks() {
     let data = muxer.writer.into_inner();
 
     let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
-    let f0 = crate::pes::PesSource::read(&mut s).unwrap().unwrap();
+    let f0 = packetizer::FrameSource::read(&mut s).unwrap().unwrap();
     assert!(
         f0.keyframe,
         "SimpleBlock keyframe must read back keyframe=true"
     );
-    let f1 = crate::pes::PesSource::read(&mut s).unwrap().unwrap();
+    let f1 = packetizer::FrameSource::read(&mut s).unwrap().unwrap();
     assert!(
         !f1.keyframe,
         "SimpleBlock non-keyframe must read back keyframe=false"
@@ -151,28 +152,28 @@ fn mkvstream_preserves_video_keyframe_after_audio_preroll() {
     // 5 audio frames arrive first (realistic pre-video buffering).
     for i in 0..5u32 {
         let f = pes_frame(1, i as i64 * 32_000_000, false, vec![0xCC; 768]);
-        crate::pes::PesSink::write(&mut s, &f).unwrap();
+        packetizer::FrameSink::write(&mut s, &f).unwrap();
     }
     // Then the true video keyframe — duration-bearing, as MPEG-2 always is,
     // so it is written as a BlockGroup (where the keyframe bit is reserved).
-    let vf = crate::pes::PesFrame {
+    let vf = packetizer::Frame {
         duration_ns: Some(33_366_667),
         ..pes_frame(0, 0, true, vec![0xAA; 188_459])
     };
-    crate::pes::PesSink::write(&mut s, &vf).unwrap();
-    crate::pes::PesSink::finish(&mut s).unwrap();
+    packetizer::FrameSink::write(&mut s, &vf).unwrap();
+    packetizer::FrameSink::finish(&mut s).unwrap();
     drop(s);
 
     let f = std::fs::File::open(&path).unwrap();
     let mut r = crate::mux::mkvstream::MkvStream::open(f).unwrap();
-    let f0 = crate::pes::PesSource::read(&mut r).unwrap().unwrap();
+    let f0 = packetizer::FrameSource::read(&mut r).unwrap().unwrap();
     assert_eq!(f0.track, 0, "first readback frame must be track 0 (video)");
     assert!(
         f0.keyframe,
         "video keyframe written with 5 audio frames ahead of it must read back keyframe=true"
     );
     for i in 0..5 {
-        let audio = crate::pes::PesSource::read(&mut r)
+        let audio = packetizer::FrameSource::read(&mut r)
             .unwrap()
             .expect("buffered audio must survive");
         assert_eq!(audio.track, 1);
@@ -180,7 +181,7 @@ fn mkvstream_preserves_video_keyframe_after_audio_preroll() {
         assert_eq!(audio.data, vec![0xCC; 768]);
     }
     assert!(
-        crate::pes::PesSource::read(&mut r).unwrap().is_none(),
+        packetizer::FrameSource::read(&mut r).unwrap().is_none(),
         "trigger frame must not be duplicated"
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -558,7 +559,7 @@ fn flag_interlaced_is_patched_to_the_whole_stream_scan_majority() {
             None,
             None,
             None,
-            Some(crate::mux::codec::FieldOrder::Progressive),
+            Some(packetizer::codec::FieldOrder::Progressive),
         )
         .unwrap();
     for (i, pts) in [40_000_000i64, 80_000_000, 120_000_000].iter().enumerate() {
@@ -571,7 +572,7 @@ fn flag_interlaced_is_patched_to_the_whole_stream_scan_majority() {
                 None,
                 None,
                 None,
-                Some(crate::mux::codec::FieldOrder::Tff),
+                Some(packetizer::codec::FieldOrder::Tff),
             )
             .unwrap();
     }
@@ -634,7 +635,7 @@ fn mpeg2_default_duration_follows_the_measured_frame_period() {
 // filled from the majority field order: TFF and BFF titles must not swap.
 #[test]
 fn reserved_field_order_follows_the_measured_majority() {
-    use crate::mux::codec::FieldOrder;
+    use packetizer::codec::FieldOrder;
     use std::sync::{Arc, Mutex};
     for (scan, want) in [
         (FieldOrder::Tff, ebml::FIELD_ORDER_TFF),
@@ -2035,8 +2036,8 @@ fn cue_count_equals_cluster_count_blockgroup_vfr() {
     // DVD (MPEG-2) seek-index regression: VFR frames are BlockGroups (not the
     // SimpleBlocks prior cue tests cover), which must still emit one cue per cluster
     // or a DVD MKV scrubs nowhere. Driven by the REAL `Mpeg2Parser` end-to-end.
-    use crate::mux::codec::CodecParser;
-    use crate::mux::codec::mpeg2::Mpeg2Parser;
+    use packetizer::codec::CodecParser;
+    use packetizer::codec::mpeg2::Mpeg2Parser;
 
     // Minimal MPEG-2 ES builders (mirroring the mpeg2 parser's own test
     // fixtures): a 720x480 / 29.97 sequence header, a GOP delimiter, and a
@@ -2067,7 +2068,7 @@ fn cue_count_equals_cluster_count_blockgroup_vfr() {
     let mut parser = Mpeg2Parser::new();
     let field_ns = 1_000_000_000i64 * 1001 / 30000 / 2;
     let frame_ns = 2 * field_ns;
-    let mut frames: Vec<crate::mux::codec::Frame> = Vec::new();
+    let mut frames: Vec<packetizer::codec::AccessUnit> = Vec::new();
     // 80 GOPs × 12 frames ≈ 32 s of video — well past the 2 s cluster span,
     // so many clusters open and every one must carry a cue.
     let gop_len = 12u16;
@@ -2354,11 +2355,15 @@ fn application_stamp_width_preserves_frames_and_seek_offsets() {
         }
         let mut source = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
         for (_, keyframe, expected) in frames {
-            let frame = crate::pes::PesSource::read(&mut source).unwrap().unwrap();
+            let frame = packetizer::FrameSource::read(&mut source).unwrap().unwrap();
             assert_eq!(frame.keyframe, keyframe);
             assert_eq!(frame.data, expected);
         }
-        assert!(crate::pes::PesSource::read(&mut source).unwrap().is_none());
+        assert!(
+            packetizer::FrameSource::read(&mut source)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -2456,7 +2461,7 @@ fn no_tags_voids_their_seekhead_entry() {
             .all(|(id, _)| *id != ebml::TAGS)
     );
     let mut source = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
-    let frame = crate::pes::PesSource::read(&mut source).unwrap().unwrap();
+    let frame = packetizer::FrameSource::read(&mut source).unwrap().unwrap();
     assert_eq!(frame.data, vec![0xAAu8; 16]);
 }
 
@@ -3402,7 +3407,7 @@ fn dolby_vision_config_high_level_sets_byte2_low_bit() {
 
 #[test]
 fn muxed_frames_round_trip_through_reader() {
-    use crate::pes::PesSource as _;
+    use packetizer::FrameSource as _;
     let tracks = [make_video_track(), make_audio_track()];
     // Two video keyframes + interleaved audio, all within one cluster.
     let frames = vec![
@@ -3524,7 +3529,7 @@ fn video_colour_element_emitted_only_when_hdr_metadata_present() {
 // exact H.265 → Matroska unit conversions.
 #[test]
 fn video_emits_hdr10_mastering_and_cll_with_correct_scaling() {
-    use crate::mux::codec::Hdr10Metadata;
+    use packetizer::codec::Hdr10Metadata;
 
     // Raw SEI integers (SEI primary order G, B, R):
     //   primaries chromaticity ×0.00002, luminance ×0.0001, CLL/FALL verbatim.
@@ -3613,7 +3618,7 @@ fn mastering_only_hdr10_omits_max_cll_and_max_fall() {
     v.colour_matrix = 9;
     v.colour_transfer = 16;
     v.colour_primaries = 9;
-    v.hdr10 = Some(crate::mux::codec::Hdr10Metadata {
+    v.hdr10 = Some(packetizer::codec::Hdr10Metadata {
         display_primaries_x: [8500, 6550, 35400],
         display_primaries_y: [39850, 2300, 14600],
         white_point_x: 15635,
@@ -4161,15 +4166,15 @@ fn mp2_channels_written(claimed: u8, frames: &[Vec<u8>]) -> (u8, Vec<String>) {
     (tracks[ch + 2], diag)
 }
 
-fn mp2(s: super::super::codec::mp2_channels::tests::Spec) -> Vec<u8> {
-    super::super::codec::mp2_channels::tests::write(s).0
+fn mp2(s: packetizer::test_util::mp2::Spec) -> Vec<u8> {
+    packetizer::test_util::mp2::write(s).0
 }
 
-use super::super::codec::mp2_channels::tests::{MC_3_2_LFE, Mc, STEREO_256, Spec};
+use packetizer::test_util::mp2::{MC_3_2_LFE, Mc, STEREO_256, Spec};
 
 // 13818-3 §2.5.3.1 CRC-gated, committed after RUN_FRAMES matching frames in a row.
 fn run(f: Vec<u8>) -> Vec<Vec<u8>> {
-    vec![f; super::super::codec::mp2_channels::RUN_FRAMES as usize]
+    vec![f; packetizer::codec::mp2_channels::RUN_FRAMES as usize]
 }
 
 fn mc_frame(mc: Mc) -> Vec<u8> {
@@ -4388,7 +4393,7 @@ fn channels_after(codec: &'static str, declared: u8, frames: &[&[u8]]) -> Option
 
 #[test]
 fn dts_channels_come_from_the_bitstream() {
-    use super::super::codec::dts::tests::dts_au;
+    use packetizer::test_util::dts::dts_au;
     // Blu-ray playlists describe DTS-HD as "stereo + multichannel": the count arrives
     // unknown (0) and was omitted, which Matroska reads as 1.
     let hd_7_1 = dts_au(9, 1, false, Some(8)); // 5.1 core + EXSS total of 8
@@ -4406,7 +4411,7 @@ fn dts_channels_come_from_the_bitstream() {
 // a later frame cannot change it.
 #[test]
 fn dts_channels_come_from_the_first_readable_frame() {
-    use super::super::codec::dts::tests::dts_au;
+    use packetizer::test_util::dts::dts_au;
     let hd_7_1 = dts_au(9, 1, false, Some(8));
     let stereo = dts_au(2, 0, false, None);
     let junk = [0u8; 16];
@@ -4428,7 +4433,7 @@ fn dts_channels_come_from_the_first_readable_frame() {
 // bitstream disagrees with is warned about.
 #[test]
 fn dts_channels_warn_only_when_a_declared_count_is_wrong() {
-    use super::super::codec::dts::tests::dts_au;
+    use packetizer::test_util::dts::dts_au;
     let hd_7_1 = dts_au(9, 1, false, Some(8));
     let warns = |declared| {
         let (got, ev) =
@@ -5233,7 +5238,7 @@ impl Seek for SharedBuf {
 // declared A_AC3 / S_HDMV/PGS / V_MPEG2; the mappable tracks keep their frames.
 #[test]
 fn mkv_stream_leaves_out_unmappable_codecs() {
-    use crate::pes::{PesSink as _, PesSource as _};
+    use packetizer::{FrameSink as _, FrameSource as _};
     let audio = |codec| crate::disc::Stream::Audio(parts::audio_stream(0x1100, codec));
     let sub = |codec| crate::disc::Stream::Subtitle(parts::subtitle_stream(0x1200, codec));
     let mut v = uhd_video(HdrFormat::Sdr, ColorSpace::Bt709);
@@ -5643,7 +5648,7 @@ fn cluster_sizes_are_unknown_until_finish_then_exact_and_seekable() {
     assert!(fields.iter().all(|(_, f)| *f == UNKNOWN_SIZE));
     let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(cut.clone())).unwrap();
     let mut read = 0u64;
-    while crate::pes::PesSource::read(&mut s).unwrap().is_some() {
+    while packetizer::FrameSource::read(&mut s).unwrap().is_some() {
         read += 1;
     }
     assert_eq!(read, written, "a cut-short file reads back whole");
@@ -5691,7 +5696,7 @@ fn cluster_sizes_are_unknown_until_finish_then_exact_and_seekable() {
 }
 
 // Issue #123. A VC-1 track is `V_MS/VFW/FOURCC`, whose block timestamps every player and
-// muxer reads as DTS (FFmpeg `ms_compat`, VLC `b_dts_only`, mkvmerge, GStreamer): the
+// muxer reads as DTS: the
 // blocks must rise in decode order, and the reader must rebuild the PTS from them.
 #[test]
 fn vc1_vfw_blocks_carry_decode_order_timestamps_and_read_back_their_pts() {
@@ -5708,7 +5713,7 @@ fn vc1_vfw_blocks_carry_decode_order_timestamps_and_read_back_their_pts() {
     // Decode order I P B B P B B; display slots one frame (3 750 ticks) apart from 1 s.
     let slots = [1i64, 4, 2, 3, 7, 5, 6];
     let types = [0xC0u8, 0x00, 0x80, 0x80, 0x00, 0x80, 0x80];
-    let pts = |slot: i64| crate::mux::codec::pts_to_ns(90_000 + slot * 3_750);
+    let pts = |slot: i64| packetizer::codec::pts_to_ns(90_000 + slot * 3_750);
     let shared = Arc::new(Mutex::new(Cursor::new(Vec::new())));
     // The fixture app stamp: not a freemkv release that wrote VC-1 PTS.
     let mut muxer =
@@ -5745,7 +5750,7 @@ fn vc1_vfw_blocks_carry_decode_order_timestamps_and_read_back_their_pts() {
 
     let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
     let mut back = Vec::new();
-    while let Some(f) = crate::pes::PesSource::read(&mut s).unwrap() {
+    while let Some(f) = packetizer::FrameSource::read(&mut s).unwrap() {
         back.push(f.pts);
     }
     assert_eq!(back.len(), slots.len());
@@ -5800,7 +5805,7 @@ fn mux_stamped(
 fn read_back_pts(data: &[u8], track: usize) -> Vec<i64> {
     let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data.to_vec())).unwrap();
     let mut out = Vec::new();
-    while let Some(f) = crate::pes::PesSource::read(&mut s).unwrap() {
+    while let Some(f) = packetizer::FrameSource::read(&mut s).unwrap() {
         if f.track == track {
             out.push(f.pts);
         }
@@ -5938,7 +5943,7 @@ fn truehd_au(format_info: u32) -> Vec<u8> {
 
 // (codec, stereo frame, multichannel frame, its channel count)
 fn channel_fixture() -> [(&'static str, Vec<u8>, Vec<u8>, u8); 3] {
-    use super::super::codec::dts::tests::dts_au;
+    use packetizer::test_util::dts::dts_au;
     [
         (ebml::CODEC_AC3, AC3_2_0.to_vec(), AC3_5_1.to_vec(), 6),
         (
@@ -6033,10 +6038,10 @@ fn the_default_audio_language_option_reaches_the_output_file() {
     for i in 0..10i64 {
         for track in 0..2 {
             let frame = pes_frame(track, i * 32_000_000, true, AC3_2_0.to_vec());
-            crate::pes::PesSink::write(&mut s, &frame).unwrap();
+            packetizer::FrameSink::write(&mut s, &frame).unwrap();
         }
     }
-    crate::pes::PesSink::finish(&mut s).unwrap();
+    packetizer::FrameSink::finish(&mut s).unwrap();
     drop(s);
 
     let defaults = |lang: Option<&str>| -> Vec<bool> {
@@ -6232,7 +6237,7 @@ fn vc1_blocks_rise_across_a_real_gap_and_a_picture_far_behind() {
 // A DTS access unit whose extension substream states no channel total (no static fields):
 // a 5.1 core that may be the core of a 7.1 stream.
 fn dts_hd_au_without_a_total() -> Vec<u8> {
-    let mut au = super::super::codec::dts::tests::dts_au(9, 1, false, Some(8));
+    let mut au = packetizer::test_util::dts::dts_au(9, 1, false, Some(8));
     // bStaticFieldsPresent, bit 67 of the extension behind the 96-byte core.
     au[96 + 8] &= !0x10;
     au
@@ -6243,7 +6248,7 @@ fn dts_hd_au_without_a_total() -> Vec<u8> {
 // count: a feature made of them does not lose to a stereo bumper.
 #[test]
 fn dts_hd_frames_without_a_readable_total_yield_only_to_a_larger_one() {
-    use super::super::codec::dts::tests::dts_au;
+    use packetizer::test_util::dts::dts_au;
     let core_only = dts_hd_au_without_a_total();
     let full = dts_au(9, 1, false, Some(8));
     for frames in [
@@ -6429,7 +6434,7 @@ fn one_audio_timestamp_far_ahead_does_not_pin_the_frames_after_it() {
 
 #[test]
 fn one_stray_larger_total_does_not_outvote_the_core_counts() {
-    use super::super::codec::dts::tests::dts_au;
+    use packetizer::test_util::dts::dts_au;
     let core_only = dts_hd_au_without_a_total();
     let full = dts_au(9, 1, false, Some(8));
     let frames: Vec<&[u8]> = std::iter::repeat_n(core_only.as_slice(), 60)
@@ -6458,7 +6463,7 @@ fn finish_does_not_seek_per_cue() {
 // A title whose first coded picture has the other field order than the rest.
 #[test]
 fn a_field_order_written_from_the_first_picture_follows_the_majority() {
-    use crate::mux::codec::FieldOrder;
+    use packetizer::codec::FieldOrder;
     for (header, scans, want) in [
         (
             ebml::FIELD_ORDER_BFF,
@@ -6698,8 +6703,8 @@ fn film_with_lost_pictures_is_still_found() {
 // A field picture on its own is half a frame: the rate stays the frame rate.
 #[test]
 fn field_pictures_do_not_double_the_declared_rate() {
-    use crate::mux::codec::PictureInfo;
-    use crate::mux::codec::coding::{CodingType, Mpeg2Coding};
+    use packetizer::codec::PictureInfo;
+    use packetizer::codec::coding::{CodingType, Mpeg2Coding};
     let field = PictureInfo::mpeg2(
         CodingType::P,
         Mpeg2Coding {
@@ -6826,7 +6831,7 @@ fn a_damaged_keyframe_leaves_no_cue_and_costs_no_later_one() {
 
 #[test]
 fn a_dts_track_whose_frames_state_no_channel_count_is_said() {
-    use super::super::codec::dts::tests::dts_au;
+    use packetizer::test_util::dts::dts_au;
     let said = |frame: &[u8]| {
         let (got, ev) = crate::testlog::capture(|| channels_written(ebml::CODEC_DTS, 0, frame));
         let n = ev

@@ -119,7 +119,7 @@ fn layout_text((channels, lfe): Layout) -> Option<String> {
 
 // The layout of the first TrueHD major sync in `data`.
 pub(super) fn truehd_layout(data: &[u8]) -> Option<Layout> {
-    use super::codec::truehd::{truehd_channels, truehd_lfe, truehd_sync_info_from_stream};
+    use packetizer::codec::truehd::{truehd_channels, truehd_lfe, truehd_sync_info_from_stream};
     let info = truehd_sync_info_from_stream(data)?.format_info;
     Some((truehd_channels(info)?, truehd_lfe(info)))
 }
@@ -224,7 +224,7 @@ pub(super) enum ChannelSource {
     /// MPEG audio header `mode`, plus a CRC-verified 13818-3 `mc_header` (§2.5.3.1).
     // Not gated on IFO coding mode 3: mode 2 is "MPEG-1 or MPEG-2 without extension bit stream"
     // (EP0867877A2), i.e. ext '0' multichannel; §2.5.3.1's mandatory CRC-check is the gate.
-    MpegLayerII(super::codec::mp2_channels::ChannelTracker),
+    MpegLayerII(packetizer::codec::mp2_channels::ChannelTracker),
     /// DTS-HD extension substream total, else core `AMODE` + `LFF` + XCh.
     Dts,
     /// TrueHD major sync channel count.
@@ -243,7 +243,7 @@ pub(super) struct PgsForcedFixup {
     pub(super) initial_forced: bool,
     /// Shared forced-narrative classifier fed the track's display sets. The same
     /// type drives the `info`-time forced probe, so both classify identically.
-    pub(super) tracker: super::codec::pgs::ForcedTracker,
+    pub(super) tracker: packetizer::codec::pgs::ForcedTracker,
 }
 
 // Deferred FlagInterlaced correction state for one video track: every

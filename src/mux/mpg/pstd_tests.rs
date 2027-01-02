@@ -393,7 +393,7 @@ fn an_audio_frame_that_fits_goes_whole() {
 
 #[test]
 fn lpcm_unit_is_the_packed_byte_size_of_one_unit() {
-    use crate::mux::codec::lpcm::dvd_unit_frames;
+    use packetizer::codec::lpcm::dvd_unit_frames;
     for ch in [1usize, 2, 3, 5, 6, 8] {
         let f = dvd_unit_frames(ch, 24);
         assert_eq!(lpcm_unit_for_test(ch, 16), 2 * ch, "16-bit, {ch} ch");

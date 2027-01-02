@@ -85,3 +85,25 @@ fn an_error_of_css_keeps_the_code_it_always_had() {
         assert_eq!(Error::from(error).code(), code, "{text}");
     }
 }
+
+#[test]
+fn an_error_of_packetizer_keeps_the_code_it_always_had() {
+    use packetizer::Error as P;
+    for (error, code) in [
+        (P::Closed, E_STREAM_CLOSED),
+        (P::NothingWritten, E_SINK_WROTE_NOTHING),
+        (
+            P::MostDropped {
+                dropped: 3,
+                written: 2,
+            },
+            E_SEAM_PLAN_DROPPED_MOST,
+        ),
+    ] {
+        let io = crate::error_from::of_output(error.into());
+        assert_eq!(error_code(&io), Some(code));
+        assert_eq!(Error::from(io).code(), code);
+    }
+    let other = crate::error_from::of_output(std::io::ErrorKind::StorageFull.into());
+    assert_eq!(other.kind(), std::io::ErrorKind::StorageFull);
+}

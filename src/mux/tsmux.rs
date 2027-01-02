@@ -4,15 +4,15 @@
 //! packets. Each frame is wrapped in a PES header, split into TS packets,
 //! and prepended with the 4-byte TP_extra_header.
 
-use super::codec::ns_to_ticks;
-use super::decode_ts::{DtsCounters, DtsDeriver};
-use super::hevc::{
-    KeyLoss, append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets,
-    cut_tail, has_nal, hvcc_to_annex_b, nal_length_size, prefixed_nals,
-};
 use super::mpg::pack::{push_times, ts_bytes};
 use super::ps::EXTENDED_STREAM_ID;
 use crate::disc::Codec;
+use packetizer::codec::ns_to_ticks;
+use packetizer::decode_ts::{DtsCounters, DtsDeriver};
+use packetizer::hevc::{
+    KeyLoss, append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets,
+    cut_tail, has_nal, hvcc_to_annex_b, nal_length_size, prefixed_nals,
+};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, Write};

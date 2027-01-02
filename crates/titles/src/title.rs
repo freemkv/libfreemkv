@@ -69,7 +69,7 @@ pub struct Clip {
     /// concatenation of the title's extents, in the order the mux reads them.
     /// `None` when it could not be determined. This is PROVENANCE: during an
     /// overlap, two clips' mark ranges can share a timestamp, so a frame's
-    /// source byte offset (`PesFrame::source`) — which falls in exactly one
+    /// source byte offset (`Frame::source`) — which falls in exactly one
     /// clip's span — is used for assignment instead of timestamps alone.
     pub feed_span: Option<(u64, u64)>,
     /// The in/out marks run on the clock the clip's PES timestamps run on, so a mux can cut

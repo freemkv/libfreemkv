@@ -355,12 +355,10 @@ fn m2ts_pes_frame_roundtrip() {
     };
 
     let mut buf = Vec::new();
-    frame.serialize(&mut buf).unwrap();
+    libfreemkv::pes::serialize(&frame, &mut buf).unwrap();
 
     let mut cursor = Cursor::new(&buf);
-    let restored = libfreemkv::pes::PesFrame::deserialize(&mut cursor)
-        .unwrap()
-        .unwrap();
+    let restored = libfreemkv::pes::deserialize(&mut cursor).unwrap().unwrap();
 
     assert_eq!(restored.track, frame.track);
     assert_eq!(restored.pts, frame.pts);
