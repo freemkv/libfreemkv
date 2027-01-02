@@ -99,17 +99,8 @@ fn clear_whole_disc_names_raw_image_hash_is_unchanged() {
     use sha2::{Digest, Sha256};
 
     let fx = clear_fixture(false);
-    let dest = tempfile::tempdir().unwrap();
-    let raw = dest.path().join("raw.iso");
     let mut reader = crate::whole_disc::raw_whole_disc_reader(fx.img.source());
-    crate::write_image(
-        &mut reader,
-        &raw,
-        fx.disc.capacity_sectors,
-        &crate::Ctx::default(),
-    )
-    .unwrap();
-    let raw = std::fs::read(raw).unwrap();
+    let raw = crate::test_util::read_image(&mut reader, fx.disc.capacity_sectors).unwrap();
     assert_eq!(Sha256::digest(&raw), Sha256::digest(&fx.img.image));
     assert_eq!(raw, fx.img.image);
 }

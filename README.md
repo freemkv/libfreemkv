@@ -99,7 +99,7 @@ URLs use the `scheme://path` format. Bare paths are rejected.
 | `stdio://` (StdioStream) | Yes (stdin) | Yes (stdout) | Raw byte pipe |
 | `null://` (NullStream) | -- | Yes | Discard sink (byte counter for benchmarks) |
 
-`iso://` and `dir://` are written by whole-disc copies (`write_image`, `Disc::extract_tree`), not by `output()`, which
+`iso://` and `dir://` are written by whole-disc copies (`freemkv_engine::copy`, `Disc::extract_tree`), not by `output()`, which
 refuses them with `StreamReadOnly`.
 
 There are also output-only schemes for per-track files (`demux://`, `video://`, `audio://`, `sub://`) and for

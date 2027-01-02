@@ -1,8 +1,8 @@
 //! The tree sink (pipeline design §2.2, slice 7): where a whole-disc copy to `dir://` goes.
-//! A block sink takes sectors; a tree sink takes the disc's files, one at a time, and lays
+//! It takes the disc's files, one at a time, and lays
 //! them out as the decrypted folder: host-safe names, no two disc paths on one host file,
 //! each file written `<name>.partial` and published by rename once whole. The disc's
-//! original directories and metadata are preserved. [`open_tree_sink`] opens one from a URL.
+//! original directories and metadata are preserved.
 
 use crate::error::{Error, Result};
 use crate::halt::Halt;
@@ -540,17 +540,6 @@ fn write_failed(e: io::Error) -> Error {
             errno: source.raw_os_error(),
         },
         typed => typed,
-    }
-}
-
-/// Open the tree output `url` (`dir://<path>`); `force` writes into a non-empty folder.
-/// Any other scheme is [`Error::StreamUrlInvalid`].
-pub fn open_tree_sink(url: &str, force: bool) -> Result<TreeSink> {
-    match crate::mux::parse_url(url) {
-        crate::mux::StreamUrl::Dir { path } => TreeSink::create(&path, force),
-        _ => Err(Error::StreamUrlInvalid {
-            url: url.to_string(),
-        }),
     }
 }
 

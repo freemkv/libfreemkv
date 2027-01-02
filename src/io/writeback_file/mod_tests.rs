@@ -702,7 +702,7 @@ fn an_opened_file_counts_its_length() {
 // A device with no sync operation has nothing to flush.
 #[test]
 fn the_null_device_syncs() {
-    let mut w = WritebackFile::create(crate::io::block_sink::null_device()).unwrap();
+    let mut w = WritebackFile::create(crate::io::null_device()).unwrap();
     w.write_all(b"discarded").unwrap();
     w.sync_all().unwrap();
 }

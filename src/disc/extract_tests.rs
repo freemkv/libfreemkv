@@ -1323,7 +1323,11 @@ fn css_two_vts_groups_do_not_cross_contaminate_keys() {
     let mut prepared = crate::keys::KeyRing::none()
         .whole_disc_reader(&d, &mut disc as &mut dyn SectorSource, None)
         .unwrap();
-    crate::write_image(&mut prepared, &image, cap, &crate::ctx::Ctx::default()).unwrap();
+    std::fs::write(
+        &image,
+        crate::test_util::read_image(&mut prepared, cap).unwrap(),
+    )
+    .unwrap();
     let mut image_reader = crate::io::file_sector_source::FileSectorSource::open(&image).unwrap();
     let chained = out.path().join("chained");
     let result = d

@@ -24,9 +24,9 @@ pub enum SourceKind {
 pub enum SinkKind {
     /// A PES sink, opened by [`super::output`].
     Pes,
-    /// A sector image, opened by [`crate::io::open_block_sink`].
+    /// A sector image, written by a whole-disc copy.
     Block,
-    /// A file tree, opened by [`crate::io::open_tree_sink`].
+    /// A file tree, written by [`crate::Disc::extract_tree`].
     Tree,
 }
 

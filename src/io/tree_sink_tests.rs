@@ -5,16 +5,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[test]
-fn a_dir_url_opens_a_tree_sink_and_other_schemes_do_not() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("tree");
-    let sink = open_tree_sink(&format!("dir://{}", out.display()), false).unwrap();
-    assert_eq!(sink.dest(), out.as_path());
-    assert!(out.is_dir());
-    assert!(open_tree_sink("iso:///tmp/x.iso", false).is_err());
-}
-
-#[test]
 fn a_published_file_has_its_declared_length_and_no_partial() {
     let dir = tempfile::tempdir().unwrap();
     let sink = TreeSink::create(dir.path(), false).unwrap();

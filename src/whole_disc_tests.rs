@@ -530,3 +530,33 @@ fn unit_aligned_keeps_the_scratch_of_a_widened_full_batch() {
         .unwrap();
     assert_eq!(r.scratch.capacity(), 0, "a one-off wide read's scratch");
 }
+
+// An AACS whole-disc copy through the keyed reader, whatever each file's grid, gives the
+// plaintext byte for byte (CPI cleared in the keyed file only).
+#[test]
+fn a_keyed_copy_reads_the_plaintext_image() {
+    use crate::test_util::{BdFile, encrypted_bd_image, keyed_reader, read_image, unit_key_ro};
+    let key = [0x2D; 16];
+    let inf = unit_key_ro(crate::aacs::mkb::AacsVersion::V10, &[[0u8; 16]], &[1]);
+    let img = encrypted_bd_image(
+        &[
+            BdFile::new("BDMV/STREAM/00001.m2ts", 1700 * 3, Some(key)),
+            BdFile::new("BDMV/STREAM/00002.m2ts", 31, None),
+        ],
+        &inf,
+    );
+    let (start, sectors) = img.files[0];
+    let mut want = img.plain.clone();
+    let at = start as usize * SECTOR_BYTES;
+    for p in want[at..at + sectors as usize * SECTOR_BYTES]
+        .chunks_mut(crate::consts::BD_SOURCE_PACKET_BYTES)
+    {
+        p[0] &= 0x3F;
+    }
+    let mut r = keyed_reader(img.source(), key, &[(start, start + sectors)]);
+    let cap = (img.image.len() / SECTOR_BYTES) as u32;
+    assert!(
+        read_image(&mut r, cap).expect("copy") == want,
+        "start {start}"
+    );
+}

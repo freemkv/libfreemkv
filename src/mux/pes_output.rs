@@ -91,8 +91,7 @@ impl<'u> PesOutput<'u> {
             StreamUrl::Chapters { path } => PesOutput::Chapters(path),
             StreamUrl::Json { path } => PesOutput::Json(path),
             StreamUrl::Unknown { raw } => return Err(Error::StreamUrlInvalid { url: raw.clone() }),
-            // `iso://`/`dir://` are written whole-disc (`crate::io::open_block_sink`,
-            // `crate::io::open_tree_sink`); `disc://` is input only.
+            // `iso://`/`dir://` are written by whole-disc copies; `disc://` is input only.
             StreamUrl::Disc { .. } | StreamUrl::Iso { .. } | StreamUrl::Dir { .. } => {
                 return Err(Error::StreamReadOnly);
             }

@@ -375,8 +375,7 @@ pub(crate) fn merge_ranges(ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 
 /// Reads through `inner` on each content file's AACS unit grid: a read touching a span
 /// is widened to whole units of that span. Sweep batches and patch's single-sector reads
-/// are not unit multiples; `write_image` batches are, but sit on LBA 0's grid, which a file
-/// need not share. A unit whose head lies outside its span fails loud, unless no key is held
+/// are not unit multiples, and a batch from LBA 0 is not on the grid of every file. A unit whose head lies outside its span fails loud, unless no key is held
 /// and its sectors there are clear TS. A key set's reader also fails the head of a unit its
 /// span cuts off when that head is flagged and not clear TS: it is ciphertext.
 /// An image copy fails neither: it blanks and counts a cut-off part that is ciphertext.
