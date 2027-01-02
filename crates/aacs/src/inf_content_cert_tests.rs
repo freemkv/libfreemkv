@@ -65,3 +65,21 @@ fn a_hash_is_read_only_from_a_section_of_the_known_layout() {
     let cert = parse_content_cert(&uhd).unwrap();
     assert_eq!((cert.id, cert.bdj_root_hash), (None, None));
 }
+
+#[test]
+fn an_aacs_2_certificate_gives_its_id_and_bdj_root() {
+    let mut cert = vec![0u8; 26 + 102 + 64];
+    cert[0] = 0x10;
+    cert[14..20].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+    cert[25] = 102;
+    let none = parse_aacs2_cert(&cert).expect("certificate");
+    assert_eq!((none.id, none.bdj_root_hash), ([1, 2, 3, 4, 5, 6], None));
+    cert[60..92].fill(0xC7);
+    let with = parse_aacs2_cert(&cert).expect("certificate");
+    assert_eq!(with.bdj_root_hash, Some([0xC7; 32]));
+    cert[25] = 65;
+    assert_eq!(parse_aacs2_cert(&cert), Some(none), "no room for a hash");
+    cert[0] = 0;
+    assert_eq!(parse_aacs2_cert(&cert), None, "AACS 1");
+    assert_eq!(parse_aacs2_cert(&cert[..19]), None);
+}

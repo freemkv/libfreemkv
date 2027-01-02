@@ -353,6 +353,30 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
     })
 }
 
+/// What the certificate of an AACS 2 disc seems to say. Its layout is not published: this is how
+/// players read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Aacs2Cert {
+    /// The Content Certificate ID, as in AACS 1.
+    pub id: [u8; 6],
+    /// The SHA-256 of the BD-J root certificate. `None` when the disc has none.
+    pub bdj_root_hash: Option<[u8; 32]>,
+}
+
+/// Reads the certificate (`ContentXXX.cer`) of an AACS 2 disc, `None` for any other.
+pub fn parse_aacs2_cert(data: &[u8]) -> Option<Aacs2Cert> {
+    if parse_content_cert(data)?.version == AacsVersion::V10 {
+        return None;
+    }
+    // 34 bytes of zeros, the hash, 34 more, then the number of CPS units and a hash for each.
+    let specific = u16::from_be_bytes(*data.get(24..)?.first_chunk()?);
+    let hash = data.get(60..).and_then(<[u8]>::first_chunk).copied();
+    Some(Aacs2Cert {
+        id: data[14..20].try_into().ok()?,
+        bdj_root_hash: hash.filter(|hash| specific >= 66 && *hash != [0; 32]),
+    })
+}
+
 // `[BD]` Table 2-1: the format-specific section (its length at byte 24) is a manifest hash, the
 // BD-J root hash (zeros: no such certificate), and a count of CPS units with a hash for each.
 fn bdj_root_hash(cert: &[u8]) -> Option<[u8; 20]> {

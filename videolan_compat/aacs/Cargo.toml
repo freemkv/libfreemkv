@@ -1,0 +1,29 @@
+[package]
+name = "freemkv-compat-aacs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "The C functions of libaacs on top of the crate aacs"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "aacs"
+crate-type = ["cdylib", "staticlib"]
+# Its documentation is the C header.
+doc = false
+doctest = false
+
+[dependencies]
+aacs = { workspace = true }
+udf = { workspace = true }
+# The random numbers of a device binding.
+getrandom = "0.4"
+# The allocator that a C program frees with.
+libc = "0.2"
+
+[dev-dependencies]
+aacs = { workspace = true, features = ["test-util"] }
+udf = { workspace = true, features = ["test-util"] }
+tempfile = "3"
