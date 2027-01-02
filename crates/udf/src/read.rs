@@ -83,6 +83,8 @@ pub struct Image<F> {
 }
 
 impl<F: Read + Seek> Image<F> {
+    /// Takes `file` from its first byte on as an image. A part of a sector at its end is not counted
+    /// in the size. Fails when the end cannot be found.
     pub fn new(mut file: F) -> io::Result<Self> {
         let bytes = file.seek(SeekFrom::End(0))?;
         let sectors = u32::try_from(bytes / SECTOR_BYTES_U64).unwrap_or(u32::MAX);
