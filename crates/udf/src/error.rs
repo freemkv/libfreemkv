@@ -89,7 +89,9 @@ impl fmt::Display for Error {
             Error::DirImageSsifUnsupported => f.write_str("a folder of a 3D disc is no image"),
             Error::DirImagePlacement { path } => write!(f, "{path} has no place in the image"),
             Error::DirImageFanout { path } => write!(f, "{path} has too many entries"),
-            Error::DirImageTooLarge => f.write_str("the folder is too large for an image"),
+            Error::DirImageTooLarge => {
+                f.write_str("the folder is too large or too deep for an image")
+            }
             Error::DirNameTooLong { path } => write!(f, "the name of {path} is too long"),
             Error::DirImageFileChanged { path } => write!(f, "{path} changed while in use"),
             Error::Read(e) => write!(f, "read failed: {e}"),

@@ -33,7 +33,7 @@ const HANDLE_CACHE: usize = 16;
 const PREFETCH_MIN_BYTES: usize = 512 * 1024;
 
 /// One file's bytes at one place in the image.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct DataRange {
     /// Absolute first block.
     start_lba: u32,
@@ -89,9 +89,8 @@ impl DirImage {
     /// Plan and encode an image over `root`.
     ///
     /// Layout errors are decided here, at plan time, and name the file responsible; for an I/O
-    /// error the log names it. A file is
-    /// opened only when it is read: one that cannot be opened fails that read, and the log
-    /// names it.
+    /// error the log names it. A file is opened only when it is read: one that cannot be opened
+    /// fails that read, and the log names it.
     pub fn open(root: &Path) -> Result<Self> {
         let plan = layout::plan(root)?;
         let meta = encode::encode(&plan)?;
@@ -161,15 +160,21 @@ impl DirImage {
         std::fs::read_dir(&self.root).map_or(true, |mut entries| entries.next().is_none())
     }
 
-    /// UDF volume identifier the image declares: the folder's own name, `FREEMKV` for a
-    /// drive's root.
+    /// UDF volume identifier the image declares: the folder's own name, cut to 30 characters, or
+    /// to 15 when one is not ASCII; `FREEMKV` for a drive's root.
     pub fn volume_id(&self) -> &str {
         &self.volume_id
     }
 
-    /// A second reader of the same folder, `None` when it does not open again.
+    /// A second reader of the same folder, `None` when it does not open again or its files have
+    /// changed: every file must be in the same sectors as here.
     pub fn reopen(&self) -> Option<Self> {
-        Self::open(&self.root).ok()
+        let again = Self::open(&self.root).ok()?;
+        let paths = again.files.iter().map(|f| &f.disc_path);
+        (again.total_sectors == self.total_sectors
+            && again.ranges == self.ranges
+            && paths.eq(self.files.iter().map(|f| &f.disc_path)))
+        .then_some(again)
     }
 
     /// The range covering `lba`, if any.
@@ -294,8 +299,8 @@ impl DirImage {
                 i += 1;
                 continue;
             }
-            // Metadata blocks all sit below the data floor, so a data range is
-            // never interrupted by one.
+            // No metadata block lies inside a data range: they come before the first and, as the
+            // second anchor does, behind the last.
             match self.range_at(at).cloned() {
                 Some(r) => {
                     let run = (r.start_lba + r.sectors - at).min(count - i);

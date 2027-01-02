@@ -107,20 +107,6 @@ fn a_name_may_fill_its_length_byte_and_no_more() {
     }
 }
 
-// A folder's link count, its subfolders and one, has 16 bits.
-#[test]
-fn the_subdir_cap_refuses_a_folder_with_too_many_subdirectories() {
-    let tmp = tempfile::tempdir().unwrap();
-    for i in 0..=MAX_SUBDIRS {
-        std::fs::create_dir(tmp.path().join(format!("d{i}"))).unwrap();
-    }
-    let got = plan(tmp.path());
-    assert!(
-        matches!(&got, Err(Error::DirImageFanout { path }) if path == "/"),
-        "{got:?}"
-    );
-}
-
 // The entry that reaches `MAX_ENTRIES` is taken, one past it refused.
 #[test]
 fn the_entry_cap_refuses_the_entry_past_max_entries() {

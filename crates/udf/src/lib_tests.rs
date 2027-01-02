@@ -1265,12 +1265,17 @@ fn read_directory_lists_a_subdirectory_with_a_broken_ad_chain_as_empty() {
 const MD_PART: u32 = 1000;
 const MD_FE_LBA: u32 = 77;
 
+fn md_decode(fe: &[u8; 2048], bounded: bool) -> Result<(Vec<(u32, u32)>, u32)> {
+    let file = decode_metadata_file_extents(fe, MD_PART, MD_FE_LBA, bounded)?;
+    Ok((file.map.extents, file.first_bytes))
+}
+
 fn md_read(fe: &[u8; 2048]) -> Result<(Vec<(u32, u32)>, u32)> {
-    decode_metadata_file_extents(fe, MD_PART, MD_FE_LBA, false)
+    md_decode(fe, false)
 }
 
 fn md_bounded(fe: &[u8; 2048]) -> Result<(Vec<(u32, u32)>, u32)> {
-    decode_metadata_file_extents(fe, MD_PART, MD_FE_LBA, true)
+    md_decode(fe, true)
 }
 
 fn assert_bad(r: Result<(Vec<(u32, u32)>, u32)>) {

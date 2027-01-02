@@ -71,7 +71,9 @@ fn plays(objects: &[&[[u8; 12]]], titles: &[PlaybackObj], from: u16) -> Option<u
 fn run_once(program: &[[u8; 12]]) -> (Option<u16>, Vec<u32>) {
     let (mobjs, index) = (programs(&[program]), index(&[]));
     let mut vm = Vm::new(&mobjs, &index);
-    (run(&mut vm, 0, &|_| true), vm.gpr.to_vec())
+    let mut left = MAX_STEPS;
+    let played = run(&mut vm, 0, &|_| true, MAX_STEPS, &mut left);
+    (played.ok(), vm.gpr.to_vec())
 }
 
 #[test]

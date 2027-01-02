@@ -162,7 +162,10 @@ fn non_stream_ranges_cover_structures_and_non_stream_data_only() {
     let stream = dir("STREAM", 2, vec![file("00000.m2ts", 3)]);
     let bdmv = dir("BDMV", 1, vec![stream, file("a.bin", 4)]);
     let mut fs = fs_of(100, 8, vec![bdmv]);
-    fs.meta = MetaMap(vec![(100, 4), (300, 4)]);
+    fs.meta = MetaMap {
+        extents: vec![(100, 4), (300, 4)],
+        open: true,
+    };
     fs.partition_start = 50;
     assert_eq!(
         fs.non_stream_ranges(&mut r).expect("ranges"),
@@ -572,7 +575,10 @@ fn a_superseded_partition_descriptor_is_ignored() {
 #[test]
 fn later_metadata_extents_share_one_cap() {
     let mut fs = fs_of(0, 8, Vec::new());
-    fs.meta = MetaMap(vec![(0, 8), (1_000_000, 500_000), (2_000_000, 500_000)]);
+    fs.meta = MetaMap {
+        extents: vec![(0, 8), (1_000_000, 500_000), (2_000_000, 500_000)],
+        open: true,
+    };
     let ranges = fs
         .metadata_sector_ranges(&mut MemDisc::new())
         .expect("ranges");
@@ -1155,7 +1161,10 @@ fn a_gone_source_ends_the_range_walk() {
 fn the_non_stream_ranges_of_a_hostile_disc_are_capped() {
     let mut fs = fs_of(1_000_000, 500_000, Vec::new());
     fs.partition_start = 900_000;
-    fs.meta = MetaMap(vec![(1_000_000, 500_000), (2_000_000, 500_000)]);
+    fs.meta = MetaMap {
+        extents: vec![(1_000_000, 500_000), (2_000_000, 500_000)],
+        open: true,
+    };
     fs.mount_ranges = vec![(256, 1)];
     let ranges = fs.non_stream_ranges(&mut GenReader::new(0)).expect("ran");
     let total: u64 = ranges.iter().map(|r| u64::from(r.1)).sum();
