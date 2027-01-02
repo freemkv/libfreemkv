@@ -15,45 +15,14 @@ fn pic_coding_ext(tff: u8, rff: u8, progressive_frame: u8, frame_picture: bool) 
 }
 
 #[test]
-fn field_picture_order_follows_picture_structure() {
-    use crate::codec::coding::FieldOrder;
-    let mk = |e2: u8| {
-        let mut ext = pic_coding_ext(0, 0, 0, false);
-        ext[6] = e2;
-        let (tff, rff, pf, fp) = picture_coding_flags(&ext);
-        PictureInfo::mpeg2(
-            CodingType::I,
-            Mpeg2Coding {
-                top_field_first: tff,
-                repeat_first_field: rff,
-                progressive_frame: pf,
-                progressive_sequence: false,
-                frame_picture: fp,
-            },
-        )
-        .field_order()
-    };
-    assert_eq!(mk(0x01), Some(FieldOrder::Tff));
-    assert_eq!(mk(0x02), Some(FieldOrder::Bff));
-}
-
-#[test]
 fn field_pair_second_field_inherits_first_order() {
     use crate::codec::coding::FieldOrder;
     let mut p = Mpeg2Parser::new();
     let mut frames = Vec::new();
-    let mut first = true;
+    let mut head = make_seq_header(720, 576, 3, 3);
     for (ct, e2) in [(1u8, 0x01u8), (2, 0x02), (1, 0x01), (2, 0x02)] {
-        let mut au = Vec::new();
-        if first {
-            au.extend_from_slice(&make_seq_header(720, 576, 3, 3));
-            first = false;
-        }
-        au.extend_from_slice(&make_picture_header(ct));
-        let mut ext = pic_coding_ext(0, 0, 0, false);
-        ext[6] = e2;
-        au.extend_from_slice(&ext);
-        frames.extend(p.parse(&pes_packet(0x1011, None, au)));
+        let head = std::mem::take(&mut head);
+        frames.extend(p.parse(&field_pes(head, ct, 0, e2, None)));
     }
     frames.extend(p.flush());
     assert_eq!(frames.len(), 2);
@@ -68,19 +37,10 @@ fn a_second_top_field_starts_a_new_pair_instead_of_partnering_the_first() {
     let mut p = Mpeg2Parser::new();
     let mut frames = Vec::new();
     // top, top, bottom: the bottom field pairs with the SECOND top field.
-    for (i, (ct, e2)) in [(1u8, 0x01u8), (2, 0x01), (2, 0x02)]
-        .into_iter()
-        .enumerate()
-    {
-        let mut au = Vec::new();
-        if i == 0 {
-            au.extend_from_slice(&make_seq_header(720, 576, 3, 3));
-        }
-        au.extend_from_slice(&make_picture_header(ct));
-        let mut ext = pic_coding_ext(0, 0, 0, false);
-        ext[6] = e2;
-        au.extend_from_slice(&ext);
-        frames.extend(p.parse(&make_pes(au, None)));
+    let mut head = make_seq_header(720, 576, 3, 3);
+    for (ct, e2) in [(1u8, 0x01u8), (2, 0x01), (2, 0x02)] {
+        let head = std::mem::take(&mut head);
+        frames.extend(p.parse(&field_pes(head, ct, 0, e2, None)));
     }
     frames.extend(p.flush());
     assert_eq!(frames.len(), 2);
@@ -95,13 +55,13 @@ fn a_pts_jump_in_a_later_gop_relocks_the_timeline_origin() {
     // (a clip boundary), so its frames follow it, not GOP 1's extrapolation.
     let mut p = Mpeg2Parser::new();
     let mut g1 = make_seq_header(720, 480, 3, 3);
-    g1.extend_from_slice(&gop());
+    g1.extend_from_slice(&gop_flags(false, false));
     g1.extend_from_slice(&make_picture_header_tr(1, 0));
     g1.extend_from_slice(&[0xAA; 10]);
     g1.extend_from_slice(&make_picture_header_tr(2, 1));
     g1.extend_from_slice(&[0xBB; 10]);
     let mut frames = p.parse(&make_pes(g1, Some(0)));
-    let mut g2 = gop();
+    let mut g2 = gop_flags(false, false);
     g2.extend_from_slice(&make_picture_header_tr(1, 0));
     g2.extend_from_slice(&[0xCC; 10]);
     frames.extend(p.parse(&make_pes(g2, Some(10 * 90_000))));
@@ -116,18 +76,12 @@ fn gop_header_resets_stale_lone_field() {
     use crate::codec::coding::FieldOrder;
     let mut p = Mpeg2Parser::new();
     let mut frames = Vec::new();
-    let feed = |p: &mut Mpeg2Parser, prefix: Vec<u8>, ct: u8, e2: u8| {
-        let mut au = prefix;
-        au.extend_from_slice(&make_picture_header(ct));
-        let mut ext = pic_coding_ext(0, 0, 0, false);
-        ext[6] = e2;
-        au.extend_from_slice(&ext);
-        p.parse(&pes_packet(0x1011, None, au))
+    let feed = |p: &mut Mpeg2Parser, head: Vec<u8>, ct: u8, e2: u8| {
+        p.parse(&field_pes(head, ct, 0, e2, None))
     };
     // Stray lone top field, then a new GOP coded BFF (bottom, top) x2.
     frames.extend(feed(&mut p, make_seq_header(720, 576, 3, 3), 1, 0x01));
-    let gop = vec![0x00, 0x00, 0x01, GOP_CODE, 0, 0, 0, 0];
-    frames.extend(feed(&mut p, gop, 1, 0x02));
+    frames.extend(feed(&mut p, gop_flags(false, false), 1, 0x02));
     frames.extend(feed(&mut p, Vec::new(), 2, 0x01));
     frames.extend(feed(&mut p, Vec::new(), 2, 0x02));
     frames.extend(feed(&mut p, Vec::new(), 2, 0x01));
@@ -204,7 +158,7 @@ fn parser_populates_full_pictureinfo_and_source() {
     assert_eq!(
         pc.field_order(),
         Some(FieldOrder::Bff),
-        "tff=0 interlaced frame → BFF (the red-flag fix)"
+        "tff=0 interlaced frame → BFF"
     );
     assert_eq!(pc.nb_fields(), 2);
 
@@ -274,14 +228,7 @@ fn make_seq_header(width: u16, height: u16, aspect: u8, frame_rate: u8) -> Vec<u
 
 /// Build a picture header with the given coding type.
 fn make_picture_header(coding_type: u8) -> Vec<u8> {
-    // 00 00 01 00 [temporal_ref:10][picture_coding_type:3][...]
-    let byte5 = (coding_type & 0x07) << 3;
-    vec![0x00, 0x00, 0x01, PICTURE_CODE, 0x00, byte5, 0x00, 0x00]
-}
-
-/// A GOP header start code (used as a clean access-unit delimiter in tests).
-fn gop() -> Vec<u8> {
-    vec![0x00, 0x00, 0x01, GOP_CODE, 0x00, 0x00, 0x00, 0x00]
+    make_picture_header_tr(coding_type, 0)
 }
 
 /// Picture header carrying an explicit 10-bit temporal_reference.
@@ -526,50 +473,17 @@ fn a_gap_resync_onto_an_open_gop_emits_no_leading_b_pictures() {
 // --- Sequence header parsing ---
 
 #[test]
-fn parse_sequence_header_frame_rate() {
-    let hdr = make_seq_header(720, 480, 2, 4); // frame_rate_code 4 = 29.97
-    assert_eq!(parse_frame_rate(&hdr), Some((30000, 1001)));
+fn a_missing_forbidden_or_reserved_frame_rate_is_none() {
+    for (name, hdr) in [
+        ("too short", vec![0x00, 0x00, 0x01, SEQ_HEADER_CODE]),
+        ("forbidden code 0", make_seq_header(720, 480, 1, 0)),
+        ("reserved code 15", make_seq_header(720, 480, 1, 0x0F)),
+    ] {
+        assert_eq!(parse_frame_rate(&hdr), None, "{name}");
+    }
 }
 
-#[test]
-fn parse_sequence_header_too_short() {
-    let hdr = vec![0x00, 0x00, 0x01, SEQ_HEADER_CODE];
-    assert!(parse_frame_rate(&hdr).is_none());
-}
-
-// --- I-frame detection ---
-
-#[test]
-fn detect_i_frame() {
-    let mut parser = Mpeg2Parser::new();
-    let mut data = make_picture_header(PICTURE_TYPE_I);
-    data.extend_from_slice(&[0xFF; 16]);
-    let frames = parse_then_flush(&mut parser, &make_pes(data, Some(90000)));
-    assert_eq!(frames.len(), 1);
-    assert!(frames[0].keyframe, "I-frame should be detected as keyframe");
-}
-
-#[test]
-fn detect_p_frame_not_keyframe() {
-    let mut parser = Mpeg2Parser::new();
-    let mut data = make_picture_header(2); // P-frame
-    data.extend_from_slice(&[0xFF; 16]);
-    let frames = parse_after_i(&mut parser, &make_pes(data, Some(90000)));
-    assert_eq!(frames.len(), 1);
-    assert!(!frames[0].keyframe, "P-frame should not be keyframe");
-}
-
-#[test]
-fn detect_b_frame_not_keyframe() {
-    let mut parser = Mpeg2Parser::new();
-    let mut data = make_picture_header(3); // B-frame
-    data.extend_from_slice(&[0xFF; 16]);
-    let frames = parse_after_i(&mut parser, &make_pes(data, Some(90000)));
-    assert_eq!(frames.len(), 1);
-    assert!(!frames[0].keyframe, "B-frame should not be keyframe");
-}
-
-// --- The core fix: a picture split across many PES packets is ONE frame ---
+// --- A picture split across many PES packets is ONE frame ---
 
 #[test]
 fn picture_fragmented_across_pes_is_reassembled_into_one_frame() {
@@ -602,34 +516,7 @@ fn picture_fragmented_across_pes_is_reassembled_into_one_frame() {
     );
 }
 
-#[test]
-fn two_pictures_in_one_gop_emit_both_on_flush() {
-    // Two pictures with no GOP/sequence boundary between them are ONE GOP; the
-    // VFR timeline needs the whole GOP (a P-frame's PTS depends on later
-    // B-frames), so they buffer until close/EOF, then emit in DECODE order.
-    let mut parser = Mpeg2Parser::new();
-
-    let mut pic1 = make_picture_header(PICTURE_TYPE_I);
-    pic1.extend_from_slice(&[0x11; 100]);
-    let mut pic2 = make_picture_header(2); // P
-    pic2.extend_from_slice(&[0x22; 100]);
-
-    let mut stream = pic1.clone();
-    stream.extend_from_slice(&pic2);
-
-    let frames = parser.parse(&make_pes(stream, Some(0)));
-    assert!(frames.is_empty(), "same GOP — buffered until flush");
-
-    let frames = parser.flush();
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0].data, pic1);
-    assert!(frames[0].keyframe);
-    assert_eq!(frames[1].data, pic2);
-    assert!(!frames[1].keyframe);
-}
-
-// B1 hole-2 regression: the concealed gap must land on the post-gap picture, not the
-// previous one.
+// The concealed gap must land on the post-gap picture, not the previous one.
 #[test]
 fn discontinuity_offset_mark_stamps_post_gap_picture_not_previous() {
     let mut parser = Mpeg2Parser::new();
@@ -665,8 +552,7 @@ fn discontinuity_offset_mark_stamps_post_gap_picture_not_previous() {
 
 #[test]
 fn picture_coding_extension_stays_with_its_picture() {
-    // Regression for `ignoring pic cod ext after 0`: the picture coding
-    // extension (00 00 01 B5) must remain in the SAME access unit as its
+    // The picture coding extension (00 00 01 B5) must stay in the SAME access unit as its
     // picture header, never split into the next block.
     let mut parser = Mpeg2Parser::new();
 
@@ -719,7 +605,7 @@ fn sparse_pts_interpolated_by_temporal_reference() {
 
     // GOP 1: seq + gop + I(TR0) carrying PES PTS 0 (the anchor).
     let mut a = make_seq_header(720, 480, 3, 3);
-    a.extend_from_slice(&gop());
+    a.extend_from_slice(&gop_flags(false, false));
     a.extend_from_slice(&make_picture_header_tr(1, 0));
     a.extend_from_slice(&[0xAA; 20]);
     let mut frames = p.parse(&make_pes(a, Some(0)));
@@ -750,18 +636,7 @@ fn sparse_pts_interpolated_by_temporal_reference() {
 /// flags (progressive_frame=1, so rff=1 → 3 fields), for VFR timing tests.
 fn make_pulldown_picture(coding_type: u8, tr: u16, rff: u8) -> Vec<u8> {
     let mut au = make_picture_header_tr(coding_type, tr);
-    // 00 00 01 B5 | e0 ext-id 1000 | e1 | e2 frame-pic | e3 rff<<1 | e4 prog_frame
-    au.extend_from_slice(&[
-        0x00,
-        0x00,
-        0x01,
-        SEQ_EXT_CODE,
-        0x80,
-        0x00,
-        0x03,
-        rff << 1,
-        0x80,
-    ]);
+    au.extend_from_slice(&pic_coding_ext(0, rff, 1, true));
     au.extend_from_slice(&[0xAA; 16]);
     au
 }
@@ -775,7 +650,7 @@ fn telecine_pts_accumulates_by_field_durations_not_a_fixed_grid() {
     let field = 1_000_000_000i64 * 1001 / 30000 / 2;
 
     let mut a = make_seq_header(720, 480, 2, 4);
-    a.extend_from_slice(&gop());
+    a.extend_from_slice(&gop_flags(false, false));
     a.extend(make_pulldown_picture(1, 0, 1)); // I tr0, 3 fields, PES anchor 0
     a.extend(make_pulldown_picture(2, 1, 0)); // P tr1, 2 fields
     let mut frames = p.parse(&make_pes(a, Some(0)));
@@ -810,7 +685,7 @@ fn b_frames_emit_in_decode_order_with_lower_display_pts() {
     let field = 1_000_000_000i64 * 1001 / 30000 / 2;
 
     let mut a = make_seq_header(720, 480, 2, 4);
-    a.extend_from_slice(&gop());
+    a.extend_from_slice(&gop_flags(false, false));
     a.extend(make_pulldown_picture(1, 0, 0)); // I tr0 (displays 1st), PES anchor 0
     a.extend(make_pulldown_picture(2, 2, 0)); // P tr2 (displays 3rd)
     a.extend(make_pulldown_picture(3, 1, 0)); // B tr1 (displays 2nd)
@@ -829,15 +704,14 @@ fn b_frames_emit_in_decode_order_with_lower_display_pts() {
 }
 
 #[test]
-fn temporal_reference_resets_each_gop_via_gop_base() {
-    // Across a GOP boundary, temporal_reference restarts at 0 but the
-    // whole-stream display index must keep climbing (gop_base folds the
-    // previous GOP's frame count). 25 fps = 40 ms.
+fn temporal_reference_resets_each_gop_and_the_timeline_climbs() {
+    // temporal_reference restarts at 0 at a GOP boundary, but the whole-stream display
+    // index keeps climbing by the previous GOP's frame count. 25 fps = 40 ms.
     let mut p = Mpeg2Parser::new();
 
     // GOP 1: two pictures TR0 (anchor PTS 0), TR1.
     let mut g1 = make_seq_header(720, 480, 3, 3);
-    g1.extend_from_slice(&gop());
+    g1.extend_from_slice(&gop_flags(false, false));
     g1.extend_from_slice(&make_picture_header_tr(1, 0));
     g1.extend_from_slice(&[0xAA; 10]);
     g1.extend_from_slice(&make_picture_header_tr(2, 1));
@@ -845,7 +719,7 @@ fn temporal_reference_resets_each_gop_via_gop_base() {
     let mut frames = p.parse(&make_pes(g1, Some(0)));
 
     // GOP 2: new GOP header, picture TR0 again (no PES PTS).
-    let mut g2 = gop();
+    let mut g2 = gop_flags(false, false);
     g2.extend_from_slice(&make_picture_header_tr(1, 0));
     g2.extend_from_slice(&[0xCC; 10]);
     frames.extend(p.parse(&make_pes(g2, None)));
@@ -854,11 +728,8 @@ fn temporal_reference_resets_each_gop_via_gop_base() {
     assert_eq!(frames.len(), 3);
     assert_eq!(frames[0].pts_ns, 0); // GOP1 TR0
     assert_eq!(frames[1].pts_ns, 40_000_000); // GOP1 TR1
-    // GOP2 TR0 → display index 2 (gop_base 2 + TR 0), NOT a reset to 0.
-    assert_eq!(
-        frames[2].pts_ns, 80_000_000,
-        "gop_base keeps the clock climbing"
-    );
+    // GOP2 TR0 is display index 2, NOT a reset to 0.
+    assert_eq!(frames[2].pts_ns, 80_000_000, "the clock keeps climbing");
 }
 
 #[test]
@@ -869,7 +740,7 @@ fn leading_frames_buffered_until_first_pts_anchor() {
     let mut p = Mpeg2Parser::new();
 
     let mut a = make_seq_header(720, 480, 3, 3);
-    a.extend_from_slice(&gop());
+    a.extend_from_slice(&gop_flags(false, false));
     a.extend_from_slice(&make_picture_header_tr(1, 0));
     a.extend_from_slice(&[0xAA; 20]);
     let mut f = p.parse(&make_pes(a, None)); // no PTS → buffered
@@ -901,15 +772,14 @@ fn leading_frames_buffered_until_first_pts_anchor() {
 
 #[test]
 fn opening_au_keeps_disc_pts_and_opening_seq_header_no_zero_floor() {
-    // Opening-GOP regression: a DVD VOBU opens with a seq header + I-frame
-    // stamped at its REAL non-zero PTS. Emit that PTS (never floored to 0)
-    // and capture THAT opening seq header as codec_private.
+    // A DVD VOBU opens with a seq header + I-frame stamped at its REAL non-zero PTS. Emit
+    // that PTS (never floored to 0) and capture THAT seq header as codec_private.
     let mut p = Mpeg2Parser::new();
 
     // Opening AU: seq header (the codecPrivate) + GOP + I-frame TR0 carrying
     // the disc's real opening PTS (2 s here, i.e. NOT zero). 25 fps PAL.
     let mut a = make_seq_header(720, 576, 3, 3); // 16:9, 25 fps
-    a.extend_from_slice(&gop());
+    a.extend_from_slice(&gop_flags(false, false));
     a.extend_from_slice(&make_picture_header_tr(PICTURE_TYPE_I, 0));
     a.extend_from_slice(&[0xAA; 20]);
     let mut frames = p.parse(&make_pes(a, Some(180_000))); // PTS = 2 s (90 kHz)
@@ -954,20 +824,6 @@ fn opening_au_keeps_disc_pts_and_opening_seq_header_no_zero_floor() {
 }
 
 // --- Sequence header → codec_private ---
-
-#[test]
-fn codec_private_from_sequence_header() {
-    let mut parser = Mpeg2Parser::new();
-    let mut data = make_seq_header(720, 480, 3, 4);
-    data.extend_from_slice(&make_picture_header(PICTURE_TYPE_I));
-    data.extend_from_slice(&[0xFF; 8]);
-    let _ = parse_then_flush(&mut parser, &make_pes(data, Some(0)));
-
-    let cp = parser
-        .codec_private()
-        .expect("codec_private after seq header");
-    assert_eq!(&cp[..4], &[0x00, 0x00, 0x01, SEQ_HEADER_CODE]);
-}
 
 #[test]
 fn codec_private_none_initially() {
@@ -1015,18 +871,6 @@ fn seq_header_then_p_frame_is_not_keyframe() {
     assert!(parser.codec_private().is_some());
 }
 
-#[test]
-fn sequence_header_with_picture_is_keyframe() {
-    let mut parser = Mpeg2Parser::new();
-    let mut data = make_seq_header(720, 480, 3, 4);
-    data.extend_from_slice(&make_picture_header(PICTURE_TYPE_I));
-    data.extend_from_slice(&[0xFF; 16]);
-    let frames = parse_then_flush(&mut parser, &make_pes(data, Some(0)));
-    assert_eq!(frames.len(), 1);
-    assert!(frames[0].keyframe);
-    assert!(parser.codec_private().is_some());
-}
-
 // --- a SECOND sequence header re-captures (title boundary) ---
 
 #[test]
@@ -1037,7 +881,7 @@ fn new_sequence_header_replaces_codec_private() {
     let mut a = make_seq_header(1920, 1080, 3, 4);
     a.extend_from_slice(&make_picture_header(PICTURE_TYPE_I));
     a.extend_from_slice(&[0xAA; 20]);
-    a.extend_from_slice(&gop()); // trailing GOP header starts the next GOP
+    a.extend_from_slice(&gop_flags(false, false)); // trailing GOP header starts the next GOP
     let _fa = parser.parse(&make_pes(a, Some(0)));
     // Header A is captured during parse (codec_private) even though its GOP
     // only emits once header B's picture closes it / on flush.
@@ -1057,16 +901,6 @@ fn new_sequence_header_replaces_codec_private() {
 }
 
 // --- PTS conversion ---
-
-#[test]
-fn pts_conversion_to_nanoseconds() {
-    let mut parser = Mpeg2Parser::new();
-    let mut data = make_picture_header(PICTURE_TYPE_I);
-    data.extend_from_slice(&[0xFF; 4]);
-    let frames = parse_then_flush(&mut parser, &make_pes(data, Some(90000)));
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].pts_ns, 1_000_000_000);
-}
 
 #[test]
 fn mpeg2_dts_fallback_and_zero() {
@@ -1171,7 +1005,7 @@ fn progressive_sequence_rff_durations_via_parser() {
     let field = 20_000_000u64; // 25 fps
     let mut au = make_seq_header(720, 576, 3, 3);
     au.extend_from_slice(&[0x00, 0x00, 0x01, SEQ_EXT_CODE, 0x10, 0x08]); // progressive_sequence
-    au.extend_from_slice(&gop());
+    au.extend_from_slice(&gop_flags(false, false));
     for (ct, tr, tff) in [(1u8, 0u16, 0u8), (2, 1, 1)] {
         au.extend_from_slice(&make_picture_header_tr(ct, tr));
         au.extend_from_slice(&pic_coding_ext(tff, 1, 0, true));
@@ -1190,12 +1024,9 @@ fn a_field_pair_is_one_frame_of_two_fields() {
     let mut parser = Mpeg2Parser::new();
     let field = 20_000_000u64; // 25 fps
     let mut au = make_seq_header(720, 576, 3, 3);
-    au.extend_from_slice(&gop());
+    au.extend_from_slice(&gop_flags(false, false));
     for (ct, e2) in [(1u8, 0x01u8), (2, 0x02)] {
-        au.extend_from_slice(&make_picture_header(ct));
-        let mut ext = pic_coding_ext(0, 0, 0, false);
-        ext[6] = e2;
-        au.extend_from_slice(&ext);
+        au.extend(field_pes(Vec::new(), ct, 0, e2, None).data);
         au.extend_from_slice(&[0xAA; 8]);
     }
     let f = parse_then_flush(&mut parser, &make_pes(au, Some(0)));
@@ -1251,16 +1082,6 @@ fn frame_rate_all_valid_codes() {
     }
 }
 
-#[test]
-fn frame_rate_code_zero_forbidden_none() {
-    assert_eq!(parse_frame_rate(&make_seq_header(720, 480, 1, 0)), None);
-}
-
-#[test]
-fn frame_rate_code_out_of_range_none() {
-    assert_eq!(parse_frame_rate(&make_seq_header(720, 480, 1, 0x0F)), None);
-}
-
 // --- picture_coding_type: byte position + bit field ---
 
 #[test]
@@ -1273,21 +1094,6 @@ fn picture_coding_type_bits_5_3() {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].keyframe, is_kf, "picture_coding_type {ct}");
     }
-}
-
-#[test]
-fn the_kept_sequence_header_gives_the_frame_rate() {
-    let mut parser = Mpeg2Parser::new();
-    let mut data = make_seq_header(720, 576, 2, 3);
-    data.extend_from_slice(&make_picture_header(PICTURE_TYPE_I));
-    data.extend_from_slice(&[0xFF; 4]);
-    let _ = parse_then_flush(&mut parser, &make_pes(data, Some(0)));
-
-    assert_eq!(parser.codec_private().unwrap()[4..7], [0x2D, 0x02, 0x40]);
-    assert_eq!(
-        parse_frame_rate(&parser.codec_private().unwrap()),
-        Some((25, 1))
-    ); // frame_rate_code 3 = 25fps
 }
 
 #[test]

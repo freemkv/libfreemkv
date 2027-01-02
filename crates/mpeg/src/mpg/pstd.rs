@@ -115,6 +115,13 @@ pub(crate) struct Au {
     pub lpcm_bits: u8,
 }
 
+// Move an AU's timestamps `d90` ticks back.
+#[inline]
+fn shift_back(au: &mut Au, d90: u64) {
+    au.pts = au.pts.saturating_sub(d90);
+    au.dts = au.dts.map(|d| d.saturating_sub(d90));
+}
+
 // A queued AU costs at least its record, so empty AUs cannot queue without bound.
 fn queue_cost(au: &Au) -> usize {
     au.data.len().max(std::mem::size_of::<QAu>())
@@ -290,9 +297,7 @@ impl<W: Write> Mux<W> {
 
     /// Queue one AU of stream `si`, in that stream's decode order.
     pub(crate) fn push(&mut self, si: usize, mut au: Au) {
-        let sh90 = self.shift27 / 300;
-        au.pts = au.pts.saturating_sub(sh90);
-        au.dts = au.dts.map(|d| d.saturating_sub(sh90));
+        shift_back(&mut au, self.shift27 / 300);
         self.pushed_bytes += au.data.len() as u64;
         // Video is not held: the timeline's own step check covers it.
         if self.streams[si].spec.stream_id == pack::VIDEO_ID {
@@ -484,7 +489,7 @@ impl<W: Write> Mux<W> {
             let lead_ok = self.forcing || head.dec27.saturating_sub(t) <= LEAD27;
             let fresh = pack::PACK_BYTES - pack::PACK_HEADER_BYTES - (9 + pstd + ts + hdr);
             if lead_ok && dist >= fresh {
-                // B1: no PES reaches the commencement byte (MS-15), so the bytes before it
+                // No PES reaches the commencement byte (MS-15), so the bytes before it
                 // go first without a PTS; the PES holding it carries the PTS.
                 let cap = avail.checked_sub(9 + pstd + hdr)?;
                 let len = cap.min(dist).min(room);
@@ -688,9 +693,7 @@ impl<W: Write> Mux<W> {
                 }
             }
             let Some((_, si, plan)) = best else { break };
-            if rate.is_none() {
-                rate = Some(self.rate(t));
-            }
+            rate.get_or_insert_with(|| self.rate(t));
             let at = out.len();
             self.emit_pes(si, plan, t, &mut out, &mut done_aus);
             avail -= out.len() - at;
@@ -701,10 +704,7 @@ impl<W: Write> Mux<W> {
             self.pack = out;
             return Ok(false);
         }
-        let rate = match rate {
-            Some(r) => r,
-            None => self.rate(t),
-        };
+        let rate = rate.unwrap_or_else(|| self.rate(t));
         // Design §2.3 pack fill: a padding PES for ≥ 7 bytes; 1-6 bytes become PES-header
         // stuffing on the last PES (MS-13 "No more than 32"), keeping the pack header
         // unstuffed like a DVD VOB pack; pack stuffing (MS-3 ≤ 7) only with no PES at all.
@@ -810,7 +810,7 @@ impl<W: Write> Mux<W> {
                 if !eof {
                     return Ok(());
                 }
-                // B1: at EOF nothing is left behind. Lift the waits and drop empty AUs once;
+                // At EOF nothing is left behind. Lift the waits and drop empty AUs once;
                 // what still cannot go is an error, never a silent Ok.
                 if self.forcing {
                     let left: usize = self.streams.iter().map(|s| s.queue.len()).sum();
@@ -884,13 +884,11 @@ impl<W: Write> Mux<W> {
             s.last_dec27 = s.last_dec27.saturating_sub(d27);
             s.last_pts = s.last_pts.map(|p| p.saturating_sub(d90));
             for au in &mut s.far {
-                au.pts = au.pts.saturating_sub(d90);
-                au.dts = au.dts.map(|d| d.saturating_sub(d90));
+                shift_back(au, d90);
             }
             for q in &mut s.queue {
                 q.dec27 = q.dec27.saturating_sub(d27);
-                q.au.pts = q.au.pts.saturating_sub(d90);
-                q.au.dts = q.au.dts.map(|d| d.saturating_sub(d90));
+                shift_back(&mut q.au, d90);
             }
         }
         let moved = |d: u64| {
@@ -933,18 +931,6 @@ fn lpcm_unit(payload: Payload, bits: u8) -> usize {
         Payload::Lpcm { channels, .. } => packetizer::codec::lpcm::dvd_unit_bytes(channels, bits),
         _ => 1,
     }
-}
-
-#[cfg(test)]
-pub(super) fn lpcm_unit_for_test(channels: usize, bits: u8) -> usize {
-    lpcm_unit(
-        Payload::Lpcm {
-            sub_id: 0,
-            channels,
-            rate: 48_000,
-        },
-        bits,
-    )
 }
 
 fn round_down(n: usize, unit: usize) -> usize {

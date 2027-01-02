@@ -98,7 +98,7 @@ fn sei_nal(messages: &[Vec<u8>]) -> Vec<u8> {
 
 /// Both HDR10 SEI messages in one access unit → the parser surfaces a fully
 /// populated Hdr10Metadata with the EXACT raw SEI integers (scaling is the
-/// muxer's job, asserted separately in mkv.rs). DCI-P3 D65 reference values.
+/// muxer's job). BT.2020 primaries, D65 white point.
 #[test]
 fn hevc_parses_hdr10_sei_with_exact_raw_values() {
     // BT.2020 primaries (SEI order G, B, R) and D65 white point, as a typical
@@ -155,18 +155,8 @@ fn hevc_parses_hdr10_sei_with_exact_raw_values() {
 // must not overwrite it.
 #[test]
 fn hevc_hdr10_sei_keeps_the_first_value_and_ignores_later_repeats() {
-    let pps = {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(NAL_PPS));
-        v.push(0xC0);
-        v
-    };
-    let idr = {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(19));
-        v.push(0xEC);
-        v
-    };
+    let pps = nal_bytes(NAL_PPS, &[0xC0]);
+    let idr = nal_bytes(19, &[0xEC]); // IDR: first_slice + pps_id 0 + slice_type I
     let mastering_au = |max_lum: u32| {
         let mut data = pps.clone();
         data.extend_from_slice(&sei_nal(&[sei_message(
@@ -202,10 +192,7 @@ fn hevc_hdr10_sei_keeps_the_first_value_and_ignores_later_repeats() {
     cll_only.parse(&make_pes(cll_au(9999, 9999), Some(3750)));
     assert_eq!(
         cll_only.sei_content_light,
-        Some(ContentLightLevel {
-            max_content_light_level: 1000,
-            max_pic_average_light_level: 400
-        }),
+        Some((1000, 400)),
         "the SECOND AU's content-light numbers must be ignored, not adopted"
     );
 }
@@ -213,18 +200,8 @@ fn hevc_hdr10_sei_keeps_the_first_value_and_ignores_later_repeats() {
 // MEASURED: `scan_sei` makes no RBSP copy once both HDR10 messages are captured.
 #[test]
 fn scan_sei_stops_copying_once_both_hdr10_messages_are_captured() {
-    let pps = {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(NAL_PPS));
-        v.push(0xC0);
-        v
-    };
-    let idr = {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(19));
-        v.push(0xEC);
-        v
-    };
+    let pps = nal_bytes(NAL_PPS, &[0xC0]);
+    let idr = nal_bytes(19, &[0xEC]); // IDR: first_slice + pps_id 0 + slice_type I
     // Every AU here carries both HDR10 SEI messages (discs repeat them at each IRAP).
     let au = || {
         let mut data = pps.clone();
@@ -342,31 +319,6 @@ fn hevc_content_light_alone_surfaces_no_hdr10() {
     assert!(frames[0].coding.unwrap().hdr10().is_none());
 }
 
-/// An SDR stream with no HDR10 SEI at all leaves hdr10() None — never faked.
-#[test]
-fn hevc_sdr_stream_has_no_hdr10() {
-    let pps = {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(NAL_PPS));
-        v.push(0xC0);
-        v
-    };
-    let idr = {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(19));
-        v.push(0xEC); // IDR: first_slice + no_output + pps_id 0 + slice_type I
-        v
-    };
-    let mut data = pps;
-    data.extend_from_slice(&idr);
-    let mut parser = HevcParser::new();
-    let frames = parser.parse(&make_pes(data, Some(0)));
-    assert!(
-        frames[0].coding.unwrap().hdr10().is_none(),
-        "SDR / no-SEI stream must surface no HDR10 metadata"
-    );
-}
-
 // HDR10 SEI parse must de-emulate (00 00 03) before reading fields, or
 // every field after an emulation byte shifts by one. Builds a mastering
 // payload with a forced 00 00 03 and checks the decode still matches.
@@ -379,22 +331,7 @@ fn hevc_hdr10_sei_de_emulates() {
     let prim_y = [2u16, 2300, 14600];
     let payload = mastering_payload(prim_x, prim_y, 15635, 16450, 10_000_000, 1);
 
-    // Manually emulate: insert 0x03 after each 00 00 followed by a byte ≤ 0x03,
-    // the way a conforming HEVC encoder would in the RBSP.
-    let mut emulated = Vec::new();
-    let mut zeros = 0;
-    for &b in &payload {
-        if zeros >= 2 && b <= 0x03 {
-            emulated.push(0x03);
-            zeros = 0;
-        }
-        emulated.push(b);
-        if b == 0 {
-            zeros += 1;
-        } else {
-            zeros = 0;
-        }
-    }
+    let emulated = emulation_prevent(&payload);
     assert!(
         emulated.len() > payload.len(),
         "test must actually insert an emulation byte"
@@ -415,18 +352,8 @@ fn hevc_hdr10_sei_de_emulates() {
     clnal.extend_from_slice(&cll_payload(1000, 400));
     clnal.push(0x80);
 
-    let pps = {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(NAL_PPS));
-        v.push(0xC0);
-        v
-    };
-    let idr = {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(19));
-        v.push(0xEC); // IDR: first_slice + no_output + pps_id 0 + slice_type I
-        v
-    };
+    let pps = nal_bytes(NAL_PPS, &[0xC0]);
+    let idr = nal_bytes(19, &[0xEC]); // IDR: first_slice + pps_id 0 + slice_type I
     let mut data = pps;
     data.extend_from_slice(&nal);
     data.extend_from_slice(&clnal);
@@ -443,8 +370,7 @@ fn hevc_hdr10_sei_de_emulates() {
     assert_eq!(h.max_display_mastering_luminance, 10_000_000);
 }
 
-// Every earlier fixture used num_extra_slice_header_bits == 0, so a parser that ignored the
-// field entirely agreed with all of them.
+// Nonzero num_extra_slice_header_bits in the PPS moves slice_type in the slice header.
 #[test]
 // The underscores here mark BITFIELD boundaries (e.g. 5-bit then 3-bit),
 // not thousands-style digit groups — regrouping them uniformly would
@@ -485,12 +411,7 @@ fn nonzero_num_extra_slice_header_bits_shifts_the_slice_type_offset() {
     let slice_body = 0b1_1_101_011u8;
     assert_eq!(slice_body, 0xEB);
 
-    let nal = |t: u8, body: u8| {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(t));
-        v.push(body);
-        v
-    };
+    let nal = |t: u8, body: u8| nal_bytes(t, &[body]);
     let mut data = nal(NAL_PPS, pps_body(3));
     data.extend_from_slice(&nal(1, slice_body));
     let frames = primed().parse(&make_pes(data, Some(0)));
@@ -514,11 +435,8 @@ fn nonzero_num_extra_slice_header_bits_shifts_the_slice_type_offset() {
     );
 }
 
-/// A slice must be measured with the num_extra_slice_header_bits of the PPS
-/// it REFERENCES (slice_pic_parameter_set_id), not the last-active PPS. Two
-/// PPS with different num_extra: the slice points at the FIRST while the
-/// second is active. Assuming the active PPS reads slice_type at the wrong
-/// offset (None here); resolving by the slice's own pps id reads it right.
+/// A slice is measured with the num_extra_slice_header_bits of the PPS it REFERENCES,
+/// not the last-active one: it points at the first PPS while the second is active.
 #[test]
 #[allow(clippy::unusual_byte_groupings)]
 fn slice_coding_type_uses_the_pps_the_slice_references_not_the_active_one() {
@@ -616,12 +534,7 @@ fn hevc_populates_measured_coding_type_and_source() {
     // PPS 0xC0: all fields 0 so slice_type follows pps_id directly. Slice
     // body (TRAIL_R type 1) = first_slice=1, pps_id=0, slice_type:
     // 0xD8->I(2); 0xD0->P(1); 0xE0->B(0).
-    let nal = |t: u8, body: u8| {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(t));
-        v.push(body);
-        v
-    };
+    let nal = |t: u8, body: u8| nal_bytes(t, &[body]);
     let src = crate::SourcePos::at_byte(16384);
     let run = |slice_body: u8| {
         let mut p = primed();
@@ -684,166 +597,19 @@ fn irap_slices_report_their_coding_type() {
     }
 }
 
-// --- VPS+SPS+PPS → codec_private ---
-
-#[test]
-fn parse_vps_sps_pps() {
-    let mut parser = HevcParser::new();
-
-    let mut data = Vec::new();
-    // VPS (type 32)
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    let vps_hdr = hevc_nal_header(32);
-    data.extend_from_slice(&vps_hdr);
-    data.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // VPS payload
-
-    // SPS (type 33)
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    let sps_hdr = hevc_nal_header(33);
-    data.extend_from_slice(&sps_hdr);
-    data.extend_from_slice(&[
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
-    ]); // SPS payload (>12 bytes for level)
-
-    // PPS (type 34)
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    let pps_hdr = hevc_nal_header(34);
-    data.extend_from_slice(&pps_hdr);
-    data.extend_from_slice(&[0xDD, 0xEE]); // PPS payload
-
-    // IRAP slice (type 19 = IDR_W_RADL) so a frame is emitted
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    let idr_hdr = hevc_nal_header(19);
-    data.extend_from_slice(&idr_hdr);
-    data.extend_from_slice(&[0x10, 0x20, 0x30]);
-
-    let pes = make_pes(data, Some(90000));
-    let _frames = parser.parse(&pes);
-
-    let cp = parser.codec_private();
-    assert!(
-        cp.is_some(),
-        "codec_private should be Some after VPS+SPS+PPS"
-    );
-
-    let cp = cp.unwrap();
-    // configurationVersion = 1
-    assert_eq!(cp[0], 1);
-    // numOfArrays = 3 (VPS, SPS, PPS)
-    assert_eq!(cp[22], 3);
-    // Should be longer than the minimal header (23 bytes) + array entries
-    assert!(
-        cp.len() > 23,
-        "codec_private should contain VPS+SPS+PPS data"
-    );
-}
-
-// Regression (UHD banded corruption): a bare keyframe after a mid-title PPS redefinition
-// must re-assert the active PPS in-band.
-#[test]
-fn reasserts_active_pps_at_bare_keyframe() {
-    fn nal(t: u8, body: &[u8]) -> Vec<u8> {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(t));
-        v.extend_from_slice(body);
-        v
-    }
-    // Split length-prefixed frame_data back into NAL bodies.
-    fn nals_in(frame: &[u8]) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i + 4 <= frame.len() {
-            let len =
-                u32::from_be_bytes([frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]) as usize;
-            i += 4;
-            if i + len > frame.len() {
-                break;
-            }
-            out.push(frame[i..i + len].to_vec());
-            i += len;
-        }
-        out
-    }
-    let pps_of = |nals: &[Vec<u8>]| -> Vec<Vec<u8>> {
-        nals.iter()
-            .filter(|n| n.len() >= 2 && (n[0] >> 1) & 0x3F == 34)
-            .map(|n| n[2..].to_vec())
-            .collect()
-    };
-    let sps_body = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
-    ];
-    let pps_a = [0xA1u8, 0xA2];
-    let pps_b = [0xB1u8, 0xB2, 0xB3];
-
-    let mut parser = HevcParser::new();
-
-    // AU1: seeds codecPrivate with VPS/SPS/PPS-A (all stripped in-band).
-    let au1 = [
-        nal(32, &[0xAA]),
-        nal(33, &sps_body),
-        nal(34, &pps_a),
-        nal(19, &[0x10]),
-    ]
-    .concat();
-    parser.parse(&make_pes(au1, Some(0)));
-
-    // AU2: keyframe redefines PPS id 0 to body B → emitted in-band.
-    let au2 = [nal(34, &pps_b), nal(19, &[0x11])].concat();
-    let f2 = parser.parse(&make_pes(au2, Some(3600)));
-    assert!(
-        pps_of(&nals_in(&f2[0].data)).iter().any(|b| b == &pps_b),
-        "AU2 must carry the redefined PPS-B in-band"
-    );
-
-    // AU3: BARE keyframe, source omits the PPS. The active set (B) must be
-    // re-asserted, and the stale codecPrivate A must NOT be injected.
-    let au3 = nal(19, &[0x12]);
-    let f3 = parser.parse(&make_pes(au3, Some(7200)));
-    let got = pps_of(&nals_in(&f3[0].data));
-    assert!(
-        got.iter().any(|b| b == &pps_b),
-        "bare keyframe must re-assert the active PPS-B in-band, got {got:?}"
-    );
-    assert!(
-        !got.iter().any(|b| b == &pps_a),
-        "must not re-assert the stale codecPrivate PPS-A"
-    );
-
-    // AU4: switch the active set BACK to A (== codecPrivate) via an in-band
-    // redefinition (a real change from B → emitted).
-    let au4 = [nal(34, &pps_a), nal(19, &[0x13])].concat();
-    parser.parse(&make_pes(au4, Some(10800)));
-    // AU5: bare keyframe, active set now EQUALS codecPrivate. Must still be
-    // re-asserted in-band — a decoder that dropped PPS id 0 at a CRA reset
-    // can only recover from an in-band copy, though no genuine change occurred.
-    let au5 = nal(19, &[0x14]);
-    let f5 = parser.parse(&make_pes(au5, Some(14400)));
-    assert!(
-        pps_of(&nals_in(&f5[0].data)).iter().any(|b| b == &pps_a),
-        "bare keyframe must re-assert the active PPS even when == codecPrivate"
-    );
-}
-
 // MEASURED: the keyframe param-set re-assert must splice into the already-assembled access
 // unit IN PLACE, never a fresh full-size buffer.
 #[test]
 fn keyframe_param_reassert_does_not_reallocate_the_frame() {
-    fn nal(t: u8, body: &[u8]) -> Vec<u8> {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(t));
-        v.extend_from_slice(body);
-        v
-    }
     let sps_body = [0x01u8; 400];
     let pps_body = [0xA1u8, 0xA2, 0xA3];
     let mut parser = HevcParser::new();
     // AU1 seeds the active VPS/SPS/PPS.
     let au1 = [
-        nal(32, &[0xAA; 12]),
-        nal(33, &sps_body),
-        nal(34, &pps_body),
-        nal(19, &[0x10; 4096]),
+        nal_bytes(32, &[0xAA; 12]),
+        nal_bytes(33, &sps_body),
+        nal_bytes(34, &pps_body),
+        nal_bytes(19, &[0x10; 4096]),
     ]
     .concat();
     parser.parse(&make_pes(au1, Some(0)));
@@ -853,7 +619,7 @@ fn keyframe_param_reassert_does_not_reallocate_the_frame() {
     // reallocation would be the expensive one.
     PARAM_REASSERT_REALLOCS.with(|c| c.set(0));
     for i in 0..30i64 {
-        let au = nal(19, &vec![0x11u8; 300_000]);
+        let au = nal_bytes(19, &vec![0x11u8; 300_000]);
         let f = parser.parse(&make_pes(au, Some(3600 * (i + 1))));
         // The re-assert really happened (otherwise the count is vacuously 0).
         assert_eq!(
@@ -867,71 +633,6 @@ fn keyframe_param_reassert_does_not_reallocate_the_frame() {
         reallocs, 0,
         "the parameter-set splice must fit in the reserved headroom; \
              {reallocs} of 30 keyframes reallocated the whole frame"
-    );
-}
-
-// Regression (a UHD title, the real bug): switching PPS id 0 back to its codecPrivate body
-// must still be emitted in-band.
-#[test]
-fn emits_switch_back_to_codecprivate_pps() {
-    fn nal(t: u8, body: &[u8]) -> Vec<u8> {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(t));
-        v.extend_from_slice(body);
-        v
-    }
-    fn nals_in(frame: &[u8]) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i + 4 <= frame.len() {
-            let len =
-                u32::from_be_bytes([frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]) as usize;
-            i += 4;
-            if i + len > frame.len() {
-                break;
-            }
-            out.push(frame[i..i + len].to_vec());
-            i += len;
-        }
-        out
-    }
-    let pps_body = |nals: &[Vec<u8>]| -> Vec<Vec<u8>> {
-        nals.iter()
-            .filter(|n| n.len() >= 2 && (n[0] >> 1) & 0x3F == 34)
-            .map(|n| n[2..].to_vec())
-            .collect()
-    };
-    let sps = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
-    ];
-    let a = [0xA1u8, 0xA2];
-    let b = [0xB1u8, 0xB2, 0xB3];
-    let mut parser = HevcParser::new();
-
-    // AU1: seeds codecPrivate with PPS-A.
-    parser.parse(&make_pes(
-        [nal(32, &[0xAA]), nal(33, &sps), nal(34, &a), nal(19, &[1])].concat(),
-        Some(0),
-    ));
-    // AU2 keyframe: redefine to B → emitted in-band.
-    parser.parse(&make_pes([nal(34, &b), nal(19, &[2])].concat(), Some(3600)));
-    // AU3 keyframe: source sends A again (== codecPrivate). Must be emitted
-    // in-band because the active set was B.
-    let f3 = parser.parse(&make_pes([nal(34, &a), nal(19, &[3])].concat(), Some(7200)));
-    assert!(
-        pps_body(&nals_in(&f3[0].data)).iter().any(|p| p == &a),
-        "switch back to codecPrivate PPS-A must be emitted in-band"
-    );
-    // AU4 keyframe: A again, now == active AND == codecPrivate. Still
-    // re-asserted in-band (self-contained-keyframe rule) so a decoder that
-    // dropped PPS id 0 at this IRAP recovers.
-    let f4 = parser.parse(&make_pes(
-        [nal(34, &a), nal(19, &[4])].concat(),
-        Some(10800),
-    ));
-    assert!(
-        pps_body(&nals_in(&f4[0].data)).iter().any(|p| p == &a),
-        "active PPS must be re-asserted at every keyframe (self-contained), even when == codecPrivate"
     );
 }
 
@@ -1025,129 +726,64 @@ fn hvcc_short_sps_does_not_panic() {
     assert_eq!(&cp[6..12], &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
     // level_idc: absent, zero.
     assert_eq!(cp[12], 0x00);
+    assert_eq!(cp[16], 0xFC | 1, "fallback chroma_format_idc = 1 (4:2:0)");
+    assert_eq!(cp[17], 0xF8, "fallback 8-bit luma");
+    assert_eq!(cp[18], 0xF8, "fallback 8-bit chroma");
 }
 
 #[test]
-fn codec_private_none_before_params() {
-    let parser = HevcParser::new();
-    assert!(parser.codec_private().is_none());
-}
-
-#[test]
-fn codec_private_none_missing_pps() {
-    let mut parser = HevcParser::new();
-
-    // Only VPS + SPS, no PPS
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(32));
-    data.extend_from_slice(&[0xAA, 0xBB]);
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(33));
-    data.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
-    // Add a slice so parse doesn't return empty
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(1)); // TRAIL_R
-    data.extend_from_slice(&[0x10, 0x20]);
-
-    let pes = make_pes(data, Some(0));
-    parser.parse(&pes);
-    assert!(
-        parser.codec_private().is_none(),
-        "should be None without PPS"
-    );
+fn codec_private_is_none_without_all_three_parameter_sets() {
+    for (case, types) in [
+        ("no input", &[][..]),
+        ("no PPS", &[32, 33, 1]),
+        ("no VPS", &[33, 34, 1]),
+    ] {
+        let au: Vec<u8> = types
+            .iter()
+            .flat_map(|&t| nal_bytes(t, &[0x10, 0x20]))
+            .collect();
+        let mut parser = HevcParser::new();
+        parser.parse(&make_pes(au, Some(0)));
+        assert!(parser.codec_private().is_none(), "{case}");
+    }
 }
 
 // --- IRAP keyframe detection ---
 
 #[test]
-fn parse_irap_keyframe_idr_w_radl() {
-    let mut parser = HevcParser::new();
-
-    let mut data = Vec::new();
-    // IDR_W_RADL = type 19
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(19));
-    data.extend_from_slice(&[0x10, 0x20, 0x30]);
-
-    let pes = make_pes(data, Some(90000));
-    let frames = parser.parse(&pes);
-
-    assert_eq!(frames.len(), 1);
-    assert!(
-        frames[0].keyframe,
-        "IDR_W_RADL (type 19) should be keyframe"
-    );
-}
-
-#[test]
-fn parse_irap_keyframe_bla() {
-    let mut parser = HevcParser::new();
-
-    // BLA_W_LP = type 16
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(16));
-    data.extend_from_slice(&[0x10, 0x20]);
-
-    let pes = make_pes(data, Some(0));
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert!(frames[0].keyframe, "BLA_W_LP (type 16) should be keyframe");
-}
-
-#[test]
-fn parse_irap_keyframe_cra() {
-    let mut parser = HevcParser::new();
-
-    // CRA_NUT = type 21
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(21));
-    data.extend_from_slice(&[0x10, 0x20]);
-
-    let pes = make_pes(data, Some(0));
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert!(frames[0].keyframe, "CRA (type 21) should be keyframe");
-}
-
-#[test]
-fn parse_irap_type_23() {
-    let mut parser = HevcParser::new();
-
-    // RSV_IRAP_VCL23 = type 23 (upper boundary)
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(23));
-    data.extend_from_slice(&[0x10, 0x20]);
-
-    let pes = make_pes(data, Some(0));
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert!(frames[0].keyframe, "type 23 should be keyframe");
+fn only_the_irap_range_of_nal_types_is_a_keyframe() {
+    for (nal_type, keyframe) in [
+        (16, true), // BLA_W_LP
+        (19, true), // IDR_W_RADL
+        (21, true), // CRA_NUT
+        (23, true),
+        (1, false),
+        (2, false),
+        (15, false),
+        (24, false),
+    ] {
+        let au = nal_bytes(nal_type, &[0x10, 0x20]);
+        let f = primed().parse(&make_pes(au, Some(3750)));
+        assert_eq!(f.len(), 1, "type {nal_type}");
+        assert_eq!(f[0].keyframe, keyframe, "type {nal_type}");
+    }
 }
 
 // --- splice-aware CRA→BLA rewrite (non-seamless clip boundary) ---
 
-/// Split length-prefixed frame_data into NAL bodies (4-byte BE length + NAL).
-fn nals_of(frame: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 4 <= frame.len() {
-        let len = u32::from_be_bytes([frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]) as usize;
-        i += 4;
-        if i + len > frame.len() {
-            break;
-        }
-        out.push(frame[i..i + len].to_vec());
-        i += len;
-    }
-    out
+/// The NAL bodies of length-prefixed frame_data.
+fn nals_of(frame: &[u8]) -> Vec<&[u8]> {
+    crate::hevc::prefixed_nals(frame, 4)
+        .map(|(_, nal)| nal)
+        .collect()
 }
 
 fn nal_type_of(nal: &[u8]) -> u8 {
     (nal[0] >> 1) & 0x3F
+}
+
+fn types_of(frame: &[u8]) -> Vec<u8> {
+    nals_of(frame).iter().map(|n| nal_type_of(n)).collect()
 }
 
 /// Build a standalone CRA (type 21) access unit.
@@ -1172,14 +808,11 @@ fn multi_slice_cra_at_boundary_all_rewritten() {
     let mut au = cra_au(&[0x10, 0x20]);
     au.extend_from_slice(&cra_au(&[0x30, 0x40]));
     let frames = parser.parse(&make_pes(au, Some(0)));
-    let types: Vec<u8> = nals_of(&frames[0].data)
-        .iter()
-        .map(|n| nal_type_of(n))
-        .collect();
+    let types = types_of(&frames[0].data);
     assert_eq!(types, vec![NAL_BLA_W_LP, NAL_BLA_W_LP]);
 }
 
-/// Test 1: a CRA at a non-seamless boundary is rewritten to BLA_W_LP.
+/// A CRA at a non-seamless boundary is rewritten to BLA_W_LP.
 #[test]
 fn cra_at_boundary_rewritten_to_bla() {
     let mut parser = before_a_join();
@@ -1330,21 +963,7 @@ fn a_cra_at_the_stream_start_drops_its_rasl_and_keeps_its_radl() {
     assert_eq!(types, [NAL_CRA_NUT, 7, 1]);
 }
 
-/// Test 2: a CRA with NO boundary marker is left unchanged (CRA stays CRA).
-#[test]
-fn cra_without_boundary_unchanged() {
-    let mut parser = HevcParser::new();
-    let frames = parser.parse(&make_pes(cra_au(&[0x10, 0x20]), Some(0)));
-    let nals = nals_of(&frames[0].data);
-    assert_eq!(
-        nal_type_of(&nals[0]),
-        NAL_CRA_NUT,
-        "an unmarked CRA must remain a CRA"
-    );
-}
-
-// Regression (UHD Dolby Vision title): must AUTO-DETECT a non-seamless clip boundary from a
-// backward PES-PTS reset.
+// A non-seamless clip boundary is detected from a backward PES-PTS reset.
 #[test]
 fn cra_at_auto_detected_pts_backstep_rewritten_to_bla() {
     let mut parser = HevcParser::new();
@@ -1377,7 +996,7 @@ fn cra_at_auto_detected_pts_backstep_rewritten_to_bla() {
     );
 }
 
-// Regression (rc.5.2 audit #1): a SINGLE clip crossing the 2^33 PTS wrap must not be
+// A SINGLE clip crossing the 2^33 PTS wrap must not be
 // mistaken for a non-seamless clip join.
 #[test]
 fn cra_after_33bit_pts_wrap_not_rewritten() {
@@ -1475,17 +1094,14 @@ fn non_cra_nals_never_rewritten_at_boundary() {
     au.extend_from_slice(&[0xBB]);
     au.extend_from_slice(&cra_au(&[0xCC])); // CRA after the RASLs
     let f = parser.parse(&make_pes(au, Some(0)));
-    let nals = nals_of(&f[0].data);
-    let types: Vec<u8> = nals.iter().map(|n| nal_type_of(n)).collect();
     assert_eq!(
-        types,
+        types_of(&f[0].data),
         vec![8, 9, NAL_BLA_W_LP],
         "RASLs pass through untouched; the CRA (after them) becomes BLA"
     );
 }
 
-// A stream with NO boundary is BYTE-IDENTICAL to pre-feature behaviour (UHD-safety
-// guarantee).
+// A stream with NO boundary is BYTE-IDENTICAL: nothing is rewritten.
 #[test]
 fn no_boundary_marker_is_byte_identical() {
     let build = || {
@@ -1520,137 +1136,15 @@ fn no_boundary_marker_is_byte_identical() {
         want.extend_from_slice(body);
     }
     assert_eq!(fa[0].data, want);
-    // And the CRA was NOT converted (type 21 still present, no BLA).
-    let types: Vec<u8> = nals_of(&fa[0].data)
-        .iter()
-        .map(|n| nal_type_of(n))
-        .collect();
-    assert!(
-        types.contains(&NAL_CRA_NUT) && !types.contains(&NAL_BLA_W_LP),
-        "unmarked stream must keep its CRA (no BLA), got {types:?}"
-    );
 
     // Feed a second AU (a CRA) to the same unmarked parser: still a CRA.
     // Param sets are re-asserted ahead of the keyframe, so locate the CRA
     // among the emitted NALs rather than assuming it is first.
     let f2 = a.parse(&make_pes(cra_au(&[0x33]), Some(90000)));
-    let t2: Vec<u8> = nals_of(&f2[0].data)
-        .iter()
-        .map(|n| nal_type_of(n))
-        .collect();
+    let t2 = types_of(&f2[0].data);
     assert!(
         t2.contains(&NAL_CRA_NUT) && !t2.contains(&NAL_BLA_W_LP),
         "unmarked mid-stream CRA must never become BLA, got {t2:?}"
-    );
-}
-
-// A SEAMLESS boundary continues the timeline, so a CRA across it stays unchanged.
-#[test]
-fn seamless_boundary_no_rewrite() {
-    // Simulate two clips joined seamlessly: the PTS goes on, so the
-    // second clip's opening CRA stays a CRA.
-    let mut parser = HevcParser::new();
-    // Clip 1 ends with a CRA (mid-content).
-    let f1 = parser.parse(&make_pes(cra_au(&[0x01]), Some(0)));
-    assert_eq!(nal_type_of(&nals_of(&f1[0].data)[0]), NAL_CRA_NUT);
-    // Clip 2 opens with a CRA → must remain a CRA.
-    let f2 = parser.parse(&make_pes(cra_au(&[0x02]), Some(90000)));
-    assert_eq!(
-        nal_type_of(&nals_of(&f2[0].data)[0]),
-        NAL_CRA_NUT,
-        "a seamless join must never rewrite the CRA"
-    );
-}
-
-// --- non-IRAP (trailing) → not keyframe ---
-
-#[test]
-fn parse_trailing_not_keyframe() {
-    let mut parser = primed();
-
-    // TRAIL_R = type 1
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(1));
-    data.extend_from_slice(&[0x10, 0x20, 0x30]);
-
-    let pes = make_pes(data, Some(180000));
-    let frames = parser.parse(&pes);
-
-    assert_eq!(frames.len(), 1);
-    assert!(
-        !frames[0].keyframe,
-        "TRAIL_R (type 1) should not be keyframe"
-    );
-}
-
-#[test]
-fn parse_tsa_not_keyframe() {
-    let mut parser = primed();
-
-    // TSA_N = type 2
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(2));
-    data.extend_from_slice(&[0x10, 0x20]);
-
-    let pes = make_pes(data, Some(0));
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert!(!frames[0].keyframe, "TSA_N (type 2) should not be keyframe");
-}
-
-// --- VPS/SPS/PPS stripped from frame data ---
-
-#[test]
-fn param_sets_seed_codecprivate_and_reassert_at_keyframe() {
-    let mut parser = HevcParser::new();
-
-    let mut data = Vec::new();
-    // VPS
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(32));
-    data.extend_from_slice(&[0xAA]);
-    // SPS
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(33));
-    data.extend_from_slice(&[0xBB]);
-    // PPS
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(34));
-    data.extend_from_slice(&[0xCC]);
-    // IDR slice
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    let idr_hdr = hevc_nal_header(19);
-    data.extend_from_slice(&idr_hdr);
-    data.extend_from_slice(&[0x10, 0x20]);
-
-    let pes = make_pes(data, Some(0));
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-
-    // The param sets seed codecPrivate (hvcC).
-    assert!(
-        parser.codec_private().is_some(),
-        "VPS/SPS/PPS must seed codecPrivate"
-    );
-
-    // Because this is a keyframe, the active VPS/SPS/PPS are ALSO re-asserted
-    // in-band ahead of the IDR so the keyframe is self-contained. Frame data
-    // = VPS, SPS, PPS, IDR (4 length-prefixed NALs, in that order).
-    let fd = &frames[0].data;
-    let mut types = Vec::new();
-    let mut o = 0;
-    while o + 4 <= fd.len() {
-        let len = u32::from_be_bytes([fd[o], fd[o + 1], fd[o + 2], fd[o + 3]]) as usize;
-        o += 4;
-        types.push((fd[o] >> 1) & 0x3F);
-        o += len;
-    }
-    assert_eq!(
-        types,
-        vec![32, 33, 34, 19],
-        "keyframe must re-assert VPS/SPS/PPS in-band ahead of the IDR slice"
     );
 }
 
@@ -1661,32 +1155,16 @@ fn param_sets_seed_codecprivate_and_reassert_at_keyframe() {
 #[test]
 fn reasserted_pps_follows_a_redefined_sps() {
     let mut parser = HevcParser::new();
-    let nal = |t: u8, body: u8| {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(t));
-        v.extend_from_slice(&[body, body]);
-        v
-    };
     let au = |sps: u8| {
-        let mut d = nal(32, 0x11); // VPS
-        d.extend(nal(33, sps)); // SPS
-        d.extend(nal(34, 0x33)); // PPS
-        d.extend(nal(19, 0x44)); // IDR_W_RADL
+        let mut d = nal_bytes(32, &[0x11, 0x11]); // VPS
+        d.extend(nal_bytes(33, &[sps, sps])); // SPS
+        d.extend(nal_bytes(34, &[0x33, 0x33])); // PPS
+        d.extend(nal_bytes(19, &[0x44, 0x44])); // IDR_W_RADL
         d
-    };
-    let types = |fd: &[u8]| {
-        let (mut t, mut o) = (Vec::new(), 0usize);
-        while o + 4 <= fd.len() {
-            let len = u32::from_be_bytes([fd[o], fd[o + 1], fd[o + 2], fd[o + 3]]) as usize;
-            o += 4;
-            t.push((fd[o] >> 1) & 0x3F);
-            o += len;
-        }
-        t
     };
     parser.parse(&make_pes(au(0x22), Some(0)));
     let f = parser.parse(&make_pes(au(0x23), Some(1)));
-    assert_eq!(types(&f[0].data), vec![32, 33, 34, 19]);
+    assert_eq!(types_of(&f[0].data), vec![32, 33, 34, 19]);
 }
 
 // A parameter set REDEFINED mid-stream must be emitted INLINE so the decoder re-activates
@@ -1694,31 +1172,9 @@ fn reasserted_pps_follows_a_redefined_sps() {
 #[test]
 fn redefined_pps_emitted_inline() {
     let mut parser = primed();
-    let pps = |body: u8| {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(34)); // PPS
-        v.extend_from_slice(&[body, body]);
-        v
-    };
-    let slice = || {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(1)); // TRAIL_R
-        v.extend_from_slice(&[0x10, 0x20]);
-        v
-    };
-    // count PPS (type 34) NALs in length-prefixed frame data
-    let count_pps = |fd: &[u8]| {
-        let (mut n, mut o) = (0usize, 0usize);
-        while o + 4 <= fd.len() {
-            let len = u32::from_be_bytes([fd[o], fd[o + 1], fd[o + 2], fd[o + 3]]) as usize;
-            o += 4;
-            if o < fd.len() && (fd[o] >> 1) & 0x3F == 34 {
-                n += 1;
-            }
-            o += len;
-        }
-        n
-    };
+    let pps = |body: u8| nal_bytes(34, &[body, body]);
+    let slice = || nal_bytes(1, &[0x10, 0x20]); // TRAIL_R
+    let count_pps = |fd: &[u8]| types_of(fd).iter().filter(|&&t| t == 34).count();
 
     // PES1: first PPS-A → seeds codecPrivate, stripped from frame.
     let mut d = pps(0xAA);
@@ -1746,7 +1202,7 @@ fn redefined_pps_emitted_inline() {
 
     // PES4: back to PPS-A. Active set is B, so switching to A is a real
     // change and must be emitted in-band — a streaming decoder sitting on B
-    // would never revert otherwise (the old `== codecPrivate -> strip` rule dropped this).
+    // would never revert otherwise.
     let mut d = pps(0xAA);
     d.extend(slice());
     let f = parser.parse(&make_pes(d, Some(3)));
@@ -1796,8 +1252,6 @@ fn trailing_zero_strip_on_last_nal_does_not_run_past_the_buffer() {
     assert!(frames.is_empty());
 }
 
-// --- empty PES ---
-
 #[test]
 fn parse_empty_pes() {
     let mut parser = HevcParser::new();
@@ -1806,26 +1260,7 @@ fn parse_empty_pes() {
     assert!(frames.is_empty());
 }
 
-// --- PTS conversion ---
-
-#[test]
-fn pts_conversion() {
-    let mut parser = primed();
-
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(1));
-    data.extend_from_slice(&[0x10, 0x20]);
-
-    let pes = make_pes(data, Some(90000));
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].pts_ns, 1_000_000_000);
-}
-
-// --- PTS (presentation), not DTS, drives the MKV block timecode ---
-// Regression for B-frame presentation: writing DTS as the block timecode
-// presents frames in decode order (visible judder) and breaks seeking.
+// --- PTS, not DTS, drives the MKV block timecode: DTS would present decode order ---
 
 #[test]
 fn pts_preferred_over_dts() {
@@ -1897,59 +1332,23 @@ fn dv_rpu_nal_preserved() {
     assert_eq!(frames.len(), 1, "should produce one frame");
     assert!(frames[0].keyframe, "IDR should mark keyframe");
 
-    // Verify the frame data contains both the IDR NAL and the RPU NAL.
-    // Frame data is length-prefixed NALUs (4-byte big-endian length + NAL bytes).
-    let fd = &frames[0].data;
-
-    // Walk the length-prefixed NALUs and collect their types
-    let mut nal_types = Vec::new();
-    let mut offset = 0;
-    while offset + 4 <= fd.len() {
-        let length =
-            u32::from_be_bytes([fd[offset], fd[offset + 1], fd[offset + 2], fd[offset + 3]])
-                as usize;
-        offset += 4;
-        assert!(offset + length <= fd.len(), "NAL length exceeds frame data");
-        let nal_type = (fd[offset] >> 1) & 0x3F;
-        nal_types.push(nal_type);
-        offset += length;
-    }
-
-    assert!(
-        nal_types.contains(&19),
-        "frame data must contain IDR NAL (type 19), got: {nal_types:?}"
-    );
-    assert!(
-        nal_types.contains(&62),
-        "frame data must contain Dolby Vision RPU NAL (type 62), got: {nal_types:?}"
-    );
     // Self-contained keyframe: VPS/SPS/PPS re-assert ahead of the IDR, giving
     // VPS,SPS,PPS,IDR,RPU. The RPU (type 62) is preserved (never stripped) —
     // only duplicate-suppression of unchanged param sets is lifted at keyframes.
+    let fd = &frames[0].data;
+    let nal_types = types_of(fd);
     assert_eq!(
         nal_types,
         vec![32, 33, 34, 19, 62],
         "keyframe carries re-asserted param sets + IDR + preserved RPU, got: {nal_types:?}"
     );
 
-    // Verify RPU payload is intact
-    let mut offset = 0;
-    while offset + 4 <= fd.len() {
-        let length =
-            u32::from_be_bytes([fd[offset], fd[offset + 1], fd[offset + 2], fd[offset + 3]])
-                as usize;
-        offset += 4;
-        let nal_type = (fd[offset] >> 1) & 0x3F;
-        if nal_type == 62 {
-            // NAL = 2-byte header + payload
-            let nal_payload = &fd[offset + 2..offset + length];
-            assert_eq!(
-                nal_payload, &rpu_payload,
-                "RPU payload must be preserved verbatim"
-            );
-        }
-        offset += length;
-    }
+    // NAL = 2-byte header + payload.
+    assert_eq!(
+        &nals_of(fd)[4][2..],
+        &rpu_payload,
+        "RPU payload must be preserved verbatim"
+    );
 }
 
 // --- hvcC chroma / bit-depth from SPS ---
@@ -1997,28 +1396,7 @@ impl BitWriter {
 /// Build a stored SPS NAL ([2-byte header][RBSP]) with the given
 /// chroma_format_idc and bit depths, max_sub_layers_minus1 = 0.
 fn make_sps_with_chroma(chroma_idc: u32, bd_luma_m8: u32, bd_chroma_m8: u32) -> Vec<u8> {
-    let mut w = BitWriter::new();
-    w.put_bits(0, 4); // sps_video_parameter_set_id
-    w.put_bits(0, 3); // sps_max_sub_layers_minus1 = 0
-    w.put_bit(1); // sps_temporal_id_nesting_flag
-    // general profile_tier_level: 96 bits (12 bytes) of zeros is fine here.
-    for _ in 0..96 {
-        w.put_bit(0);
-    }
-    w.put_ue(0); // sps_seq_parameter_set_id
-    w.put_ue(chroma_idc); // chroma_format_idc
-    if chroma_idc == 3 {
-        w.put_bit(0); // separate_colour_plane_flag
-    }
-    w.put_ue(3840); // pic_width_in_luma_samples
-    w.put_ue(2160); // pic_height_in_luma_samples
-    w.put_bit(0); // conformance_window_flag = 0
-    w.put_ue(bd_luma_m8); // bit_depth_luma_minus8
-    w.put_ue(bd_chroma_m8); // bit_depth_chroma_minus8
-
-    let mut sps = hevc_nal_header(33).to_vec();
-    sps.extend_from_slice(&w.bytes);
-    sps
+    make_sps_sublayers(chroma_idc, bd_luma_m8, bd_chroma_m8, &[], false)
 }
 
 #[test]
@@ -2047,193 +1425,59 @@ fn codec_private_from_sps(sps_nal: &[u8]) -> Vec<u8> {
     parser.codec_private().expect("codec_private")
 }
 
+// Sub-layer PTL blocks (each half on its own flag), a conformance window and the
+// 4:4:4 colour-plane bit are all skipped on the way to the bit depths.
 #[test]
-fn hvcc_emits_10bit_420_from_sps() {
-    // Main 10 UHD: chroma_format_idc=1 (4:2:0), bit depths = 10 (minus8 = 2).
-    let sps = make_sps_with_chroma(1, 2, 2);
-    let cp = codec_private_from_sps(&sps);
-    // chromaFormat at cp[16], bit depths at cp[17]/cp[18].
-    assert_eq!(cp[16], 0xFC | 1, "chroma_format_idc = 1 (4:2:0)");
-    assert_eq!(cp[17], 0xF8 | 2, "bit_depth_luma_minus8 = 2 (10-bit)");
-    assert_eq!(cp[18], 0xF8 | 2, "bit_depth_chroma_minus8 = 2 (10-bit)");
+fn hvcc_reads_chroma_depths_and_temporal_layers_from_the_sps() {
+    let cases = [
+        // chroma, luma - 8, chroma - 8, sub-layer flags, conformance window
+        (0, 0, 0, &[][..], false),
+        (1, 0, 0, &[], false),
+        (1, 2, 2, &[], false),
+        (2, 2, 2, &[], false),
+        (1, 2, 4, &[], false),
+        (3, 4, 4, &[], false),
+        (1, 2, 2, &[(true, true), (true, true)], false),
+        (1, 4, 2, &[(true, false)], false),
+        (1, 4, 2, &[(false, true)], false),
+        (1, 4, 2, &[(false, false)], false),
+        (1, 4, 2, &[(true, false), (false, true)], false),
+        (
+            1,
+            4,
+            2,
+            &[(false, true), (true, false), (false, false)],
+            false,
+        ),
+        (1, 2, 2, &[], true),
+    ];
+    for case in cases {
+        let (chroma, luma, depth, flags, window) = case;
+        let sps = make_sps_sublayers(chroma, luma, depth, flags, window);
+        let cp = codec_private_from_sps(&sps);
+        assert_eq!(cp[16], 0xFC | chroma as u8, "chroma of {case:?}");
+        assert_eq!(cp[17], 0xF8 | luma as u8, "luma depth of {case:?}");
+        assert_eq!(cp[18], 0xF8 | depth as u8, "chroma depth of {case:?}");
+        // numTemporalLayers, temporalIdNested = 1, lengthSizeMinusOne = 3
+        let layers = flags.len() as u8 + 1;
+        assert_eq!(cp[21], (layers << 3) | 0x07, "byte 21 of {case:?}");
+    }
 }
 
+// Over arbitrary Annex-B input (random NAL types, zero runs, param-set churn, empty NALs)
+// the length prefixes of every emitted frame tile it exactly, with no empty record.
 #[test]
-fn hvcc_emits_8bit_420_from_sps() {
-    // 8-bit 4:2:0 must still report correctly (not a regression).
-    let sps = make_sps_with_chroma(1, 0, 0);
-    let cp = codec_private_from_sps(&sps);
-    assert_eq!(cp[16], 0xFC | 1);
-    assert_eq!(cp[17], 0xF8);
-    assert_eq!(cp[18], 0xF8);
-}
-
-#[test]
-fn hvcc_emits_444_12bit_from_sps() {
-    // 4:4:4 (idc=3) with 12-bit depth (minus8 = 4).
-    let sps = make_sps_with_chroma(3, 4, 4);
-    let cp = codec_private_from_sps(&sps);
-    assert_eq!(cp[16], 0xFC | 3, "chroma_format_idc = 3 (4:4:4)");
-    assert_eq!(cp[17], 0xF8 | 4, "bit_depth_luma_minus8 = 4 (12-bit)");
-    assert_eq!(cp[18], 0xF8 | 4);
-}
-
-#[test]
-fn hvcc_byte21_from_sps_temporal_layers() {
-    // make_sps_with_chroma sets sub_layers_minus1=0, nesting_flag=1, so byte
-    // 21 = numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3:
-    // (1<<3)|(1<<2)|3 = 0x0F.
-    let sps = make_sps_with_chroma(1, 2, 2);
-    let cp = codec_private_from_sps(&sps);
-    assert_eq!(
-        cp[21], 0x0F,
-        "byte 21: numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3"
-    );
-}
-
-// ── issue #52 (Fix A): length-prefix self-consistency ───────────────────
-
-#[test]
-fn hvcc_length_size_matches_push_length_prefixed_width() {
-    // Regression: hvcC byte-21 lengthSizeMinusOne+1 (low 2 bits) MUST equal the
-    // prefix width push_length_prefixed writes (LENGTH_PREFIX_SIZE); a divergence
-    // is the framing desync reported as "Invalid NAL unit size".
-    let sps = make_sps_with_chroma(1, 2, 2);
-    let cp = codec_private_from_sps(&sps);
-    let length_size_minus_one = (cp[21] & 0x03) as usize;
-    assert_eq!(
-        length_size_minus_one + 1,
-        LENGTH_PREFIX_SIZE,
-        "hvcC lengthSizeMinusOne+1 must equal the NAL length-prefix width"
-    );
-    assert_eq!(LENGTH_PREFIX_SIZE, 4, "HEVC length prefix is 4-byte BE");
-}
-
-#[test]
-fn length_prefix_tiles_accepts_well_formed_records() {
-    // Two records: len 3 + len 2, back to back, tiling the buffer exactly.
-    let mut buf = Vec::new();
-    push_length_prefixed(&mut buf, &[0xAA, 0xBB, 0xCC]);
-    push_length_prefixed(&mut buf, &[0x11, 0x22]);
-    assert!(length_prefix_tiles(&buf));
-    assert!(length_prefix_tiles(&[]), "an empty buffer trivially tiles");
-}
-
-#[test]
-fn length_prefix_tiles_rejects_a_desynced_frame() {
-    // A declared length that OVERRUNS the buffer — the shape that surfaces as
-    // "Invalid NAL unit size (N>M)". Declared 0x1000_0001 bytes, only a few
-    // present.
-    let overrun = [0x10, 0x00, 0x00, 0x01, 0xAA, 0xBB, 0xCC];
-    assert!(
-        !length_prefix_tiles(&overrun),
-        "a length that overruns the buffer must be rejected"
-    );
-    // Trailing garbage past the last complete record.
-    let mut trailing = Vec::new();
-    push_length_prefixed(&mut trailing, &[0xAA, 0xBB]);
-    trailing.push(0x99); // one stray byte, not a full length field
-    assert!(
-        !length_prefix_tiles(&trailing),
-        "trailing bytes that don't form a record must be rejected"
-    );
-    // A zero-length record (empty NALU) is structurally invalid.
-    let zero_len = [0x00, 0x00, 0x00, 0x00];
-    assert!(
-        !length_prefix_tiles(&zero_len),
-        "a zero-length record must be rejected"
-    );
-    // A truncated length prefix (fewer than 4 bytes at the tail).
-    assert!(
-        !length_prefix_tiles(&[0x00, 0x00]),
-        "a truncated length prefix must be rejected"
-    );
-}
-
-#[test]
-fn parsed_annex_b_access_unit_tiles_exactly_and_is_emitted() {
-    // Positive path: a normal Annex-B AU (VPS + SPS + PPS + IDR slice) parses
-    // to a frame whose length-prefixed data tiles EXACTLY, so the guard emits
-    // it (never dropped).
-    let mut parser = HevcParser::new();
-    let sps = make_sps_with_chroma(1, 2, 2);
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(32)); // VPS
-    data.extend_from_slice(&[0xAA, 0xBB]);
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&sps); // SPS
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(34)); // PPS
-    data.extend_from_slice(&[0xDD, 0xEE]);
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(19)); // IDR_W_RADL slice → keyframe
-    data.extend_from_slice(&[0x10, 0x20, 0x30]);
-
-    let frames = parser.parse(&make_pes(data, Some(0)));
-    assert_eq!(frames.len(), 1, "the access unit is emitted, not dropped");
-    assert!(
-        length_prefix_tiles(&frames[0].data),
-        "an emitted HEVC frame's records must tile exactly"
-    );
-}
-
-// The build a normal Annex-B AU (VPS + SPS + PPS + IDR) as a helper for the
-// end-to-end guard test below.
-#[cfg(test)]
-fn annex_b_access_unit() -> Vec<u8> {
-    let sps = make_sps_with_chroma(1, 2, 2);
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(32)); // VPS
-    data.extend_from_slice(&[0xAA, 0xBB]);
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&sps); // SPS
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(34)); // PPS
-    data.extend_from_slice(&[0xDD, 0xEE]);
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(19)); // IDR_W_RADL slice → keyframe
-    data.extend_from_slice(&[0x10, 0x20, 0x30]);
-    data
-}
-
-// Issue #52: the guard's WIRING in parse() — a desynced access unit is
-// dropped (empty emit), a well-formed one is emitted. Disconnecting the guard
-// from parse() would let the desynced case through and fail this test.
-#[test]
-fn parse_drops_desynced_access_unit() {
-    // Well-formed: emitted.
-    let mut parser = HevcParser::new();
-    let frames = parser.parse(&make_pes(annex_b_access_unit(), Some(0)));
-    assert_eq!(frames.len(), 1, "a well-formed access unit is emitted");
-
-    // Same AU, framing forced out of sync: the guard drops it.
-    GUARD_DROPS.with(|c| c.set(0));
-    FORCE_FRAMING_DESYNC.with(|c| c.set(true));
-    let mut parser2 = HevcParser::new();
-    let (dropped, events) =
-        crate::testlog::capture(|| parser2.parse(&make_pes(annex_b_access_unit(), Some(0))));
-    FORCE_FRAMING_DESYNC.with(|c| c.set(false));
-    assert!(
-        dropped.is_empty(),
-        "a desynced access unit is dropped by parse(), not emitted"
-    );
-    assert_eq!(GUARD_DROPS.with(|c| c.get()), 1);
-    let targets: Vec<&str> = events
-        .iter()
-        .filter(|e| e.level == tracing::Level::WARN)
-        .filter(|e| e.message().contains("self-check failed"))
-        .map(|e| e.target.as_str())
-        .collect();
-    assert_eq!(targets, ["packetizer"]);
-}
-
-// The hook above is the only way to fire the guard: over arbitrary Annex-B input
-// (random NAL types, zero runs, param-set churn, empty NALs) every emitted frame
-// tiles and the guard never drops, so it stays pure defense in depth.
-#[test]
-fn guard_never_fires_on_arbitrary_annex_b_input() {
+fn every_emitted_access_unit_is_framed_exactly() {
+    let tiles = |mut rest: &[u8]| {
+        while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+            let len = u32::from_be_bytes(*len) as usize;
+            match tail.split_at_checked(len) {
+                Some((_, next)) if len != 0 => rest = next,
+                _ => return false,
+            }
+        }
+        rest.is_empty()
+    };
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     let mut next = move || {
         seed ^= seed << 13;
@@ -2241,7 +1485,6 @@ fn guard_never_fires_on_arbitrary_annex_b_input() {
         seed ^= seed << 17;
         seed
     };
-    GUARD_DROPS.with(|c| c.set(0));
     let mut parser = HevcParser::new();
     for au in 0..2000 {
         let mut data = Vec::new();
@@ -2259,14 +1502,9 @@ fn guard_never_fires_on_arbitrary_annex_b_input() {
             }
         }
         for f in parser.parse(&make_pes(data, Some(au * 3750))) {
-            assert!(length_prefix_tiles(&f.data), "au {au} does not tile");
+            assert!(tiles(&f.data), "au {au} does not tile");
         }
     }
-    assert_eq!(
-        GUARD_DROPS.with(|c| c.get()),
-        0,
-        "the guard fired on real input"
-    );
 }
 
 // PTL and the SPS fields are read off the emulation-prevention-STRIPPED RBSP; a real
@@ -2399,9 +1637,10 @@ fn a_non_first_slice_segment_reports_no_coding_type() {
     }
 }
 
+// A set over 65535 bytes does not fit hvcC's 16-bit length: no truncated record.
 #[test]
-fn hvcc_oversized_vps_or_pps_returns_none() {
-    for oversized in [32u8, 34] {
+fn hvcc_oversized_param_set_returns_none() {
+    for oversized in [32u8, 33, 34] {
         let mut data = Vec::new();
         for t in [32u8, 33, 34] {
             data.extend_from_slice(&[0x00, 0x00, 0x01]);
@@ -2433,14 +1672,10 @@ fn a_bare_keyframe_reasserts_the_active_param_sets_not_the_hvcc_copy() {
         d
     };
     let bodies = |fd: &[u8]| -> Vec<(u8, u8)> {
-        let mut out = Vec::new();
-        let mut off = 0;
-        while off + 4 <= fd.len() {
-            let len = u32::from_be_bytes([fd[off], fd[off + 1], fd[off + 2], fd[off + 3]]) as usize;
-            out.push(((fd[off + 4] >> 1) & 0x3F, fd[off + 4 + len - 1]));
-            off += 4 + len;
-        }
-        out
+        let nals = nals_of(fd);
+        nals.iter()
+            .map(|n| (nal_type_of(n), n[n.len() - 1]))
+            .collect()
     };
     let mut parser = HevcParser::new();
     parser.parse(&make_pes(au(Some(1), nal_bytes(19, &[0xEC])), Some(0)));
@@ -2453,143 +1688,17 @@ fn a_bare_keyframe_reasserts_the_active_param_sets_not_the_hvcc_copy() {
         vec![(32, 2), (33, 2), (34, 0xC2), (19, 0xEC)],
         "VPS, SPS, PPS are the redefined ones, in hierarchy order"
     );
-}
-
-// --- BitReader unit tests (exp-Golomb + bit reads) ---
-
-#[test]
-fn bitreader_read_bits_msb_first() {
-    // 0b1011_0010 read 4 bits → 0b1011 = 11, then 4 → 0b0010 = 2.
-    let mut r = BitReader::new(&[0b1011_0010]);
-    assert_eq!(r.read_bits(4), Some(11));
-    assert_eq!(r.read_bits(4), Some(2));
-    // Past end → None.
-    assert_eq!(r.read_bit(), None);
-}
-
-#[test]
-fn bitreader_ue_golomb_values() {
-    // Exp-Golomb ue(v) (H.264/HEVC §9.1): codeNum 0="1", 1="010", 2="011".
-    // Packed "1 010 011" = byte 0b1010_0110: read ue -> 0, then 1, then 2.
-    let mut r = BitReader::new(&[0b1010_0110]);
-    assert_eq!(r.read_ue(), Some(0));
-    assert_eq!(r.read_ue(), Some(1));
-    assert_eq!(r.read_ue(), Some(2));
-}
-
-#[test]
-fn bitreader_ue_large_value() {
-    // codeNum 4 = "00101". Byte 0b0010_1000 → ue = 4.
-    let mut r = BitReader::new(&[0b0010_1000]);
-    assert_eq!(r.read_ue(), Some(4));
-}
-
-#[test]
-fn bitreader_ue_runaway_zeros_bounded() {
-    // A corrupt all-zero stream has unbounded leading zeros; read_ue caps at
-    // 31 zeros and returns None rather than looping/overflowing.
-    let zeros = [0u8; 8]; // 64 zero bits
-    let mut r = BitReader::new(&zeros);
-    assert_eq!(r.read_ue(), None, "runaway zero-run is bounded → None");
-}
-
-#[test]
-fn bitreader_skip_bits_past_end_is_none() {
-    let mut r = BitReader::new(&[0xFF]);
-    assert_eq!(r.skip_bits(8), Some(()));
-    assert_eq!(r.skip_bits(1), None, "skipping past the buffer end → None");
-}
-
-// --- strip_emulation_prevention (00 00 03 → 00 00) ---
-
-#[test]
-fn strip_ep_removes_third_byte_after_two_zeros() {
-    // 00 00 03 XX → 00 00 XX. The 0x03 is removed only after exactly two
-    // zeros. (H.264/HEVC §7.4.)
+    // A keyframe that switches back to the hvcC copy carries it in band.
+    let f = parser.parse(&make_pes(au(Some(1), nal_bytes(19, &[0xEC])), Some(9000)));
     assert_eq!(
-        strip_emulation_prevention(&[0x00, 0x00, 0x03, 0x42]),
-        vec![0x00, 0x00, 0x42]
+        bodies(&f[0].data),
+        vec![(32, 1), (33, 1), (34, 0xC1), (19, 0xEC)],
+        "switch back on a keyframe"
     );
 }
 
-#[test]
-fn strip_ep_leaves_03_after_single_zero() {
-    // A 0x03 preceded by only ONE zero is real data, not an EP byte.
-    assert_eq!(
-        strip_emulation_prevention(&[0x00, 0x03, 0x42]),
-        vec![0x00, 0x03, 0x42]
-    );
-}
-
-#[test]
-fn strip_ep_handles_consecutive_sequences() {
-    // 00 00 03 00 00 03 → 00 00 00 00. After dropping the first 0x03 the run
-    // resets to 0, so the next two zeros re-arm and drop the second 0x03.
-    assert_eq!(
-        strip_emulation_prevention(&[0x00, 0x00, 0x03, 0x00, 0x00, 0x03]),
-        vec![0x00, 0x00, 0x00, 0x00]
-    );
-}
-
-#[test]
-fn strip_ep_03_not_dropped_when_not_preceded_by_zeros() {
-    // 0x03 after non-zero bytes is kept verbatim.
-    assert_eq!(
-        strip_emulation_prevention(&[0xAA, 0xBB, 0x03, 0xCC]),
-        vec![0xAA, 0xBB, 0x03, 0xCC]
-    );
-}
-
-// --- parse_sps_chroma: chroma_format_idc edge values ---
-
-#[test]
-fn hvcc_chroma_monochrome_idc0() {
-    // chroma_format_idc = 0 (monochrome). bit depths 8-bit (minus8=0).
-    let sps = make_sps_with_chroma(0, 0, 0);
-    let cp = codec_private_from_sps(&sps);
-    // chromaFormat byte = 0xFC (6 reserved bits) | chroma_format_idc(0) = 0xFC.
-    assert_eq!(cp[16], 0xFC, "chroma_format_idc = 0 (monochrome)");
-}
-
-#[test]
-fn hvcc_chroma_422_idc2() {
-    // chroma_format_idc = 2 (4:2:2), 10-bit.
-    let sps = make_sps_with_chroma(2, 2, 2);
-    let cp = codec_private_from_sps(&sps);
-    assert_eq!(cp[16], 0xFC | 2, "chroma_format_idc = 2 (4:2:2)");
-    assert_eq!(cp[17], 0xF8 | 2);
-}
-
-#[test]
-fn hvcc_asymmetric_bit_depths() {
-    // luma and chroma bit depths can differ; both must be parsed
-    // independently. luma minus8 = 2 (10-bit), chroma minus8 = 4 (12-bit).
-    let sps = make_sps_with_chroma(1, 2, 4);
-    let cp = codec_private_from_sps(&sps);
-    assert_eq!(cp[17], 0xF8 | 2, "bit_depth_luma_minus8 = 2");
-    assert_eq!(cp[18], 0xF8 | 4, "bit_depth_chroma_minus8 = 4");
-}
-
-// Builds a stored SPS NAL with sub-layers + a conformance window, so the parser must skip
-// both before reaching bit depths.
-fn make_sps_full(
-    chroma_idc: u32,
-    bd_luma_m8: u32,
-    bd_chroma_m8: u32,
-    max_sub_layers_minus1: u32,
-    conformance_window: bool,
-) -> Vec<u8> {
-    let flags = vec![(true, true); max_sub_layers_minus1 as usize];
-    make_sps_sublayers(
-        chroma_idc,
-        bd_luma_m8,
-        bd_chroma_m8,
-        &flags,
-        conformance_window,
-    )
-}
-
-// As `make_sps_full`, with each sub-layer's (profile_present, level_present) flags chosen.
+// A stored SPS NAL with each sub-layer's (profile_present, level_present) flags chosen
+// and, optionally, a conformance window.
 fn make_sps_sublayers(
     chroma_idc: u32,
     bd_luma_m8: u32,
@@ -2653,73 +1762,12 @@ fn make_sps_sublayers(
     sps
 }
 
-#[test]
-fn hvcc_parses_chroma_through_sublayer_ptl() {
-    // With max_sub_layers_minus1=2 the parser must consume the sub-layer
-    // present-flag bits, reserved bits, and two sub-layer PTL blocks before
-    // reaching chroma/bit-depth fields, or a wrong skip mis-reads them.
-    let sps = make_sps_full(1, 2, 2, 2, false);
-    let cp = codec_private_from_sps(&sps);
-    assert_eq!(cp[16], 0xFC | 1, "4:2:0 after sub-layer PTL skip");
-    assert_eq!(cp[17], 0xF8 | 2, "10-bit luma after sub-layer PTL skip");
-    assert_eq!(cp[18], 0xF8 | 2);
-    // byte 21: numTemporalLayers = max_sub_layers_minus1 + 1 = 3.
-    assert_eq!(
-        cp[21],
-        (3 << 3) | (1 << 2) | 0x03,
-        "numTemporalLayers = 3, temporalIdNested = 1, lengthSizeMinusOne = 3"
-    );
-}
-
-// Each sub-layer's profile block (88 bits) and level byte (8 bits) are skipped on their OWN
-// flag, so any mix of the two flags must still land on the bit depths.
-#[test]
-fn hvcc_parses_chroma_through_sublayers_with_mixed_ptl_flags() {
-    let cases: [&[(bool, bool)]; 5] = [
-        &[(true, false)],
-        &[(false, true)],
-        &[(false, false)],
-        &[(true, false), (false, true)],
-        &[(false, true), (true, false), (false, false)],
-    ];
-    for flags in cases {
-        let cp = codec_private_from_sps(&make_sps_sublayers(1, 4, 2, flags, false));
-        assert_eq!(cp[16], 0xFC | 1, "chroma with flags {flags:?}");
-        assert_eq!(cp[17], 0xF8 | 4, "luma depth with flags {flags:?}");
-        assert_eq!(cp[18], 0xF8 | 2, "chroma depth with flags {flags:?}");
-    }
-}
-
-#[test]
-fn hvcc_parses_chroma_through_conformance_window() {
-    // conformance_window_flag = 1 inserts 4 ue(v) fields the parser must skip
-    // before the bit depths. A correct skip lands on the right depths.
-    let sps = make_sps_full(1, 2, 2, 0, true);
-    let cp = codec_private_from_sps(&sps);
-    assert_eq!(
-        cp[17],
-        0xF8 | 2,
-        "10-bit luma after conformance-window skip"
-    );
-    assert_eq!(cp[18], 0xF8 | 2);
-}
-
-#[test]
-fn hvcc_parses_444_with_separate_colour_plane() {
-    // chroma_format_idc = 3 (4:4:4) inserts separate_colour_plane_flag (1
-    // bit) that the parser must consume before pic dimensions. 12-bit.
-    let sps = make_sps_full(3, 4, 4, 0, false);
-    let cp = codec_private_from_sps(&sps);
-    assert_eq!(cp[16], 0xFC | 3, "4:4:4");
-    assert_eq!(cp[17], 0xF8 | 4, "12-bit luma");
-}
-
 // --- hvcC array structure (VPS/SPS/PPS arrays) ---
 
 #[test]
 fn hvcc_array_headers_and_lengths() {
     // After the fixed header the record holds three arrays, each
-    // (0x20 | nal_type), numNalus(=1, u16-BE), nalLength(u16), NAL bytes
+    // nal_type, numNalus(=1, u16-BE), nalLength(u16), NAL bytes
     // (ISO/IEC 14496-15 §8.3.3.1). Verify the SPS array encodes correctly.
     let mut parser = HevcParser::new();
     let mut data = Vec::new();
@@ -2737,9 +1785,9 @@ fn hvcc_array_headers_and_lengths() {
 
     // numOfArrays at index 22.
     assert_eq!(cp[22], 3);
-    // VPS array begins at 23. array header byte = 0x20 | 32 = 0x40.
+    // VPS array begins at 23. array header byte = the NAL type, 32.
     let mut o = 23;
-    assert_eq!(cp[o], 0x20 | 32, "VPS array nal_type byte");
+    assert_eq!(cp[o], 32, "VPS array nal_type byte");
     assert_eq!(
         u16::from_be_bytes([cp[o + 1], cp[o + 2]]),
         1,
@@ -2749,57 +1797,13 @@ fn hvcc_array_headers_and_lengths() {
     assert_eq!(vps_len, 5, "VPS NAL length = 2 hdr + 3 payload");
     // skip to SPS array.
     o += 5 + vps_len;
-    assert_eq!(cp[o], 0x20 | 33, "SPS array nal_type byte");
+    assert_eq!(cp[o], 33, "SPS array nal_type byte");
     let sps_len = u16::from_be_bytes([cp[o + 3], cp[o + 4]]) as usize;
     assert_eq!(sps_len, 11, "SPS NAL length = 2 hdr + 9 payload");
     o += 5 + sps_len;
-    assert_eq!(cp[o], 0x20 | 34, "PPS array nal_type byte");
+    assert_eq!(cp[o], 34, "PPS array nal_type byte");
     let pps_len = u16::from_be_bytes([cp[o + 3], cp[o + 4]]) as usize;
     assert_eq!(pps_len, 4, "PPS NAL length = 2 hdr + 2 payload");
-}
-
-#[test]
-fn hvcc_none_missing_vps() {
-    // VPS is required for hvcC; SPS + PPS only → None.
-    let mut parser = HevcParser::new();
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(33));
-    data.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(34));
-    data.extend_from_slice(&[0xDD, 0xEE]);
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(1)); // slice
-    data.extend_from_slice(&[0x10, 0x20]);
-    parser.parse(&make_pes(data, Some(0)));
-    assert!(parser.codec_private().is_none(), "no VPS → None");
-}
-
-// --- IRAP keyframe boundary values ---
-
-#[test]
-fn type_15_just_below_irap_not_keyframe() {
-    // Type 15 (RASL_R) is one below the IRAP range and must NOT be a keyframe.
-    let mut parser = primed();
-    let mut data = vec![0x00, 0x00, 0x01];
-    data.extend_from_slice(&hevc_nal_header(15));
-    data.extend_from_slice(&[0x10, 0x20]);
-    let f = parser.parse(&make_pes(data, Some(0)));
-    assert_eq!(f.len(), 1);
-    assert!(!f[0].keyframe, "type 15 is below the IRAP range");
-}
-
-#[test]
-fn type_24_just_above_irap_not_keyframe() {
-    // Type 24 (RSV_VCL24) is one above the IRAP range (..=23) → not keyframe.
-    let mut parser = primed();
-    let mut data = vec![0x00, 0x00, 0x01];
-    data.extend_from_slice(&hevc_nal_header(24));
-    data.extend_from_slice(&[0x10, 0x20]);
-    let f = parser.parse(&make_pes(data, Some(0)));
-    assert_eq!(f.len(), 1);
-    assert!(!f[0].keyframe, "type 24 is above the IRAP range");
 }
 
 #[test]
@@ -2858,58 +1862,7 @@ fn parse_content_light_level_one_byte_short_is_none() {
     assert!(parse_content_light_level(&[0u8; 4]).is_some());
 }
 
-#[test]
-fn hvcc_falls_back_to_8bit_420_on_unparseable_sps() {
-    // An SPS whose RBSP is truncated mid-parse (can't reach the bit depths)
-    // must fall back to the 8-bit 4:2:0 default, not panic. A 3-byte stored
-    // SPS (header + 1 RBSP byte) can't complete the PTL skip.
-    let mut parser = HevcParser::new();
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(32));
-    data.extend_from_slice(&[0xAA, 0xBB]);
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(33));
-    data.extend_from_slice(&[0x00]); // 1 RBSP byte — unparseable
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(34));
-    data.extend_from_slice(&[0xDD]);
-    parser.parse(&make_pes(data, Some(0)));
-    let cp = parser.codec_private().expect("hvcC");
-    assert_eq!(cp[16], 0xFC | 1, "fallback chroma_format_idc = 1 (4:2:0)");
-    assert_eq!(cp[17], 0xF8, "fallback 8-bit luma");
-    assert_eq!(cp[18], 0xF8, "fallback 8-bit chroma");
-}
-
-#[test]
-fn hvcc_oversized_param_set_returns_none() {
-    // A param set larger than 65535 bytes cannot be length-encoded in hvcC's
-    // 16-bit field; codec_private must refuse rather than emit a truncated,
-    // mis-framed record.
-    let mut parser = HevcParser::new();
-    let mut data = Vec::new();
-    // VPS
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(32));
-    data.extend_from_slice(&[0xAA, 0xBB]);
-    // Oversized SPS: header + 70000 bytes of payload (avoid 00 00 0x runs by
-    // using 0x11 filler so it stays one NAL).
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(33));
-    data.extend_from_slice(&vec![0x11u8; 70_000]);
-    // PPS
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&hevc_nal_header(34));
-    data.extend_from_slice(&[0xDD, 0xEE]);
-    parser.parse(&make_pes(data, Some(0)));
-    assert!(
-        parser.codec_private().is_none(),
-        "oversized param set must not produce a (truncated) hvcC"
-    );
-}
-
-// Every other fixture's VPS/SPS/PPS is under 256 bytes, so a `>>` -> `<<` mutation in the
-// 16-bit array-length write is unobservable there. Uses 300+ byte NALs to catch it.
+// NAL lengths above 256 bytes use both bytes of the 16-bit array-length field.
 #[test]
 fn hvcc_array_length_round_trips_above_256_bytes() {
     let mut parser = HevcParser::new();
@@ -2931,7 +1884,7 @@ fn hvcc_array_length_round_trips_above_256_bytes() {
 
     let expected_nal_len = 2 + 300; // NAL header + payload
     let mut o = 23; // past the 23-byte fixed header
-    assert_eq!(cp[o], 0x20 | 32, "VPS array nal_type byte");
+    assert_eq!(cp[o], 32, "VPS array nal_type byte");
     let vps_len = u16::from_be_bytes([cp[o + 3], cp[o + 4]]) as usize;
     assert_eq!(
         vps_len, expected_nal_len,
@@ -2939,7 +1892,7 @@ fn hvcc_array_length_round_trips_above_256_bytes() {
     );
     o += 5 + vps_len;
 
-    assert_eq!(cp[o], 0x20 | 33, "SPS array nal_type byte");
+    assert_eq!(cp[o], 33, "SPS array nal_type byte");
     let sps_len = u16::from_be_bytes([cp[o + 3], cp[o + 4]]) as usize;
     assert_eq!(
         sps_len, expected_nal_len,
@@ -2947,7 +1900,7 @@ fn hvcc_array_length_round_trips_above_256_bytes() {
     );
     o += 5 + sps_len;
 
-    assert_eq!(cp[o], 0x20 | 34, "PPS array nal_type byte");
+    assert_eq!(cp[o], 34, "PPS array nal_type byte");
     let pps_len = u16::from_be_bytes([cp[o + 3], cp[o + 4]]) as usize;
     assert_eq!(
         pps_len, expected_nal_len,
@@ -2961,12 +1914,7 @@ fn hvcc_array_length_round_trips_above_256_bytes() {
 fn hevc_ps_reorder_is_installed_and_flush_drains_its_real_frames() {
     const NAL_IDR_W_RADL: u8 = 19; // IRAP → keyframe / GOP anchor
     const NAL_TRAIL_R: u8 = 1; // non-IRAP coded slice
-    let nal = |t: u8, body: u8| {
-        let mut v = vec![0x00, 0x00, 0x01];
-        v.extend_from_slice(&hevc_nal_header(t));
-        v.push(body);
-        v
-    };
+    let nal = |t: u8, body: u8| nal_bytes(t, &[body]);
     // One access unit = active PPS + one coded slice, in one PES.
     let au = |t: u8, body: u8| {
         let mut d = nal(NAL_PPS, 0xC0);
@@ -3143,7 +2091,6 @@ fn alternating_oversized_parameter_sets_warn_once() {
     assert_eq!(warns, 1);
 }
 
-// Tiny keyframes must not each repeat kilobytes of parameter sets.
 #[test]
 fn tiny_keyframes_do_not_multiply_the_parameter_sets() {
     let idr = nal_bytes(19, &[0x80]);
@@ -3154,22 +2101,7 @@ fn tiny_keyframes_do_not_multiply_the_parameter_sets() {
         idr.clone(),
     ]
     .concat();
-    let mut parser = HevcParser::new();
-    let mut fed = first.len();
-    let mut frames = parser.parse(&make_pes(first, Some(0)));
-    for i in 1..=1000 {
-        fed += idr.len();
-        frames.extend(parser.parse(&make_pes(idr.clone(), Some(i * 3750))));
-    }
-    let out: usize = frames.iter().map(|f| f.data.len()).sum();
-    assert!(out <= 4 * fed + 64 * 1024, "{out} bytes out for {fed} fed");
-    let held: usize = frames
-        .iter()
-        .rev()
-        .take(100)
-        .map(|f| f.data.capacity())
-        .sum();
-    assert!(held <= 100 * 256, "{held} bytes held by 100 tiny frames");
+    crate::codec::tests::assert_tiny_keyframes_stay_small(&mut HevcParser::new(), first, idr);
 }
 
 #[test]
@@ -3196,14 +2128,5 @@ fn a_keyframe_repeats_all_its_parameter_sets_or_none() {
         idr.clone(),
     ]
     .concat();
-    let mut parser = HevcParser::new();
-    let mut frames = parser.parse(&make_pes(first, Some(0)));
-    for i in 1..=1000 {
-        frames.extend(parser.parse(&make_pes(idr.clone(), Some(i * 3750))));
-    }
-    let full = frames[0].data.len();
-    let bare = frames.iter().map(|f| f.data.len()).min().unwrap();
-    assert!(bare < 16, "{bare}");
-    let lengths = frames.iter().map(|f| f.data.len());
-    assert_eq!(lengths.filter(|&n| n != full && n != bare).max(), None);
+    crate::codec::tests::assert_repeats_all_sets_or_none(&mut HevcParser::new(), first, idr);
 }

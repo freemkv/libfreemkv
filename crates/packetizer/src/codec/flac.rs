@@ -9,7 +9,7 @@
 
 use super::crc::crc16_ansi;
 use super::dropgate::DropTally;
-use super::{AccessUnit, CodecParser, Packet, pts_to_ns};
+use super::{AccessUnit, CodecParser, Packet};
 
 /// FLAC frame sync: 14-bit code `0x3FFE` + a mandatory-0 reserved bit; the next
 /// bit (blocking strategy) is masked off. Test the top 15 bits of the first two
@@ -65,16 +65,6 @@ impl FlacParser {
             last_pts_ns: 0,
         }
     }
-
-    /// Access units dropped as undecodable so far.
-    pub fn dropped_frames(&self) -> u64 {
-        self.tally.dropped_frames()
-    }
-
-    /// Total decoded duration (ns) of dropped access units.
-    pub fn dropped_duration_ns(&self) -> u64 {
-        self.tally.dropped_duration_ns()
-    }
 }
 
 impl CodecParser for FlacParser {
@@ -86,11 +76,8 @@ impl CodecParser for FlacParser {
         if pes.data.is_empty() {
             return;
         }
-        let pts_ns = pes
-            .pts
-            .or(pes.dts)
-            .map(pts_to_ns)
-            .unwrap_or(self.last_pts_ns);
+        let facts = super::pesbuf::PesFacts::of(&pes);
+        let pts_ns = facts.pts_ns.unwrap_or(self.last_pts_ns);
         self.last_pts_ns = pts_ns;
 
         // Gate: a packet with a FLAC frame sync but nonzero whole-frame CRC-16
@@ -111,7 +98,7 @@ impl CodecParser for FlacParser {
         self.tally.record_kept();
         out.push(AccessUnit {
             discontinuity: pes.discontinuity,
-            source: super::pesbuf::PesFacts::of(&pes).source,
+            source: facts.source,
             pts_ns,
             keyframe: true,
             data: pes.data,
@@ -122,10 +109,6 @@ impl CodecParser for FlacParser {
     fn flush(&mut self) -> Vec<AccessUnit> {
         self.tally.log_summary();
         Vec::new()
-    }
-
-    fn codec_private(&self) -> Option<Vec<u8>> {
-        None
     }
 
     fn lost_units(&self) -> u64 {

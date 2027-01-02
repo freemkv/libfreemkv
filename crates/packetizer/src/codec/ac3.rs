@@ -9,6 +9,7 @@
 //! access units that span two PES packets are emitted complete, never split.
 
 use super::crc::crc16_ansi;
+use super::dolby::eac3_rate_blocks;
 use super::pesbuf::{MAX_BUFFERED_BYTES, PesBuf};
 use super::startcode::BitReader;
 use super::{AccessUnit, CodecParser, Packet, pts_to_ns};
@@ -27,9 +28,6 @@ pub(crate) const EAC3_REDUCED_RATES: [u32; 4] = [24_000, 22_050, 16_000, 48_000]
 const MIN_FRAME_BYTES: usize = 6;
 // Largest (E-)AC-3 frame accepted.
 const MAX_FRAME_BYTES: usize = 8192;
-
-/// AC-3 (legacy) always carries 6 audio blocks × 256 samples = 1536 samples.
-const AC3_SAMPLES_PER_FRAME: u32 = 1536;
 
 // Test-only counts of the bytes CRC-checked, for inner candidates and for whole outer frames,
 // pinning those work bounds.
@@ -69,7 +67,7 @@ impl DropReason {
     }
 }
 
-fn syncframe_size(d: &[u8], bsid: u8) -> usize {
+pub(super) fn syncframe_size(d: &[u8], bsid: u8) -> usize {
     if bsid >= 11 {
         eac3_frame_size(d)
     } else {
@@ -80,8 +78,9 @@ fn syncframe_size(d: &[u8], bsid: u8) -> usize {
 // Hard cap on the carry-over buffer: one worst-case straddling frame set (72 × 8192-byte
 // syncframes, Annex E) plus slack.
 const MAX_AC3_BUF: usize = 1024 * 1024;
-// Access units one call may return, as for TrueHD. In a full buffer that allows 256 bytes each.
-const MAX_UNITS_PER_CALL: usize = 65_536;
+// Access units one call of the AC-3, DTS or TrueHD parser may return. In a full AC-3 buffer
+// that allows 256 bytes each.
+pub(super) const MAX_UNITS_PER_CALL: usize = 65_536;
 
 pub struct Ac3Parser {
     /// Leftover bytes from previous PES (incomplete frame at end), each still
@@ -156,16 +155,6 @@ impl Ac3Parser {
             #[cfg(test)]
             frames_scanned: 0,
         }
-    }
-
-    /// Access units dropped as undecodable so far. `lost_units` is what reaches the run result.
-    pub fn dropped_frames(&self) -> u64 {
-        self.tally.dropped_frames()
-    }
-
-    /// Total decoded duration (ns) of dropped access units.
-    pub fn dropped_duration_ns(&self) -> u64 {
-        self.tally.dropped_duration_ns()
     }
 
     // A frame that fails its check with no syncword at its end was cut or mis-sized, so a good
@@ -763,7 +752,7 @@ fn ac3_drop_reason(
 
 impl CodecParser for Ac3Parser {
     fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
-        // B1: packets were lost before this PES. A complete unit still held is emitted; a
+        // Packets were lost before this PES. A complete unit still held is emitted; a
         // truncated one is dropped, never joined to post-gap bytes.
         let mut frames = if pes.discontinuity {
             let tail = self.drain_tail();
@@ -841,59 +830,20 @@ impl CodecParser for Ac3Parser {
         out
     }
 
-    fn codec_private(&self) -> Option<Vec<u8>> {
-        None
-    }
-
     fn lost_units(&self) -> u64 {
         self.tally.lost_units() + self.core_only - self.core_only_edge
     }
 }
 
-/// Number of samples per E-AC-3 frame from numblkscod (audio blocks × 256).
-fn eac3_samples_per_frame(data: &[u8]) -> u32 {
-    if data.len() < 5 {
-        return AC3_SAMPLES_PER_FRAME;
-    }
-    // E-AC-3 byte 4: fscod(2) | numblkscod(2) | ... — but only when fscod != 3.
-    // When fscod == 3 (fscod2 / reduced rate), numblks is fixed at 6.
-    let fscod = (data[4] >> 6) & 0x03;
-    if fscod == 0x03 {
-        return 6 * 256;
-    }
-    let numblkscod = (data[4] >> 4) & 0x03;
-    let numblks = match numblkscod {
-        0 => 1,
-        1 => 2,
-        2 => 3,
-        _ => 6,
-    };
-    numblks * 256
-}
-
-// Sample rate (Hz) from fscod (byte 4 bits 7-6); E-AC-3 fscod==3 selects a
-// reduced rate via fscod2 (byte 4 bits [5:4]) to keep frame duration correct.
-fn frame_sample_rate(data: &[u8], bsid: u8) -> u32 {
-    if data.len() < 5 {
-        return SAMPLE_RATES[0];
-    }
-    let fscod = (data[4] >> 6) & 0x03;
-    if fscod == 0x03 && bsid >= 11 {
-        let fscod2 = (data[4] >> 4) & 0x03;
-        return EAC3_REDUCED_RATES[fscod2 as usize];
-    }
-    SAMPLE_RATES[fscod as usize]
-}
-
-/// Duration of one AC-3/E-AC-3 frame in nanoseconds: samples_per_frame /
-/// sample_rate. AC-3 is always 1536 samples; E-AC-3 derives from numblkscod.
+// Duration of one AC-3/E-AC-3 frame in ns. A frame is blocks of 256 samples: six in AC-3, as
+// numblkscod says in E-AC-3. A header too short to read, or reserved, counts as 48 kHz, six.
 fn frame_duration_ns(data: &[u8], bsid: u8) -> u64 {
-    let samples = if bsid >= 11 {
-        eac3_samples_per_frame(data)
-    } else {
-        AC3_SAMPLES_PER_FRAME
-    } as u64;
-    let rate = frame_sample_rate(data, bsid) as u64;
+    let (rate, blocks) = match data.get(4) {
+        None => (48_000, 6),
+        Some(_) if bsid >= 11 => eac3_rate_blocks(data).unwrap_or((48_000, 6)),
+        Some(&b) => (SAMPLE_RATES[usize::from(b >> 6)], 6),
+    };
+    let (samples, rate) = (u64::from(blocks) * 256, u64::from(rate));
     // samples / rate seconds → ns, rounded to nearest.
     (samples * 1_000_000_000 + rate / 2) / rate
 }
@@ -917,9 +867,14 @@ pub fn acmod_channels(data: &[u8]) -> Option<u8> {
     if bsid >= 11 {
         return None;
     }
-    // acmod (byte 6) and what follows it, MSB-first.
-    let mut r = BitReader::new(&data[6..]);
-    let acmod = r.read_bits(3)? as usize;
+    let (acmod, lfeon) = acmod_lfeon(data)?;
+    Some(ACMOD_CHANNELS[usize::from(acmod)] + u8::from(lfeon))
+}
+
+// `acmod` and `lfeon` of a legacy AC-3 BSI, which start at byte 6 (A/52 §5.3.2).
+pub(super) fn acmod_lfeon(frame: &[u8]) -> Option<(u8, bool)> {
+    let mut r = BitReader::new(frame.get(6..)?);
+    let acmod = r.read_bits(3)? as u8;
     // cmixlev: present when acmod has a centre channel AND is not the 1/0
     // (centre-only) mode — i.e. acmod & 0x1 != 0 && acmod != 0x1.
     if (acmod & 0x1) != 0 && acmod != 0x1 {
@@ -933,8 +888,7 @@ pub fn acmod_channels(data: &[u8]) -> Option<u8> {
     if acmod == 0x2 {
         r.skip_bits(2)?;
     }
-    let lfeon = r.read_bit()?;
-    Some(ACMOD_CHANNELS[acmod] + lfeon as u8)
+    Some((acmod, r.read_bit()? == 1))
 }
 
 /// Find AC3/E-AC-3 syncword (0x0B77) in data.
@@ -961,24 +915,15 @@ pub(crate) fn eac3_frame_size(data: &[u8]) -> usize {
 }
 
 // Calculate AC-3 frame size in bytes from fscod and frmsizecod (0 if
-// unmappable). pub(crate) so the TrueHD parser can reuse it rather than
-// duplicating the size table when skipping interleaved AC-3 frames.
+// unmappable).
 pub fn ac3_frame_size(data: &[u8]) -> usize {
     if data.len() < 5 {
         return 0;
     }
-    let fscod = (data[4] >> 6) & 0x03;
-    let frmsizecod = (data[4] & 0x3F) as usize;
-    if frmsizecod >= AC3_FRAME_SIZES.len() {
-        return 0;
-    }
-    let words = AC3_FRAME_SIZES[frmsizecod];
-    match fscod {
-        0 => words[0] * 2,
-        1 => words[1] * 2,
-        2 => words[2] * 2,
-        _ => 0,
-    }
+    AC3_FRAME_SIZES
+        .get(usize::from(data[4] & 0x3F))
+        .and_then(|words| words.get(usize::from(data[4] >> 6)))
+        .map_or(0, |words| words * 2)
 }
 
 /// AC-3 frame size table: `[frmsizecod]` -> `[48kHz words, 44.1kHz words, 32kHz words]`

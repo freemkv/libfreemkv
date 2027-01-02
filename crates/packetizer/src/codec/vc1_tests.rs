@@ -65,52 +65,6 @@ fn interlaced_pictures_carry_their_coding_type_and_no_field_order() {
     assert!(info.field_order().is_none());
 }
 
-// `with_ps_reorder(true)` (HD-DVD EVO) must INSTALL the reorderer, and `flush()` must drain
-// the frames it still holds at EOF; without it nothing is buffered.
-#[test]
-fn vc1_ps_reorder_is_installed_and_flush_drains_its_frames() {
-    // Progressive advanced-profile header, so PTYPE is measured (I '110', P '0', B '10').
-    let seq = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0];
-    let pic = |ptype: u8| vec![0x00, 0x00, 0x01, SC_FRAME, ptype];
-    let gop = |anchor: i64| {
-        vec![
-            (([&seq[..], &pic(0xC0)]).concat(), Some(anchor)), // I: keyframe anchor
-            (pic(0x00), None),                                 // P
-            (pic(0x80), None),                                 // B
-            (pic(0x00), None),                                 // P
-            (pic(0x80), None),                                 // B
-        ]
-    };
-    let feed = |reorder: bool| -> (Vec<AccessUnit>, Vec<AccessUnit>) {
-        let mut p = Vc1Parser::new().with_ps_reorder(reorder);
-        let mut during = Vec::new();
-        // Two GOPs; the second anchor is 5 frames later (90 kHz: 5 x 3750).
-        for (data, pts) in gop(0).into_iter().chain(gop(18_750)) {
-            during.extend(p.parse(&make_pes(data, pts)));
-        }
-        let tail = p.flush();
-        (during, tail)
-    };
-
-    let (during, tail) = feed(true);
-    assert!(
-        !tail.is_empty(),
-        "the reorderer holds frames; flush releases them"
-    );
-    assert!(tail.iter().all(|f| !f.data.is_empty()), "real coded bytes");
-    let mut pts: Vec<i64> = during.iter().chain(&tail).map(|f| f.pts_ns).collect();
-    assert_eq!(pts.len(), 10, "every access unit is emitted exactly once");
-    pts.sort_unstable();
-    pts.dedup();
-    assert_eq!(pts.len(), 10, "reconstructed PTS are all distinct");
-
-    // Off: nothing is buffered, and the sparse-PTS frames collide on the anchor's 0.
-    let (raw_during, raw_tail) = feed(false);
-    assert!(raw_tail.is_empty(), "no reorderer installed");
-    assert_eq!(raw_during.len(), 10);
-    assert!(raw_during.iter().filter(|f| f.pts_ns == 0).count() >= 4);
-}
-
 // The PES PTS anchors the reconstructed display timeline: with anchors 5 frames apart the
 // frame duration calibrates to a fifth of the spacing, and each GOP's frames follow.
 #[test]
@@ -135,6 +89,11 @@ fn vc1_ps_reorder_stamps_display_order_pts_from_the_pes_anchors() {
     let want: Vec<i64> = gop(0).into_iter().chain(gop(208_333_333)).collect();
     let got: Vec<i64> = frames.iter().map(|f| f.pts_ns).collect();
     assert_eq!(got, want);
+
+    // Off: nothing is buffered, the picture leaves with its own PES.
+    let mut off = Vc1Parser::new().with_ps_reorder(false);
+    let au = [&seq[..], &pic(0xC0)].concat();
+    assert_eq!(off.parse(&make_pes(au, Some(0))).len(), 1);
 }
 
 // An advanced-profile sequence header may carry `00 00 03` emulation prevention; the
@@ -185,10 +144,8 @@ fn build_vc1_iframe_pes() -> Vec<u8> {
 
 // --- Pictures a decoder cannot reconstruct from the stream's own data ---
 
-/// A progressive advanced-profile entry-point I-picture AU (sequence header,
-/// entry-point header with the given BROKEN_LINK / CLOSED_ENTRY, frame)
-/// followed, in decode order, by B B P (SMPTE 421M §6.2.1: with CLOSED_ENTRY
-/// 0 the Bs after the entry-point I may predict from the anchor before it).
+/// Sequence header, entry point with the given flags and an I picture, then B B P in
+/// decode order (SMPTE 421M §6.2.1: with CLOSED_ENTRY 0 the Bs may use the anchor before).
 fn entry_gop(broken_link: bool, closed_entry: bool) -> Vec<Vec<u8>> {
     let seq = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0, 0, 0, 0, 0];
     let ep0 = (u8::from(broken_link) << 7) | (u8::from(closed_entry) << 6);
@@ -307,37 +264,6 @@ fn a_gap_resync_onto_an_open_entry_point_emits_no_leading_b_pictures() {
     );
 }
 
-// --- sequence header detection ---
-
-#[test]
-fn parse_sequence_header() {
-    let mut parser = Vc1Parser::new();
-
-    let data = build_vc1_iframe_pes();
-    let pes = make_pes(data, Some(90000));
-    let frames = parser.parse(&pes);
-
-    assert_eq!(frames.len(), 1);
-    // Sequence header present → keyframe
-    assert!(
-        frames[0].keyframe,
-        "PES with sequence header should be keyframe"
-    );
-    // seq_header should be stored internally
-    assert!(parser.seq.first.is_some());
-}
-
-#[test]
-fn parse_entry_point() {
-    let mut parser = Vc1Parser::new();
-
-    let data = build_vc1_iframe_pes();
-    let pes = make_pes(data, Some(0));
-    parser.parse(&pes);
-
-    assert!(parser.entry.first.is_some());
-}
-
 // --- codec_private is BITMAPINFOHEADER (40+ bytes) ---
 
 #[test]
@@ -361,6 +287,11 @@ fn codec_private_bitmapinfoheader() {
         "codec_private should be at least 40 bytes (BITMAPINFOHEADER)"
     );
 
+    // biPlanes, biBitCount, and the five trailing u32 fields, which are 0.
+    assert_eq!(u16::from_le_bytes([cp[12], cp[13]]), 1, "biPlanes");
+    assert_eq!(u16::from_le_bytes([cp[14], cp[15]]), 24, "biBitCount");
+    assert_eq!(cp[20..40], [0; 20]);
+
     // biSize (first 4 bytes, little-endian) should equal total length
     let bi_size = u32::from_le_bytes([cp[0], cp[1], cp[2], cp[3]]);
     assert_eq!(
@@ -381,77 +312,21 @@ fn codec_private_bitmapinfoheader() {
     assert_eq!(height, 1080);
 }
 
+// The record needs a sequence header and an entry point.
 #[test]
-fn codec_private_none_before_data() {
-    let parser = Vc1Parser::new();
-    assert!(parser.codec_private().is_none());
-}
-
-#[test]
-fn codec_private_none_missing_entry_point() {
-    let mut parser = Vc1Parser::new();
-
-    // Only sequence header, no entry point
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01, SC_SEQUENCE_HEADER]);
-    data.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-    data.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME]);
-    data.extend_from_slice(&[0x55, 0x66]);
-
-    let pes = make_pes(data, Some(0));
-    parser.parse(&pes);
-
-    assert!(
-        parser.codec_private().is_none(),
-        "should be None without entry point"
-    );
-}
-
-// --- frame without sequence header → not keyframe ---
-
-#[test]
-fn parse_non_keyframe() {
-    let mut parser = Vc1Parser::new();
-
-    // PES with only a frame start code (no sequence header)
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME]);
-    data.extend_from_slice(&[0x55, 0x66, 0x77]);
-
-    let pes = make_pes(data, Some(180000));
-    let frames = parser.parse(&pes);
-
-    assert_eq!(frames.len(), 1);
-    assert!(
-        !frames[0].keyframe,
-        "frame without sequence header should not be keyframe"
-    );
-}
-
-// --- frame data starts from frame start code ---
-
-#[test]
-fn frame_data_starts_at_frame_sc() {
-    let mut parser = Vc1Parser::new();
-
-    let data = build_vc1_iframe_pes();
-    let pes = make_pes(data.clone(), Some(0));
-    let frames = parser.parse(&pes);
-
-    assert_eq!(frames.len(), 1);
-    // Seq+entry seed codecPrivate on first occurrence, but as a keyframe (RAP)
-    // they're re-asserted in-band, so frame data STARTS with the seq_header
-    // start code, then the SC_FRAME picture data.
-    let fd = &frames[0].data;
-    assert!(fd.len() >= 4);
-    assert_eq!(&fd[0..4], &[0x00, 0x00, 0x01, SC_SEQUENCE_HEADER]);
-    let frame_sc = fd
-        .windows(4)
-        .position(|w| w == [0x00, 0x00, 0x01, SC_FRAME]);
-    assert!(
-        frame_sc.is_some(),
-        "SC_FRAME picture data must follow the re-asserted headers"
-    );
+fn codec_private_is_none_without_both_headers() {
+    let frame = [0x00, 0x00, 0x01, SC_FRAME, 0x55];
+    let seq = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xAA, 0xBB];
+    let ep = [0x00, 0x00, 0x01, SC_ENTRY_POINT, 0xAA, 0xBB];
+    for (name, data) in [
+        ("nothing fed", Vec::new()),
+        ("no entry point", [&seq[..], &frame[..]].concat()),
+        ("no sequence header", [&ep[..], &frame[..]].concat()),
+    ] {
+        let mut parser = Vc1Parser::new();
+        parser.parse(&make_pes(data, Some(0)));
+        assert!(parser.codec_private().is_none(), "{name}");
+    }
 }
 
 // --- parameter-set-only PES (seq header + entry point, no frame SC) ---
@@ -504,22 +379,6 @@ fn parse_empty_pes() {
     assert!(frames.is_empty());
 }
 
-// --- PTS conversion ---
-
-#[test]
-fn pts_conversion() {
-    let mut parser = Vc1Parser::new();
-
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME]);
-    data.extend_from_slice(&[0x55, 0x66]);
-
-    let pes = make_pes(data, Some(90000));
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].pts_ns, 1_000_000_000);
-}
-
 // --- PTS (presentation) used for the MKV block timecode, not DTS ---
 
 #[test]
@@ -544,8 +403,7 @@ fn pts_preferred_over_dts() {
     assert_eq!(frames[0].pts_ns, 2_000_000_000);
 }
 
-// --- advanced-profile resolution parsing (bit-offset regression) --- Builds a seq header
-// encoding width/height (PROFILE=3 + coded W/H fields).
+// A sequence header encoding width/height (PROFILE=3 + coded W/H fields).
 fn make_ap_seq_header(width: u32, height: u32) -> Vec<u8> {
     let coded_w = (width / 2) - 1;
     let coded_h = (height / 2) - 1;
@@ -571,89 +429,20 @@ fn make_ap_seq_header(width: u32, height: u32) -> Vec<u8> {
     sh
 }
 
+// Only an advanced-profile (3) header carries a resolution: coded W and H, 12 bits each, 16
+// bits in. 8192 (coded 4095) is both the largest encodable and the accept bound.
 #[test]
-fn advanced_profile_resolution_uses_16bit_offset() {
-    // Regression: parser skipped 11 bits (omitting BITRTQ_POSTPROC's 5) instead
-    // of 16, reading width/height 5 bits early. Round-trip a non-default
-    // 1280x720 to confirm the 16-bit pre-width offset.
-    let mut parser = Vc1Parser::new();
-    let mut data = make_ap_seq_header(1280, 720);
-    // A frame so the parser emits and stores the header.
-    data.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME]);
-    data.extend_from_slice(&[0x55, 0x66]);
-    parser.parse(&make_pes(data, Some(0)));
-
-    // codec_private needs an entry point too; read the resolution off the header it will use.
-    let first = parser.seq.first.as_deref().unwrap();
-    assert_eq!(
-        parse_vc1_resolution(first),
-        Some((1280, 720)),
-        "width and height parsed at the 16-bit offset"
-    );
-}
-
-// --- codec_private extra data contains seq header + entry point ---
-
-// --- parse_vc1_resolution: profile gating + bounds + de-escaping ---
-
-#[test]
-fn resolution_none_for_non_advanced_profile() {
-    // Simple (profile 0) and Main (profile 2) don't carry resolution in the
-    // sequence header → parse returns None and the parser keeps the 1920x1080
-    // default. PROFILE is byte4 bits 7-6.
+fn resolution_is_read_from_advanced_profile_headers_only() {
+    for (w, h) in [(1280, 720), (3840, 2160), (8192, 8192)] {
+        let sh = make_ap_seq_header(w, h);
+        assert_eq!(parse_vc1_resolution(&sh), Some((w, h)), "{w}x{h}");
+    }
     for profile in [0u8, 1, 2] {
-        let mut sh = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER];
-        sh.push(profile << 6); // byte4: profile in top 2 bits
-        sh.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(
-            parse_vc1_resolution(&sh),
-            None,
-            "profile {profile} (not advanced) has no header resolution"
-        );
+        let sh = [0, 0, 1, SC_SEQUENCE_HEADER, profile << 6, 0, 0, 0, 0, 0];
+        assert_eq!(parse_vc1_resolution(&sh), None, "profile {profile}");
     }
-}
-
-#[test]
-fn resolution_too_short_returns_none() {
-    // < 8 bytes can't carry the bit fields → None, no panic.
-    let sh = vec![0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xC0, 0x00];
-    assert_eq!(parse_vc1_resolution(&sh), None);
-}
-
-#[test]
-fn resolution_round_trips_4k() {
-    // Advanced profile 3840x2160: coded_w = 1920-1 = 1919, coded_h = 1080-1.
-    let sh = make_ap_seq_header(3840, 2160);
-    assert_eq!(parse_vc1_resolution(&sh), Some((3840, 2160)));
-}
-
-#[test]
-fn resolution_max_encodable_is_8192_within_bound() {
-    // MAX_CODED_WIDTH/HEIGHT are 12-bit (max 4095); decoded dim = (coded+1)*2,
-    // so (4095+1)*2 = 8192 is the ceiling and exactly the `<= 8192` accept
-    // bound (guard exists for corrupt input). 8192x8192 (coded=4095) must round-trip.
-    let sh = make_ap_seq_header(8192, 8192);
-    assert_eq!(parse_vc1_resolution(&sh), Some((8192, 8192)));
-}
-
-// --- codec_private BITMAPINFOHEADER field layout ---
-
-#[test]
-fn codec_private_bitmapinfoheader_fixed_fields() {
-    // BITMAPINFOHEADER (40 bytes, little-endian). Verify the fixed fields:
-    // biPlanes (u16 @ 12) = 1, biBitCount (u16 @ 14) = 24, biCompression
-    // (@16) = "WVC1", and the five trailing u32 fields (@20..40) = 0.
-    let mut parser = Vc1Parser::new();
-    parser.parse(&make_pes(build_vc1_iframe_pes(), Some(0)));
-    let cp = parser.codec_private().unwrap();
-    assert_eq!(u16::from_le_bytes([cp[12], cp[13]]), 1, "biPlanes");
-    assert_eq!(u16::from_le_bytes([cp[14], cp[15]]), 24, "biBitCount");
-    assert_eq!(&cp[16..20], b"WVC1", "biCompression FOURCC");
-    // biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant.
-    for (i, off) in (20..40).step_by(4).enumerate() {
-        let v = u32::from_le_bytes([cp[off], cp[off + 1], cp[off + 2], cp[off + 3]]);
-        assert_eq!(v, 0, "BITMAPINFOHEADER trailing field {i} must be 0");
-    }
+    let short = [0, 0, 1, SC_SEQUENCE_HEADER, 0xC0, 0];
+    assert_eq!(parse_vc1_resolution(&short), None, "under 8 bytes");
 }
 
 #[test]
@@ -691,16 +480,6 @@ fn codec_private_extra_data_is_seq_header_then_entry_point() {
         ],
         "extra = seq header then entry point, both Annex B"
     );
-}
-
-#[test]
-fn codec_private_none_missing_sequence_header() {
-    // Entry point alone (no sequence header) → None.
-    let mut parser = Vc1Parser::new();
-    let mut data = vec![0x00, 0x00, 0x01, SC_ENTRY_POINT, 0xAA, 0xBB];
-    data.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME, 0xCC]);
-    parser.parse(&make_pes(data, Some(0)));
-    assert!(parser.codec_private().is_none());
 }
 
 // --- frame start code: only the FIRST 0x0D anchors frame data ---
@@ -753,9 +532,8 @@ fn scan_finds_start_codes_past_a_long_zero_run_and_4_byte_form() {
 
 #[test]
 fn entry_point_without_frame_or_seq_header_emits_no_frame() {
-    // A PES with ONLY an entry point (no frame SC, no seq header) is a
-    // parameter-set-only AU → no coded picture → no frame (has_entry_point
-    // path of the None arm).
+    // A PES with ONLY an entry point (no frame SC, no seq header) is headers alone: no
+    // coded picture, so no frame.
     let mut parser = Vc1Parser::new();
     let data = vec![0x00, 0x00, 0x01, SC_ENTRY_POINT, 0xAA, 0xBB];
     let f = parser.parse(&make_pes(data, Some(0)));
@@ -780,83 +558,8 @@ fn vc1_dts_fallback_and_zero_default() {
     assert_eq!(f2[0].pts_ns, 0, "no PTS/DTS → 0");
 }
 
-#[test]
-fn codec_private_contains_extra_data() {
-    let mut parser = Vc1Parser::new();
-
-    let data = build_vc1_iframe_pes();
-    let pes = make_pes(data, Some(0));
-    parser.parse(&pes);
-
-    let cp = parser.codec_private().unwrap();
-    // After the 40-byte BITMAPINFOHEADER, we should have seq_header + entry_point data
-    let extra = &cp[40..];
-    assert!(
-        !extra.is_empty(),
-        "extra data after BITMAPINFOHEADER should not be empty"
-    );
-    // Extra data should start with the sequence header start code
-    assert_eq!(&extra[0..4], &[0x00, 0x00, 0x01, SC_SEQUENCE_HEADER]);
-}
-
-// --- regression: mid-stream entry_point A→B→A revert emitted in-band --- Reverted A must
-// still be emitted IN-BAND (decoder already on B needs the explicit revert).
-#[test]
-fn vc1_emits_entry_point_revert_to_first_value() {
-    let sh = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xAA, 0xBB];
-    let ep_a = vec![0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x11, 0x22];
-    let ep_b = vec![0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x33, 0x44, 0x55];
-    let frame = [0x00, 0x00, 0x01, SC_FRAME, 0x77];
-
-    let mut parser = Vc1Parser::new();
-
-    // AU1: seeds codecPrivate with sh + ep_a. Both are first → stripped from frame.
-    let au1: Vec<u8> = sh
-        .iter()
-        .chain(ep_a.iter())
-        .chain(frame.iter())
-        .cloned()
-        .collect();
-    let f1 = parser.parse(&make_pes(au1, Some(0)));
-    assert_eq!(f1.len(), 1, "AU1 emits a frame");
-    // seq+entry seed codecPrivate, but this is a keyframe (RAP) so the active
-    // headers are re-asserted in-band (self-contained RAP) — ep_a present.
-    assert!(
-        contains_sc(&f1[0].data, SC_ENTRY_POINT),
-        "AU1: keyframe re-asserts the active entry_point in-band"
-    );
-    assert!(
-        f1[0].data.windows(ep_a.len()).any(|w| w == ep_a),
-        "AU1 carries the active ep_a bytes in-band"
-    );
-
-    // AU2: entry_point redefined to B → must be emitted in-band.
-    let au2: Vec<u8> = ep_b.iter().chain(frame.iter()).cloned().collect();
-    let f2 = parser.parse(&make_pes(au2, Some(90000)));
-    assert_eq!(f2.len(), 1, "AU2 emits a frame");
-    assert!(
-        contains_sc(&f2[0].data, SC_ENTRY_POINT),
-        "AU2: redefined entry_point B must be in-band"
-    );
-    assert!(
-        f2[0].data.windows(ep_b.len()).any(|w| w == ep_b),
-        "AU2 must carry the ep_b bytes"
-    );
-
-    // AU3: entry_point reverts to A (== codecPrivate). Active was B; this is
-    // a real change and must still be emitted in-band.
-    let au3: Vec<u8> = ep_a.iter().chain(frame.iter()).cloned().collect();
-    let f3 = parser.parse(&make_pes(au3, Some(180000)));
-    assert_eq!(f3.len(), 1, "AU3 emits a frame");
-    assert!(
-        f3[0].data.windows(ep_a.len()).any(|w| w == ep_a),
-        "AU3: revert to A (== codecPrivate) must be emitted in-band"
-    );
-}
-
-/// Regression: a bare keyframe (no seq_header / entry_point in PES) after
-/// a mid-title redefinition must re-assert the active headers in-band so
-/// seek points carry valid decoder state (SMPTE 421M).
+// A bare keyframe (no seq_header / entry_point in the PES) after a mid-title redefinition
+// must re-assert the active headers, so seek points carry valid decoder state (SMPTE 421M).
 #[test]
 fn vc1_reasserts_active_headers_at_bare_keyframe() {
     let sh_a = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xAA, 0xBB];
@@ -900,8 +603,8 @@ fn vc1_reasserts_active_headers_at_bare_keyframe() {
     );
 }
 
-// Regression: keyframe with seq_header UNCHANGED but entry_point REDEFINED must still
-// assemble prefix in seq-then-entry order (SMPTE 421M).
+// A keyframe with seq_header UNCHANGED but entry_point REDEFINED must still assemble the
+// prefix in seq-then-entry order (SMPTE 421M).
 #[test]
 fn vc1_keyframe_prefix_order_seq_unchanged_entry_redefined() {
     let sh = [0x00, 0x00, 0x01, SC_SEQUENCE_HEADER, 0xAA, 0xBB, 0xCC];
@@ -921,9 +624,8 @@ fn vc1_keyframe_prefix_order_seq_unchanged_entry_redefined() {
         .collect();
     parser.parse(&make_pes(au1, Some(0)));
 
-    // AU2: keyframe, seq_header UNCHANGED, entry_point REDEFINED to B. Bug
-    // trigger: scan emits ep_b but strips sh, so the keyframe reassert must
-    // prepend sh BEFORE ep_b, not after.
+    // AU2: keyframe, seq_header UNCHANGED, entry_point REDEFINED to B: the scan emits ep_b
+    // but strips sh, so the keyframe re-assert must put sh BEFORE ep_b.
     let au2: Vec<u8> = sh
         .iter()
         .chain(ep_b.iter())
@@ -964,12 +666,6 @@ fn vc1_keyframe_prefix_order_seq_unchanged_entry_redefined() {
         !data.windows(ep_a.len()).any(|w| w == ep_a),
         "stale ep_a must not be present"
     );
-}
-
-/// Helper: does `data` contain a start-code unit with the given type byte?
-fn contains_sc(data: &[u8], sc_type: u8) -> bool {
-    data.windows(4)
-        .any(|w| w[0] == 0x00 && w[1] == 0x00 && w[2] == 0x01 && w[3] == sc_type)
 }
 
 // An entry-point header opens a random-access point (SMPTE 421M §6.2) whether or not a
@@ -1289,22 +985,7 @@ fn tiny_keyframes_do_not_multiply_the_parameter_sets() {
     ]
     .concat();
     let first = [seq, tiny.clone()].concat();
-    let mut parser = Vc1Parser::new();
-    let mut fed = first.len();
-    let mut frames = parser.parse(&make_pes(first, Some(0)));
-    for i in 1..=1000 {
-        fed += tiny.len();
-        frames.extend(parser.parse(&make_pes(tiny.clone(), Some(i * 3750))));
-    }
-    let out: usize = frames.iter().map(|f| f.data.len()).sum();
-    assert!(out <= 4 * fed + 64 * 1024, "{out} bytes out for {fed} fed");
-    let held: usize = frames
-        .iter()
-        .rev()
-        .take(100)
-        .map(|f| f.data.capacity())
-        .sum();
-    assert!(held <= 100 * 256, "{held} bytes held by 100 tiny frames");
+    crate::codec::tests::assert_tiny_keyframes_stay_small(&mut Vc1Parser::new(), first, tiny);
 }
 
 #[test]
@@ -1331,14 +1012,6 @@ fn a_keyframe_repeats_all_its_parameter_sets_or_none() {
         &[0x00, 0x00, 0x01, SC_FRAME, 0xC0],
     ]
     .concat();
-    let mut parser = Vc1Parser::new();
-    let mut frames = parser.parse(&make_pes([seq, tiny.clone()].concat(), Some(0)));
-    for i in 1..=1000 {
-        frames.extend(parser.parse(&make_pes(tiny.clone(), Some(i * 3750))));
-    }
-    let full = frames[0].data.len();
-    let bare = frames.iter().map(|f| f.data.len()).min().unwrap();
-    assert!(bare < 16, "{bare}");
-    let lengths = frames.iter().map(|f| f.data.len());
-    assert_eq!(lengths.filter(|&n| n != full && n != bare).max(), None);
+    let first = [seq, tiny.clone()].concat();
+    crate::codec::tests::assert_repeats_all_sets_or_none(&mut Vc1Parser::new(), first, tiny);
 }

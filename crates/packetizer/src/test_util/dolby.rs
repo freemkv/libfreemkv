@@ -2,22 +2,9 @@
 
 /// A synthetic legacy AC-3 header: syncword, crc, fscod=0 (48k),
 /// frmsizecod, bsid=8, bsmod=0, acmod=7 (3/2), lfeon=1 → 5.1.
-// Underscores here mark BITFIELD boundaries in the header being built (e.g. a
-// 5-bit field then a 3-bit field), not thousands-style digit groups — regrouping
-// them uniformly would satisfy the lint by destroying the only thing they encode.
-#[allow(clippy::unusual_byte_groupings)]
 pub fn ac3_frame_5_1() -> Vec<u8> {
-    let mut f = vec![0x0B, 0x77, 0x00, 0x00];
-    // byte4: fscod(2)=0 | frmsizecod(6)=0b010110 (22)
-    f.push(0b00_010110);
-    // byte5: bsid(5)=8 (0b01000) | bsmod(3)=0
-    f.push(0b01000_000);
-    // byte6: acmod(3)=7 (0b111) | cmixlev(2) | surmixlev(2) | lfeon(1)...
-    // acmod=7 has centre (needs cmixlev) and surround (needs surmixlev):
-    // 111 | 00 | 00 | 1(lfeon) = 0b111_00_00_1
-    f.push(0b111_00_00_1);
-    f.push(0x00);
-    f
+    // Bytes 4..7: fscod 0, frmsizecod 22 | bsid 8, bsmod 0 | acmod 7, cmix 0, surmix 0, lfeon 1.
+    vec![0x0B, 0x77, 0x00, 0x00, 0x16, 0x40, 0xE1, 0x00]
 }
 
 /// AC-3 syncframe with every BSI field distinct: fscod=1 (44.1 kHz),

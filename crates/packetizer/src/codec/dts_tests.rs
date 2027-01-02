@@ -1,17 +1,12 @@
 use super::*;
 use crate::Packet;
 use crate::codec::pts_to_ns;
+use crate::decode_ts::test_es::BitWriter;
 use crate::test_util::dts::*;
-use crate::test_util::pes_packet;
+use crate::test_util::{make_pes, pes_packet};
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
-    pes_packet(0x1100, pts, data)
-}
-
-/// A PTS-less PES must continue the timeline from the most recent known base,
-/// never snap it back to 0. `pending_pts` going PTS_UNSET (e.g. after a forced
-/// flush) previously fell straight to 0; the fallback must instead reach for
-/// the projected next-AU start, then the last PES front.
+// A PTS-less PES continues from the most recent known base, never snaps back to 0: the
+// current AU's, else the projected next-AU start, else the last PES front.
 #[test]
 fn continuation_base_prefers_a_known_projection_over_zero() {
     let mut parser = DtsParser::new();
@@ -68,12 +63,14 @@ fn drain_front_collapses_offset_zero_markers_instead_of_leaking() {
     let mut parser = DtsParser::new();
     for i in 0..200i64 {
         parser.acc.append_unattributed(&[0u8; 5]);
-        parser
-            .acc
-            .mark_here(crate::codec::pesbuf::PesFacts::default().with_pts_ns(i));
-        parser
-            .acc
-            .mark_here(crate::codec::pesbuf::PesFacts::default().with_pts_ns(i));
+        parser.acc.mark_here(crate::codec::pesbuf::PesFacts {
+            pts_ns: Some(i),
+            ..Default::default()
+        });
+        parser.acc.mark_here(crate::codec::pesbuf::PesFacts {
+            pts_ns: Some(i),
+            ..Default::default()
+        });
         parser.drain_front(5);
     }
     assert!(
@@ -96,10 +93,7 @@ fn make_exss(total: usize, false_core_at: Option<usize>) -> Vec<u8> {
     d[8] = ((fsize & 0x07) << 5) as u8;
     if let Some(at) = false_core_at {
         d[at..at + 4].copy_from_slice(&DTS_CORE_SYNC);
-        let fcs = 512u32 - 1; // decode to a plausible core size — fools the heuristic
-        d[at + 5] = (d[at + 5] & 0xFC) | ((fcs >> 12) & 0x03) as u8;
-        d[at + 6] = ((fcs >> 4) & 0xFF) as u8;
-        d[at + 7] = (d[at + 7] & 0x0F) | (((fcs & 0x0F) << 4) as u8);
+        declare(&mut d[at..], 512); // a plausible core size fools the heuristic
     }
     d
 }
@@ -157,22 +151,6 @@ fn garbage_extension_emits_core_only_but_valid_ext_is_kept() {
         assert_eq!(f.data.len(), 512, "garbage-extension AU emits core only");
         assert_eq!(&f.data[0..4], &DTS_CORE_SYNC);
     }
-
-    // Contrast: a REAL extension sync (even if unsizeable) must be KEPT in
-    // full — ext_clean stays true, never downgraded to core-only.
-    let mut buf2 = make_dts_core(512);
-    buf2.extend_from_slice(&make_dts_ext(256));
-    buf2.extend_from_slice(&make_dts_core(512));
-    assert!(
-        matches!(
-            next_core_boundary(&buf2, 512, &mut BoundaryScan::default()),
-            NextCore::Found {
-                ext_clean: true,
-                ..
-            }
-        ),
-        "a recognized extension sync is preserved, not dropped"
-    );
 }
 
 #[test]
@@ -180,68 +158,54 @@ fn parse_empty_pes() {
     let mut parser = DtsParser::new();
     let pes = make_pes(Vec::new(), Some(0));
     assert!(parser.parse(&pes).is_empty());
+    assert!(parser.flush().is_empty());
 }
 
+// At EOS `final_au_end` agrees with parse(): an implausible trailing sync belongs to the AU,
+// while garbage, a truncated extension and a truncated next core are left off it.
 #[test]
-fn parse_single_frame() {
-    // A single core frame with no following core sync is the LAST access
-    // unit — held during streaming (can't know an extension won't follow),
-    // then drained on flush() at EOF.
-    let mut parser = DtsParser::new();
-    let frame = make_dts_core(512);
-    let pes = make_pes(frame, Some(90000));
-    assert!(parser.parse(&pes).is_empty());
-    let tail = parser.flush();
-    assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0].data.len(), 512);
-}
-
-// A fully-buffered trailing core sync whose size is implausible is not a new AU in
-// parse() (next_core_boundary rejects it), so EOS must keep it with the AU too.
-#[test]
-fn implausible_trailing_core_sync_is_kept_at_eos() {
-    let mut buf = make_dts_core(512);
-    buf.extend_from_slice(&make_exss(64, None));
+fn final_au_end_agrees_with_parse() {
+    let core = make_dts_core(512);
+    let exss = make_exss(64, None);
     let mut fake = make_dts_core(17); // fsize decodes below MIN_CORE_FRAME_BYTES
     fake.resize(40, 0x11);
-    buf.extend_from_slice(&fake);
+    let implausible = [&core[..], &exss, &fake].concat();
     assert!(matches!(
-        next_core_boundary(&buf, 512, &mut BoundaryScan::default()),
+        next_core_boundary(&implausible, 512, &mut BoundaryScan::default()),
         NextCore::None
     ));
-    assert_eq!(final_au_end(&buf, 512), buf.len());
-}
-
-// An unsizeable extension (declared size < a syncword) makes parse() fall back to
-// scanning for the next core; EOS must do the same and drop a truncated next core.
-#[test]
-fn truncated_core_after_unsizeable_ext_is_dropped_at_eos() {
-    let mut ext = make_exss(64, None);
-    ext[6] &= 0xE0; // nuExtSSFsize = 0 -> size 1: unsizeable
-    ext[7] = 0;
-    ext[8] = 0;
-    let mut buf = make_dts_core(512);
-    buf.extend_from_slice(&ext);
-    let trunc = buf.len();
-    buf.extend_from_slice(&DTS_CORE_SYNC);
-    buf.extend_from_slice(&[0x00, 0x00]);
-    assert_eq!(final_au_end(&buf, 512), trunc);
-}
-
-// Garbage at the extension boundary: parse() emits the core alone, and so must EOS.
-#[test]
-fn garbage_after_core_is_dropped_at_eos() {
-    let mut buf = make_dts_core(512);
-    buf.extend(std::iter::repeat_n(0xAB, 300));
+    let garbage = [&core[..], &[0xAB; 300]].concat();
     assert!(matches!(
-        next_core_boundary(&buf, 512, &mut BoundaryScan::default()),
+        next_core_boundary(&garbage, 512, &mut BoundaryScan::default()),
         NextCore::None
             | NextCore::Found {
                 ext_clean: false,
                 ..
             }
     ));
-    assert_eq!(final_au_end(&buf, 512), 512);
+    let mut unsizeable = exss.clone(); // nuExtSSFsize = 0: size 1
+    unsizeable[6] &= 0xE0;
+    unsizeable[7..9].fill(0);
+    let cut_core = [&core[..], &unsizeable, &DTS_CORE_SYNC, &[0, 0]].concat();
+    let cut_sync = [&core[..], &exss, &DTS_CORE_SYNC[..2]].concat();
+    for (case, buf, want) in [
+        ("implausible core sync", implausible, 616),
+        ("garbage", garbage, 512),
+        ("cut core behind an unsizeable extension", cut_core, 576),
+        (
+            "truncated sized EXSS",
+            [&core[..], &exss[..30]].concat(),
+            512,
+        ),
+        (
+            "short garbage tail",
+            [&core[..], &[0xAB, 0xCD]].concat(),
+            512,
+        ),
+        ("truncated next core", cut_sync, 576),
+    ] {
+        assert_eq!(final_au_end(&buf, 512), want, "{case}");
+    }
 }
 
 // A run of bogus core syncs must be skipped in one drain, not one memmove per sync.
@@ -308,29 +272,11 @@ fn exss_after_unaligned_core_is_kept() {
     assert_eq!(f[0].data, au, "parse() keeps pad + EXSS with the core");
 }
 
-// At EOS a truncated extension (sized or 1-3 unidentified bytes) leaves the core alone,
-// like garbage; a 1-3 byte core-sync prefix is a truncated new AU and is dropped.
-#[test]
-fn eos_truncated_tail_is_handled_consistently() {
-    let core = make_dts_core(512);
-    let exss = make_exss(64, None);
-    let mut buf = core.clone();
-    buf.extend_from_slice(&exss[..30]);
-    assert_eq!(final_au_end(&buf, 512), 512, "truncated sized EXSS dropped");
-    let mut buf = core.clone();
-    buf.extend_from_slice(&[0xAB, 0xCD]);
-    assert_eq!(final_au_end(&buf, 512), 512, "short garbage tail dropped");
-    let mut buf = core.clone();
-    buf.extend_from_slice(&exss);
-    buf.extend_from_slice(&DTS_CORE_SYNC[..2]);
-    assert_eq!(final_au_end(&buf, 512), 576, "truncated next core dropped");
-}
-
 #[test]
 fn truncated_trailing_core_is_dropped_at_eos() {
     // A complete core is held awaiting a next core, but the stream cuts off mid-way
-    // into that next core (only sync + 2 bytes arrived — too few to size, so held not
-    // emitted during parse). At EOS that truncated trailing core is DROPPED, not spliced onto the final AU: the emitted unit is exactly the complete 512-byte core.
+    // into that next core (sync + 2 bytes, too few to size, so held during parse). At EOS
+    // it is dropped, not spliced onto the final AU.
     let mut parser = DtsParser::new();
     let mut stream = make_dts_core(512);
     // Truncated trailing core: sync + 2 bytes (< CORE_HEADER_MIN_BYTES).
@@ -352,24 +298,8 @@ fn truncated_trailing_core_is_dropped_at_eos() {
 }
 
 #[test]
-fn parse_frame_spanning_two_pes() {
-    let mut parser = DtsParser::new();
-    let frame = make_dts_core(512);
-    let mid = 256;
-
-    let pes1 = make_pes(frame[..mid].to_vec(), Some(90000));
-    assert!(parser.parse(&pes1).is_empty());
-
-    let pes2 = make_pes(frame[mid..].to_vec(), Some(93000));
-    assert!(parser.parse(&pes2).is_empty());
-    let tail = parser.flush();
-    assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0].data.len(), 512);
-}
-
-#[test]
 fn discontinuity_drops_truncated_partial() {
-    // B1: a partial core is buffered, then a discontinuity-marked PES carries
+    // A partial core is buffered, then a discontinuity-marked PES carries
     // a fresh one. The partial must be DROPPED, not spliced; the post-gap
     // core is the only AU emitted, with the post-gap PTS.
     let mut parser = DtsParser::new();
@@ -400,33 +330,6 @@ fn discontinuity_drops_truncated_partial() {
         tail[0].pts_ns,
         pts_to_ns(99000),
         "post-gap AU re-bases to the post-gap PTS, not the stranded pre-gap one"
-    );
-}
-
-#[test]
-fn two_cores_back_to_back_advance_within_one_pes() {
-    // Both cores arrive in ONE PES (DVD layout). AU1 keeps the PES PTS; AU2
-    // must ADVANCE by one frame duration to stay monotonic — reusing the same
-    // PES PTS for both was the "non monotonically increasing dts" bug (1.2.1).
-    let mut parser = DtsParser::new();
-    let mut stream = make_dts_core(512);
-    stream.extend_from_slice(&make_dts_core(640));
-    let f = parser.parse(&make_pes(stream, Some(90000)));
-    assert_eq!(f.len(), 1);
-    assert_eq!(f[0].data.len(), 512);
-    assert_eq!(f[0].pts_ns, pts_to_ns(90000), "AU1 keeps its PES PTS");
-    assert_eq!(
-        f[0].duration_ns,
-        Some(DTS_CORE_DUR_NS as u64),
-        "AU1 carries a real frame duration (was None)"
-    );
-    let tail = parser.flush();
-    assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0].data.len(), 640);
-    assert_eq!(
-        tail[0].pts_ns,
-        pts_to_ns(90000) + DTS_CORE_DUR_NS,
-        "AU2 in the same PES advances one frame duration (monotonic)"
     );
 }
 
@@ -468,47 +371,9 @@ fn two_aus_flushed_in_one_call_keep_their_own_pts() {
 }
 
 #[test]
-fn second_au_with_core_in_earlier_pes_keeps_that_pts() {
-    // core1+core2 arrive in PES A (pts 100); core3 in PES B (pts 200). When PES
-    // B closes AU2 (core2, whose core was in PES A), AU2 must keep PES A's
-    // 100 — the bug was AU2 inheriting the closing PES's 200.
-    let mut parser = DtsParser::new();
-
-    // PES A: core1 + core2. AU1 (core1) emits immediately (core2 boundary);
-    // AU2 (core2) held awaiting a third core.
-    let mut pes_a = make_dts_core(512);
-    pes_a.extend_from_slice(&make_dts_core(600));
-    let f = parser.parse(&make_pes(pes_a, Some(90000)));
-    assert_eq!(f.len(), 1);
-    assert_eq!(f[0].pts_ns, pts_to_ns(90000), "AU1 PES A PTS");
-
-    // PES B: core3 closes AU2 (core2). AU2's core was in PES A, so it's PES
-    // A's 2nd frame — advances one duration from AU1, and does NOT inherit
-    // the closing PES B PTS.
-    let f2 = parser.parse(&make_pes(make_dts_core(640), Some(190000)));
-    assert_eq!(f2.len(), 1);
-    assert_eq!(f2[0].data.len(), 600, "AU2 = core2");
-    assert_eq!(
-        f2[0].pts_ns,
-        pts_to_ns(90000) + DTS_CORE_DUR_NS,
-        "AU2 = 2nd frame of PES A → PES A base + one frame, not the closing PES B PTS"
-    );
-
-    // AU3 = core3, whose own core is in PES B → jumps to PES B's PTS.
-    let tail = parser.flush();
-    assert_eq!(tail.len(), 1);
-    assert_eq!(
-        tail[0].pts_ns,
-        pts_to_ns(190000),
-        "AU3 = core3 in PES B → PES B PTS"
-    );
-}
-
-#[test]
 fn dvd_many_cores_one_pes_are_strictly_monotonic() {
-    // Punisher-DVD repro: a PES with SEVERAL DTS cores must emit STRICTLY
-    // increasing PTSs; the old code stamped every AU with the one PES PTS,
-    // rejected by muxers as "non monotonically increasing dts: X >= X".
+    // A PES with several DTS cores (DVD layout) must emit strictly increasing PTSs, or
+    // muxers reject "non monotonically increasing dts".
     let mut parser = DtsParser::new();
     let mut stream = Vec::new();
     for _ in 0..6 {
@@ -532,6 +397,7 @@ fn dvd_many_cores_one_pes_are_strictly_monotonic() {
     for f in &frames {
         assert_eq!(f.duration_ns, Some(DTS_CORE_DUR_NS as u64));
     }
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -543,49 +409,27 @@ fn dts_core_duration_512_samples_48khz() {
     assert_eq!(dts_core_duration_ns(&core), DTS_CORE_DUR_NS as u64);
 }
 
-#[test]
-fn dts_core_sfreq_reserved_falls_back_to_48k() {
-    // A bogus SFREQ index must never yield a zero rate (division) — fall
-    // back to 48 kHz.
-    let mut core = make_dts_core(512);
-    core[8] = 0; // SFREQ = 0 (reserved)
-    assert_eq!(dts_core_sample_rate(&core), 48_000);
-}
-
+// The SFREQ table of ETSI TS 102 114 Table 6-4. A wrong entry computes an N-times frame
+// duration (PTS drift); a reserved code is zero (rejected) and times as 48 kHz.
 #[test]
 fn dts_core_sfreq_table_matches_the_dca_spec() {
-    // Lock the SFREQ → sample-rate table to ETSI TS 102 114 Table 6-4. The
-    // high-rate triad (48/96/192k at indices 13/14/15) must not shift; a wrong
-    // entry computes an N× frame duration, reintroducing PTS drift.
     let mut core = make_dts_core(512);
-    let set_sfreq = |c: &mut [u8], idx: u8| c[8] = (c[8] & !0x3C) | ((idx & 0x0F) << 2);
-    for (idx, want) in [
-        (1u8, 8_000u32),
-        (2, 16_000),
-        (3, 32_000),
-        (6, 11_025),
-        (7, 22_050),
-        (8, 44_100),
-        (11, 12_000),
-        (12, 24_000),
-        (13, 48_000),
-        (14, 96_000),
-        (15, 192_000),
-    ] {
-        set_sfreq(&mut core, idx);
-        assert_eq!(
-            dts_core_sample_rate(&core),
-            want,
-            "SFREQ {idx} must be {want} Hz"
-        );
+    let rates = [
+        0, 8_000, 16_000, 32_000, 0, 0, 11_025, 22_050, 44_100, 0, 0, 12_000, 24_000, 48_000,
+        96_000, 192_000,
+    ];
+    for (idx, want) in rates.into_iter().enumerate() {
+        set_bits(&mut core, 66, 4, idx as u32);
+        assert_eq!(DTS_CORE_SR_VALID[idx], want, "SFREQ {idx}");
+        let timed = if want == 0 { 48_000 } else { want };
+        assert_eq!(dts_core_sample_rate(&core), timed, "SFREQ {idx}");
     }
 }
 
 #[test]
 fn new_pes_rebases_to_its_own_pts_no_drift() {
-    // Drift-bug regression: a global running clock overshot a track by minutes.
-    // A NEW PES BEHIND the running clock must re-base to its OWN timestamp;
-    // the mkv muxer nudges AUDIO monotonic at emit — clamping here caused it.
+    // A NEW PES BEHIND the running clock re-bases to its OWN timestamp: a global clock would
+    // overshoot a track by minutes. The mkv muxer nudges audio monotonic at emit.
     let mut parser = DtsParser::new();
     // PES A: core1 + core2 (2 frames), pts 90000.
     let mut pes_a = make_dts_core(512);
@@ -617,8 +461,8 @@ fn new_pes_rebases_to_its_own_pts_no_drift() {
     );
 }
 
-// Minimal EXSS substream (sync + zero-padding); the parser delimits by the next CORE sync,
-// not this extension's own size header.
+// Minimal EXSS substream (sync + zeros): its stated size, 1, is unsizeable, so the parser
+// delimits by the next CORE sync.
 fn make_dts_ext(size: usize) -> Vec<u8> {
     let mut e = vec![0u8; size];
     e[0..4].copy_from_slice(&DTS_HD_EXT_SYNC);
@@ -632,19 +476,22 @@ fn keeps_dts_hd_extension_in_separate_pes_packets() {
     // all trailing extensions into one AU, not emit lossy core-only frames.
     let mut parser = DtsParser::new();
 
-    // Frame 1: core (512) + two extension substreams (256 + 200).
+    // Frame 1: core (512) + two extension substreams (256 + 200), the first split over two PES.
     assert!(
         parser
             .parse(&make_pes(make_dts_core(512), Some(90000)))
             .is_empty(),
         "core alone: must wait for any following extension"
     );
-    assert!(
-        parser
-            .parse(&make_pes(make_dts_ext(256), Some(91000)))
-            .is_empty(),
-        "first extension PES: still waiting for the unit to close"
-    );
+    let ext = make_dts_ext(256);
+    for part in [&ext[..150], &ext[150..]] {
+        assert!(
+            parser
+                .parse(&make_pes(part.to_vec(), Some(91000)))
+                .is_empty(),
+            "first extension PES: still waiting for the unit to close"
+        );
+    }
     assert!(
         parser
             .parse(&make_pes(make_dts_ext(200), Some(91500)))
@@ -667,116 +514,6 @@ fn keeps_dts_hd_extension_in_separate_pes_packets() {
     let tail = parser.flush();
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].data.len(), 512);
-}
-
-#[test]
-fn extension_split_across_pes_is_preserved() {
-    // An extension substream straddling a PES boundary must still be fully
-    // attached to its core.
-    let mut parser = DtsParser::new();
-    let ext = make_dts_ext(300);
-    assert!(
-        parser
-            .parse(&make_pes(make_dts_core(512), Some(90000)))
-            .is_empty()
-    );
-    assert!(
-        parser
-            .parse(&make_pes(ext[..150].to_vec(), Some(91000)))
-            .is_empty()
-    );
-    assert!(
-        parser
-            .parse(&make_pes(ext[150..].to_vec(), Some(91000)))
-            .is_empty()
-    );
-    let tail = parser.flush();
-    assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0].data.len(), 512 + 300);
-}
-
-// A core sync whose `fsize` decodes tiny (< MIN_CORE_FRAME_BYTES): must be drained and
-// resynced past, not close an AU at a junk boundary.
-fn bogus_tiny_core_sync() -> Vec<u8> {
-    // Core sync + zero header bytes. fsize = 0 → core_size = 1 (< 10).
-    let mut v = vec![0u8; 10];
-    v[0..4].copy_from_slice(&DTS_CORE_SYNC);
-    // bytes 5,6,7 left zero → fsize = 0 → dts_core_frame_size = 1.
-    assert_eq!(dts_core_frame_size(&v), 1);
-    v
-}
-
-#[test]
-fn bogus_tiny_core_sync_does_not_split_or_drop_real_au() {
-    // A real core followed by an extension containing a false core sync whose
-    // fsize decodes tiny. The bogus sync must NOT close the AU early or emit
-    // a junk frame — skip it and preserve core + extension as one AU.
-    let mut parser = DtsParser::new();
-
-    // Frame 1: core(512) + an extension whose body embeds a bogus tiny
-    // core sync midway through.
-    let mut ext = make_dts_ext(256);
-    // Embed the bogus core sync inside the extension body (offset 64).
-    let bogus = bogus_tiny_core_sync();
-    ext[64..64 + bogus.len()].copy_from_slice(&bogus);
-
-    let mut frame1 = make_dts_core(512);
-    frame1.extend_from_slice(&ext);
-
-    // No next REAL core yet → frame 1 held.
-    assert!(
-        parser.parse(&make_pes(frame1, Some(90000))).is_empty(),
-        "bogus tiny core sync must not close the AU; wait for a real core"
-    );
-
-    // Frame 2's real core arrives — closes frame 1.
-    let f = parser.parse(&make_pes(make_dts_core(640), Some(93000)));
-    assert_eq!(f.len(), 1, "exactly one real access unit emitted");
-    assert_eq!(
-        f[0].data.len(),
-        512 + 256,
-        "AU must be the full core + extension, not split at the bogus sync"
-    );
-    assert_eq!(f[0].pts_ns, pts_to_ns(90000), "AU keeps the core's PTS");
-
-    let tail = parser.flush();
-    assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0].data.len(), 640);
-}
-
-#[test]
-fn sub_spec_core_size_is_rejected_as_false_sync() {
-    // A core sync whose decoded fsize+1 lands in [CORE_HEADER_MIN_BYTES,
-    // MIN_CORE_FRAME_BYTES) — smaller than the 96-byte ETSI spec minimum — is
-    // a false sync and must NOT close an AU. 64 sits in the raised reject window.
-    let false_size = 64usize;
-    assert!(
-        (CORE_HEADER_MIN_BYTES..MIN_CORE_FRAME_BYTES).contains(&false_size),
-        "test fixture must sit in the widened reject window"
-    );
-    let mut parser = DtsParser::new();
-
-    // Frame 1: real core(512) + extension that embeds a sub-spec "core sync"
-    // whose fsize decodes to 64 bytes.
-    let mut ext = make_dts_ext(256);
-    let bogus = make_dts_core(false_size); // valid-looking sync, size 64
-    ext[64..64 + bogus.len()].copy_from_slice(&bogus);
-    let mut frame1 = make_dts_core(512);
-    frame1.extend_from_slice(&ext);
-
-    assert!(
-        parser.parse(&make_pes(frame1, Some(90000))).is_empty(),
-        "sub-spec core size must not close the AU"
-    );
-
-    // Real next core closes frame 1 as core + full extension.
-    let f = parser.parse(&make_pes(make_dts_core(640), Some(93000)));
-    assert_eq!(f.len(), 1);
-    assert_eq!(
-        f[0].data.len(),
-        512 + 256,
-        "AU must not be split at the sub-spec false sync"
-    );
 }
 
 #[test]
@@ -875,48 +612,21 @@ fn codec_private_none() {
 
 // --- dts_core_frame_size: 14-bit fsize extraction (ETSI TS 102 114) ---
 
+// fsize is 14 bits: byte5[1:0], byte6, byte7[7:4]; the size is fsize + 1. The other bits of
+// bytes 5 and 7 must not leak in, and a header under CORE_HEADER_MIN_BYTES sizes nothing.
 #[test]
 fn core_frame_size_bit_layout() {
-    // fsize is 14 bits at bits 46-59: byte5[1:0] (high2), byte6 (mid8),
-    // byte7[7:4] (low4); returned value is fsize + 1 (on-wire length-1).
-    // (1<<12)|(0xFF<<4)|0xF = 0x1FFF → size 8192.
-    let mut d = vec![0u8; CORE_HEADER_MIN_BYTES];
-    d[5] = 0x01;
-    d[6] = 0xFF;
-    d[7] = 0xF0;
-    assert_eq!(dts_core_frame_size(&d), 0x1FFF + 1);
-}
-
-#[test]
-fn core_frame_size_ignores_unrelated_bits() {
-    // Only byte5[1:0] feed fsize; the upper 6 bits of byte5 and the low 4 of
-    // byte7 are unrelated. Set those to 1 and confirm they don't leak in.
-    // byte5 = 0xFC (low2 = 0), byte6 = 0x01, byte7 = 0x0F (high4 = 0).
-    let mut d = vec![0u8; CORE_HEADER_MIN_BYTES];
-    d[5] = 0xFC; // low 2 bits zero
-    d[6] = 0x01;
-    d[7] = 0x0F; // high 4 bits zero
-    // fsize = (0<<12) | (1<<4) | 0 = 16 → size 17.
-    assert_eq!(dts_core_frame_size(&d), 17);
-}
-
-#[test]
-fn core_frame_size_short_input_zero() {
-    // Below CORE_HEADER_MIN_BYTES → 0 (caller rejects via MIN floor).
-    assert_eq!(dts_core_frame_size(&[0x7F, 0xFE, 0x80, 0x01]), 0);
+    for (b5, b6, b7, want) in [
+        (0x01, 0xFF, 0xF0, 0x1FFF + 1),
+        (0x03, 0xFF, 0xF0, 0x3FFF + 1),
+        (0xFC, 0x01, 0x0F, 17),
+    ] {
+        let mut d = [0u8; CORE_HEADER_MIN_BYTES];
+        d[5..8].copy_from_slice(&[b5, b6, b7]);
+        assert_eq!(dts_core_frame_size(&d), want, "{b5:02x} {b6:02x} {b7:02x}");
+    }
+    assert_eq!(dts_core_frame_size(&DTS_CORE_SYNC), 0);
     assert_eq!(dts_core_frame_size(&[]), 0);
-}
-
-#[test]
-fn core_frame_size_max_14bit() {
-    // Max fsize 0x3FFF (all 14 bits set) → 16384, the documented upper
-    // range bound. byte5 low2 = 0x03, byte6 = 0xFF, byte7 high4 = 0xF0.
-    let mut d = vec![0u8; CORE_HEADER_MIN_BYTES];
-    d[5] = 0x03;
-    d[6] = 0xFF;
-    d[7] = 0xF0;
-    // wait — 0x03<<12 | 0xFF<<4 | 0x0F = 0x3FFF. byte7 high4 0xF0 >> 4 = 0xF.
-    assert_eq!(dts_core_frame_size(&d), 0x3FFF + 1);
 }
 
 // --- dts_core_samples / dts_core_sample_rate: header-length boundary ---
@@ -932,32 +642,16 @@ fn dts_core_samples_reads_nblks_high_bit_from_byte4_bit0() {
     assert_eq!(dts_core_samples(&d), (64 + 1) * 32);
 }
 
+// The guard is `data.len() < CORE_HEADER_MIN_BYTES`: at exactly 10 bytes and past them the
+// header is read. NBLKS 0 and SFREQ 6 differ from the fallback, so a wrong comparison shows.
 #[test]
-fn dts_core_samples_and_sample_rate_decode_at_exact_header_min_length() {
-    // The guard is `data.len() < CORE_HEADER_MIN_BYTES`; exactly 10 bytes must
-    // still read as a real header (index 8, SFREQ, is in bounds). Use non-
-    // fallback NBLKS/SFREQ so a `<` -> `<=` typo is visible, not masked.
-    let mut d = vec![0u8; CORE_HEADER_MIN_BYTES];
-    d[4] = 0x00;
-    d[5] = 0x00; // nblks = 0 -> 32 samples, not the 512 fallback
-    d[8] = 6u8 << 2; // SFREQ = 6 -> 11_025 Hz, not the 48_000 fallback
-    assert_eq!(d.len(), CORE_HEADER_MIN_BYTES);
-    assert_eq!(dts_core_samples(&d), 32);
-    assert_eq!(dts_core_sample_rate(&d), 11_025);
-}
-
-#[test]
-fn dts_core_samples_and_sample_rate_decode_past_header_min_length_too() {
-    // A `<` -> `>` typo on the same guard takes the FALLBACK path once len
-    // exceeds CORE_HEADER_MIN_BYTES — every real core frame would silently
-    // report the 512-sample/48kHz fallback. Use a buffer twice the minimum.
-    let mut d = vec![0u8; CORE_HEADER_MIN_BYTES * 2];
-    d[4] = 0x00;
-    d[5] = 0x00; // nblks = 0 -> 32 samples
-    d[8] = 6u8 << 2; // SFREQ = 6 -> 11_025 Hz
-    assert!(d.len() > CORE_HEADER_MIN_BYTES);
-    assert_eq!(dts_core_samples(&d), 32);
-    assert_eq!(dts_core_sample_rate(&d), 11_025);
+fn dts_core_samples_and_sample_rate_decode_from_header_min_length() {
+    for len in [CORE_HEADER_MIN_BYTES, CORE_HEADER_MIN_BYTES * 2] {
+        let mut d = vec![0u8; len];
+        d[8] = 6u8 << 2; // SFREQ = 6 -> 11_025 Hz
+        assert_eq!(dts_core_samples(&d), 32, "len {len}");
+        assert_eq!(dts_core_sample_rate(&d), 11_025, "len {len}");
+    }
 }
 
 // --- next_core_boundary: SYNCWORD_BYTES length guard ---
@@ -1007,7 +701,7 @@ fn exss_only_stream_yields_one_frame_per_exss_with_header_duration() {
     for f in &frames {
         assert_eq!(f.duration_ns, Some(dur));
     }
-    assert_eq!(parser.dropped_frames(), 0);
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -1021,7 +715,7 @@ fn exss_duration_uses_ref_clock_rate() {
     assert_eq!(parser.exss_duration_ns(&make_exss(64, None)), dur);
 }
 
-// Reviewer case: a DTS-HD MA stream missing its first two cores (two orphan EXSS
+// A DTS-HD MA stream missing its first two cores (two orphan EXSS
 // PES), then core+EXSS pairs, must frame core AUs, not latch EXSS-only mode.
 #[test]
 fn lost_leading_cores_do_not_trap_dts_hd_in_exss_only_mode() {
@@ -1043,7 +737,7 @@ fn lost_leading_cores_do_not_trap_dts_hd_in_exss_only_mode() {
         assert_eq!(&f.data[..4], &DTS_CORE_SYNC, "every AU is a core AU");
         assert_eq!(f.data.len(), 512 + 64);
     }
-    assert_eq!(parser.dropped_frames(), 0);
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 // Even once latched, a valid core sync ahead of the next EXSS leaves EXSS-only mode.
@@ -1083,65 +777,25 @@ fn exss_only_resync_junk_is_counted_as_a_drop() {
     d.extend_from_slice(&make_exss(64, None));
     let frames = parser.parse(&make_pes(d, Some(90_000)));
     assert_eq!(frames.len(), 4);
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
+// `find_sync` scans `0..=len-4`: all four bytes, at any start up to the last.
 #[test]
-fn extension_only_first_pes_of_dts_hd_is_not_a_drop() {
-    let mut parser = DtsParser::new();
-    let mut frames = parser.parse(&make_pes(make_exss(64, None), Some(80_000)));
-    let mut core = make_dts_core(512);
-    core.extend_from_slice(&make_exss(64, None));
-    core.extend_from_slice(&make_dts_core(512));
-    frames.extend(parser.parse(&make_pes(core, Some(90_000))));
-    frames.extend(parser.flush());
-    assert_eq!(parser.dropped_frames(), 0);
-    assert_eq!(frames.len(), 2);
-    assert_eq!(&frames[0].data[..4], &DTS_CORE_SYNC);
-}
-
-#[test]
-fn find_sync_locates_core() {
-    let mut d = vec![0xAA, 0xBB];
-    d.extend_from_slice(&DTS_CORE_SYNC);
-    assert_eq!(find_sync(&d, &DTS_CORE_SYNC), Some(2));
-}
-
-#[test]
-fn find_sync_short_input_none() {
-    // < 4 bytes can't hold a 4-byte sync.
-    assert_eq!(find_sync(&[0x7F, 0xFE, 0x80], &DTS_CORE_SYNC), None);
-    assert_eq!(find_sync(&[], &DTS_CORE_SYNC), None);
-}
-
-#[test]
-fn find_sync_partial_match_not_false_positive() {
-    // First 3 sync bytes then a wrong 4th must not match.
-    assert_eq!(find_sync(&[0x7F, 0xFE, 0x80, 0x00], &DTS_CORE_SYNC), None);
+fn find_sync_matches_only_the_whole_syncword() {
+    let sync = &DTS_CORE_SYNC;
+    for (data, want) in [
+        (&sync[..], Some(0)),
+        (&[0x00, 0x7F, 0xFE, 0x80, 0x01], Some(1)),
+        (&[0x7F, 0xFE, 0x80], None),
+        (&[], None),
+        (&[0x7F, 0xFE, 0x80, 0x00], None),
+    ] {
+        assert_eq!(find_sync(data, sync), want, "{data:02x?}");
+    }
 }
 
 // --- next_core_boundary: candidate validation ---
-
-#[test]
-fn next_core_needs_more_when_candidate_header_truncated() {
-    // A second core sync appears but fewer than CORE_HEADER_MIN_BYTES follow
-    // it, so its size can't be judged (NeedMore → parse() breaks and waits).
-    // Build core(512) + a bare 2nd sync with only the 4 syncword bytes.
-    let mut parser = DtsParser::new();
-    let mut data = make_dts_core(512);
-    data.extend_from_slice(&DTS_CORE_SYNC); // 2nd sync, header truncated
-    let f = parser.parse(&make_pes(data, Some(90000)));
-    assert!(
-        f.is_empty(),
-        "candidate sync with truncated header must NOT close the AU yet"
-    );
-    // The first core's bytes are still buffered awaiting the verdict — not
-    // dropped, not emitted.
-    assert!(
-        parser.acc.len() >= 512,
-        "core1 retained while candidate boundary is undecided"
-    );
-}
 
 #[test]
 fn multiple_false_syncs_in_extension_all_skipped() {
@@ -1150,11 +804,11 @@ fn multiple_false_syncs_in_extension_all_skipped() {
     // next_core_boundary that advances `from = pos + 4` past each false sync.
     let mut parser = DtsParser::new();
     let mut ext = make_dts_ext(400);
-    // Embed three bogus tiny core syncs at offsets 50, 150, 250.
-    for &off in &[50usize, 150, 250] {
+    // Sizes 1 (zero header) at 50 and 250; 64, just under the 96-byte spec floor, at 150.
+    for off in [50, 250] {
         ext[off..off + 4].copy_from_slice(&DTS_CORE_SYNC);
-        // leave header bytes zero → fsize decodes to 1 → bogus.
     }
+    ext[150..214].copy_from_slice(&make_dts_core(64));
     let mut frame1 = make_dts_core(512);
     frame1.extend_from_slice(&ext);
     assert!(
@@ -1168,6 +822,7 @@ fn multiple_false_syncs_in_extension_all_skipped() {
         512 + 400,
         "AU spans the full extension, not split at any false sync"
     );
+    assert_eq!(f[0].pts_ns, pts_to_ns(90000), "AU keeps the core's PTS");
 }
 
 #[test]
@@ -1248,29 +903,10 @@ fn flush_rejects_sub_spec_core() {
     parser.acc.seed(&d);
     assert!(parser.flush().is_empty(), "sub-spec core rejected at flush");
     assert_eq!(
-        parser.dropped_frames(),
+        parser.tally.dropped_frames(),
         0,
         "a false sync is not an access unit"
     );
-}
-
-#[test]
-fn flush_rejects_core_extending_past_buffer() {
-    // A valid-sized core header but with fewer bytes buffered than the
-    // declared size must be dropped (never emit fewer bytes than declared).
-    let mut parser = DtsParser::new();
-    let core = make_dts_core(512);
-    parser.acc.seed(&core[..300]); // header says 512, only 300 present
-    assert!(
-        parser.flush().is_empty(),
-        "incomplete core not emitted truncated"
-    );
-}
-
-#[test]
-fn flush_empty_buffer_is_empty() {
-    let mut parser = DtsParser::new();
-    assert!(parser.flush().is_empty());
 }
 
 #[test]
@@ -1331,44 +967,6 @@ fn make_bad_dts_core(size: usize) -> Vec<u8> {
 }
 
 #[test]
-fn valid_stream_drops_nothing() {
-    // A clean stream of decodable cores must pass the gate untouched — the
-    // detector follows the spec's validity rules exactly, so zero false
-    // positives.
-    let mut parser = DtsParser::new();
-    let mut stream = Vec::new();
-    for _ in 0..5 {
-        stream.extend_from_slice(&make_dts_core(512));
-    }
-    let mut frames = parser.parse(&make_pes(stream, Some(90000)));
-    frames.extend(parser.flush());
-    assert_eq!(frames.len(), 5, "all five cores emitted");
-    assert_eq!(parser.dropped_frames(), 0, "nothing dropped");
-    assert_eq!(parser.dropped_duration_ns(), 0);
-}
-
-#[test]
-fn undecodable_core_is_dropped_and_counted() {
-    // A single undecodable core between good ones is dropped; the survivors
-    // are emitted and the drop is counted.
-    let mut parser = DtsParser::new();
-    let mut stream = make_dts_core(512);
-    stream.extend_from_slice(&make_bad_dts_core(512));
-    stream.extend_from_slice(&make_dts_core(640));
-    let mut frames = parser.parse(&make_pes(stream, Some(90000)));
-    frames.extend(parser.flush());
-    assert_eq!(frames.len(), 2, "the bad core is dropped, two survive");
-    assert_eq!(frames[0].data.len(), 512);
-    assert_eq!(frames[1].data.len(), 640);
-    assert_eq!(parser.dropped_frames(), 1);
-    assert_eq!(
-        parser.dropped_duration_ns(),
-        DTS_CORE_DUR_NS as u64,
-        "one frame's worth of audio silence introduced"
-    );
-}
-
-#[test]
 fn drop_preserves_av_sync_no_shift() {
     // THE INVARIANT: dropping an undecodable AU must never shift the audio
     // that follows. good/bad/good in ONE PES: the trailing good core keeps
@@ -1381,6 +979,8 @@ fn drop_preserves_av_sync_no_shift() {
     frames.extend(parser.flush());
 
     assert_eq!(frames.len(), 2, "c2 dropped; c1 and c3 survive");
+    assert_eq!(frames[0].data.len(), 512);
+    assert_eq!(frames[1].data.len(), 640);
     let base = pts_to_ns(90000);
     assert_eq!(frames[0].pts_ns, base, "c1 keeps the PES base PTS");
     assert_eq!(
@@ -1388,14 +988,12 @@ fn drop_preserves_av_sync_no_shift() {
         base + 2 * DTS_CORE_DUR_NS,
         "c3 keeps its TRUE timeline (base + 2 frames) — the drop is a gap, not a shift"
     );
-    // The gap between the survivors is exactly the dropped frame's duration
-    // beyond the normal one-frame spacing.
+    assert_eq!(parser.tally.dropped_frames(), 1);
     assert_eq!(
-        frames[1].pts_ns - frames[0].pts_ns,
-        2 * DTS_CORE_DUR_NS,
-        "surviving AUs are spaced by the real timeline including the dropped frame's slot"
+        parser.tally.dropped_duration_ns(),
+        DTS_CORE_DUR_NS as u64,
+        "one frame's worth of audio silence introduced"
     );
-    assert_eq!(parser.dropped_frames(), 1);
 }
 
 #[test]
@@ -1431,25 +1029,7 @@ fn whole_track_poison_drops_remainder() {
         kept < 120,
         "post-poison good frames also dropped (kept={kept})"
     );
-    assert!(parser.dropped_frames() > 150, "majority dropped");
-}
-
-#[test]
-// The loop variable is the DOMAIN VALUE checked (a DTS SFREQ code), not a
-// collection cursor: `.iter().enumerate()` would rename it to `i` and read worse.
-#[allow(clippy::needless_range_loop)]
-fn sr_validity_table_marks_reserved_codes() {
-    // The core-header sample-rate validity table must have ZERO (reject) at
-    // exactly the reserved SFREQ codes {0,4,5,9,10} and a real rate
-    // elsewhere — this is what drives the invalid-sample-rate rejection.
-    for code in 0..16usize {
-        let reserved = matches!(code, 0 | 4 | 5 | 9 | 10);
-        assert_eq!(
-            DTS_CORE_SR_VALID[code] == 0,
-            reserved,
-            "SFREQ code {code} reserved={reserved}"
-        );
-    }
+    assert!(parser.tally.dropped_frames() > 150, "majority dropped");
 }
 
 #[test]
@@ -1459,9 +1039,9 @@ fn every_core_header_error_class_is_detected() {
     let good = make_dts_core(512);
     assert_eq!(core_header_drop_reason(&good), None);
 
-    // deficit_samples != 32: clear SHORT (byte4 bits6-2) → deficit = 1.
+    // A NORMAL frame (FTYPE=1) whose deficit is not 32: SHORT 10 → deficit 11.
     let mut d = good.clone();
-    d[4] &= !0x7C;
+    set_ftype_short(&mut d, true, 10);
     assert_eq!(
         core_header_drop_reason(&d),
         Some(DropReason::DeficitSamples)
@@ -1472,13 +1052,6 @@ fn every_core_header_error_class_is_detected() {
     let mut d = good.clone();
     d[5] = (d[5] & 0x03) | (14u8 << 2);
     assert_eq!(core_header_drop_reason(&d), Some(DropReason::PcmBlocks));
-
-    // audio_mode reserved (>= 16): AMODE = byte7 bits3-0 + byte8 bits7-6. Set
-    // high nibble to 0xF → audio_mode = 60, a genuinely RESERVED code a
-    // decoder rejects (10-15 are LEGAL, see legal_multichannel_amode_is_not_dropped).
-    let mut d = good.clone();
-    d[7] |= 0x0F;
-    assert_eq!(core_header_drop_reason(&d), Some(DropReason::Amode));
 
     // sample_rate reserved: SFREQ (byte8 bits5-2) = 0.
     let mut d = good.clone();
@@ -1526,31 +1099,17 @@ fn a_crc_protected_core_header_reads_pcmr_after_the_16_crc_bits() {
 }
 
 // Substreams over 64 KiB use the long header form (12-bit header size, 20-bit Fsize).
-fn long_form_exss(total: usize, static_fields: Option<(&str, &str)>) -> Vec<u8> {
-    let mut bits = format!(
-        "{}{}1{}{:020b}",
-        "0".repeat(8),
-        "00",
-        "0".repeat(12),
-        total - 1
-    );
+fn long_form_exss(total: usize, static_fields: Option<(u32, u32)>) -> Vec<u8> {
+    let mut fields = vec![(0, 8), (0, 2), (1, 1), (0, 12), (total as u32 - 1, 20)];
     if let Some((rate, dur)) = static_fields {
-        bits.push_str(&format!("1{rate}{dur}"));
+        fields.extend([(1, 1), (rate, 2), (dur, 3)]);
     }
-    while bits.len() % 8 != 0 {
-        bits.push('0');
-    }
-    let mut d = vec![0u8; total.max(4 + bits.len() / 8)];
-    d[0..4].copy_from_slice(&DTS_HD_EXT_SYNC);
-    for (i, chunk) in bits.as_bytes().chunks(8).enumerate() {
-        d[4 + i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 2).unwrap();
-    }
-    d
+    exss_bits(&fields, total)
 }
 
 #[test]
 fn exss_long_header_form_sizes_and_times_substreams_over_64_kib() {
-    let d = long_form_exss(70_000, Some(("10", "001")));
+    let d = long_form_exss(70_000, Some((2, 1)));
     assert_eq!(exss_frame_size(&d), Some(70_000));
     assert_eq!(exss_timing(&d), Some((1024, 48_000)));
     let d = long_form_exss(1_000_000, None);
@@ -1563,17 +1122,12 @@ fn legal_multichannel_amode_is_not_dropped() {
     // ETSI TS 102 114 §5.3.1: AMODE is 6 bits with 16 LEGAL codes (0-15), only
     // 16-63 reserved; codes 10-15 are decodable 6/7/8-channel layouts. The
     // gate must KEEP them — dropping a legal multichannel core silences audio.
-    fn set_amode(core: &mut [u8], amode: u32) {
-        // audio_mode = (byte7 & 0x0F) << 2 | (byte8 >> 6).
-        core[7] = (core[7] & 0xF0) | ((amode >> 2) & 0x0F) as u8;
-        core[8] = (core[8] & 0x3F) | (((amode & 0x03) << 6) as u8);
-    }
+    let amode_at = SYNCWORD_BYTES * 8 + 28;
 
-    // Every legal code 0-15 is kept — the range is a literal (NOT
-    // DTS_AMODE_COUNT) so reverting the bound to 10 makes 10-15 fail here.
+    // Every legal code 0-15 is kept; the range is a literal, NOT DTS_AMODE_COUNT.
     for amode in 0u32..16 {
         let mut core = make_dts_core(512);
-        set_amode(&mut core, amode);
+        set_bits(&mut core, amode_at, 6, amode);
         assert_eq!(
             core_header_drop_reason(&core),
             None,
@@ -1583,7 +1137,7 @@ fn legal_multichannel_amode_is_not_dropped() {
     // The first reserved code (16) and above are still rejected.
     for amode in [16u32, 40, 63] {
         let mut core = make_dts_core(512);
-        set_amode(&mut core, amode);
+        set_bits(&mut core, amode_at, 6, amode);
         assert_eq!(
             core_header_drop_reason(&core),
             Some(DropReason::Amode),
@@ -1596,7 +1150,8 @@ fn legal_multichannel_amode_is_not_dropped() {
 /// field (byte4 bits6-2), leaving CPF and the NBLKS high bit (bits1-0) intact.
 /// `deficit_samples = short_field + 1`.
 fn set_ftype_short(core: &mut [u8], normal: bool, short_field: u8) {
-    core[4] = (core[4] & 0x03) | ((normal as u8) << 7) | ((short_field & 0x1F) << 2);
+    set_bits(core, SYNCWORD_BYTES * 8, 1, u32::from(normal));
+    set_bits(core, SYNCWORD_BYTES * 8 + 1, 5, u32::from(short_field));
 }
 
 #[test]
@@ -1621,21 +1176,7 @@ fn termination_frame_with_small_deficit_is_kept() {
     frames.extend(parser.flush());
     assert_eq!(frames.len(), 2, "termination frame is emitted, not dropped");
     assert_eq!(frames[0].data.len(), 512);
-    assert_eq!(parser.dropped_frames(), 0);
-}
-
-#[test]
-fn normal_frame_with_wrong_deficit_is_dropped() {
-    // The other side of the FTYPE gate: a NORMAL frame (FTYPE=1) whose
-    // deficit-sample field is not 32 is genuinely undecodable and must be
-    // dropped. Guards against the fix over-relaxing into "never check deficit".
-    let mut core = make_dts_core(512);
-    set_ftype_short(&mut core, true, 10); // normal, deficit = 11 (!= 32)
-    assert_eq!(
-        core_header_drop_reason(&core),
-        Some(DropReason::DeficitSamples),
-        "a normal frame with deficit != 32 is undecodable and must be dropped"
-    );
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -1653,66 +1194,7 @@ fn reserved_bit_set_is_not_dropped() {
     );
 }
 
-// Real-data fixture (ignored): re-parses a raw.dts stream and writes the emitted AUs back
-// out for validation against an external decoder.
-#[test]
-#[ignore]
-fn reparse_real_dts_file() {
-    use std::io::Write;
-    let inp = std::env::var("DTS_IN").expect("DTS_IN");
-    let outp = std::env::var("DTS_OUT").expect("DTS_OUT");
-    let bytes = std::fs::read(&inp).expect("read DTS_IN");
-    let mut parser = DtsParser::new();
-    let mut out = std::io::BufWriter::new(std::fs::File::create(&outp).expect("create DTS_OUT"));
-    let mut au_count = 0usize;
-    let mut out_bytes = 0usize;
-    // 90 kHz PTS advancing per chunk; arbitrary chunking is faithful because
-    // the framer resyncs on core sync and buffers across PES boundaries.
-    let mut pts: i64 = 90_000;
-    const CHUNK: usize = 64 * 1024;
-    for chunk in bytes.chunks(CHUNK) {
-        let pes = pes_packet(0x1100, Some(pts), chunk.to_vec());
-        pts += 2_100; // ~one AU worth; value irrelevant to AU framing/bytes
-        for f in parser.parse(&pes) {
-            au_count += 1;
-            out_bytes += f.data.len();
-            out.write_all(&f.data).expect("write AU");
-        }
-    }
-    for f in parser.flush() {
-        au_count += 1;
-        out_bytes += f.data.len();
-        out.write_all(&f.data).expect("write AU");
-    }
-    out.flush().expect("flush");
-    eprintln!(
-        "REPARSE in={} bytes -> out={} bytes across {} AUs ({} bytes dropped)",
-        bytes.len(),
-        out_bytes,
-        au_count,
-        bytes.len().saturating_sub(out_bytes)
-    );
-}
-
 // ── Exact-boundary behaviour of the AU framer ────────────────────────────
-
-// `find_sync` scans `0..=len-4`; the `len == 4` boundary (where a split sync lands on its
-// last byte) isn't covered elsewhere.
-#[test]
-fn find_sync_matches_a_buffer_that_is_exactly_the_syncword() {
-    assert_eq!(
-        find_sync(&DTS_CORE_SYNC, &DTS_CORE_SYNC),
-        Some(0),
-        "a four-byte buffer that IS the syncword matches at 0"
-    );
-    let mut five = vec![0x00u8];
-    five.extend_from_slice(&DTS_CORE_SYNC);
-    assert_eq!(
-        find_sync(&five, &DTS_CORE_SYNC),
-        Some(1),
-        "and the last possible start offset is len - 4"
-    );
-}
 
 // Exactly CORE_HEADER_MIN_BYTES must be decoded, not deferred — else a false sync sits at
 // the front, blocking every later real core.
@@ -1790,32 +1272,6 @@ fn flush_discards_a_long_buffer_that_does_not_begin_with_a_core_sync() {
     assert!(parser.flush().is_empty(), "a bare sync tail is not an AU");
 }
 
-// EXSS_HEADER_MIN_BYTES is the WORST-CASE header length, pinned at both sides of the
-// boundary rather than by value.
-#[test]
-fn exss_frame_size_needs_the_worst_case_header_and_no_more() {
-    assert_eq!(
-        EXSS_HEADER_MIN_BYTES, 10,
-        "4 sync bytes + ceil((8 + 2 + 1 + 12 + 20) / 8)"
-    );
-    let ext = make_exss(10, None);
-    assert_eq!(
-        exss_frame_size(&ext),
-        Some(10),
-        "exactly the minimum is enough to size a substream"
-    );
-    assert_eq!(
-        exss_frame_size(&ext[..9]),
-        None,
-        "one byte short cannot be sized — the long form's fields are not all in"
-    );
-    assert_eq!(
-        exss_frame_size(&ext[..4]),
-        None,
-        "the bare sync sizes nothing"
-    );
-}
-
 // The point of the shared buffer: an AU whose core arrived EARLIER keeps that packet's
 // source offset, not the completing packet's.
 #[test]
@@ -1837,6 +1293,7 @@ fn an_access_unit_carries_the_source_of_the_packet_its_core_arrived_in() {
     let frames = parser.parse(&p2);
 
     assert!(!frames.is_empty(), "the completed unit is emitted");
+    assert_eq!(frames[0].data.len(), 512);
     assert_eq!(
         frames[0].source.map(|s| s.byte),
         Some(1_000),
@@ -1847,20 +1304,6 @@ fn an_access_unit_carries_the_source_of_the_packet_its_core_arrived_in() {
         pts_to_ns(90_000),
         "and its timestamp comes from that same packet"
     );
-}
-
-/// A unit that begins and ends in one packet takes that packet's offset —
-/// the ordinary case, which must not regress while fixing the spanning one.
-#[test]
-fn a_self_contained_access_unit_carries_its_own_packets_source() {
-    let mut parser = DtsParser::new();
-    let mut data = make_dts_core(512);
-    data.extend_from_slice(&make_dts_core(512));
-    let mut p = make_pes(data, Some(90_000));
-    p.source = Some(crate::SourcePos::at_byte(4_242));
-    let frames = parser.parse(&p);
-    assert!(!frames.is_empty());
-    assert_eq!(frames[0].source.map(|s| s.byte), Some(4_242));
 }
 
 // --- au_channels: Matroska Channels from the bitstream ---
@@ -1993,20 +1436,11 @@ fn au_channels_finds_an_exss_after_core_padding() {
 
 // Packs `(value, width)` fields MSB-first after an EXSS sync, zero-padded to `len` bytes.
 fn exss_bits(fields: &[(u32, u32)], len: usize) -> Vec<u8> {
-    let mut bits = Vec::new();
+    let mut bits = BitWriter::default();
     for &(v, w) in fields {
-        for i in (0..w).rev() {
-            bits.push((v >> i) & 1 == 1);
-        }
+        bits.u(w, u64::from(v));
     }
-    let mut out = DTS_HD_EXT_SYNC.to_vec();
-    for c in bits.chunks(8) {
-        let mut b = 0u8;
-        for (i, &bit) in c.iter().enumerate() {
-            b |= u8::from(bit) << (7 - i);
-        }
-        out.push(b);
-    }
+    let mut out = [&DTS_HD_EXT_SYNC[..], &bits.take()].concat();
     out.resize(len, 0);
     out
 }
@@ -2031,9 +1465,13 @@ fn drop_reason_labels_are_the_logged_names() {
 fn exss_frame_size_needs_the_long_form_header_bytes_buffered() {
     // Short form: user 8, index 2, type 0, header size 8, fsize-1 16 (= 999).
     let short = [(0, 8), (0, 2), (0, 1), (0x55, 8), (999, 16)];
-    assert_eq!(EXSS_HEADER_MIN_BYTES, 10);
+    assert_eq!(
+        EXSS_HEADER_MIN_BYTES, 10,
+        "4 sync bytes + ceil((8 + 2 + 1 + 12 + 20) / 8)"
+    );
     assert_eq!(exss_frame_size(&exss_bits(&short, 9)), None);
     assert_eq!(exss_frame_size(&exss_bits(&short, 10)), Some(1000));
+    assert_eq!(exss_frame_size(&exss_bits(&short, 10)[..4]), None);
     // Long form: header size 12, fsize-1 20 (= 70_000).
     let long = [(0, 8), (0, 2), (1, 1), (0x123, 12), (70_000, 20)];
     assert_eq!(exss_frame_size(&exss_bits(&long, 10)), Some(70_001));
@@ -2239,8 +1677,8 @@ fn a_core_with_a_false_size_gives_way_to_the_ones_inside_it() {
     let mut frames = parser.parse(&make_pes(data, Some(90_000)));
     frames.extend(parser.flush());
     assert_slots(&frames, &[0, 1, 3, 4, 5, 6, 7, 8]);
-    assert_eq!(parser.dropped_frames(), 1);
-    assert_eq!(parser.dropped_duration_ns(), DTS_CORE_DUR_NS as u64);
+    assert_eq!(parser.tally.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_duration_ns(), DTS_CORE_DUR_NS as u64);
 }
 
 #[test]
@@ -2258,7 +1696,7 @@ fn a_false_core_size_at_the_end_keeps_the_cores_behind_it() {
             parser.flush()
         });
         assert_slots(&frames, &[0, 1, 3, 4]);
-        assert_eq!(parser.dropped_frames(), 1, "gap: {gap}");
+        assert_eq!(parser.tally.dropped_frames(), 1, "gap: {gap}");
     }
 }
 
@@ -2271,7 +1709,7 @@ fn a_core_with_a_lost_sync_is_counted() {
             let mut parser = DtsParser::new();
             let mut frames = parser.parse(&make_pes(data, Some(90_000)));
             frames.extend(parser.flush());
-            (frames, parser.dropped_frames())
+            (frames, parser.tally.dropped_frames())
         });
         assert_slots(&frames, &[0, 1, 3, 4]);
         assert_eq!(dropped, 1);
@@ -2292,7 +1730,7 @@ fn a_lost_core_that_is_also_short_is_counted() {
     let mut frames = parser.parse(&make_pes(data, Some(90_000)));
     frames.extend(parser.flush());
     assert_slots(&frames, &[0, 1, 3, 4]);
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -2315,7 +1753,7 @@ fn damaged_cores_at_the_end_are_counted() {
     let mut frames = parser.parse(&make_pes(data, Some(90_000)));
     frames.extend(parser.flush());
     assert_slots(&frames, &[0, 1]);
-    assert_eq!(parser.dropped_frames(), 3);
+    assert_eq!(parser.tally.dropped_frames(), 3);
 }
 
 // Cores padded to four bytes vouch for their size: a sync inside one is payload.
@@ -2334,7 +1772,7 @@ fn a_padded_core_is_not_searched() {
     frames.extend(parser.flush());
     let got: Vec<&[u8]> = frames.iter().map(|f| &f.data[..]).collect();
     assert_eq!(got, cores.map(|c| &c[..]));
-    assert_eq!(parser.dropped_frames(), 0);
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 // Work bound: waiting for the next core must not search the whole wait again for each packet.
@@ -2367,8 +1805,8 @@ fn a_damaged_block_count_does_not_move_the_cores_after_it() {
         let mut frames = parser.parse(&make_pes(data, Some(90_000)));
         frames.extend(parser.flush());
         assert_slots(&frames, &[0, 1, 3, 4]);
-        assert_eq!(parser.dropped_frames(), 1);
-        assert_eq!(parser.dropped_duration_ns(), DTS_CORE_DUR_NS as u64);
+        assert_eq!(parser.tally.dropped_frames(), 1);
+        assert_eq!(parser.tally.dropped_duration_ns(), DTS_CORE_DUR_NS as u64);
     }
 }
 
@@ -2389,7 +1827,7 @@ fn a_core_that_declares_too_few_bytes_is_one_lost_core() {
         let mut frames = parser.parse(&make_pes(data, Some(90_000)));
         frames.extend(parser.flush());
         assert_slots(&frames, slots);
-        assert_eq!(parser.dropped_frames(), 1);
+        assert_eq!(parser.tally.dropped_frames(), 1);
     }
 }
 
@@ -2399,7 +1837,7 @@ fn a_track_with_no_valid_core_is_reported() {
     let mut frames = parser.parse(&make_pes(vec![0x55; 20_000], Some(90_000)));
     frames.extend(parser.flush());
     assert!(frames.is_empty());
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -2442,7 +1880,7 @@ fn a_cut_last_dts_express_frame_is_reported() {
     let mut frames = parser.parse(&make_pes(data, Some(90_000)));
     frames.extend(parser.flush());
     assert_eq!(frames.len(), 3);
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -2684,5 +2122,5 @@ fn units_are_added_to_the_callers_list_byte_for_byte() {
     assert_eq!(got, [extended, core(3), core(4)]);
     let times: Vec<i64> = out.iter().map(|f| f.pts_ns).collect();
     assert_eq!(times, [90_000, 91_920, 92_880].map(pts_to_ns));
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }

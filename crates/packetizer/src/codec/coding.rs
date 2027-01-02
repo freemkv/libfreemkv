@@ -1,12 +1,7 @@
 //! Codec-agnostic per-picture coding carrier.
 //!
-//! [`PictureInfo`] is the single per-frame carrier of coding signals that the
-//! muxer (and any downstream index/diagnostic) reads WITHOUT branching on the
-//! codec. Each codec's parser decodes its own bitstream once and folds the raw
-//! signals into a [`CodingDetail`](crate::codec::coding::CodingDetail) variant; consumers call ONLY the
-//! codec-agnostic accessors ([`coding_type`](PictureInfo::coding_type),
-//! [`field_order`](PictureInfo::field_order), [`nb_fields`](PictureInfo::nb_fields),
-//! [`progressive`](PictureInfo::progressive)); adding a codec adds a `CodingDetail` arm.
+//! Each parser folds its bitstream's signals into a [`PictureInfo`](crate::codec::coding::PictureInfo)
+//! once; the muxer reads its accessors and never branches on the codec.
 
 /// Coding/prediction type of a coded picture, mapped to the three families the
 /// muxer cares about (cue/keyframe marking, B-frame ordering). Each codec maps
@@ -60,19 +55,6 @@ pub struct Mpeg2Coding {
     pub frame_picture: bool,
 }
 
-/// Per-codec raw coding detail. One arm per codec carrying that codec's own
-/// signals; the agnostic accessors on [`PictureInfo`] match on this. Codecs
-/// that have not yet had their field/pulldown signals wired carry `None` for
-/// `field_order` via the accessor (the arm exists, the bits do not).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodingDetail {
-    /// MPEG-2 Video (ISO/IEC 13818-2) picture coding extension signals.
-    Mpeg2(Mpeg2Coding),
-    /// A codec that reports coding type but no field/pulldown detail yet
-    /// (H.264 / HEVC / VC-1). Field order is reported as unknown.
-    CodingTypeOnly,
-}
-
 /// HDR10 static metadata measured from a video bitstream (HEVC SEI). Carried on
 /// [`PictureInfo`] as the per-stream colour-volume signalling: it only ever
 /// reaches the muxer when the mastering-display SEI was present in the stream,
@@ -103,16 +85,15 @@ pub struct Hdr10Metadata {
 }
 
 /// Codec-agnostic per-picture coding carrier — the single per-frame record the
-/// muxer reads through the accessors below. Raw codec signals live in
-/// [`CodingDetail`]; consumers MUST use the accessors, never the inner fields.
+/// muxer reads through the accessors below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PictureInfo {
     /// Agnostic coding type (I/P/B). Set by every video parser that fills
     /// `coding`, derived from the codec's own picture/slice type.
     coding_type: CodingType,
-    /// Raw per-codec coding detail. Holds the bits the field/pulldown
-    /// accessors derive from.
-    detail: CodingDetail,
+    /// The MPEG-2 signals the field/pulldown accessors derive from; `None` for the
+    /// codecs that report only a coding type (H.264, HEVC, VC-1).
+    mpeg2: Option<Mpeg2Coding>,
     /// HDR10 static metadata measured from the bitstream (HEVC SEI), or `None`
     /// when the stream carried no HDR10 SEI (SDR / not signalled). Per-stream,
     /// but rides the per-picture carrier so it flows the same deferred-muxer
@@ -127,10 +108,8 @@ impl PictureInfo {
     /// picture-coding-extension signals.
     pub fn mpeg2(coding_type: CodingType, m: Mpeg2Coding) -> Self {
         Self {
-            coding_type,
-            detail: CodingDetail::Mpeg2(m),
-            hdr10: None,
-            closed_gop: false,
+            mpeg2: Some(m),
+            ..Self::coding_type_only(coding_type)
         }
     }
 
@@ -139,7 +118,7 @@ impl PictureInfo {
     pub fn coding_type_only(coding_type: CodingType) -> Self {
         Self {
             coding_type,
-            detail: CodingDetail::CodingTypeOnly,
+            mpeg2: None,
             hdr10: None,
             closed_gop: false,
         }
@@ -160,7 +139,7 @@ impl PictureInfo {
     }
 
     /// Whether this keyframe's leading pictures decode without anything before it.
-    pub fn closed_gop(&self) -> bool {
+    pub(crate) fn closed_gop(&self) -> bool {
         self.closed_gop
     }
 
@@ -183,26 +162,18 @@ impl PictureInfo {
     /// `top_field_first` (the pair's order for field pictures) and the progressive flags (ISO/IEC 13818-2 §6.3.10) —
     /// a progressive frame/sequence reports [`FieldOrder::Progressive`].
     pub fn field_order(&self) -> Option<FieldOrder> {
-        match self.detail {
-            CodingDetail::Mpeg2(m) => {
-                if !m.frame_picture {
-                    // §6.3.10 forces top_field_first to 0 in a field picture, so the
-                    // parser stores `picture_structure == top field` there instead.
-                    Some(if m.top_field_first {
-                        FieldOrder::Tff
-                    } else {
-                        FieldOrder::Bff
-                    })
-                } else if m.progressive_sequence || m.progressive_frame {
-                    Some(FieldOrder::Progressive)
-                } else if m.top_field_first {
-                    Some(FieldOrder::Tff)
-                } else {
-                    Some(FieldOrder::Bff)
-                }
-            }
-            CodingDetail::CodingTypeOnly => None,
-        }
+        let m = self.mpeg2?;
+        // §6.3.10 forces top_field_first to 0 in a field picture, so the parser stores
+        // `picture_structure == top field` there instead.
+        Some(
+            if m.frame_picture && (m.progressive_sequence || m.progressive_frame) {
+                FieldOrder::Progressive
+            } else if m.top_field_first {
+                FieldOrder::Tff
+            } else {
+                FieldOrder::Bff
+            },
+        )
     }
 
     /// Number of field-display periods this picture occupies — the basis for
@@ -213,39 +184,35 @@ impl PictureInfo {
     /// spec-forbidden (§6.3.10) and is treated as 2. Codecs without pulldown
     /// signalling report the normal 2 fields.
     pub fn nb_fields(&self) -> u8 {
-        match self.detail {
-            CodingDetail::Mpeg2(m) => {
-                if !m.frame_picture {
-                    return 1;
-                }
-                if !m.repeat_first_field {
-                    return 2;
-                }
-                if m.progressive_sequence {
-                    if m.top_field_first { 6 } else { 4 }
-                } else if m.progressive_frame {
-                    3
-                } else {
-                    2
-                }
-            }
-            CodingDetail::CodingTypeOnly => 2,
+        let Some(m) = self.mpeg2 else {
+            return 2;
+        };
+        if !m.frame_picture {
+            return 1;
+        }
+        if !m.repeat_first_field {
+            return 2;
+        }
+        if m.progressive_sequence {
+            if m.top_field_first { 6 } else { 4 }
+        } else if m.progressive_frame {
+            3
+        } else {
+            2
         }
     }
 
     /// Whether this picture is progressive, or `None` when the codec did not
     /// signal it. MPEG-2: `progressive_sequence || progressive_frame`.
     pub fn progressive(&self) -> Option<bool> {
-        match self.detail {
-            CodingDetail::Mpeg2(m) => Some(m.progressive_sequence || m.progressive_frame),
-            CodingDetail::CodingTypeOnly => None,
-        }
+        self.mpeg2
+            .map(|m| m.progressive_sequence || m.progressive_frame)
     }
 
     /// Whether a later picture may predict from this one. An MPEG-2 B-picture never is a
     /// reference; other codecs' B-pictures may be (H.264/HEVC), or are not decoded that far.
     pub(crate) fn may_be_referenced(&self) -> bool {
-        !(self.coding_type == CodingType::B && matches!(self.detail, CodingDetail::Mpeg2(_)))
+        !(self.coding_type == CodingType::B && self.mpeg2.is_some())
     }
 
     /// I-picture ⇒ cue/keyframe point. Convenience over `coding_type()`.

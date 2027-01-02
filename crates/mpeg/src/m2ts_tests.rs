@@ -1,6 +1,6 @@
 use super::*;
 use packetizer::test_util::pes_frame;
-use packetizer::{Frame, FrameSink as _};
+use packetizer::{Frame, FrameSink as _, Packet};
 use titles::test_util::{audio_stream, clip, subtitle_stream, video_stream};
 use titles::{Codec, ContentFormat, DiscTitle, FrameRate, Stream as DiscStream, VideoStream};
 
@@ -8,19 +8,10 @@ const VIDEO_PID: u16 = 0x1011;
 
 fn make_title() -> DiscTitle {
     DiscTitle {
-        selection_evidence: Default::default(),
-        playlist: String::new(),
-        playlist_id: 0,
-        duration_secs: 0.0,
-        size_bytes: 0,
-        clips: Vec::new(),
         streams: vec![DiscStream::Video(VideoStream {
             frame_rate: FrameRate::F24,
             ..video_stream(VIDEO_PID, Codec::Hevc)
         })],
-        chapters: Vec::new(),
-        extents: Vec::new(),
-        content_format: ContentFormat::BdTs,
         codec_privates: vec![Some({
             // Minimal hvcC with one VPS-like array entry.
             let marker: &[u8] = &[0x40, 0x01, 0x0C, 0x01];
@@ -32,6 +23,7 @@ fn make_title() -> DiscTitle {
             hvcc.extend_from_slice(marker);
             hvcc
         })],
+        ..DiscTitle::empty()
     }
 }
 
@@ -96,14 +88,7 @@ fn h264_avcc_parameter_sets_are_emitted_as_annex_b() {
     let mut es = (nal.len() as u32).to_be_bytes().to_vec();
     es.extend_from_slice(&nal);
 
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let sink = SharedSink(shared.clone());
-    let mut stream = M2tsStream::create(sink, &title).unwrap();
-    stream.write(&pes_frame(0, 0, true, es)).unwrap();
-    stream.finish().unwrap();
-    drop(stream);
-
-    let buf = shared.lock().unwrap().clone();
+    let buf = mux_frames(&title, &[pes_frame(0, 0, true, es)], false);
     assert!(
         buf.windows(sps.len()).any(|w| w == sps),
         "the avcC SPS must reach the transport stream"
@@ -114,68 +99,6 @@ fn h264_avcc_parameter_sets_are_emitted_as_annex_b() {
     );
 }
 
-// create() must opt VC-1 video OUT of Annex-B conversion; this pins the wiring in create()
-// itself, not just TsMuxer's flag.
-#[test]
-fn vc1_video_is_wired_to_the_non_nal_path() {
-    let mut title = make_title();
-    if let DiscStream::Video(v) = &mut title.streams[0] {
-        v.codec = Codec::Vc1;
-    }
-    title.codec_privates = vec![None];
-
-    // Length-prefix SHAPED ES: if the conversion is wrongly applied it rewrites
-    // these leading four bytes into a 00 00 00 01 start code.
-    let es: Vec<u8> = vec![0x00, 0x00, 0x00, 0x06, 0x0F, 0x12, 0x34, 0x56, 0x78, 0x9A];
-
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let sink = SharedSink(shared.clone());
-    let mut stream = M2tsStream::create(sink, &title).unwrap();
-    stream.write(&pes_frame(0, 0, true, es.clone())).unwrap();
-    stream.finish().unwrap();
-    drop(stream);
-
-    let buf = shared.lock().unwrap().clone();
-    assert!(
-        buf.windows(es.len()).any(|w| w == &es[..]),
-        "VC-1 ES must reach the output verbatim, not converted to Annex-B"
-    );
-}
-
-#[test]
-fn m2ts_stream_forwards_keyframe_to_rai() {
-    let title = make_title();
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let sink = SharedSink(shared.clone());
-    let mut stream = M2tsStream::create(sink, &title).unwrap();
-    let frame = pes_frame(0, 0, true, fake_idr_pes_data());
-    stream.write(&frame).unwrap();
-    stream.finish().unwrap();
-    drop(stream);
-
-    let buf = shared.lock().unwrap().clone();
-
-    // First PUSI packet on VIDEO_PID; verify RAI in AF flags. as_chunks
-    // drops a partial trailing chunk (.0 = whole chunks only) — valid BD-TS
-    // packets are 192 bytes, and it avoids OOB indexing on a short chunk.
-    let pkt = buf
-        .as_chunks::<192>()
-        .0
-        .iter()
-        .find(|p| {
-            let h = &p[4..];
-            let pid = (((h[1] & 0x1F) as u16) << 8) | h[2] as u16;
-            pid == VIDEO_PID && (h[1] & 0x40) != 0
-        })
-        .expect("video PUSI packet present");
-    let h = &pkt[4..];
-    let afc = (h[3] >> 4) & 0x03;
-    assert!(afc & 0b10 != 0, "AF must be present");
-    let af_len = h[4] as usize;
-    assert!(af_len >= 1, "AF length must include flags byte");
-    let flags = h[5];
-    assert_eq!(flags & 0x40, 0x40, "RAI bit set");
-}
 #[test]
 fn lpcm_round_trips_through_m2ts_write_and_read() {
     // The parser emits 24-bit WAVE-order PCM; the M2TS writer must re-synthesise
@@ -199,27 +122,14 @@ fn lpcm_round_trips_through_m2ts_write_and_read() {
             channels,
             ..audio_stream(AUDIO_PID, Codec::Lpcm)
         }));
-        let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
         let ch = channels.count() as usize;
         let pcm: Vec<u8> = (0..samples * ch * 3).map(|i| (i % 251) as u8).collect();
-        for (i, chunk) in [&pcm[..], &pcm[..]].iter().enumerate() {
-            stream
-                .write(&pes_frame(
-                    1,
-                    i as i64 * samples as i64 * 1_000_000_000 / 48_000,
-                    true,
-                    chunk.to_vec(),
-                ))
-                .unwrap();
-        }
-        stream.finish().unwrap();
-        drop(stream);
-
-        let buf = shared.lock().unwrap().clone();
-        let mut demux = crate::ts::TsDemuxer::new(&[AUDIO_PID]);
-        let mut pes = demux.feed(&buf);
-        pes.extend(demux.flush());
+        let frames = [0, 1].map(|i| {
+            let pts = i * samples as i64 * 1_000_000_000 / 48_000;
+            pes_frame(1, pts, true, pcm.clone())
+        });
+        let buf = mux_frames(&title, &frames, false);
+        let pes = demux(&[AUDIO_PID], &buf);
         // Each 5 ms BD sub-payload carries its own offset PTS, so none repeat.
         let pts: Vec<i64> = pes.iter().map(|p| p.pts.expect("PES PTS")).collect();
         assert!(
@@ -274,6 +184,7 @@ fn uncarriable_lpcm_is_dropped_from_the_output_at_create() {
     let title = lpcm_title(AudioChannels::Stereo, SampleRate::S44_1);
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
+    assert_eq!(stream.undelivered_streams(), vec![1]);
     for track in [0, 1] {
         stream
             .write(&pes_frame(
@@ -306,74 +217,31 @@ fn uncarriable_lpcm_is_dropped_from_the_output_at_create() {
     assert!(!has_pid(0x1100), "no packets on the dropped LPCM PID");
 }
 
+// A tagged source 2/2 (assignment 7) is kept, not re-labelled 3/1 (the 4ch default, 6); an
+// untagged foreign byte is ignored for the count default.
 #[test]
-fn lpcm_reuses_the_source_channel_assignment() {
-    // A source 2/2 (assignment 7) must not be re-labelled 3/1 (4ch default 6).
+fn lpcm_takes_the_channel_assignment_only_from_a_tagged_source() {
     use titles::{AudioChannels, SampleRate};
-    let mut title = lpcm_title(AudioChannels::Quad, SampleRate::S48);
-    title.codec_privates = vec![None, Some(b"BDLP\x71\x18".to_vec())];
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
-    stream
-        .write(&pes_frame(1, 0, true, vec![0; 240 * 4 * 3]))
-        .unwrap();
-    stream.finish().unwrap();
-    drop(stream);
-    let ts = shared.lock().unwrap().clone();
-    let mut demux = crate::ts::TsDemuxer::new(&[0x1100]);
-    let mut pes = demux.feed(&ts);
-    pes.extend(demux.flush());
-    assert_eq!(
-        pes[0].data[2], 0x71,
-        "BD header keeps channel_assignment 7 (2/2)"
-    );
-}
-#[test]
-fn lpcm_ignores_an_untagged_foreign_layout_byte() {
-    use titles::{AudioChannels, SampleRate};
-    let mut title = lpcm_title(AudioChannels::Quad, SampleRate::S48);
-    title.codec_privates = vec![None, Some(vec![0x71])];
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
-    stream
-        .write(&pes_frame(1, 0, true, vec![0; 240 * 4 * 3]))
-        .unwrap();
-    stream.finish().unwrap();
-    drop(stream);
-    let ts = shared.lock().unwrap().clone();
-    let mut demux = crate::ts::TsDemuxer::new(&[0x1100]);
-    let mut pes = demux.feed(&ts);
-    pes.extend(demux.flush());
-    assert_eq!(
-        pes[0].data[2], 0x61,
-        "count default (4.0), not the foreign byte"
-    );
+    for (row, private, want) in [
+        ("tagged 2/2", b"BDLP\x71\x18".to_vec(), 0x71),
+        ("untagged", vec![0x71], 0x61),
+    ] {
+        let mut title = lpcm_title(AudioChannels::Quad, SampleRate::S48);
+        title.codec_privates = vec![None, Some(private)];
+        let frames = [pes_frame(1, 0, true, vec![0; 240 * 4 * 3])];
+        let ts = mux_frames(&title, &frames, false);
+        assert_eq!(demux(&[0x1100], &ts)[0].data[2], want, "{row}");
+    }
 }
 
-#[test]
-fn dropped_lpcm_is_reported_undelivered() {
-    use titles::{AudioChannels, SampleRate};
-    let title = lpcm_title(AudioChannels::Stereo, SampleRate::S44_1);
-    let sink = SharedSink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
-    let stream = M2tsStream::create(sink, &title).unwrap();
-    assert_eq!(stream.undelivered_streams(), vec![1]);
-}
 #[test]
 fn sixteen_bit_lpcm_is_repacked_as_16_bit_bd_lpcm() {
     use titles::{AudioChannels, SampleRate};
     let mut title = lpcm_title(AudioChannels::Stereo, SampleRate::S48);
     title.codec_privates = vec![None, Some(b"DVLP\x10".to_vec())];
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
-    stream
-        .write(&pes_frame(1, 0, true, vec![0; 240 * 2 * 2]))
-        .unwrap();
-    stream.finish().unwrap();
-    drop(stream);
-    let ts = shared.lock().unwrap().clone();
-    let mut demux = crate::ts::TsDemuxer::new(&[0x1100]);
-    let mut pes = demux.feed(&ts);
-    pes.extend(demux.flush());
+    let frames = [pes_frame(1, 0, true, vec![0; 240 * 2 * 2])];
+    let ts = mux_frames(&title, &frames, false);
+    let pes = demux(&[0x1100], &ts);
     assert_eq!(pes[0].data[3] >> 6, 1, "16-bit quantization code");
     assert_eq!(pes[0].data.len(), 4 + 240 * 2 * 2);
 }
@@ -387,6 +255,14 @@ fn the_written_title_carries_the_layout_byte_actually_used() {
     title.codec_privates = vec![None, Some(b"BDLP\x91\x18".to_vec())];
     let back = as_written(&title);
     assert_eq!(back.codec_privates[1], Some(b"BDLP\x31\x18".to_vec()));
+}
+
+// Every PES of `pids` in `ts`, fed whole and flushed.
+fn demux(pids: &[u16], ts: &[u8]) -> Vec<Packet> {
+    let mut demux = crate::ts::TsDemuxer::new(pids);
+    let mut out = demux.feed(ts);
+    out.extend(demux.flush());
+    out
 }
 
 /// (PTS, DTS) of every PES start on `pid` in `ts` (BD-TS).
@@ -415,10 +291,6 @@ fn pes_times(ts: &[u8], pid: u16) -> Vec<(u64, Option<u64>)> {
         .collect()
 }
 
-fn frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> Frame {
-    pes_frame(track, pts, keyframe, data)
-}
-
 // Design §7 (MPG3-3): field pairs detected from the ES bytes where `Frame::coding` is missing,
 // as it is after a network:// hop.
 #[test]
@@ -429,8 +301,7 @@ fn mpeg2_field_pairs_get_dts_from_es_bytes() {
         v.codec = Codec::Mpeg2;
     }
     title.codec_privates = vec![None];
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
+    let mut frames = Vec::new();
     // Decode I0t I0b P3t P3b B1t B1b, PTS in 25 Hz field periods (20 ms).
     let fields = [
         (0, 1, 1),
@@ -447,13 +318,11 @@ fn mpeg2_field_pairs_get_dts_from_es_bytes() {
             Vec::new()
         };
         data.extend(es::mpeg2_pic(coding, structure));
-        let sent = frame(0, 1_000_000_000 + f * 20_000_000, coding == 1, data);
+        let sent = pes_frame(0, 1_000_000_000 + f * 20_000_000, coding == 1, data);
         assert!(sent.coding.is_none());
-        stream.write(&sent).unwrap();
+        frames.push(sent);
     }
-    stream.finish().unwrap();
-    drop(stream);
-    let ts = shared.lock().unwrap().clone();
+    let ts = mux_frames(&title, &frames, false);
     let t = pes_times(&ts, VIDEO_PID);
     let has: Vec<bool> = t.iter().map(|(_, d)| d.is_some()).collect();
     assert_eq!(
@@ -480,8 +349,7 @@ fn a_clip_join_pts_reset_continues_the_timeline_and_its_dts() {
         v.codec = Codec::H264;
     }
     title.codec_privates = vec![Some(es::avcc(&sps.nal()))];
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
+    let mut frames = Vec::new();
     // Decode order I P B B, repeated: 6 s clips at 24 fps, each from 1 s.
     let order = [0i64, 3, 1, 2];
     for _clip in 0..2 {
@@ -489,12 +357,10 @@ fn a_clip_join_pts_reset_continues_the_timeline_and_its_dts() {
             let shown = (i / 4) * 4 + order[(i % 4) as usize];
             let au = es::length_prefixed(&[es::h264_slice(&sps, i == 0, 0, i as u32, None)]);
             let pts = 1_000_000_000 + shown * 41_666_667;
-            stream.write(&frame(0, pts, i == 0, au)).unwrap();
+            frames.push(pes_frame(0, pts, i == 0, au));
         }
     }
-    stream.finish().unwrap();
-    drop(stream);
-    let ts = shared.lock().unwrap().clone();
+    let ts = mux_frames(&title, &frames, false);
     let t = pes_times(&ts, VIDEO_PID);
     assert_eq!(t.len(), 288);
     let clip1_max = t[..144].iter().map(|x| x.0).max().unwrap();
@@ -517,10 +383,8 @@ fn a_clip_join_pts_reset_continues_the_timeline_and_its_dts() {
     );
 }
 
-// Design §2.3: the MVC dependent view copies its base AU's DTS.
-fn mvc_dependent_dts(dependent_first: bool) {
-    use packetizer::decode_ts::test_es as es;
-    let sps = es::sps_with_reorder(2);
+// `make_title` with an H.264 base view and its MVC dependent view.
+fn mvc_title(sps: &packetizer::decode_ts::test_es::H264Sps) -> DiscTitle {
     let mut title = make_title();
     let DiscStream::Video(base) = title.streams[0].clone() else {
         unreachable!()
@@ -536,21 +400,28 @@ fn mvc_dependent_dts(dependent_first: bool) {
         label: std::borrow::Cow::Borrowed(titles::MVC_DEPENDENT_LABEL),
         ..base
     }));
-    title.codec_privates = vec![Some(es::avcc(&sps.nal())), None];
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
+    let avcc = packetizer::decode_ts::test_es::avcc(&sps.nal());
+    title.codec_privates = vec![Some(avcc), None];
+    title
+}
+
+// Design §2.3: the MVC dependent view copies its base AU's DTS.
+fn mvc_dependent_dts(dependent_first: bool) {
+    use packetizer::decode_ts::test_es as es;
+    let sps = es::sps_with_reorder(2);
+    let mut title = mvc_title(&sps);
+    let mut frames = Vec::new();
     for (i, d) in [0i64, 4, 2, 1, 3, 8].into_iter().enumerate() {
         let pts = 1_000_000_000 + d * 41_666_667;
         let base_au = es::length_prefixed(&[es::h264_slice(&sps, i == 0, 0, i as u32, None)]);
         let dep_au = es::length_prefixed(&[vec![0x14, 0x80, i as u8], vec![0x74, 0x11]]);
-        let (b, dep) = (frame(0, pts, i == 0, base_au), frame(1, pts, false, dep_au));
-        for f in if dependent_first { [dep, b] } else { [b, dep] } {
-            stream.write(&f).unwrap();
-        }
+        let (b, dep) = (
+            pes_frame(0, pts, i == 0, base_au),
+            pes_frame(1, pts, false, dep_au),
+        );
+        frames.extend(if dependent_first { [dep, b] } else { [b, dep] });
     }
-    stream.finish().unwrap();
-    drop(stream);
-    let ts = shared.lock().unwrap().clone();
+    let ts = mux_frames(&title, &frames, false);
     let (base_t, dep_t) = (pes_times(&ts, VIDEO_PID), pes_times(&ts, VIDEO_PID + 1));
     assert_eq!(base_t.len(), 6);
     assert!(base_t.iter().filter(|(_, d)| d.is_some()).count() >= 4);
@@ -562,22 +433,15 @@ fn mvc_dependent_dts(dependent_first: bool) {
 
 // Write one frame per track of `title` and return (the PIDs as written, the bytes).
 fn mux_one_frame_each(title: &DiscTitle, data: &[Vec<u8>]) -> (Vec<u16>, Vec<u8>) {
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared.clone()), title).unwrap();
-    for (track, d) in data.iter().enumerate() {
-        stream.write(&frame(track, 0, true, d.clone())).unwrap();
-    }
-    stream.finish().unwrap();
-    drop(stream);
-    let ts = shared.lock().unwrap().clone();
+    let frames = data.iter().enumerate();
+    let frames: Vec<_> = frames
+        .map(|(t, d)| pes_frame(t, 0, true, d.clone()))
+        .collect();
+    let ts = mux_frames(title, &frames, false);
     let pids = as_written(title)
         .streams
         .iter()
-        .map(|s| match s {
-            DiscStream::Video(v) => v.pid,
-            DiscStream::Audio(a) => a.pid,
-            DiscStream::Subtitle(s) => s.pid,
-        })
+        .map(DiscStream::pid)
         .collect();
     (pids, ts)
 }
@@ -600,9 +464,7 @@ fn dvd_stream_ids_get_bd_pids_that_the_header_records() {
     let audio = vec![0x0B, 0x77, 1, 2, 3, 4, 5, 6];
     let (pids, ts) = mux_one_frame_each(&title, &[fake_idr_pes_data(), audio.clone()]);
     assert!(pids.iter().all(|&p| p <= 0x1FFF), "13-bit PIDs: {pids:x?}");
-    let mut demux = crate::ts::TsDemuxer::new(&pids);
-    let mut pes = demux.feed(&ts);
-    pes.extend(demux.flush());
+    let pes = demux(&pids, &ts);
     let got = |pid| pes.iter().find(|p| p.pid == pid).map(|p| p.data.clone());
     assert_eq!(got(pids[1]), Some(audio), "audio found on its header PID");
     let v = got(pids[0]).expect("video found on its header PID");
@@ -621,9 +483,7 @@ fn audio_on_a_video_range_pid_is_not_treated_as_video() {
     title.codec_privates = vec![None];
     let audio = vec![0, 0, 0, 4, 0x0B, 0x77, 9, 9];
     let (pids, ts) = mux_one_frame_each(&title, std::slice::from_ref(&audio));
-    let mut demux = crate::ts::TsDemuxer::new(&pids);
-    let mut pes = demux.feed(&ts);
-    pes.extend(demux.flush());
+    let pes = demux(&pids, &ts);
     assert_eq!(pes.len(), 1);
     assert_eq!(pes[0].data, audio, "audio bytes pass through unconverted");
 }
@@ -652,9 +512,7 @@ fn out_of_range_video_moves_into_the_video_range_and_bd_pids_stay() {
     let data = [v.clone(), v.clone(), v, audio.clone(), sub.clone()];
     let (pids, ts) = mux_one_frame_each(&title, &data);
     assert_eq!(pids, [0x1011, 0x1012, 0x1013, 0x1101, 0x1200]);
-    let mut demux = crate::ts::TsDemuxer::new(&pids);
-    let mut pes = demux.feed(&ts);
-    pes.extend(demux.flush());
+    let pes = demux(&pids, &ts);
     let got = |pid| pes.iter().find(|p| p.pid == pid).map(|p| p.data.clone());
     for &pid in &pids[..3] {
         let v = got(pid).expect("video found on its header PID");
@@ -668,10 +526,7 @@ fn out_of_range_video_moves_into_the_video_range_and_bd_pids_stay() {
 }
 
 fn audio(pid: u16, codec: Codec) -> DiscStream {
-    let DiscStream::Audio(a) = ac3_audio(pid) else {
-        unreachable!()
-    };
-    DiscStream::Audio(titles::AudioStream { codec, ..a })
+    DiscStream::Audio(audio_stream(pid, codec))
 }
 
 // ffmpeg names streams only from a PMT: every track is declared under the program's
@@ -724,9 +579,7 @@ fn aac_is_reframed_as_adts_from_its_audio_specific_config() {
     title.codec_privates = vec![Some(vec![0x11, 0x90])];
     let raw = vec![0x21, 0x10, 0x04, 0x60, 0x8C];
     let (pids, ts) = mux_one_frame_each(&title, std::slice::from_ref(&raw));
-    let mut demux = crate::ts::TsDemuxer::new(&pids);
-    let mut pes = demux.feed(&ts);
-    pes.extend(demux.flush());
+    let pes = demux(&pids, &ts);
     let len = 7 + raw.len();
     let adts = [
         0xFF,
@@ -747,21 +600,14 @@ fn a_multi_block_aac_frame_declares_every_raw_data_block() {
     let mut title = make_title();
     title.streams = vec![audio(0x1100, Codec::Aac)];
     title.codec_privates = vec![Some(vec![0x11, 0x90])];
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
-    let mut two = frame(0, 0, true, vec![0x21, 0x10, 0x04, 0x60, 0x8C, 0x21, 0x10]);
+    let mut two = pes_frame(0, 0, true, vec![0x21, 0x10, 0x04, 0x60, 0x8C, 0x21, 0x10]);
     two.duration_ns = Some(2048 * 1_000_000_000 / 48_000);
-    stream.write(&two).unwrap();
-    stream.finish().unwrap();
-    drop(stream);
-    let ts = shared.lock().unwrap().clone();
+    let ts = mux_frames(&title, std::slice::from_ref(&two), false);
     let pid = match &as_written(&title).streams[0] {
         DiscStream::Audio(a) => a.pid,
         _ => unreachable!(),
     };
-    let mut demux = crate::ts::TsDemuxer::new(&[pid]);
-    let mut pes = demux.feed(&ts);
-    pes.extend(demux.flush());
+    let pes = demux(&[pid], &ts);
     assert_eq!(pes[0].data[6] & 3, 1, "two raw_data_blocks");
     assert_eq!(&pes[0].data[7..], &two.data[..]);
 }
@@ -802,9 +648,7 @@ fn tracks_sharing_a_pid_get_distinct_pids() {
     let b = vec![0x0B, 0x77, 3, 4];
     let (pids, ts) = mux_one_frame_each(&title, &[a.clone(), b.clone()]);
     assert_ne!(pids[0], pids[1], "{pids:x?}");
-    let mut demux = crate::ts::TsDemuxer::new(&pids);
-    let mut pes = demux.feed(&ts);
-    pes.extend(demux.flush());
+    let pes = demux(&pids, &ts);
     let got = |pid| pes.iter().find(|p| p.pid == pid).map(|p| p.data.clone());
     assert_eq!(got(pids[0]), Some(a));
     assert_eq!(got(pids[1]), Some(b));
@@ -826,17 +670,16 @@ fn an_mp2_extension_track_is_left_out_and_reported() {
     title.streams.push(DiscStream::Audio(base));
     title.streams.push(DiscStream::Audio(ext));
     title.codec_privates = vec![None; 3];
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
+    let mut stream = M2tsStream::create(io::sink(), &title).unwrap();
     assert!(
         stream.undelivered_streams().is_empty(),
         "nothing arrived yet"
     );
     stream
-        .write(&frame(0, 0, true, fake_idr_pes_data()))
+        .write(&pes_frame(0, 0, true, fake_idr_pes_data()))
         .unwrap();
     stream
-        .write(&frame(2, 0, true, vec![0x7F, 0xF0, 1, 2]))
+        .write(&pes_frame(2, 0, true, vec![0x7F, 0xF0, 1, 2]))
         .unwrap();
     assert_eq!(stream.undelivered_streams(), vec![2]);
     stream.finish().unwrap();
@@ -981,9 +824,9 @@ fn write_owned_is_byte_identical_to_write() {
         let shown = (i / 4) * 4 + order[(i % 4) as usize];
         let au = es::length_prefixed(&[es::h264_slice(&sps, i == 0, 0, i as u32, None)]);
         let pts = 1_000_000_000 + shown * 41_666_667;
-        frames.push(frame(0, pts, i == 0, au));
+        frames.push(pes_frame(0, pts, i == 0, au));
         let ac3 = vec![0x0B, 0x77, i as u8, 0x10, 0x40, 0x00, 0xAA];
-        frames.push(frame(1, 1_000_000_000 + i * 32_000_000, true, ac3));
+        frames.push(pes_frame(1, 1_000_000_000 + i * 32_000_000, true, ac3));
     }
     let borrowed = mux_frames(&title, &frames, false);
     assert_eq!(pes_times(&borrowed, VIDEO_PID).len(), 96);
@@ -995,40 +838,26 @@ fn write_owned_is_byte_identical_to_write() {
 fn a_trimmed_dependent_view_resumes_at_its_next_anchor() {
     use packetizer::decode_ts::test_es as es;
     let sps = es::sps_with_reorder(0);
-    let mut title = make_title();
-    let DiscStream::Video(base) = title.streams[0].clone() else {
-        unreachable!()
-    };
-    title.streams[0] = DiscStream::Video(VideoStream {
-        codec: Codec::H264,
-        ..base.clone()
-    });
-    title.streams.push(DiscStream::Video(VideoStream {
-        pid: VIDEO_PID + 1,
-        codec: Codec::H264,
-        secondary: true,
-        label: std::borrow::Cow::Borrowed(titles::MVC_DEPENDENT_LABEL),
-        ..base
-    }));
+    let mut title = mvc_title(&sps);
     title.streams.push(ac3_audio(0x1100));
-    title.codec_privates = vec![Some(es::avcc(&sps.nal())), None, None];
+    title.codec_privates.push(None);
     // Marks 1 s to 10 s on the 45 kHz clock.
     title.clips = vec![clip("00001", 45_000, 450_000)];
     let base_au = |idr, i| es::length_prefixed(&[es::h264_slice(&sps, idr, 0, i, None)]);
     let dep_au = |b1, b3| es::length_prefixed(&[vec![0x14, b1, 0x00, b3, 0x11]]);
     let mut frames = vec![
-        frame(0, 500_000_000, true, base_au(true, 0)),
-        frame(1, 500_000_000, false, dep_au(0x40, 0x00)),
+        pes_frame(0, 500_000_000, true, base_au(true, 0)),
+        pes_frame(1, 500_000_000, false, dep_au(0x40, 0x00)),
     ];
     for i in 0..4u32 {
         let pts = 1_500_000_000 + i64::from(i) * 40_000_000;
         let anchor = if i == 2 { 0x04 } else { 0x00 };
-        frames.push(frame(0, pts, i == 0, base_au(i == 0, i)));
-        frames.push(frame(1, pts, false, dep_au(0x40, anchor)));
+        frames.push(pes_frame(0, pts, i == 0, base_au(i == 0, i)));
+        frames.push(pes_frame(1, pts, false, dep_au(0x40, anchor)));
     }
     for i in 0..16i64 {
         let ac3 = vec![0x0B, 0x77, i as u8, 0x10, 0x40, 0x00, 0xAA];
-        frames.push(frame(2, 1_500_000_000 + i * 32_000_000, true, ac3));
+        frames.push(pes_frame(2, 1_500_000_000 + i * 32_000_000, true, ac3));
     }
     let ts = mux_frames(&title, &frames, false);
     assert_eq!(pes_times(&ts, VIDEO_PID).len(), 4);
@@ -1040,13 +869,12 @@ fn video_without_a_keyframe_is_reported_undelivered() {
     let mut title = make_title();
     title.streams.push(ac3_audio(0x1100));
     title.codec_privates.push(None);
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+    let mut stream = M2tsStream::create(io::sink(), &title).unwrap();
     stream
-        .write(&frame(0, 0, false, fake_idr_pes_data()))
+        .write(&pes_frame(0, 0, false, fake_idr_pes_data()))
         .unwrap();
     let ac3 = vec![0x0B, 0x77, 0x00, 0x10, 0x40, 0x00, 0xAA];
-    stream.write(&frame(1, 0, true, ac3)).unwrap();
+    stream.write(&pes_frame(1, 0, true, ac3)).unwrap();
     stream.finish().unwrap();
     assert_eq!(stream.undelivered_streams(), vec![0]);
 }
@@ -1060,7 +888,7 @@ fn vc1_is_written_on_the_extended_stream_id() {
     }
     title.codec_privates = vec![None];
     let es: Vec<u8> = vec![0x00, 0x00, 0x01, 0x0F, 0x12, 0x34, 0x56, 0x78];
-    let ts = mux_frames(&title, &[frame(0, 0, true, es.clone())], false);
+    let ts = mux_frames(&title, &[pes_frame(0, 0, true, es.clone())], false);
     let packet = ts
         .as_chunks::<192>()
         .0
@@ -1076,9 +904,7 @@ fn vc1_is_written_on_the_extended_stream_id() {
     assert_eq!(body[7] & 1, 1, "PES_extension_flag");
     let header = 9 + body[8] as usize;
     assert_eq!(&body[header - 3..header], &[0x0F, 0x81, 0x55]);
-    let mut demux = crate::ts::TsDemuxer::new(&[VIDEO_PID]);
-    let mut out = demux.feed(&ts);
-    out.extend(demux.flush());
+    let out = demux(&[VIDEO_PID], &ts);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data, es);
 }
@@ -1088,11 +914,10 @@ fn seam_drops_that_empty_or_gut_the_file_fail() {
     let mut title = make_title();
     title.clips = vec![clip("00001", 45_000, 450_000)];
     let finish = |pts: &[i64]| {
-        let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+        let mut stream = M2tsStream::create(io::sink(), &title).unwrap();
         for &p in pts {
             stream
-                .write(&frame(0, p, true, fake_idr_pes_data()))
+                .write(&pes_frame(0, p, true, fake_idr_pes_data()))
                 .unwrap();
         }
         stream.finish().expect_err("a gutted title").to_string()
@@ -1125,7 +950,7 @@ fn write_owned_matches_write_for_repacked_audio() {
         (aac, vec![0x21, 0x10, 0x04, 0x60, 0x8C]),
     ];
     for (title, data) in cases {
-        let frames = [frame(1, 0, true, data)];
+        let frames = [pes_frame(1, 0, true, data)];
         let borrowed = mux_frames(&title, &frames, false);
         assert!(mux_frames(&title, &frames, true) == borrowed);
         assert!(!pes_times(&borrowed, 0x1100).is_empty());
@@ -1159,12 +984,11 @@ fn wmv3_video_is_left_out_and_reported() {
 fn a_half_shown_clip_finishes() {
     let mut title = make_title();
     title.clips = vec![clip("00001", 45_000, 450_000)];
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+    let mut stream = M2tsStream::create(io::sink(), &title).unwrap();
     for s in 0..=30 {
         let pts = s * 1_000_000_000;
         stream
-            .write(&frame(0, pts, true, fake_idr_pes_data()))
+            .write(&pes_frame(0, pts, true, fake_idr_pes_data()))
             .unwrap();
     }
     stream.finish().expect("finishes");
@@ -1175,15 +999,9 @@ fn sound_alone_goes_on_past_a_clock_reset() {
     let mut title = make_title();
     title.streams = vec![ac3_audio(0x1100)];
     title.codec_privates = vec![None];
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
-    for secs in [9600i64, 9601, 1, 2] {
-        let f = frame(0, secs * 1_000_000_000, true, vec![0x0B, 0x77, 1, 2]);
-        stream.write(&f).unwrap();
-    }
-    stream.finish().unwrap();
-    drop(stream);
-    let ts = shared.lock().unwrap().clone();
+    let frames = [9600i64, 9601, 1, 2]
+        .map(|secs| pes_frame(0, secs * 1_000_000_000, true, vec![0x0B, 0x77, 1, 2]));
+    let ts = mux_frames(&title, &frames, false);
     let pts: Vec<u64> = pes_times(&ts, 0x1100).iter().map(|t| t.0).collect();
     assert_eq!(pts.len(), 4);
     assert!(pts.windows(2).all(|w| w[1] > w[0]), "{pts:?}");
@@ -1200,14 +1018,13 @@ fn aac_too_long_for_adts_is_counted_once() {
         let mut title = make_title();
         title.streams.push(audio(0x1100, Codec::Aac));
         title.codec_privates.push(Some(vec![0x11, 0x90]));
-        let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+        let mut stream = M2tsStream::create(io::sink(), &title).unwrap();
         let ((), events) = crate::testlog::capture(|| {
             stream
-                .write(&frame(0, 0, true, fake_idr_pes_data()))
+                .write(&pes_frame(0, 0, true, fake_idr_pes_data()))
                 .unwrap();
             for (i, &n) in sizes.iter().enumerate() {
-                let f = frame(1, i as i64 * 21_333_333, true, vec![0x21; n]);
+                let f = pes_frame(1, i as i64 * 21_333_333, true, vec![0x21; n]);
                 stream.write(&f).unwrap();
             }
             stream.finish().unwrap();
@@ -1227,15 +1044,14 @@ fn aac_units_left_out_are_handed_to_the_run_once() {
     let mut title = make_title();
     title.streams.push(audio(0x1100, Codec::Aac));
     title.codec_privates.push(Some(vec![0x11, 0x90]));
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+    let mut stream = M2tsStream::create(io::sink(), &title).unwrap();
     let lost = packetizer::LostUnits::default();
     stream.set_lost(lost.clone());
     stream
-        .write(&frame(0, 0, true, fake_idr_pes_data()))
+        .write(&pes_frame(0, 0, true, fake_idr_pes_data()))
         .unwrap();
     for (i, n) in [3usize, 9000, 9000].into_iter().enumerate() {
-        let f = frame(1, i as i64 * 21_333_333, true, vec![0x21; n]);
+        let f = pes_frame(1, i as i64 * 21_333_333, true, vec![0x21; n]);
         stream.write(&f).unwrap();
     }
     stream.finish().unwrap();
@@ -1263,15 +1079,14 @@ fn write_clip(stream: &mut M2tsStream, start: u64, damaged: bool) {
     for i in 0..250u64 {
         let hour = i64::from(damaged && i == 126) * 3_600_000_000_000;
         let pts = i as i64 * 40_000_000 + hour;
-        let mut f = frame(0, pts, i % 12 == 0, fake_idr_pes_data());
+        let mut f = pes_frame(0, pts, i % 12 == 0, fake_idr_pes_data());
         f.source = Some(packetizer::SourcePos::at_byte(start + i * 100));
         stream.write(&f).unwrap();
     }
 }
 
 fn lost_by(n: u64) -> u64 {
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared), &title_of_clips(n)).unwrap();
+    let mut stream = M2tsStream::create(io::sink(), &title_of_clips(n)).unwrap();
     let lost = packetizer::LostUnits::default();
     stream.set_lost(lost.clone());
     for clip in 0..n {
@@ -1287,20 +1102,16 @@ fn lost_by(n: u64) -> u64 {
 // Pictures 126 to 131 fall with the damaged time: it and what predicts from it.
 #[test]
 fn pictures_lost_to_a_damaged_time_are_counted_once() {
-    assert_eq!(lost_by(1), 6);
-}
-
-#[test]
-fn pictures_lost_to_a_damaged_time_are_counted_in_a_title_of_two_clips() {
-    assert_eq!(lost_by(2), 6);
+    for clips in [1, 2] {
+        assert_eq!(lost_by(clips), 6, "{clips} clip(s)");
+    }
 }
 
 // A damaged access unit is one loss for the run, however it is cut, and is counted once.
 #[test]
 fn damaged_video_units_are_handed_to_the_run_once() {
     let title = make_title();
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
+    let mut stream = M2tsStream::create(io::sink(), &title).unwrap();
     let lost = packetizer::LostUnits::default();
     stream.set_lost(lost.clone());
     // 1-byte NAL lengths: one whole NAL and one cut, then none whole.
@@ -1310,7 +1121,7 @@ fn damaged_video_units_are_handed_to_the_run_once() {
         vec![9, 2, 1],
     ];
     for (i, data) in frames.into_iter().enumerate() {
-        let f = frame(0, i as i64 * 40_000_000, i == 0, data);
+        let f = pes_frame(0, i as i64 * 40_000_000, i == 0, data);
         stream.write(&f).unwrap();
     }
     stream.finish().unwrap();

@@ -8,18 +8,6 @@ fn pes(data: &[u8], pts: Option<i64>, byte: Option<u64>) -> Packet {
     }
 }
 
-/// The point of the type: a unit assembled from two packets is attributed
-/// to the one that carried its FIRST byte, not the one that completed it.
-#[test]
-fn a_unit_spanning_two_packets_belongs_to_the_packet_it_started_in() {
-    let mut b = PesBuf::with_capacity(64);
-    b.push(&pes(&[1, 2, 3], Some(90_000), Some(1_000)));
-    b.push(&pes(&[4, 5, 6], Some(180_000), Some(2_000)));
-    let f = b.front();
-    assert_eq!(f.presentation_ns(), Some(pts_to_ns(90_000)));
-    assert_eq!(f.source.unwrap().byte, 1_000, "the packet it STARTED in");
-}
-
 /// And the timestamp and the source come from the SAME packet — the
 /// property that cannot hold when each is derived separately.
 #[test]
@@ -35,11 +23,7 @@ fn timestamp_and_source_always_come_from_one_packet() {
             2 | 3 => (Some(pts_to_ns(180_000)), 20),
             _ => (Some(pts_to_ns(270_000)), 30),
         };
-        assert_eq!(
-            (f.presentation_ns(), f.source.unwrap().byte),
-            want,
-            "offset {off}"
-        );
+        assert_eq!((f.pts_ns, f.source.unwrap().byte), want, "offset {off}");
     }
 }
 
@@ -56,7 +40,7 @@ fn draining_keeps_the_remainder_attributed_to_its_own_packet() {
     // Emit those two: now the front is genuinely the second packet's.
     b.drain(2);
     assert_eq!(b.front().source.unwrap().byte, 2_000);
-    assert_eq!(b.front().presentation_ns(), Some(pts_to_ns(180_000)));
+    assert_eq!(b.front().pts_ns, Some(pts_to_ns(180_000)));
 }
 
 /// A payload-less PES contributed no byte, so it must not shadow the packet
@@ -81,7 +65,7 @@ fn a_fully_drained_buffer_takes_its_next_packets_facts() {
     assert!(b.is_empty());
     b.push(&pes(&[9], Some(450_000), Some(9_000)));
     assert_eq!(b.front().source.unwrap().byte, 9_000);
-    assert_eq!(b.front().presentation_ns(), Some(pts_to_ns(450_000)));
+    assert_eq!(b.front().pts_ns, Some(pts_to_ns(450_000)));
 }
 
 /// The two ways a parser can obtain facts must agree when the unit begins

@@ -89,9 +89,9 @@ fn lpcm_rate_and_channels_come_from_the_header() {
     assert_eq!(probe(0x00), (AudioChannels::Mono, SampleRate::S48));
 }
 
-// A crafted map whose declared lengths overrun the packet is refused, never indexed.
+// A crafted map with a bad CRC_32, or lengths that overrun the packet, is refused.
 #[test]
-fn a_map_with_overrunning_lengths_is_refused() {
+fn a_damaged_map_is_refused() {
     let ok = pack::psm(
         &[],
         &[pack::PsmEntry {
@@ -102,6 +102,9 @@ fn a_map_with_overrunning_lengths_is_refused() {
     )
     .unwrap();
     assert!(parse_map(&ok).is_some());
+    let mut bad_crc = ok.clone();
+    bad_crc[ok.len() - 1] ^= 1;
+    assert!(parse_map(&bad_crc).is_none(), "bad CRC_32");
     let refuse = |at: usize, v: u8| {
         let mut m = ok.clone();
         m[at] = v;

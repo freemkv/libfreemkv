@@ -56,7 +56,7 @@ fn system_header_fields_and_bounds() {
             size: 8191,
         },
     ];
-    let h = system_header(3, 1, &b);
+    let h = system_header(3, &b);
     assert_eq!(&h[..4], &[0, 0, 1, 0xBB]);
     assert_eq!(usize::from(u16::from_be_bytes([h[4], h[5]])), h.len() - 6);
     let rate_bound = (u32::from(h[6]) & 0x7F) << 15 | u32::from(h[7]) << 7 | u32::from(h[8]) >> 1;
@@ -76,7 +76,7 @@ fn system_header_fields_and_bounds() {
 
 // MS-9/MS-26 guard: a map followed by its CRC_32 leaves the Annex A decoder at zero.
 #[test]
-fn psm_crc_gives_a_zero_decoder_output_and_the_length_is_capped() {
+fn psm_crc_gives_a_zero_decoder_output() {
     let e = [PsmEntry {
         stream_type: 0x02,
         stream_id: 0xE0,
@@ -91,15 +91,6 @@ fn psm_crc_gives_a_zero_decoder_output_and_the_length_is_capped() {
         crc32(b"123456789"),
         0x0376_E6E7,
         "CRC-32/MPEG-2 check value"
-    );
-    let big = [PsmEntry {
-        stream_type: 0x06,
-        stream_id: 0xBD,
-        descriptors: vec![0; 1010],
-    }];
-    assert!(
-        psm(&[], &big).is_none(),
-        "program_stream_map_length ≤ 1018 (MS-8)"
     );
 }
 

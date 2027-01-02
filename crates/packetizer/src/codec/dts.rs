@@ -5,6 +5,7 @@
 //! Buffers across PES boundaries so frames spanning two PES packets
 //! are emitted complete.
 
+use super::ac3::MAX_UNITS_PER_CALL;
 use super::startcode::BitReader;
 use super::{AccessUnit, CodecParser, Packet};
 
@@ -26,30 +27,21 @@ struct BoundaryScan {
 /// a core frame plus all of its trailing DTS-HD extension substreams are
 /// emitted together as one access unit, delimited by the next valid core sync.
 /// This preserves the lossless extension data instead of downgrading to lossy
-/// core (the lossy-core downgrade bug).
+/// core.
 pub struct DtsParser {
     /// Bytes assembled across PES packets, each attributable to the packet
     /// that carried it. An emitted unit takes the facts of the packet covering
     /// its FIRST byte, so an AU whose core arrived in an earlier PES keeps that
     /// core's timestamp and source offset when its extensions arrive later.
     acc: super::pesbuf::PesBuf,
-    /// PTS of the access unit currently being assembled in `acc` (the unit
-    /// starting at the first buffered core sync). Captured when that core
-    /// frame's PES first arrived; the trailing extension-substream PES
-    /// packets carry their own (later) PTS which must NOT override it.
-    /// `PTS_UNSET` after a gap or a forced flush; `front_pts` falls back to it
-    /// only when the front packet carries no timestamp.
+    /// PTS of the unit being assembled, from its core's PES, not the later extension packets'.
+    /// Used when the front packet has none; `PTS_UNSET` after a gap or a forced flush.
     pending_pts: i64,
-    /// The `front_pts` of the PREVIOUS emitted access unit. When the current
-    /// AU's `front_pts` differs, it began a new PES → re-base to it. When it is
-    /// unchanged, this AU shares the previous AU's PES → advance one frame
-    /// duration. This per-PES re-base (rather than a global running clock) is
-    /// what keeps a feature-long DVD DTS track from drifting past its real
-    /// length. `PTS_UNSET` = no AU emitted yet.
+    /// `front_pts` of the last emitted unit (`PTS_UNSET`: none). A different one is a new PES to
+    /// re-base on, which keeps a feature-long DVD track from drifting past its real length.
     last_front_pts: i64,
-    /// The PTS for the NEXT AU *if it shares the current PES* (the within-PES
-    /// running cursor: previous emit + its duration). Only consulted when
-    /// `front_pts` is unchanged from `last_front_pts`. `PTS_UNSET` = no base yet.
+    /// Where the next unit of the same PES goes: last emit plus its duration (`PTS_UNSET`:
+    /// no base).
     next_pts_ns: i64,
     /// Keep/drop bookkeeping for the decodability gate: counts, per-drop and
     /// aggregate logging, and the whole-track poison fallback. A dropped AU is
@@ -118,53 +110,6 @@ impl DtsParser {
             boundary: BoundaryScan::default(),
             core_bytes: None,
             has_exss: false,
-        }
-    }
-
-    /// Number of access units dropped as undecodable so far. Only the tally's
-    /// end-of-stream summary logs it; no mux or CLI consumer reads this accessor.
-    pub fn dropped_frames(&self) -> u64 {
-        self.tally.dropped_frames()
-    }
-
-    /// Total decoded duration (ns) of all dropped access units — the length of
-    /// audio silence introduced by dropping undecodable frames.
-    pub fn dropped_duration_ns(&self) -> u64 {
-        self.tally.dropped_duration_ns()
-    }
-
-    fn emit_or_drop(
-        &mut self,
-        au: Vec<u8>,
-        au_pts: i64,
-        dur_ns: i64,
-        src: Option<crate::SourcePos>,
-        fault: Option<DropReason>,
-        out: &mut Vec<AccessUnit>,
-    ) {
-        let fault = match self.tally.is_poisoned() {
-            true => Some(DropReason::TrackPoisoned),
-            false => fault,
-        };
-        match fault {
-            None => {
-                self.tally.record_kept();
-                self.good_dur_ns = Some(dur_ns);
-                out.push(AccessUnit {
-                    // From the SAME packet as `au_pts` — both are the facts of
-                    // the PES covering this unit's first byte.
-                    source: src,
-                    pts_ns: au_pts,
-                    keyframe: true,
-                    data: au,
-                    duration_ns: Some(dur_ns as u64),
-                    ..AccessUnit::default()
-                });
-            }
-            Some(reason) => {
-                self.tally
-                    .record_drop(au_pts, dur_ns, au.len(), reason.as_str());
-            }
         }
     }
 
@@ -388,10 +333,30 @@ impl DtsParser {
         let dur_ns = self.core_dur_ns(&au, fault);
         // Advance the clock BEFORE the decodability gate: a dropped AU is a gap, not a shift.
         let pts = self.stamp_pts(self.front_pts(), dur_ns);
-        // Read BEFORE draining: afterwards the front is the NEXT unit's packet.
-        let src = self.front_source();
         let kept = out.len();
-        self.emit_or_drop(au, pts, dur_ns, src, fault, out);
+        let fault = match self.tally.is_poisoned() {
+            true => Some(DropReason::TrackPoisoned),
+            false => fault,
+        };
+        match fault {
+            None => {
+                self.tally.record_kept();
+                self.good_dur_ns = Some(dur_ns);
+                out.push(AccessUnit {
+                    // From the SAME packet as `pts`: read before anything is drained.
+                    source: self.front_source(),
+                    pts_ns: pts,
+                    keyframe: true,
+                    data: au,
+                    duration_ns: Some(dur_ns as u64),
+                    ..AccessUnit::default()
+                });
+            }
+            Some(reason) => {
+                self.tally
+                    .record_drop(pts, dur_ns, au.len(), reason.as_str());
+            }
+        }
         self.has_exss |= has_exss;
         self.skip_lost(emit_end, next, dur_ns);
         if out.len() > kept && lost_ext {
@@ -495,9 +460,7 @@ impl DtsParser {
         // A later PES's timestamp names the first unit starting in it, which may be a lost one.
         let mark = self.acc.mark_at(next);
         if let (Some(n), Some((at, facts))) = (core_only, mark)
-            && let Some(p) = facts
-                .presentation_ns()
-                .filter(|&p| p != self.last_front_pts)
+            && let Some(p) = facts.pts_ns.filter(|&p| p != self.last_front_pts)
         {
             let inside = (next - at.max(from)) / n;
             if inside > 0 {
@@ -535,10 +498,7 @@ impl DtsParser {
     /// PTS for the access unit at the front of the buffer: the facts of the
     /// packet covering offset 0, falling back to the unit's captured base.
     fn front_pts(&self) -> i64 {
-        self.acc
-            .front()
-            .presentation_ns()
-            .unwrap_or(self.pending_pts)
+        self.acc.front().pts_ns.unwrap_or(self.pending_pts)
     }
 
     /// Source offset for that same unit — from the SAME packet as its PTS,
@@ -625,9 +585,6 @@ thread_local! {
 /// A DTS-HD MA frame is at most a few tens of KB; if the buffer grows past
 /// this without a clean boundary we resync rather than stall or balloon.
 const MAX_AU_BYTES: usize = 65536;
-// Access units one call may return, as for TrueHD and AC-3.
-const MAX_UNITS_PER_CALL: usize = 65_536;
-
 // Most EXSS headers walked for one unit: nExtSSIndex is 2 bits, so a real one has at most 4.
 const MAX_EXSS_PER_AU: usize = 16;
 
@@ -657,7 +614,7 @@ impl CodecParser for DtsParser {
     fn parse_into(&mut self, pes: Packet, frames: &mut Vec<AccessUnit>) {
         let most = frames.len() + MAX_UNITS_PER_CALL;
         let mut gap_carry = 0;
-        // B1: packets were lost before this PES. A complete unit still held is emitted; a
+        // Packets were lost before this PES. A complete unit still held is emitted; a
         // truncated one is dropped, never joined to post-gap bytes.
         if pes.discontinuity {
             self.flush_tail(frames);
@@ -679,19 +636,17 @@ impl CodecParser for DtsParser {
         self.fed = true;
         // A PES with no PTS (rare for audio, but legal) must NOT reset the
         // timeline to 0 — continue from the most recent known base.
-        let pts_ns = super::pesbuf::PesFacts::of(&pes)
-            .presentation_ns()
-            .unwrap_or_else(|| {
-                if pes.discontinuity {
-                    gap_carry
-                } else {
-                    // The newest timestamp buffered, else the running base.
-                    self.acc
-                        .last_pts_at(self.acc.len())
-                        .filter(|_| self.pending_pts != PTS_UNSET)
-                        .unwrap_or_else(|| self.continuation_base_ns())
-                }
-            });
+        let pts_ns = super::pesbuf::PesFacts::of(&pes).pts_ns.unwrap_or_else(|| {
+            if pes.discontinuity {
+                gap_carry
+            } else {
+                // The newest timestamp buffered, else the running base.
+                self.acc
+                    .last_pts_at(self.acc.len())
+                    .filter(|_| self.pending_pts != PTS_UNSET)
+                    .unwrap_or_else(|| self.continuation_base_ns())
+            }
+        });
 
         // Blu-ray DTS-HD MA/HRA: core frame + extension substreams (lossless data)
         // arrive in SEPARATE, later PES packets, so assemble core-to-next-core
@@ -705,7 +660,10 @@ impl CodecParser for DtsParser {
         let held = self.acc.len();
         let evicted = self.acc.push_with(
             &pes.data,
-            super::pesbuf::PesFacts::of(&pes).with_pts_ns(pts_ns),
+            super::pesbuf::PesFacts {
+                pts_ns: Some(pts_ns),
+                ..super::pesbuf::PesFacts::of(&pes)
+            },
         );
         // `PesBuf` dropped its oldest bytes: the offset no longer fits.
         if evicted > 0 {
@@ -874,10 +832,6 @@ impl CodecParser for DtsParser {
         out
     }
 
-    fn codec_private(&self) -> Option<Vec<u8>> {
-        None
-    }
-
     fn lost_units(&self) -> u64 {
         self.tally.lost_units() + self.core_only - self.core_only_edge + self.evicted
     }
@@ -1037,10 +991,7 @@ thread_local! {
 }
 
 fn find_sync(data: &[u8], pattern: &[u8; 4]) -> Option<usize> {
-    if data.len() < 4 {
-        return None;
-    }
-    let found = (0..=data.len() - 4).find(|&i| data[i..i + 4] == *pattern);
+    let found = data.windows(4).position(|w| w == pattern);
     #[cfg(test)]
     SCANNED.with(|c| c.set(c.get() + found.map_or(data.len(), |i| i + 1)));
     found
@@ -1223,7 +1174,7 @@ fn scan_for_next_core(
 // `fsize` (14 bits, header bits 46-59) is length-minus-one on the wire; returns `fsize + 1`,
 // the core length in bytes. `0` if `data` is short — every caller rejects that via the MIN
 // floor.
-fn dts_core_frame_size(data: &[u8]) -> usize {
+pub(super) fn dts_core_frame_size(data: &[u8]) -> usize {
     if data.len() < CORE_HEADER_MIN_BYTES {
         return 0;
     }
@@ -1236,7 +1187,7 @@ fn dts_core_frame_size(data: &[u8]) -> usize {
 
 // Samples per DTS core frame: `(NBLKS + 1) * 32`. NBLKS (7 bits, ETSI TS 102 114) = byte4 bit0
 // + byte5 bits7-2, after FTYPE/SHORT/CPF.
-fn dts_core_samples(data: &[u8]) -> u32 {
+pub(super) fn dts_core_samples(data: &[u8]) -> u32 {
     if data.len() < CORE_HEADER_MIN_BYTES {
         return 512; // typical; only reached on a truncated header
     }
@@ -1277,7 +1228,7 @@ const DTS_LFE_FLAG_INVALID: u32 = 3;
 
 // Sample rate (Hz) per core SFREQ code (ETSI TS 102 114 Table 6-4); `0` marks a reserved code
 // (fails validation). Reserved: {0, 4, 5, 9, 10}.
-const DTS_CORE_SR_VALID: [u32; 16] = [
+pub(super) const DTS_CORE_SR_VALID: [u32; 16] = [
     0, 8_000, 16_000, 32_000, 0, 0, 11_025, 22_050, 44_100, 0, 0, 12_000, 24_000, 48_000, 96_000,
     192_000,
 ];
