@@ -89,7 +89,7 @@ same() { # NAME WHICH
 }
 
 # Each program with their library, the same program with ours in its place, and the program built
-# with our header and library.
+# with our header and library where we have them.
 compare() { # NAME SOURCE LIBRARY ARGUMENTS...  (OUT stands for the file to write)
     local name=$1 source=$2 library=$3 which
     shift 3
@@ -106,7 +106,7 @@ compare() { # NAME SOURCE LIBRARY ARGUMENTS...  (OUT stands for the file to writ
             "${@/#OUT/$work/$name.$which.data}"
     done
     same "$name" swapped
-    if [ "$source" = "$library" ]; then
+    if [ -d "$here/../$library" ]; then
         cc -I"$here/../$library/include" "${flags[@]}" -o "$work/$source.ours" \
             -L"$work/lib" -l"$library" || {
             fail "$source.c does not build with our library"
