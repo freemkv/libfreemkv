@@ -1,5 +1,5 @@
-//! A whole rip of a synthetic title, image to MKV, no drive: read, CSS, demux, parse, queue,
-//! mux and write. `bluray` is clear BD-TS with H.264 and two AC-3 tracks, `aacs` the same
+//! A whole rip of a synthetic title, image to MKV or M2TS, no drive: read, CSS, demux, parse,
+//! queue, mux and write. `bluray` is clear BD-TS with H.264 and two AC-3 tracks, `aacs` the same
 //! encrypted; `dvd` is a CSS program stream with MPEG-2 and one AC-3 track, its key cracked as
 //! on a disc, and `mpg` the same read as a loose file.
 //!
@@ -41,7 +41,13 @@ fn main() {
     }
     .expect("bench dir");
     let image = dir.path().join("bench.iso");
-    let mkv = format!("mkv://{}", dir.path().join("bench.mkv").display());
+    let to = |ext| {
+        format!(
+            "{ext}://{}",
+            dir.path().join(format!("bench.{ext}")).display()
+        )
+    };
+    let (mkv, m2ts) = (to("mkv"), to("m2ts"));
     type Build = fn(&Path, u64) -> DiscTitle;
     for (name, build) in [
         ("bluray", bluray as Build),
@@ -49,9 +55,12 @@ fn main() {
         ("dvd", dvd),
         ("mpg", dvd),
     ] {
-        let cases = [("mkv", mkv.as_str()), ("null", "null://")]
-            .map(|(to, dest)| (format!("{name} to {to}"), dest));
-        let cases: Vec<_> = cases.iter().filter(|c| common::wanted(&c.0)).collect();
+        let mut cases = vec![("mkv", mkv.as_str()), ("null", "null://")];
+        if matches!(name, "bluray" | "aacs") {
+            cases.push(("m2ts", &m2ts));
+        }
+        let cases = (cases.into_iter()).map(|(to, dest)| (format!("{name} to {to}"), dest));
+        let cases: Vec<_> = cases.filter(|c| common::wanted(&c.0)).collect();
         if cases.is_empty() {
             continue;
         }
@@ -67,7 +76,7 @@ fn main() {
                 ScannedTitle::new(title.clone(), title.content_format),
             ),
         };
-        for (name, dest) in cases {
+        for (name, dest) in &cases {
             for _ in 0..common::repeat() {
                 rip(name, source(), &title, keys.as_ref(), dest);
             }
