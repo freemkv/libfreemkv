@@ -1,4 +1,5 @@
 use super::*;
+use crate::css;
 use crate::test_util::parts::extent;
 
 // HD DVD: a buffer of `n` packs, an NV_PCK (CPI naming Title Key 2) every 4th from pack
@@ -285,7 +286,7 @@ fn css_region_change_recracks_the_title_key() {
     // descramble-and-rekey lives in `css::descramble_region` (the recovery
     // seam calls it); the region change must re-crack region B's key.
     let mut ended = key_a;
-    css::descramble_region(&mut buf, &mut ended).expect("descramble");
+    ::css::descramble_region(&mut buf, &mut ended);
 
     assert_eq!(
         &buf[0x80..2048],
@@ -412,7 +413,7 @@ fn css_descrambles_with_title_key() {
     let (mut sector, plaintext) = make_css_sector(&title_key, &seed, 0xA5);
     // CSS descramble lives in `css::descramble_region` (the recovery seam
     // calls it); `decrypt_sectors` only flags CSS sectors for recovery.
-    css::descramble_region(&mut sector, &mut title_key).expect("descramble");
+    ::css::descramble_region(&mut sector, &mut title_key);
     assert_eq!(
         &sector[0x80..2048],
         &plaintext[0x80..2048],
@@ -437,7 +438,7 @@ fn css_processes_every_sector_in_buffer() {
     let mut buf = s0;
     buf.extend_from_slice(&s1);
     let mut title_key = title_key;
-    css::descramble_region(&mut buf, &mut title_key).expect("descramble");
+    ::css::descramble_region(&mut buf, &mut title_key);
     assert_eq!(
         &buf[0x80..2048],
         &p0[0x80..2048],
@@ -505,7 +506,7 @@ fn css_rekeys_when_title_key_region_changes() {
 
     // Cache primed to key_a only — exactly what the one-shot scan crack yields.
     let mut title_key = key_a;
-    css::descramble_region(&mut buf, &mut title_key).expect("descramble");
+    ::css::descramble_region(&mut buf, &mut title_key);
 
     assert_eq!(
         &buf[0x80..2048],

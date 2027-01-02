@@ -442,18 +442,6 @@ pub fn descramble_sector(state: &CssState, sector: &mut [u8]) {
     ::css::descramble_sector(&state.title_key, sector);
 }
 
-/// Descramble a whole CSS buffer in place, re-cracking the title key on a VOB region boundary.
-/// `title_key` is a CACHE of the last crack: validated against the clear-header crib on every
-/// scrambled sector and re-cracked on a miss. A crib-less sector rides the cached key.
-///
-/// # Errors
-///
-/// Never returns `Err` and always returns `Ok(0)`: CSS drops no sectors.
-pub fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) -> crate::error::Result<usize> {
-    ::css::descramble_region(buf, title_key);
-    Ok(0)
-}
-
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;

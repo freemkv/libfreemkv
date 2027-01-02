@@ -276,7 +276,10 @@ impl Descrambler {
             }
         }
         Ok(match self.key.as_mut() {
-            Some(key) => crate::css::descramble_region(sector, key).is_ok(),
+            Some(key) => {
+                ::css::descramble_region(sector, key);
+                true
+            }
             None => false,
         })
     }

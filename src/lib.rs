@@ -179,9 +179,9 @@ pub use identity::DriveId;
 
 // ─── Unlock seam: drive/disc unlocking (firmware, AACS cert, CSS bus-auth) lives entirely in `freemkv-unlock`; consumed via `unlock_bridge`, exposes nothing. ───
 
-// ─── Decryption (AACS/CSS): AACS keys come only from `keys::KeyRing` (KU §2.2); `decrypt_sectors()` is for raw sector buffers (ISO patching). ───
+// ─── Decryption (AACS/CSS): AACS keys come only from `keys::KeyRing` (KU §2.2). ───
 #[cfg(feature = "rip")]
-pub use decrypt::{decrypt_sectors, decrypt_threads, set_decrypt_threads};
+pub use decrypt::{decrypt_threads, set_decrypt_threads};
 
 // ─── Disc structure ─────────────────────────────────────────────────────────
 // `Disc::scan()` fully populates `Disc`; `Disc::identify()` is a UDF-only fast path
