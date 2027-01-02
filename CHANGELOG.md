@@ -934,6 +934,8 @@
 - Writing `.mpg`: LPCM of 20 or 24 bits that begins with silence keeps its depth when it is read back. Sound and subtitles left out for a damaged time are counted as lost.
 - **H.264 and HEVC titles that use several parameter sets of a kind keep all of them at every keyframe**, not only the last. After a clip change, seeking or a player that goes back to the first set no longer gives broken pictures.
 - H.264 and HEVC: a picture overwritten by damage is counted as lost, where it was missing without a word. HEVC pictures that no player shows, behind the end of a sequence, are left out.
+- M2TS: MPEG-2 and VC-1 video of a Matroska file that keeps the sequence header apart has it in front of the first picture. Without it a player could not decode the video.
+- M2TS: a made-up file of tiny keyframes with huge parameter sets no longer grows many times over when it is written.
 
 ### Changed
 

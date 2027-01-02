@@ -181,7 +181,7 @@ impl HevcParser {
             sps_warned: AtomicBool::new(false),
             sequence_ended: false,
             pictures: PictureOut::new(true).carrying_sets(is_param_set),
-            reassert: ReassertCredit::new(),
+            reassert: ReassertCredit::default(),
             sei_mastering: None,
             sei_content_light: None,
         }

@@ -85,7 +85,7 @@ impl H264Parser {
             order_sps: None,
             unpaired_field: None,
             last_keyframe: false,
-            reassert: ReassertCredit::new(),
+            reassert: ReassertCredit::default(),
         }
     }
 

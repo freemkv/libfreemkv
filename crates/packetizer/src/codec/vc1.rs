@@ -160,7 +160,7 @@ impl Vc1Parser {
             entry: ParamSet::default(),
             pictures: PictureOut::new(true),
             held_headers: None,
-            reassert: ReassertCredit::new(),
+            reassert: ReassertCredit::default(),
             anchor_since_entry: false,
             oversized_warned: false,
         }

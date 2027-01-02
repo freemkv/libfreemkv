@@ -104,19 +104,22 @@ const MAX_REASSERT_CREDIT: usize = 64 * 1024;
 
 /// Bytes of parameter sets that may still be repeated at keyframes: refilled by the stream's own
 /// bytes, so crafted tiny keyframes cannot multiply it. Real pictures never use it up.
-pub(crate) struct ReassertCredit {
+pub struct ReassertCredit {
     left: usize,
     warned: bool,
 }
 
-impl ReassertCredit {
-    pub fn new() -> Self {
+impl Default for ReassertCredit {
+    fn default() -> Self {
         Self {
             left: MAX_REASSERT_CREDIT,
             warned: false,
         }
     }
+}
 
+impl ReassertCredit {
+    /// Count `bytes` of the stream's own.
     pub fn refill(&mut self, bytes: usize) {
         self.left = self.left.saturating_add(bytes).min(MAX_REASSERT_CREDIT);
     }
@@ -135,8 +138,8 @@ impl ReassertCredit {
         }
     }
 
-    // Whether the credit covers `bytes` more, which are then taken from it.
-    fn take(&mut self, bytes: usize) -> bool {
+    /// Whether the credit covers `bytes` more, which are then taken from it.
+    pub fn take(&mut self, bytes: usize) -> bool {
         let Some(left) = self.left.checked_sub(bytes) else {
             if !std::mem::replace(&mut self.warned, true) {
                 tracing::warn!(target: "packetizer", bytes, "keyframes smaller than their parameter sets: the sets are not repeated at each one");
