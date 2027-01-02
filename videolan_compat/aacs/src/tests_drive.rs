@@ -92,8 +92,9 @@ fn blu_ray(certs: &[HostCert]) -> Test {
 
 // The disc asks a drive to encrypt the bus.
 fn ask_for_bus_encryption(test: &Test) {
-    let mut cert = vec![0u8; 26 + 62 + 40];
+    let mut cert = vec![0u8; 26 + 62];
     (cert[1], cert[25]) = (0x80, 62);
+    sign_content_cert(&mut cert);
     test.put("disc/AACS/Content000.cer", &cert);
 }
 
@@ -192,7 +193,7 @@ fn the_certificate_with_the_best_chance_goes_first() {
     let drive = self::drive(true);
     let test = blu_ray(&certs);
     let mut block = mkb(68, &PROCESSING, &MEDIA);
-    block.extend(revocation_record(0x21, &[(0, HOSTS[1])]));
+    revoke(&mut block, 0x21, &[(0, HOSTS[1])]);
     test.put("disc/AACS/MKB_RO.inf", &block);
     test.opened();
     assert_eq!(lock(&drive).certs_sent, [certs[0].certificate.clone()]);
@@ -264,6 +265,27 @@ fn a_drive_that_does_not_say_whether_it_encrypts_the_bus_is_logged_in_to() {
         assert_eq!(unsafe { aacs_decrypt_unit(aacs.0, wire.as_mut_ptr()) }, 1);
         assert!(wire == plain, "{capable}");
     }
+}
+
+// The key is that of the disc in this drive, so one from an earlier login still fits.
+#[test]
+fn the_key_of_the_bus_is_kept_for_when_a_login_fails() {
+    let drive = drive(true);
+    let test = blu_ray(&[host_cert(HOSTS[0], true)]);
+    ask_for_bus_encryption(&test);
+    test.opened();
+    lock(&drive).revoke_cert_sends = 9;
+    let aacs = test.opened();
+    let (mut wire, plain) = unit(&UNITS[0], 1);
+    content::encrypt_bus(&mut wire, &BUS_KEY);
+    unsafe { aacs_select_title(aacs.0, 1) };
+    assert_eq!(unsafe { aacs_decrypt_unit(aacs.0, wire.as_mut_ptr()) }, 1);
+    assert!(wire == plain);
+
+    // Another drive has another key.
+    let other = self::drive(true);
+    lock(&other).revoke_cert_sends = 9;
+    assert_eq!(test.open().1, disc::CERT_REVOKED);
 }
 
 // Without its key no unit can be read right, so the disc does not open.

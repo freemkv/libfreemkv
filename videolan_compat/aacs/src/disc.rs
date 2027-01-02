@@ -4,14 +4,14 @@ use aacs::cci;
 use aacs::derive::{self, derive_media_key_from_dk, derive_media_key_from_pk};
 use aacs::inf::{self, ContentCert, UnitKeyFile};
 use aacs::keydb::{DiscKeys, KeyDb};
-use aacs::login::{DiscKind, Unlocked};
+use aacs::login::{DiscKind, Unlocked, bus_encryption_capable};
 use aacs::mkb::{self, AacsVersion, Revoked};
 use std::ffi::{CString, c_int, c_void};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{MAIN_SEPARATOR_STR, PathBuf};
 use udf::{FileSectorSource, UdfFs};
 
-use crate::drive::{Certs, Drive};
+use crate::drive::{Certs, Drive, disc_authority};
 use crate::file::{FileOpen2, Handle};
 use crate::{log, store};
 
@@ -138,6 +138,8 @@ pub struct Disc {
     pub caching: bool,
     /// The SHA-1 of the key file.
     pub id: Option<[u8; 20]>,
+    version: Option<AacsVersion>,
+    /// The content certificate, if the authority signed it.
     pub cert: Option<ContentCert>,
     pub units: Option<UnitKeyFile>,
     hd_dvd: bool,
@@ -153,9 +155,8 @@ pub struct Disc {
     pub serial: Option<[u8; 16]>,
     // What the login to the drive gave. It is tried once: too many can hang a drive.
     login: Option<Result<Unlocked, c_int>>,
-    // Whether the drive can encrypt the bus, `None` when it does not say; outside, `None` until it
-    // was asked.
-    bus_capable: Option<Option<bool>>,
+    // The certificate of the drive, if it gives it out without a login. `None` until it was asked.
+    drive_cert: Option<Result<Option<[u8; 92]>, c_int>>,
     pub binding_id: [u8; 16],
     pub nonce: [u8; 16],
 }
@@ -180,8 +181,11 @@ impl Disc {
             };
         }
         let cert = ["AACS/Content000.cer", "AACS/Content001.cer"];
-        if let Some(cert) = cert.iter().find_map(|name| self.files.read(name)) {
-            self.cert = inf::parse_content_cert(&cert);
+        if let Some(file) = cert.iter().find_map(|name| self.files.read(name)) {
+            let cert = inf::parse_content_cert(&file);
+            // The files have the form that it says, signed or not.
+            self.version = cert.as_ref().map(|cert| cert.version);
+            self.cert = cert.filter(|_| disc_authority().signed_content_cert(&file));
         }
         let version = self.version();
         // A key of zeros lay in a sector that an image lost: the copy may have it.
@@ -201,9 +205,7 @@ impl Disc {
     }
 
     fn version(&self) -> AacsVersion {
-        self.cert
-            .as_ref()
-            .map_or(AacsVersion::V10, |cert| cert.version)
+        self.version.unwrap_or(AacsVersion::V10)
     }
 
     fn unit_keys(&mut self, sealed: &[[u8; 16]]) -> Result<Vec<Option<[u8; 16]>>, c_int> {
@@ -377,6 +379,10 @@ impl Disc {
             return login.clone();
         }
         let (mut drive, mkb) = self.drive()?;
+        if self.asks_for_bus_encryption() {
+            // Now, as macOS would have to unmount the disc for it once more.
+            self.drive_cert.get_or_insert(Ok(drive.certificate()));
+        }
         let login = drive.log_in(self.certs(&mkb)?);
         self.login.insert(login).clone()
     }
@@ -401,26 +407,45 @@ impl Disc {
         Ok(Certs { all, mkb })
     }
 
-    /// Whether the drive can encrypt what it sends. `None`: it does not say.
-    pub fn bus_capable(&mut self) -> Option<bool> {
-        if self.bus_capable.is_none() {
-            let drive = Drive::of(self.path.as_deref(), self.kind());
-            self.bus_capable = Some(drive.map_or(Some(false), |mut drive| drive.encrypts_bus()));
-        }
-        self.bus_capable.flatten()
+    fn drive_cert(&mut self) -> Result<Option<[u8; 92]>, c_int> {
+        let (path, kind) = (self.path.as_deref(), self.kind());
+        let ask = || Drive::of(path, kind).map(|mut drive| drive.certificate());
+        *self.drive_cert.get_or_insert_with(ask)
     }
 
-    // The key to undo what the drive puts on a disc that asks for it.
+    /// Whether the drive can encrypt what it sends. `None`: it does not say.
+    pub fn bus_capable(&mut self) -> Option<bool> {
+        match self.drive_cert() {
+            Ok(cert) => cert.as_ref().map(bus_encryption_capable),
+            Err(_) => Some(false),
+        }
+    }
+
+    /// Whether the disc wants the drive to encrypt what it sends of it.
+    pub fn asks_for_bus_encryption(&self) -> bool {
+        self.cert.as_ref().is_some_and(|cert| cert.bus_encryption)
+    }
+
+    // The key to undo that.
     fn bus_key(&mut self) -> Result<Option<[u8; 16]>, c_int> {
-        let asks = self.cert.as_ref().is_some_and(|cert| cert.bus_encryption);
-        if !asks {
+        if !self.asks_for_bus_encryption() || self.bus_capable() == Some(false) {
             return Ok(None);
         }
-        match self.bus_capable() {
-            Some(false) => Ok(None),
-            Some(true) => self.log_in()?.bus_key.map(Some).ok_or(MMC_FAILURE),
+        let Some(cert) = self.drive_cert()? else {
             // A login finds out.
-            None => Ok(self.log_in().ok().and_then(|login| login.bus_key)),
+            return Ok(self.log_in().ok().and_then(|login| login.bus_key));
+        };
+        // The key is that of this disc in this drive.
+        let kind = format!("rdk/{}", store::hex(&inf::disc_hash(&cert)));
+        match self
+            .log_in()
+            .and_then(|login| login.bus_key.ok_or(MMC_FAILURE))
+        {
+            Ok(key) => {
+                self.cache(&kind, &key);
+                Ok(Some(key))
+            }
+            Err(e) => self.cached(&kind).map(Some).ok_or(e),
         }
     }
 
@@ -467,8 +492,10 @@ fn keep_lists(mkb: &[u8]) {
     for (name, who) in LISTS {
         let newer = || store::cached_list(name).is_none_or(|(kept, _)| kept < version);
         let filled = mkb::revoked_ids(mkb, who).is_some_and(|ids| !ids.is_empty());
+        let signed = || disc_authority().signed_list(mkb, who);
         if filled
             && newer()
+            && signed()
             && let Some(list) = mkb::revocation_excerpt(mkb, who)
         {
             store::cache_list(name, version, &list);
@@ -480,5 +507,7 @@ fn keep_lists(mkb: &[u8]) {
 pub fn kept_list(who: Revoked) -> Option<(u32, Vec<mkb::RevokedIds>)> {
     let (name, _) = LISTS.into_iter().find(|list| list.1 == who)?;
     let (version, list) = store::cached_list(name)?;
+    let signed = disc_authority().signed_list(&list, who);
+    let list = signed.then_some(list)?;
     Some((version, mkb::revoked_ids(&list, who)?))
 }

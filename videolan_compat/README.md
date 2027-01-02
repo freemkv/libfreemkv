@@ -138,8 +138,8 @@ Partition, as on a Blu-ray. Our own test code writes the second one.
 
 ### aacs
 
-libaacs accepts only certificates with a valid signature, which a disc made for a test has not. What
-comes from one is covered by our own tests only.
+Both libraries accept only content certificates with a valid signature, which a disc made for a test has
+not. What comes from one is covered by our own tests only.
 
 | Function | | Compared | |
 |---|---|---|---|

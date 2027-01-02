@@ -213,7 +213,7 @@ pub(crate) fn find_record_slice(mkb: &[u8], rec_type_wanted: u8) -> Option<&[u8]
 }
 
 // As `find_record_slice`, with the header.
-fn find_record(mkb: &[u8], rec_type_wanted: u8) -> Option<&[u8]> {
+pub(crate) fn find_record(mkb: &[u8], rec_type_wanted: u8) -> Option<&[u8]> {
     let mut records = mkb_records(mkb);
     let (at, _, len) = records.find(|&(_, rt, len)| rt == rec_type_wanted && len > 4)?;
     Some(&mkb[at..at + len])
@@ -221,7 +221,7 @@ fn find_record(mkb: &[u8], rec_type_wanted: u8) -> Option<&[u8]> {
 
 // The entries of a revocation list, one signature block after the other. `[C]` §3.2.5.1.2: a
 // total count, then blocks of a count, that many 8-byte entries (range, first id) and a
-// 40-byte signature, which is not checked. Ends at a block whose entries are cut.
+// 40-byte signature, for `crate::signature` to check. Ends at a block whose entries are cut.
 fn revocation_entries(list: &[u8]) -> impl Iterator<Item = RevokedIds> {
     const SIGNATURE: usize = 40;
     let mut blocks = list.get(4..).unwrap_or_default();
@@ -277,7 +277,7 @@ pub enum Revoked {
 }
 
 impl Revoked {
-    fn record(self) -> u8 {
+    pub(crate) fn record(self) -> u8 {
         match self {
             Revoked::Hosts => REC_HOST_REVOCATION_LIST,
             Revoked::Drives => REC_DRIVE_REVOCATION_LIST,

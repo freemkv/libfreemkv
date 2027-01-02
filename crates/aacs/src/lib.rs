@@ -14,6 +14,7 @@ pub mod mkb;
 pub mod segment;
 #[doc(hidden)]
 pub mod segment_key;
+pub mod signature;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod types;

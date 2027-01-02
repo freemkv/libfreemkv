@@ -71,12 +71,10 @@ newest revocation lists.
 - At most three host certificates are sent to a drive for one disc, as more can hang it: those first that
   know the encryption of the bus, and one that the disc names as revoked only when there is no other. A
   login that failed is not tried again until the disc is opened anew. libaacs sends all of them each time.
-- The key that undoes the encryption of the bus is not kept for the next time. libaacs falls back to a
-  kept one when the login fails.
 - No key is built in.
 - An image of a disc opens by its path. libaacs takes only a folder or what the program opens.
-- The signatures of content certificates and of revocation lists are not checked. Those of host and drive
-  certificates are.
+- A revocation list counts only when all of its signatures are right. libaacs reads the first block of a
+  list, and the signature of that one.
 - A disc opens without a key only when its usage files say that it is not encrypted. libaacs also
   opens it when they cannot be read, and then fails to decrypt.
 - `aacs_get_basic_cci` returns the flags of the title's own CPS unit, from `CPSUnit00001.cci` for the

@@ -502,7 +502,7 @@ fn ecdsa_sign(priv_key: &[u8; 20], data: &[u8]) -> ([u8; 20], [u8; 20]) {
 }
 
 /// ECDSA verify: verify signature (r, s) against SHA-1(data) using public key.
-fn ecdsa_verify(
+pub(crate) fn ecdsa_verify(
     pub_x: &[u8; 20],
     pub_y: &[u8; 20],
     sig_r: &[u8; 20],
@@ -607,7 +607,13 @@ fn ecdsa_sign_p256(priv_key: &[u8; 32], data: &[u8]) -> ([u8; 32], [u8; 32]) {
 }
 
 /// ECDSA verify with P-256/SHA-256.
-fn ecdsa_verify_p256(pub_x: &[u8], pub_y: &[u8], sig_r: &[u8], sig_s: &[u8], data: &[u8]) -> bool {
+pub(crate) fn ecdsa_verify_p256(
+    pub_x: &[u8],
+    pub_y: &[u8],
+    sig_r: &[u8],
+    sig_s: &[u8],
+    data: &[u8],
+) -> bool {
     use sha2::{Digest as Sha2Digest, Sha256};
 
     let p = BigUint::from_bytes_be(&P256_P);
@@ -1450,12 +1456,17 @@ pub fn read_data_keys(
     Ok((read_data_key, write_data_key))
 }
 
-/// Whether the drive can encrypt what it sends, as its certificate says. It needs no login, and the
-/// certificate is not checked: a login does that. `None`: the drive does not give it out.
-pub fn bus_encryption_capable(scsi: &mut dyn ScsiTransport) -> Option<bool> {
-    // REPORT KEY format 38h: four bytes, then the certificate with the bit in its byte 1.
+/// The certificate of the drive. It needs no login, and is not checked: a login does that. `None`:
+/// the drive does not give it out.
+pub fn drive_certificate(scsi: &mut dyn ScsiTransport) -> Option<[u8; 92]> {
+    // REPORT KEY format 38h: four bytes, then the certificate.
     let answer = scsi_read(scsi, &cdb_report_key(0, 0x38, 96), 96).ok()?;
-    Some(answer[5] & 0x01 != 0)
+    answer.get(4..)?.first_chunk().copied()
+}
+
+/// Whether a drive can encrypt what it sends, as its [certificate](drive_certificate) says.
+pub fn bus_encryption_capable(drive_certificate: &[u8; 92]) -> bool {
+    drive_certificate[1] & 0x01 != 0
 }
 
 // ── Cert-handshake orchestration ────────────────────────────────────────────

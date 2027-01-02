@@ -507,7 +507,7 @@ pub unsafe extern "C" fn aacs_get_device_nonce(aacs: *mut Aacs) -> *const u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aacs_get_bus_encryption(aacs: *mut Aacs) -> u32 {
     let get = |disc: &mut Disc| {
-        let asks = disc.cert.as_ref().is_some_and(|cert| cert.bus_encryption);
+        let asks = disc.asks_for_bus_encryption();
         let enabled = if asks { BUS_ENCRYPTION_ENABLED } else { 0 };
         let capable = match disc.bus_capable() {
             Some(true) => BUS_ENCRYPTION_CAPABLE,

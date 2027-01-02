@@ -4,6 +4,7 @@ use super::*;
 use crate::file::FileH;
 use aacs::derive::derive_vuk;
 use aacs::hddvd::{FILE_DATA, encrypt_file, encrypt_pack};
+use aacs::login::test_util::{sign_content_cert, signature};
 use aacs::mkb::AacsVersion;
 use aacs::test_util::{
     audio_pack, container, cpi, cps_unit_usage, hl_pack, mkb, mkb_record, nav_pack, sealed_key,
@@ -499,12 +500,13 @@ fn the_copy_control_flags_are_those_of_the_title_s_own_unit() {
 #[test]
 fn the_facts_of_the_content_certificate() {
     let test = Test::blu_ray();
-    let mut cert = vec![0u8; 26 + 62 + 40];
+    let mut cert = vec![0u8; 26 + 62];
     cert[1] = 0x80;
     cert[14..20].copy_from_slice(b"CERTID");
     cert[25] = 62;
     cert[67] = 1;
     cert[46..66].fill(0x99);
+    sign_content_cert(&mut cert);
     test.put("disc/AACS/Content001.cer", &cert);
     let (aacs, _) = test.open();
     unsafe {
@@ -519,10 +521,11 @@ fn the_facts_of_the_content_certificate() {
         assert!(aacs2_get_bdj_root_cert_hash(aacs.0).is_null());
         assert_eq!(aacs_get_bus_encryption(aacs.0), 1);
     }
-    let mut cert = vec![0u8; 26 + 102 + 64];
+    let mut cert = vec![0u8; 26 + 102];
     (cert[0], cert[25]) = (0x10, 102);
     cert[14..20].copy_from_slice(b"CERT_2");
     cert[60..92].fill(0x77);
+    sign_content_cert(&mut cert);
     test.put("disc/AACS/Content000.cer", &cert);
     let (aacs, _) = test.open();
     unsafe {
@@ -535,6 +538,14 @@ fn the_facts_of_the_content_certificate() {
             bytes(aacs2_get_bdj_root_cert_hash(aacs.0), 32),
             Some(&[0x77; 32][..])
         );
+    }
+    // Changed since the authority signed it: it says nothing any more.
+    cert[14] ^= 1;
+    test.put("disc/AACS/Content000.cer", &cert);
+    let (aacs, _) = test.open();
+    unsafe {
+        assert!(aacs_get_content_cert_id(aacs.0).is_null());
+        assert!(aacs2_get_bdj_root_cert_hash(aacs.0).is_null());
     }
 }
 
@@ -810,15 +821,19 @@ fn keys_that_were_worked_out_are_kept_and_used() {
     assert!(plays(&test.opened(), &UNITS[0], 1));
 }
 
-fn revocation_record(kind: u8, entries: &[(u16, [u8; 6])]) -> Vec<u8> {
+// Puts a revocation list of the kind `kind` behind the records of `mkb`.
+fn revoke(mkb: &mut Vec<u8>, kind: u8, entries: &[(u16, [u8; 6])]) {
     let count = (entries.len() as u32).to_be_bytes();
     let mut body = [count, count].concat();
     for (range, id) in entries {
         body.extend(range.to_be_bytes());
         body.extend(id);
     }
-    body.extend([0xFF; 40]);
-    mkb_record(kind, &body)
+    // The signature is on the length of the record too.
+    let head = mkb_record(kind, &vec![0; body.len() + 40])[..4].to_vec();
+    // The version record is the first, with 12 bytes.
+    let signed = [&mkb[..12], &head, &body].concat();
+    mkb.extend([&head[..], &body, &signature(&signed)].concat());
 }
 
 #[test]
@@ -844,9 +859,9 @@ fn the_newest_revocation_lists_are_kept() {
     let (old, new) = ([(0, [1; 6])], [(0, [1; 6]), (3, [2; 6])]);
     for (version, entries, kept) in [(10, &old[..], 10), (12, &new[..], 12), (11, &old[..], 12)] {
         let mut block = mkb(version, &PROCESSING, &MEDIA);
-        block.extend(revocation_record(0x21, entries));
+        revoke(&mut block, 0x21, entries);
         let drives = if version == 12 { &old[..] } else { &[] };
-        block.extend(revocation_record(0x20, drives));
+        revoke(&mut block, 0x20, drives);
         test.put("disc/AACS/MKB_RO.inf", &block);
         test.open();
         let want = if kept == 12 { &new[..] } else { &old[..] };

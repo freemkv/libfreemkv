@@ -4,7 +4,9 @@
 pub use super::test_drive::DriveEmu;
 use super::{BigUint, to_bytes_be_padded};
 use super::{EC_A, EC_GX, EC_GY, EC_P, EcPoint, ec_mul, ecdsa_sign, generate_host_key_pair};
+use super::{P256_A, P256_GX, P256_GY, P256_P, ecdsa_sign_p256};
 use crate::login::Login;
+use crate::signature::Authority;
 use crate::types::HostCert;
 
 /// The made-up authority's private key, below the curve order.
@@ -43,11 +45,51 @@ pub fn host_cert(host_id: [u8; 6], bec: bool) -> HostCert {
     }
 }
 
+// Its key for the content certificates of AACS 2, below the order of P-256.
+const CONTENT_2_KEY: [u8; 32] = *b"freemkv-test-content-key-aacs-2!";
+
+/// The made-up authority, for the signatures on a disc.
+pub fn authority() -> Authority {
+    let point = ec_mul(
+        &BigUint::from_bytes_be(&CONTENT_2_KEY),
+        &EcPoint::from_bytes(&P256_GX, &P256_GY),
+        &BigUint::from_bytes_be(&P256_A),
+        &BigUint::from_bytes_be(&P256_P),
+    );
+    let (mut x, mut y) = ([0u8; 32], [0u8; 32]);
+    x.copy_from_slice(&to_bytes_be_padded(&point.x, 32));
+    y.copy_from_slice(&to_bytes_be_padded(&point.y, 32));
+    Authority {
+        lists: la_anchor(),
+        content: la_anchor(),
+        content_2: (x, y),
+    }
+}
+
+/// The made-up authority's signature of AACS 1 on `data`.
+pub fn signature(data: &[u8]) -> [u8; 40] {
+    let (r, s) = ecdsa_sign(&LA_KEY, data);
+    let mut signature = [0; 40];
+    signature[..20].copy_from_slice(&r);
+    signature[20..].copy_from_slice(&s);
+    signature
+}
+
+/// Puts the made-up authority's signature behind a content certificate that has none yet.
+pub fn sign_content_cert(certificate: &mut Vec<u8>) {
+    if certificate[0] == 0x10 {
+        let (r, s) = ecdsa_sign_p256(&CONTENT_2_KEY, certificate);
+        certificate.extend([r, s].concat());
+    } else {
+        let signature = signature(certificate);
+        certificate.extend(signature);
+    }
+}
+
 /// Sign `certificate` (at least 92 bytes) as the made-up authority, over its first 52 bytes.
 pub fn sign(certificate: &mut [u8]) {
-    let (r, s) = ecdsa_sign(&LA_KEY, &certificate[..52]);
-    certificate[52..72].copy_from_slice(&r);
-    certificate[72..92].copy_from_slice(&s);
+    let signature = signature(&certificate[..52]);
+    certificate[52..92].copy_from_slice(&signature);
 }
 
 /// A login that trusts the made-up authority alone.

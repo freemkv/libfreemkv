@@ -62,11 +62,12 @@ fn log_in(
 The login is for a Blu-ray or UHD. For an HD DVD write `Login::new().disc(DiscKind::HdDvd)`: a drive
 can refuse what is asked for the wrong kind of disc.
 
-`login::bus_encryption_capable` tells without a login whether the drive can encrypt what it sends.
+`login::drive_certificate` needs no login, and `login::bus_encryption_capable` tells from it whether
+the drive can encrypt what it sends.
 
-The constants in `login` are no secrets. They are the published parameters of the two elliptic
-curves, and the public keys with which the AACS authority's signatures are checked. No host
-certificate and no private key is among them.
+The constants in `login` and `signature` are no secrets. They are the published parameters of the
+two elliptic curves, and the public keys with which the AACS authority's signatures are checked. No
+host certificate and no private key is among them.
 
 | Module | What is in it |
 |---|---|
@@ -75,6 +76,7 @@ certificate and no private key is among them.
 | `inf` | The key file (`Unit_Key_RO.inf`, HD DVD `VTKF`) and the content certificate |
 | `cci` | The copy control flags of a Blu-ray (`CPSUnitNNNNN.cci`) |
 | `mkb` | The Media Key Block: records, type, version, revoked hosts and drives |
+| `signature` | Whether the AACS authority signed a content certificate or a revocation list |
 | `derive` | From a device, processing, media or volume key down to the unit keys |
 | `variant` | The Media Key of an AACS 2.1 disc |
 | `content` | Blu-ray and UHD: units of 6144 bytes, and the bus encryption of a UHD drive |

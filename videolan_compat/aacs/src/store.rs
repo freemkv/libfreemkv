@@ -131,12 +131,16 @@ fn write(path: Option<PathBuf>, data: &[u8]) {
     }
 }
 
-fn key_file(kind: &str, disc: &[u8; 20]) -> Option<PathBuf> {
-    let disc: String = disc.iter().map(|b| format!("{b:02x}")).collect();
-    Dirs::get().cache_file(&format!("{kind}/{disc}"))
+/// The name of a number in the cache.
+pub fn hex(number: &[u8; 20]) -> String {
+    number.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The key `kind` ("mk", "vid" or "vuk") of `disc` from an earlier time.
+fn key_file(kind: &str, disc: &[u8; 20]) -> Option<PathBuf> {
+    Dirs::get().cache_file(&format!("{kind}/{}", hex(disc)))
+}
+
+/// The key `kind` ("mk", "vid", "vuk", or "rdk" and a drive) of `disc` from an earlier time.
 pub fn cached_key(kind: &str, disc: &[u8; 20]) -> Option<[u8; 16]> {
     let data = read(key_file(kind, disc), 64)?;
     let digits = std::str::from_utf8(data.get(..32)?).ok()?;

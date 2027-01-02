@@ -907,45 +907,44 @@ fn ec_mul_two_g_equals_g_plus_g() {
     assert_eq!((mul2.x, mul2.y), (add.x, add.y));
 }
 
-// On-curve guard for the LA anchors: both must satisfy y² ≡ x³+ax+b (mod
+// On-curve guard for the LA anchors and the keys for content certificates: each must satisfy y² ≡ x³+ax+b (mod
 // p) and lie in the prime-order subgroup, or `point_on_curve(Q)` rejects
 // every cert they sign. Reverting to the OFF-CURVE value fails this.
 #[test]
 fn la_anchor_keys_are_on_curve() {
-    // AACS 1.0 LA key on the 160-bit curve.
-    {
+    let authority = crate::signature::Authority::new();
+    // AACS 1.0 keys on the 160-bit curve.
+    for (x, y) in [authority.lists, authority.content] {
         let p = BigUint::from_bytes_be(&EC_P);
         let a = BigUint::from_bytes_be(&EC_A);
         let b = BigUint::from_bytes_be(&EC_B);
         let n = BigUint::from_bytes_be(&EC_N);
-        let qx = BigUint::from_bytes_be(&AACS_LA_PUB_X);
-        let qy = BigUint::from_bytes_be(&AACS_LA_PUB_Y);
+        let (qx, qy) = (BigUint::from_bytes_be(&x), BigUint::from_bytes_be(&y));
         assert!(
             point_on_curve(&qx, &qy, &a, &b, &p),
-            "AACS 1.0 LA public key is not on the curve"
+            "an AACS 1.0 public key is not on the curve"
         );
-        let q = EcPoint::from_bytes(&AACS_LA_PUB_X, &AACS_LA_PUB_Y);
+        let q = EcPoint::from_bytes(&x, &y);
         assert!(
             ec_mul(&n, &q, &a, &p).infinity,
-            "AACS 1.0 LA public key is not in the prime-order subgroup (n·Q != O)"
+            "an AACS 1.0 public key is not in the prime-order subgroup (n·Q != O)"
         );
     }
-    // AACS 2.0 LA key on P-256.
-    {
+    // AACS 2.0 keys on P-256.
+    for (x, y) in [(AACS2_LA_PUB_X, AACS2_LA_PUB_Y), authority.content_2] {
         let p = BigUint::from_bytes_be(&P256_P);
         let a = BigUint::from_bytes_be(&P256_A);
         let b = BigUint::from_bytes_be(&P256_B);
         let n = BigUint::from_bytes_be(&P256_N);
-        let qx = BigUint::from_bytes_be(&AACS2_LA_PUB_X);
-        let qy = BigUint::from_bytes_be(&AACS2_LA_PUB_Y);
+        let (qx, qy) = (BigUint::from_bytes_be(&x), BigUint::from_bytes_be(&y));
         assert!(
             point_on_curve(&qx, &qy, &a, &b, &p),
-            "AACS 2.0 LA public key is not on the curve"
+            "an AACS 2.0 public key is not on the curve"
         );
-        let q = EcPoint::from_bytes(&AACS2_LA_PUB_X, &AACS2_LA_PUB_Y);
+        let q = EcPoint::from_bytes(&x, &y);
         assert!(
             ec_mul(&n, &q, &a, &p).infinity,
-            "AACS 2.0 LA public key is not in the prime-order subgroup (n·Q != O)"
+            "an AACS 2.0 public key is not in the prime-order subgroup (n·Q != O)"
         );
     }
 }

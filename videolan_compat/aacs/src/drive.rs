@@ -1,11 +1,11 @@
 //! What only a drive gives out, to a program that has logged in to it.
 
 use ::drive::scsi;
-use aacs::login::{
-    self, CertRouteFailure, DiscKind, HostCertSupply, Login, SupplyStopped, Unlocked,
-};
+use aacs::login::{self, CertRouteFailure, DiscKind, HostCertSupply, SupplyStopped, Unlocked};
 use aacs::mkb;
 use aacs::types::HostCert;
+#[cfg(not(test))]
+use aacs::{login::Login, signature::Authority};
 use std::ffi::c_int;
 use std::path::Path;
 
@@ -59,10 +59,10 @@ impl Drive {
         found.map_err(failed)?.ok_or(MMC_FAILURE)
     }
 
-    /// Whether it can encrypt what it sends; it does for a disc that asks for it. `None`: it does
-    /// not say without a login.
-    pub fn encrypts_bus(&mut self) -> Option<bool> {
-        login::bus_encryption_capable(&mut self.device)
+    /// Its certificate, which says whether it can encrypt what it sends; it does for a disc that
+    /// asks for it. `None`: it does not say without a login.
+    pub fn certificate(&mut self) -> Option<[u8; 92]> {
+        login::drive_certificate(&mut self.device)
     }
 }
 
@@ -108,11 +108,15 @@ fn authority() -> Login {
     Login::new()
 }
 
+/// Signs what is on a disc.
+#[cfg(not(test))]
+pub fn disc_authority() -> Authority {
+    Authority::new()
+}
+
 // No test can sign for the real authority.
 #[cfg(test)]
-fn authority() -> Login {
-    login::test_util::login()
-}
+pub use login::test_util::{authority as disc_authority, login as authority};
 
 #[cfg(test)]
 type TestDrive = Box<dyn Fn() -> Box<dyn scsi::ScsiTransport>>;

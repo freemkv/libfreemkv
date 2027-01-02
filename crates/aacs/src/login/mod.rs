@@ -5,14 +5,16 @@
 
 mod disc;
 mod error;
-mod handshake;
+pub(crate) mod handshake;
 mod scsi;
 mod supply;
 
 pub use disc::DiscKind;
 #[cfg(any(test, feature = "test-util"))]
 pub use handshake::test_util;
-pub use handshake::{aacs1_host_cert_fault, aacs1_keypair_matches, bus_encryption_capable};
+pub use handshake::{
+    aacs1_host_cert_fault, aacs1_keypair_matches, bus_encryption_capable, drive_certificate,
+};
 pub use scsi::{DataDirection, ScsiError, ScsiResult, ScsiTransport};
 pub use supply::{CertRouteFailure, HostCertSupply, SupplyStopped};
 

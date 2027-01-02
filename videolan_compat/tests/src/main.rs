@@ -135,6 +135,11 @@ fn aacs_files(out: &Out, disc: &str) -> io::Result<String> {
         let usage = made::cps_unit_usage([0x03, 0x10], 1, 0);
         out.put(&format!("{disc}/AACS/CPSUnit0000{n}.cci"), &usage)?;
     }
+    // It asks for an encrypted bus, but nobody signed it: no library may believe it.
+    let mut cert = vec![0; 26 + 62 + 40];
+    (cert[1], cert[25], cert[67]) = (0x80, 62, 1);
+    cert[14..20].copy_from_slice(b"CERTID");
+    out.put(&format!("{disc}/AACS/Content000.cer"), &cert)?;
     Ok(hex(&disc_hash(&units)))
 }
 
