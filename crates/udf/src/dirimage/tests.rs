@@ -311,7 +311,7 @@ fn a_link_is_omitted_from_the_image() {
 fn vobs_lie_where_the_ifo_says() {
     let (menu, title) = (pattern(9, 3 * SECTOR), pattern(11, 4 * SECTOR));
     let s = dvd(&[
-        ("VTS_01_0.IFO", &vts_ifo(2 * SECTOR, 2, 5)),
+        ("VTS_01_0.IFO", &vts_ifo(2 * SECTOR, 4, 9)),
         ("VTS_01_0.VOB", &menu),
         ("VTS_01_1.VOB", &title),
         ("VTS_01_2.VOB", &[2; 2 * SECTOR]),
@@ -319,7 +319,7 @@ fn vobs_lie_where_the_ifo_says() {
     ]);
     let mut disc = s.open();
     let parts = ["0", "1", "2", "3"].map(|n| past_ifo(&mut disc, &format!("VTS_01_{n}.VOB")));
-    assert_eq!(parts, [2, 5, 9, 11]);
+    assert_eq!(parts, [4, 9, 13, 15]);
     let vob = disc.start("/VIDEO_TS/VTS_01_1.VOB");
     assert_eq!(disc.read(vob, 1).unwrap(), title[..SECTOR]);
 
@@ -412,6 +412,7 @@ fn a_title_set_ends_where_its_ifo_says() {
         (17, 8, true, 17, 0),
         (9, 8, true, 9, 0),
         (u32::MAX, 1, true, 2, 0),
+        (100_000_000, 1, true, 2, 0),
     ] {
         let case = format!("end {last}, {vob} sectors, backup {bup}");
         let ifo = sized_ifo(last);
@@ -440,16 +441,16 @@ fn a_title_set_ends_where_its_ifo_says() {
     }
 }
 
-// A title set whose first VOB part was cut to `first` of 100 sectors. The second has, or has not,
-// a navigation pack in sector 5 that says where it is.
-fn cut_part_set(nav: bool, first: usize) -> Scratch {
+// A title set whose first VOB part was cut to `first` of 100 sectors. The second may have a
+// navigation pack in sector `nav` that says where it is.
+fn cut_part_set(nav: Option<usize>, first: usize) -> Scratch {
     let mut second = pattern(2, 100 * SECTOR);
-    if nav {
-        let pack = &mut second[5 * SECTOR..6 * SECTOR];
+    if let Some(at) = nav {
+        let pack = &mut second[at * SECTOR..][..SECTOR];
         pack[..4].copy_from_slice(&[0, 0, 1, 0xBA]);
         pack[0x400..0x404].copy_from_slice(&[0, 0, 1, 0xBF]);
         pack[0x406] = 0x01;
-        pack[0x40B..0x40F].copy_from_slice(&105u32.to_be_bytes());
+        pack[0x40B..0x40F].copy_from_slice(&(100 + at as u32).to_be_bytes());
     }
     let ifo = sized_ifo(201);
     dvd(&[
@@ -464,11 +465,16 @@ fn cut_part_set(nav: bool, first: usize) -> Scratch {
 // moved, and the log names it.
 #[test]
 fn a_cut_vob_part_does_not_move_the_next_one() {
-    for (nav, first, at) in [(true, 3, 101), (true, 80, 101), (false, 3, 4)] {
+    for (nav, first, at) in [
+        (Some(5), 3, 101),
+        (Some(5), 80, 101),
+        (Some(70), 3, 101),
+        (None, 3, 4),
+    ] {
         let s = cut_part_set(nav, first);
         let (mut disc, events) = capture(|| s.open());
-        assert_eq!(past_ifo(&mut disc, "VTS_01_2.VOB"), at, "{nav}, {first}");
-        if !nav {
+        assert_eq!(past_ifo(&mut disc, "VTS_01_2.VOB"), at, "{nav:?}, {first}");
+        if nav.is_none() {
             let named = warnings(&events, "/VTS_01_2.VOB");
             assert_eq!(named.len(), 1, "{events:?}");
         } else {
@@ -497,6 +503,7 @@ fn a_read_writes_every_sector_whatever_the_buffer_held() {
     let tail = disc.read(cap - 2, 6).unwrap();
     assert!(tail[..2 * SECTOR] == whole[(cap as usize - 2) * SECTOR..]);
     assert!(tail[2 * SECTOR..].iter().all(|&b| b == 0));
+    assert!(disc.read(cap, 1).is_err());
     assert!(disc.read(cap + 10, 2).is_err());
 
     let at = disc.start("/VIDEO_TS/VTS_01_1.VOB");
@@ -844,6 +851,30 @@ fn dvd_placement_invariant_on_a_real_folder() {
         }
     }
     assert!(misplaced.is_empty(), "{misplaced:?}");
+}
+
+// A name is trimmed when it is read. Such a VOB is found by its IFO, so it lies where that says.
+#[test]
+fn a_file_is_placed_by_the_name_that_it_reads_back_as() {
+    for name in [" VTS_01_1.VOB", "VTS_01_1.VOB\u{1}"] {
+        let s = dvd(&[
+            ("VTS_01_0.IFO", &vts_ifo(SECTOR, 0, 64)),
+            (name, &[1; SECTOR]),
+        ]);
+        let mut disc = s.open();
+        assert_eq!(past_ifo(&mut disc, "VTS_01_1.VOB"), 64, "{name:?}");
+    }
+}
+
+// A second reader serves the sectors that the first one's file system names.
+#[test]
+fn a_folder_that_changed_does_not_open_again() {
+    let s = bdmv_scratch();
+    let img = DirImage::open(s.path()).expect("image");
+    let again = img.reopen().expect("the same folder");
+    assert_eq!(again.capacity_sectors(), img.capacity_sectors());
+    s.file("Film.mkv", &[7; 5000]);
+    assert!(img.reopen().is_none());
 }
 
 // The same folder as an image of UDF 2.50, whose metadata are elsewhere in the partition.

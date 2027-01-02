@@ -179,6 +179,8 @@ fn first_play_abstains_where_it_cannot_follow() {
         // To itself for ever, and past the last line.
         &["0001000000000001"][..],
         &["0001000000000009", JUMP_TT_1][..],
+        // g3 = 5, where a system register says so; if g3 == g3.
+        &["5320000500038000", "3022000000010303"][..],
         // Titles 0 and 9.
         &["3002000000000000"][..],
         &["3002000000090000"][..],
@@ -208,8 +210,27 @@ fn a_damaged_ifo_abstains() {
     let mut magic = whole.clone();
     magic[0] = b'X';
     assert_eq!(first_play(&magic), None);
+    // No title table: the start of the file is none.
+    let mut none = whole.clone();
+    none[VMG_TT_SRPT_PTR + 3] = 0;
+    none[14..16].fill(1);
+    assert_eq!(first_play(&none), None);
     // A title table far behind the end.
     let mut far = whole;
     far[VMG_TT_SRPT_PTR..VMG_TT_SRPT_PTR + 4].fill(0xFF);
     assert_eq!(first_play(&far), None);
+}
+
+// The commands behind those of First Play are for its end, and what is behind the titles is none.
+#[test]
+fn only_the_stated_commands_and_titles_count() {
+    let mut v = vmgi(&["0000000000000000", JUMP_TT_1], &[(2, 1)]);
+    assert!(first_play(&v).is_some());
+    v[0x401 + 0x100] = 1;
+    assert_eq!(first_play(&v), None);
+
+    let mut v = vmgi(&["3002000000020000"], &[(2, 1), (3, 1)]);
+    assert!(first_play(&v).is_some());
+    v[SECTOR_BYTES + 1] = 1;
+    assert_eq!(first_play(&v), None);
 }

@@ -64,7 +64,7 @@ fn non_stream_ranges_fail_on_an_unread_entry_but_skip_embedded_data() {
     assert_eq!(src.reads.last(), Some(&6));
 
     let mut r = GenReader::new(1);
-    let mut embedded = efe(0);
+    let mut embedded = efe(100);
     embedded[34..36].copy_from_slice(&3u16.to_le_bytes());
     r.over.insert(6, embedded);
     fs.non_stream_ranges(&mut r)
@@ -426,10 +426,10 @@ fn a_bounded_prefix_of_a_file_past_the_size_cap_reads() {
 
 #[test]
 fn read_file_rejects_oversized_info_length() {
-    // A small extent under a huge info_length is refused before any data is read.
+    // A file of that size that the disc does hold is refused before any data is read.
     let mut r = GenReader::new(0);
     let mut icb = efe(8);
-    put_ad(&mut icb, 0, 2048, 10);
+    put_ad(&mut icb, 0, MAX_FILE_BYTES as u32 + 1, 10);
     r.over.insert(5, icb);
     let mut f = file("F", 5);
     f.size = MAX_FILE_BYTES + 1;
@@ -638,22 +638,23 @@ fn non_stream_ranges_go_on_past_a_folder_the_mount_lists_empty() {
     let jar = dir("JAR", 40, Vec::new());
     let bdmv = dir("BDMV", 20, vec![jar]);
     let mut disc = volume(&dir("", 10, vec![bdmv]));
-    // A continuation block that is blank, not a descriptor.
+    // A continuation block that is blank, not a descriptor; then a blank File Entry.
     let mut icb = fixture::build_file_icb(2048, 900, false);
     icb[216..220].copy_from_slice(&((3u32 << 30) | 2048).to_le_bytes());
-    disc.put_bytes(PART_START + 40, &icb);
-
-    let fs = read_filesystem(&mut disc).expect("mount");
-    let ranges = fs.non_stream_ranges(&mut disc).expect("ranges");
-    let at = PART_START + 40;
-    assert!(
-        ranges.iter().any(|&(s, n)| at >= s && at - s < n),
-        "{ranges:?}"
-    );
-    let mut staged = disc.scoped(&ranges);
-    let again = read_filesystem(&mut staged).expect("mount of the staged image");
-    assert!(again.find_dir("/BDMV/JAR").expect("JAR").entries.is_empty());
-    assert!(again.listing_incomplete());
+    for entry in [icb, [0; 2048]] {
+        disc.put(PART_START + 40, entry);
+        let fs = read_filesystem(&mut disc).expect("mount");
+        let ranges = fs.non_stream_ranges(&mut disc).expect("ranges");
+        let at = PART_START + 40;
+        assert!(
+            ranges.iter().any(|&(s, n)| at >= s && at - s < n),
+            "{ranges:?}"
+        );
+        let mut staged = disc.scoped(&ranges);
+        let again = read_filesystem(&mut staged).expect("mount of the staged image");
+        assert!(again.find_dir("/BDMV/JAR").expect("JAR").entries.is_empty());
+        assert!(again.listing_incomplete());
+    }
 }
 
 #[test]
@@ -914,7 +915,7 @@ fn a_last_entry_ending_in_zeros_is_not_a_lost_sector() {
         }
         let meta = MetaMap::contiguous(0);
         let mut walk = Walk::new(&mut r, &meta, false);
-        let root = walk.directory(5, "", 0).expect("walk");
+        let root = walk.root(5).expect("walk");
         (root.entries.len(), walk.incomplete)
     };
     let with = |tail: Vec<u8>| [first.clone(), tail].concat();
@@ -1047,6 +1048,19 @@ fn entries_that_cannot_be_listed_make_the_listing_incomplete() {
     let fs = mount(&[fid("A", 12, false), fid("", 12, false)].concat());
     assert!(fs.listing_incomplete(), "an entry with no name");
 
+    // A deleted entry that runs past the list hides what comes behind it, and only the parent has
+    // no name.
+    let mut deleted = fid("B", 12, false);
+    deleted[18] = 4;
+    deleted[36..38].copy_from_slice(&60_000u16.to_le_bytes());
+    let mut unnamed = fid("", 12, false);
+    unnamed[19] = 0;
+    for bad in [deleted, unnamed] {
+        let fs = mount(&[fid("A", 12, false), bad].concat());
+        assert!(fs.listing_incomplete());
+        assert_eq!(fs.root.entries.len(), 1);
+    }
+
     let fs = mount(&[fid("D1", 14, true), fid("D2", 14, true)].concat());
     assert!(fs.listing_incomplete(), "a folder listed twice");
     let first = fs.find_dir("/D1").expect("D1");
@@ -1133,4 +1147,159 @@ fn a_gone_source_ends_the_range_walk() {
             .any(|e| e.level == tracing::Level::WARN && e.target == "udf"),
         "{events:?}"
     );
+}
+
+// A partition far into the disc: what lies before it is not loaded, and its size is the disc's own
+// claim.
+#[test]
+fn the_non_stream_ranges_of_a_hostile_disc_are_capped() {
+    let mut fs = fs_of(1_000_000, 500_000, Vec::new());
+    fs.partition_start = 900_000;
+    fs.meta = MetaMap(vec![(1_000_000, 500_000), (2_000_000, 500_000)]);
+    fs.mount_ranges = vec![(256, 1)];
+    let ranges = fs.non_stream_ranges(&mut GenReader::new(0)).expect("ran");
+    let total: u64 = ranges.iter().map(|r| u64::from(r.1)).sum();
+    assert!(total <= 2 * u64::from(MAX_STRUCT_SECTORS) + 1, "{ranges:?}");
+    assert!(ranges.contains(&(256, 1)), "{ranges:?}");
+}
+
+// A File Entry block that no sector has costs its own file or folder, except where an image would
+// lack a file that the disc has.
+#[test]
+fn an_entry_at_an_impossible_block_costs_the_ranges_nothing_else() {
+    let at = |sectors, entries| {
+        let mut fs = fs_of(10, sectors, entries);
+        fs.partition_start = 100;
+        fs
+    };
+    let bad = || file("BAD", u32::MAX);
+    for sectors in [0, 1] {
+        let fs = at(sectors, vec![bad(), file("GOOD", 5)]);
+        let mut r = GenReader::new(1);
+        let ranges = fs.metadata_sector_ranges(&mut r).expect("ranges");
+        let data = 100 + 15 * 1000;
+        assert!(ranges.contains(&(data, 1)), "{sectors}: {ranges:?}");
+        assert!(fs.non_stream_ranges(&mut r).is_err(), "{sectors}");
+    }
+    let folder = listed_dir("LOST", u32::MAX, Vec::new());
+    let stream = listed_dir("STREAM", 51, vec![bad()]);
+    let bdmv = listed_dir("BDMV", 50, vec![stream, folder]);
+    let mut fs = at(1, vec![bdmv]);
+    fs.incomplete = [u32::MAX].into_iter().collect();
+    fs.non_stream_ranges(&mut GenReader::new(0))
+        .expect("a stream file and an empty folder");
+}
+
+// The File Entry of a folder may be a file's too: the folder's list is still wanted.
+#[test]
+fn a_file_does_not_hide_the_list_of_a_folder_with_the_same_file_entry() {
+    let mut fs = fs_of(0, 0, vec![file("F", 5), listed_dir("D", 5, Vec::new())]);
+    fs.partition_start = 100;
+    let mut r = GenReader::new(0);
+    let mut icb = efe(8);
+    put_ad(&mut icb, 0, 2048, 7);
+    r.over.insert(5, icb);
+    let ranges = fs.metadata_sector_ranges(&mut r).expect("ranges");
+    let covers = |lba: u32| ranges.iter().any(|&(s, n)| lba >= s && lba - s < n);
+    assert!(covers(7), "{ranges:?}");
+}
+
+// The image goes without what could not be read of a stream file's descriptors, and says so.
+#[test]
+fn a_stream_file_whose_descriptors_are_lost_is_said() {
+    let fs = stream_fs(vec![file("00000.m2ts", 70)]);
+    let mut r = GenReader::new(0);
+    let mut icb = efe(8);
+    put_ad(&mut icb, 0, (3 << 30) | 2048, 80);
+    r.over.insert(70, icb);
+    r.over.insert(80, [0; 2048]);
+    let (ranges, events) = crate::testlog::capture(|| fs.non_stream_ranges(&mut r));
+    ranges.expect("ranges");
+    let warned = (events.iter()).any(|e| e.level == tracing::Level::WARN && e.target == "udf");
+    assert!(warned, "{events:?}");
+}
+
+#[test]
+fn a_rename_says_when_the_list_it_searched_is_cut_short() {
+    let rule = |from: &'static str, to: &'static str| {
+        let dir = "/BDMV/STREAM";
+        [crate::image::NameRule { dir, from, to }]
+    };
+    let mut disc = damaged_stream_disc(80);
+    disc.put(PART_START + 32, [0; 2048]);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let (plan, events) =
+        crate::testlog::capture(|| fs.name_plan(&mut disc, &rule("00079.m2ts", "99999.m2ts")));
+    assert!(plan.expect("plan").is_empty());
+    let warned = (events.iter()).any(|e| e.level == tracing::Level::WARN && e.target == "udf");
+    assert!(warned, "{events:?}");
+
+    // A name that differs in case alone is not in its own way. The parent's entry has 40 bytes.
+    let mut disc = damaged_stream_disc(1);
+    let mut list = disc.sector(PART_START + 31);
+    list[44] = crate::image::tag_checksum(&list[40..]);
+    disc.put(PART_START + 31, list);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let plan = fs
+        .name_plan(&mut disc, &rule("00000.m2ts", "00000.M2TS"))
+        .expect("plan");
+    let written: Vec<u8> = plan.patches.iter().map(|p| p.value).collect();
+    assert_eq!(written, *b"MTS");
+}
+
+#[test]
+fn a_path_may_have_empty_parts() {
+    let mut disc = damaged_stream_disc(1);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    let got = fs.file_start_lba(&mut disc, "//BDMV//STREAM///00000.m2ts");
+    assert_eq!(got.expect("found"), PART_START + 1000);
+}
+
+// A file that lists as empty is asked for its size with its extents, in one read.
+#[test]
+fn a_file_entry_is_read_once_per_file() {
+    let mut r = GenReader::new(1);
+    r.over.insert(5, efe(0));
+    let mut entry = file("F", 5);
+    entry.size = 0;
+    let fs = fs_of(0, 1, vec![entry]);
+    assert!(fs.read_file(&mut r, "/F").expect("empty").is_empty());
+    assert_eq!(r.reads[&5], 1);
+}
+
+// A failed read may be a long timeout, so a walk for the ranges gives up as a mount does.
+#[test]
+fn range_walks_give_up_on_a_drive_that_gives_no_answer() {
+    let mut r = GenReader::new(0);
+    let mut icb = efe(8);
+    put_ad(&mut icb, 0, (3 << 30) | 2048, 5000);
+    let files: Vec<DirEntry> = (100..200).map(|i| file(&format!("F{i}"), i)).collect();
+    r.over.extend((100..200).map(|i| (i, icb)));
+    let mut src = FaultyDisc::new(r, &[5000], Fault::NoAnswer, 0);
+
+    let fs = fs_of(0, 1, files.clone());
+    assert!(fs.metadata_sector_ranges(&mut src).is_err());
+    assert!(src.failures <= 8, "{}", src.failures);
+
+    src.failures = 0;
+    assert!(
+        stream_fs(files.clone())
+            .non_stream_ranges(&mut src)
+            .is_err()
+    );
+    assert!(src.failures <= 8, "{}", src.failures);
+
+    // A few cost no more than themselves.
+    let few = stream_fs(files[..3].to_vec());
+    few.non_stream_ranges(&mut src).expect("ranges");
+}
+
+// A lost block can hold many File Entries. They read as zeros from an image, in no time.
+#[test]
+fn blank_file_entries_do_not_end_the_range_walks() {
+    let files: Vec<DirEntry> = (100..132).map(|i| file(&format!("F{i}"), i)).collect();
+    let mut r = GenReader::new(0);
+    r.over.extend((100..132).map(|i| (i, [0; 2048])));
+    (fs_of(0, 1, files.clone()).metadata_sector_ranges(&mut r)).expect("the read-ahead");
+    (stream_fs(files).non_stream_ranges(&mut r)).expect("the staging");
 }

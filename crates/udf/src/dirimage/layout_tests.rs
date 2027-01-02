@@ -72,8 +72,21 @@ fn two_names_the_reader_cannot_tell_apart_are_refused() {
         let Err(Error::NameCollision { path }) = &got else {
             panic!("{two:?}: {got:?}");
         };
-        assert!([one, two].contains(&&path[1..]), "{path}");
+        // The path is the one it would read back as.
+        let read = two.replace(' ', "");
+        assert!([one, &read].contains(&&path[1..]), "{path}");
     }
+}
+
+// A folder is known by the name that it reads back as too.
+#[test]
+fn a_3d_folder_is_refused_by_the_name_that_it_reads_back_as() {
+    let tmp = folder(&["BDMV/STREAM/ SSIF/00000.ssif"]);
+    let got = plan(tmp.path()).map(|_| ());
+    assert!(
+        matches!(got, Err(Error::DirImageSsifUnsupported)),
+        "{got:?}"
+    );
 }
 
 // A name has up to 255 bytes on the disc, the first of them its compression ID.
@@ -167,20 +180,23 @@ fn host_artefacts_are_left_out_of_the_plan() {
     assert_eq!(paths, ["/BDMV/index.bdmv", "/BDMV/STREAM/00000.m2ts"]);
 }
 
-// Reading a directory fails with neither "not found" nor "permission denied".
+// Reading a directory fails with neither "not found" nor "permission denied", whoever runs this.
 #[cfg(unix)]
 #[test]
-fn a_backup_that_fails_to_read_is_reported() {
+fn an_ifo_or_backup_that_fails_to_read_is_reported() {
     let tmp = tempfile::tempdir().unwrap();
-    let ifo = tmp.path().join("VTS_01_0.IFO");
-    std::fs::write(&ifo, [0u8; 2048]).unwrap();
-    let mut dir = dir_node("VIDEO_TS", Vec::new());
-    dir.files = vec![
-        file_node("VTS_01_0.IFO", ifo, 2048),
-        file_node("VTS_01_0.BUP", tmp.path().to_path_buf(), 2048),
-    ];
-    let got = place_video_ts(&mut dir, 0);
-    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
+    let blank = tmp.path().join("VTS_01_0.IFO");
+    std::fs::write(&blank, [0u8; 2048]).unwrap();
+    let bad = tmp.path().to_path_buf();
+    for (ifo, bup) in [(&blank, &bad), (&bad, &blank)] {
+        let mut dir = dir_node("VIDEO_TS", Vec::new());
+        dir.files = vec![
+            file_node("VTS_01_0.IFO", ifo.clone(), 2048),
+            file_node("VTS_01_0.BUP", bup.clone(), 2048),
+        ];
+        let got = place_video_ts(&mut dir, 0);
+        assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
+    }
 }
 
 #[test]
