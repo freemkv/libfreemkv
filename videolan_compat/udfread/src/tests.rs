@@ -532,16 +532,33 @@ fn messages_go_to_the_program_as_it_asks() {
     assert!(lines[2].starts_with("udfread ERROR: "));
 }
 
+// Run again by itself below, as a program that sets nothing.
 #[test]
-fn nothing_is_printed_until_the_program_asks() {
-    let udf = udfread_init();
-    let silent = || unsafe { &*udf }.log.is_silent();
-    assert!(silent());
-    assert_eq!(unsafe { udfread_set_log_level(udf, log::NONE) }, 0);
-    assert!(silent());
-    assert_eq!(unsafe { udfread_set_log_level(udf, log::ERROR) }, 0);
-    assert!(!silent());
-    unsafe { udfread_close(udf) };
+fn an_error_is_printed_to_stderr_unless_the_program_wants_none() {
+    const CHILD: &str = "FREEMKV_TEST_UDFREAD_CHILD";
+    if let Some(level) = std::env::var_os(CHILD) {
+        let udf = udfread_init();
+        if level == "none" {
+            unsafe { udfread_set_log_level(udf, log::NONE) };
+        }
+        unsafe { udfread_open(udf, c"/no/such/image.iso".as_ptr()) };
+        unsafe { udfread_close(udf) };
+        return;
+    }
+    for (level, prints) in [("default", true), ("none", false)] {
+        let child = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args(["an_error_is_printed_to_stderr", "--nocapture"])
+            .env(CHILD, level)
+            .env_remove("UDFREAD_LOG")
+            .env_remove("UDFREAD_TRACE")
+            .env_remove("UDFREAD_LOG_FILE")
+            .output()
+            .expect("run");
+        assert!(child.status.success());
+        let text = String::from_utf8_lossy(&child.stderr);
+        assert_eq!(text.contains("udfread ERROR: "), prints, "{text}");
+        assert!(!text.contains("udfread LOG"), "{text}");
+    }
 }
 
 #[test]
@@ -650,7 +667,8 @@ fn null_gets_the_error_value() {
     disc.close();
 }
 
-// A name past U+FFFF is six bytes, as for libudfread, and not the four of UTF-8.
+// A name past U+FFFF is six bytes, as for libudfread, and not the four of UTF-8. A zero and U+07FF
+// are two.
 #[test]
 fn names_are_in_modified_utf8() {
     assert_eq!(
@@ -659,4 +677,30 @@ fn names_are_in_modified_utf8() {
     );
     let pair = [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80];
     assert_eq!(disc::mutf8("\u{1f600}").as_bytes(), pair);
+    assert_eq!(
+        disc::mutf8("\0\u{7ff}").as_bytes(),
+        [0xC0, 0x80, 0xDF, 0xBF]
+    );
+}
+
+#[test]
+fn a_name_with_blanks_and_control_characters_is_as_on_the_disc() {
+    let file = file_with(" a\tb \0", 20, 500, b"here".to_vec(), false);
+    let mut disc = volume(&dir("", 10, vec![file], vec![]));
+    let mut bytes = vec![0; SECTORS * BLOCK];
+    disc.read_sectors(0, &mut bytes, true).expect("image");
+    let disc = open(memory(bytes));
+    let root = disc.dir("/");
+    let mut entry = Dirent {
+        kind: 0,
+        name: null(),
+    };
+    assert!(!unsafe { udfread_readdir(root, &mut entry) }.is_null());
+    let name = unsafe { CStr::from_ptr(entry.name) };
+    assert_eq!(name.to_bytes(), b" a\tb \xC0\x80");
+    let file = unsafe { udfread_file_openat(root, name.as_ptr()) };
+    assert_eq!(read(file, 4), (4, b"here".to_vec()));
+    unsafe { udfread_file_close(file) };
+    unsafe { udfread_closedir(root) };
+    disc.close();
 }

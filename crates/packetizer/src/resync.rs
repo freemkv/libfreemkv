@@ -23,12 +23,13 @@ pub struct ResyncGate {
 }
 
 impl ResyncGate {
+    /// A gate that lets everything through until the first gap.
     pub fn new() -> Self {
         Self::default()
     }
 
-    // Decide whether a parsed frame should be EMITTED (`true`) or DROPPED (`false`). Video arms
-    // on discontinuity, drops until the next keyframe.
+    /// Decide whether a parsed frame should be EMITTED (`true`) or DROPPED (`false`). Video arms
+    /// on discontinuity, drops until the next keyframe.
     pub fn admit(&mut self, is_video: bool, discontinuity: bool, keyframe: bool) -> bool {
         if !is_video {
             return true;

@@ -25,7 +25,7 @@ pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
 
 pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let data = super::read_jar_file(reader, udf, "playlists.xml")?;
-    let text = String::from_utf8_lossy(&data);
+    let text = crate::xml_text(&data);
     let feature = find_feature_playlist(&text)?;
     super::feature_result(udf, feature, labels_from_feature(feature))
 }

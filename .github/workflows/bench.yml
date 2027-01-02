@@ -14,7 +14,7 @@ on:
         default: '3'
       benches:
         description: The benches to run, by name, separated by spaces
-        default: decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan
+        default: mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers
       musl:
         description: Build for musl, as the released CLI is
         type: boolean
@@ -37,8 +37,8 @@ jobs:
     env:
       BASE: ${{ inputs.base || 'v1.8.15' }}
       ROUNDS: ${{ inputs.rounds || '3' }}
-      # sgio_read needs a drive.
-      BENCHES: ${{ inputs.benches || 'decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan' }}
+
+      BENCHES: ${{ inputs.benches || 'mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers' }}
       # Function names and inlined calls for the flamegraphs; the code is the same.
       CARGO_PROFILE_BENCH_DEBUG: 1
     steps:
@@ -47,11 +47,6 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           path: libfreemkv
-      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
-        with:
-          checkout: freemkv-unlock
-          patch: freemkv-unlock
-          self: libfreemkv
       - name: Check out the version to compare with
         run: |
           set -euo pipefail
@@ -60,21 +55,23 @@ jobs:
           # A clone, not a worktree: 1.8.15 is built anew on every call where .git is no directory.
           git clone -q --shared --no-checkout libfreemkv base
           git -C base checkout -q --detach "$sha"
-          # A release builds against the freemkv-unlock release it names, anything else against dev.
-          if ! git -C libfreemkv show-ref --verify --quiet "refs/tags/$BASE"; then
-            mkdir -p base/.cargo && cp libfreemkv/.cargo/config.toml base/.cargo/
+          # Both sides run the same benches, or their numbers could not be compared. A release before
+          # 1.9.0 is one crate and gets them from the commit below, where they were written for it.
+          # So do not change what a bench measures, add another one.
+          one_crate=ade3731494255707e611a751d2d35b8334c56a62
+          if [ -e base/src/mux/bench_internals.rs ]; then
+            git -C libfreemkv archive "$one_crate" benches src/mux/bench_internals.rs | tar x -C base
+            for b in $BENCHES; do
+              grep -q "^name = \"$b\"" base/Cargo.toml ||
+                printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> base/Cargo.toml
+            done
+            # The app's allocator, in the same version on both sides.
+            v=$(grep -A1 '^name = "mimalloc"' libfreemkv/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+            grep -q '^mimalloc = ' base/Cargo.toml ||
+              sed -i "s/^\[dev-dependencies\]\$/&\nmimalloc = \"=$v\"/" base/Cargo.toml
+          else
+            (cd libfreemkv && tar c benches crates/*/benches) | tar x -C base
           fi
-          # Both sides run the same benches, or their numbers could not be compared.
-          cp -R libfreemkv/benches/. base/benches/
-          cp libfreemkv/src/mux/bench_internals.rs base/src/mux/
-          for b in $BENCHES; do
-            grep -q "^name = \"$b\"" base/Cargo.toml ||
-              printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> base/Cargo.toml
-          done
-          # The app's allocator, in the same version on both sides.
-          v=$(grep -A1 '^name = "mimalloc"' libfreemkv/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
-          grep -q '^mimalloc = ' base/Cargo.toml ||
-            sed -i "s/^\[dev-dependencies\]\$/&\nmimalloc = \"=$v\"/" base/Cargo.toml
       - name: Read the crate's MSRV
         id: msrv
         working-directory: libfreemkv

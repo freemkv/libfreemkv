@@ -5,6 +5,9 @@
 use super::fit::{AC3_IDS, DTS_IDS, LPCM_IDS, SUBPICTURE_IDS};
 use super::pack;
 use crate::ps::{PsDemuxer, PsPacket};
+use packetizer::codec::ac3::{ac3_frame_size, find_ac3_sync};
+use packetizer::codec::dolby::{EAC3_MIN_BSID, parse_dolby};
+use packetizer::codec::dts_core::parse_dts;
 use packetizer::codec::mpegaudio::mpa_frame_len;
 use std::collections::{BTreeMap, BTreeSet};
 use titles::{
@@ -165,7 +168,7 @@ fn probe_video(es: &[u8], map_type: Option<u8>) -> Option<Probed> {
     };
     let (mut res, mut rate) = (Resolution::Unknown, FrameRate::Unknown);
     let mut dar = None;
-    let mut colour = ColorSpace::Bt709;
+    let mut colour = ColorSpace::Unknown;
     if let Some(h) = seq.and_then(|s| es.get(s + 4..s + 8)) {
         let height = (u32::from(h[1] & 0x0F) << 8) | u32::from(h[2]);
         let progressive = ext
@@ -235,7 +238,7 @@ fn mpa_sync(es: &[u8]) -> Option<(usize, bool)> {
 }
 
 // 11172-3 / 13818-3 frame header: codec, channels, sample rate.
-fn probe_mpeg_audio(es: &[u8]) -> (Codec, AudioChannels, SampleRate) {
+pub(crate) fn probe_mpeg_audio(es: &[u8]) -> (Codec, AudioChannels, SampleRate) {
     let sync = mpa_sync(es).map(|(i, _)| i).or_else(|| {
         es.windows(2)
             .position(|w| w[0] == 0xFF && w[1] & 0xE0 == 0xE0)
@@ -271,6 +274,30 @@ fn probe_mpeg_audio(es: &[u8]) -> (Codec, AudioChannels, SampleRate) {
         _ => channels,
     };
     (codec, channels, SampleRate::from_hz(hz))
+}
+
+// The rate the first AC-3, E-AC-3 or DTS core frame header states. Frame data can hold an AC-3
+// sync word, so one whose frame ends at the next sync word goes before an earlier one.
+fn probe_rate(codec: Codec, es: &[u8]) -> Option<SampleRate> {
+    if codec == Codec::Dts {
+        return parse_dts(es).map(|c| SampleRate::from_hz(c.sample_rate));
+    }
+    let (mut at, mut first) = (0, None);
+    while let Some(f) = es.get(at..).and_then(|es| es.get(find_ac3_sync(es)?..)) {
+        at = es.len() - f.len() + 2;
+        let Some(c) = parse_dolby(f) else { continue };
+        let size = if c.bsid < EAC3_MIN_BSID {
+            ac3_frame_size(f)
+        } else {
+            ((usize::from(f[2] & 7) << 8) | usize::from(f[3])) * 2 + 2
+        };
+        let rate = SampleRate::from_hz(c.sample_rate);
+        if size > 0 && f.get(size..).is_some_and(|f| f.starts_with(&[0x0B, 0x77])) {
+            return Some(rate);
+        }
+        first.get_or_insert(rate);
+    }
+    first
 }
 
 // The 3-byte DVD LPCM header (after the private header the demuxer strips).
@@ -328,6 +355,7 @@ pub(crate) fn scan_streams(head: &[u8]) -> Option<Vec<Stream>> {
 
 /// What the scan found: the streams, and the one video `stream_id` carried.
 pub struct Scan {
+    /// The tracks found, in the order of their numbers in the title.
     pub streams: Vec<Stream>,
     /// Only this video `stream_id` is routed; others are left out (one video track).
     pub video_id: Option<u8>,
@@ -415,6 +443,7 @@ pub fn scan(head: &[u8]) -> Option<Scan> {
     let mut streams: Vec<Stream> = Vec::new();
     let mut video_res = Resolution::Unknown;
     let mut video_id = None;
+    let has_video = seen.keys().any(|k| (0xE0..=0xEF).contains(&k.0));
     // Extensions resolved against their base once every base is known: `(index, base id)`.
     let mut exts: Vec<(usize, u8)> = Vec::new();
     for key in order {
@@ -428,6 +457,10 @@ pub fn scan(head: &[u8]) -> Option<Scan> {
             .unwrap_or_default();
         match key {
             (0xE0..=0xEF, _) => {
+                if has_video && !seen.contains_key(&key) {
+                    tracing::warn!(target: "mpeg", stream_id = key.0, "mpg: the program stream map names a video stream that has no packets; left out");
+                    continue;
+                }
                 if video_id.is_some() {
                     tracing::warn!(target: "mpeg", stream_id = key.0, "mpg: a second video stream; left out");
                     continue;
@@ -495,10 +528,18 @@ pub fn scan(head: &[u8]) -> Option<Scan> {
                 let info = fmkv(sub);
                 let lang = info.map(|i| lang_of(i.lang)).unwrap_or_default();
                 let pid = 0xBD00 | u16::from(sub);
-                let usual = (AudioChannels::Unknown, SampleRate::S48);
+                // DVD-Video has no other rate than 48 kHz.
+                let usual = |codec| {
+                    let rate = probe_rate(codec, es).unwrap_or(SampleRate::S48);
+                    (AudioChannels::Unknown, rate)
+                };
                 let s = match sub {
-                    s if AC3_IDS.contains(&s) => audio(pid, Codec::Ac3, usual, lang, ""),
-                    s if DTS_IDS.contains(&s) => audio(pid, Codec::Dts, usual, lang, ""),
+                    s if AC3_IDS.contains(&s) => {
+                        audio(pid, Codec::Ac3, usual(Codec::Ac3), lang, "")
+                    }
+                    s if DTS_IDS.contains(&s) => {
+                        audio(pid, Codec::Dts, usual(Codec::Dts), lang, "")
+                    }
                     s if LPCM_IDS.contains(&s) => {
                         // Two packets in a row with one layout outvote a damaged first header.
                         let heads: Vec<&[u8]> = packets
@@ -515,7 +556,9 @@ pub fn scan(head: &[u8]) -> Option<Scan> {
                             .map_or(&es[..], |w| w[0]);
                         audio(pid, Codec::Lpcm, probe_lpcm(es), lang, "")
                     }
-                    s if EAC3_IDS.contains(&s) => audio(pid, Codec::Ac3Plus, usual, lang, ""),
+                    s if EAC3_IDS.contains(&s) => {
+                        audio(pid, Codec::Ac3Plus, usual(Codec::Ac3Plus), lang, "")
+                    }
                     s if SUBPICTURE_IDS.contains(&s) => Stream::Subtitle(SubtitleStream {
                         pid: u16::from(sub),
                         codec: Codec::DvdSub,

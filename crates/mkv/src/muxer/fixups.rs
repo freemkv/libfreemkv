@@ -24,6 +24,20 @@ pub(super) struct FrameRateFixup {
 }
 
 impl FrameRateFixup {
+    pub(super) fn new(value_offset: u64, value_len: usize, initial_ns: u64) -> Self {
+        Self {
+            value_offset,
+            value_len,
+            initial_ns,
+            frames: 0,
+            min_pts_ns: i64::MAX,
+            max_pts_ns: i64::MIN,
+            timed: 0,
+            shown_ns: 0,
+            halves: 0,
+        }
+    }
+
     // The frame period to declare instead of the one written, if the kept frames show one.
     // Their own durations are not stretched by lost pictures; the PTS span is, and serves
     // only when some frame had none.
@@ -317,7 +331,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     // track name generated from the declared one.
     pub(super) fn settle_channels(&mut self, track: usize, layout: Layout) -> io::Result<()> {
         let actual = layout.0;
-        let Some(fixup) = self.channel_fixups.get(&track) else {
+        let Some(fixup) = self.channel_fixups.get(track) else {
             return Ok(());
         };
         let (claimed, name_layout) = (fixup.claimed, fixup.name_layout);
@@ -343,11 +357,51 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.write_channels(track, actual)
     }
 
+    // Read the channel count this frame states (see `ChannelFixup` for the rule).
+    pub(super) fn observe_channels(&mut self, track: usize, data: &[u8]) -> io::Result<()> {
+        use packetizer::codec::{ac3, dolby, dts, truehd};
+        let Some(fixup) = self.channel_fixups.get_mut(track).filter(|f| !f.settled) else {
+            return Ok(());
+        };
+        let plain = |channels: Option<u8>| channels.map(|c| (c, 0));
+        let actual = match &mut fixup.source {
+            ChannelSource::Ac3 => plain(ac3::acmod_channels(data)),
+            ChannelSource::MpegLayerII(t) => plain(t.observe(data)),
+            ChannelSource::Dts => plain(dts::au_channels(data)),
+            ChannelSource::Eac3 => plain(dolby::dolby_channels(data)),
+            // Every access unit is looked at but few hold a major sync: find it with the
+            // vectorised search, then parse from there.
+            ChannelSource::TrueHd => memchr::memmem::find(data, &truehd::MAJOR_SYNC)
+                .and_then(|at| truehd_layout(&data[at..])),
+        };
+        let Some(actual) = actual.filter(|&(channels, _)| channels > 0) else {
+            return Ok(());
+        };
+        if matches!(fixup.source, ChannelSource::MpegLayerII(_)) {
+            fixup.settled = true;
+            return self.settle_channels(track, actual);
+        }
+        let core_only =
+            matches!(fixup.source, ChannelSource::Dts) && dts::lacks_channel_total(data);
+        // A core's count is written only while nothing else was read.
+        let is_first =
+            fixup.tally.first.is_none() && !(core_only && fixup.core_tally.first.is_some());
+        if core_only {
+            fixup.core_tally.add(actual);
+        } else {
+            fixup.tally.add(actual);
+        }
+        if is_first {
+            self.write_channels(track, actual.0)?;
+        }
+        Ok(())
+    }
+
     // Rewrites a track's 1-byte Channels value in place unless it already holds `actual`.
     pub(super) fn write_channels(&mut self, track: usize, actual: u8) -> io::Result<()> {
         let Some(fixup) = self
             .channel_fixups
-            .get_mut(&track)
+            .get_mut(track)
             .filter(|f| f.written != actual)
         else {
             return Ok(());

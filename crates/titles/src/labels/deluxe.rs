@@ -97,6 +97,13 @@ fn parse_with_budget(
             return Some(result);
         }
     }
+    // The loop has ended at its limit: with no jar left it returns.
+    let unseen = |name: &str| {
+        !tried.contains(name) && jar::known_to_hold(name, jar::DELUXE_PREFIX) != Some(false)
+    };
+    if super::dir_files(udf, "/BDMV/JAR", ".jar").any(|e| unseen(&e.name)) {
+        tracing::warn!("deluxe: too many jars without usable labels; further jars are not read");
+    }
     None
 }
 
@@ -376,11 +383,16 @@ fn clinit_enum_fields(class: &ClassFile) -> HashMap<String, u16> {
     };
     let self_descriptor = format!("L{self_name};");
     let mut constants = 0u16;
-    // What the instruction just before pushed: the ordinal of a constant, or a null.
-    let (mut pushed, mut after_null) = (None, false);
+    // The ordinal of the constant the instruction just before left on the stack, and whether that
+    // instruction was a null or a `dup`.
+    let (mut pushed, mut after_null, mut after_dup) = (None, false, false);
     for insn in code.instructions() {
         let copied = pushed.take();
         let null = std::mem::replace(&mut after_null, insn.opcode == ACONST_NULL);
+        let dup = std::mem::replace(&mut after_dup, insn.opcode == DUP);
+        if insn.opcode == DUP {
+            pushed = copied;
+        }
         if insn.opcode != GETSTATIC && insn.opcode != PUTSTATIC {
             continue;
         }
@@ -398,12 +410,11 @@ fn clinit_enum_fields(class: &ClassFile) -> HashMap<String, u16> {
         };
         if insn.opcode == GETSTATIC {
             pushed = fields.get(name).copied();
-        } else if let Some(ordinal) = copied {
-            fields.insert(name, ordinal);
-        } else if !null {
+        } else if let Some(ordinal) = copied.or((!null).then_some(constants)) {
             // A field that holds no constant (`static Lang current = null;`) takes no ordinal.
-            fields.insert(name, constants);
-            constants += 1;
+            constants += u16::from(copied.is_none());
+            fields.insert(name, ordinal);
+            pushed = dup.then_some(ordinal);
         }
     }
     fields
@@ -1318,7 +1329,8 @@ fn interpret<'c>(
             .map(coding_type_to_codec_hint)
             .map(super::label_text)
             .unwrap_or_default();
-        // No overflow: a list has fewer streams than one `<clinit>` has bytes (JVMS §4.7.3).
+        // No overflow: all streams are at most MAX_CONSTRUCTIONS, and an array has fewer
+        // elements than a `<clinit>` has bytes (JVMS §4.7.3).
         out.taken[stream_type as usize] += 1;
 
         let name = super::label_text(master.value("Language", language).unwrap_or(""));
@@ -1438,9 +1450,9 @@ fn either(a: [bool; 2], b: [bool; 2]) -> [bool; 2] {
 
 type Slots = Vec<(StreamLabelType, super::StreamId, String)>;
 
-// The labels the title wrappers give, each bound to its slot of its title's playlist, plus
-// unbound the list every title agrees on. Also whether every list read against a playlist fitted
-// it and each type's had one that did, and which types a title had a list for, usable or not.
+// The labels of the title wrappers, each bound to its slot of its title's playlist, plus unbound the
+// list every title agrees on. Also whether all lists read against a playlist fitted it, one of each
+// type at least, and the types the running list may not stand in for.
 fn title_labels(
     decoded: &Decoded,
     master: &MasterEnumTable,
@@ -1518,6 +1530,10 @@ fn title_labels(
             };
             tracing::debug!(playlist, "deluxe: a title's list is bound to its playlist");
             for (label, (_, stream, _)) in labels.iter().zip(placed) {
+                // An entry that is no stream.
+                if stream.pid == 0 {
+                    continue;
+                }
                 let full = bound.len() >= MAX_CONSTRUCTIONS;
                 match bound.entry((t, stream.clip_id.clone(), stream.pid)) {
                     Entry::Vacant(_) if full => exact = false,

@@ -8,53 +8,41 @@ mod block;
 mod color;
 mod finish;
 mod fixups;
+mod header;
 mod state;
 mod track;
 
 use super::ebml;
 use packetizer::decode_ts::DtsDeriver;
-// Clip-boundary timeline-continuity corrector, which the other writers use too.
 use packetizer::timeline::TimelineContinuity;
-// Named here so the `super::` paths in the child modules resolve.
-use titles::{Chapter, Codec};
-// Production code reaches resolutions only through `VideoStream::resolution`;
-// the fixtures below name the variants directly.
 use std::collections::VecDeque;
 use std::io::{self, Seek, Write};
-#[cfg(test)]
-use titles::{AudioStream, ColorSpace, HdrFormat, Resolution, SubtitleStream, VideoStream};
+use titles::{Chapter, Codec};
 
-#[cfg(test)]
-use block::{
-    BlockExtras, MAX_BLOCK_REL, PGS_OPEN_END_TICKS, SPU_DELAY_NS, VOBSUB_OPEN_END_TICKS, block_ts,
-    monotonic_ts, track_vint, vobsub_display_ns,
-};
 use block::{BlockRef, ForwardJump, HeldBlock, NS_PER_SEC, VFW_DTS_BIAS_90K};
-#[cfg(test)]
-use color::dolby_vision_config;
-use color::{mvc_codec_private, mvc_decoder_config_record, write_hdr10};
+use color::{mvc_codec_private, mvc_decoder_config_record};
 use fixups::{
-    ChannelFixup, ChannelSource, ChannelTally, FlagInterlacedFixup, FrameRateFixup, PgsForcedFixup,
-    is_generated_truehd_name, uint_len,
+    ChannelFixup, FlagInterlacedFixup, FrameRateFixup, PgsForcedFixup, is_generated_truehd_name,
+    uint_len,
+};
+use header::{
+    write_audio, write_byte_at, write_chapters, write_ebml_header, write_mapping, write_seekhead,
+    write_video,
 };
 use state::{CuePoint, TrackMap, TrackTraits};
-pub use track::MkvTrack;
-pub use track::fit_refusal;
 pub(crate) use track::is_mappable;
+pub use track::{MkvTrack, fit_refusal};
 
-/// BlockAddIDType "dvcC" — the DOVIDecoderConfigurationRecord fourcc, big-endian
-/// ASCII 'd''v''c''C'. Matroska BlockAdditionMapping/BlockAddIDType for a Dolby
-/// Vision configuration record (RFC 9559 + Dolby Vision-in-Matroska spec).
+/// BlockAddIDType "dvcC": a Dolby Vision configuration record.
 pub(super) const BLOCK_ADD_ID_TYPE_DVCC: u64 = 0x6476_6343;
 
 /// ASCII "dvvC": the same record's type for Dolby Vision profiles above 7.
 pub(super) const BLOCK_ADD_ID_TYPE_DVVC: u64 = 0x6476_7643;
 
-// BlockAddIDType "mvcC" — MVCDecoderConfigurationRecord fourcc, big-endian ASCII 'm''v''c''C'.
+/// "mvcC": an MVCDecoderConfigurationRecord.
 pub(super) const BLOCK_ADD_ID_TYPE_MVCC: u64 = 0x6D76_6343;
 
-/// BlockAddIDValue for the MVC mapping — the value each per-frame `BlockAddID`
-/// references (RFC 9559 requires ≥ 2; 1 is the default plain BlockAdditional).
+/// BlockAddID of the dependent view's units. 1 means a plain BlockAdditional (RFC 9559).
 const BLOCK_ADD_ID_VALUE_MVC: u64 = 2;
 
 /// MKV muxer. Call `write_frame_at_with_padding` for each frame, then `finish` at the end.
@@ -79,19 +67,13 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// back-patch seek. Kept on the muxer so the allocation is made once, not per frame.
     block_group_buf: Vec<u8>,
     base_pts_ticks: Option<i64>,
-    /// Last block timecode (TimestampScale ticks, relative to base_pts) written
-    /// PER TRACK, to enforce strictly-monotonic per-track timestamps —
-    /// players and decoders reject non-monotonic DTS, and some audio PES PTS land on
-    /// the same tick (or tick back one from rounding).
+    /// Per track: the last block time written (ticks after `base_pts_ticks`). The next must be
+    /// later: players reject a DTS that is not, and some sound PTS land on the same tick.
     last_pts_ticks: TrackMap<i64>,
     /// What each track is, by track index.
     traits: Vec<TrackTraits>,
-    /// Index of the PRIMARY video track — the first track whose type is video.
-    /// This (not the literal index 0) is the clip-boundary epoch driver: the
-    /// M2TS/PMT path orders streams by PMT declaration order and may list an
-    /// audio ES before the video ES, so `streams[0]` is not guaranteed to be
-    /// the primary video. `None` when the title has no video track (no track
-    /// drives epochs).
+    /// The first video track, which drives the clip-boundary epochs. Not always index 0: a
+    /// PMT may list sound first.
     primary_video_track: Option<usize>,
     /// Cross-clip timeline-continuity corrector (clip-boundary PTS rebasing).
     continuity: TimelineContinuity,
@@ -135,61 +117,35 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// at. `finish()` voids the entry of one that is missing: Cues without a cue point, Tags
     /// without a duration.
     element_offsets: Vec<(u32, u64)>,
-    /// Total payload bytes muxed PER TRACK (index = track_idx). Used to emit a
-    /// per-track `BPS` statistics tag (bytes*8/duration) at finalize so Windows
-    /// shows a bitrate for every track, not just CBR audio.
+    /// Per track: payload bytes written, for its `BPS` tag.
     track_bytes: Vec<u64>,
     /// Track UIDs in track order (parallels `track_bytes`), for the BPS Targets.
     track_uids: Vec<u64>,
     /// Segment duration in seconds (from `Info`), for the BPS denominator.
     duration_secs: f64,
-    /// Byte offset of the DURATION element's 8-byte payload when it was written
-    /// as a patch-later placeholder — the source supplied no duration (e.g.
-    /// HD-DVD, whose `.MAP` timemaps are not parsed). `None` when a real duration
-    /// was written up-front. Back-patched at `finish()` from the muxed timeline.
+    /// File offset of the 8-byte DURATION value where the source declares no duration (HD DVD):
+    /// `finish()` takes it from the muxed timeline.
     duration_patch_pos: Option<u64>,
     /// Highest block end (TimestampScale ticks) per track, without those proved damaged;
     /// the largest is the muxed runtime, for the DURATION placeholder.
     max_block_ticks: Vec<i64>,
     /// Time of the last cue on a cluster-driving keyframe (ticks).
     last_key_cue_ticks: Option<i64>,
-    /// Timestamp (TimestampScale ticks) of the last video keyframe written on the
-    /// video track. A non-keyframe frame written as a BlockGroup needs a
-    /// `ReferenceBlock` so players don't mistake it for a keyframe, and it must
-    /// reference a keyframe on its OWN track.
-    ///
-    /// Per track, not global: the ReferenceBlock is emitted for ANY video track,
-    /// so a single global value made a secondary video track's non-keyframe point
-    /// at a keyframe on a different track (or at 0, a self-reference, when the
-    /// primary had not produced one yet). Indexed by `track_idx`.
+    /// Per video track: time (ticks) of its last keyframe, which the `ReferenceBlock` of a later
+    /// frame in a BlockGroup names.
     last_video_keyframe_ticks: Vec<Option<i64>>,
     /// Per AC-3, E-AC-3, MP2, DTS and TrueHD track: what its bitstream says about the channel
     /// count the header states, which an IFO or a playlist may have wrong or not at all.
     /// See [`ChannelFixup`].
     channel_fixups: TrackMap<ChannelFixup>,
-    /// Deferred PGS forced-subtitle detection. A PGS subtitle track reserves a
-    /// 1-byte `FlagForced` value up-front; as its display sets are written, the
-    /// track is judged forced iff it displayed at least one subtitle and EVERY
-    /// display set carried the HDMV `forced_on_flag` (a dedicated forced/narrative
-    /// track). At `finish()` the reserved byte is promoted to 1 for such tracks —
-    /// so forced subs are flagged even on discs without vendor label metadata.
-    /// A vendor forced flag is cleared only under the cross-track guard in
-    /// `finish()` (see `packetizer::codec::pgs::demotable`).
+    /// Per PGS track: what its display sets say about `FlagForced`. `finish()` sets it where
+    /// every one is forced, and clears a label's only as `packetizer::codec::pgs::demotable`
+    /// allows.
     pgs_forced_fixups: TrackMap<PgsForcedFixup>,
-    /// Deferred `FlagInterlaced` correction. A video track's scan type is written
-    /// up-front from the FIRST coded picture, but MPEG-2 `progressive_frame` is a
-    /// PER-picture flag (§6.3.10): the first picture (a progressive leader/logo on
-    /// an interlaced feature, or an interlaced leader on a progressive one) can
-    /// misrepresent the whole title. Each entry records the `FlagInterlaced` byte
-    /// offset and the `FieldOrder` element's span, then counts progressive vs
-    /// interlaced pictures across the WHOLE track; at `finish()` the byte is
-    /// rewritten to the MAJORITY scan (and a now-wrong FieldOrder Void'd).
+    /// Per video track: the scan type of its pictures. The header has that of the first one,
+    /// which may be a leader of another kind; `finish()` writes what most pictures have.
     flag_interlaced_fixups: TrackMap<FlagInterlacedFixup>,
-    /// `--log-level 3` opening-frame capture: the first ~100 coded frames per
-    /// track are written (raw) to a `<output>.opening.bin` side file with a
-    /// per-frame summary logged, so an opening-GOP / menu / mid-GOP-open issue is
-    /// diagnosable from a future log without the disc. `None` on normal runs
-    /// (diag off) — the muxer pays nothing.
+    /// The opening frames for a log of [`diag`](crate::diag); `None` on normal runs.
     opening_capture: Option<crate::diag::OpeningCapture>,
     /// Per track: file offset of a Void reserved for a CodecPrivate that was not
     /// known at header time (AAC), filled by [`Self::set_codec_private`].
@@ -216,15 +172,6 @@ pub struct MkvMuxer<W: Write + Seek> {
 // changes: the most one Void covers. ID (2), size (1-2) and an ASC of up to 125 bytes; one
 // that carries a channel layout and its comment (ADTS channel_configuration 0) needs over 13.
 const CODEC_PRIVATE_RESERVE: usize = 128;
-
-// Bytes of a FieldOrder element with a 1-byte value (ID 0x9D, size, value).
-const FIELD_ORDER_LEN: usize = 3;
-
-// Write an element with a 1-byte value that may be corrected later; the value's file offset.
-fn write_byte_at<W: Write + Seek>(w: &mut W, id: u32, value: u8) -> io::Result<u64> {
-    ebml::write_uint(w, id, value.into())?;
-    Ok(w.stream_position()? - 1)
-}
 
 // TimestampScale: nanoseconds per Matroska timestamp tick. 0.1 ms (100_000 ns) avoids
 // collisions the classic 1 ms scale causes for B-frame-reordered video and TrueHD's 0.833 ms
@@ -268,7 +215,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     /// [`Self::new_with_timing`] with the name of the writing program.
-    pub fn new_with_app(
+    pub(crate) fn new_with_app(
         mut writer: W,
         tracks: &[MkvTrack],
         timings: &[packetizer::TrackTiming],
@@ -277,80 +224,31 @@ impl<W: Write + Seek> MkvMuxer<W> {
         chapters: &[Chapter],
         app: &str,
     ) -> io::Result<Self> {
-        // EBML Header
-        let ebml_pos = ebml::start_master(&mut writer, ebml::EBML)?;
-        ebml::write_uint(&mut writer, ebml::EBML_VERSION, 1)?;
-        ebml::write_uint(&mut writer, ebml::EBML_READ_VERSION, 1)?;
-        ebml::write_uint(&mut writer, ebml::EBML_MAX_ID_LENGTH, 4)?;
-        ebml::write_uint(&mut writer, ebml::EBML_MAX_SIZE_LENGTH, 8)?;
-        ebml::write_string(&mut writer, ebml::EBML_DOC_TYPE, "matroska")?;
-        ebml::write_uint(&mut writer, ebml::EBML_DOC_TYPE_VERSION, 4)?;
-        ebml::write_uint(&mut writer, ebml::EBML_DOC_TYPE_READ_VERSION, 2)?;
-        ebml::end_master(&mut writer, ebml_pos)?;
-
-        // Segment: the unknown size stands until `finish` fills it in (a cut-short file keeps it).
-        ebml::write_id(&mut writer, ebml::SEGMENT)?;
-        ebml::write_unknown_size(&mut writer)?;
-        let segment_start = writer.stream_position()?;
-
-        // SeekHead with fixed-width SeekPosition placeholders.
-        // Order: Info, Tracks, [Chapters], Cues, Tags.
-        let mut seek_fixups: Vec<(u32, u64)> = Vec::new();
-        let mut element_offsets: Vec<(u32, u64)> = Vec::new();
-        let seekhead_pos = ebml::start_master(&mut writer, ebml::SEEK_HEAD)?;
-        let mut targets: Vec<u32> = vec![ebml::INFO, ebml::TRACKS];
-        if !chapters.is_empty() {
-            targets.push(ebml::CHAPTERS);
-        }
-        targets.push(ebml::CUES);
-        targets.push(ebml::TAGS);
-        let seek_id_be = (ebml::SEEK as u16).to_be_bytes();
-        let seek_inner_id_be = (ebml::SEEK_ID as u16).to_be_bytes();
-        let seek_pos_id_be = (ebml::SEEK_POSITION as u16).to_be_bytes();
-        for target_id in targets {
-            writer.write_all(&[seek_id_be[0], seek_id_be[1], 0x92])?;
-            writer.write_all(&[seek_inner_id_be[0], seek_inner_id_be[1], 0x84])?;
-            writer.write_all(&target_id.to_be_bytes())?;
-            writer.write_all(&[seek_pos_id_be[0], seek_pos_id_be[1], 0x88])?;
-            seek_fixups.push((target_id, writer.stream_position()?));
-            writer.write_all(&[0u8; 8])?;
-        }
-        ebml::end_master(&mut writer, seekhead_pos)?;
-
-        // Info
-        element_offsets.push((ebml::INFO, writer.stream_position()? - segment_start));
-        let info_pos = ebml::start_master(&mut writer, ebml::INFO)?;
-        ebml::write_uint(
-            &mut writer,
-            ebml::TIMESTAMP_SCALE,
-            TIMESTAMP_SCALE_NS as u64,
-        )?;
-        let duration_patch_pos = if duration_secs > 0.0 {
-            // Duration is expressed in TimestampScale ticks (not ms).
-            let duration_ticks = duration_secs * 1_000_000_000.0 / TIMESTAMP_SCALE_NS as f64;
-            ebml::write_float(&mut writer, ebml::DURATION, duration_ticks)?;
-            None
-        } else {
-            // No declared duration (e.g. HD-DVD `.MAP` timemaps aren't parsed): reserve
-            // a DURATION placeholder and back-patch it at finish() from the muxed
-            // timeline. Payload sits 3 bytes in (2-byte ID `0x4489` + 1-byte size).
-            let pos = writer.stream_position()?;
-            ebml::write_float(&mut writer, ebml::DURATION, 0.0)?;
-            Some(pos + 3)
-        };
-        // Stamp the freemkv version so any muxed file is traceable to the build
-        // that produced it (surfaced as a media analyzer's "Writing
-        // application"/"library" field).
-        ebml::write_string(&mut writer, ebml::MUXING_APP, app)?;
-        ebml::write_string(&mut writer, ebml::WRITING_APP, app)?;
+        let w = &mut writer;
+        write_ebml_header(w)?;
+        // The unknown size stands until `finish` fills it in (a cut-short file keeps it).
+        ebml::write_id(w, ebml::SEGMENT)?;
+        ebml::write_unknown_size(w)?;
+        let segment_start = w.stream_position()?;
+        let seek_fixups = write_seekhead(w, !chapters.is_empty())?;
+        let mut element_offsets = vec![(ebml::INFO, w.stream_position()? - segment_start)];
+        let info_pos = ebml::start_master(w, ebml::INFO)?;
+        ebml::write_uint(w, ebml::TIMESTAMP_SCALE, TIMESTAMP_SCALE_NS as u64)?;
+        // An unknown duration (HD DVD) is filled in by `finish`: the last 8 bytes.
+        let known = duration_secs > 0.0;
+        let duration_ticks = duration_secs * 1_000_000_000.0 / TIMESTAMP_SCALE_NS as f64;
+        ebml::write_float(w, ebml::DURATION, if known { duration_ticks } else { 0.0 })?;
+        let duration_end = w.stream_position()?;
+        let duration_patch_pos = (!known).then(|| duration_end - 8);
+        ebml::write_string(w, ebml::MUXING_APP, app)?;
+        ebml::write_string(w, ebml::WRITING_APP, app)?;
         if let Some(t) = title {
-            ebml::write_string(&mut writer, ebml::TITLE, t)?;
+            ebml::write_string(w, ebml::TITLE, t)?;
         }
-        ebml::end_master(&mut writer, info_pos)?;
+        ebml::end_master(w, info_pos)?;
 
-        // Tracks
-        element_offsets.push((ebml::TRACKS, writer.stream_position()? - segment_start));
-        let tracks_pos = ebml::start_master(&mut writer, ebml::TRACKS)?;
+        element_offsets.push((ebml::TRACKS, w.stream_position()? - segment_start));
+        let tracks_pos = ebml::start_master(w, ebml::TRACKS)?;
         let mut track_uids: Vec<u64> = Vec::with_capacity(tracks.len());
         let mut channel_fixups: TrackMap<ChannelFixup> = TrackMap::new();
         let mut pgs_forced_fixups: TrackMap<PgsForcedFixup> = TrackMap::new();
@@ -361,124 +259,93 @@ impl<W: Write + Seek> MkvMuxer<W> {
         for (i, track) in tracks.iter().enumerate() {
             let track_uid = (i + 1) as u64 | 0x100_0000;
             track_uids.push(track_uid);
-            // Build the MVC (Blu-ray 3D) MVCDecoderConfigurationRecord ONCE per track;
-            // `None` for non-3D or malformed params. Single source of truth for the
-            // CodecPrivate mvcC extension, BlockAdditionMapping, and conformance flag.
-            let mvc_record = track
-                .mvc_params
-                .as_ref()
+            // `None` for a track that is not 3D, or with unusable parameter sets. It decides on
+            // the CodecPrivate extension, the mapping and the BlockAdditionals alike.
+            let mvc_record = (track.mvc_params.as_ref())
                 .and_then(|(sps, pps)| mvc_decoder_config_record(sps, pps));
+            let is_video = track.track_type == ebml::TRACK_TYPE_VIDEO;
             traits.push(TrackTraits {
-                is_video: track.track_type == ebml::TRACK_TYPE_VIDEO,
+                is_video,
                 is_subtitle: track.track_type == ebml::TRACK_TYPE_SUBTITLE,
                 is_vobsub: track.codec_id == ebml::CODEC_VOBSUB,
                 has_mvc_mapping: mvc_record.is_some(),
                 default_duration_ns: track.default_duration_ns,
             });
-            let entry_pos = ebml::start_master(&mut writer, ebml::TRACK_ENTRY)?;
-            ebml::write_uint(&mut writer, ebml::TRACK_NUMBER, (i + 1) as u64)?;
-            ebml::write_uint(&mut writer, ebml::TRACK_UID, track_uid)?;
-            ebml::write_uint(&mut writer, ebml::TRACK_TYPE, track.track_type)?;
-            if let Some(timing) = timings.get(i) {
-                if timing.codec_delay_ns > 0 {
-                    ebml::write_uint(&mut writer, ebml::CODEC_DELAY, timing.codec_delay_ns)?;
-                }
-                if timing.seek_preroll_ns > 0 {
-                    ebml::write_uint(&mut writer, ebml::SEEK_PRE_ROLL, timing.seek_preroll_ns)?;
-                }
+            let entry_pos = ebml::start_master(w, ebml::TRACK_ENTRY)?;
+            ebml::write_uint(w, ebml::TRACK_NUMBER, (i + 1) as u64)?;
+            ebml::write_uint(w, ebml::TRACK_UID, track_uid)?;
+            ebml::write_uint(w, ebml::TRACK_TYPE, track.track_type)?;
+            let timing = timings.get(i).copied().unwrap_or_default();
+            if timing.codec_delay_ns > 0 {
+                ebml::write_uint(w, ebml::CODEC_DELAY, timing.codec_delay_ns)?;
             }
-
+            if timing.seek_preroll_ns > 0 {
+                ebml::write_uint(w, ebml::SEEK_PRE_ROLL, timing.seek_preroll_ns)?;
+            }
             if mvc_record.is_some() {
-                ebml::write_uint(
-                    &mut writer,
-                    ebml::MAX_BLOCK_ADDITION_ID,
-                    BLOCK_ADD_ID_VALUE_MVC,
-                )?;
+                ebml::write_uint(w, ebml::MAX_BLOCK_ADDITION_ID, BLOCK_ADD_ID_VALUE_MVC)?;
             }
-            ebml::write_uint(&mut writer, ebml::FLAG_LACING, 0)?;
-            ebml::write_string(&mut writer, ebml::CODEC_ID, track.codec_id)?;
-            ebml::write_string(&mut writer, ebml::LANGUAGE, &track.language)?;
+            ebml::write_uint(w, ebml::FLAG_LACING, 0)?;
+            ebml::write_string(w, ebml::CODEC_ID, track.codec_id)?;
+            ebml::write_string(w, ebml::LANGUAGE, &track.language)?;
             let mut name_layout = None;
             if !track.name.is_empty() {
-                ebml::write_string(&mut writer, ebml::TRACK_NAME, &track.name)?;
+                ebml::write_string(w, ebml::TRACK_NAME, &track.name)?;
                 if track.codec_id == ebml::CODEC_TRUEHD && is_generated_truehd_name(&track.name) {
-                    name_layout = Some(writer.stream_position()? - 3);
+                    name_layout = Some(w.stream_position()? - 3);
                 }
             }
-
             if !track.is_default {
-                ebml::write_uint(&mut writer, ebml::FLAG_DEFAULT, 0)?;
+                ebml::write_uint(w, ebml::FLAG_DEFAULT, 0)?;
             }
-            if track.track_type == ebml::TRACK_TYPE_SUBTITLE && track.codec_id == ebml::CODEC_PGS {
-                // Record the offset of the FlagForced value (initial = scan/vendor flag), so
-                // PGS content can promote it to 1 at finish() if the track proves forced
-                // narrative.
-                let value_offset =
-                    write_byte_at(&mut writer, ebml::FLAG_FORCED, track.is_forced as u8)?;
-                pgs_forced_fixups.insert(
-                    i,
-                    PgsForcedFixup {
-                        value_offset,
-                        initial_forced: track.is_forced,
-                        tracker: packetizer::codec::pgs::ForcedTracker::new(),
-                    },
-                );
+            if track.codec_id == ebml::CODEC_PGS {
+                let value_offset = write_byte_at(w, ebml::FLAG_FORCED, track.is_forced.into())?;
+                let fixup = PgsForcedFixup {
+                    value_offset,
+                    initial_forced: track.is_forced,
+                    tracker: packetizer::codec::pgs::ForcedTracker::new(),
+                };
+                pgs_forced_fixups.insert(i, fixup);
             } else if track.is_forced {
-                ebml::write_uint(&mut writer, ebml::FLAG_FORCED, 1)?;
+                ebml::write_uint(w, ebml::FLAG_FORCED, 1)?;
             }
 
             // A_PCM defines no CodecPrivate; the LPCM parser's is BD re-mux metadata.
-            if let Some(ref cp) = track.codec_private
+            if let Some(cp) = &track.codec_private
                 && track.codec_id != ebml::CODEC_PCM_BE
             {
-                match mvc_record.as_ref() {
-                    // MVC (Blu-ray 3D) base track: CodecPrivate = base-view avcC + `mvcC`
-                    // extension, the track-level signal decoders read to recognise the
-                    // stereoscopic track (dependent view rides in BlockAdditional below).
+                match &mvc_record {
                     Some(record) => {
-                        let cp_mvc = mvc_codec_private(cp, record);
-                        ebml::write_binary(&mut writer, ebml::CODEC_PRIVATE, &cp_mvc)?;
+                        let cp = mvc_codec_private(cp, record);
+                        ebml::write_binary(w, ebml::CODEC_PRIVATE, &cp)?;
                     }
-                    // Non-MVC (2D/UHD/audio/…): write codec_private verbatim, unchanged.
-                    None => ebml::write_binary(&mut writer, ebml::CODEC_PRIVATE, cp)?,
+                    None => ebml::write_binary(w, ebml::CODEC_PRIVATE, cp)?,
                 }
             } else if track.codec_id == ebml::CODEC_AAC {
-                codec_private_reserves.insert(i, writer.stream_position()?);
-                writer.write_all(&ebml::void_element(CODEC_PRIVATE_RESERVE)?)?;
+                codec_private_reserves.insert(i, w.stream_position()?);
+                w.write_all(&ebml::void_element(CODEC_PRIVATE_RESERVE)?)?;
             }
 
-            // DefaultDuration — frame duration in nanoseconds
-            if track.default_duration_ns > 0 {
-                let ns = track.default_duration_ns;
-                if track.track_type == ebml::TRACK_TYPE_VIDEO && track.codec_id == ebml::CODEC_MPEG2
-                {
-                    // Wide enough for any rate `finish` may find; an EBML uint may have
-                    // leading zeros.
-                    let value_len = uint_len(ns).max(4);
-                    ebml::write_id(&mut writer, ebml::DEFAULT_DURATION)?;
-                    ebml::write_size(&mut writer, value_len as u64)?;
-                    let value_offset = writer.stream_position()?;
-                    writer.write_all(&ns.to_be_bytes()[8 - value_len..])?;
-                    frame_rate_fixups.insert(
-                        i,
-                        FrameRateFixup {
-                            value_offset,
-                            value_len,
-                            initial_ns: ns,
-                            frames: 0,
-                            min_pts_ns: i64::MAX,
-                            max_pts_ns: i64::MIN,
-                            timed: 0,
-                            shown_ns: 0,
-                            halves: 0,
-                        },
-                    );
-                } else {
-                    ebml::write_uint(&mut writer, ebml::DEFAULT_DURATION, ns)?;
-                }
+            let ns = track.default_duration_ns;
+            if ns > 0 && is_video && track.codec_id == ebml::CODEC_MPEG2 {
+                // Wide enough for any rate `finish` may find; an EBML uint may have leading
+                // zeros.
+                let value_len = uint_len(ns).max(4);
+                ebml::write_binary(
+                    w,
+                    ebml::DEFAULT_DURATION,
+                    &ns.to_be_bytes()[8 - value_len..],
+                )?;
+                let value_offset = w.stream_position()? - value_len as u64;
+                let fixup = FrameRateFixup::new(value_offset, value_len, ns);
+                frame_rate_fixups.insert(i, fixup);
+            } else if ns > 0 {
+                ebml::write_uint(w, ebml::DEFAULT_DURATION, ns)?;
             }
 
-            if track.track_type == ebml::TRACK_TYPE_VIDEO && track.pixel_width == 0 {
+            if is_video && track.pixel_width > 0 {
+                flag_interlaced_fixups.insert(i, write_video(w, track)?);
+            } else if is_video {
                 tracing::warn!(
                     target: "mkv",
                     track = i + 1,
@@ -486,208 +353,37 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 );
             }
 
-            // Video-specific
-            if track.track_type == ebml::TRACK_TYPE_VIDEO && track.pixel_width > 0 {
-                let vid_pos = ebml::start_master(&mut writer, ebml::VIDEO)?;
-                ebml::write_uint(&mut writer, ebml::PIXEL_WIDTH, track.pixel_width as u64)?;
-                ebml::write_uint(&mut writer, ebml::PIXEL_HEIGHT, track.pixel_height as u64)?;
-                // The file offsets of FlagInterlaced (1=interlaced, 2=progressive) and
-                // FieldOrder are kept for the whole-stream majority correction at finish().
-                let flag = ebml::interlaced_flag(track.interlaced) as u8;
-                let flag_offset = write_byte_at(&mut writer, ebml::FLAG_INTERLACED, flag)?;
-                let field_order_written =
-                    track.interlaced && track.field_order != ebml::FIELD_ORDER_UNDETERMINED;
-                let start = writer.stream_position()?;
-                if field_order_written {
-                    // `track.field_order` was set correctly before construction (the mux
-                    // stream reads the first coded picture's measured field order).
-                    ebml::write_uint(&mut writer, ebml::FIELD_ORDER, track.field_order as u64)?;
-                } else if track.codec_id == ebml::CODEC_MPEG2 {
-                    // Only MPEG-2 pictures measure a field order: reserve its size for finish().
-                    writer.write_all(&ebml::void_element(FIELD_ORDER_LEN)?)?;
-                }
-                let end = writer.stream_position()?;
-                let field_order_span = (end > start).then_some((start, end - start));
-                flag_interlaced_fixups.insert(
-                    i,
-                    FlagInterlacedFixup {
-                        value_offset: flag_offset,
-                        field_order_span,
-                        initial_field_order: field_order_written.then_some(track.field_order),
-                        initial_interlaced: track.interlaced,
-                        progressive_pics: 0,
-                        interlaced_pics: 0,
-                        tff_pics: 0,
-                        bff_pics: 0,
-                    },
+            if let Some(record) = &mvc_record {
+                let value = Some(BLOCK_ADD_ID_VALUE_MVC);
+                write_mapping(w, value, BLOCK_ADD_ID_TYPE_MVCC, record)?;
+            } else if let Some((s, p)) = &track.mvc_params {
+                tracing::warn!(
+                    target: "mkv",
+                    "MVC track: could not build MVCDecoderConfigurationRecord from the \
+                     dependent view's parameter sets (subset_sps={} B, pps={} B); \
+                     emitting no mvcC mapping — the 3D pairing will not be signalled.",
+                    s.len(),
+                    p.len(),
                 );
-                if track.display_width > 0 && track.display_height > 0 {
-                    ebml::write_uint(&mut writer, ebml::DISPLAY_WIDTH, track.display_width as u64)?;
-                    ebml::write_uint(
-                        &mut writer,
-                        ebml::DISPLAY_HEIGHT,
-                        track.display_height as u64,
-                    )?;
-                }
-                // Colour metadata (HDR). Open the Colour master when the track
-                // carries CICP signalling OR measured HDR10 static metadata.
-                if track.colour_matrix > 0 || track.colour_transfer > 0 || track.hdr10.is_some() {
-                    let col_pos = ebml::start_master(&mut writer, ebml::COLOUR)?;
-                    ebml::write_uint(
-                        &mut writer,
-                        ebml::MATRIX_COEFFICIENTS,
-                        track.colour_matrix as u64,
-                    )?;
-                    ebml::write_uint(
-                        &mut writer,
-                        ebml::TRANSFER_CHARACTERISTICS,
-                        track.colour_transfer as u64,
-                    )?;
-                    ebml::write_uint(&mut writer, ebml::PRIMARIES, track.colour_primaries as u64)?;
-                    ebml::write_uint(&mut writer, ebml::RANGE, track.colour_range as u64)?;
-                    // HDR10 static metadata — emitted ONLY when measured from the
-                    // bitstream SEI (never fabricated for SDR).
-                    if let Some(h) = track.hdr10 {
-                        write_hdr10(&mut writer, &h)?;
-                    }
-                    ebml::end_master(&mut writer, col_pos)?;
-                }
-                ebml::end_master(&mut writer, vid_pos)?;
             }
-
-            // Blu-ray 3D (MVC) signaling: BlockAdditionMapping carries the mvcC record
-            // so players recognise the dependent (right-eye) view riding as a
-            // per-frame BlockAdditional under this mapping (BlockAddIDValue = 2).
-            match (mvc_record.as_ref(), track.mvc_params.as_ref()) {
-                (Some(record), _) => {
-                    let map_pos = ebml::start_master(&mut writer, ebml::BLOCK_ADDITION_MAPPING)?;
-                    ebml::write_uint(
-                        &mut writer,
-                        ebml::BLOCK_ADD_ID_VALUE,
-                        BLOCK_ADD_ID_VALUE_MVC,
-                    )?;
-                    ebml::write_uint(&mut writer, ebml::BLOCK_ADD_ID_TYPE, BLOCK_ADD_ID_TYPE_MVCC)?;
-                    ebml::write_binary(&mut writer, ebml::BLOCK_ADD_ID_EXTRA_DATA, record)?;
-                    ebml::end_master(&mut writer, map_pos)?;
-                }
-                // `mvc_params` present but the record failed to build (malformed params):
-                // no mapping, `has_mvc_mapping` is already `false`, so
-                // BlockAdditionals are dropped — file stays conforming, no orphan BlockAddID.
-                (None, Some((s, p))) => {
-                    tracing::warn!(
-                        target: "mkv",
-                        "MVC track: could not build MVCDecoderConfigurationRecord from the \
-                         dependent view's parameter sets (subset_sps={} B, pps={} B); \
-                         emitting no mvcC mapping — the 3D pairing will not be signalled.",
-                        s.len(),
-                        p.len(),
-                    );
-                }
-                (None, None) => {}
+            if let Some(record) = &track.dv_config {
+                write_mapping(w, None, BLOCK_ADD_ID_TYPE_DVCC, record)?;
             }
-
-            // Dolby Vision signaling — BlockAdditionMapping is a child of the
-            // TrackEntry (sibling of Video). Carries the dvcC so players /
-            // analyzers recognise the track as Dolby Vision.
-            if let Some(ref dvcc) = track.dv_config {
-                let map_pos = ebml::start_master(&mut writer, ebml::BLOCK_ADDITION_MAPPING)?;
-                // BlockAddIDType = "dvcC" fourcc (DOVIDecoderConfigurationRecord).
-                ebml::write_uint(&mut writer, ebml::BLOCK_ADD_ID_TYPE, BLOCK_ADD_ID_TYPE_DVCC)?;
-                ebml::write_binary(&mut writer, ebml::BLOCK_ADD_ID_EXTRA_DATA, dvcc)?;
-                ebml::end_master(&mut writer, map_pos)?;
+            if track.track_type == ebml::TRACK_TYPE_AUDIO
+                && let Some(fixup) = write_audio(w, i + 1, track, name_layout)?
+            {
+                channel_fixups.insert(i, fixup);
             }
-
-            // Audio-specific
-            if track.track_type == ebml::TRACK_TYPE_AUDIO {
-                let source = match track.codec_id {
-                    ebml::CODEC_AC3 => Some(ChannelSource::Ac3),
-                    ebml::CODEC_MP2 => Some(ChannelSource::MpegLayerII(Default::default())),
-                    ebml::CODEC_DTS => Some(ChannelSource::Dts),
-                    ebml::CODEC_TRUEHD => Some(ChannelSource::TrueHd),
-                    ebml::CODEC_EAC3 => Some(ChannelSource::Eac3),
-                    _ => None,
-                };
-                // An unknown count (0) is left out, which Matroska reads as 1, rather than fabricated.
-                // Where the bitstream states it, that 1 is written as a placeholder to correct.
-                let channels = match (track.channels, &source) {
-                    (0, Some(_)) => 1,
-                    (n, _) => n,
-                };
-                let known_rate = track.sample_rate > 0.0;
-                if channels == 0 {
-                    tracing::warn!(
-                        target: "mkv",
-                        track = i + 1,
-                        "audio track's channel count is unknown; Channels is not written and players read it as 1"
-                    );
-                }
-                if known_rate || channels > 0 || track.bit_depth > 0 {
-                    let aud_pos = ebml::start_master(&mut writer, ebml::AUDIO)?;
-                    if known_rate {
-                        ebml::write_float(
-                            &mut writer,
-                            ebml::SAMPLING_FREQUENCY,
-                            track.sample_rate,
-                        )?;
-                    } else {
-                        tracing::warn!(
-                            target: "mkv",
-                            track = i + 1,
-                            "audio track's sample rate is unknown; SamplingFrequency is not written"
-                        );
-                    }
-                    if channels > 0 {
-                        // Capture the offset of the 1-byte Channels value so an AC-3, E-AC-3,
-                        // MP2, DTS or TrueHD track can correct it from its bitstream.
-                        let value_offset = write_byte_at(&mut writer, ebml::CHANNELS, channels)?;
-                        if let Some(source) = source {
-                            channel_fixups.insert(
-                                i,
-                                ChannelFixup {
-                                    value_offset,
-                                    claimed: track.channels,
-                                    written: channels,
-                                    settled: false,
-                                    tally: ChannelTally::default(),
-                                    core_tally: ChannelTally::default(),
-                                    source,
-                                    name_layout,
-                                },
-                            );
-                        }
-                    }
-                    if track.bit_depth > 0 {
-                        ebml::write_uint(&mut writer, ebml::BIT_DEPTH, track.bit_depth as u64)?;
-                    }
-                    ebml::end_master(&mut writer, aud_pos)?;
-                }
-            }
-
-            ebml::end_master(&mut writer, entry_pos)?;
+            ebml::end_master(w, entry_pos)?;
         }
-        ebml::end_master(&mut writer, tracks_pos)?;
+        ebml::end_master(w, tracks_pos)?;
 
-        // Chapters
         if !chapters.is_empty() {
-            element_offsets.push((ebml::CHAPTERS, writer.stream_position()? - segment_start));
-            let chapters_pos = ebml::start_master(&mut writer, ebml::CHAPTERS)?;
-            let edition_pos = ebml::start_master(&mut writer, ebml::EDITION_ENTRY)?;
-            for (i, ch) in chapters.iter().enumerate() {
-                let atom_pos = ebml::start_master(&mut writer, ebml::CHAPTER_ATOM)?;
-                ebml::write_uint(&mut writer, ebml::CHAPTER_UID, (i + 1) as u64)?;
-                let time_ns = (ch.time_secs * 1_000_000_000.0) as u64;
-                ebml::write_uint(&mut writer, ebml::CHAPTER_TIME_START, time_ns)?;
-                let display_pos = ebml::start_master(&mut writer, ebml::CHAPTER_DISPLAY)?;
-                ebml::write_string(&mut writer, ebml::CHAP_STRING, &ch.name)?;
-                ebml::write_string(&mut writer, ebml::CHAP_LANGUAGE, "und")?;
-                ebml::end_master(&mut writer, display_pos)?;
-                ebml::end_master(&mut writer, atom_pos)?;
-            }
-            ebml::end_master(&mut writer, edition_pos)?;
-            ebml::end_master(&mut writer, chapters_pos)?;
+            element_offsets.push((ebml::CHAPTERS, w.stream_position()? - segment_start));
+            write_chapters(w, chapters)?;
         }
 
-        let pos = writer.stream_position()?;
+        let pos = w.stream_position()?;
         let is_vfw =
             |t: &MkvTrack| t.track_type == ebml::TRACK_TYPE_VIDEO && t.codec_id == ebml::CODEC_VC1;
         let vfw_dts = if tracks.iter().any(is_vfw) {
@@ -710,10 +406,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             cluster_ts_ticks: 0,
             base_pts_ticks: None,
             last_pts_ticks: TrackMap::new(),
-            traits,
-            primary_video_track: tracks
-                .iter()
-                .position(|t| t.track_type == ebml::TRACK_TYPE_VIDEO),
+            primary_video_track: traits.iter().position(|t| t.is_video),
             continuity: TimelineContinuity::new(),
             lost: None,
             cues: Vec::new(),
@@ -723,13 +416,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
             pre_key: VecDeque::new(),
             pre_key_bytes: 0,
             waits_since_ns: None,
-            sound_driver: tracks
-                .iter()
-                .position(|t| {
-                    t.track_type != ebml::TRACK_TYPE_VIDEO
-                        && t.track_type != ebml::TRACK_TYPE_SUBTITLE
-                })
+            sound_driver: (traits.iter())
+                .position(|t| !t.is_video && !t.is_subtitle)
                 .unwrap_or(0),
+            traits,
             additionals_dropped: 0,
             origin_lead_ticks: 0,
             subtitle_open_end: TrackMap::new(),
@@ -760,7 +450,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     /// Fill a CodecPrivate reserved at header time. `Ok(false)` when the track
     /// had no reservation (already set, or not AAC) or `cp` does not fit.
     pub(crate) fn set_codec_private(&mut self, track: usize, cp: &[u8]) -> io::Result<bool> {
-        let Some(&pos) = self.codec_private_reserves.get(&track) else {
+        let Some(&pos) = self.codec_private_reserves.get(track) else {
             return Ok(false);
         };
         let mut rest = match CODEC_PRIVATE_RESERVE.checked_sub(3 + cp.len()) {
@@ -791,7 +481,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.writer.seek(std::io::SeekFrom::Start(pos))?;
         self.writer.write_all(&el)?;
         self.writer.seek(std::io::SeekFrom::Start(self.pos))?;
-        self.codec_private_reserves.remove(&track);
+        self.codec_private_reserves.remove(track);
         Ok(true)
     }
 
@@ -807,13 +497,10 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.dropped_pre_cluster += dropped;
     }
 
-    /// Attach an opening-frame capture (`--log-level 3`). The capture writes the
-    /// first ~100 coded frames per track to `<output>.opening.bin` and logs a
-    /// per-frame summary, so opening-GOP / menu issues are diagnosable from a
-    /// log + side file without the disc. `None` is a no-op (normal runs).
     pub(crate) fn set_opening_capture(&mut self, capture: Option<crate::diag::OpeningCapture>) {
         self.opening_capture = capture;
     }
+
     /// Drive seam correction from the title's PlayItem marks instead of inferring it from PTS
     /// jumps. Each clip is placed at the sum of the earlier clips' durations, so output runs
     /// exactly as long as the playlist says. A single clip is trimmed to its marks too. No-op
@@ -827,12 +514,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.lost = Some(lost);
     }
 
-    /// Write a single frame. `duration_ns = Some` emits a `BlockGroup` with
-    /// `BlockDuration` (e.g. PGS subtitles, so the on-screen bitmap is
-    /// removed at the right time); otherwise a plain `SimpleBlock`.
-    ///
-    /// TEST-ONLY wrapper over [`MkvMuxer::write_frame_at`] — production
-    /// calls `write_frame_at_with_padding` to preserve container trimming.
+    /// [`Self::write_frame_at_with_padding`] without padding, source or coding.
     #[cfg(any(test, feature = "test-util"))]
     pub fn write_frame(
         &mut self,
@@ -858,7 +540,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     /// [`Self::write_frame_at_with_padding`] without padding, its coding made from `scan`.
     #[allow(clippy::too_many_arguments)]
     #[cfg(any(test, feature = "test-util"))]
-    pub fn write_frame_at(
+    fn write_frame_at(
         &mut self,
         track_idx: usize,
         pts_ns: i64,
@@ -917,9 +599,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     ) -> io::Result<()> {
         // This picture's measured scan type, tallied for the FlagInterlaced majority.
         let scan = coding.as_ref().and_then(|c| c.field_order());
-        // --log-level 3: capture the first ~100 coded frames per track to the side file
-        // BEFORE any timeline mangling, with the parser's own PTS, so an opening-GOP
-        // issue is reconstructable offline. No-op/no alloc normally (capture = `None`).
+        // With the parser's own PTS.
         if let Some(cap) = self.opening_capture.as_mut() {
             cap.record(track_idx, pts_ns, keyframe, data);
         }
@@ -934,17 +614,14 @@ impl<W: Write + Seek> MkvMuxer<W> {
         };
 
         let is_video = traits.is_video;
-        // Clip-boundary epochs are driven by the PRIMARY video track only (not literal
-        // index 0 — M2TS/PMT can list audio first): a Dolby Vision EL's overlapping PTS
-        // would false-trigger a reset every GOP, inflating a 1-clip title to ~7h.
+        // Not by a Dolby Vision enhancement layer: its overlapping PTS would look like a clip
+        // boundary in every GOP.
         let is_sound = !is_video && !traits.is_subtitle;
         let drives_epoch = self
             .continuity
             .drives(track_idx, self.primary_video_track, is_sound);
 
-        // Map the raw PES PTS onto the continuous timeline FIRST: source PTS jumps
-        // backward at a clip boundary, so rebasing avoids non-monotonic timestamps.
-        // `None` = outside clip IN/OUT marks; dropping avoids duplicate content at a join.
+        // `None`: outside the clip's marks; kept, it would repeat content at a join.
         let Some(pts_ns) = self.continuity.map_picture(
             pts_ns,
             drives_epoch,
@@ -963,16 +640,14 @@ impl<W: Write + Seek> MkvMuxer<W> {
             if let Some(end) = self.max_block_ticks.get_mut(track_idx) {
                 *end = (*end).min(limit);
             }
-            if let Some(last) = self.last_pts_ticks.get_mut(&track_idx) {
+            if let Some(last) = self.last_pts_ticks.get_mut(track_idx) {
                 *last = (*last).min(limit);
             }
             self.drop_damaged_cues(track_idx, limit);
         }
-        // Tally this KEPT picture's measured scan type for the whole-stream
-        // FlagInterlaced majority (dropped-by-mark frames must not count). A
-        // picture with no scan signal (`None`) counts toward neither.
+        // Only kept pictures count.
         if let Some(scan) = scan
-            && let Some(fixup) = self.flag_interlaced_fixups.get_mut(&track_idx)
+            && let Some(fixup) = self.flag_interlaced_fixups.get_mut(track_idx)
         {
             use packetizer::codec::FieldOrder;
             match scan {
@@ -987,15 +662,12 @@ impl<W: Write + Seek> MkvMuxer<W> {
                 }
             }
         }
-        if let Some(f) = self.frame_rate_fixups.get_mut(&track_idx) {
+        if let Some(f) = self.frame_rate_fixups.get_mut(track_idx) {
             f.frames += 1;
             f.min_pts_ns = f.min_pts_ns.min(pts_ns);
             f.max_pts_ns = f.max_pts_ns.max(pts_ns);
-            f.halves += if coding.is_some_and(|c| c.nb_fields() == 1) {
-                1
-            } else {
-                2
-            };
+            let lone_field = coding.is_some_and(|c| c.nb_fields() == 1);
+            f.halves += if lone_field { 1 } else { 2 };
             if let Some(d) = duration_ns {
                 f.timed += 1;
                 f.shown_ns = f.shown_ns.saturating_add(d);

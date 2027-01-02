@@ -892,3 +892,93 @@ fn a_jar_beside_a_bad_sector_costs_a_few_failed_reads() {
     assert_eq!(failed, 5);
     assert!(read > 0, "{read}");
 }
+
+// A path leads to the first of two files of one name: the size of the second is not that file's.
+#[test]
+fn two_jars_of_one_name_cost_no_more_than_their_size() {
+    const BUDGET: u64 = 2 << 20;
+    let (first, second) = (dbp_jar(100_000), dbp_jar(100_001));
+    assert_ne!(first.len() % 2048, 0, "the first ends inside a sector");
+    let jars = vec![
+        file_with("A.jar", 40, 4000, first, true),
+        file_with("a.jar", 41, 5000, second, true),
+    ];
+    let bdmv = dir("BDMV", 20, vec![], vec![dir("JAR", 30, jars, vec![])]);
+    let (mut disc, udf) = mount(&dir("", 10, vec![], vec![bdmv]));
+    with_jar_cache(|| {
+        scan_cache(|cache| cache.reads_left = BUDGET);
+        let mut opened = Vec::new();
+        let _: Option<()> = visit_jars_limited(&mut disc, &udf, 0, |_, jar| {
+            opened.push(jar.is_some());
+            None
+        });
+        assert_eq!(opened, [true, true]);
+        let left = scan_cache(|cache| cache.reads_left).expect("in a scan");
+        assert!(left > BUDGET / 2, "{left}");
+    });
+}
+
+// A file that ends before the byte asked for, in the same sector, is read for it once.
+#[test]
+fn a_file_shorter_than_its_size_is_not_read_again_and_again() {
+    const BUDGET: u64 = 100 * 2048;
+    with_jar_cache(|| {
+        scan_cache(|cache| cache.reads_left = BUDGET);
+        let mut jar = ChunkReader::new(Cursor::new(vec![7u8; 100]), 2000);
+        jar.seek(SeekFrom::Start(150)).expect("seek");
+        let got = jar.read(&mut [0; 4]).map_err(|e| e.kind());
+        assert_eq!(got, Err(std::io::ErrorKind::UnexpectedEof));
+        assert_eq!(scan_cache(|cache| cache.reads_left), Some(BUDGET - 2048));
+    });
+}
+
+// Past the size that is read whole a jar has one way to be opened, and it is tried once.
+#[test]
+fn a_large_jar_that_is_no_zip_is_read_by_one_pass_of_a_scan() {
+    let name = ["00000.jar".to_string()];
+    let size = IN_MEMORY_JAR_BYTES + 1;
+    let (mut disc, udf) = crate::labels::read_budget_tests::repeats("JAR", &name, b"", size);
+    with_jar_cache(|| {
+        let _: Option<()> = visit_jars(&mut disc, &udf, |_, jar| {
+            assert!(jar.is_none());
+            None
+        });
+        let reads = disc.reads.len();
+        assert!(reads > 0);
+        for pass in DETECTORS {
+            assert!(!pass(&mut disc, &udf));
+        }
+        assert_eq!(disc.reads.len(), reads);
+    });
+}
+
+// A jar that cannot be opened in any way is not asked for again by a later pass of the scan. Its
+// bad sector is in the directory, and each read of that fails.
+#[test]
+fn a_jar_that_cannot_be_opened_is_read_by_one_pass_of_a_scan() {
+    type Pass = fn(&mut dyn SectorRead, &UdfFs) -> bool;
+    let visit: Pass = |disc, udf| visit_jars(disc, udf, |_, jar| Some(jar.is_some())) == Some(true);
+    for (len, first) in [
+        (16, DETECTORS[0]),
+        (200 * 1024, DETECTORS[0]),
+        (200 * 1024, visit),
+    ] {
+        let jar = dbp_jar(len);
+        let directory = memchr::memmem::find(&jar, CDFH_SIG).expect("directory") / 2048;
+        let (disc, udf) = disc_with_jar(jar);
+        let bad = PART_START + 4000 + directory as u32;
+        let mut disc = FaultyDisc::new(disc, &[bad], Fault::Sector, 0);
+        with_jar_cache(|| {
+            assert!(!first(&mut disc, &udf));
+            let failures = disc.failures;
+            assert!(failures > 0);
+            for pass in DETECTORS.into_iter().chain([visit]) {
+                assert!(!pass(&mut disc, &udf));
+            }
+            assert_eq!(
+                disc.failures, failures,
+                "a jar with {len} bytes of pictures"
+            );
+        });
+    }
+}

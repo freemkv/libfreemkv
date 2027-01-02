@@ -439,6 +439,7 @@ pub(super) struct AnnexB<'a> {
 }
 
 impl<'a> AnnexB<'a> {
+    /// Walk the NAL units of `es`, an Annex B stream.
     pub fn new(es: &'a [u8]) -> Self {
         Self {
             es,
@@ -738,6 +739,7 @@ fn min_gap(sorted: &[i64]) -> i64 {
         .unwrap_or(FALLBACK_FRAME_TICKS)
 }
 
+/// Builds small elementary streams for tests.
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_es;
 

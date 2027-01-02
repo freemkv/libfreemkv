@@ -6,7 +6,7 @@ use super::startcode::BitReader;
 
 /// AC-3 / E-AC-3 sample rates indexed by `fscod` (byte-4 bits 7-6).
 const FSCOD_RATES: [u32; 3] = [48_000, 44_100, 32_000];
-// Lowest `bsid` that is Annex-E (E-AC-3); 8 is AC-3, 9/10 are Annex D.
+/// Lowest `bsid` that is Annex-E (E-AC-3); 8 is AC-3, 9/10 are Annex D.
 pub const EAC3_MIN_BSID: u8 = 11;
 /// Width of the `dec3` `data_rate` field in bits (ETSI TS 102 366 Annex F.6.1).
 pub const DEC3_DATA_RATE_BITS: u32 = 13;
@@ -16,20 +16,28 @@ pub const DEC3_MAX_DATA_RATE_KBPS: u16 = (1 << DEC3_DATA_RATE_BITS) - 1;
 /// Decoded (E-)AC-3 stream parameters needed for the `dac3`/`dec3` config box
 /// and the audio sample entry.
 pub struct DolbyConfig {
+    /// Sample rate code.
     pub fscod: u8,
+    /// Bit stream identification: up to 10 is AC-3, above it E-AC-3.
     pub bsid: u8,
+    /// Kind of service (main, commentary, ...).
     pub bsmod: u8,
+    /// Channel mode of the first substream, without the LFE channel.
     pub acmod: u8,
+    /// The first substream has an LFE channel.
     pub lfeon: bool,
     /// AC-3 only: `bit_rate_code` (= `frmsizecod >> 1`). Unused for E-AC-3.
     pub bit_rate_code: u8,
     /// Nominal data rate in kbps for `dec3`: E-AC-3, or an AC-3 core with dependent substreams.
     /// 0 for plain AC-3.
     pub data_rate_kbps: u16,
+    /// Sample rate in Hz.
     pub sample_rate: u32,
+    /// Channels of the whole access unit, LFE included.
     pub channels: u16,
     /// E-AC-3 dependent substreams in the access unit, and their `chan_loc` bits.
     pub num_dep_sub: u8,
+    /// Channels that the dependent substreams add, as `dec3` states them.
     pub chan_loc: u16,
 }
 
@@ -40,7 +48,7 @@ impl DolbyConfig {
 }
 
 /// Parse the first (E-)AC-3 frame starting at the 0x0B77 syncword. Returns
-/// `None` if the frame is too short or the syncword is absent.
+/// `None` if the frame is too short, has no syncword or states a reserved sample rate.
 pub fn parse_dolby(frame: &[u8]) -> Option<DolbyConfig> {
     let f = &frame[find_ac3_sync(frame)?..];
     if f.len() < 6 {
@@ -114,7 +122,7 @@ fn parse_eac3(f: &[u8]) -> Option<DolbyConfig> {
     })
 }
 
-// (sample rate, audio blocks) of an E-AC-3 syncframe of at least 5 bytes.
+/// (sample rate, audio blocks) of an E-AC-3 syncframe of at least 5 bytes.
 pub fn eac3_rate_blocks(f: &[u8]) -> Option<(u32, u32)> {
     let fscod = (f[4] >> 6) & 0x03;
     // `fscod2` shares these bits with `numblkscod` when fscod == 3.
@@ -135,17 +143,17 @@ fn syncframe_bytes(f: &[u8]) -> usize {
     syncframe_size(f, (f[5] >> 3) & 0x1F)
 }
 
-// `chan_loc` of a dependent substream: its `chanmap`, after bsid, dialnorm and compr
-// (A/52 E.1.2.2). 0 without one: no location beyond the base.
-fn dependent_chan_loc(f: &[u8]) -> u16 {
+// The `chanmap` of a dependent substream, after bsid, dialnorm and compr (A/52 E.1.2.2), if it
+// has one.
+fn dependent_chanmap(f: &[u8]) -> Option<u16> {
     // The last bit read is the 90th; a cut frame reads as zeros.
     let mut head = [0u8; 12];
     let n = f.len().min(head.len());
     head[..n].copy_from_slice(&f[..n]);
-    chanmap_loc(&head).unwrap_or(0)
+    read_chanmap(&head)
 }
 
-fn chanmap_loc(f: &[u8]) -> Option<u16> {
+fn read_chanmap(f: &[u8]) -> Option<u16> {
     let mut r = BitReader::new(f);
     r.skip_bits(45 + 5)?; // dialnorm
     if r.read_bit()? == 1 {
@@ -160,10 +168,29 @@ fn chanmap_loc(f: &[u8]) -> Option<u16> {
     if r.read_bit()? == 0 {
         return None;
     }
-    let m = r.read_bits(16)?;
-    // chanmap flags 5..=12 are chan_loc bits 0..=7; LFE2 (flag 14) is bit 8.
-    let loc = (0..8u32).fold(0u32, |a, j| a | (((m >> (10 - j)) & 1) << j));
-    Some((loc | ((m & 2) << 7)) as u16)
+    Some(r.read_bits(16)? as u16)
+}
+
+// The `chan_loc` bits of a `chanmap`: its flags 5..=12 are bits 0..=7; LFE2 (flag 14) is bit 8.
+fn chanmap_loc(m: u16) -> u16 {
+    let loc = (0..8u32).fold(0u16, |a, j| a | (((m >> (10 - j)) & 1) << j));
+    loc | ((m & 2) << 7)
+}
+
+// The locations `acmod` and `lfeon` name, as a `chanmap` (flag 0, the left channel, is the top
+// bit). A lone surround channel is Cs.
+fn acmod_chanmap(acmod: u8, lfeon: bool) -> u16 {
+    const MAPS: [u16; 8] = [
+        0xA000, 0x4000, 0xA000, 0xE000, 0xA100, 0xE100, 0xB800, 0xF800,
+    ];
+    MAPS[usize::from(acmod & 7)] | u16::from(lfeon)
+}
+
+// Channels a `chanmap` names.
+fn chanmap_channels(m: u16) -> u16 {
+    // Flags 5, 6, 9, 10, 11 and 13 are pairs: Lc/Rc, Lrs/Rrs, Lsd/Rsd, Lw/Rw, Lvh/Rvh, Lts/Rts.
+    const PAIRS: u16 = 0x0674;
+    (m.count_ones() + (m & PAIRS).count_ones()) as u16
 }
 
 // `bsmod` of an independent substream, behind the mixing metadata (ETSI TS 102 366 V1.4.1
@@ -253,7 +280,7 @@ pub fn dolby_channels(au: &[u8]) -> Option<u8> {
     parse_frame_set(au).and_then(|c| u8::try_from(c.channels).ok())
 }
 
-// Describe a whole access unit: the first syncframe plus the dependent substreams after it.
+/// Describe a whole access unit: the first syncframe plus the dependent substreams after it.
 pub fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
     let mut c = parse_dolby(frame)?;
     let first = &frame[find_ac3_sync(frame)?..];
@@ -261,6 +288,7 @@ pub fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
     if total == 0 {
         return Some(c);
     }
+    let mut map = acmod_chanmap(c.acmod, c.lfeon);
     // Stops at the next independent substream: a following frame set or second programme.
     while let Some(f) = first.get(total..) {
         let size = syncframe_bytes(f);
@@ -268,11 +296,15 @@ pub fn parse_frame_set(frame: &[u8]) -> Option<DolbyConfig> {
             break;
         }
         c.num_dep_sub = (c.num_dep_sub + 1).min(15);
-        c.chan_loc |= dependent_chan_loc(f);
+        let own = dependent_chanmap(f);
+        c.chan_loc |= own.map_or(0, chanmap_loc);
+        // Without a `chanmap` its own coding mode names its channels.
+        map |= own.unwrap_or_else(|| acmod_chanmap(f[4] >> 1, f[4] & 1 == 1));
         total += size;
     }
     if c.num_dep_sub > 0 {
-        c.channels += chan_loc_channels(c.chan_loc);
+        // The substreams may repeat the base's channels, so each location counts once.
+        c.channels = chanmap_channels(map);
         let samples = if c.bsid < EAC3_MIN_BSID {
             1536
         } else {

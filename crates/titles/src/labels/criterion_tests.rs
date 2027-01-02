@@ -1,5 +1,5 @@
 use super::super::NO_STN_SLOT;
-use super::super::bdj_feature::tests::{LOOSE_ICB, cut_list, loose_disc, shown};
+use super::super::bdj_feature::tests::{LOOSE_ICB, cut_list, loose_disc, shown, utf16};
 use super::*;
 use crate::labels::Confidence::{self, High, Medium};
 use udf::Fault;
@@ -142,8 +142,12 @@ fn every_number_of_a_type_can_be_given() {
 
 // What `parse` gives for these two files.
 fn parsed(sp: &str, pc: Option<&str>) -> Option<(String, Confidence)> {
-    let mut files = vec![("streamproperties.xml", sp.as_bytes())];
-    files.extend(pc.map(|pc| ("playbackconfig.xml", pc.as_bytes())));
+    parsed_bytes(sp.as_bytes(), pc.map(str::as_bytes))
+}
+
+fn parsed_bytes(sp: &[u8], pc: Option<&[u8]>) -> Option<(String, Confidence)> {
+    let mut files = vec![("streamproperties.xml", sp)];
+    files.extend(pc.map(|pc| ("playbackconfig.xml", pc)));
     let (mut disc, udf) = loose_disc(&files);
     let got = parse(&mut disc, &udf)?;
     Some((shown(&got.labels), got.confidence))
@@ -187,6 +191,17 @@ fn parse_numbers_the_streams_by_the_map() {
     ] {
         assert_eq!(parsed(sp, Some(&pc)), Some((want.to_string(), High)));
     }
+}
+
+#[test]
+fn either_file_may_be_utf16() {
+    let sp = info("Audio", "a0", "ENG", "", "") + &info("Audio", "a1", "FRA", "", "");
+    let pc = config(&[("AudioStreams", "2", "a0"), ("AudioStreams", "1", "a1")]);
+    let want = Some(("A2 eng, A1 fra".to_string(), High));
+    let got = parsed_bytes(&utf16(&sp), Some(pc.as_bytes()));
+    assert_eq!(got, want, "streamproperties.xml");
+    let got = parsed_bytes(sp.as_bytes(), Some(&utf16(&pc)));
+    assert_eq!(got, want, "playbackconfig.xml");
 }
 
 #[test]
@@ -248,7 +263,13 @@ fn a_lost_map_leaves_only_the_labels_a_language_can_prove() {
 
 #[test]
 fn guessed_numbers_keep_no_label_the_language_check_cannot_reject() {
-    for (first, second) in [("ENG", ""), ("ENG", "UND"), ("FRE", "FRA")] {
+    for (first, second) in [
+        ("ENG", ""),
+        ("ENG", "UND"),
+        ("FRE", "FRA"),
+        // A general code, and one of the languages it covers.
+        ("ZHO", "CMN"),
+    ] {
         let sp =
             info("Audio", "a0", first, "", "") + &info("Audio", "a1", second, "COMMENTARY", "");
         assert_eq!(parsed(&sp, Some("")), None, "{first} {second:?}");

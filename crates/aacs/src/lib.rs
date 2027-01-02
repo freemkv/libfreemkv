@@ -22,7 +22,7 @@ pub mod variant;
 
 // The quotes the spec tests check against: one copy for the workspace.
 #[cfg(test)]
-#[path = "../../../src/spec/mod.rs"]
+#[path = "../../../tests/spec/mod.rs"]
 #[allow(dead_code)]
 mod spec;
 

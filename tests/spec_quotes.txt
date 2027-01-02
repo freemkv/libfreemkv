@@ -1,4 +1,4 @@
-# The spec-quote registry: one line per `libfreemkv::spec` quote, `<id>\t<passage>`.
+# The spec-quote registry: one line per quote in `tests/spec`, `<id>\t<passage>`.
 # The passage is the unelided, rendered source text a const's " … " fragments come
 # from (radix subscripts as ₂/₁₆, ⊕ for XOR, curly quotes as printed). A trailing
 # `\t// …` comment is not part of the passage: `test-only reference` (rule 9), or

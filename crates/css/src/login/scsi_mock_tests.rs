@@ -155,7 +155,7 @@ pub(crate) enum Ev {
     Cleanup(Vec<u8>),
 }
 
-/// A cancellable host, as libfreemkv's adapter behaves (stop-design-v5 §2.3,
+/// A cancellable host, as the engine's adapter behaves (stop-design-v5 §2.3,
 /// §2.4): after a cancel, `execute` refuses with 0xFF / no sense and
 /// `execute_cleanup` still runs. Wraps a drive emulator `inner`.
 pub(crate) struct StopFake<T> {

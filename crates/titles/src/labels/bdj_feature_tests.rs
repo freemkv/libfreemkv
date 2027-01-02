@@ -83,6 +83,12 @@ pub(in crate::labels) fn build_disc_with(
     mount(&dir("", 10, vec![], vec![bdmv]))
 }
 
+// `text` in UTF-16, behind its byte order mark.
+pub(in crate::labels) fn utf16(text: &str) -> Vec<u8> {
+    let units = std::iter::once(0xFEFF).chain(text.encode_utf16());
+    units.flat_map(u16::to_le_bytes).collect()
+}
+
 // The place of /BDMV/JAR/00000, for `cut_list`.
 pub(in crate::labels) const LOOSE_ICB: u32 = 56;
 
@@ -205,6 +211,8 @@ fn a_property_names_the_feature_playlist() {
         "feature.playlist=bd://0.PLAYLIST:00800.MARK:00001",
         // The first line names a playlist that is not on the disc.
         "feature.playlist=00012\nmain.feature.playlist=00800\n",
+        // `java.util.Properties` writes a colon in a value with a backslash.
+        r"feature.id=bd\://0.PLAYLIST\:00800",
     ] {
         let want = Some(FeaturePlaylistHint::for_playlist(800));
         assert_eq!(props_hint(text, &|id| id == 800), want, "{text}");
@@ -235,13 +243,18 @@ fn a_property_of_something_else_names_no_feature_playlist() {
 }
 
 #[test]
-fn mpls_stats_counts_only_audio_streams() {
-    let mut streams = vec![stn_entry(0x1100, b"\x83\x61eng")];
-    streams.extend((0x1200..0x1203).map(|pid| stn_entry(pid, b"\x90eng")));
+fn mpls_stats_counts_only_primary_audio_streams() {
+    let audio = |pid| stn_entry(pid, b"\x83\x61eng");
+    let subtitle = |pid| stn_entry(pid, b"\x90eng");
+    // The list of the audio has one of them twice and a subtitle too. Last is secondary audio,
+    // with its empty list of the audio it plays with.
+    let mut streams = vec![audio(0x1100), audio(0x1100), subtitle(0x1203)];
+    streams.extend((0x1200..0x1203).map(subtitle));
+    streams.push([audio(0x1A00), vec![0, 0]].concat());
     let item = play_item(
         b"00000",
         0..7000 * 45_000,
-        [0, 1, 3, 0, 0, 0, 0, 0],
+        [0, 3, 3, 0, 1, 0, 0, 0],
         &streams,
     );
     let list = mpls(&[item], &[]);
@@ -252,11 +265,11 @@ fn mpls_stats_counts_only_audio_streams() {
 }
 
 #[test]
-fn real_playlist_ids_requires_five_digit_stems() {
+fn a_real_playlist_has_a_five_digit_stem() {
     let names = ["800.mpls", "0800a.mpls", "+0800.mpls", "00801.mpls"];
     let playlists = names.map(|name| (name, build_mpls(60, 1))).to_vec();
     let (_disc, udf) = build_disc(playlists, vec![], vec![]);
-    assert_eq!(real_playlist_ids(&udf), HashSet::from([801]));
+    assert!(real_playlists(&udf).eq([(801, "00801.mpls")]));
 }
 
 #[test]
@@ -335,10 +348,23 @@ fn the_constants_of_a_class_name_the_feature() {
 #[test]
 fn only_the_jars_of_autostart_apps_are_searched() {
     let autostart = || build_bdjo(&[(1, "00000", "")]);
-    for (what, bdjos, want) in [
-        ("the one app", vec![("00000.bdjo", autostart())], Some(800)),
+    let longer = || xlet_jar(&["00801.mpls"]);
+    for (what, other_jar, bdjos, want) in [
+        (
+            "the one app",
+            longer(),
+            vec![("00000.bdjo", autostart())],
+            Some(800),
+        ),
+        (
+            "an unreadable jar of no such app",
+            b"not a zip".to_vec(),
+            vec![("00000.bdjo", autostart())],
+            Some(800),
+        ),
         (
             "an app that does not start by itself",
+            longer(),
             vec![(
                 "00000.bdjo",
                 build_bdjo(&[(1, "00000", ""), (2, "00009", "")]),
@@ -347,6 +373,7 @@ fn only_the_jars_of_autostart_apps_are_searched() {
         ),
         (
             "an unreadable BDJO, which may name any jar",
+            longer(),
             vec![
                 ("00000.bdjo", autostart()),
                 ("00001.bdjo", b"garbage".to_vec()),
@@ -356,7 +383,7 @@ fn only_the_jars_of_autostart_apps_are_searched() {
     ] {
         let jars = vec![
             ("00000.jar", xlet_jar(&["00800.mpls"])),
-            ("00009.jar", xlet_jar(&["00801.mpls"])),
+            ("00009.jar", other_jar),
         ];
         let disc = build_disc(two_features(), jars, bdjos);
         assert_eq!(resolved(disc, &[]), want, "{what}");
@@ -457,6 +484,31 @@ fn candidates_past_the_read_budget_abstain() {
     }
 }
 
+// The feature, and playlists too short for a title: what the menu walk names after a scan, and how
+// many playlists it reads.
+#[test]
+fn a_playlist_the_scan_read_is_not_read_again() {
+    let after_scan = |short: usize| {
+        let names: Vec<String> = (0..short).map(|i| format!("{:05}.mpls", 100 + i)).collect();
+        let mut playlists = vec![("00800.mpls", build_mpls(7000, 6))];
+        playlists.extend(names.iter().map(|n| (n.as_str(), build_mpls(20, 2))));
+        let constants: Vec<&str> = playlists.iter().map(|(name, _)| *name).collect();
+        let jars = vec![("00000.jar", xlet_jar(&constants))];
+        // Each is one sector, with one between them.
+        let first = PART_START + 2000;
+        let data = first..first + 2 * playlists.len() as u32;
+        let (disc, udf) = build_disc(playlists, jars, vec![]);
+        let mut disc = FaultyDisc::new(disc, &[], Fault::Sector, 0);
+        let (titles, kept) = crate::bluray::scan_bluray_titles(&mut disc, &udf).expect("scan");
+        disc.reads.clear();
+        let hint = crate::labels::resolve_feature_hint(&mut disc, &udf, None, &titles, &kept);
+        let reads = disc.reads.iter().filter(|&l| data.contains(l)).count();
+        (hint.and_then(|h| h.playlist_id), reads)
+    };
+    let got = [1, MAX_STAT_READS + 1].map(after_scan);
+    assert_eq!(got, [(Some(800), 0), (Some(800), 0)]);
+}
+
 #[test]
 fn a_cut_title_is_not_scored_by_its_length() {
     let cut = cut_mpls(40, 2);
@@ -466,15 +518,28 @@ fn a_cut_title_is_not_scored_by_its_length() {
     ];
     let jar = xlet_jar(&["00800.mpls", "00801.mpls"]);
     let (mut disc, udf) = build_disc(playlists, vec![("00000.jar", jar)], vec![]);
-    let mut kept = crate::mpls::Playlists::default();
-    let parsed = crate::mpls::parse(&cut).expect("what is left of it");
-    kept.keep("00800.mpls", parsed);
     let mut title = crate::DiscTitle::empty();
     title.playlist = "00800.mpls".into();
     title.playlist_id = 800;
     title.duration_secs = 40.0;
-    let hint = crate::labels::resolve_feature_hint(&mut disc, &udf, None, &[title], &kept);
-    assert_eq!(hint, None);
+    let titles = [title];
+    // Also when the scan had no room to keep the playlist.
+    for full in [false, true] {
+        let mut kept = crate::mpls::Playlists::default();
+        if full {
+            let streams = vec![Default::default(); 65_536];
+            let other = crate::mpls::Playlist {
+                streams,
+                ..Default::default()
+            };
+            kept.keep("00900.mpls", other);
+        }
+        let parsed = crate::mpls::parse(&cut).expect("what is left of it");
+        kept.keep("00800.mpls", parsed);
+        assert_eq!(kept.streams("00800.mpls").is_none(), full);
+        let hint = crate::labels::resolve_feature_hint(&mut disc, &udf, None, &titles, &kept);
+        assert_eq!(hint, None, "{full}");
+    }
 }
 
 // `jar` with a byte of the first `text` in it flipped, so that its entry fails the CRC check.
@@ -513,6 +578,7 @@ fn an_unreadable_jar_or_class_gives_no_guess() {
 
 const DCX: &[u8] = br#"<dcx><disc><playlist id="00800" name="feature" durs="7000">
     <audio id="01" lang="eng"/><audio id="02" lang="fra"/></playlist></disc></dcx>"#;
+const PLAYLISTS: &[u8] = br#"<playlist name="Feature" id="00800" aud="eng,fra" duration="7000"/>"#;
 const PROPS: &[u8] = b"feature.playlist.id=00800\n";
 
 // A jar with a manifest and a class that names 00801.
@@ -530,7 +596,12 @@ fn a_feature_manifest_that_cannot_be_read_is_not_replaced_by_a_guess() {
         body.resize(MAX_MANIFEST_BYTES + 16, b' ');
         body
     };
+    let absent = |manifest: &[u8]| {
+        let text = String::from_utf8_lossy(manifest);
+        text.replace("00800", "00012").into_bytes()
+    };
     let dcx = |body: &[u8]| jar_with_manifest("00000/dcx.xml", body);
+    let list = |body: &[u8]| jar_with_manifest("00000/playlists.xml", body);
     let props = |body: &[u8]| jar_with_manifest("app.properties", body);
     let good = stored_zip_of(&[("app.properties", PROPS.to_vec())]);
     for (what, jars, want, warns) in [
@@ -542,6 +613,12 @@ fn a_feature_manifest_that_cannot_be_read_is_not_replaced_by_a_guess() {
             false,
         ),
         ("damaged", vec![damaged(dcx(DCX), b"durs=")], None, true),
+        (
+            "a damaged playlists.xml",
+            vec![damaged(list(PLAYLISTS), b"duration=")],
+            None,
+            true,
+        ),
         ("oversized", vec![dcx(&oversized(DCX))], None, true),
         (
             "damaged, and a readable one in a later jar",
@@ -564,7 +641,19 @@ fn a_feature_manifest_that_cannot_be_read_is_not_replaced_by_a_guess() {
         ),
         (
             "a playlist that is not on the disc",
-            vec![props(b"feature.playlist.id=00012\n")],
+            vec![props(&absent(PROPS))],
+            Some(801),
+            false,
+        ),
+        (
+            "a dcx.xml playlist that is not on the disc",
+            vec![dcx(&absent(DCX))],
+            Some(801),
+            false,
+        ),
+        (
+            "a playlists.xml playlist that is not on the disc",
+            vec![list(&absent(PLAYLISTS))],
             Some(801),
             false,
         ),
@@ -574,8 +663,7 @@ fn a_feature_manifest_that_cannot_be_read_is_not_replaced_by_a_guess() {
         let (got, events) = capture(|| resolved(disc, &[]));
         assert_eq!(got, want, "{what}");
         let warned = events.iter().any(|e| {
-            e.level == tracing::Level::WARN
-                && e.field("entry").is_some_and(|v| v.contains("dcx.xml"))
+            e.level == tracing::Level::WARN && e.field("entry").is_some_and(|v| v.contains(".xml"))
         });
         assert_eq!(warned, warns, "{what}: {events:?}");
     }
@@ -635,6 +723,73 @@ fn a_spent_inflate_budget_gives_no_guess() {
     assert_eq!(resolve_with_budget(&mut disc, &udf, &[], 8), None);
 }
 
+#[test]
+fn the_log_says_once_why_nothing_is_guessed() {
+    let names: Vec<String> = (0..1100).map(|i| format!("{i:05}.mpls")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let unknown = &names[..MAX_STAT_READS + 1];
+    let short = unknown.iter().map(|name| (*name, build_mpls(20, 2)));
+    let unreadable = vec![("00800.mpls", b"not an mpls".to_vec())];
+    let good = || xlet_jar(&["00800.mpls"]);
+    let bad_manifest = damaged(jar_with_manifest("00000/dcx.xml", DCX), b"durs=");
+    let much = INFLATE_BUDGET;
+    for (what, playlists, jar, budget, want) in [
+        ("a guess", two_features(), good(), much, None),
+        (
+            "an unreadable manifest",
+            two_features(),
+            bad_manifest,
+            much,
+            Some("an embedded manifest cannot be read"),
+        ),
+        (
+            "an unreadable jar",
+            two_features(),
+            b"not a zip".to_vec(),
+            much,
+            Some("a jar cannot be read"),
+        ),
+        (
+            "a spent budget",
+            two_features(),
+            good(),
+            8,
+            Some("the jars hold more than is searched"),
+        ),
+        (
+            "more than MAX_CANDIDATES",
+            two_features(),
+            xlet_jar(&names),
+            much,
+            Some("the menus name too many playlists"),
+        ),
+        (
+            "an unreadable playlist",
+            unreadable,
+            good(),
+            much,
+            Some("playlist 00800 cannot be read"),
+        ),
+        (
+            "more than MAX_STAT_READS",
+            short.collect(),
+            xlet_jar(unknown),
+            much,
+            Some("the menus name too many playlists the scan did not keep"),
+        ),
+    ] {
+        let (mut disc, udf) = build_disc(playlists, vec![("00000.jar", jar)], vec![]);
+        let (hint, events) = capture(|| resolve_with_budget(&mut disc, &udf, &[], budget));
+        let told = events
+            .iter()
+            .filter(|e| e.message().contains("not guessed"));
+        let told: Vec<_> = told.map(|e| (e.level, e.field("why"))).collect();
+        let line = want.map(|why| (tracing::Level::WARN, Some(why)));
+        assert_eq!(told, Vec::from_iter(line), "{what}");
+        assert_eq!(hint.is_some(), want.is_none(), "{what}");
+    }
+}
+
 // After an unreadable jar no class is inflated any more: the budget is left for manifests.
 #[test]
 fn an_unreadable_jar_does_not_spend_the_manifest_budget() {
@@ -665,7 +820,7 @@ fn the_candidate_playlists_are_read_within_a_budget() {
     let list = build_mpls(7000, 6);
     let (mut disc, udf) = repeats("PLAYLIST", &twelve(".mpls"), &list, 64 << 20);
     let ids: HashSet<u16> = (0..12).collect();
-    assert!(tier2_score(&mut disc, &udf, &ids, &ids, &[]).is_none());
+    assert!(tier2_score(&mut disc, &udf, &ids, &ids, &[]).is_err());
     let read = data_sectors(&disc);
     assert!(read <= MAX_SECTORS, "{read}");
 }

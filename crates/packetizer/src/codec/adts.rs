@@ -20,7 +20,7 @@ const ADTS_SAMPLE_RATE_VALID: [u32; 16] = [
 const ADTS_HEADER_BYTES: usize = 7;
 
 // Frame length of a valid ADTS header, with no parser state touched. `None` without the sync,
-// with a reserved field, or with a frame length shorter than its headers.
+// with a reserved field, or with a frame length that leaves nothing behind its headers.
 pub(super) fn adts_frame_len(data: &[u8]) -> Option<usize> {
     // Need the full 7-byte fixed+variable header to read frame_length.
     if data.len() < ADTS_HEADER_BYTES {
@@ -41,11 +41,11 @@ pub(super) fn adts_frame_len(data: &[u8]) -> Option<usize> {
         return None;
     }
     // [§8.1.1.2] frame_length: "Length of the frame including headers and error_check in
-    // bytes", so at least 7, or 9 with the CRC ("protection_absent" '0').
+    // bytes", so more than 7, or 9 with the CRC: a raw_data_block() is never empty.
     let frame_length =
         (usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | usize::from(data[5] >> 5);
     let header_bytes = if data[1] & 0x01 == 0 { 9 } else { 7 };
-    (frame_length >= header_bytes).then_some(frame_length)
+    (frame_length > header_bytes).then_some(frame_length)
 }
 
 // [13818-7 §8.1.1.1] adts_fixed_header(): "does not change from frame to frame." Keyed on its
@@ -130,6 +130,7 @@ pub fn adts_frame(template: [u8; ADTS_HEADER_BYTES], raw: &[u8], blocks: u8) -> 
     Some([&h[..], raw].concat())
 }
 
+/// Cuts an AAC track with ADTS headers into frames.
 pub struct AdtsParser {
     pub(super) frames: AudioFrames,
     config: Option<Vec<u8>>,
@@ -146,6 +147,7 @@ impl Default for AdtsParser {
 }
 
 impl AdtsParser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             frames: AudioFrames::new(
@@ -155,8 +157,8 @@ impl AdtsParser {
                     frame_len: adts_frame_len,
                     fixed: adts_fixed_key,
                     frame_ns: adts_frame_ns,
-                    // [13818-7 §8.1.1.2] frame_length "including headers": at least 7 bytes.
-                    min_frame: ADTS_HEADER_BYTES,
+                    // [13818-7 §8.1.1.2] frame_length "including headers": more than 7 bytes.
+                    min_frame: ADTS_HEADER_BYTES + 1,
                     min_header: ADTS_HEADER_BYTES,
                     unframed: true,
                 },
@@ -169,7 +171,8 @@ impl AdtsParser {
     }
 }
 
-// Validate and size the ADTS frame at the slice head, recording its AudioSpecificConfig.
+// Validate and size the ADTS frame at the slice head, recording its AudioSpecificConfig once it
+// is whole.
 fn adts_header(
     data: &[u8],
     config: &mut Option<Vec<u8>>,
@@ -183,15 +186,27 @@ fn adts_header(
     let channels = ((data[2] & 1) << 2) | (data[3] >> 6);
     let skip = if data[1] & 1 == 0 { 9 } else { 7 };
     let blocks = data[6] & 3;
+    // [§8.1.1.2] "Number of raw_data_block()'s ... is equal to number_of_raw_data_blocks_in_frame
+    // + 1", and [§8.2.1.1] each holds "audio data for a time period of 1024 samples".
+    let header = Header {
+        bytes,
+        skip,
+        samples: 1024 * (u32::from(blocks) + 1),
+        rate: ADTS_SAMPLE_RATE_VALID[usize::from(rate_index)],
+    };
+    // Its header may still prove false: it says nothing of the track before the frame is here.
+    if data.len() < bytes {
+        return Some(header);
+    }
     // With a CRC, multi-block frames keep per-block CRC words in the payload, so refuse them.
     // Without one the blocks' bounds are not coded: the frame goes out whole.
     if blocks > 0 && skip == 9 {
-        if config.is_none() && !std::mem::replace(&mut warned[0], true) {
+        if !std::mem::replace(&mut warned[0], true) {
             tracing::warn!(target: "packetizer", pid, "AAC frames with a CRC and several raw data blocks are not supported; they are dropped");
         }
         return None;
     }
-    if blocks > 0 && data.len() >= bytes && !std::mem::replace(&mut warned[1], true) {
+    if blocks > 0 && !std::mem::replace(&mut warned[1], true) {
         tracing::warn!(target: "packetizer", pid, "AAC frames hold several raw data blocks; each frame is stored whole, as one access unit");
     }
     // The ASC replaces the ADTS header (payload carries no header/CRC).
@@ -202,7 +217,7 @@ fn adts_header(
         (rate_index << 7) | (channels << 3),
     ];
     // channel_configuration 0: the layout is an in-band PCE, which the ASC must carry.
-    let pce = if channels == 0 && data.len() >= bytes {
+    let pce = if channels == 0 {
         adts_pce(&data[skip..bytes])
     } else {
         None
@@ -210,29 +225,20 @@ fn adts_header(
     let full = |pce: &Option<Vec<u8>>| [&base[..], pce.as_deref().unwrap_or(&[])].concat();
     match config {
         None => *config = Some(full(&pce)),
-        // Counted once, when the frame is whole.
         Some(first)
-            if data.len() >= bytes
-                && (first[..2] != base
-                    || (first.len() > 2 && pce.as_ref().is_some_and(|p| first[2..] != p[..]))) =>
+            if first[..2] != base
+                || (first.len() > 2 && pce.as_ref().is_some_and(|p| first[2..] != p[..])) =>
         {
             if *changes == 0 {
                 tracing::warn!(target: "packetizer", pid, "AAC config changed mid-stream; keeping the first");
             }
             *changes += 1;
         }
-        // Seeded before the PCE was in view: upgrade to the PCE-bearing form.
+        // Seeded by a frame without a PCE: upgrade to the PCE-bearing form.
         Some(first) if first.len() == 2 && pce.is_some() => *first = full(&pce),
         Some(_) => {}
     }
-    // [§8.1.1.2] "Number of raw_data_block()'s ... is equal to number_of_raw_data_blocks_in_frame
-    // + 1", and [§8.2.1.1] each holds "audio data for a time period of 1024 samples".
-    Some(Header {
-        bytes,
-        skip,
-        samples: 1024 * (u32::from(blocks) + 1),
-        rate: ADTS_SAMPLE_RATE_VALID[usize::from(rate_index)],
-    })
+    Some(header)
 }
 
 // Bit copier from a raw_data_block into an ASC-side buffer.

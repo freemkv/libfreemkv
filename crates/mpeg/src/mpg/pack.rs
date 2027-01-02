@@ -1,6 +1,6 @@
 //! Byte-level builders of the program stream layer: pack header, system header, program
 //! stream map (with its descriptors and CRC_32), PES headers and padding. Every field
-//! layout is the H.222.0 (2000) syntax quoted in `src/spec/mpg.rs`.
+//! layout is the H.222.0 (2000) syntax quoted in `tests/spec/mpg.rs`.
 
 /// Every pack is this long (mpg-output-design v5 §2.3 "Fixed **2048-byte packs**", J9).
 pub const PACK_BYTES: usize = 2048;
@@ -19,6 +19,7 @@ pub(crate) const MAX_PACK_STUFFING: usize = 7;
 pub(crate) const RATE_BOUND: u32 = 0x3F_FFFF;
 
 pub(crate) const PSM_ID: u8 = crate::consts::pes_stream_id::PROGRAM_STREAM_MAP;
+/// `stream_id` of the packets that carry AC-3, DTS, LPCM and subtitles.
 pub const PRIVATE_STREAM_1: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_1;
 pub(crate) const PADDING_STREAM: u8 = crate::consts::pes_stream_id::PADDING_STREAM;
 pub(crate) const VIDEO_ID: u8 = crate::consts::pes_stream_id::VIDEO;
@@ -95,8 +96,11 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 /// One elementary stream entry of the program stream map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PsmEntry {
+    /// What the stream is (ISO 13818-1 Table 2-34).
     pub stream_type: u8,
+    /// The `stream_id` of its packets.
     pub stream_id: u8,
+    /// Its descriptors, as they stand in the map.
     pub descriptors: Vec<u8>,
 }
 
@@ -150,7 +154,7 @@ pub(crate) fn hierarchy_descriptor(kind: u8, layer: u8, embedded: u8) -> [u8; 6]
 }
 
 /// `ISO_639_language_descriptor()` (tag 10, MS-24) with `audio_type` 0 (undefined), or
-/// `None` when `lang` is not three ISO 8859-1 letters.
+/// `None` when `lang` is not three ASCII letters.
 pub(crate) fn iso639_descriptor(lang: &str) -> Option<[u8; 6]> {
     // MS-24: one 24-bit ISO_639_language_code and an 8-bit audio_type.
     let b = lang.as_bytes();
@@ -219,6 +223,7 @@ pub struct PesFields {
     pub dts: Option<u64>,
     /// `(P-STD_buffer_scale, P-STD_buffer_size)` (MS-11, MS-13, MS-21).
     pub pstd: Option<(bool, u16)>,
+    /// The payload begins with an access unit.
     pub data_alignment: bool,
 }
 

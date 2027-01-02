@@ -26,6 +26,17 @@ pub(super) fn fullbox(box_type: &[u8; 4], version: u8, flags: u32, body: &[u8]) 
     bx(box_type, &full)
 }
 
+/// The `(value, bits)` fields as bytes, the first one in the top bits. A value keeps the bits
+/// that fit. The bits make whole bytes, 16 at most.
+pub(super) fn pack(fields: &[(u128, u32)]) -> Vec<u8> {
+    let (mut all, mut len) = (0u128, 0);
+    for &(value, bits) in fields {
+        all = (all << bits) | (value & ((1 << bits) - 1));
+        len += bits as usize;
+    }
+    all.to_be_bytes()[16 - len / 8..].to_vec()
+}
+
 /// The body of a counted table: `entry_count`, then the rows.
 pub(super) fn counted<const N: usize>(rows: impl Iterator<Item = [u8; N]>) -> Vec<u8> {
     let mut body = vec![0; 4];

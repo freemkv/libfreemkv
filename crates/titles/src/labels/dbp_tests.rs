@@ -1,7 +1,9 @@
 use super::super::Confidence::{High, Medium};
 use super::super::bdj_feature::tests::{build_class, build_disc_with, shown};
 use super::*;
+use crate::test_util::audio_stream;
 use crate::test_util::bluray::{disc_with_jar, stored_zip_of};
+use crate::{AudioStream, Codec, DiscTitle, Stream};
 use std::io::Cursor;
 
 const ATMOS: &str = "LTextField,Audio1,English Dolby Atmos,Fontstrip_Composite,296,763,275,25,left";
@@ -75,6 +77,50 @@ fn a_text_field_names_its_stream() {
         ),
     ] {
         assert_eq!(scanned(constants), want);
+    }
+}
+
+// A variant takes the place of the name in the label, so the object audio has to come with it.
+#[test]
+fn the_object_audio_of_a_track_is_shown_beside_its_variant() {
+    for (text, codec, want) in [
+        ("English Dolby Atmos", Codec::TrueHd, "English Dolby Atmos"),
+        (
+            "Castilian Spanish Dolby Digital",
+            Codec::Ac3,
+            "(Castilian) Dolby Digital 2.0",
+        ),
+        // This codec carries none.
+        (
+            "Castilian Spanish Dolby Atmos",
+            Codec::Ac3,
+            "(Castilian) Dolby Digital 2.0",
+        ),
+        (
+            "Castilian Spanish Dolby Atmos",
+            Codec::TrueHd,
+            "(Castilian) Dolby Atmos",
+        ),
+        (
+            "Castilian Spanish DTS:X",
+            Codec::DtsHdMa,
+            "(Castilian) DTS:X",
+        ),
+    ] {
+        let label = make_label(1, text.to_string(), StreamLabelType::Audio);
+        let track = AudioStream {
+            language: label.language.as_str().into(),
+            ..audio_stream(0x1100, codec)
+        };
+        let mut titles = [DiscTitle {
+            duration_secs: 7200.0,
+            streams: vec![Stream::Audio(track)],
+            ..DiscTitle::empty()
+        }];
+        let kept = crate::mpls::Playlists::default();
+        crate::labels::apply_labels(&[label], &mut titles, &kept);
+        let shown: Vec<&str> = titles[0].audio_streams().map(|a| &*a.label).collect();
+        assert_eq!(shown, [want], "{text} on {codec:?}");
     }
 }
 

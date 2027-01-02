@@ -1,8 +1,8 @@
 [package]
 name = "freemkv-aacs"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "MIT"
 description = "Parse AACS files, log in to the drive, derive keys and decrypt Blu-ray, UHD and HD DVD content"
 repository = "https://github.com/freemkv/libfreemkv"

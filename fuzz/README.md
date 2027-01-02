@@ -1,7 +1,7 @@
 # Fuzzing
 
 This cargo-fuzz workspace exercises untrusted inputs without device or network I/O.
-Run on an EC2 worker with the repository's sibling path patches configured:
+Run on an EC2 worker:
 
 ```sh
 cargo +nightly fuzz run parsers -- -max_total_time=600 -timeout=10 -rss_limit_mb=4096 -max_len=65536

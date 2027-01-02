@@ -10,142 +10,9 @@
 
 # libfreemkv
 
-Rust library for 4K UHD / Blu-ray / DVD optical drives. Drive access, disc scanning, stream labels, AACS decryption, CSS decryption, and content reading in one crate. Drive-level unlocking is handled internally; consumers work with disc access and decryption only.
-
-DVDs (CSS) decrypt out of the box. Blu-ray and UHD (AACS) require disc-specific volume unique keys, supplied by the consumer (e.g. via [freemkv-keysources](https://github.com/freemkv/freemkv-keysources), which owns `keydb.cfg` lookup and download). libfreemkv itself never reads `keydb.cfg` or downloads keys, and no AACS key material is compiled in.
-
-Drive prep (`init()`) handles unlocking internally via the `freemkv-unlock` crate, and clients never see it. When no drive unlock applies, the library rips via the host-certificate AACS handshake, which is in the crate `aacs`.
-
-The library outputs structured data and numeric error codes, never English text, so any UI or localization can be built on top.
-
-[Changelog](CHANGELOG.md). [Roadmap](ROADMAP.md). Part of the [freemkv](https://github.com/freemkv) project.
-
-## Install
-
-Consumed by git tag (not published to crates.io):
-
-```toml
-[dependencies]
-libfreemkv = { git = "https://github.com/freemkv/libfreemkv", tag = "vX.Y.Z" }
-```
-
-Cargo features:
-
-- `rip` (default): the full library, including disc parsing, decryption and muxing.
-- `scsi` (default): the crate `drive` and the error types only. Use
-  `default-features = false, features = ["scsi"]` for a transport-only build.
-- `test-util`: `libfreemkv::test_util` fixtures for consumers' tests. Dev-dependency use only.
-- `keyproof`: exposes `aacs::content::unit_key_opens`, a one-bit key check that never returns plaintext. Off by default.
-
-## Quick Start
-
-```rust
-use libfreemkv::{Disc, ScanOptions, find_drive, init_drive};
-
-// Find and open an optical drive
-let mut drive = find_drive().expect("no optical drive found");
-drive.wait_ready()?;               // wait for disc
-init_drive(&mut drive)?;           // unlock + prep (handled internally)
-
-// Scan disc: UDF, playlists, streams, AACS
-let disc = Disc::scan(&mut drive, &ScanOptions::default())?;
-
-for title in &disc.titles {
-    println!("{} - {} streams", title.duration_display(), title.streams.len());
-}
-
-// Mux any source URL to any output URL
-let opts = libfreemkv::MuxOptions::default();
-let ctx = libfreemkv::Ctx::default(); // halt, events, loss counters for the run
-let done = libfreemkv::mux_url("iso://Disc.iso", None, "mkv://Movie.mkv", &opts, &ctx)?;
-assert!(done.completed && done.undelivered_streams.is_empty());
-```
-
-To open a specific device instead of the first drive, use `Drive::open(Path::new("/dev/sg4"))`.
-Read-speed calibration is part of `init_drive()`; `Drive::probe_disc()` does nothing and is kept for existing callers.
-
-### Multi-pass recovery rip
-
-The sweep/patch strategy, ddrescue mapfile, damage classification and
-multipass loop live in the `freemkv-engine` crate (`freemkv_engine::{copy, sweep, patch}`).
-
-libfreemkv keeps the layers underneath: the raw single-shot read
-(`Drive::read`) and the SCSI-fact translation (`SenseFamily`) that the engine's
-strategy is built on. The dependency runs engine to libfreemkv, so this crate
-cannot call into it. Front-ends get recovery from the engine directly.
-
-## What It Does
-
-- **Drive access:** open, identify, internal unlock and prep, speed control, eject
-- **Disc scanning:** UDF 2.50 filesystem, MPLS playlists, CLPI clip info, DVD IFO
-- **Stream labels:** 7 BD-J format parsers (Paramount, Criterion, Pixelogic, CTRM, DBP, Deluxe, Fox)
-- **AACS decryption:** content decryption from supplied keys (1.0 and 2.0 bus decryption)
-- **Content reading:** adaptive batch reads with automatic decryption
-- **Stream I/O:** one stream pipeline for reading and writing any format
-
-### Streams
-
-URLs use the `scheme://path` format. Bare paths are rejected.
-
-| Scheme | Input | Output | Transport |
-|--------|-------|--------|-----------|
-| `disc://` | Yes | -- | Optical drive via SCSI (live Read policy: adaptive batches, recovery read, skip or fail) |
-| `iso://` / `dir://` | Yes | Whole disc only | Disc image file or folder (image Read policy) |
-| `mkv://` (MkvStream) | Yes | Yes | Matroska container |
-| `mp4://` | Yes | Yes | MP4 container |
-| `mpg://` | Yes | Yes | MPEG program stream |
-| `m2ts://` (M2tsStream) | Yes | Yes | BD transport stream with FMKV metadata header |
-| `network://` (NetworkStream) | Yes (listen) | Yes (connect) | TCP with FMKV metadata header |
-| `stdio://` (StdioStream) | Yes (stdin) | Yes (stdout) | Raw byte pipe |
-| `null://` (NullStream) | -- | Yes | Discard sink (byte counter for benchmarks) |
-
-`iso://` and `dir://` are written by whole-disc copies (`freemkv_engine::copy`, `Disc::extract_tree`), not by `output()`, which
-refuses them with `StreamReadOnly`.
-
-There are also output-only schemes for per-track files (`demux://`, `video://`, `audio://`, `sub://`) and for
-side files (`fvi://`, `chapters://`, `json://`).
-
-Inputs implement `PesSource` (`read()`) and outputs `PesSink` (`write()`); a format that is both implements both. `open_source()` / `input()` open every input URL (`disc://` included) and `output()` every other output URL.
-
-### Keys
-
-DVDs (CSS) decrypt out of the box, with no external key file needed.
-
-Blu-rays and UHD (AACS) require Unit Keys passed in via `ScanOptions`/`KeySpec`. libfreemkv does not read `keydb.cfg` or fetch keys itself. That is the consumer's job (see [freemkv-keysources](https://github.com/freemkv/freemkv-keysources)). No AACS key material is compiled into the binary.
-
-## Architecture
-
-```text
-Drive                  - open, identify, init, single-shot read
-  ├── ScsiTransport    - SG_IO (Linux), IOKit (macOS), SPTI (Windows), CAM (FreeBSD)
-  └── unlock_bridge    - private seam to the freemkv-unlock crate (firmware)
-                         and the drive logins of the crates aacs and css
-
-Disc                   - scan titles, streams, AACS/CSS state
-  ├── UDF reader       - Blu-ray UDF 2.50 with metadata partitions
-  ├── MPLS parser      - playlists → titles + clips + streams
-  ├── CLPI parser      - clip info → EP map → sector extents
-  ├── IFO parser       - DVD title sets, PGC chains, cell addresses
-  ├── Labels           - 7 BD-J format parsers (detect + parse)
-  ├── AACS             - key resolution + content decryption
-  └── CSS              - DVD CSS (bus auth → player-key disc crack → known-plaintext title-key attack)
-
-Streams                - one PES pipeline
-  ├── Source           - open_source(url): drive, image, folder, file, socket, pipe
-  ├── Read stage       - extents → chunks under the source's ReadPolicy (live | image)
-  ├── Decrypt stage    - AACS / CSS, content-detected, damage blanked and counted
-  ├── Demux            - TS / PS → PES (one demux for every sector source)
-  ├── PesSource/PesSink - read()/write() PES frames
-  ├── MkvStream        - MKV mux/demux
-  ├── Mp4Sink          - MP4 output
-  ├── M2tsStream       - BD transport stream
-  ├── NetworkStream    - TCP with FMKV metadata header
-  ├── StdioStream      - stdin/stdout pipe
-  └── NullStream       - discard sink
-```
-
-Parts that are of use without a drive are crates of their own in this repository. libfreemkv
-re-exports what it used to offer itself:
+Ten Rust crates to read optical discs: 4K UHD, Blu-ray, HD DVD and DVD. Each is of use on its own.
+[freemkv-engine](https://github.com/freemkv/freemkv-engine) puts them together: it scans a disc, finds its keys, reads,
+decrypts and converts it. The programs of [freemkv](https://github.com/freemkv/freemkv) are built on that.
 
 | Crate | Purpose |
 |---|---|
@@ -160,28 +27,32 @@ re-exports what it used to offer itself:
 | [`titles`](crates/titles) | Finds a disc's titles and its main film: the title model, and the parsers of IFO, MPLS, CLPI and XPL |
 | [`udf`](crates/udf) | Read the UDF file system of a disc or an image: the tree, files, and where they lie |
 
+Each has a README with an example. The crates give structured data and errors of their own; message texts for users and
+numeric error codes are made by the engine.
+
 C libraries with the functions of libdvdcss, libudfread and libaacs are in
 [`videolan_compat`](videolan_compat). They are independent implementations and not made by VideoLAN.
 
-Build API documentation with `cargo doc --workspace --no-deps --open`. The public
-[FVI format specification](https://freemkv.org/docs/fvi-format/) describes exported video indexes.
-[TROUBLESHOOTING.md](TROUBLESHOOTING.md) covers common drive problems, such as USB-SATA bridge issues.
+[Changelog](CHANGELOG.md). [Roadmap](ROADMAP.md).
 
-## Error Codes
+## Install
 
-All errors are structured with numeric codes. No user-facing English text; applications format their own messages.
+None of the crates is on crates.io. They all have the version of the release and are taken by its git tag:
 
-| Range | Category |
-|-------|----------|
-| E1xxx | Device errors (not found, permission) |
-| E2xxx | Profile errors (unsupported drive) |
-| E3xxx | Unlock errors (failed, signature) |
-| E4xxx | SCSI errors (command failed, timeout) |
-| E5xxx | I/O errors |
-| E6xxx | Disc format errors |
-| E7xxx | AACS errors |
-| E8xxx | KEYDB update errors |
-| E9xxx | Stream / mux errors (URL, PES, ISO, pipeline, demux) |
+```toml
+[dependencies]
+udf = { package = "freemkv-udf", git = "https://github.com/freemkv/libfreemkv", tag = "vX.Y.Z" }
+```
+
+Build the documentation of all with `cargo doc --workspace --exclude freemkv-compat-aacs --no-deps --open`.
+
+**Coming from the crate `libfreemkv`?** It is part of `freemkv-engine` since 1.9.0: what was `libfreemkv::X` is
+`freemkv_engine::X`.
+
+## Keys
+
+DVDs (CSS) decrypt without any key file. Blu-ray, UHD and HD DVD (AACS) need the keys of the disc, which you supply, for
+example with [freemkv-keysources](https://github.com/freemkv/freemkv-keysources). No key material is in this repository.
 
 ## Platform Support
 
@@ -194,52 +65,26 @@ All errors are structured with numeric codes. No user-facing English text; appli
 
 ## Contributing
 
-Run `freemkv info disc:// --share` with the [freemkv CLI](https://github.com/freemkv/freemkv) to capture your drive's identity for contribution. Drive-unlock profiles are maintained in the [freemkv-unlock](https://github.com/freemkv/freemkv-unlock) repository.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Before you push:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --tests
+cargo test --workspace --doc
+```
+
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md) covers common drive problems, such as USB-SATA bridges.
 
 ## What this is NOT
 
-- **No bundled AACS or CSS keys.** No AACS key material is compiled into the
-  crate. Blu-ray/UHD unit keys are supplied by the consumer at runtime (e.g. via
-  [freemkv-keysources](https://github.com/freemkv/freemkv-keysources)'s
-  `keydb.cfg` lookup). libfreemkv never reads `keydb.cfg` or downloads keys.
-- **Not published to crates.io.** The crate is `publish = false`. It is consumed
-  by git tag or path only (see [Install](#install)), so there is no crates.io
-  version, docs.rs page, or download count.
-- **No independent security audit.** No external or third-party security audit
-  has been performed. [SECURITY.md](SECURITY.md) is an assurance case authored by
-  the project, not an attestation by an outside auditor.
-- **CSS is legacy, weak crypto.** DVD CSS is handled solely for format
-  interoperability with existing discs. It is a broken cipher by modern
-  standards and is not, and should not be treated as, a security mechanism.
+- **No independent security audit.** [SECURITY.md](SECURITY.md) is an assurance case by the project itself.
+- **CSS is no protection.** It is a broken cipher, handled only to read discs that exist.
 
 ## Minimum Supported Rust Version
 
-The minimum supported Rust version (MSRV) is **1.88**, declared as
-`rust-version` in [`Cargo.toml`](Cargo.toml) and enforced in CI on every change.
-
-## Validation
-
-Run `cargo test --tests`, `cargo fmt --check`, and
-`cargo clippy --all-targets -- -D warnings` before pushing.
-
-The FFmpeg interoperability workflow runs on `qa` pushes or manual dispatch.
-With FFmpeg/ffprobe installed, run:
-
-```sh
-cargo test --release --lib ffmpeg_ -- --ignored --nocapture
-```
-
-It generates synthetic PGS/video/audio fixtures and checks decoded content,
-timing and decoder warnings. Set `FREEMKV_FFMPEG_ARTIFACT_DIR` to retain local
-fixtures; CI retains fixtures and logs for 14 days. Real-disc QA is separate.
-
-FFmpeg runs as an installed executable; we do not link or distribute its
-binaries. This use is permitted by its software licenses; codec patent rights
-are separate. See [FFmpeg legal guidance](https://ffmpeg.org/legal.html).
-
-MKV remuxing preserves decoder delay and frame padding locally. Network/stdio
-PES serialization does not carry that metadata. Direct `PesFrame` constructors
-must set `discard_padding_ns` to zero unless preserving trimming.
+The minimum supported Rust version (MSRV) is **1.88**, declared as `rust-version` in [`Cargo.toml`](Cargo.toml) and
+enforced in CI on every change.
 
 ## License
 

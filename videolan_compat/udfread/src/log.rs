@@ -1,4 +1,4 @@
-//! Messages, which go to the program's function, a file or stderr, and nowhere unless asked for.
+//! Messages: errors unless the program wants more or less, to its function, a file or stderr.
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fmt;
@@ -22,7 +22,6 @@ pub struct Log {
 
 #[derive(Clone)]
 enum Sink {
-    Nowhere,
     Stderr,
     File(Arc<File>),
     Program(Logger, Ctx),
@@ -36,8 +35,7 @@ struct Ctx(*mut c_void);
 unsafe impl Send for Ctx {}
 
 impl Log {
-    /// As UDFREAD_LOG, UDFREAD_TRACE and UDFREAD_LOG_FILE say; without them nothing is printed
-    /// until the program asks for it.
+    /// As UDFREAD_LOG, UDFREAD_TRACE and UDFREAD_LOG_FILE say.
     pub fn from_env() -> Self {
         let set = |name| std::env::var_os(name).is_some();
         let level = match (set("UDFREAD_TRACE"), set("UDFREAD_LOG")) {
@@ -46,20 +44,10 @@ impl Log {
             (false, false) => ERROR,
         };
         let file = std::env::var_os("UDFREAD_LOG_FILE").and_then(|path| File::create(path).ok());
-        let sink = match file {
-            Some(file) => Sink::File(Arc::new(file)),
-            None if level > ERROR => Sink::Stderr,
-            None => Sink::Nowhere,
-        };
         Log {
             level: AtomicI32::new(level),
-            sink: Mutex::new(sink),
+            sink: Mutex::new(file.map_or(Sink::Stderr, |file| Sink::File(Arc::new(file)))),
         }
-    }
-
-    #[cfg(test)]
-    pub fn is_silent(&self) -> bool {
-        matches!(*self.sink.lock().expect("sink"), Sink::Nowhere)
     }
 
     /// Sends the messages to the program, or to stderr without a function.
@@ -68,44 +56,37 @@ impl Log {
         *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = sink;
     }
 
-    /// Prints the messages up to `level` from now on.
-    pub fn set_level(&self, level: c_int) {
-        self.level.store(level, Ordering::Relaxed);
-        let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
-        if level > NONE && matches!(*sink, Sink::Nowhere) {
-            *sink = Sink::Stderr;
-        }
+    /// Prints the messages up to `level` from now on. `None` for one that is none.
+    pub fn set_level(&self, level: c_int) -> Option<()> {
+        let known = (NONE..=TRACE).contains(&level);
+        known.then(|| self.level.store(level, Ordering::Relaxed))
     }
 
-    pub fn error(&self, what: fmt::Arguments) {
-        self.print(ERROR, "udfread ERROR: ", what);
+    /// What `done` gave, or a message that it did not work.
+    pub fn ok<T, E: fmt::Display>(&self, what: &str, done: Result<T, E>) -> Option<T> {
+        done.map_err(|e| self.print(ERROR, format_args!("cannot {what}: {e}")))
+            .ok()
     }
 
-    pub fn info(&self, what: fmt::Arguments) {
-        self.print(INFO, "udfread LOG  : ", what);
-    }
-
-    pub fn trace(&self, what: fmt::Arguments) {
-        self.print(TRACE, "udfread TRACE: ", what);
-    }
-
-    fn print(&self, level: c_int, prefix: &str, what: fmt::Arguments) {
+    pub fn print(&self, level: c_int, what: fmt::Arguments) {
+        let kind = match level {
+            ERROR => "ERROR",
+            INFO => "LOG  ",
+            _ => "TRACE",
+        };
         if self.level.load(Ordering::Relaxed) >= level {
-            self.write(&format!("{prefix}{what}\n"));
+            self.write(&format!("udfread {kind}: {what}\n"));
         }
     }
 
     /// Writes `line` whatever the level is.
     pub fn write(&self, line: &str) {
         // Not held while the program's function runs, which may call back.
-        let sink = self
-            .sink
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
+        let to = sink.clone();
+        drop(sink);
         // Nobody can be told that a message was lost.
-        let _ = match sink {
-            Sink::Nowhere => Ok(()),
+        let _ = match to {
             Sink::Stderr => io::stderr().write_all(line.as_bytes()),
             Sink::File(file) => (&*file).write_all(line.as_bytes()),
             Sink::Program(logger, ctx) => {

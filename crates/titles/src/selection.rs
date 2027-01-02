@@ -10,13 +10,16 @@
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EpisodeEvidence {
+    /// No list of episodes was proven.
     #[default]
     Unknown,
     /// A verified producer must annotate EVERY scanned title with the same roster
     /// and total title count, including nonmembers. Partial or conflicting records
     /// require review. `roster` identifies the producer and authored source/table.
     Authored {
+        /// What names the list and where it came from.
         roster: std::sync::Arc<str>,
+        /// How many titles the disc has.
         title_count: usize,
         /// Zero-based authored program order; `None` outside the roster. Exact
         /// presentation aliases share one ordinal; distinct programs occupy
@@ -30,8 +33,11 @@ pub enum EpisodeEvidence {
 /// compare content without knowing the format. Units and scales compare only within one disc.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContentSegment {
+    /// What the span lies in: a clip, or the whole disc.
     pub unit: crate::ClipId,
+    /// Where it starts.
     pub start: u64,
+    /// Where it ends; not in the span itself.
     pub end: u64,
 }
 
@@ -90,6 +96,7 @@ impl ContentSegment {
 pub struct TitleSelectionEvidence {
     /// Authored content in play order; empty when the backend cannot describe it exactly.
     pub segments: Vec<ContentSegment>,
+    /// Whether the title is one of a list of episodes.
     pub episodes: EpisodeEvidence,
     /// PIDs of tracks stored in this title that its own DVD track table leaves out: another
     /// version of the same video lists them (say, the other language's). They come after

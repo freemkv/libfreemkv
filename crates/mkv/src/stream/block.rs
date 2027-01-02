@@ -16,9 +16,7 @@ use std::io::{self, Read};
 pub(super) struct Group {
     pub(super) block: Option<Vec<u8>>,
     pub(super) duration_ticks: Option<u64>,
-    // Keyframe-ness of a BlockGroup is carried ONLY by ReferenceBlock's
-    // presence — SimpleBlock's 0x80 bit is reserved (always 0) here,
-    // so reading it broke every MPEG-2 frame (always this path).
+    // Not a keyframe. The keyframe bit of a SimpleBlock is reserved here.
     pub(super) has_reference: bool,
     pub(super) discard_padding_ns: i64,
     // BlockAdditions (count, bytes), tallied only if the Block itself is kept.
@@ -47,9 +45,7 @@ pub(super) fn read_block_group(r: &mut impl Read, size: u64) -> io::Result<Group
             }
             ebml::BLOCK_DURATION => g.duration_ticks = Some(read_uint_bounded(r, cs)?),
             ebml::REFERENCE_BLOCK => {
-                // Presence alone is the signal — this Block
-                // references another, so it is not a keyframe.
-                // The offset value itself is not needed here.
+                // Presence alone is the signal.
                 g.has_reference = true;
                 skip_bytes(r, cs)?;
             }
@@ -78,20 +74,12 @@ pub(super) const LACING_EBML: u8 = 0b11;
 // `(value, octet width)`. `None` on truncation or width > 8 octets. Lacing sizes and
 // `block_vint`'s track numbers both use it.
 pub(super) fn lace_vint(d: &[u8]) -> Option<(u64, usize)> {
-    let first = *d.first()?;
-    if first == 0 {
-        return None; // width > 8 octets — not representable here
-    }
-    let width = first.leading_zeros() as usize + 1; // 1..=8
-    if d.len() < width {
-        return None;
-    }
-    // Strip the VINT_MARKER bit, then fold in the remaining octets big-endian.
-    let mut v = (first as u64) & (0xFFu64 >> width);
-    for &b in &d[1..width] {
-        v = (v << 8) | b as u64;
-    }
-    Some((v, width))
+    let width = d.first()?.leading_zeros() as usize + 1;
+    let mut b = [0u8; 8];
+    b.get_mut(8usize.checked_sub(width)?..)?
+        .copy_from_slice(d.get(..width)?);
+    // Without the marker bit.
+    Some((u64::from_be_bytes(b) & ((1 << (7 * width)) - 1), width))
 }
 
 /// Read one SIGNED EBML lacing VINT. Per RFC 9559 §10.3.3 the signed value is
@@ -116,20 +104,12 @@ pub(super) fn split_lacing(lacing: u8, body: &[u8]) -> Option<Vec<&[u8]>> {
     let mut pos = 0usize;
     match lacing {
         LACING_FIXED => {
-            // §10.3.4: no sizes are stored; every frame MUST have the same size,
-            // deduced from the Block's total size. A body that does not divide
-            // evenly is malformed.
-            if rest.len() % n != 0 {
+            // §10.3.4: no sizes are stored; every frame has the same. Empty frames are
+            // malformed too.
+            if rest.is_empty() || rest.len() % n != 0 {
                 return None;
             }
-            let each = rest.len() / n;
-            // `each == 0` is malformed, not "n empty frames" — 0 % n == 0 passes the
-            // divisibility check above, and `chunks` on an empty slice yields nothing,
-            // so unrejected this silently dropped the whole lace with no error.
-            if each == 0 {
-                return None;
-            }
-            return Some(rest.chunks(each).take(n).collect());
+            return Some(rest.chunks(rest.len() / n).collect());
         }
         LACING_XIPH => {
             // §10.3.2: each size is a run of 0xFF octets (255 each) terminated
@@ -173,14 +153,14 @@ pub(super) fn split_lacing(lacing: u8, body: &[u8]) -> Option<Vec<&[u8]>> {
     let last = payload.len().checked_sub(declared)?;
     sizes.push(last);
 
-    let mut out = Vec::with_capacity(n);
-    let mut at = 0usize;
-    for sz in sizes {
-        let end = at.checked_add(sz)?;
-        out.push(payload.get(at..end)?);
-        at = end;
-    }
-    Some(out)
+    // The sizes add up to the payload.
+    let mut left = payload;
+    let frames = sizes.into_iter().map(|size| {
+        let (frame, rest) = left.split_at(size);
+        left = rest;
+        frame
+    });
+    Some(frames.collect())
 }
 
 // `parse_block_counted` on a borrowed block, without the loss list.
@@ -288,34 +268,17 @@ fn parse_block_raw(
     duration_ns: Option<u64>,
     warned: &mut bool,
 ) -> io::Result<Vec<packetizer::Frame>> {
-    if block.len() < 4 {
+    if block_is_malformed(&block) {
         return Ok(Vec::new());
     }
     let (track, vl) = block_vint(&block);
-    if vl + 3 > block.len() {
-        return Ok(Vec::new());
-    }
-    // Track 0 is invalid (RFC 9559 §5.1.4.1.1: "range: not 0"). block_vint also
-    // returns 0 for an undecodable VINT, so a corrupt/zero-track block
-    // must be skipped rather than attributed to the first stream.
-    if track == 0 {
-        return Ok(Vec::new());
-    }
-
     let rel_ts = i16::from_be_bytes([block[vl], block[vl + 1]]);
     let flags = block[vl + 2];
     let keyframe = flags & 0x80 != 0;
-    // saturating_add: a hostile CLUSTER_TIMESTAMP near i64::MAX plus a positive
-    // rel_ts would overflow (panic in debug, wrap in release) — done before the
-    // saturating_mul below so the sum is fully bounded on adversarial input.
-    let pts_ticks = cluster_ts_ticks.saturating_add(rel_ts as i64);
-    // saturating_mul: a hostile CLUSTER_TIMESTAMP could push pts_ticks near
-    // i64::MAX, where ticks→ns would overflow and panic in debug builds.
-    let base_pts = pts_ticks.saturating_mul(ts_scale_ns);
+    // Saturating: the Cluster's time is untrusted.
+    let base_pts = (cluster_ts_ticks.saturating_add(i64::from(rel_ts))).saturating_mul(ts_scale_ns);
 
-    // Blocks for tracks this file does not declare (or whose TrackType this
-    // reader dropped) are skipped. Resolved through the real TrackNumber→index
-    // map, NOT `TrackNumber - 1`.
+    // A track this file does not declare, or of a type this reader does not carry.
     let Some(track_idx) = tracks.index_of(track) else {
         return Ok(Vec::new());
     };

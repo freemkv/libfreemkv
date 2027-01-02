@@ -1,20 +1,18 @@
 # libfreemkv — local dev helper.
-# Mirrors the workspace-wide CI checks but scoped to this single crate.
+# Mirrors the CI checks.
 
 .PHONY: test build check loom ci clean
 
 test:
 	cargo test --workspace --tests
 	cargo test --workspace --doc
-	cargo test --lib --features keyproof aacs::content
 
 build:
-	cargo build --release
+	cargo build --release --workspace
 
 check:
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
-	cargo clippy --all-targets --features keyproof -- -D warnings
 
 # Model-check the scsi::fd_handoff and halt atomics. `cargo test` cannot fail on those
 # orderings — they compile to the same instructions on x86_64 — so this is the

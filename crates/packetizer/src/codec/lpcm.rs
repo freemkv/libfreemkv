@@ -203,6 +203,7 @@ fn samples_to_ns(samples: u64, rate: u32) -> i64 {
     i64::try_from(u128::from(samples) * 1_000_000_000 / u128::from(rate)).unwrap_or(i64::MAX)
 }
 
+/// Turns Blu-ray and DVD LPCM packets into plain little-endian samples.
 pub struct LpcmParser {
     /// `true` for BD-TS (4-byte header), `false` for DVD-PS (3-byte header).
     bd: bool,
@@ -357,20 +358,26 @@ impl LpcmParser {
             .saturating_add(samples_to_ns(self.samples_since_anchor, rate))
     }
 
-    // A dropped packet still sets the clock. A DVD one also holds sample blocks: keep the tail that
-    // opens the next one, so later packets stay on the block boundary.
+    // A dropped packet still sets the clock and takes its time. A DVD one also holds sample blocks:
+    // keep the tail that opens the next one, so later packets stay on the block boundary.
     fn skip_payload(&mut self, pes: &Packet) {
         let own = PesFacts::of(pes).pts_ns;
         if let Some(p) = own {
             (self.anchor_ns, self.samples_since_anchor) = (p, 0);
         }
-        let Some(format) = self.format.filter(|_| !self.bd) else {
+        let Some(format) = self.format else {
             return;
         };
+        let (unit, unit_frames) = format.unit();
+        if self.bd {
+            self.carry.clear();
+            let pcm = pes.data.len().saturating_sub(BD_LPCM_HEADER_SIZE);
+            self.samples_since_anchor += (pcm / unit * unit_frames) as u64;
+            return;
+        }
         if pes.discontinuity {
             self.carry.clear();
         }
-        let (unit, unit_frames) = format.unit();
         if own.is_some() && !self.carry.is_empty() {
             // The carried unit starts before the packet's time.
             let lead = samples_to_ns(unit_frames as u64, format.channels_rate().1);
@@ -476,7 +483,7 @@ impl CodecParser for LpcmParser {
             self.tally
                 .record_collateral_drop(pts, dur_ns, pes.data.len(), "layout-change");
             let first_off = !std::mem::replace(&mut self.off_layout, true);
-            if first_off && !self.bd {
+            if first_off {
                 // One damaged header: its payload still holds the track's blocks.
                 self.skip_payload(pes);
             } else {

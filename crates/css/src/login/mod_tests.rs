@@ -87,11 +87,10 @@ fn no_key_bytes_in_instrumentation() {
     }
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut found = Vec::new();
-    for dir in ["aacs/src", "css/src", "../src"] {
+    for dir in ["aacs/src", "css/src"] {
         assert!(crates.join(dir).is_dir(), "{dir} is gone");
     }
     scan(crates, &mut found);
-    scan(&crates.join("../src"), &mut found);
     assert!(found.is_empty(), "keys are logged:\n{}", found.join("\n"));
 }
 

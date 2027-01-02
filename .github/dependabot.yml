@@ -13,11 +13,7 @@ updates:
       patterns:
       - '*'
   ignore:
-  - dependency-name: freemkv-unlock
-  - dependency-name: libfreemkv
-  - dependency-name: freemkv-keysources
-  - dependency-name: freemkv-i18n
-  - dependency-name: freemkv-engine
+  - dependency-name: freemkv-*
 - package-ecosystem: github-actions
   directory: /
   target-branch: dev

@@ -40,7 +40,7 @@ fn image(disc: &mut MemDisc) -> Vec<u8> {
     bytes
 }
 
-fn read_at<R: SectorRead>(file: &mut File<'_, R>, at: u64, len: usize) -> Vec<u8> {
+fn read_at<R: SectorRead>(file: &mut File<R>, at: u64, len: usize) -> Vec<u8> {
     file.seek(SeekFrom::Start(at)).expect("seek");
     let mut buf = vec![0; len];
     file.read_exact(&mut buf).expect("read");

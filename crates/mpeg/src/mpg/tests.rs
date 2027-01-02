@@ -196,12 +196,9 @@ fn es_bytes_and_pts_round_trip_exactly() {
             .filter(|x| x.key == key)
             .filter_map(|x| x.pts)
             .collect();
-        let mut inp: Vec<i64> = fx.input[&track].iter().map(|f| ns_to_ticks(f.0)).collect();
-        if track == 0 {
-            // Video PTS arrive in decode order, as written.
-            assert_eq!(pts.len(), inp.len());
-        }
-        inp.truncate(pts.len());
+        // One PTS per access unit; video in decode order, as written.
+        let inp: Vec<i64> = fx.input[&track].iter().map(|f| ns_to_ticks(f.0)).collect();
+        assert_eq!(pts.len(), inp.len(), "{key:?}: times");
         for (o, i) in pts.iter().zip(&inp) {
             let d = *o as i64 - i;
             assert_eq!(
@@ -629,14 +626,17 @@ fn a_slideshow_is_counted_not_refused() {
     assert!(r.counters.pstd.pts_gaps >= 1, "{:?}", r.counters);
     // Design §2.3 "Cap: 1 s of IR timeline or 64 MiB": 5 s of audio behind the held I.
     assert_eq!(r.counters.dts.hold_overflow, 1, "{:?}", r.counters);
-    let dts: Vec<Option<u64>> = r
+    assert_eq!(r.counters.dts.order_violations, 1, "{:?}", r.counters);
+    let times: Vec<(u64, Option<u64>)> = r
         .parsed
         .pes
         .iter()
-        .filter(|x| x.key.0 == 0xE0 && x.pts.is_some())
-        .map(|x| x.dts)
+        .filter(|x| x.key.0 == 0xE0)
+        .filter_map(|x| Some((x.pts?, x.dts)))
         .collect();
-    assert_eq!(dts.len(), 2);
+    // The I is released alone and decodes at its PTS.
+    let i = times[0].0;
+    assert_eq!(times, [(i, None), (i + 5 * 90_000, Some(i + 1))]);
 }
 
 // MPEG-1 video is carried as stream_type 0x01 (MS-22 "ISO/IEC 11172 Video"), the output
@@ -1542,6 +1542,64 @@ fn an_inconsistent_map_is_not_called_a_crc_failure() {
     assert!(!warned("fails its CRC_32"), "{events:?}");
 }
 
+// A map copied from a file with other ids names a video that has no packets.
+#[test]
+fn a_mapped_video_without_packets_does_not_hide_the_real_one() {
+    let m = pack::psm(&[], &[entry(0x02, 0xE0, vec![])]).unwrap();
+    let ps = scan_pack(&[(0xE1, scan_video())], Some(&m));
+    let found = scan::scan(&ps).unwrap();
+    assert_eq!(found.video_id, Some(0xE1));
+    assert!(
+        matches!(&found.streams[..], [DiscStream::Video(v)]
+            if v.resolution == Resolution::R576i),
+        "{:?}",
+        found.streams
+    );
+
+    // With no video packets at all, the map's word stands.
+    let sound = vec![0xFF, 0xFD, 0xC4, 0x00, 0, 0];
+    let found = scan::scan(&scan_pack(&[(0xC0, sound)], Some(&m))).unwrap();
+    assert_eq!(found.video_id, Some(0xE0));
+}
+
+// The sample rate of each private sound track is the one its frames state, past a sync word that
+// is frame data; 48 kHz where no frame header is found.
+#[test]
+fn private_audio_takes_the_rate_of_its_frames() {
+    use titles::SampleRate;
+    // fscod 1 (44.1 kHz), bsid 8, 2/0.
+    let mut ac3 = vec![0x0B, 0x77, 0, 0, 0x40, 0x40, 0x40];
+    ac3.resize(packetizer::codec::ac3::ac3_frame_size(&ac3), 0);
+    // fscod 1, six blocks, 2/0, bsid 16; 64 words.
+    let mut eac3 = vec![0x0B, 0x77, 0, 63, 0x74, 0x80];
+    eac3.resize(128, 0);
+    // AMODE 2 (stereo), SFREQ 8 (44.1 kHz).
+    let mut dts = vec![0x7F, 0xFE, 0x80, 0x01, 0xFC, 0x3C, 0x3F, 0xF0, 0xA0];
+    dts.resize(1024, 0);
+    // The same sync word with fscod 0 (48 kHz), and no frame behind it.
+    let stray = [0x0B, 0x77, 0, 0, 0x00, 0x40, 0x40, 0, 0];
+    let rows = [
+        (0x80, ac3.repeat(3), SampleRate::S44_1),
+        (
+            0x80,
+            [&stray[..], &ac3.repeat(3)[..]].concat(),
+            SampleRate::S44_1,
+        ),
+        (0x80, vec![0x55; 64], SampleRate::S48),
+        (0xC0, eac3.repeat(3), SampleRate::S44_1),
+        (0x88, dts, SampleRate::S44_1),
+        (0x88, vec![0x55; 64], SampleRate::S48),
+    ];
+    for (k, (sub, es, want)) in rows.into_iter().enumerate() {
+        let packet = [&[sub, 1, 0, 1][..], &es[..]].concat();
+        let s = scan::scan_streams(&scan_pack(&[(0xBD, packet)], None)).unwrap();
+        assert!(
+            matches!(&s[..], [DiscStream::Audio(a)] if a.sample_rate == want),
+            "row {k}: {s:?}"
+        );
+    }
+}
+
 // Marks on a third of the clip's file: more is dropped than kept, and the mux is whole.
 #[test]
 fn a_half_shown_clip_finishes() {
@@ -1634,4 +1692,73 @@ fn a_track_emptied_by_the_marks_is_named() {
         sink.finish().expect("finishes");
         assert_eq!(sink.undelivered_streams(), want, "shift {shift}");
     }
+}
+
+// A reader keeps the depth of the first packet, so sound known to be deeper than 16 bits must
+// not open as 16-bit, even where it is silent.
+#[test]
+fn deep_lpcm_that_opens_with_silence_reads_back_whole() {
+    let mut fx = fixture(&Opts {
+        spu_tracks: 0,
+        ..Opts::default()
+    });
+    fx.title.codec_privates[5] = Some(b"DVLP\x18".to_vec());
+    let half = fx.frames.len() / 2;
+    let mut want = Vec::new();
+    for (i, f) in fx.frames.iter_mut().enumerate() {
+        if f.track != 5 {
+            continue;
+        }
+        let sample = if i < half { [0; 3] } else { [0x12, 0x34, 0x57] };
+        for s in f.data.as_chunks_mut::<3>().0 {
+            *s = sample;
+        }
+        want.extend_from_slice(&f.data);
+    }
+    let r = run(&fx);
+    let mut parser = packetizer::codec::lpcm::LpcmParser::new_dvd();
+    let (mut bits, mut got) = (Vec::new(), Vec::new());
+    for x in r.parsed.pes.iter().filter(|x| x.key == (0xBD, Some(0xA0))) {
+        bits.push(x.sub_hdr[5] >> 6);
+        let data = [&x.sub_hdr[4..7], &x.es[..]].concat();
+        for f in parser.parse(&pes_packet(0, x.pts.map(|p| p as i64), data)) {
+            got.extend(f.data);
+        }
+    }
+    assert_eq!(bits.first(), Some(&1), "20-bit first");
+    assert_eq!(bits.last(), Some(&2), "24-bit once needed");
+    assert!(got == want, "samples changed");
+}
+
+// Sound and subtitle units left out for a damaged time are losses of the run.
+#[test]
+fn units_left_out_for_a_damaged_time_are_counted_once() {
+    let mut fx = fixture(&Opts {
+        lpcm: false,
+        ..Opts::default()
+    });
+    for f in &mut fx.frames {
+        f.pts += 199_500 * MS;
+    }
+    // The second subtitle is an hour ahead, and two sound units are 20 s early.
+    let second = fx.frames.iter_mut().filter(|f| f.track == 5).nth(1);
+    second.expect("a second subtitle").pts += 3_600_000 * MS;
+    let sound = fx.frames.iter().find(|f| f.track == 1).unwrap().clone();
+    let early = |k: i64| Frame {
+        pts: (180_000 + k * 24) * MS,
+        ..sound.clone()
+    };
+    fx.frames.splice(0..0, [early(0), early(1)]);
+    let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
+    let lost = packetizer::LostUnits::default();
+    sink.set_lost(lost.clone());
+    for f in &fx.frames {
+        sink.write(f).unwrap();
+    }
+    sink.finish().unwrap();
+    let c = sink.counters();
+    assert_eq!((c.origin_dropped, c.pstd.far_dropped), (2, 1));
+    assert_eq!(lost.get(), 3);
+    sink.finish().unwrap();
+    assert_eq!(lost.get(), 3);
 }

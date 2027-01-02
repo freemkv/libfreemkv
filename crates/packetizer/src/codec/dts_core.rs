@@ -27,20 +27,27 @@ pub fn dts_hd_codec(au: &[u8]) -> Option<Codec> {
 
 /// Decoded DTS core parameters needed for the `ddts` box.
 pub struct DtsConfig {
+    /// Sample rate of the core in Hz.
     pub sample_rate: u32,
+    /// Channels of the core, LFE included.
     pub channels: u16,
+    /// Channel arrangement code of the core.
     pub amode: u8,
+    /// The core has an LFE channel.
     pub lfe: bool,
+    /// Size of the core frame in bytes.
     pub core_size: u32,
     /// Samples per frame ((NBLKS+1)·32).
     pub frame_samples: u32,
     /// Whether a DTS-HD extension substream follows the core.
     pub has_extension: bool,
+    /// Speaker mask of the core, as `ddts` states it.
     pub channel_layout: u16,
 }
 
 /// Parse the DTS core header (ETSI TS 102 114 §5.3.1), starting at the
-/// 0x7FFE8001 big-endian core sync. Returns `None` if too short / no sync.
+/// 0x7FFE8001 big-endian core sync. `None` for a frame that is too short, has no
+/// sync, or holds a reserved sample rate or channel arrangement.
 pub fn parse_dts(frame: &[u8]) -> Option<DtsConfig> {
     let start = frame.windows(4).position(|w| w == DTS_CORE_SYNC)?;
     let f = &frame[start..];
@@ -113,7 +120,7 @@ const DTS_AMODE_LAYOUT: [u16; 16] = [
 ];
 
 /// `ddts` ChannelLayout (16-bit speaker mask) for a core `AMODE`, plus LFE.
-// `amode` must be 0..=15; parse_dts rejects the reserved 16..=63 first.
+/// `amode` must be 0..=15; parse_dts rejects the reserved 16..=63 first.
 pub fn dts_channel_layout(amode: usize, lfe: bool) -> u16 {
     let mut m = DTS_AMODE_LAYOUT[amode];
     if lfe {
@@ -122,8 +129,8 @@ pub fn dts_channel_layout(amode: usize, lfe: bool) -> u16 {
     m
 }
 
-// EXT_AUDIO_ID 2 (X96) with EXT_AUDIO set, bits 80-83: the core decodes at twice its rate
-// (ETSI TS 102 114 V1.6.1 Table 5-11).
+/// EXT_AUDIO_ID 2 (X96) with EXT_AUDIO set, bits 80-83: the core decodes at twice its rate
+/// (ETSI TS 102 114 V1.6.1 Table 5-11).
 pub fn has_x96(frame: &[u8]) -> bool {
     (frame.windows(4).position(|w| w == DTS_CORE_SYNC))
         .and_then(|at| frame.get(at + 10))

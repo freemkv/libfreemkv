@@ -4,7 +4,7 @@
 use super::{ParseResult, StreamLabel, StreamLabelType, vocab};
 use crate::CodecKind;
 use crate::language::iso639_b_to_t;
-use crate::mpls::{PlaylistStreams, Playlists, StreamEntry};
+use crate::mpls::{PlaylistStreams, Playlists, StreamEntry, numbered};
 use std::collections::HashSet;
 use udf::{SectorRead, UdfFs};
 
@@ -29,28 +29,37 @@ pub fn parse(
     let mut seen: HashSet<super::StreamId> = HashSet::new();
     let mut budget = super::ReadBudget::new();
     for entry in super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls") {
-        if labels.len() >= MAX_MPLS_LABELS {
-            break;
-        }
-        // The scan already parsed most playlists: no second read of those.
-        if let Some(p) = playlists.streams(&entry.name) {
-            add_stream_labels(p, &mut labels, &mut seen);
-            continue;
-        }
-        let Some(data) = budget.read(reader, udf, entry) else {
-            break;
+        // The scan already tried most playlists: no second read of those.
+        let read: PlaylistStreams;
+        let playlist = match playlists.streams(&entry.name) {
+            Some(kept) => kept,
+            None if playlists.is_unread(&entry.name) => continue,
+            None => {
+                let Some(data) = budget.read(reader, udf, entry) else {
+                    break;
+                };
+                let Ok(parsed) = data.and_then(|d| crate::mpls::parse(&d)) else {
+                    continue;
+                };
+                read = parsed.into();
+                &read
+            }
         };
-        if let Ok(playlist) = data.and_then(|d| crate::mpls::parse(&d)) {
-            add_stream_labels(&playlist.into(), &mut labels, &mut seen);
+        if !add_stream_labels(playlist, &mut labels, &mut seen) {
+            tracing::warn!(
+                kept = labels.len(),
+                "the playlists list too many streams; the rest get no label from them"
+            );
+            break;
         }
     }
 
     (!labels.is_empty()).then(|| ParseResult::low(labels).structural())
 }
 
-/// The STN slots of playlist `{id:05}.mpls` that carry a label type, in table order, each with
-/// the stream it is and that stream's language; None when the disc has no readable one or
-/// `budget` has run out.
+/// The audio and subtitle slots of playlist `{id:05}.mpls` in table order, each with the stream it
+/// is (PID 0 when it is none of its list) and the language it states; None when the disc has no
+/// readable one or `budget` has run out.
 pub(super) fn playlist_slots(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
@@ -65,12 +74,25 @@ pub(super) fn playlist_slots(
         .iter()
         .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&file))?;
     let slots = |p: &PlaylistStreams| {
-        label_streams(p)
-            .map(|(kind, id, entry)| (kind, id, normalize_language(&entry.language)))
+        let Some(clips) = &p.clips else {
+            return Vec::new();
+        };
+        numbered(&p.streams)
+            .filter_map(|(list, _, entry)| {
+                let own = crate::stream_kind(entry) == Some(list);
+                let pid = if own { entry.pid } else { 0 };
+                let clip_id = clips.clip(pid).to_string();
+                let id = super::StreamId { clip_id, pid };
+                Some((label_type(list)?, id, normalize_language(&entry.language)))
+            })
             .collect()
     };
     if let Some(p) = playlists.streams(&entry.name) {
         return Some(slots(p));
+    }
+    // The scan has said why.
+    if playlists.is_unread(&entry.name) {
+        return None;
     }
     let parsed = budget
         .read(reader, udf, entry)?
@@ -84,53 +106,57 @@ pub(super) fn playlist_slots(
     }
 }
 
-// The entries of a playlist that are audio or subtitles, each with its type and the stream it
-// is. None without a clip: only a clip makes a PID an identity.
+fn label_type(kind: CodecKind) -> Option<StreamLabelType> {
+    match kind {
+        CodecKind::Audio => Some(StreamLabelType::Audio),
+        CodecKind::Subtitle => Some(StreamLabelType::Subtitle),
+        CodecKind::Video | CodecKind::Unknown => None,
+    }
+}
+
+// The entries of a playlist that are audio or subtitles, each with its type, its slot and the
+// stream it is. None without a clip: only a clip makes a PID an identity.
 fn label_streams(
     playlist: &PlaylistStreams,
-) -> impl Iterator<Item = (StreamLabelType, super::StreamId, &StreamEntry)> {
+) -> impl Iterator<Item = (StreamLabelType, u16, super::StreamId, &StreamEntry)> {
     playlist.clips.iter().flat_map(move |clips| {
-        playlist.streams.iter().filter_map(move |entry| {
+        numbered(&playlist.streams).filter_map(move |(list, number, entry)| {
             // By the rule that gives the title its streams.
-            let kind = match crate::stream_kind(entry)? {
-                CodecKind::Audio => StreamLabelType::Audio,
-                CodecKind::Subtitle => StreamLabelType::Subtitle,
-                CodecKind::Video | CodecKind::Unknown => return None,
-            };
+            let kind = crate::stream_kind(entry)?;
+            // One that stands in the other list has no slot of its type.
+            let number = if kind == list { number } else { 0 };
             let id = super::StreamId {
                 clip_id: clips.clip(entry.pid).to_string(),
                 pid: entry.pid,
             };
-            Some((kind, id, entry))
+            Some((label_type(kind)?, super::slot_number(number), id, entry))
         })
     })
 }
 
+// Adds a label for each stream not seen before. False when one does not fit.
 fn add_stream_labels(
     playlist: &PlaylistStreams,
     labels: &mut Vec<StreamLabel>,
     seen: &mut HashSet<super::StreamId>,
-) {
-    // The streams of each type so far, so the STN slot in this playlist. It is for show: these
-    // labels bind by their stream.
-    let mut slots = [0usize; 2];
-    for (kind, id, entry) in label_streams(playlist) {
-        let slot = &mut slots[kind as usize];
-        *slot += 1;
-        if labels.len() >= MAX_MPLS_LABELS {
-            return;
-        }
+) -> bool {
+    // The slot is for show: these labels bind by their stream.
+    for (kind, slot, id, entry) in label_streams(playlist) {
         if !seen.insert(id.clone()) {
             continue;
+        }
+        if labels.len() >= MAX_MPLS_LABELS {
+            return false;
         }
         let language = normalize_language(&entry.language);
         labels.push(StreamLabel {
             stream_id: Some(id),
             name: language_display_name(&language),
-            codec_hint: build_codec_hint(kind, entry),
-            ..StreamLabel::slot(kind, super::slot_number(*slot), language)
+            codec_hint: codec_name(entry.coding_type).to_string(),
+            ..StreamLabel::slot(kind, slot, language)
         });
     }
+    true
 }
 
 pub(super) fn normalize_language(raw: &str) -> String {
@@ -169,31 +195,6 @@ fn codec_name(coding_type: u8) -> &'static str {
         c::DTS_HD_SECONDARY => "DTS-HD Secondary",
         _ => "",
     }
-}
-
-// The codec, and for audio what the table states of its channels and any rate but 48 kHz.
-fn build_codec_hint(kind: StreamLabelType, entry: &StreamEntry) -> String {
-    use crate::coding_type as c;
-    let codec = codec_name(entry.coding_type);
-    if codec.is_empty() || kind != StreamLabelType::Audio {
-        return codec.to_string();
-    }
-    let channels = match entry.audio_format {
-        1 => " mono",
-        3 => " 2.0",
-        // Multi-channel: 5.1 at most for AC-3 and DTS. The other codecs go to 7.1, so the
-        // count is not stated.
-        6 if matches!(entry.coding_type, c::AC3 | c::DTS) => " 5.1",
-        // 12 is a stereo core with a multi-channel extension: the count is not known either.
-        _ => "",
-    };
-    // 12 and 14 are a 48 kHz core with a 192 or 96 kHz extension.
-    let rate = match entry.audio_rate {
-        4 | 14 => " 96kHz",
-        5 | 12 => " 192kHz",
-        _ => "",
-    };
-    format!("{codec}{channels}{rate}")
 }
 
 #[cfg(test)]

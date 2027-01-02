@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct LostUnits(Arc<AtomicU64>);
 
 impl LostUnits {
+    /// Count `n` more lost units.
     pub fn add(&self, n: u64) {
         self.0.fetch_add(n, Ordering::Relaxed);
     }
 
+    /// The units counted so far.
     pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }

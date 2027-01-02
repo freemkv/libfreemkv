@@ -10,8 +10,9 @@ use super::ebml_read::{
 };
 use super::pcm_infer::{PcmIn, PcmInfer};
 use super::probe::{MkvProbeTrack, MkvTrackKind, parse_freemkv_version};
-use super::video::{VideoMeta, dolby_vision_bl, frame_rate_from_ns, mapping_kind, parse_video};
+use super::video::{VideoMeta, block_addition, frame_rate_from_ns, parse_video};
 use crate::ebml;
+use crate::muxer::{BLOCK_ADD_ID_TYPE_DVCC, BLOCK_ADD_ID_TYPE_DVVC, BLOCK_ADD_ID_TYPE_MVCC};
 use std::io::{self, Read};
 use titles::cicp::{color_space_from_primaries, hdr_from_transfer};
 use titles::*;
@@ -208,14 +209,8 @@ pub(super) fn parse_track(
     for_each_child(r, size, |r, cid, cs| {
         match cid {
             ebml::TRACK_NUMBER => {
-                // Reject a TRACK_NUMBER above u16::MAX rather than truncating
-                // with `as u16` (which would alias 65536→0, 65537→1, … onto
-                // existing small track numbers and corrupt PID/codec lookup).
                 let n = read_uint_bounded(r, cs)?;
-                if n > u16::MAX as u64 {
-                    return Err(crate::Error::Invalid.into());
-                }
-                tnum = n as u16;
+                tnum = u16::try_from(n).map_err(|_| crate::Error::Invalid)?;
             }
             ebml::TRACK_TYPE => ttype = read_uint_bounded(r, cs)?,
             ebml::DEFAULT_DURATION => {
@@ -253,8 +248,14 @@ pub(super) fn parse_track(
             // Optional metadata: a mapping that does not parse is ignored, not fatal.
             ebml::BLOCK_ADDITION_MAPPING if cs <= MAX_STRING_LEN => {
                 let body = ebml::read_binary_val(r, checked_size(cs, MAX_STRING_LEN)?)?;
-                dv_bl = dv_bl.or(dolby_vision_bl(&body));
-                mvc_mapped |= mapping_kind(&body) == Some(crate::muxer::BLOCK_ADD_ID_TYPE_MVCC);
+                match block_addition(&body) {
+                    // bl_present_flag: the last bit of the record's fourth byte.
+                    Some((BLOCK_ADD_ID_TYPE_DVCC | BLOCK_ADD_ID_TYPE_DVVC, record)) => {
+                        dv_bl = dv_bl.or(record.get(3).map(|b| b & 1 == 1));
+                    }
+                    Some((BLOCK_ADD_ID_TYPE_MVCC, _)) => mvc_mapped = true,
+                    _ => {}
+                }
             }
             CONTENT_ENCODINGS => enc = parse_content_encodings(r, cs)?,
             ebml::AUDIO => for_each_child(r, cs, |r, aid, as_| {
@@ -262,9 +263,7 @@ pub(super) fn parse_track(
                     ebml::SAMPLING_FREQUENCY => {
                         sr = (as_ > 0).then(|| read_float_bounded(r, as_)).transpose()?;
                     }
-                    // Clamp instead of `as u8`: a CHANNELS value that's a multiple of
-                    // 256 would truncate to 0 (invalid) on a bare cast; saturate to
-                    // u8::MAX so an absurd count degrades to "many", never to 0.
+                    // An absurd count is "many".
                     ebml::CHANNELS => {
                         channels_unstated = false;
                         ch = read_uint_or(r, as_, 1)?.min(u8::MAX as u64) as u8;

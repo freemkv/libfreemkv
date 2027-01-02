@@ -4,10 +4,9 @@ use packetizer::hevc::{KeyLoss, cut_tail, nal_length_size};
 use packetizer::timeline::{
     DISCONTINUITY_BACKSTEP_NS, FORWARD_JUMP_NS, JUMP_PICTURES, JUMP_RETURN_NS,
 };
-use packetizer::{FitReport, SkipReason};
-use packetizer::{Frame, FrameSink};
+use packetizer::{FitReport, Frame, FrameSink, SkipReason};
 use std::io::{self, Seek, SeekFrom, Write};
-use titles::{Codec, DiscTitle, Stream as DiscStream};
+use titles::{Codec, DiscTitle, FrameRate, Stream as DiscStream};
 
 mod audio;
 mod boxes;
@@ -41,20 +40,13 @@ const RESERVE_GRAIN: u64 = 4 << 20; // 4 MiB
 /// `moov`.
 const RESERVE_CAP: u64 = read::MAX_ALLOC_BYTES;
 
-/// Round up to `RESERVE_GRAIN`, saturating rather than wrapping. `div_ceil` then
-/// multiply overflows for inputs within one grain of `u64::MAX`, which would turn
-/// an enormous estimate into a tiny reserve — the opposite of the intent.
+/// Round up to `RESERVE_GRAIN`. Saturates: wrapping would turn an enormous estimate into a
+/// tiny reserve.
 fn round_up_grain(x: u64) -> u64 {
     x.div_ceil(RESERVE_GRAIN).saturating_mul(RESERVE_GRAIN)
 }
 
-// Greatest common divisor, for reducing picture shapes. `gcd(0, 0)` is 0.
-fn gcd(a: u64, b: u64) -> u64 {
-    if b == 0 { a } else { gcd(b, a % b) }
-}
-
-// Whether leftover reserved-hole slack can be closed: 0 needs no `free` box, 8+ bytes holds one
-// (8-byte box header). 1-7 bytes fits no box, so finish() falls back to moov-at-end.
+// Whether what `moov` leaves of the hole can be closed: 1 to 7 bytes hold no `free` box.
 fn faststart_fits(gap: u64) -> bool {
     gap == 0 || gap >= 8
 }
@@ -77,8 +69,6 @@ fn estimate_reserve(title: &DiscTitle, included: &[usize]) -> u64 {
                 est_samples += dur * fps;
             }
             DiscStream::Audio(a) => {
-                // A DTS core AU is ~512 samples vs 1536 for (E-)AC-3; modelling every
-                // audio track as AC-3 under-reserved DTS tracks 3x and forced fallback.
                 // An unknown rate is 0.0, which would count no samples at all.
                 let hz = match a.sample_rate.hz() {
                     hz if hz > 0.0 => hz,
@@ -282,8 +272,6 @@ impl<W: Write + Seek> Mp4Sink<W> {
         let mut tracks = Vec::new();
         let mut route = vec![None; title.streams.len()];
         let mut video_codec = Codec::Hevc;
-        // Track ids are 1-based, assigned in inclusion order. `moov`'s next_track_id
-        // is max(track_id) + 1 computed after the sample-less retain, not this counter.
         for (n, &i) in report.included.iter().enumerate() {
             let track_id = n as u32 + 1;
             route[i] = Some(tracks.len());
@@ -419,19 +407,17 @@ impl<W: Write + Seek> Mp4Sink<W> {
 
     /// Assemble the `moov` box from every track's sample tables.
     fn build_moov(&self) -> Vec<u8> {
-        // Movie timescale = 90 kHz; movie duration = the longest track (converted).
-        let movie_ts = MOVIE_TIMESCALE;
+        // The movie is as long as its longest track.
         let mut movie_dur = 0u64;
         let mut traks: Vec<Vec<u8>> = Vec::new();
         let delays = start_delays_ns(&self.tracks);
         for (t, &delay) in self.tracks.iter().zip(&delays) {
             let (trak, secs) = build_trak_at(t, delay);
             traks.push(trak);
-            movie_dur = movie_dur.max((secs * movie_ts as f64) as u64);
+            movie_dur = movie_dur.max((secs * MOVIE_TIMESCALE as f64) as u64);
         }
-        // `next_track_id` must EXCEED every track_ID in use (ISO/IEC 14496-12 §8.2.2).
-        // Deriving it from the retained count breaks if finish() drops a track (e.g.
-        // ids [1, 3] retained → count 2 → 3 collides), so take the real maximum.
+        // Above every track_ID in use (ISO/IEC 14496-12 §8.2.2), also when a track between was
+        // dropped.
         let next_id = self
             .tracks
             .iter()
@@ -440,11 +426,8 @@ impl<W: Write + Seek> Mp4Sink<W> {
             .unwrap_or(0)
             .saturating_add(1);
 
-        let mut moov = build_mvhd(movie_ts, movie_dur, next_id);
-        for trak in traks {
-            moov.extend_from_slice(&trak);
-        }
-        bx(b"moov", &moov)
+        let mvhd = build_mvhd(MOVIE_TIMESCALE, movie_dur, next_id);
+        bx(b"moov", &[mvhd, traks.concat()].concat())
     }
 
     /// Count in `lost`, at the end, the units that were left out.
@@ -474,43 +457,28 @@ impl<W: Write + Seek> Mp4Sink<W> {
                 "mp4: video frames before the first keyframe were left out"
             );
         }
-        // Every drop below is recorded in `self.dropped` so `final_report()` cannot
-        // keep claiming a track the file doesn't have; a `tracing::warn` alone left
-        // the crate's own public report lying about the output.
-        let mut dropped = Vec::new();
-        // Drop tracks that never received a sample so moov carries no empty trak.
+        // A track without samples, or without a sample entry to describe them, makes no valid
+        // `trak`. The bytes of the second kind stay in `mdat`, where nothing names them.
+        let dropped = &mut self.dropped;
         self.tracks.retain(|t| {
-            let kept = !t.samples.is_empty();
-            if !kept {
-                tracing::warn!(
-                    target: "mp4",
-                    stream = t.stream_idx,
-                    codec = ?t.codec,
-                    "mp4: track received no samples, dropping it (see final_report)"
-                );
-                dropped.push((t.stream_idx, SkipReason::NoSamples));
-            }
-            kept
+            let (why, what) = if t.samples.is_empty() {
+                (SkipReason::NoSamples, "track received no samples")
+            } else if t.media == Media::Audio && t.audio_entry.is_none() {
+                let what = "no audio frame yielded a parseable sample entry";
+                (SkipReason::UndescribableAudio, what)
+            } else {
+                return true;
+            };
+            tracing::warn!(
+                target: "mp4",
+                stream = t.stream_idx,
+                codec = ?t.codec,
+                samples = t.samples.len(),
+                "mp4: {what}, dropping it (see final_report)"
+            );
+            dropped.push((t.stream_idx, why));
+            false
         });
-        // An audio track with samples but no sample entry can't be described: stsd
-        // would declare entry_count=1 around an empty entry, a structurally invalid
-        // mp4. Drop and report it; unreferenced mdat bytes are harmless waste.
-        self.tracks.retain(|t| {
-            let describable = t.media != Media::Audio || t.audio_entry.is_some();
-            if !describable {
-                tracing::warn!(
-                    target: "mp4",
-                    stream = t.stream_idx,
-                    codec = ?t.codec,
-                    samples = t.samples.len(),
-                    "mp4: no audio frame yielded a parseable sample entry, dropping track \
-                     (see final_report)"
-                );
-                dropped.push((t.stream_idx, SkipReason::UndescribableAudio));
-            }
-            describable
-        });
-        self.dropped.append(&mut dropped);
         if self.tracks.is_empty() {
             return Err(Error::Empty.into());
         }
@@ -536,22 +504,18 @@ impl<W: Write + Seek> Mp4Sink<W> {
         let moov = self.build_moov();
         let moov_len = moov.len() as u64;
         let gap = self.reserve.checked_sub(moov_len);
-        // Faststart when moov fits the reserved hole with either an exact fill or
-        // room for a valid (≥8-byte) `free` box in the slack. Otherwise fall back
-        // to moov-at-end (rare — the +4 MiB buffer makes this near-impossible).
         match gap {
             Some(g) if faststart_fits(g) => {
                 self.writer.seek(SeekFrom::Start(self.hole_start))?;
                 self.writer.write_all(&moov)?;
                 if g >= 8 {
-                    // Fill the slack with a `free` box (header only; body is the
-                    // existing hole, ignored by parsers).
+                    // Only the header: the body is what is left of the hole.
                     self.writer.write_all(&(g as u32).to_be_bytes())?;
                     self.writer.write_all(b"free")?;
                 }
             }
             _ => {
-                // Fallback: moov-at-end. The reserved hole stays a `free` box.
+                // `moov` goes to the end, and the hole stays the `free` box it is.
                 self.writer.seek(SeekFrom::End(0))?;
                 self.writer.write_all(&moov)?;
             }
@@ -702,13 +666,7 @@ fn display_geometry(w: u32, h: u32, aspect: Option<(u32, u32)>) -> (u32, u32, Op
         return plain;
     }
     let (hs, vs) = (an * u64::from(h), ad * u64::from(w));
-    let g = gcd(hs, vs);
-    let (hs, vs) = (hs / g, vs / g);
-    let pasp = if hs == vs {
-        None
-    } else {
-        u32::try_from(hs).ok().zip(u32::try_from(vs).ok())
-    };
+    let pasp = packetizer::picture::lowest_terms(hs.into(), vs.into()).filter(|(hs, vs)| hs != vs);
     (width as u32, h, pasp)
 }
 
@@ -731,8 +689,7 @@ fn build_audio_mdia(t: &Track) -> (Vec<u8>, u32, u32, f64) {
     let durs = audio_sample_durations(&t.samples, ts);
     let media_dur: u64 = durs.iter().map(|&d| d as u64).sum();
 
-    // finish() drops any audio track without an entry, so this is Some for every
-    // track that reaches here; default only guards a future caller of build_trak_at.
+    // finish() dropped the audio tracks without one.
     let mut entry = t.audio_entry.clone().unwrap_or_default();
     if media_dur > 0 {
         let bytes: u128 = t.samples.iter().map(|s| s.size as u128).sum();
@@ -832,13 +789,16 @@ fn repair_far_pictures(samples: &mut [Sample]) -> usize {
 // The short step of `pts` (in display order): the lower quartile, so with 2- and 3-field
 // pictures in turn it is the 2-field one.
 fn short_step(pts: &[i64]) -> Option<i64> {
-    let mut steps: Vec<i64> = pts
-        .windows(2)
-        .map(|w| w[1].saturating_sub(w[0]))
-        .filter(|&d| d > 0)
-        .collect();
-    steps.sort_unstable();
+    let steps = sorted_steps(pts);
     steps.get(steps.len() / 4).copied()
+}
+
+// The steps between the times of `pts` (in display order) above zero, shortest first.
+fn sorted_steps(pts: &[i64]) -> Vec<i64> {
+    let steps = pts.windows(2).map(|w| w[1].saturating_sub(w[0]));
+    let mut steps: Vec<i64> = steps.filter(|&d| d > 0).collect();
+    steps.sort_unstable();
+    steps
 }
 
 // ── timing ───────────────────────────────────────────────────────────────────
@@ -1009,59 +969,35 @@ fn audio_sample_durations(samples: &[Sample], timescale: u32) -> Vec<u32> {
     durs
 }
 
-// Standard frame rates as (timescale, sample_duration, fps) — exact integer
-// ratios so a CFR track has zero accumulated drift. Table order is NOT
-// significant: detect_rate() picks the nearest entry, not the first match.
-const STD_RATES: &[(u32, u32, f64)] = &[
-    (24000, 1001, 23.976),
-    (24, 1, 24.0),
-    (25, 1, 25.0),
-    (30000, 1001, 29.97),
-    (30, 1, 30.0),
-    (50, 1, 50.0),
-    (60000, 1001, 59.94),
-    (60, 1, 60.0),
-];
-
-// How far the measured rate may sit from a STD_RATES entry and still snap to it; nearest-wins,
-// not first-wins (see STD_RATES).
+/// How far a measured rate may sit from a standard one and still be taken for it.
 const RATE_TOLERANCE_FPS: f64 = 0.5;
 
-/// Nearest `STD_RATES` entry to `fps` inside the tolerance window, as (timescale, duration).
-// Nearest, not first: first-match declared exact 24/30/60 fps as their 1000/1001 twin.
-pub(crate) fn nearest_std_rate(fps: f64) -> Option<(u32, u32)> {
-    let mut best: Option<(u32, u32, f64)> = None;
-    for &(ts, dur, rate) in STD_RATES {
-        let d = (fps - rate).abs();
-        if d < RATE_TOLERANCE_FPS && best.is_none_or(|(_, _, best_d)| d < best_d) {
-            best = Some((ts, dur, d));
-        }
-    }
-    best.map(|(ts, dur, _)| (ts, dur))
+/// The standard rate nearest to `fps`, if one is near. Nearest, not first: 24 fps is also
+/// within the tolerance of 24000/1001.
+pub(crate) fn nearest_std_rate(fps: f64) -> Option<FrameRate> {
+    use FrameRate::*;
+    let off = |rate: &FrameRate| {
+        let (n, d) = rate.as_fraction();
+        (fps - f64::from(n) / f64::from(d)).abs()
+    };
+    [F23_976, F24, F25, F29_97, F30, F50, F59_94, F60]
+        .into_iter()
+        .min_by(|a, b| off(a).total_cmp(&off(b)))
+        .filter(|rate| off(rate) < RATE_TOLERANCE_FPS)
 }
 
 /// Detect the constant frame rate from the median presentation delta, snapping
 /// to the nearest standard rate. Falls back to a 90 kHz timescale with a rounded
 /// duration when nothing matches (non-standard / too few samples).
 fn detect_rate(samples: &[Sample]) -> (u32, u32) {
-    if samples.len() < 2 {
-        return (90_000, 3_003);
-    }
     let mut pts: Vec<i64> = samples.iter().map(|s| s.pts_ns).collect();
     pts.sort_unstable();
-    let mut deltas: Vec<i64> = pts
-        .windows(2)
-        .map(|w| w[1].saturating_sub(w[0]))
-        .filter(|&d| d > 0)
-        .collect();
-    if deltas.is_empty() {
+    let steps = sorted_steps(&pts);
+    let Some(&median) = steps.get(steps.len() / 2) else {
         return (90_000, 3_003);
-    }
-    deltas.sort_unstable();
-    let median = deltas[deltas.len() / 2];
-    let fps = NS as f64 / median as f64;
-    if let Some(r) = nearest_std_rate(fps) {
-        return r;
+    };
+    if let Some(rate) = nearest_std_rate(NS as f64 / median as f64) {
+        return rate.as_fraction();
     }
     let dur = ((median as i128 * 90_000) / NS as i128).clamp(1, i128::from(u32::MAX)) as u32;
     (90_000, dur)
@@ -1147,8 +1083,7 @@ fn build_mdia(t: &Track, timescale: u32, duration: u64, stbl: Vec<u8>) -> Vec<u8
     bx(b"mdia", &body.concat())
 }
 
-// Colour signalling for `colr` (nclx, ISO/IEC 14496-12 §12.1.5). Must use
-// titles::cicp::cicp_for_video, the one resolver every sink shares.
+// Colour signalling for `colr` (nclx, ISO/IEC 14496-12 §12.1.5).
 fn video_colr(stream: &DiscStream) -> Option<(u16, u16, u16, bool)> {
     let DiscStream::Video(v) = stream else {
         return None;
@@ -1273,7 +1208,7 @@ fn build_visual_stsd(
 }
 
 #[cfg(test)]
-#[path = "../../../src/testlog.rs"]
+#[path = "../../../tests/testlog.rs"]
 mod testlog;
 #[cfg(test)]
 #[path = "write_tests.rs"]

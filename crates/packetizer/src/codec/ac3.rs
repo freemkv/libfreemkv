@@ -82,6 +82,7 @@ const MAX_AC3_BUF: usize = 1024 * 1024;
 // that allows 256 bytes each.
 pub(super) const MAX_UNITS_PER_CALL: usize = 65_536;
 
+/// Cuts an AC-3 or E-AC-3 track into access units.
 pub struct Ac3Parser {
     /// Leftover bytes from previous PES (incomplete frame at end), each still
     /// attributable to the packet that carried it — so an access unit that
@@ -117,7 +118,8 @@ pub struct Ac3Parser {
     head: Option<[u8; 2]>,
     /// The last good access unit: what lost bytes are measured in.
     last_good: Option<GoodUnit>,
-    /// The last PES's timestamp while no unit has started in that PES's bytes.
+    /// The last PES's timestamp while no unit has started in that PES's bytes. Behind a gap it
+    /// stays until the first unit, whose clock it is.
     anchor: Option<PtsAnchor>,
     /// Bytes discarded since the last access unit in earlier packets.
     skipped: usize,
@@ -137,6 +139,7 @@ impl Default for Ac3Parser {
 }
 
 impl Ac3Parser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             acc: PesBuf::with_capacity(4096),
@@ -288,7 +291,11 @@ impl Ac3Parser {
         // Running PTS for the next access unit to emit in this call.
         let mut frame_pts_ns = self.flush_pts_ns;
         let mut anchors = [self.anchor.take(), own];
+        if let [Some(held), Some(own)] = &mut anchors {
+            held.until = held.until.min(own.at);
+        }
         let mut pending = self.held.take();
+        let mut started = pending.is_some();
         // How far this call has proved there is no further syncframe to process.
         let mut scanned_to = 0usize;
         // End of the last access unit in `data`, and the bytes skipped since it before `data`.
@@ -439,6 +446,7 @@ impl Ac3Parser {
                 continue;
             }
             if !extends && !undecided {
+                started = true;
                 // The first unit starting in this PES's own bytes takes its timestamp, complete
                 // or not, so a genuine PTS jump is followed, not drifted past.
                 let own = anchors
@@ -549,17 +557,27 @@ impl Ac3Parser {
             None => data.len(),
         };
 
-        // A timestamp no unit took yet goes on with the bytes kept from its PES.
-        self.anchor = anchors
-            .into_iter()
-            .flatten()
-            .find(|a| pos.max(keep_from) < a.until.min(data.len()))
-            .map(|a| PtsAnchor {
-                at: a.at.saturating_sub(keep_from),
-                until: a.until.min(data.len()) - keep_from,
-                skipped: a.skipped + keep_from.saturating_sub(unit_end.max(a.at)),
-                pts_ns: a.pts_ns,
-            });
+        // A timestamp no unit took yet goes on with the bytes kept from its PES. With no unit
+        // since a gap the newest goes on without them: the clock is still the one from before.
+        let waits = self.behind_gap && !started;
+        let bytes_left = |a: &PtsAnchor| pos.max(keep_from) < a.until.min(data.len());
+        let [held, own] = anchors;
+        let unused = match (held, own) {
+            (Some(a), _) if bytes_left(&a) => Some(a),
+            (_, Some(a)) if waits || bytes_left(&a) => Some(a),
+            (a, _) if waits => a,
+            _ => None,
+        };
+        self.anchor = unused.map(|a| PtsAnchor {
+            at: a.at.saturating_sub(keep_from),
+            until: if waits {
+                usize::MAX
+            } else {
+                a.until.min(data.len()) - keep_from
+            },
+            skipped: a.skipped + keep_from.saturating_sub(unit_end.max(a.at)),
+            pts_ns: a.pts_ns,
+        });
 
         // Bounded: the count is a lower bound after a megabyte with no unit in it.
         self.skipped = match hold_from {
@@ -848,12 +866,12 @@ fn frame_duration_ns(data: &[u8], bsid: u8) -> u64 {
     (samples * 1_000_000_000 + rate / 2) / rate
 }
 
-// Base channel count per AC-3 `acmod` (A/52 Table 5.8), BEFORE the LFE; add 1 when `lfeon` is
-// set.
+/// Base channel count per AC-3 `acmod` (A/52 Table 5.8), BEFORE the LFE; add 1 when `lfeon` is
+/// set.
 pub const ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
 
-// Decode the channel count of an (E-)AC-3 frame from its bitstream `acmod` + `lfeon` (A/52
-// §5.3.2 BSI) — the AUTHORITATIVE count over the unreliable DVD IFO nibble.
+/// Decode the channel count of an (E-)AC-3 frame from its bitstream `acmod` + `lfeon` (A/52
+/// §5.3.2 BSI) — the AUTHORITATIVE count over the unreliable DVD IFO nibble.
 pub fn acmod_channels(data: &[u8]) -> Option<u8> {
     // Need at least bytes 0..=6 to read acmod (byte 6) and its trailing
     // optional fields + lfeon (which never spills past byte 7 for any acmod).
@@ -914,8 +932,8 @@ pub(crate) fn eac3_frame_size(data: &[u8]) -> usize {
     (frmsiz + 1) * 2
 }
 
-// Calculate AC-3 frame size in bytes from fscod and frmsizecod (0 if
-// unmappable).
+/// Calculate AC-3 frame size in bytes from fscod and frmsizecod (0 if
+/// unmappable).
 pub fn ac3_frame_size(data: &[u8]) -> usize {
     if data.len() < 5 {
         return 0;
