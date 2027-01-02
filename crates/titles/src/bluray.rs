@@ -503,10 +503,10 @@ pub(crate) fn usable_extents(file_exts: &[(u32, u32)]) -> impl Iterator<Item = E
         })
 }
 
-// The stream of a title that an STN entry is; `None` by the rule of `stream_kind`.
+// The stream of a title that an STN entry is; `None` for a repeat and by the rule of `stream_kind`.
 fn title_stream(s: &mpls::StreamEntry) -> Option<Stream> {
     let codec = Codec::from_coding_type(s.coding_type);
-    match stream_kind(s)? {
+    match stream_kind(s).filter(|_| !s.repeat)? {
         CodecKind::Video => Some(Stream::Video(VideoStream {
             pid: s.pid,
             codec,

@@ -27,10 +27,9 @@ pub(crate) struct PlaylistStat {
 impl PlaylistStat {
     fn of(id: u16, playlist: &PlaylistStreams, cut: bool) -> Self {
         // By the rule that gives a title its streams.
-        let audio = playlist
-            .streams
-            .iter()
-            .filter(|s| !s.secondary && crate::stream_kind(s) == Some(CodecKind::Audio));
+        let audio = playlist.streams.iter().filter(|s| {
+            !s.secondary && !s.repeat && crate::stream_kind(s) == Some(CodecKind::Audio)
+        });
         PlaylistStat {
             id,
             secs: (playlist.ticks as f64 / MPLS_TICKS_PER_SEC) as u64,

@@ -1,6 +1,8 @@
 use super::*;
 use crate::test_util::{
-    audio_stream, bluray::build_mpls_items, clip, subtitle_stream, video_stream,
+    audio_stream,
+    bluray::{build_mpls_items, mpls, play_item, stn_entry},
+    clip, subtitle_stream, video_stream,
 };
 use crate::{AudioStream, SubtitleStream, fill_defaults};
 use AudioChannels::{Stereo, Surround51, Surround71};
@@ -424,12 +426,14 @@ fn the_vendor_slot_index_answers_as_a_scan_of_the_list() {
         FEATURE,
         subtitles(&["eng", "eng", "spa"]),
     )];
-    assert_eq!(find_anchor(&vendor, &titles, sub), Some(0));
+    let none = Playlists::default();
+    assert_eq!(find_anchor(&vendor, &titles, &none, sub), Some(0));
 
     // Labels that all name their own stream anchor nothing.
     let titles = [title("", &["00001"], FEATURE, subtitles(&["eng", "eng"]))];
     let floor = subtitle_floor(&["00001"], &["eng"]);
-    assert_eq!(find_anchor(&VendorSlots::of(&floor), &titles, sub), None);
+    let floor = VendorSlots::of(&floor);
+    assert_eq!(find_anchor(&floor, &titles, &none, sub), None);
 }
 
 // The title a list of `(slot, language)` describes, of titles with these subtitle languages.
@@ -492,7 +496,8 @@ fn the_anchor_is_the_title_that_confirms_most_of_the_list() {
             .iter()
             .map(|languages| title("", &["00001"], FEATURE, subtitles(languages)))
             .collect();
-        let got = find_anchor(&VendorSlots::of(&list), &discs, StreamLabelType::Subtitle);
+        let (list, none) = (VendorSlots::of(&list), Playlists::default());
+        let got = find_anchor(&list, &discs, &none, StreamLabelType::Subtitle);
         assert_eq!(got, want, "{labels:?} for {titles:?}");
     }
 }
@@ -568,6 +573,58 @@ fn an_anchor_proves_pids_only_for_the_clip_its_table_came_from() {
         assert_eq!(qualifiers(&titles[0]), [Sdh, none]);
         assert_eq!(qualifiers(&titles[1]), [want], "{playlist}");
     }
+}
+
+// Record, as the title scan does, that the playlist lists subtitles on these PIDs.
+fn record_subtitles(kept: &mut Playlists, playlist: &str, pids: &[u16]) {
+    let entries: Vec<_> = pids.iter().map(|&p| stn_entry(p, b"\x90eng")).collect();
+    let counts = [0, 0, pids.len() as u8, 0, 0, 0, 0, 0];
+    let list = mpls(&[play_item(b"00001", 0..45_000, counts, &entries)], &[]);
+    kept.keep_title(playlist, &crate::mpls::parse(&list).expect("mpls"));
+}
+
+// The third slot repeats the first stream: the table still has room for a list of three.
+#[test]
+fn a_repeated_entry_at_the_end_counts_as_a_slot() {
+    let none = LabelQualifier::None;
+    let labels = [
+        sub_label(1, "eng", none),
+        sub_label(2, "fra", Sdh),
+        sub_label(3, "eng", none),
+    ];
+    let mut kept = Playlists::default();
+    record_subtitles(&mut kept, "00800.mpls", &[0x1200, 0x1201, 0x1200]);
+    let streams = subtitles(&["eng", ""]);
+    let mut titles = [title("00800.mpls", &["00001"], FEATURE, streams)];
+    super::apply_labels(&labels, &mut titles, &kept);
+    assert_eq!(qualifiers(&titles[0]), [none, Sdh]);
+}
+
+// The same streams without the repeat have other numbers: no table the list describes.
+#[test]
+fn a_repeated_entry_tells_two_tables_apart() {
+    let none = LabelQualifier::None;
+    let labels = [
+        sub_label(1, "eng", none),
+        sub_label(2, "eng", Forced),
+        sub_label(3, "fra", Sdh),
+    ];
+    let mut kept = Playlists::default();
+    record_subtitles(&mut kept, "00800.mpls", &[0x1200, 0x1200, 0x1201]);
+    record_subtitles(&mut kept, "00801.mpls", &[0x1300, 0x1301]);
+    let other = vec![subtitle(0x1300, "eng"), subtitle(0x1301, "fra")];
+    let mut titles = [
+        title(
+            "00800.mpls",
+            &["00001"],
+            FEATURE,
+            subtitles(&["eng", "fra"]),
+        ),
+        title("00801.mpls", &["00001"], FEATURE, other),
+    ];
+    super::apply_labels(&labels, &mut titles, &kept);
+    assert_eq!(qualifiers(&titles[0]), [none, Sdh]);
+    assert_eq!(qualifiers(&titles[1]), [none, none]);
 }
 
 // What the list says does not follow the slot number onto a clip the floor names.

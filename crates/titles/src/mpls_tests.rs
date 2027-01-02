@@ -655,7 +655,8 @@ fn a_later_items_entry_replaces_only_an_unusable_one() {
     );
 }
 
-// A PID names one stream of a clip: the first usable entry says what it is.
+// A PID names one stream of a clip: the first usable entry says what it is. Another keeps its
+// number.
 #[test]
 fn a_pid_listed_twice_in_one_table_is_one_stream() {
     for (entries, want) in [
@@ -665,7 +666,11 @@ fn a_pid_listed_twice_in_one_table_is_one_stream() {
                 audio(0x1100, 0x81, "deu"),
                 audio(0x1101, 0x81, "fra"),
             ],
-            [(0x1100, 0x83), (0x1101, 0x81)],
+            &[
+                (0x1100, 0x83, false),
+                (0x1100, 0x81, true),
+                (0x1101, 0x81, false),
+            ][..],
         ),
         // Padding gives way to the entry behind it.
         (
@@ -674,13 +679,43 @@ fn a_pid_listed_twice_in_one_table_is_one_stream() {
                 audio(0x1100, 0x83, "eng"),
                 audio(0x1101, 0x81, "fra"),
             ],
-            [(0x1100, 0x83), (0x1101, 0x81)],
+            &[(0x1100, 0x83, false), (0x1101, 0x81, false)],
         ),
     ] {
         let pl = one_item([0, 3, 0, 0, 0, 0, 0, 0], &entries);
-        let got: Vec<_> = pl.streams.iter().map(|s| (s.pid, s.coding_type)).collect();
+        let streams = pl.streams.iter();
+        let got: Vec<_> = streams.map(|s| (s.pid, s.coding_type, s.repeat)).collect();
         assert_eq!(got, want);
-        assert_eq!(pl.stream_items, [0, 0]);
+        assert_eq!(pl.stream_items, vec![0; want.len()]);
+    }
+}
+
+// Each kind has numbers of its own, and an entry without a PID takes none.
+#[test]
+fn a_repeated_entry_takes_a_number_of_its_kind() {
+    let entries = [
+        audio(0x1100, 0x81, "eng"),
+        audio(0x1100, 0x81, "eng"),
+        audio(0, 0x81, "eng"),
+        audio(0x1101, 0x81, "fra"),
+        pg(0x1200, "eng"),
+        pg(0x1201, "fra"),
+        pg(0x1200, "eng"),
+        pg(0x1201, "fra"),
+        pg(0x1202, "deu"),
+    ];
+    let mut kept = Playlists::default();
+    kept.keep_title("00800.mpls", &one_item([0, 4, 5, 0, 0, 0, 0, 0], &entries));
+    for (name, kind, repeats, numbers) in [
+        ("00800.mpls", CodecKind::Audio, &[2][..], [1, 3, 4]),
+        ("00800.mpls", CodecKind::Subtitle, &[3, 4], [1, 2, 5]),
+        ("00801.mpls", CodecKind::Audio, &[], [1, 2, 3]),
+    ] {
+        assert!(kept.repeats(name, kind).eq(repeats.iter().copied()));
+        assert!(
+            kept.numbers(name, kind).take(3).eq(numbers),
+            "{name} {kind:?}"
+        );
     }
 }
 

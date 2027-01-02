@@ -246,15 +246,15 @@ fn a_property_of_something_else_names_no_feature_playlist() {
 fn mpls_stats_counts_only_primary_audio_streams() {
     let audio = |pid| stn_entry(pid, b"\x83\x61eng");
     let subtitle = |pid| stn_entry(pid, b"\x90eng");
-    // The list of the audio has a subtitle too. Last is secondary audio, with its empty list of
-    // the audio it plays with.
-    let mut streams = vec![audio(0x1100), subtitle(0x1203)];
+    // The list of the audio has one of them twice and a subtitle too. Last is secondary audio,
+    // with its empty list of the audio it plays with.
+    let mut streams = vec![audio(0x1100), audio(0x1100), subtitle(0x1203)];
     streams.extend((0x1200..0x1203).map(subtitle));
     streams.push([audio(0x1A00), vec![0, 0]].concat());
     let item = play_item(
         b"00000",
         0..7000 * 45_000,
-        [0, 2, 3, 0, 1, 0, 0, 0],
+        [0, 3, 3, 0, 1, 0, 0, 0],
         &streams,
     );
     let list = mpls(&[item], &[]);

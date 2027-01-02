@@ -5,9 +5,9 @@
 //! so its offset is `32 + 2 + (number_of_angles - 1) * 10`. The primary angle's
 //! clip is already present at the start of the PlayItem.
 
-use crate::ClipId;
 use crate::bytes::{be16, be16_at, be32};
 use crate::error::{Error, Result};
+use crate::{ClipId, CodecKind};
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -109,6 +109,9 @@ pub struct StreamEntry {
     pub hdr_plus: bool,
     /// Whether this is a secondary stream (commentary, PiP, DV EL)
     pub secondary: bool,
+    /// Whether an entry before it in the table has its PID: it is no stream of its own, but
+    /// has a number, by which a menu counts the ones behind it.
+    pub repeat: bool,
 }
 
 impl StreamEntry {
@@ -154,8 +157,9 @@ impl Defects {
 /// [`Playlist::streams`] is the STN table of the longest PlayItem that lists a usable
 /// stream (so a short intro bumper never hides feature tracks), plus the PIDs only other
 /// PlayItems list. The PID alone is the key: of entries with one PID the first usable one is
-/// kept. Only streams in sub-path clips may share one, as text subtitles do. A primary video of
-/// another PlayItem is added only when there is none yet.
+/// the stream, and the others of that table are [repeats](StreamEntry::repeat). Only streams in
+/// sub-path clips may share one, as text subtitles do. A primary video of another PlayItem is
+/// added only when there is none yet.
 pub fn parse(data: &[u8]) -> Result<Playlist> {
     if data.len() < 40 || !data.starts_with(b"MPLS") {
         return Err(Error::Mpls);
@@ -428,9 +432,9 @@ fn parse_stn_table(
     (streams, None)
 }
 
-// The STN table of the longest play item with a usable stream, each PID once, and the PIDs only
-// other items list, but no second primary video of theirs. `subclip` has the PIDs of sub-path
-// clips. Returns the streams, the play item each came from and the primary play item.
+// The STN table of the longest play item with a usable stream, and the PIDs only other items list,
+// but no second primary video of theirs. `subclip` has the PIDs of sub-path clips. Returns the
+// streams, the play item each came from and the primary play item.
 fn merge_play_item_stns(
     mut item_stns: Vec<(usize, u32, Vec<StreamEntry>)>,
     subclip: &BTreeSet<u16>,
@@ -477,6 +481,14 @@ fn merge_play_item_stns(
                 Entry::Occupied(known) => {
                     let pos = *known.get();
                     if out[pos].is_usable() || !entry.is_usable() {
+                        // Its number in the table stays taken.
+                        if own {
+                            out.push(StreamEntry {
+                                repeat: true,
+                                ..entry
+                            });
+                            items.push(item);
+                        }
                         continue;
                     }
                     out[pos] = entry;
@@ -607,6 +619,8 @@ fn decode_bd_lang(raw: &[u8]) -> String {
 pub struct StreamClips {
     primary: ClipId,
     added: HashMap<u16, ClipId>,
+    // The repeated entries: the kind of each, and its number among those of its kind.
+    repeats: Vec<(CodecKind, usize)>,
 }
 
 impl StreamClips {
@@ -620,9 +634,23 @@ impl StreamClips {
                 added.entry(s.pid).or_insert_with(|| ClipId::from(clip));
             }
         }
+        let mut repeats = Vec::new();
+        let (mut audio, mut subtitles) = (0, 0);
+        for s in &playlist.streams {
+            let (kind, number) = match crate::stream_kind(s) {
+                Some(kind @ CodecKind::Audio) => (kind, &mut audio),
+                Some(kind @ CodecKind::Subtitle) => (kind, &mut subtitles),
+                _ => continue,
+            };
+            *number += 1;
+            if s.repeat {
+                repeats.push((kind, *number));
+            }
+        }
         Some(StreamClips {
             primary: primary.into(),
             added,
+            repeats,
         })
     }
 
@@ -631,6 +659,7 @@ impl StreamClips {
         StreamClips {
             primary: id,
             added: HashMap::new(),
+            repeats: Vec::new(),
         }
     }
 
@@ -675,7 +704,7 @@ pub struct Playlists {
     entries: usize,
     // The playlists that are titles: the clips carrying their streams.
     titles: HashMap<String, StreamClips>,
-    // PIDs those records name besides their primary clip's.
+    // PIDs those records name besides their primary clip's, and their repeats.
     title_pids: usize,
     // Files whose play item list was cut short.
     cut: HashSet<String>,
@@ -693,6 +722,20 @@ impl Playlists {
     /// playlists than [`streams`](Self::streams) has.
     pub fn title_clips(&self, name: &str) -> Option<&StreamClips> {
         self.titles.get(name)
+    }
+
+    /// The numbers of the [repeated](StreamEntry::repeat) entries of `kind` in the title read from
+    /// the file `name`, from 1 up.
+    pub fn repeats(&self, name: &str, kind: CodecKind) -> impl Iterator<Item = usize> {
+        let all = self.titles.get(name).map_or(&[][..], |t| &t.repeats[..]);
+        all.iter().filter(move |r| r.0 == kind).map(|r| r.1)
+    }
+
+    /// The number that each stream of `kind` has in its table, for the title read from the file
+    /// `name`. Goes on without end.
+    pub fn numbers(&self, name: &str, kind: CodecKind) -> impl Iterator<Item = usize> {
+        let mut repeats = self.repeats(name, kind).peekable();
+        (1..).filter(move |n| repeats.next_if_eq(n).is_none())
     }
 
     /// Whether the playlist file `name` was cut short ([`Playlist::truncated`]).
@@ -714,7 +757,8 @@ impl Playlists {
     /// of that title's streams are then not known.
     pub fn keep_title(&mut self, name: &str, playlist: &Playlist) {
         if let Some(clips) = StreamClips::of(playlist) {
-            let pids = self.title_pids.saturating_add(clips.added.len());
+            let pids = clips.added.len() + clips.repeats.len();
+            let pids = self.title_pids.saturating_add(pids);
             if pids <= MAX_TITLE_PIDS {
                 self.title_pids = pids;
                 self.titles.insert(name.to_string(), clips);

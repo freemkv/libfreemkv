@@ -30,7 +30,7 @@ use crate::language::{same_code, same_language};
 use crate::mpls::Playlists;
 use crate::names::generate_audio_label;
 use crate::text::truncate_str;
-use crate::{AudioChannels, Codec, DiscTitle, Stream, xml};
+use crate::{AudioChannels, Codec, CodecKind, DiscTitle, Stream, xml};
 use std::collections::{HashMap, HashSet};
 use udf::{SectorRead, UdfFs};
 
@@ -436,17 +436,37 @@ impl<'a> VendorSlots<'a> {
     }
 }
 
-/// The (PID, language) of each stream of `stream_type` in the title, in
-/// STN order — i.e. exactly the sequence `apply_labels` numbers against.
-fn slots_of(title: &DiscTitle, stream_type: StreamLabelType) -> impl Iterator<Item = (u16, &str)> {
-    title
+fn kind_of(stream_type: StreamLabelType) -> CodecKind {
+    match stream_type {
+        StreamLabelType::Audio => CodecKind::Audio,
+        StreamLabelType::Subtitle => CodecKind::Subtitle,
+    }
+}
+
+/// The (slot, PID, language) of each stream of `stream_type` in the title, in STN order, by the
+/// numbers that `apply_labels` uses.
+fn slots_of<'a>(
+    title: &'a DiscTitle,
+    playlists: &'a Playlists,
+    stream_type: StreamLabelType,
+) -> impl Iterator<Item = (u16, u16, &'a str)> {
+    let numbers = playlists.numbers(&title.playlist, kind_of(stream_type));
+    let streams = title
         .streams
         .iter()
         .filter_map(move |s| match (s, stream_type) {
             (Stream::Audio(a), StreamLabelType::Audio) => Some((a.pid, a.language.as_str())),
             (Stream::Subtitle(s), StreamLabelType::Subtitle) => Some((s.pid, s.language.as_str())),
             _ => None,
-        })
+        });
+    let slots = streams.zip(numbers);
+    slots.map(|((pid, language), n)| (slot_number(n), pid, language))
+}
+
+// How many slots of `stream_type` the title's table has: its streams and the repeats of them.
+fn slot_count(title: &DiscTitle, playlists: &Playlists, stream_type: StreamLabelType) -> usize {
+    let repeats = playlists.repeats(&title.playlist, kind_of(stream_type));
+    slots_of(title, playlists, stream_type).count() + repeats.count()
 }
 
 // Find the title the label list is actually describing, for one stream type: of the titles whose
@@ -454,6 +474,7 @@ fn slots_of(title: &DiscTitle, stream_type: StreamLabelType) -> impl Iterator<It
 fn find_anchor(
     vendor: &VendorSlots<'_>,
     titles: &[DiscTitle],
+    playlists: &Playlists,
     stream_type: StreamLabelType,
 ) -> Option<usize> {
     if vendor.by_slot.is_empty() {
@@ -464,12 +485,13 @@ fn find_anchor(
     // the longest table, then title order (the canonical one: size first).
     let mut best: Option<(Confirmed, usize, usize)> = None;
     for (idx, title) in titles.iter().enumerate() {
-        let n = slots_of(title, stream_type).count();
+        let n = slot_count(title, playlists, stream_type);
         if n < MIN_ANCHOR_STREAMS || n < extent {
             continue;
         }
         // A zero-confirmation title (e.g. all-empty label languages) proves nothing.
-        let Some(score) = anchor_score(vendor, title, stream_type).filter(|s| s.any > 0) else {
+        let Some(score) = anchor_score(vendor, title, playlists, stream_type).filter(|s| s.any > 0)
+        else {
             continue;
         };
         if best.is_none_or(|(bs, bn, _)| (score, n) > (bs, bn)) {
@@ -493,11 +515,12 @@ struct Confirmed {
 fn anchor_score(
     vendor: &VendorSlots<'_>,
     title: &DiscTitle,
+    playlists: &Playlists,
     stream_type: StreamLabelType,
 ) -> Option<Confirmed> {
     let mut confirmed = Confirmed::default();
-    for (i, (_, lang)) in slots_of(title, stream_type).enumerate() {
-        let Some(l) = vendor.label(stream_type, slot_number(i + 1)) else {
+    for (slot, _, lang) in slots_of(title, playlists, stream_type) {
+        let Some(l) = vendor.label(stream_type, slot) else {
             continue; // slot the vendor list never named
         };
         if !languages_compatible(&l.language, lang) {
@@ -526,11 +549,12 @@ fn table(t: &DiscTitle) -> impl Iterator<Item = (&str, Option<(Codec, AudioChann
 fn tables_of(
     vendor: &VendorSlots<'_>,
     titles: &[DiscTitle],
+    playlists: &Playlists,
     stream_type: StreamLabelType,
 ) -> Vec<usize> {
     let mut longest: Option<usize> = None;
     for (i, t) in titles.iter().enumerate() {
-        if slots_of(t, stream_type).next().is_some()
+        if slots_of(t, playlists, stream_type).next().is_some()
             && longest.is_none_or(|l| t.duration_secs > titles[l].duration_secs)
         {
             longest = Some(i);
@@ -543,16 +567,16 @@ fn tables_of(
     // How many of the title's streams confirm the list; none for a table too short for it.
     let confirms = |i: usize| {
         let t = &titles[i];
-        if slots_of(t, stream_type).count() < extent {
+        if slot_count(t, playlists, stream_type) < extent {
             0
         } else {
-            anchor_score(vendor, t, stream_type).map_or(0, |s| s.any)
+            anchor_score(vendor, t, playlists, stream_type).map_or(0, |s| s.any)
         }
     };
     let fits = confirms(longest);
     // A title this short is an extra, unless it proves more of the list than the longest one
     // (a menu loop can outlast the feature). It says nothing about other titles.
-    let base = match find_anchor(vendor, titles, stream_type) {
+    let base = match find_anchor(vendor, titles, playlists, stream_type) {
         Some(a) if titles[a].duration_secs >= titles[longest].duration_secs / 2.0 => a,
         Some(a) if confirms(a) >= MIN_ANCHOR_STREAMS && confirms(a) > fits => return vec![a],
         _ if fits > 0 => longest,
@@ -564,11 +588,13 @@ fn tables_of(
         .iter()
         .map(|c| c.clip_id.as_str())
         .collect();
+    let repeats = |t: usize| playlists.repeats(&titles[t].playlist, kind_of(stream_type));
     let more = titles.iter().enumerate().filter(|(i, t)| {
         *i != base
             && (t.duration_secs >= half
                 || t.clips.iter().any(|c| clips.contains(c.clip_id.as_str())))
             && table(t).eq(table(&titles[base]))
+            && repeats(*i).eq(repeats(base))
     });
     std::iter::once(base).chain(more.map(|(i, _)| i)).collect()
 }
@@ -583,12 +609,12 @@ fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle], playlists: &Pl
     let mut pids_by_clip: HashMap<String, HashMap<u16, usize>> = HashMap::new();
     let mut tables: [HashSet<usize>; 2] = Default::default();
     for stream_type in [StreamLabelType::Audio, StreamLabelType::Subtitle] {
-        for idx in tables_of(&vendor, titles, stream_type) {
+        for idx in tables_of(&vendor, titles, playlists, stream_type) {
             tables[stream_type as usize].insert(idx);
             let title = &titles[idx];
             let clips = crate::title_clips(title, playlists);
-            for (i, (pid, _)) in slots_of(title, stream_type).enumerate() {
-                let Some(pos) = vendor.position(stream_type, slot_number(i + 1)) else {
+            for (slot, pid, _) in slots_of(title, playlists, stream_type) {
+                let Some(pos) = vendor.position(stream_type, slot) else {
                     continue;
                 };
                 // A stream whose clip is unknown proves nothing about another title's.
@@ -601,7 +627,7 @@ fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle], playlists: &Pl
             tracing::info!(
                 stream_type = ?stream_type,
                 playlist = ?title.playlist,
-                slots = slots_of(title, stream_type).count(),
+                slots = slot_count(title, playlists, stream_type),
                 "label list anchored to a title by its stream-language sequence",
             );
         }
@@ -619,8 +645,8 @@ fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle], playlists: &Pl
         });
 
     for (title_idx, title) in titles.iter_mut().enumerate() {
-        let mut audio_idx = 0usize;
-        let mut sub_idx = 0usize;
+        let mut audio_numbers = playlists.numbers(&title.playlist, CodecKind::Audio);
+        let mut subtitle_numbers = playlists.numbers(&title.playlist, CodecKind::Subtitle);
         // The clip that carries each of this title's streams. Unknown, no PID fact applies:
         // the stream falls to the language-checked ordinal.
         let clips = crate::title_clips(title, playlists);
@@ -628,8 +654,8 @@ fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle], playlists: &Pl
         // Resolve one stream to (label, authoritative). Authoritative means the
         // label is known to belong to THIS stream rather than guessed onto it
         // (tiers 1-3); only tier 4, the bare ordinal, isn't.
-        let resolve = |stream_type: StreamLabelType, nth: usize, pid: u16, lang: &str| {
-            let idx = slot_number(nth);
+        let resolve = |stream_type: StreamLabelType, nth: Option<usize>, pid: u16, lang: &str| {
+            let idx = nth.map_or(NO_STN_SLOT, slot_number);
             let clip = clips.as_ref().map(|c| c.clip(pid));
             if tables[stream_type as usize].contains(&title_idx)
                 && let Some(l) = vendor.label(stream_type, idx)
@@ -657,9 +683,9 @@ fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle], playlists: &Pl
                 // A dependent extension track holds no vendor slot and keeps its marker label.
                 Stream::Audio(a) if a.is_mp2_extension() => {}
                 Stream::Audio(a) => {
-                    audio_idx += 1;
+                    let nth = audio_numbers.next();
                     if let Some((label, _authoritative)) =
-                        resolve(StreamLabelType::Audio, audio_idx, a.pid, &a.language)
+                        resolve(StreamLabelType::Audio, nth, a.pid, &a.language)
                     {
                         // Structured fields — callers translate purpose to UI text.
                         // An audio track has no qualifier: descriptive service is its purpose.
@@ -721,9 +747,9 @@ fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle], playlists: &Pl
                     }
                 }
                 Stream::Subtitle(s) => {
-                    sub_idx += 1;
+                    let nth = subtitle_numbers.next();
                     if let Some((label, authoritative)) =
-                        resolve(StreamLabelType::Subtitle, sub_idx, s.pid, &s.language)
+                        resolve(StreamLabelType::Subtitle, nth, s.pid, &s.language)
                         // A subtitle label carries nothing but the qualifier, so an
                         // unverifiable one is all risk, no gain: off the authoritative
                         // path, require the label and stream to state the same language.
