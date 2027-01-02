@@ -198,8 +198,7 @@ impl DtsParser {
     /// Best "most recent known base" (ns) for a PES that carries no PTS. Never
     /// resets the timeline to 0 while any prior base survives: prefer the
     /// current AU's captured base, then the projected next-AU start, then the
-    /// last PES front. `pending_pts` going `PTS_UNSET` (e.g. after a forced
-    /// flush) used to fall straight to 0, jumping the timeline backwards.
+    /// last PES front.
     fn continuation_base_ns(&self) -> i64 {
         if self.pending_pts >= 0 {
             self.pending_pts

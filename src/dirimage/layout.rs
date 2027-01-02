@@ -40,9 +40,7 @@ const MAX_SUBDIRS: usize = (u16::MAX - 1) as usize;
 #[cfg(test)]
 const MAX_SUBDIRS: usize = 4;
 
-// One entry per child plus the parent's own must fit the 16-bit field. Must stay at MODULE
-// scope: it previously lived inside `#[cfg(test)] mod tests` with its own `#[cfg(not(test))]`,
-// so it never compiled at all.
+// One entry per child plus the parent's own must fit the 16-bit field.
 #[cfg(not(test))]
 const _: () = assert!(MAX_SUBDIRS + 1 == u16::MAX as usize);
 

@@ -1,6 +1,5 @@
 //! High-level mux driver: runs the `construct → headers gate → open sink →
-//! pump → finish` pipeline the consumers (CLI `pipe`/`pipe_disc`, autorip
-//! `run_mux`) each used to hand-roll.
+//! pump → finish` pipeline for every consumer.
 //!
 //! [`mux_with_keys`] DRIVES the existing pipeline via the same ISO pipeline builders
 //! and a write [`Pipeline`]; it does not replace either.

@@ -844,7 +844,7 @@ impl Tally<'_> {
             work_total: self.total,
             // `done` counts good AND unreadable bytes together; split them so a
             // live-progress-only consumer sees a holed extraction as holed,
-            // not a clean climb to 100% (this used to pin unreadable at 0).
+            // not a clean climb to 100%.
             bytes_good_total: self.done.saturating_sub(*self.unreadable),
             bytes_unreadable_total: *self.unreadable,
             bytes_pending_total: 0,

@@ -354,7 +354,7 @@ pub(crate) fn decrypt_sectors_mapped(
 /// aligned unit whose absolute LBA falls in NO content range is clear
 /// (UDF filesystem / BDMV nav) and is passed through untouched — never decrypted,
 /// verified, or counted as loss. `None` means "the caller only reads encrypted
-/// content", so every unit is treated as content (the legacy behaviour). This is
+/// content", so every unit is treated as content. This is
 /// how [`crate::sector::DecryptingSectorSource::with_content_ranges`] honours its contract.
 /// Returns how many damaged 6144-byte units it blanked (HD DVD packs rounded up).
 pub(crate) fn decrypt_sectors_mapped_in_content(

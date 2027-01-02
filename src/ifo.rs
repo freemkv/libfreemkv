@@ -1141,8 +1141,7 @@ pub(crate) fn parse_audio_attr(data: &[u8], offset: usize) -> Result<DvdAudioAtt
 
     let coding_mode = (b0 >> 5) & 0x07;
     // Modes 2 and 3 are both MPEG audio Layer II (3 adds the multichannel
-    // extension), so both map to Codec::Mp2. Mode 2 previously mapped to the
-    // video codec Codec::Mpeg1, so the audio stream was classified as video.
+    // extension), so both map to Codec::Mp2.
     let codec = match coding_mode {
         0 => Codec::Ac3,
         2 | 3 => Codec::Mp2,

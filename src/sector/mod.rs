@@ -106,94 +106,57 @@ pub trait SectorSource: Send {
     }
 }
 
-// Forwarding impls so `Box<dyn SectorSource>` and `&mut dyn SectorSource`
-// satisfy the `SectorSource` trait bound when wrapped by generic
-// decorators like `DecryptingSectorSource<S: SectorSource>`.
-impl SectorSource for Box<dyn SectorSource> {
-    fn capacity_sectors(&self) -> u32 {
-        (**self).capacity_sectors()
-    }
+// Generic decorators like `DecryptingSectorSource<S: SectorSource>` also wrap a trait object,
+// owned or borrowed.
+macro_rules! forward_sector_source {
+    ($pointer:ty) => {
+        impl SectorSource for $pointer {
+            fn capacity_sectors(&self) -> u32 {
+                (**self).capacity_sectors()
+            }
 
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        (**self).read_sectors(lba, count, buf, recovery)
-    }
+            fn read_sectors(
+                &mut self,
+                lba: u32,
+                count: u16,
+                buf: &mut [u8],
+                recovery: bool,
+            ) -> Result<usize> {
+                (**self).read_sectors(lba, count, buf, recovery)
+            }
 
-    fn read_sectors_fua(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-        fua: bool,
-    ) -> Result<usize> {
-        (**self).read_sectors_fua(lba, count, buf, recovery, fua)
-    }
+            fn read_sectors_fua(
+                &mut self,
+                lba: u32,
+                count: u16,
+                buf: &mut [u8],
+                recovery: bool,
+                fua: bool,
+            ) -> Result<usize> {
+                (**self).read_sectors_fua(lba, count, buf, recovery, fua)
+            }
 
-    fn set_speed(&mut self, kbs: u16) {
-        (**self).set_speed(kbs)
-    }
+            fn set_speed(&mut self, kbs: u16) {
+                (**self).set_speed(kbs)
+            }
 
-    fn set_unit_base(&mut self, lba: u32) {
-        (**self).set_unit_base(lba)
-    }
+            fn set_unit_base(&mut self, lba: u32) {
+                (**self).set_unit_base(lba)
+            }
 
-    fn unmapped_stream_files(&self) -> &[bus_removal::UnmappedStreamFile] {
-        (**self).unmapped_stream_files()
-    }
+            fn unmapped_stream_files(&self) -> &[bus_removal::UnmappedStreamFile] {
+                (**self).unmapped_stream_files()
+            }
 
-    fn random_access(&self) -> bool {
-        (**self).random_access()
-    }
+            fn random_access(&self) -> bool {
+                (**self).random_access()
+            }
+        }
+    };
 }
 
-impl SectorSource for &mut (dyn SectorSource + '_) {
-    fn capacity_sectors(&self) -> u32 {
-        (**self).capacity_sectors()
-    }
-
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        (**self).read_sectors(lba, count, buf, recovery)
-    }
-
-    fn read_sectors_fua(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-        fua: bool,
-    ) -> Result<usize> {
-        (**self).read_sectors_fua(lba, count, buf, recovery, fua)
-    }
-
-    fn set_speed(&mut self, kbs: u16) {
-        (**self).set_speed(kbs)
-    }
-
-    fn set_unit_base(&mut self, lba: u32) {
-        (**self).set_unit_base(lba)
-    }
-
-    fn unmapped_stream_files(&self) -> &[bus_removal::UnmappedStreamFile] {
-        (**self).unmapped_stream_files()
-    }
-
-    fn random_access(&self) -> bool {
-        (**self).random_access()
-    }
-}
+forward_sector_source!(Box<dyn SectorSource>);
+forward_sector_source!(&mut (dyn SectorSource + '_));
 
 pub use crate::io::file_sector_source::FileSectorSource;
 pub use decrypting::{DecryptingSectorSource, Keying};

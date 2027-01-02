@@ -292,7 +292,7 @@ impl<'u> PesOutput<'u> {
                 unfiled(demux_sink_output(dir, title, opts, flush))
             }
             // The header's `source` describes the INPUT, from caller-supplied `source`,
-            // never `path`, which previously broke reproducibility.
+            // never `path`: the file must not depend on where it is written.
             PesOutput::Fvi(path) => {
                 validate_file_path(path, "fvi")?;
                 created(path, || {

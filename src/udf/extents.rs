@@ -138,8 +138,8 @@ impl FileEntry {
         let size = match self.icb[34] & 0x07 {
             1 => 16, // Long AD
             2 => 20, // Extended AD
-            // Short AD. Anything else is reserved by 4/14.6.8; fall back to the
-            // historical 8-byte stride rather than fail the whole title.
+            // Short AD. Anything else is reserved by 4/14.6.8; read it
+            // with the 8-byte stride rather than fail the whole title.
             _ => 8,
         };
         AdChain {

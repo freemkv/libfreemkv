@@ -688,9 +688,8 @@ impl ScsiTransport for SptiTransport {
                 exec_elapsed_ms,
                 "DeviceIoControl(IOCTL_SCSI_PASS_THROUGH_DIRECT) failed"
             );
-            // Driver-level failure. Bubble up; in-library handle recovery
-            // was removed in 0.13.20 — the kernel mid-layer already escalated
-            // by the time DeviceIoControl returned. Caller surfaces to UX.
+            // Driver-level failure: the kernel mid-layer already escalated by the time
+            // DeviceIoControl returned, so there is no recovery here.
             let opcode = cdb.first().copied().unwrap_or(0);
             return Err(pass_through_error(last_error, opcode, &self.path));
         }

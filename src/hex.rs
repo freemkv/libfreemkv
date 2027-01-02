@@ -1,9 +1,7 @@
 //! The single hex → bytes parser for the whole workspace.
 //!
-//! Key material arrives as hex from three third-party sources that each used to parse it
-//! slightly differently, so a key with a prefix one parser didn't expect was silently dropped.
-//! This is the one parser they all call, so the prefix/case/validation rules live in exactly
-//! one place.
+//! Key material arrives as hex from several sources; all of them parse it here, so the prefix,
+//! case and validation rules are the same for each.
 //!
 //! Operates on BYTES, not `&str` char indices, so a multi-byte UTF-8 scalar
 //! in untrusted input rejects as malformed rather than panicking mid-codepoint.
