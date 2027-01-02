@@ -75,19 +75,7 @@ impl VideoMeta {
         // Nothing here crops, so the shape is scaled back to the whole coded picture.
         let w = u128::from(dw) * u128::from(self.pixel_width) * u128::from(ph);
         let h = u128::from(dh) * u128::from(self.pixel_height) * u128::from(pw);
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let (mut a, mut b) = (w, h);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        let (w, h) = (u32::try_from(w / a).ok()?, u32::try_from(h / a).ok()?);
-        let (bw, bh) = res.pixels()?;
-        if u64::from(w) * u64::from(bh) == u64::from(bw) * u64::from(h) {
-            return None;
-        }
-        Some((w, h))
+        packetizer::picture::unusual_shape(w, h, res)
     }
 
     // Declared CICP; absent members take their Matroska defaults (2 = unspecified, range 0).
@@ -166,24 +154,8 @@ pub(super) fn parse_video(r: &mut impl Read, size: u64) -> io::Result<VideoMeta>
     Ok(v)
 }
 
-// The BlockAddIDType of a BlockAdditionMapping.
-pub(super) fn mapping_kind(mapping: &[u8]) -> Option<u64> {
-    let mut kind = None;
-    let mut body = mapping;
-    for_each_child(&mut body, mapping.len() as u64, |r, id, cs| {
-        match id {
-            ebml::BLOCK_ADD_ID_TYPE => kind = Some(read_uint_bounded(r, cs)?),
-            _ => skip_bytes(r, cs)?,
-        }
-        Ok(())
-    })
-    .ok()?;
-    kind
-}
-
-// Whether a BlockAdditionMapping is a Dolby Vision record and, if so, whether the track holds
-// the base layer (bl_present_flag, the last bit of the record's fourth byte).
-pub(super) fn dolby_vision_bl(mapping: &[u8]) -> Option<bool> {
+// The BlockAddIDType and the record of a BlockAdditionMapping.
+pub(super) fn block_addition(mapping: &[u8]) -> Option<(u64, Vec<u8>)> {
     let (mut kind, mut record) = (0u64, Vec::new());
     let mut body = mapping;
     for_each_child(&mut body, mapping.len() as u64, |r, id, cs| {
@@ -197,11 +169,7 @@ pub(super) fn dolby_vision_bl(mapping: &[u8]) -> Option<bool> {
         Ok(())
     })
     .ok()?;
-    use crate::muxer::{BLOCK_ADD_ID_TYPE_DVCC, BLOCK_ADD_ID_TYPE_DVVC};
-    if kind != BLOCK_ADD_ID_TYPE_DVCC && kind != BLOCK_ADD_ID_TYPE_DVVC {
-        return None;
-    }
-    record.get(3).map(|b| b & 1 == 1)
+    Some((kind, record))
 }
 
 // Standard rate whose frame period is within 0.01% of DefaultDuration `ns`.

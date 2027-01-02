@@ -52,7 +52,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
             .channel_fixups
             .iter_mut()
             .filter(|(_, f)| !f.settled)
-            .filter_map(|(&i, f)| {
+            .filter_map(|(i, f)| {
                 let count = match &mut f.source {
                     ChannelSource::MpegLayerII(t) => t.finish().map(|c| (c, 0)),
                     ChannelSource::Ac3

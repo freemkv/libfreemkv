@@ -53,10 +53,7 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
     };
 
     let (id, size, _) = ebml::read_element_header(r)?;
-    if id != ebml::EBML {
-        return Err(crate::Error::Invalid.into());
-    }
-    if size > i64::MAX as u64 {
+    if id != ebml::EBML || size == u64::MAX {
         return Err(crate::Error::Invalid.into());
     }
     skip_bytes(r, size)?;
@@ -137,9 +134,6 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
                     probe_tracks.push(t.probe);
                     // A track of a type not carried is remembered; its blocks are no loss.
                     if let Some(s) = t.stream {
-                        // Record the TrackNumber alongside the stream it maps
-                        // to, in the SAME order, so block routing never has to
-                        // guess that TrackNumbers are 1..=N.
                         streams.push(s);
                         declared.push(t.declared);
                         tracks.rows.push(t.row);
@@ -203,13 +197,12 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
         d.pid = s.pid();
     }
 
-    // Clamp the (untrusted) scale to a positive i64 for the tick→ns multiply on
-    // the read path; default to 1 ms if absent or absurd. Duration and the probe use the
-    // same clamped scale as the frames; a non-finite or negative Duration is absent.
-    let ts_scale_ns = if ts_scale == 0 || ts_scale > i64::MAX as u64 {
+    // An absent or absurd scale is 1 ms. A non-finite or negative Duration is absent.
+    let ts_scale_ns = i64::try_from(ts_scale).unwrap_or(0);
+    let ts_scale_ns = if ts_scale_ns == 0 {
         1_000_000
     } else {
-        ts_scale as i64
+        ts_scale_ns
     };
     let duration_secs = duration_ticks
         .map(|t| t * (ts_scale_ns as f64) / 1_000_000_000.0)

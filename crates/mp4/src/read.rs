@@ -323,7 +323,6 @@ impl<R: Read + Seek> Mp4Reader<R> {
     /// Index an already-opened seekable MP4 reader.
     pub fn from_reader(mut file: R, name: String) -> io::Result<Self> {
         let file_len = file.seek(SeekFrom::End(0))?;
-        file.seek(SeekFrom::Start(0))?;
         let moov = read_moov(&mut file)?;
         let most_fixed = (file_len / MIN_FILE_BYTES_PER_SAMPLE).min(usize::MAX as u64) as usize;
         let mut shared = Shared {
@@ -342,10 +341,8 @@ impl<R: Read + Seek> Mp4Reader<R> {
         shared.title.playlist = name;
         let mut tracks: Vec<TrackTables> = Vec::new();
 
-        // Bound the scan at MAX_TRACKS *matches* so a crafted moov packed with tiny
-        // (8-byte) trak headers can't force the scan to materialize a Vec far
-        // larger than the moov payload. It also keeps the per-track PID within u16.
-        let mut traks = find_boxes_capped(&moov, b"trak", MAX_TRACKS);
+        // The cap bounds the list for a crafted moov, and keeps the per-track PID within u16.
+        let mut traks: Vec<_> = boxes(&moov, b"trak").take(MAX_TRACKS).collect();
         // Mapped tracks first (stable), so an unmapped one never shifts their index or PID.
         traks.sort_by_cached_key(|t| !mapped_entry(t));
         // A trak with too large a size swallows the ones after it.
@@ -761,34 +758,19 @@ fn is_known(s: &DiscStream) -> bool {
 
 // Whether a `trak`'s first sample entry is one this reader maps.
 fn mapped_entry(trak: &[u8]) -> bool {
-    find_box(trak, b"mdia")
-        .and_then(|b| find_box(b, b"minf"))
-        .and_then(|b| find_box(b, b"stbl"))
-        .and_then(|b| find_box(b, b"stsd"))
-        .is_some_and(|b| parse_stsd(b).is_some())
+    let path = [b"mdia", b"minf", b"stbl", b"stsd"];
+    (path.into_iter().try_fold(trak, find_box)).is_some_and(|stsd| parse_stsd(stsd).is_some())
 }
 
 // Bytes a track's size table states, never more than the file holds.
 fn declared_bytes(stbl: &[u8], file_len: u64) -> u64 {
-    let sum = |sizes: Vec<u32>| sizes.into_iter().map(u64::from).sum::<u64>();
-    let total = match (find_box(stbl, b"stsz"), find_box(stbl, b"stz2")) {
-        (Some(b), _) if b.len() >= 12 => {
-            let count = be32(b, 8);
-            match be32(b, 4) {
-                0 => b[12..]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .take(count as usize)
-                    .map(|c| u64::from(be32(c, 0)))
-                    .sum::<u64>(),
-                size => u64::from(size).saturating_mul(u64::from(count)),
-            }
-        }
-        (None, Some(b)) => sum(parse_stz2(b, MAX_SAMPLE_COUNT)),
-        _ => 0,
+    let table = SizeTable::of(stbl);
+    let n = if table.fixed {
+        table.declared
+    } else {
+        table.declared.min(table.held).min(MAX_SAMPLE_COUNT)
     };
-    total.min(file_len)
+    table.sizes(n).sum_from(0, n).min(file_len)
 }
 
 impl<R: Read + Seek + Send> FrameSource for Mp4Reader<R> {
@@ -894,30 +876,23 @@ fn read_moov<R: Read + Seek>(file: &mut R) -> io::Result<Vec<u8>> {
     Err(Error::Invalid.into())
 }
 
-/// The first child box of `payload` with the given type — returns its payload
-/// (bytes after the 8-byte header). One level.
-fn find_box<'a>(payload: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
-    // cap=1: a single lookup only needs the first match, so a crafted payload
-    // packed with millions of tiny boxes can't force a huge transient match Vec
-    // before `.next()` throws all but one entry away.
-    find_boxes_capped(payload, want, 1).into_iter().next()
+// The child boxes of `payload`, one level: type, payload and where each ends.
+fn children(payload: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8], usize)> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        let child = child_at(payload, pos)?;
+        pos = child.2;
+        Some(child)
+    })
 }
 
-// All child boxes of `payload` with the given type, stopping after `cap`
-// matches so a crafted payload of minimum-size boxes can't force an
-// oversized Vec. Pass `usize::MAX` for "all matches".
-fn find_boxes_capped<'a>(payload: &'a [u8], want: &[u8; 4], cap: usize) -> Vec<&'a [u8]> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while out.len() < cap
-        && let Some((kind, body, end)) = child_at(payload, pos)
-    {
-        if &kind == want {
-            out.push(body);
-        }
-        pos = end;
-    }
-    out
+// The payloads of the child boxes of type `want`.
+fn boxes<'a>(payload: &'a [u8], want: &[u8; 4]) -> impl Iterator<Item = &'a [u8]> {
+    (children(payload)).filter_map(move |(kind, body, _)| (&kind == want).then_some(body))
+}
+
+fn find_box<'a>(payload: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
+    boxes(payload, want).next()
 }
 
 // The child box at `pos`: its type, its payload and where it ends. `None` at the end, or when
@@ -928,8 +903,7 @@ fn child_at(payload: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
     let (size, header) = match be32(head, 0) {
         1 => {
             let large = payload.get(pos + 8..pos + 16)?;
-            let large = (u64::from(be32(large, 0)) << 32) | u64::from(be32(large, 4));
-            (usize::try_from(large).ok()?, 16)
+            (usize::try_from(be64(large, 0)).ok()?, 16)
         }
         0 => (payload.len() - pos, 8),
         n => (n as usize, 8),
@@ -945,11 +919,7 @@ fn child_at(payload: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
 // What the walk of `payload` cannot reach: everything from the first child with an impossible
 // size. Fewer than 8 trailing bytes are padding.
 fn unread_tail(payload: &[u8]) -> &[u8] {
-    let mut pos = 0;
-    while let Some((_, _, end)) = child_at(payload, pos) {
-        pos = end;
-    }
-    let tail = &payload[pos..];
+    let tail = &payload[children(payload).last().map_or(0, |(_, _, end)| end)..];
     if tail.len() < 8 { &[] } else { tail }
 }
 
@@ -967,9 +937,8 @@ fn header_timescale(b: &[u8]) -> Option<u32> {
     be32_at(b, at).filter(|&t| t != 0)
 }
 
-// Upper bound on parsed `elst` entries: only the leading empty edits and the
-// FIRST non-empty edit matter, so a cap keeps a crafted `moov` from turning
-// a box into a larger Vec than the box itself.
+// Upper bound on parsed `elst` entries: only the leading empty edits and the first other one
+// matter.
 const MAX_ELST_ENTRIES: usize = 1024;
 
 // One `elst` entry: `(segment_duration, media_time, media_rate_integer)`.
@@ -1002,35 +971,18 @@ fn elst_offset_ticks(
     media_timescale: u32,
     track_idx: usize,
 ) -> i64 {
-    let mut empty_movie_ticks: u64 = 0;
-    let mut trim_media_ticks: i64 = 0;
-    let mut media_edits = 0usize;
-    let mut odd_rate = false;
-
-    for &(segment_duration, media_time, rate) in entries {
-        if media_time < 0 {
-            // Empty edit: blank presentation time. Only the ones BEFORE the first
-            // media edit shift this track's start.
-            if media_edits == 0 {
-                empty_movie_ticks = empty_movie_ticks.saturating_add(segment_duration);
-            }
-            continue;
-        }
-        media_edits += 1;
-        if media_edits == 1 {
-            trim_media_ticks = media_time;
-            odd_rate = rate != 1;
-        }
-    }
-
-    // `media_edits`/`odd_rate` are read ONLY by this `if` to decide whether to log;
-    // they don't feed the return value, so mutating this condition (expected to
-    // survive mutation testing) only changes whether the warning fires — same shape below.
-    if media_edits > 1 || odd_rate {
+    // A negative media time is an empty edit: blank presentation time.
+    let empty_movie_ticks = (entries.iter())
+        .take_while(|&&(_, media_time, _)| media_time < 0)
+        .fold(0u64, |sum, &(duration, ..)| sum.saturating_add(duration));
+    let mut media = entries.iter().filter(|&&(_, time, _)| time >= 0);
+    let (trim_media_ticks, odd_rate) = media.next().map_or((0, false), |e| (e.1, e.2 != 1));
+    let more_edits = media.count();
+    if more_edits > 0 || odd_rate {
         tracing::warn!(
             target: "mp4",
             track = track_idx,
-            media_edits,
+            more_edits,
             odd_rate,
             "mp4: edit list describes a timeline richer than a constant shift \
              (several media edits, or a rate other than 1); only the leading edit \
@@ -1045,22 +997,17 @@ fn elst_offset_ticks(
             ((empty_movie_ticks as i128 * media_timescale as i128) / mts as i128)
                 .clamp(0, i64::MAX as i128) as i64
         }
-        Some(_) => 0,
-        None => {
-            // Same shape as the `media_edits > 1 || odd_rate` guard above: this arm
-            // returns 0 no matter what, so mutating this comparison only changes
-            // whether the warning below fires, never the return value.
-            if empty_movie_ticks > 0 {
-                tracing::warn!(
-                    target: "mp4",
-                    track = track_idx,
-                    "mp4: edit list has an empty edit but the movie timescale is \
-                     absent or zero, so its delay cannot be converted to media \
-                     ticks; the delay is not applied"
-                );
-            }
+        None if empty_movie_ticks > 0 => {
+            tracing::warn!(
+                target: "mp4",
+                track = track_idx,
+                "mp4: edit list has an empty edit but the movie timescale is \
+                 absent or zero, so its delay cannot be converted to media \
+                 ticks; the delay is not applied"
+            );
             0
         }
+        _ => 0,
     };
 
     delay_media_ticks.saturating_sub(trim_media_ticks)
@@ -1072,19 +1019,9 @@ fn mdhd_language(b: &[u8]) -> Option<String> {
     // v0: vflags(4)+creation(4)+modification(4)+timescale(4)+duration(4) = 20.
     // v1: creation/modification/duration are 64-bit → vflags(4)+8+8+4+8 = 32.
     let off = if version == 1 { 32 } else { 20 };
-    if b.len() < off + 2 {
-        return None;
-    }
-    let packed = be16(b, off);
-    let c0 = ((packed >> 10) & 0x1F) as u8 + 0x60;
-    let c1 = ((packed >> 5) & 0x1F) as u8 + 0x60;
-    let c2 = (packed & 0x1F) as u8 + 0x60;
-    let s: String = [c0, c1, c2].iter().map(|&c| c as char).collect();
-    if s.chars().all(|c| c.is_ascii_lowercase()) {
-        Some(s)
-    } else {
-        None
-    }
+    let packed = be16(b.get(off..off + 2)?, 0);
+    let letters = [10, 5, 0].map(|shift| char::from((packed >> shift) as u8 & 0x1F | 0x60));
+    (letters.iter().all(char::is_ascii_lowercase)).then(|| letters.iter().collect())
 }
 
 /// hdlr → handler_type fourcc ('vide' / 'soun').
@@ -1096,10 +1033,7 @@ fn hdlr_type(b: &[u8]) -> Option<[u8; 4]> {
 // tkhd display size (16.16 fixed point), both non-zero.
 fn tkhd_size(b: &[u8]) -> Option<(u32, u32)> {
     let at = if *b.first()? == 1 { 88 } else { 76 };
-    if b.len() < at + 8 {
-        return None;
-    }
-    let (w, h) = (be32(b, at) >> 16, be32(b, at + 4) >> 16);
+    let (w, h) = (be32_at(b, at)? >> 16, be32_at(b, at + 4)? >> 16);
     (w != 0 && h != 0).then_some((w, h))
 }
 
@@ -1120,15 +1054,10 @@ fn display_aspect(
         (None, None) => (u64::from(width), u64::from(height)),
     };
     // No coded size means no shape to report.
-    if width == 0 || height == 0 || w == 0 || h == 0 {
+    if width == 0 || height == 0 {
         return None;
     }
-    let (bw, bh) = res.pixels()?;
-    if u128::from(w) * u128::from(bh) == u128::from(bw) * u128::from(h) {
-        return None;
-    }
-    let g = super::gcd(w, h);
-    Some((u32::try_from(w / g).ok()?, u32::try_from(h / g).ok()?))
+    packetizer::picture::unusual_shape(w.into(), h.into(), res)
 }
 
 /// Decoded first sample entry of an `stsd` box.
@@ -1185,15 +1114,7 @@ impl StsdInfo {
 /// stsd → codec + dimensions + codec_private + channel count (first entry).
 fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
     // version+flags(4) entry_count(4) then the first sample entry box.
-    // `< 8` vs `<= 8` is equivalent here: at `b.len() == 8` falling through makes
-    // `entry` empty, and the next `entry.len() < 8` guard catches that too.
-    if b.len() < 8 {
-        return None;
-    }
-    let entry = &b[8..];
-    if entry.len() < 8 {
-        return None;
-    }
+    let entry = b.get(8..).filter(|entry| entry.len() >= 8)?;
     let size = be32(entry, 0) as usize;
     let fourcc = [entry[4], entry[5], entry[6], entry[7]];
     // `size` is untrusted: clamp to [8, entry.len()] so a declared size < 8 (or a
@@ -1234,9 +1155,7 @@ fn parse_stsd(b: &[u8]) -> Option<StsdInfo> {
                 .filter(|&(h, v)| h != 0 && v != 0),
             config,
             // An ICC profile may sit beside the CICP codes, in either order.
-            cicp: find_boxes_capped(children, b"colr", 16)
-                .into_iter()
-                .find_map(parse_colr),
+            cicp: boxes(children, b"colr").take(16).find_map(parse_colr),
             dolby_vision: find_box(children, b"dvcC").is_some()
                 || find_box(children, b"dvvC").is_some(),
             ..StsdInfo::unknown()
@@ -1377,20 +1296,12 @@ fn read_descriptor_len(b: &[u8], pos: &mut usize) -> usize {
     for _ in 0..4 {
         let Some(&byte) = b.get(*pos) else { break };
         *pos += 1;
-        // `|`↔`^` is equivalent here: `len << 7` has zeros in its low 7 bits and `byte & 0x7F`
-        // is masked to exactly those bits, so the operands never share a set bit.
         len = (len << 7) | (byte & 0x7F) as usize;
         if byte & 0x80 == 0 {
             break;
         }
     }
     len
-}
-
-/// esds → AAC AudioSpecificConfig (the A_AAC CodecPrivate), or `None`.
-#[cfg(test)]
-fn parse_esds_asc(b: &[u8]) -> Option<Vec<u8>> {
-    parse_esds(b).and_then(|(_, asc)| asc)
 }
 
 /// esds → (objectTypeIndication, AudioSpecificConfig if present). Walks
@@ -1556,18 +1467,13 @@ fn frame_rate_from_stts(timescale: u32, runs: &[(u32, u32)]) -> FrameRate {
         .filter(|&(&d, _)| d.abs_diff(median) <= 1)
         .fold((0u64, 0u64), |(n, s), (&d, &c)| (n + c, s + d * c));
     let fps = timescale as f64 * n as f64 / sum as f64;
-    let rate_ok = |r: f64| (fps - r).abs() <= r * 0.001;
-    match super::nearest_std_rate(fps).filter(|&(ts, dur)| rate_ok(ts as f64 / dur as f64)) {
-        Some((24000, 1001)) => FrameRate::F23_976,
-        Some((24, 1)) => FrameRate::F24,
-        Some((25, 1)) => FrameRate::F25,
-        Some((30000, 1001)) => FrameRate::F29_97,
-        Some((30, 1)) => FrameRate::F30,
-        Some((50, 1)) => FrameRate::F50,
-        Some((60000, 1001)) => FrameRate::F59_94,
-        Some((60, 1)) => FrameRate::F60,
-        _ => FrameRate::Unknown,
-    }
+    super::nearest_std_rate(fps)
+        .filter(|rate| {
+            let (n, d) = rate.as_fraction();
+            let rate = f64::from(n) / f64::from(d);
+            (fps - rate).abs() <= rate * 0.001
+        })
+        .unwrap_or(FrameRate::Unknown)
 }
 
 /// stsz → the sizes of a table that lists each sample's.
@@ -1664,7 +1570,6 @@ impl<'a> SizeTable<'a> {
 
 // The whole `stride`-byte entries a counted table holds, at most as many as it declares.
 fn table_entries(b: &[u8], stride: usize) -> &[u8] {
-    // `< 8` vs `<= 8` is equivalent: at `b.len() == 8` no entry is held either way.
     if b.len() < 8 {
         return &[];
     }
@@ -1693,11 +1598,10 @@ impl<'a> ChunkOffsets<'a> {
 
     fn at(&self, i: usize) -> u64 {
         let o = i * self.stride;
-        let word = |o| u64::from(be32(self.entries, o));
         if self.stride == 8 {
-            (word(o) << 32) | word(o + 4)
+            be64(self.entries, o)
         } else {
-            word(o)
+            be32(self.entries, o).into()
         }
     }
 }
@@ -1778,26 +1682,13 @@ fn stts_samples(b: &[u8]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-// Whole sample-entry boxes of an `stsd`, at most 64.
-fn stsd_entries(stsd: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut pos = 8;
-    while out.len() < 64 && pos + 8 <= stsd.len() {
-        let size = be32(stsd, pos) as usize;
-        if size < 8 || size > stsd.len() - pos {
-            break;
-        }
-        out.push(&stsd[pos..pos + size]);
-        pos += size;
-    }
-    out
-}
-
 // Samples whose `stsc` run names a sample description unlike the first one.
 fn other_description_samples(stsd: &[u8], stsc: &[u8], runs: &[(usize, usize, usize, u32)]) -> u64 {
-    let entries = stsd_entries(stsd);
+    let list = stsd.get(8..).unwrap_or_default();
+    let entries = || children(list).map(|(kind, body, _)| (kind, body));
+    let first = entries().next();
     // Compared once: a run per chunk must not mean a comparison per chunk.
-    let other: Vec<bool> = entries.iter().map(|e| Some(e) != entries.first()).collect();
+    let other: Vec<bool> = entries().take(64).map(|e| Some(e) != first).collect();
     runs.iter()
         .filter(|&&(entry, ..)| {
             // `stsc_entries` yields only whole 12-byte entries, so the index is in the box.
