@@ -2,9 +2,8 @@
 //! disk via one positioned read each (`pread`), letting the kernel's own
 //! readahead policy handle prefetch instead of an app-level buffer.
 //!
-//! Issues a sequential hint on open (Linux only; a no-op elsewhere),
-//! prefetches the next window (batched on macOS), and periodically evicts the consumed
-//! byte range via `posix_fadvise(DONTNEED)` to bound page-cache pressure.
+//! Prefetches the next window (batched on macOS). On Linux it also hints on open that reads are
+//! sequential, and drops what was read from the page cache (`posix_fadvise(DONTNEED)`).
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
@@ -53,8 +52,8 @@ fn resolve_read_drop_chunk(mib: Option<u64>) -> u64 {
 }
 
 /// An image file, or a device node, as a source of sectors. Each read is one positioned read of
-/// the file. What was read leaves the page cache again every 32 MiB, or as many MiB as the
-/// environment variable `FREEMKV_READ_DROP_CHUNK_MIB` says.
+/// the file. On Linux, what was read leaves the page cache again every 32 MiB, or as many MiB as
+/// the environment variable `FREEMKV_READ_DROP_CHUNK_MIB` says.
 pub struct FileSectorSource {
     file: File,
     capacity: u32,

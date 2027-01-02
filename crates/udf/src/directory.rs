@@ -35,7 +35,7 @@ pub(super) fn charge_dir_sectors(dir_sectors: &mut u32, n: u32, meta: &MetaMap) 
 // What one damaged File Entry or folder costs the walk: about 60 end it, as a dying drive's would,
 // or 8 the drive gave no answer for, each of which may be a 60 s timeout. A folder whose File
 // Entry read but is none costs nothing. `None` where `e` is not damage to one sector.
-fn damage_cost(e: &Error, reader: &dyn SectorRead) -> Option<u32> {
+pub(super) fn damage_cost(e: &Error, reader: &dyn SectorRead) -> Option<u32> {
     match e.fault(reader)? {
         Fault::NoAnswer => Some(2048),
         Fault::Sector | Fault::Locked => Some(256),
@@ -150,7 +150,13 @@ impl<'a> Walk<'a> {
     // back to it is detected as a cycle immediately.
     pub(super) fn root(&mut self, root_lba: u32) -> Result<DirEntry> {
         self.visited.insert(icb_key(self.meta, root_lba));
-        self.directory(root_lba, "", 0)
+        let entry = self.entry(root_lba)?;
+        self.directory(entry, root_lba, String::new(), 0)
+    }
+
+    // The sector of a File Entry, which may hold something else.
+    fn entry(&mut self, meta_lba: u32) -> Result<FileEntry> {
+        FileEntry::read(self.reader, self.meta.to_abs(meta_lba)?)
     }
 
     // Whether `e` is damage that costs the walk one entry, within its caps; charges what it costs.
@@ -162,8 +168,14 @@ impl<'a> Walk<'a> {
             && charge_dir_sectors(&mut self.dir_sectors, cost, self.meta).is_ok()
     }
 
-    pub(super) fn directory(&mut self, meta_lba: u32, name: &str, depth: u32) -> Result<DirEntry> {
-        let entry = FileEntry::read(self.reader, self.meta.to_abs(meta_lba)?)?;
+    // The folder `name`, whose File Entry `entry` is at `meta_lba`.
+    fn directory(
+        &mut self,
+        entry: FileEntry,
+        meta_lba: u32,
+        name: String,
+        depth: u32,
+    ) -> Result<DirEntry> {
         let icb_abs = entry.abs;
 
         // What was read is no folder's File Entry. Below the root that costs the folder alone
@@ -256,7 +268,7 @@ impl<'a> Walk<'a> {
                 at_zero = true;
                 break;
             }
-            let listed = !fid.passed_over() && !fid.name.is_empty();
+            let listed = !fid.passed_over();
             let corrupt = match fid.tag {
                 Fid::TAG if listed && fid.name.end > dir_end => Some("name overruns FID data"),
                 Fid::TAG => None,
@@ -292,37 +304,44 @@ impl<'a> Walk<'a> {
             let is_dir = (fid.flags & 0x02) != 0;
             // Leaf FEs are read only for sizes, which only `read_name_patches` omits. A damaged
             // File Entry costs this entry only: a file of unknown size, or an empty folder.
-            let size = match self.read_leaf_sizes || is_dir {
-                true => read_file_size(self.reader, self.meta, icb_lba),
-                false => Ok(0),
+            let read = match self.read_leaf_sizes || is_dir {
+                true => self.entry(icb_lba).map(Some),
+                false => Ok(None),
             };
-            let unread = match &size {
-                Err(e) if self.absorbs(e) => {
+            let (fe, unread) = match read {
+                Ok(fe) => (fe, false),
+                Err(e) if self.absorbs(&e) => {
                     tracing::warn!(target: "udf", ?name, icb_lba, error = %e, "File Entry unreadable; size unknown, listed as 0");
-                    true
+                    (None, true)
                 }
-                _ => false,
+                Err(e) => return Err(e),
             };
             let mut child = DirEntry {
                 name,
                 is_dir,
                 meta_lba: icb_lba,
-                size: if unread { 0 } else { size? },
+                size: fe.as_ref().map_or(0, stated_size),
                 entries: Vec::new(),
             };
-            if is_dir && (unread || depth >= MAX_DIR_DEPTH) {
-                if !unread {
-                    tracing::warn!(target: "udf", icb_lba, "folder nested too deep: its files are not listed");
-                }
-                self.incomplete.push(icb_lba);
-            } else if is_dir && !self.visited.insert(icb_key(self.meta, icb_lba)) {
+            if !is_dir {
+                entries.push(child);
+                continue;
+            }
+            // The depth cap guards against pathological nesting on a corrupt disc while covering
+            // real BD-ROM nesting (e.g. BDMV/BACKUP/BDJO/*.bdjo is 3 levels deep).
+            let too_deep = depth >= MAX_DIR_DEPTH;
+            if too_deep && !unread {
+                tracing::warn!(target: "udf", icb_lba, "folder nested too deep: its files are not listed");
+            }
+            if let Some(fe) = fe.filter(|_| !too_deep) {
                 // Cycle guard: an ICB LBA already opened as a directory (self-referential or
                 // cross-linked dirs) keeps its name, and is not walked again.
-                repeated += 1;
-            } else if is_dir {
-                // The depth cap guards against pathological nesting on a corrupt disc while
-                // covering real BD-ROM nesting (e.g. BDMV/BACKUP/BDJO/*.bdjo is 3 levels deep).
-                match self.directory(icb_lba, &child.name, depth + 1) {
+                if !self.visited.insert(icb_key(self.meta, icb_lba)) {
+                    repeated += 1;
+                    entries.push(child);
+                    continue;
+                }
+                match self.directory(fe, icb_lba, child.name.clone(), depth + 1) {
                     Ok(subdir) => child = subdir,
                     // Lose only this folder. The caps of the whole tree still end the walk.
                     Err(e) if matches!(e, Error::TooManyDescriptors) || self.absorbs(&e) => {
@@ -331,6 +350,8 @@ impl<'a> Walk<'a> {
                     }
                     Err(e) => return Err(e),
                 }
+            } else {
+                self.incomplete.push(icb_lba);
             }
             entries.push(child);
         }
@@ -343,11 +364,12 @@ impl<'a> Walk<'a> {
                 .then_some(at)
         });
 
-        // An entry whose header the end of the list cuts off. Zeros, and bytes past the information
-        // length, are padding.
-        let cut = pos < declared
+        // An entry whose header the end of the list cuts off, or one that is passed over and runs
+        // past that end. Zeros, and bytes past the information length, are padding.
+        let cut = (pos < declared
             && pos + Fid::HEADER > dir_end
-            && dir_data[pos..declared].starts_with(&Fid::TAG.to_le_bytes());
+            && dir_data[pos..declared].starts_with(&Fid::TAG.to_le_bytes()))
+            || last.is_some_and(|(at, len)| at + len > dir_end);
         if cut || nameless > 0 || repeated > 0 {
             tracing::warn!(target: "udf", icb_abs, cut, nameless, repeated, "directory names files that cannot be listed; they are missing from every copy");
             self.incomplete.push(meta_lba);
@@ -359,7 +381,7 @@ impl<'a> Walk<'a> {
         }
 
         Ok(DirEntry {
-            name: name.to_string(),
+            name,
             is_dir: true,
             meta_lba,
             size: declared as u64,
@@ -368,13 +390,12 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// Read file size (info_length) from a File Entry (261) or Extended File Entry (266) ICB.
-fn read_file_size(reader: &mut dyn SectorRead, meta: &MetaMap, meta_lba: u32) -> Result<u64> {
-    let entry = FileEntry::read(reader, meta.to_abs(meta_lba)?)?;
+// The size that a File Entry states. Where there is another thing, its name stays listed, and every
+// read of it fails.
+fn stated_size(entry: &FileEntry) -> u64 {
     if entry.is_entry() {
-        return Ok(entry.info_length());
+        return entry.info_length();
     }
-    // The entry stays listed; its real size is unknown, and every read of it fails.
     tracing::warn!(target: "udf", tag = entry.tag(), sector = entry.abs, "File Entry unreadable (bad tag); size unknown, listed as 0");
-    Ok(0)
+    0
 }

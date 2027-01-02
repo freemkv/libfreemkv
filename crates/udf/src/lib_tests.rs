@@ -122,7 +122,7 @@ fn walk_over(icb: [u8; 2048], parts: &[(u32, &[u8])]) -> Result<DirEntry> {
 
 // The folder whose File Entry is at `lba`, read as the root of a tree.
 pub(super) fn walk(reader: &mut dyn SectorRead, lba: u32) -> Result<DirEntry> {
-    Walk::new(reader, &MetaMap::contiguous(0), true).directory(lba, "", 0)
+    Walk::new(reader, &MetaMap::contiguous(0), true).root(lba)
 }
 
 // `(lba, len)` of each extent of the file at block 5.
@@ -139,6 +139,11 @@ fn file_start_lba_skips_a_leading_unrecorded_extent() {
     let fs = fs_with(1000, 0, vec![file_entry("VIDEO_TS.IFO", 5, 4096)]);
     let got = fs.file_start_lba(&mut disc, "/VIDEO_TS.IFO");
     assert_eq!(got.expect("it has data"), 1040);
+
+    // None was recorded: the error names the File Entry.
+    disc.put(5, build_efe(2048, &[(1, 2048, 900)]));
+    let got = fs.file_start_lba(&mut disc, "/VIDEO_TS.IFO");
+    assert!(matches!(got, Err(Error::Damaged { lba: 5 })), "{got:?}");
 }
 
 // Each entry type has its descriptors at its own place, behind its extended attributes; the last
@@ -288,24 +293,18 @@ fn merge_ranges_saturates_near_u32_max() {
     assert_eq!(merged[0], (u32::MAX - 1, 1));
 }
 
+// The space behind the information length is no part of the file, recorded or not.
 #[test]
-fn read_file_rejects_cumulative_extents_over_cap() {
-    // Two extents each within MAX_FILE_BYTES individually but exceeding it
-    // together: first extent buffers 2048 bytes, second is exactly the cap,
-    // so the cumulative guard must fire on the second before reading it.
-    let big = MAX_FILE_BYTES as u32;
-    let icb = build_efe(MAX_FILE_BYTES * 2, &[(0, 2048, 100), (0, big, 200_000)]);
-    let mut reader = MemDisc::new();
-    reader.put(10, icb);
-    let mut data_sector = [0u8; 2048];
-    data_sector[0] = 0xCD;
-    reader.put(100, data_sector);
-
-    // entry.size declared small so the entry.size cap passes; the
-    // cumulative extent total is what must trip the guard.
-    let fs = fs_with_file(10, 2048);
-    let err = fs.read_file(&mut reader, "/F").unwrap_err();
-    assert!(matches!(err, Error::Damaged { .. }));
+fn a_small_file_with_a_tail_past_the_cap_reads() {
+    for kind in [0, 1] {
+        let ads = [(0, 2048, 100), (kind, 0x3FFF_F800, 200_000)];
+        let mut reader = MemDisc::new();
+        reader.put(10, build_efe(10, &ads));
+        reader.put(100, [0xCD; 2048]);
+        let fs = fs_with_file(10, 10);
+        let got = fs.read_file(&mut reader, "/F").expect("the file is whole");
+        assert_eq!(got, [0xCD; 10], "type {kind}");
+    }
 }
 
 // A folder may be MAX_DIR_BYTES long and not a sector more: the length is the disc's own claim.
@@ -549,9 +548,7 @@ fn read_file_accepts_a_file_exactly_at_the_size_ceiling() {
 
 #[test]
 fn read_file_sums_extent_lengths_rather_than_combining_them_some_other_way() {
-    // The running-total guard stops many legal extents adding up to a GiB
-    // allocation; it must compare the SUM read against the ceiling, or two
-    // legal 16 MiB extents (32 MiB total, well within bounds) get refused.
+    // Two extents of 16 MiB make a file of 32 MiB, which is within the cap.
     const EXT: u32 = 16 * 1024 * 1024;
     let mut reader = MemDisc::new();
     reader.put(
@@ -666,7 +663,7 @@ fn the_entry_budget_ends_the_walk() {
     let mut listed = |spent: usize| {
         let mut walk = Walk::new(&mut reader, &meta, true);
         walk.budget = spent;
-        walk.directory(5, "", 0)
+        walk.root(5)
     };
     let got = listed(MAX_TOTAL_DIR_ENTRIES - 1).expect("within the cap");
     assert_eq!(child_names(&got), ["LAST.M2TS"]);
@@ -1009,6 +1006,8 @@ fn read_filesystem_ignores_an_anchor_whose_main_vds_extent_starts_at_block_zero(
     let mut disc = one_file_disc();
     disc.put(256, anchor(256, Some(0), None));
     disc.put(5, partition_descriptor(0, 9, 9_000));
+    disc.put(6, disc.sector(33));
+    disc.put(7, disc.sector(34));
     assert_one_file(&mut disc);
 }
 
@@ -1266,12 +1265,17 @@ fn read_directory_lists_a_subdirectory_with_a_broken_ad_chain_as_empty() {
 const MD_PART: u32 = 1000;
 const MD_FE_LBA: u32 = 77;
 
+fn md_decode(fe: &[u8; 2048], bounded: bool) -> Result<(Vec<(u32, u32)>, u32)> {
+    let file = decode_metadata_file_extents(fe, MD_PART, MD_FE_LBA, bounded)?;
+    Ok((file.map.extents, file.first_bytes))
+}
+
 fn md_read(fe: &[u8; 2048]) -> Result<(Vec<(u32, u32)>, u32)> {
-    decode_metadata_file_extents(fe, MD_PART, MD_FE_LBA, false)
+    md_decode(fe, false)
 }
 
 fn md_bounded(fe: &[u8; 2048]) -> Result<(Vec<(u32, u32)>, u32)> {
-    decode_metadata_file_extents(fe, MD_PART, MD_FE_LBA, true)
+    md_decode(fe, true)
 }
 
 fn assert_bad(r: Result<(Vec<(u32, u32)>, u32)>) {
@@ -1546,4 +1550,279 @@ fn a_metadata_file_recorded_as_a_standard_file_entry_mounts() {
     disc.put(PART_START + 9, fe);
     let fs = read_filesystem(&mut disc).expect("mount");
     assert_eq!(fs.metadata_start(), meta_start);
+}
+
+// A File Entry with the right tag may still make no sense. The mirror is for that too.
+#[test]
+fn the_mirror_mounts_a_disc_whose_metadata_file_entry_makes_no_sense() {
+    let (mut disc, meta_start) = mirrored_meta_vol();
+    let mut fe = disc.sector(PART_START + 9);
+    fe[208..212].copy_from_slice(&1830u32.to_le_bytes());
+    disc.put(PART_START + 9, fe);
+    let fs = read_filesystem(&mut disc).expect("mount through the mirror");
+    assert_eq!(fs.metadata_start(), meta_start);
+}
+
+// Behind a part of the Metadata File that is not recorded, or is listed in another block, no
+// sector is known: the list of the root folder, in block 4, is not where the first part runs on.
+#[test]
+fn a_block_behind_the_known_part_of_the_metadata_partition_has_no_sector() {
+    let spec = conformant_meta_vol();
+    for kind in [1, 2, 3] {
+        let (mut disc, _) = build_meta_vol(&spec);
+        let ads = [(0, 4 * 2048, spec.meta_pos), (kind, 4 * 2048, 90_000)];
+        put_meta_fe(&mut disc, &spec, &ads);
+        let got = read_filesystem(&mut disc).map(|_| ());
+        assert!(
+            matches!(got, Err(Error::Damaged { .. })),
+            "type {kind}: {got:?}"
+        );
+    }
+}
+
+// Sector 32 has the name of the volume and nothing else that the mount needs.
+#[test]
+fn one_bad_sector_does_not_end_a_descriptor_sequence() {
+    let (mut disc, meta_start) = build_meta_vol(&conformant_meta_vol());
+    let mut copy = MemDisc::new();
+    for lba in 32..36 {
+        copy.put(lba, disc.sector(lba));
+    }
+    let mut src = FaultyDisc::new(disc, &[32], Fault::Sector, 0);
+    let fs = read_filesystem(&mut src).expect("the rest is enough");
+    assert_eq!(fs.metadata_start(), meta_start);
+    assert_eq!(fs.volume_id, "");
+
+    // The reserve sequence still has the name.
+    disc = src.inner;
+    disc.put(256, anchor(256, Some(32), Some(1000)));
+    for lba in 32..36 {
+        disc.put(1000 + lba - 32, copy.sector(lba));
+    }
+    let mut src = FaultyDisc::new(disc, &[32], Fault::Sector, 0);
+    let fs = read_filesystem(&mut src).expect("the reserve has all of it");
+    assert_eq!(fs.volume_id, MV_VOLUME_ID);
+}
+
+// Gives the disc a reserve sequence at 1000, a copy of what the main one is now.
+fn add_reserve(disc: &mut MemDisc) {
+    disc.put(256, anchor(256, Some(32), Some(1000)));
+    for i in 0..5 {
+        disc.put(1000 + i, disc.sector(32 + i));
+    }
+}
+
+// Each of these sectors has another place to look when it is only damaged.
+#[test]
+fn a_stop_ends_the_mount_at_that_read() {
+    let (_, meta_start) = build_meta_vol(&conformant_meta_vol());
+    let file_set = meta_start + 6;
+    for at in [256, 33, PART_START + 9, file_set, meta_start + 3] {
+        let (mut disc, _) = build_meta_vol(&conformant_meta_vol());
+        let mut lvd = disc.sector(34);
+        lvd[252] = 6;
+        disc.put(34, lvd);
+        disc.put(file_set, disc.sector(meta_start));
+        add_reserve(&mut disc);
+        let mut src = FaultyDisc::new(disc, &[at], Fault::Ended, 0);
+        let got = read_filesystem(&mut src).map(|_| ());
+        assert!(matches!(got, Err(Error::Read(_))), "{at}: {got:?}");
+        assert_eq!(src.reads.last(), Some(&at));
+    }
+}
+
+// The newest Primary and Logical Volume Descriptors count, in whatever order they come.
+#[test]
+fn a_superseded_volume_descriptor_is_ignored() {
+    let (mut disc, meta_start) = build_meta_vol(&conformant_meta_vol());
+    for lba in [32, 34] {
+        let mut newest = disc.sector(lba);
+        newest[16] = 2;
+        disc.put(lba, newest);
+    }
+    let mut old_name = disc.sector(32);
+    (old_name[16], old_name[25]) = (1, b'X');
+    disc.put(35, old_name);
+    let mut old_maps = [0u8; 2048];
+    (old_maps[0], old_maps[16]) = (6, 1);
+    disc.put(36, old_maps);
+    disc.put_bytes(37, &[8, 0]);
+    let fs = read_filesystem(&mut disc).expect("mount");
+    assert_eq!(fs.volume_id, MV_VOLUME_ID);
+    assert_eq!(fs.metadata_start(), meta_start);
+}
+
+// The Logical Volume Descriptor is kept from the sweep, and the File Entry of a folder from its
+// parent's list.
+#[test]
+fn a_mount_reads_each_structure_once() {
+    let (disc, _) = build_meta_vol(&conformant_meta_vol());
+    let mut src = FaultyDisc::new(disc, &[], Fault::Sector, 0);
+    read_filesystem(&mut src).expect("mount");
+    assert_eq!(src.reads.iter().filter(|&&lba| lba == 34).count(), 1);
+
+    let folder = fixture::dir("D", 20, vec![], vec![]);
+    let disc = fixture::volume(&fixture::dir("", 10, vec![], vec![folder]));
+    let mut src = FaultyDisc::new(disc, &[], Fault::Sector, 0);
+    read_filesystem(&mut src).expect("mount");
+    let entry = PART_START + 20;
+    assert_eq!(src.reads.iter().filter(|&&lba| lba == entry).count(), 1);
+}
+
+// An image of freemkv 1.8.0 to 1.8.4 may end before the whole range that is searched.
+#[test]
+fn a_short_image_without_the_metadata_file_entry_mounts() {
+    let (mut disc, meta_start) = build_meta_vol(&MetaVol {
+        meta_file_loc: 0,
+        meta_fe_at: 0,
+        meta_pos: 32,
+        ..conformant_meta_vol()
+    });
+    disc.put(PART_START, [0; 2048]);
+    let bytes: Vec<u8> = (0..PART_START + 60).flat_map(|i| disc.sector(i)).collect();
+    let mut image = Image::new(std::io::Cursor::new(bytes)).expect("image");
+    let fs = read_filesystem(&mut image).expect("mount");
+    assert_eq!(fs.metadata_start(), meta_start);
+}
+
+// 255 further blocks of descriptors are followed, one more is too many.
+#[test]
+fn a_descriptor_chain_has_a_longest_length() {
+    for (blocks, fits) in [(255, true), (256, false)] {
+        let mut reader = MemDisc::new();
+        reader.put(5, build_efe(2048, &[(3, 2048, 100)]));
+        for i in 0..blocks - 1 {
+            reader.put(100 + i, build_cont_block(&[(3, 2048, 101 + i)]));
+        }
+        reader.put(99 + blocks, build_cont_block(&[(0, 2048, 7)]));
+        match extents_of(&fs_with(0, 0, vec![]), &mut reader) {
+            Ok(got) if fits => assert_eq!(got, [(7, 2048)]),
+            Err(Error::TooManyDescriptors) if !fits => {}
+            got => panic!("{blocks}: {got:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_range_ends_at_the_last_sector_number() {
+    let past = [(5, 2), (0xFFFF_FF00, 524_287)];
+    assert_eq!(merge_ranges(&past), [(5, 2), (0xFFFF_FF00, 0xFF)]);
+}
+
+// A bad sector behind all that the mount needs changes nothing: the reserve may have another name.
+// It is read once, as the next read may take as long to fail.
+#[test]
+fn a_sequence_that_has_everything_is_not_read_again() {
+    for fault in [Fault::Sector, Fault::NoAnswer] {
+        let (mut disc, meta_start) = build_meta_vol(&conformant_meta_vol());
+        add_reserve(&mut disc);
+        let mut other_name = disc.sector(1000);
+        other_name[25] = b'X';
+        disc.put(1000, other_name);
+        let mut src = FaultyDisc::new(disc, &[35], fault, 0);
+        let fs = read_filesystem(&mut src).expect("mount");
+        assert_eq!(fs.volume_id, MV_VOLUME_ID, "{fault:?}");
+        assert_eq!(fs.metadata_start(), meta_start, "{fault:?}");
+        assert_eq!(src.failures, 1, "{fault:?}");
+    }
+}
+
+// What a sequence has counts, and the next one only adds to it.
+#[test]
+fn a_damaged_reserve_replaces_nothing_of_the_main_sequence() {
+    let (mut disc, meta_start) = build_meta_vol(&conformant_meta_vol());
+    disc.put(36, disc.sector(35));
+    disc.put(35, partition_descriptor(1, 0, 9_000));
+    add_reserve(&mut disc);
+    disc.put(1001, [0; 2048]);
+    // The name is lost in the main one only, and the partition in the reserve only.
+    let mut src = FaultyDisc::new(disc, &[32], Fault::Sector, 0);
+    let fs = read_filesystem(&mut src).expect("mount");
+    assert_eq!(fs.metadata_start(), meta_start);
+    assert_eq!(fs.volume_id, MV_VOLUME_ID);
+}
+
+// A sequence that is given up would end at the same sector in the longer search from its start.
+#[test]
+fn a_sequence_that_gives_no_answer_is_asked_once() {
+    let (mut disc, meta_start) = build_meta_vol(&conformant_meta_vol());
+    add_reserve(&mut disc);
+    let mut src = FaultyDisc::new(disc, &[33], Fault::NoAnswer, 0);
+    let fs = read_filesystem(&mut src).expect("the reserve");
+    assert_eq!(fs.metadata_start(), meta_start);
+    assert_eq!(src.failures, 1);
+
+    let mut src = FaultyDisc::new(src.inner, &[33, 1001], Fault::NoAnswer, 0);
+    let got = read_filesystem(&mut src).map(|_| ());
+    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
+    assert_eq!(src.failures, 2);
+}
+
+// At sector 32 is the name of another volume: what was lost comes from the reserve first.
+#[test]
+fn a_lost_name_comes_from_the_reserve_wherever_the_main_sequence_is() {
+    let (mut disc, meta_start) = build_meta_vol(&conformant_meta_vol());
+    for i in 0..4 {
+        let sector = disc.sector(32 + i);
+        disc.put(1000 + i, sector);
+        disc.put(2000 + i, sector);
+        disc.put(32 + i, [0; 2048]);
+    }
+    let mut other_name = disc.sector(1000);
+    other_name[25] = b'X';
+    disc.put(32, other_name);
+    disc.put(256, anchor(256, Some(1000), Some(2000)));
+    let mut src = FaultyDisc::new(disc, &[1000], Fault::Sector, 0);
+    let fs = read_filesystem(&mut src).expect("mount");
+    assert_eq!(fs.volume_id, MV_VOLUME_ID);
+    assert_eq!(fs.metadata_start(), meta_start);
+}
+
+// Partition 1 is in the same place, so a mount of it would not fail.
+#[test]
+fn another_partition_does_not_stand_for_a_lost_one() {
+    let (mut disc, _) = build_meta_vol(&conformant_meta_vol());
+    disc.put(36, disc.sector(35));
+    disc.put(35, partition_descriptor(1, 0, PART_START));
+    let mut src = FaultyDisc::new(disc, &[33], Fault::Sector, 0);
+    let got = read_filesystem(&mut src).map(|_| ());
+    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
+}
+
+#[test]
+fn a_partition_at_sector_0_is_looked_for_in_the_reserve() {
+    let (mut disc, meta_start) = build_meta_vol(&conformant_meta_vol());
+    disc.put(36, disc.sector(35));
+    disc.put(35, partition_descriptor(1, 0, 9_000));
+    add_reserve(&mut disc);
+    disc.put(33, partition_descriptor(0, 0, 0));
+    let fs = read_filesystem(&mut disc).expect("the reserve");
+    assert_eq!(fs.metadata_start(), meta_start);
+}
+
+// The volume names partition 0, which never was. The reserve shows that no sector hides it.
+#[test]
+fn a_wrong_partition_number_is_no_lost_partition() {
+    let (mut disc, meta_start) = build_meta_vol(&conformant_meta_vol());
+    disc.put(33, partition_descriptor(7, 0, PART_START));
+    add_reserve(&mut disc);
+    let mut src = FaultyDisc::new(disc, &[35], Fault::Sector, 0);
+    let fs = read_filesystem(&mut src).expect("mount");
+    assert_eq!(fs.metadata_start(), meta_start);
+}
+
+// The anchor names no sequence. The search from sector 32 misses the end of the main one, and comes
+// to the reserve at 48.
+#[test]
+fn a_search_that_runs_into_the_reserve_keeps_the_name() {
+    let (mut disc, _) = build_meta_vol(&conformant_meta_vol());
+    for i in 0..4 {
+        disc.put(48 + i, disc.sector(32 + i));
+    }
+    let mut other_name = disc.sector(48);
+    other_name[25] = b'X';
+    disc.put(48, other_name);
+    let mut src = FaultyDisc::new(disc, &[35], Fault::Sector, 0);
+    let fs = read_filesystem(&mut src).expect("mount");
+    assert_eq!(fs.volume_id, MV_VOLUME_ID);
 }

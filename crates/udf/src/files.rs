@@ -1,6 +1,6 @@
 //! A file by path or entry: its bytes, and the disc sectors that hold them.
 
-use super::extents::{AbsExtent, FileEntry, IcbExtent};
+use super::extents::{AbsExtent, FileEntry};
 use super::{DirEntry, UdfFs, read_sector};
 use crate::error::{Error, Result};
 use crate::file::{Data, File, FileMap};
@@ -36,7 +36,7 @@ impl UdfFs {
         path: &str,
     ) -> Result<File<'a, R>> {
         let entry = self.entry_at(path)?;
-        let (held, map) = self.data_of(&mut reader, entry)?;
+        let (held, map) = self.data_of(&mut reader, entry, u64::MAX)?;
         // A part of it is nowhere on the disc.
         if held < map.size() {
             return Err(Error::unread(self.meta_to_abs(entry.meta_lba)?));
@@ -51,7 +51,11 @@ impl UdfFs {
         mut reader: &mut R,
         entry: &DirEntry,
     ) -> Result<FileMap> {
-        Ok(self.data_of(&mut reader, entry)?.1)
+        let (held, map) = self.data_of(&mut reader, entry, u64::MAX)?;
+        if held < map.size() {
+            tracing::warn!(target: "udf", name = ?entry.name, size = map.size(), held, "the disc holds less of a file than its size; the rest reads as zeros");
+        }
+        Ok(map)
     }
 
     /// Whether `entry` is a symbolic link, whose bytes are a path and not a file's.
@@ -96,47 +100,47 @@ impl UdfFs {
         self.entry_bytes(&mut reader, entry, max_bytes)
     }
 
-    // Listed as 0, the size may only be unknown: a damaged File Entry is asked again.
-    fn entry_size(&self, reader: &mut dyn SectorRead, entry: &DirEntry) -> Result<u64> {
-        match entry.size {
-            0 => self.file_size_at(reader, entry.meta_lba),
-            n => Ok(n),
-        }
-    }
-
-    fn layout(&self, reader: &mut dyn SectorRead, entry: &DirEntry) -> Result<Layout> {
+    // How many bytes of a file the disc holds, and where each part of it is. Extents behind the
+    // first `want` bytes or the file's end are left out; only their descriptors have to read.
+    fn data_of(
+        &self,
+        reader: &mut dyn SectorRead,
+        entry: &DirEntry,
+        want: u64,
+    ) -> Result<(u64, FileMap)> {
         let fe = FileEntry::read(reader, self.meta_to_abs(entry.meta_lba)?)?;
+        // Listed as 0, the size may only be unknown: this is the File Entry asked again.
+        let size = match entry.size {
+            0 if fe.is_entry() => fe.info_length(),
+            n => n,
+        };
         if let Some(inline) = fe.embedded()? {
-            return Ok(Layout::Inline(inline.to_vec()));
+            let held = inline.len() as u64;
+            let bytes = inline[..size.min(held) as usize].to_vec();
+            return Ok((held, FileMap::new(size, Data::Inline(bytes))));
         }
         let extents = fe.extents(reader, &self.meta, &mut Vec::new())?;
-        Ok(Layout::Extents(extents))
-    }
-
-    // The first sector of a recorded extent, `None` for another.
-    fn data_start(&self, ext: &IcbExtent) -> Result<Option<u32>> {
-        match ext.recorded {
-            true => self.in_partition(ext).map(|x| Some(x.lba)),
-            false => Ok(None),
-        }
-    }
-
-    // How many bytes of a file the disc holds, and where each part of it is.
-    fn data_of(&self, reader: &mut dyn SectorRead, entry: &DirEntry) -> Result<(u64, FileMap)> {
-        let size = self.entry_size(reader, entry)?;
-        Ok(match self.layout(reader, entry)? {
-            Layout::Inline(bytes) => (bytes.len() as u64, FileMap::new(size, Data::Inline(bytes))),
-            Layout::Extents(extents) => {
-                let (mut runs, mut sectors) = (Vec::with_capacity(extents.len() + 1), 0u64);
-                for ext in extents {
-                    runs.push((sectors, self.data_start(&ext)?));
-                    sectors += u64::from(ext.len).div_ceil(SECTOR_BYTES_U64);
-                }
-                runs.push((sectors, None));
-                let map = FileMap::new(size, Data::Runs(runs));
-                (sectors * SECTOR_BYTES_U64, map)
+        let (mut runs, mut sectors) = (Vec::with_capacity(extents.len() + 1), 0u64);
+        for ext in extents {
+            if sectors * SECTOR_BYTES_U64 >= want.min(size) {
+                break;
             }
-        })
+            let n = ext.len.div_ceil(SECTOR_BYTES as u32);
+            let start = match ext.recorded {
+                true => {
+                    let start = self.in_partition(&ext)?.lba;
+                    // Its last sector has a number too.
+                    start.checked_add(n - 1).ok_or(Error::unread(start))?;
+                    Some(start)
+                }
+                false => None,
+            };
+            runs.push((sectors, start));
+            sectors += u64::from(n);
+        }
+        runs.push((sectors, None));
+        let map = FileMap::new(size, Data::Runs(runs));
+        Ok((sectors * SECTOR_BYTES_U64, map))
     }
 
     fn entry_bytes(
@@ -145,82 +149,52 @@ impl UdfFs {
         entry: &DirEntry,
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let size = self.entry_size(reader, entry)?;
+        // `max_bytes == None` => read the whole file; `Some(n)` => return at most n bytes
+        // (whole sectors are read, the tail is cut) and skip the cap below.
+        let limit = max_bytes.unwrap_or(usize::MAX);
+        let most = match entry.size {
+            0 => limit as u64,
+            n => n.min(limit as u64),
+        };
+        let (held, map) = self.data_of(reader, entry, most)?;
         // A caller that reads the listed size would take the file for an empty one.
-        if entry.size == 0 && size > 0 && max_bytes == Some(0) {
+        if entry.size == 0 && map.size() > 0 && max_bytes == Some(0) {
             return Err(Error::unread(self.meta_to_abs(entry.meta_lba)?));
         }
-
-        // `max_bytes == None` => read the whole file; `Some(n)` => return at most n bytes
-        // (whole sectors are read, the tail is cut) and skip the anti-DoS caps below.
-        let limit = max_bytes.unwrap_or(usize::MAX);
-        let want = usize::try_from(size).unwrap_or(usize::MAX).min(limit);
-
-        let extents = match self.layout(reader, entry)? {
-            Layout::Inline(inline) if inline.len() < want => {
-                return Err(Error::unread(self.meta_to_abs(entry.meta_lba)?));
-            }
-            Layout::Inline(mut inline) => {
-                inline.truncate(want);
-                return Ok(inline);
-            }
-            Layout::Extents(extents) => extents,
-        };
-
-        // Reject an oversized declared total before allocating: entry.size is a raw u64
-        // off the ICB, so a crafted file could force a GiB allocation. Only for the
-        // UNBOUNDED path — a bounded read is already limited by `limit`.
-        if max_bytes.is_none() && size > MAX_FILE_BYTES {
+        // What the disc does not hold means a damaged File Entry.
+        let want = map.size().min(limit as u64);
+        if held < want {
+            return Err(Error::unread(self.meta_to_abs(entry.meta_lba)?));
+        }
+        // The size is the disc's own claim, and the file is held in memory.
+        if max_bytes.is_none() && want > MAX_FILE_BYTES {
             return Err(Error::unread(self.partition_start));
         }
-
-        // Pre-allocate to declared-size/prefix, capped so a bogus entry.size can't force a
-        // GiB-scale reservation.
-        let cap_hint = want
-            .min(MAX_FILE_BYTES as usize)
-            .next_multiple_of(SECTOR_BYTES);
-        let mut data = Vec::with_capacity(cap_hint);
-        'extents: for ext in extents {
-            let data_len = ext.len;
-            // Anti-DoS guard for the unbounded path: a crafted ICB could chain
-            // extents whose running total exceeds the cap.
-            // Skipped when bounded — `limit` already caps the read.
-            if max_bytes.is_none() && data.len() as u64 + data_len as u64 > MAX_FILE_BYTES {
-                return Err(Error::unread(self.partition_start));
-            }
-            // An unrecorded extent's bytes are defined as zeros, so emit zeros WITHOUT reading
-            // media. Skipping the extent instead would slide every later extent's bytes down by
-            // this hole's length.
-            let abs_start = self.data_start(&ext)?;
-            for i in 0..(data_len as u64).div_ceil(SECTOR_BYTES_U64) as u32 {
-                if data.len() >= want {
-                    break 'extents;
-                }
-                // Read straight into the file buffer: no per-sector staging copy.
-                let at = data.len();
-                data.resize(at + SECTOR_BYTES, 0);
-                if let Some(start) = abs_start {
-                    let abs = start.checked_add(i).ok_or(Error::unread(start))?;
-                    read_sector(reader, abs, &mut data[at..])?;
-                }
-            }
+        let want = want as usize;
+        if let Some(inline) = map.inline() {
+            return Ok(inline[..want].to_vec());
         }
 
-        // Trim to the real file size, or to the requested prefix — whichever is
-        // smaller. Extents covering less than that mean a damaged File Entry.
-        if data.len() < want {
-            return Err(Error::unread(self.partition_start));
+        let cap_hint = want.min(MAX_FILE_BYTES as usize);
+        let mut data = Vec::with_capacity(cap_hint.next_multiple_of(SECTOR_BYTES));
+        // One sector at a time: a caller's reader may buffer, and sees where the disc is bad.
+        for sector in 0..(want as u64).div_ceil(SECTOR_BYTES_U64) {
+            let at = data.len();
+            data.resize(at + SECTOR_BYTES, 0);
+            // A part that was never recorded is zeros, and its place on the disc is not read.
+            if let Some(lba) = map.lba(sector) {
+                read_sector(reader, lba, &mut data[at..])?;
+            }
         }
         data.truncate(want);
         Ok(data)
     }
 
-    /// Absolute disc extents `(absolute_lba, sector_count)` for a file, for a
-    /// caller that will READ those sectors as the file's content — a title's
-    /// play plan.
+    /// The sectors that hold a file, `(lba, sectors)` in its order, to read as its content.
     ///
-    /// Refuses, with [`Error::Unrecorded`], a file containing an unrecorded (ECMA-167
-    /// 4/14.14.1.1 type-1/type-2) extent.
+    /// [`Error::Unrecorded`] for a file of which a part was never recorded; such space behind its
+    /// size is no part of it, and is left out. Extents that hold less than the size are given as
+    /// they are, with a warning in the log.
     pub fn file_extents<R: SectorRead + ?Sized>(
         &self,
         reader: &mut R,
@@ -270,12 +244,6 @@ impl UdfFs {
         let meta_lba = self.entry_at(path)?.meta_lba;
         span_extents(&self.extents_abs_at(reader, meta_lba)?)
     }
-}
-
-// Where a file's bytes are.
-enum Layout {
-    Inline(Vec<u8>),
-    Extents(Vec<IcbExtent>),
 }
 
 // The extents of `entry` that hold its data, as [`span_extents`] lists them.
