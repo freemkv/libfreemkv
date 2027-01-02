@@ -4,7 +4,7 @@
 pub mod bdjo;
 pub mod index;
 pub mod mobj;
-mod vm;
+pub(crate) mod vm;
 
 use udf::SectorRead;
 use udf::UdfFs;
