@@ -67,10 +67,10 @@ impl FeRereads {
 
     // A Stop during the pause is `Halted`; with no token nothing can cancel it.
     pub(super) fn pause(&self) -> Result<()> {
-        match &self.halt {
+        Ok(match &self.halt {
             Some(h) => h.wait(self.pause),
             None => crate::halt::Halt::new().wait(self.pause),
-        }
+        }?)
     }
 }
 

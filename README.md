@@ -32,7 +32,7 @@ libfreemkv = { git = "https://github.com/freemkv/libfreemkv", tag = "vX.Y.Z" }
 Cargo features:
 
 - `rip` (default): the full library, including disc parsing, decryption and muxing.
-- `scsi` (default): the SCSI transport and error types only. Use
+- `scsi` (default): the crate `drive` and the error types only. Use
   `default-features = false, features = ["scsi"]` for a transport-only build.
 - `test-util`: `libfreemkv::test_util` fixtures for consumers' tests. Dev-dependency use only.
 - `keyproof`: exposes `aacs::content::unit_key_opens`, a one-bit key check that never returns plaintext. Off by default.
@@ -40,12 +40,12 @@ Cargo features:
 ## Quick Start
 
 ```rust
-use libfreemkv::{Disc, ScanOptions, find_drive};
+use libfreemkv::{Disc, ScanOptions, find_drive, init_drive};
 
 // Find and open an optical drive
 let mut drive = find_drive().expect("no optical drive found");
 drive.wait_ready()?;               // wait for disc
-drive.init()?;                     // unlock + prep (handled internally)
+init_drive(&mut drive)?;           // unlock + prep (handled internally)
 
 // Scan disc: UDF, playlists, streams, AACS
 let disc = Disc::scan(&mut drive, &ScanOptions::default())?;
@@ -62,7 +62,7 @@ assert!(done.completed && done.undelivered_streams.is_empty());
 ```
 
 To open a specific device instead of the first drive, use `Drive::open(Path::new("/dev/sg4"))`.
-Read-speed calibration is part of `Drive::init()`; `Drive::probe_disc()` does nothing and is kept for existing callers.
+Read-speed calibration is part of `init_drive()`; `Drive::probe_disc()` does nothing and is kept for existing callers.
 
 ### Multi-pass recovery rip
 
@@ -151,6 +151,7 @@ re-exports what it used to offer itself:
 |---|---|
 | [`aacs`](crates/aacs) | Parse AACS files, log in to the drive, derive keys and decrypt Blu-ray, UHD and HD DVD content in memory |
 | [`css`](crates/css) | Log in to a DVD drive, find the title keys of a DVD and descramble it |
+| [`drive`](crates/drive) | List, open and identify optical drives, read their discs and eject them, on four systems |
 | [`menus`](crates/menus) | Find out what a disc plays first, from its own navigation |
 | [`packetizer`](crates/packetizer) | Cut video, audio and subtitles into frames and read what each says of itself |
 | [`titles`](crates/titles) | Finds a disc's titles and its main film: the title model, and the parsers of IFO, MPLS, CLPI and XPL |

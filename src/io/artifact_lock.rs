@@ -502,7 +502,7 @@ impl LockWait {
             Cause::Holder | Cause::Vanished => 0,
             Cause::Proof | Cause::Fault => self.lost.saturating_add(1),
         };
-        halt.wait(WAIT_SLICE + backoff(self.lost))
+        Ok(halt.wait(WAIT_SLICE + backoff(self.lost))?)
     }
 }
 

@@ -225,7 +225,6 @@ fn a_new_lock_is_unlocked_again_on_drop() {
     assert!(transport.prevent_held && !transport.allow_transport_failed);
 }
 
-#[cfg(feature = "rip")]
 #[test]
 fn a_failed_unlock_at_teardown_is_logged() {
     use std::os::fd::AsRawFd;
@@ -237,7 +236,6 @@ fn a_failed_unlock_at_teardown_is_logged() {
     assert_eq!(warned.count(), 1, "{events:?}");
 }
 
-#[cfg(feature = "rip")]
 #[test]
 fn a_skipped_unlock_at_teardown_is_logged() {
     use std::os::fd::AsRawFd;

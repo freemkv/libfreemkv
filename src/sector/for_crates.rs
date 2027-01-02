@@ -35,9 +35,6 @@ pub(crate) use as_sector_source;
 impl SectorRead for dyn SectorSource + '_ {
     as_sector_source!();
 }
-impl SectorRead for crate::drive::Drive {
-    as_sector_source!();
-}
 impl SectorRead for crate::sector::FileSectorSource {
     as_sector_source!();
 }

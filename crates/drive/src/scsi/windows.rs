@@ -178,13 +178,13 @@ fn normalize_device_path(path: &str) -> String {
     }
     let trimmed = path.trim_end_matches('\\');
     if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
-        return format!("\\\\.\\{}", trimmed);
+        return format!("\\\\.\\{trimmed}");
     }
     // A bare drive letter (`E`) is that drive, as `E:` is.
     if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
         return format!("\\\\.\\{trimmed}:");
     }
-    format!("\\\\.\\{}", path)
+    format!("\\\\.\\{path}")
 }
 
 // Every name `list_drives` may have for the drive that `path` opens.
@@ -198,7 +198,7 @@ pub(super) fn names_of(path: &str) -> Vec<String> {
 fn map_open_error(err: &std::io::Error, path: &str) -> Error {
     let path = path.to_string();
     let code = err.raw_os_error().unwrap_or(0);
-    tracing::debug!(target: "freemkv::scsi", path = %path, code, "CreateFileW failed");
+    tracing::debug!(target: "drive::scsi", path = %path, code, "CreateFileW failed");
     if err.kind() == std::io::ErrorKind::PermissionDenied {
         return Error::DevicePermission { path };
     }
@@ -308,15 +308,15 @@ fn listed(path: &str, probed: Result<Option<super::DriveInfo>>) -> Option<super:
     match probed {
         Ok(Some(drive)) => Some(drive),
         Ok(None) => {
-            tracing::info!(target: "freemkv::scsi", path = %path, "skipping non-optical device");
+            tracing::info!(target: "drive::scsi", path = %path, "skipping non-optical device");
             None
         }
         Err(Error::DeviceNotFound { .. }) => {
-            tracing::info!(target: "freemkv::scsi", path = %path, "skipping a device that is gone");
+            tracing::info!(target: "drive::scsi", path = %path, "skipping a device that is gone");
             None
         }
         Err(e) => {
-            tracing::warn!(target: "freemkv::scsi", path = %path, error = %e, "the optical drive did not answer; listing it without its identity");
+            tracing::warn!(target: "drive::scsi", path = %path, error = %e, "the optical drive did not answer; listing it without its identity");
             Some(super::DriveInfo {
                 display_name: path.to_string(),
                 path: normalize_device_path(path),
@@ -404,7 +404,7 @@ fn cdrom_device_names() -> Vec<String> {
             return cdrom_names_from_multi_sz(&buf[..len as usize]);
         }
         if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || buf.len() >= 16 * 1024 * 1024 {
-            tracing::warn!(target: "freemkv::scsi", "QueryDosDeviceW failed; no CdRom devices listed");
+            tracing::warn!(target: "drive::scsi", "QueryDosDeviceW failed; no CdRom devices listed");
             return Vec::new();
         }
         buf.resize(buf.len() * 4, 0);
@@ -543,7 +543,7 @@ fn query_adapter_descriptor(handle: isize) -> (usize, u32) {
         std::mem::offset_of!(StorageAdapterDescriptor, BusType) + std::mem::size_of::<u8>();
     let bus_valid = filled(bus_end) && desc.Size as usize >= bus_end;
     tracing::debug!(
-        target: "freemkv::scsi",
+        target: "drive::scsi",
         descriptor_bytes = bytes_returned,
         descriptor_ok = ok != 0,
         bus_type = ?bus_valid.then_some(desc.BusType),
@@ -662,7 +662,7 @@ impl ScsiTransport for SptiTransport {
         // Per command, so at trace level. Kept even on CHECK CONDITION. The returned length
         // may be unchanged from the request; it does not prove wire acceptance.
         tracing::trace!(
-            target: "freemkv::scsi",
+            target: "drive::scsi",
             ioctl = "SCSI_PASS_THROUGH_DIRECT",
             ioctl_ok = ok != 0,
             win32_error = last_error,
@@ -682,7 +682,7 @@ impl ScsiTransport for SptiTransport {
             // to omit it, collapsing struct-layout bugs, access-denied, and
             // a genuinely wedged drive into the same status-0xFF with no log.
             tracing::warn!(
-                target: "freemkv::scsi",
+                target: "drive::scsi",
                 opcode = cdb.first().copied().unwrap_or(0),
                 last_error,
                 exec_elapsed_ms,

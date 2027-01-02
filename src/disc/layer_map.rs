@@ -50,6 +50,7 @@ pub(crate) fn read(drive: &mut Drive, dvd_family: bool, capacity: u32) -> Option
     let r = match drive.scsi_execute(&cdb, DataDirection::FromDevice, &mut buf, 10_000) {
         Ok(r) => r,
         Err(e) => {
+            let e = crate::Error::from(e);
             tracing::info!(target: "freemkv::scan", error = %e, "layer layout not reported by drive");
             return None;
         }

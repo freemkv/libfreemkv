@@ -1290,7 +1290,7 @@ impl crate::scsi::ScsiTransport for MemDiscDrive {
         _dir: crate::scsi::DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> ::drive::Result<crate::scsi::ScsiResult> {
         match cdb.first().copied() {
             Some(op) if op == crate::scsi::SCSI_READ_CAPACITY => {
                 data[0..4].copy_from_slice(&self.last_lba.to_be_bytes());
@@ -1304,7 +1304,10 @@ impl crate::scsi::ScsiTransport for MemDiscDrive {
             Some(op) if op == crate::scsi::SCSI_READ_10 => {
                 let lba = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]);
                 let count = u16::from_be_bytes([cdb[7], cdb[8]]);
-                let n = self.mem.read_sectors(lba, count, data, false)?;
+                let n = self
+                    .mem
+                    .read_sectors(lba, count, data, false)
+                    .map_err(crate::drive::drive_error)?;
                 Ok(crate::scsi::ScsiResult {
                     status: 0,
                     bytes_transferred: n,
@@ -1429,7 +1432,7 @@ fn read_capacity_retrying_rides_out_a_transient_failure() {
             _dir: DataDirection,
             buf: &mut [u8],
             _timeout_ms: u32,
-        ) -> crate::error::Result<ScsiResult> {
+        ) -> ::drive::Result<ScsiResult> {
             // Only model READ CAPACITY; any other opcode (e.g. the ALLOW
             // MEDIUM REMOVAL that Drive::drop issues) trivially succeeds.
             if cdb[0] != crate::scsi::SCSI_READ_CAPACITY {
@@ -1484,7 +1487,7 @@ fn read_capacity_retrying_gives_up_as_zero_and_that_blocks_imaging() {
             _dir: DataDirection,
             _buf: &mut [u8],
             _timeout_ms: u32,
-        ) -> crate::error::Result<ScsiResult> {
+        ) -> ::drive::Result<ScsiResult> {
             Ok(ScsiResult {
                 status: 0,
                 sense: [0u8; 32],
@@ -1538,11 +1541,11 @@ impl crate::scsi::ScsiTransport for CountingCapacityFail {
         _dir: crate::scsi::DataDirection,
         _buf: &mut [u8],
         _timeout_ms: u32,
-    ) -> crate::error::Result<crate::scsi::ScsiResult> {
+    ) -> ::drive::Result<crate::scsi::ScsiResult> {
         if cdb[0] == crate::scsi::SCSI_READ_CAPACITY {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Err((self.err)());
+            return Err(crate::drive::drive_error((self.err)()));
         }
         Ok(crate::scsi::ScsiResult {
             status: 0,
@@ -1648,7 +1651,7 @@ fn read_capacity_stop_before_backoff_prevents_next_attempt() {
     });
     let res = Disc::read_capacity_retrying_with(&mut drive, |d, t| {
         d.halt();
-        d.pause(t)
+        Ok(d.pause(t)?)
     });
     assert!(matches!(res, Err(Error::Halted)), "got {res:?}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -4006,13 +4009,14 @@ impl crate::scsi::ScsiTransport for MemTransport {
         _direction: crate::scsi::DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> ::drive::Result<crate::scsi::ScsiResult> {
         data.fill(0);
         match cdb[0] {
             crate::scsi::SCSI_READ_10 => {
                 let lba = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]);
                 let count = u16::from_be_bytes([cdb[7], cdb[8]]);
-                self.0.read_sectors(lba, count, data, false)?;
+                let read = self.0.read_sectors(lba, count, data, false);
+                read.map_err(crate::drive::drive_error)?;
             }
             crate::scsi::SCSI_READ_CAPACITY => {
                 data[..4].copy_from_slice(&9_999u32.to_be_bytes());
@@ -4697,7 +4701,7 @@ fn read_capacity_rejects_a_short_transfer_instead_of_reporting_one_sector() {
             _dir: DataDirection,
             _buf: &mut [u8],
             _timeout_ms: u32,
-        ) -> crate::error::Result<ScsiResult> {
+        ) -> ::drive::Result<ScsiResult> {
             Ok(ScsiResult {
                 status: 0,
                 sense: [0u8; 32],

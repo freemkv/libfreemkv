@@ -8,7 +8,7 @@ on:
     paths: ['src/**', 'crates/**', 'tests/**', 'build.rs', 'Cargo.toml', '.github/workflows/freebsd.yml']
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths: ['src/scsi/**', 'src/io/**', 'src/platform/**', 'src/drive/**', 'src/mux/network*', 'build.rs', 'Cargo.toml', '.github/workflows/freebsd.yml']
+    paths: ['crates/drive/**', 'src/io/**', 'src/platform/**', 'src/mux/network*', 'Cargo.toml', '.github/workflows/freebsd.yml']
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -49,7 +49,7 @@ jobs:
             set -eux
             cd "$1/libfreemkv"
             export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never
-            cargo build --no-default-features --features scsi
+            cargo build -p freemkv-drive
             cargo test --workspace --tests --no-fail-fast
             SCRIPT
             su -l ci -c "sh /tmp/tests.sh '$PWD'"

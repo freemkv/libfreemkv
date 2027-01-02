@@ -20,9 +20,9 @@ check:
 # orderings — they compile to the same instructions on x86_64 — so this is the
 # only check on them. Mirrors the `loom` CI job.
 loom:
-	RUSTFLAGS="--cfg loom" cargo test --lib --no-default-features --features scsi fd_handoff
-	RUSTFLAGS="--cfg loom" cargo test --lib --no-default-features --features scsi loom_halt
-	RUSTFLAGS="--cfg loom" cargo clippy --lib --no-default-features --features scsi --profile test -- -D warnings
+	RUSTFLAGS="--cfg loom" cargo test -p freemkv-drive --lib fd_handoff
+	RUSTFLAGS="--cfg loom" cargo test -p freemkv-drive --lib loom_halt
+	RUSTFLAGS="--cfg loom" cargo clippy -p freemkv-drive --lib --profile test -- -D warnings
 
 ci: check build test loom
 

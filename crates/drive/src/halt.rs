@@ -294,7 +294,7 @@ fn backoff_poll<T>(
     }
 }
 
-#[cfg(feature = "rip")]
+#[cfg(feature = "crossbeam-channel")]
 impl<T> TimedRecv for crossbeam_channel::Receiver<T> {
     type Item = T;
     fn recv_slice(&self, d: Duration) -> Recv<T> {
@@ -314,7 +314,7 @@ impl<T> TimedRecv for crossbeam_channel::Receiver<T> {
     }
 }
 
-#[cfg(feature = "rip")]
+#[cfg(feature = "crossbeam-channel")]
 impl<T> TimedSend for crossbeam_channel::Sender<T> {
     type Item = T;
     fn send_slice(&self, v: T, d: Duration) -> std::result::Result<(), SendFail<T>> {
@@ -374,8 +374,8 @@ impl Liveness {
     }
 
     /// Whether a [`BusyGuard`] is live (crate tests of busy spans).
-    #[cfg(all(test, feature = "rip"))]
-    pub(crate) fn is_busy(&self) -> bool {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn is_busy(&self) -> bool {
         self.busy_state().0
     }
 
@@ -595,8 +595,7 @@ impl<R> Drop for DriveHolder<R> {
             if cfg!(debug_assertions) {
                 panic!("drive holder `{}` dropped unjoined", self.role);
             }
-            #[cfg(feature = "scsi")]
-            tracing::warn!(target: "freemkv::halt", role = self.role, "drive holder dropped unjoined");
+            tracing::warn!(target: "drive::halt", role = self.role, "drive holder dropped unjoined");
         }
     }
 }
@@ -663,7 +662,7 @@ pub mod diag {
 mod tests;
 
 /// LT3: the token's orderings, model-checked. Run with
-/// `RUSTFLAGS="--cfg loom" cargo test --lib --no-default-features --features scsi loom_halt`.
+/// `RUSTFLAGS="--cfg loom" cargo test -p freemkv-drive --lib loom_halt`.
 #[cfg(all(test, loom))]
 #[path = "halt_loom_tests.rs"]
 mod loom_tests;

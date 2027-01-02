@@ -761,7 +761,7 @@ pub(crate) fn side_read_failed(inner: &mut dyn SectorSource, lba: u32, e: Error)
         let mut sector = [0u8; crate::consts::SECTOR_BYTES];
         let probe = inner.read_sectors_fua(lba, 1, &mut sector, false, true);
         if let Err(gone) = probe
-            && (fatal_read_of(inner, &gone) || crate::scsi::reports_reset(&gone))
+            && (fatal_read_of(inner, &gone) || gone.reports_reset())
         {
             return Err(gone);
         }

@@ -66,7 +66,7 @@ impl Clock for RealClock {
         self.0.elapsed()
     }
     fn sleep(&self, d: Duration, halt: &Halt) -> Result<()> {
-        halt.wait(d)
+        Ok(halt.wait(d)?)
     }
 }
 
@@ -238,7 +238,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn check_halt(&self) -> Result<()> {
-        self.halt.check()
+        Ok(self.halt.check()?)
     }
 
     // The sample-dependent sources that may still be asked for base keys.

@@ -99,7 +99,7 @@ impl<'a> ScanReads<'a> {
         }
         // The report of a reset says nothing about the sectors: ask for them again.
         let read = |src: &mut dyn SectorSource, buf: &mut [u8]| match read(src, buf) {
-            Err(e) if crate::scsi::reports_reset(&e) => read(src, buf),
+            Err(e) if e.reports_reset() => read(src, buf),
             got => got,
         };
         let mut got = read(&mut *self.inner, buf);

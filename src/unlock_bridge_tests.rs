@@ -2,21 +2,21 @@ use super::*;
 use freemkv_unlock::scsi::ScsiTransport as _; // brings `execute` into scope
 
 /// A fake libfreemkv transport whose `execute` always fails with a
-/// freshly-built error (`crate::error::Error` isn't `Clone` — `io::Error`).
+/// freshly-built error (`::drive::Error` isn't `Clone` — `io::Error`).
 struct ErrTransport<F>(F);
-impl<F: FnMut() -> crate::error::Error + Send> crate::scsi::ScsiTransport for ErrTransport<F> {
+impl<F: FnMut() -> ::drive::Error + Send> crate::scsi::ScsiTransport for ErrTransport<F> {
     fn execute(
         &mut self,
         _cdb: &[u8],
         _dir: crate::scsi::DataDirection,
         _data: &mut [u8],
         _timeout_ms: u32,
-    ) -> std::result::Result<crate::scsi::ScsiResult, crate::error::Error> {
+    ) -> std::result::Result<crate::scsi::ScsiResult, ::drive::Error> {
         Err((self.0)())
     }
 }
 
-fn adapt(e: impl FnMut() -> crate::error::Error + Send + 'static) -> fu::scsi::ScsiError {
+fn adapt(e: impl FnMut() -> ::drive::Error + Send + 'static) -> fu::scsi::ScsiError {
     let mut d = crate::drive::Drive::from_transport(Box::new(ErrTransport(e)));
     let mut adapter = ScsiAdapter::new(&mut d);
     let mut buf = [0u8; 0];
@@ -71,7 +71,7 @@ fn is_drive_unlocker_credits_only_the_firmware_set() {
 /// sense intact, so the unlock crate's ILLEGAL_REQUEST wedge guard can fire.
 #[test]
 fn check_condition_preserves_status_and_sense() {
-    let err = adapt(|| crate::error::Error::ScsiError {
+    let err = adapt(|| ::drive::Error::ScsiError {
         opcode: 0xA3,
         status: 0x02,
         sense: Some(crate::scsi::ScsiSense {
@@ -90,7 +90,7 @@ fn check_condition_preserves_status_and_sense() {
 /// it must not collapse to a dead bus.
 #[test]
 fn disc_read_preserves_status_and_sense() {
-    let err = adapt(|| crate::error::Error::DiscRead {
+    let err = adapt(|| ::drive::Error::DiscRead {
         sector: 7,
         status: Some(0x02),
         sense: Some(crate::scsi::ScsiSense {
@@ -108,8 +108,8 @@ fn disc_read_preserves_status_and_sense() {
 /// The logins get what the unlockers get: the answer, its sense and a dead bus, unchanged.
 #[test]
 fn the_logins_see_the_drive_as_the_unlockers_do() {
-    type Fail = fn() -> crate::error::Error;
-    let refused: Fail = || crate::error::Error::ScsiError {
+    type Fail = fn() -> ::drive::Error;
+    let refused: Fail = || ::drive::Error::ScsiError {
         opcode: 0xA3,
         status: 0x02,
         sense: Some(crate::scsi::ScsiSense {
@@ -118,7 +118,7 @@ fn the_logins_see_the_drive_as_the_unlockers_do() {
             ascq: 0x02,
         }),
     };
-    let dead: Fail = || crate::error::Error::DeviceNotFound {
+    let dead: Fail = || ::drive::Error::DeviceNotFound {
         path: "/dev/sg9".into(),
     };
     for (error, status, asc) in [(refused, 0x02, Some(0x30)), (dead, 0xFF, None)] {
@@ -171,7 +171,7 @@ fn the_logins_send_and_stop_as_the_unlockers_do() {
 /// A drive-tagged transport fault (status 0xFF) crosses unchanged.
 #[test]
 fn scsi_transport_fault_maps_unchanged() {
-    let err = adapt(|| crate::error::Error::ScsiError {
+    let err = adapt(|| ::drive::Error::ScsiError {
         opcode: 0,
         status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
         sense: None,
@@ -184,7 +184,7 @@ fn scsi_transport_fault_maps_unchanged() {
 /// surfaced as 0xFF so the unlock crate bails instead of hammering it.
 #[test]
 fn io_error_maps_to_transport_failure() {
-    let err = adapt(|| crate::error::Error::IoError {
+    let err = adapt(|| ::drive::Error::IoError {
         source: std::io::Error::from(std::io::ErrorKind::NotConnected),
     });
     assert_eq!(err.status, crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE);
@@ -194,7 +194,7 @@ fn io_error_maps_to_transport_failure() {
 /// Device-gone (fd closed) likewise maps to the transport-failure status.
 #[test]
 fn device_not_found_maps_to_transport_failure() {
-    let err = adapt(|| crate::error::Error::DeviceNotFound {
+    let err = adapt(|| ::drive::Error::DeviceNotFound {
         path: "/dev/sg9".into(),
     });
     assert_eq!(err.status, 0xFF);
@@ -247,7 +247,7 @@ fn adapter_critical_and_pause() {
 // take it for a dead bus.
 #[test]
 fn a_command_the_system_refuses_is_no_dead_bus() {
-    let refused = crate::error::Error::DevicePermission {
+    let refused = ::drive::Error::DevicePermission {
         path: String::new(),
     };
     let (status, _) = answer(&[0x3B], Err(refused)).expect_err("refused");

@@ -176,7 +176,9 @@ impl Disc {
             &mut room,
             &ctx.halt,
         );
-        let planned_all = reads.verdict(planned_all).and_then(|()| ctx.halt.check());
+        let planned_all = reads
+            .verdict(planned_all)
+            .and_then(|()| Ok(ctx.halt.check()?));
         match planned_all {
             Ok(()) => {}
             Err(Error::Halted) => return Ok(ExtractResult::stopped()),

@@ -232,11 +232,9 @@ fn serial_of(device: &Path) -> String {
 }
 
 /// The node a transport's drive is on now, for the Drive above it.
-#[cfg(feature = "rip")]
 #[derive(Clone)]
 pub(crate) struct CurrentNode(Arc<Mutex<Whereabouts>>);
 
-#[cfg(feature = "rip")]
 impl CurrentNode {
     pub(crate) fn path(&self) -> PathBuf {
         whereabouts(&self.0).path.clone()
@@ -342,7 +340,7 @@ impl Reopener {
             return Some(fd);
         }
         tracing::warn!(
-            target: "freemkv::scsi",
+            target: "drive::scsi",
             device = %path.display(),
             "the node now is another device; not reopening it"
         );
@@ -375,7 +373,7 @@ impl Reopener {
             let fd = SgIoTransport::open_fd(&path);
             if fd < 0 {
                 tracing::warn!(
-                    target: "freemkv::scsi",
+                    target: "drive::scsi",
                     device = %path.display(),
                     errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
                     "the drive was found again but could not be opened"
@@ -388,7 +386,7 @@ impl Reopener {
             }
             reserve_sg_buffer(fd);
             tracing::info!(
-                target: "freemkv::scsi",
+                target: "drive::scsi",
                 old = %old_path.display(),
                 new = %path.display(),
                 "drive reopened after a transport fault"
@@ -489,7 +487,7 @@ impl SgIoTransport {
         let Some(fd) = found else {
             let path = whereabouts(&self.whereabouts).path.display().to_string();
             tracing::warn!(
-                target: "freemkv::scsi",
+                target: "drive::scsi",
                 device = %path,
                 waited_ms = t0.elapsed().as_millis() as u64,
                 "no device handle after a transport fault; the drive was not found again or could not be opened"
@@ -521,7 +519,6 @@ impl SgIoTransport {
         }
     }
 
-    #[cfg(feature = "rip")]
     pub(crate) fn current_node(&self) -> CurrentNode {
         CurrentNode(self.whereabouts.clone())
     }
@@ -578,7 +575,7 @@ impl SgIoTransport {
         let fd = Self::open_fd(device);
         if fd < 0 {
             tracing::warn!(
-                target: "freemkv::scsi",
+                target: "drive::scsi",
                 errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
                 "reopen after transport failure failed"
             );
@@ -673,7 +670,7 @@ impl SgIoTransport {
     // The tray unlock at teardown.
     fn unlock_on_drop(fd: i32) {
         if let Err(e) = Self::raw_command(fd, &ALLOW_MEDIUM_REMOVAL, 3_000) {
-            tracing::warn!(target: "freemkv::scsi", phase = "drop_unlock", error = %e, "the tray could not be unlocked; it may stay locked until the drive is power-cycled");
+            tracing::warn!(target: "drive::scsi", phase = "drop_unlock", error = %e, "the tray could not be unlocked; it may stay locked until the drive is power-cycled");
         }
     }
 
@@ -683,7 +680,7 @@ impl SgIoTransport {
         match drop_unlock_plan(unlock, slot) {
             DropUnlock::Skip => {
                 if unlock.is_some() {
-                    tracing::warn!(target: "freemkv::scsi", phase = "drop_unlock", "too many commands are stuck to unlock the tray; it may stay locked until the drive is power-cycled");
+                    tracing::warn!(target: "drive::scsi", phase = "drop_unlock", "too many commands are stuck to unlock the tray; it may stay locked until the drive is power-cycled");
                 }
                 close_bounded(owned);
             }
@@ -700,7 +697,7 @@ impl SgIoTransport {
                 match sent {
                     Ok(true) => {}
                     Ok(false) => {
-                        tracing::warn!(target: "freemkv::scsi", phase = "drop_unlock", "the drive has not answered the tray unlock yet; the tray may stay locked");
+                        tracing::warn!(target: "drive::scsi", phase = "drop_unlock", "the drive has not answered the tray unlock yet; the tray may stay locked");
                     }
                     // Spawn failed: the slot is ours to give back, and the lock still needs
                     // clearing (closing the fd does not release PREVENT).
@@ -848,7 +845,7 @@ impl ScsiTransport for SgIoTransport {
             _ => {}
         }
         tracing::trace!(
-            target: "freemkv::scsi",
+            target: "drive::scsi",
             phase = "enter",
             opcode = opcode,
             timeout_ms,
@@ -894,7 +891,7 @@ impl ScsiTransport for SgIoTransport {
             let errno = std::io::Error::last_os_error();
             let raw_errno = errno.raw_os_error().unwrap_or(0);
             tracing::warn!(
-                target: "freemkv::scsi",
+                target: "drive::scsi",
                 phase = "ioctl_err",
                 opcode = opcode,
                 errno = raw_errno,
@@ -918,7 +915,7 @@ impl ScsiTransport for SgIoTransport {
         let driver_status_real = hdr.driver_status & !super::DRIVER_SENSE;
         if hdr.host_status != 0 || driver_status_real != 0 {
             tracing::warn!(
-                target: "freemkv::scsi",
+                target: "drive::scsi",
                 phase = "transport_err",
                 opcode = opcode,
                 host_status = hdr.host_status,
@@ -945,7 +942,7 @@ impl ScsiTransport for SgIoTransport {
             self.last_progress =
                 parsed.and_then(|_| super::parse_sense_progress(&sense, hdr.sb_len_wr));
             tracing::trace!(
-                target: "freemkv::scsi",
+                target: "drive::scsi",
                 phase = "scsi_err",
                 opcode = opcode,
                 status = hdr.status,
@@ -971,7 +968,7 @@ impl ScsiTransport for SgIoTransport {
         let resid = hdr.resid.max(0) as usize;
         let bytes_transferred = (dxfer_len as usize).saturating_sub(resid);
         tracing::trace!(
-            target: "freemkv::scsi",
+            target: "drive::scsi",
             phase = "ok",
             opcode = opcode,
             bytes_transferred,
@@ -1193,7 +1190,7 @@ fn reserve_sg_buffer(fd: i32) -> bool {
     let ok =
         unsafe { libc::ioctl(fd, SG_SET_RESERVED_SIZE as _, &size as *const libc::c_int) } == 0;
     if !ok {
-        tracing::trace!(target: "freemkv::scsi", fd, "SG_SET_RESERVED_SIZE refused");
+        tracing::trace!(target: "drive::scsi", fd, "SG_SET_RESERVED_SIZE refused");
     }
     ok
 }
@@ -1282,7 +1279,7 @@ fn close_bounded(fds: Vec<i32>) {
     match run_bounded(DROP_UNLOCK_WAIT, move || close_all(&theirs), || {}) {
         Ok(true) => {}
         Ok(false) => {
-            tracing::warn!(target: "freemkv::scsi", phase = "block_close", "the drive holds up the close of its device; going on without waiting");
+            tracing::warn!(target: "drive::scsi", phase = "block_close", "the drive holds up the close of its device; going on without waiting");
         }
         // No thread was started, so nothing is closed yet.
         Err(_) => close_all(&fds),

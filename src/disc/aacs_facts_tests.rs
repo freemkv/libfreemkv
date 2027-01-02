@@ -141,7 +141,7 @@ impl crate::scsi::ScsiTransport for ZeroDrive {
         _: crate::scsi::DataDirection,
         data: &mut [u8],
         _: u32,
-    ) -> Result<crate::scsi::ScsiResult> {
+    ) -> ::drive::Result<crate::scsi::ScsiResult> {
         self.0.lock().unwrap().push(cdb.to_vec());
         data.fill(0);
         Ok(crate::scsi::ScsiResult {

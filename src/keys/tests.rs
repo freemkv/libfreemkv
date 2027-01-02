@@ -268,7 +268,7 @@ impl Clock for FakeClock {
         {
             h.cancel();
         }
-        halt.check()
+        Ok(halt.check()?)
     }
 }
 

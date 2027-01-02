@@ -2,6 +2,53 @@
 
 use crate::error::Error;
 
+impl From<::drive::Error> for Error {
+    fn from(e: ::drive::Error) -> Self {
+        use ::drive::Error as D;
+        match e {
+            D::DeviceNotFound { path } => Error::DeviceNotFound { path },
+            D::DevicePermission { path } => Error::DevicePermission { path },
+            D::DeviceLocked { path, kr } => Error::DeviceLocked { path, kr },
+            D::DeviceNotReady { path } => Error::DeviceNotReady { path },
+            D::IoKitPluginFailed { path, kr } => Error::IoKitPluginFailed { path, kr },
+            D::UnsupportedPlatform { target } => Error::UnsupportedPlatform { target },
+            D::DriveInquiryShort => Error::DriveInquiryShort,
+            D::InvalidCdbLength { len, max } => Error::InvalidCdbLength { len, max },
+            D::ScsiError {
+                opcode,
+                status,
+                sense,
+            } => Error::ScsiError {
+                opcode,
+                status,
+                sense,
+            },
+            D::DiscRead {
+                sector,
+                status,
+                sense,
+            } => Error::DiscRead {
+                sector,
+                status,
+                sense,
+            },
+            D::DiscCapacityMalformed => Error::DiscCapacityMalformed,
+            D::DiscCapacityOverflow => Error::DiscCapacityOverflow,
+            D::IoError { source } => Error::from(source),
+            D::Halted => Error::Halted,
+            // `drive::Error` can grow.
+            _ => Error::transport(0),
+        }
+    }
+}
+
+impl<T> From<crate::halt::Halted<T>> for Error {
+    fn from(_: crate::halt::Halted<T>) -> Self {
+        Error::Halted
+    }
+}
+
+#[cfg(feature = "rip")]
 impl From<udf::Error> for Error {
     fn from(e: udf::Error) -> Self {
         use udf::Error as U;
@@ -31,6 +78,7 @@ impl From<udf::Error> for Error {
     }
 }
 
+#[cfg(feature = "rip")]
 impl From<titles::Error> for Error {
     fn from(e: titles::Error) -> Self {
         use titles::Error as T;
@@ -45,6 +93,7 @@ impl From<titles::Error> for Error {
     }
 }
 
+#[cfg(feature = "rip")]
 impl From<::css::Error> for Error {
     fn from(e: ::css::Error) -> Self {
         use ::css::Error as C;
@@ -58,6 +107,7 @@ impl From<::css::Error> for Error {
     }
 }
 
+#[cfg(feature = "rip")]
 impl From<packetizer::Error> for Error {
     fn from(e: packetizer::Error) -> Self {
         use packetizer::Error as P;
@@ -72,6 +122,7 @@ impl From<packetizer::Error> for Error {
 }
 
 /// The error of an output that could not be finished, with one of `packetizer` in it as ours.
+#[cfg(feature = "rip")]
 pub(crate) fn of_output(e: std::io::Error) -> std::io::Error {
     match e.downcast::<packetizer::Error>() {
         Ok(e) => Error::from(e).into(),
@@ -80,6 +131,7 @@ pub(crate) fn of_output(e: std::io::Error) -> std::io::Error {
 }
 
 /// The error of a failed read of an image file or folder, which has one of `udf` in it.
+#[cfg(feature = "rip")]
 pub(crate) fn of_image(e: std::io::Error) -> Error {
     match e.downcast::<udf::Error>() {
         Ok(e) => Error::from(e),
@@ -87,6 +139,6 @@ pub(crate) fn of_image(e: std::io::Error) -> Error {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rip"))]
 #[path = "error_from_tests.rs"]
 mod tests;

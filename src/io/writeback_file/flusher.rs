@@ -185,7 +185,7 @@ impl Flusher {
             }
             // A Stop already pending ends the wait without a slice.
             if let Some(h) = abort {
-                h.check().map_err(io::Error::from)?;
+                h.check().map_err(Error::from)?;
             }
             st = self
                 .shared

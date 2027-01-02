@@ -484,9 +484,7 @@ pub use mirror::{
 #[path = "test_util_parts.rs"]
 pub(crate) mod parts;
 
-#[path = "test_util_fake.rs"]
-mod fake;
-pub use fake::{FakeCdb, FakeHandle, FakeMode, FakeTransport};
+pub use ::drive::test_util::{FakeCdb, FakeHandle, FakeMode, FakeTransport};
 
 #[cfg(test)]
 #[path = "test_util_tests.rs"]

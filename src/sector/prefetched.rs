@@ -58,7 +58,7 @@ pub(crate) fn spawn_producer<S: SectorSource + Send + 'static>(
 ) -> Result<PrefetchShell> {
     #[cfg(test)]
     assert!(
-        view.is_some() || crate::halt::DRIVE_HOLDER_TEST_LOCK.try_lock().is_err(),
+        view.is_some() || DRIVE_HOLDER_TEST_LOCK.try_lock().is_err(),
         "a test that spawns a prefetcher (a Drive holder) must hold DRIVE_HOLDER_TEST_LOCK"
     );
     let holds_drive = view.is_none();
@@ -144,10 +144,13 @@ pub struct PrefetchShell {
     producer: Option<Producer>,
 }
 
-// Every test that spawns a producer holds this (the halt module's Drive-holder test lock).
+#[cfg(test)]
+static DRIVE_HOLDER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// Every test that spawns a producer holds this: they count the Drive holders of the process.
 #[cfg(test)]
 pub(crate) fn holder_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    crate::halt::DRIVE_HOLDER_TEST_LOCK
+    DRIVE_HOLDER_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }

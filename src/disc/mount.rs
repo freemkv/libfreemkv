@@ -58,7 +58,7 @@ impl Disc {
     /// into [`Error::EmptyImage`] via `image_read_sectors`. A Stop ([`Error::Halted`],
     /// including one during a backoff sleep) is returned, never retried.
     pub(super) fn read_capacity_retrying(session: &mut Drive) -> Result<u32> {
-        Self::read_capacity_retrying_with(session, |d, t| d.pause(t))
+        Self::read_capacity_retrying_with(session, |d, t| Ok(d.pause(t)?))
     }
 
     // `sleep` is the backoff wait (injectable for tests); it returns Halted on a Stop.
@@ -111,6 +111,6 @@ impl Disc {
     }
 
     pub(super) fn read_capacity(session: &mut Drive) -> Result<u32> {
-        session.read_capacity()
+        Ok(session.read_capacity()?)
     }
 }

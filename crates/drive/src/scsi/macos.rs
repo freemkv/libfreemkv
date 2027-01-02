@@ -28,7 +28,7 @@ extern "C" fn freemkv_macos_diagnostic(message: *const std::ffi::c_char) {
         let message = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
         // The text has device names in it: escaped, so none can forge a line or drive a terminal.
         tracing::debug!(
-            target: "freemkv::scsi::macos",
+            target: "drive::scsi::macos",
             message = %message.escape_debug(),
             "macOS transport"
         );
@@ -351,7 +351,7 @@ impl MacScsiTransport {
         }
         if rc == 0 {
             tracing::info!(
-                target: "freemkv::scsi::macos",
+                target: "drive::scsi::macos",
                 old_selector = target.node(),
                 new_selector = %drive.node,
                 "macOS drive reopened after transport fault"
@@ -366,7 +366,7 @@ impl MacScsiTransport {
         // SAFETY: a plain read of the static the open above wrote.
         let kr = unsafe { shim_last_open_kr() };
         tracing::debug!(
-            target: "freemkv::scsi::macos",
+            target: "drive::scsi::macos",
             selector = %drive.node,
             rc,
             kr,
@@ -387,7 +387,7 @@ impl MacScsiTransport {
         // is not repeated either: one attempt, which a Stop still ends.
         if halt.is_some() && !self.reopen_exhausted {
             tracing::warn!(
-                target: "freemkv::scsi::macos",
+                target: "drive::scsi::macos",
                 budget_ms = budget.as_millis() as u64,
                 "macOS transport fault: waiting for drive re-enumeration to reopen"
             );
@@ -399,7 +399,7 @@ impl MacScsiTransport {
         })?;
         if spent && !self.reopen_exhausted && found.is_none() {
             tracing::warn!(
-                target: "freemkv::scsi::macos",
+                target: "drive::scsi::macos",
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 last_error = ?self.last_reopen_error,
                 "macOS drive did not reappear, or could not be opened, within the reopen budget"
@@ -505,7 +505,7 @@ impl ScsiTransport for MacScsiTransport {
             // to discard `kr` with no tracing, unlike Linux/Windows, leaving
             // resource contention and a real hardware wedge indistinguishable.
             tracing::warn!(
-                target: "freemkv::scsi",
+                target: "drive::scsi",
                 opcode,
                 kr,
                 exec_elapsed_ms,
@@ -521,7 +521,7 @@ impl ScsiTransport for MacScsiTransport {
             && service_response != K_SCSI_SERVICE_RESPONSE_LINK_COMMAND_COMPLETE
         {
             tracing::warn!(
-                target: "freemkv::scsi",
+                target: "drive::scsi",
                 opcode,
                 service_response,
                 task_status,

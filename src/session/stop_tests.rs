@@ -8,16 +8,16 @@ use crate::test_util::{FakeHandle, FakeTransport};
 use std::time::Duration;
 
 fn is_allow(c: &[u8]) -> bool {
-    c[0] == crate::drive::allow::PREVENT_ALLOW && c[4] & 1 == 0
+    c[0] == crate::scsi::SCSI_PREVENT_ALLOW && c[4] & 1 == 0
 }
 
 fn is_prevent(c: &[u8]) -> bool {
-    c[0] == crate::drive::allow::PREVENT_ALLOW && c[4] & 1 == 1
+    c[0] == crate::scsi::SCSI_PREVENT_ALLOW && c[4] & 1 == 1
 }
 
 // SS-6 MMC-6 Table 633: LoEj 1, Start 0 = "Eject the disc if permitted".
 fn is_eject(c: &[u8]) -> bool {
-    c[0] == crate::drive::allow::START_STOP_UNIT && c[4] & 0x03 == 0x02
+    c[0] == crate::scsi::SCSI_START_STOP_UNIT && c[4] & 0x03 == 0x02
 }
 
 // The `n`th (1-based) CDB.

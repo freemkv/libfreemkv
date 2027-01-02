@@ -320,7 +320,7 @@ impl PipelinedPesStream {
         {
             Ok(crate::halt::Recv::Item(b)) => Ok(b),
             Ok(_) => Err(()),
-            Err(halted) => return Err(halted.into()),
+            Err(halted) => return Err(crate::Error::from(halted).into()),
         };
         self.on_batch(batch)
     }

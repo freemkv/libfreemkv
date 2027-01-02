@@ -1,5 +1,51 @@
 use crate::error::*;
 
+#[test]
+fn an_error_of_drive_keeps_the_code_it_always_had() {
+    use ::drive::Error as D;
+    let path = || "/dev/sg4".to_string();
+    for (error, code) in [
+        (D::DeviceNotFound { path: path() }, E_DEVICE_NOT_FOUND),
+        (D::DevicePermission { path: path() }, E_DEVICE_PERMISSION),
+        (
+            D::DeviceLocked {
+                path: path(),
+                kr: 1,
+            },
+            E_DEVICE_LOCKED,
+        ),
+        (D::DeviceNotReady { path: path() }, E_DEVICE_NOT_READY),
+        (
+            D::IoKitPluginFailed {
+                path: path(),
+                kr: 1,
+            },
+            E_IOKIT_PLUGIN_FAILED,
+        ),
+        (
+            D::UnsupportedPlatform { target: path() },
+            E_UNSUPPORTED_PLATFORM,
+        ),
+        (D::DriveInquiryShort, E_DRIVE_INQUIRY_SHORT),
+        (
+            D::InvalidCdbLength { len: 20, max: 16 },
+            E_INVALID_CDB_LENGTH,
+        ),
+        (D::transport(0x28), E_SCSI_ERROR),
+        (D::unread(7u32), E_DISC_READ),
+        (D::DiscCapacityMalformed, E_DISC_CAPACITY_MALFORMED),
+        (D::DiscCapacityOverflow, E_DISC_CAPACITY_OVERFLOW),
+        (D::from(std::io::Error::other("bus")), E_IO_ERROR),
+        (D::Halted, E_HALTED),
+    ] {
+        let text = format!("{error:?}");
+        let facts = ::drive::extract_scsi_context(&error);
+        let here = Error::from(error);
+        assert_eq!(here.code(), code, "{text}");
+        assert_eq!(crate::extract_scsi_context(&here), facts, "{text}");
+    }
+}
+
 // Callers and logs go by the code, and a typed error of this crate must come back unchanged.
 #[test]
 fn an_error_of_udf_keeps_the_code_it_always_had() {

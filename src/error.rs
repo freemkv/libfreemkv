@@ -1690,6 +1690,13 @@ impl Error {
         }
     }
 
+    // The report of a reset, the drive's own or that of a reopened one.
+    #[cfg(feature = "rip")]
+    pub(crate) fn reports_reset(&self) -> bool {
+        self.scsi_sense()
+            .is_some_and(crate::scsi::ScsiSense::is_reset)
+    }
+
     /// True if the read SOURCE itself is gone, as opposed to one range of
     /// media being unreadable. Kept separate from
     /// [`is_scsi_transport_failure`](Self::is_scsi_transport_failure) because a

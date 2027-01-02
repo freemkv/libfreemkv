@@ -527,3 +527,51 @@ fn a_stop_waits_for_one_silent_flush_of_a_committed_close() {
     let r = caller.join().unwrap();
     assert!(matches!(r, Ok(0)), "the close was given up: {r:?}");
 }
+
+/// LT7 for a send: blocked on a full channel with a 10 s budget, it returns within a slice of a
+/// cancel from another thread (150 ms at most, median of 20).
+#[test]
+fn a_blocked_send_wakes_within_a_slice_of_a_cancel() {
+    let mut took: Vec<Duration> = (0..20).map(|_| cancelled_send()).collect();
+    took.sort();
+    assert!(took[10] <= Duration::from_millis(150), "{took:?}");
+}
+
+// A depth-1 pipeline whose consumer holds its first item until released, so the
+// next sends fill the channel and the one after blocks. Cancel to return of that one.
+fn cancelled_send() -> Duration {
+    struct Gate(std::sync::mpsc::Receiver<()>);
+    impl Sink<u32> for Gate {
+        type Output = ();
+        fn apply(&mut self, _: u32) -> Result<Flow, Error> {
+            let _ = self.0.recv();
+            Ok(Flow::Continue)
+        }
+        fn close(self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+    let budget = Duration::from_secs(10);
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let pipe = Pipeline::spawn(1, Gate(gate)).unwrap();
+    let idle = Halt::new();
+    pipe.send_with_halt(1, &idle, budget).unwrap();
+    // Fill the channel: the consumer may or may not have taken item 1 yet.
+    while pipe
+        .send_with_halt(2, &idle, Duration::from_millis(50))
+        .is_ok()
+    {}
+    let halt = Halt::new();
+    let took = std::thread::scope(|s| {
+        let blocked = s.spawn(|| (pipe.send_with_halt(3, &halt, budget), Instant::now()));
+        std::thread::sleep(Duration::from_millis(30));
+        let cancelled = Instant::now();
+        halt.cancel();
+        let (r, returned) = blocked.join().unwrap();
+        assert_eq!(r, Err(3));
+        returned.duration_since(cancelled)
+    });
+    drop(open);
+    pipe.finish().unwrap();
+    took
+}

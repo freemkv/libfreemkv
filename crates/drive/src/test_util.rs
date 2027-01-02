@@ -425,5 +425,5 @@ fn note_ledger(l: &mut Ledger, cdb: &[u8], resp: &[u8], ok: bool) {
 }
 
 #[cfg(test)]
-#[path = "test_util_fake_stall_tests.rs"]
+#[path = "test_util_stall_tests.rs"]
 mod stall_tests;

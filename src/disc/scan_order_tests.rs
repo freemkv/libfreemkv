@@ -2,6 +2,7 @@
 //! CDB, and the handshake's failures land where they belong.
 
 use super::*;
+use crate::drive::drive_error;
 use crate::scsi::{DataDirection, ScsiResult, ScsiSense};
 use crate::udf::fixture::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,7 +107,7 @@ impl crate::scsi::ScsiTransport for AkeMemTransport {
         _dir: DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> Result<ScsiResult> {
+    ) -> ::drive::Result<ScsiResult> {
         let history = self.log.lock().unwrap().clone();
         self.log.lock().unwrap().push(cdb.to_vec());
         if self.halt_on.as_ref().is_some_and(|p| p(cdb))
@@ -115,10 +116,10 @@ impl crate::scsi::ScsiTransport for AkeMemTransport {
             h.store(true, Ordering::Relaxed);
         }
         if self.fault_on.is_some_and(|p| p(cdb)) {
-            return Err(transport_fault(cdb[0]));
+            return Err(drive_error(transport_fault(cdb[0])));
         }
         if self.refuse_on.is_some_and(|p| p(cdb)) {
-            return Err(check(5, 0x24, 0, cdb[0]));
+            return Err(drive_error(check(5, 0x24, 0, cdb[0])));
         }
         data.fill(0);
         match cdb[0] {
@@ -127,9 +128,10 @@ impl crate::scsi::ScsiTransport for AkeMemTransport {
                 if let Some(f) = &self.fail_read
                     && let Some(e) = f(lba, count as u16, &history)
                 {
-                    return Err(e);
+                    return Err(drive_error(e));
                 }
-                self.mem.read_sectors(lba, count as u16, data, false)?;
+                let read = self.mem.read_sectors(lba, count as u16, data, false);
+                read.map_err(drive_error)?;
             }
             crate::scsi::SCSI_READ_CAPACITY => {
                 data[..4].copy_from_slice(&9_999u32.to_be_bytes());
@@ -137,7 +139,7 @@ impl crate::scsi::ScsiTransport for AkeMemTransport {
             }
             0x46 if data.len() >= 8 => data[6..8].copy_from_slice(&self.profile.to_be_bytes()),
             0xA3 if is_send_host_cert(cdb) && self.drive_cert_type.is_none() => {
-                return Err(check(5, 0x6F, 0, 0xA3));
+                return Err(drive_error(check(5, 0x6F, 0, 0xA3)));
             }
             0xA4 if cdb[7] == 0x02 && cdb[10] & 0x3F == 0x01 && data.len() >= 116 => {
                 // 4-byte header, 20-byte nonce, then the certificate.
@@ -331,7 +333,7 @@ fn touches(c: &[u8], lbas: &[u32]) -> bool {
 // Warnings but the drive's own, and the one for the fixture's index.bdmv, which is only a magic.
 fn aacs_warns(ev: &[crate::testlog::CapturedEvent]) -> Vec<&crate::testlog::CapturedEvent> {
     ev.iter()
-        .filter(|e| e.level <= tracing::Level::WARN && e.target != "freemkv::drive")
+        .filter(|e| e.level <= tracing::Level::WARN && !e.target.ends_with("drive"))
         .filter(|e| !e.message().starts_with("bdnav:"))
         .collect()
 }
@@ -1023,7 +1025,7 @@ fn bus_step_stop_and_transport_share_bus_step_guard() {
         let cdbs = fake.cdbs();
         let at = cdbs.iter().position(|c| alloc(c)).unwrap();
         let after = &cdbs[at + 1..];
-        let release = |c: &Vec<u8>| crate::drive::allow::invalidated_agid(c).is_some();
+        let release = |c: &Vec<u8>| c[0] == crate::scsi::SCSI_REPORT_KEY && c[10] & 0x3F == 0x3F;
         assert!(
             after.len() <= 1 && after.iter().all(release),
             "{profile:#x}: {after:02x?}"
@@ -1527,7 +1529,7 @@ fn a_hanging_sector_followed_by_a_reset_report_does_not_end_the_scan() {
             }));
         });
         if init {
-            rig.drive.init().expect("init");
+            crate::init_drive(&mut rig.drive).expect("init");
         }
         if unlocked {
             rig.drive.set_unlocker_name_for_test("TEST");
@@ -1652,9 +1654,9 @@ impl crate::scsi::ScsiTransport for ChangeOnTur {
         dir: DataDirection,
         data: &mut [u8],
         timeout_ms: u32,
-    ) -> Result<ScsiResult> {
+    ) -> ::drive::Result<ScsiResult> {
         if cdb[0] == crate::scsi::SCSI_TEST_UNIT_READY && self.1.swap(false, Ordering::SeqCst) {
-            return Err(check(6, 0x28, 0, cdb[0]));
+            return Err(drive_error(check(6, 0x28, 0, cdb[0])));
         }
         crate::scsi::ScsiTransport::execute(&mut self.0, cdb, dir, data, timeout_ms)
     }

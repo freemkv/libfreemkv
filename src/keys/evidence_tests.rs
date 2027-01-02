@@ -159,8 +159,8 @@ fn a_failed_ioctl_on_a_drive_is_fatal_and_an_image_read_error_is_not() {
             _: crate::scsi::DataDirection,
             _: &mut [u8],
             _: u32,
-        ) -> Result<crate::scsi::ScsiResult> {
-            Err(Error::IoError {
+        ) -> ::drive::Result<crate::scsi::ScsiResult> {
+            Err(::drive::Error::IoError {
                 source: std::io::Error::from_raw_os_error(5),
             })
         }
