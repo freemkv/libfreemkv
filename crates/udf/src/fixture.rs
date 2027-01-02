@@ -1,5 +1,6 @@
 //! Discs made in memory, for tests: a [`DirSpec`] tree laid out on a [`MemDisc`].
 
+pub use crate::dirimage::blu_ray_image;
 use crate::{Fault, SectorRead};
 use std::collections::HashMap;
 
