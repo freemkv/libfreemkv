@@ -2777,3 +2777,33 @@ fn a_final_unit_with_a_long_extension_chain_keeps_its_core() {
         assert_eq!(frames[0].data.len(), want, "{extensions} extensions");
     }
 }
+
+// Units land in the caller's list whole, in order and behind what it already holds; one with a
+// damaged header is left out and the time of the others stays.
+#[test]
+fn units_are_added_to_the_callers_list_byte_for_byte() {
+    let core = |mark: u8| {
+        let mut c = make_dts_core(512);
+        c[100] = mark;
+        c
+    };
+    let extended = [core(1), make_exss(64, None)].concat();
+    let mut damaged = core(2);
+    damaged[4] = 0x80; // a normal frame whose deficit is not 32
+    let mut parser = DtsParser::new();
+    let mut out = Vec::new();
+    for (i, unit) in [&extended, &damaged, &core(3), &core(4)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut pes = make_pes(unit.clone(), Some(90_000 + 960 * i as i64));
+        pes.discontinuity = i == 3;
+        parser.parse_into(pes, &mut out);
+    }
+    parser.flush_into(&mut out);
+    let got: Vec<&[u8]> = out.iter().map(|f| &f.data[..]).collect();
+    assert_eq!(got, [extended, core(3), core(4)]);
+    let times: Vec<i64> = out.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(times, [90_000, 91_920, 92_880].map(pts_to_ns));
+    assert_eq!(parser.dropped_frames(), 1);
+}
