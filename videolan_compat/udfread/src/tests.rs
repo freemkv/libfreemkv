@@ -215,6 +215,37 @@ fn folders_list_their_entries_in_the_order_of_the_disc() {
     assert_eq!(disc.close().closed, 1);
 }
 
+// Each is read when the program asks for it, so a damaged one costs the others nothing.
+#[test]
+fn a_folder_opens_at_any_depth_unless_it_is_damaged() {
+    let deepest = dir(
+        "D",
+        40,
+        vec![file_with("F", 30, 500, b"deep".to_vec(), false)],
+        vec![],
+    );
+    let deep = (21..33).fold(deepest, |below, n| dir("D", 2 * n, vec![], vec![below]));
+    let empty = dir("Empty", 12, vec![], vec![]);
+    let damaged = dir("Damaged", 14, vec![], vec![]);
+    let mut disc = volume(&dir("", 10, vec![], vec![deep, empty, damaged]));
+    disc.put_bytes(PART_START + 13, &[0; 2048]);
+    disc.put_bytes(PART_START + 15, &[0xEE; 2048]);
+    let mut bytes = vec![0; SECTORS * BLOCK];
+    disc.read_sectors(0, &mut bytes, true).expect("image");
+
+    let disc = open(memory(bytes));
+    let (root, empty) = (disc.dir("/"), disc.dir("/Empty"));
+    assert_eq!((names(root).len(), names(empty).len()), (3, 0));
+    assert!(disc.dir("/Damaged").is_null());
+    let file = disc.file(&format!("{}/F", "/D".repeat(13)));
+    assert_eq!(read(file, 4), (4, b"deep".to_vec()));
+    unsafe { udfread_file_close(file) };
+    for dir in [root, empty] {
+        unsafe { udfread_closedir(dir) };
+    }
+    disc.close();
+}
+
 #[test]
 fn files_open_by_path_and_by_folder() {
     let disc = open(memory(image().0));
