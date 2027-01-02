@@ -194,7 +194,8 @@ fn fp_pre_commands(vmg: &[u8]) -> Option<&[[u8; 8]]> {
 /// Where title `ttn` is by the title table: its title set and its number there. `None` for one
 /// that the table does not have.
 fn title_at(vmg: &[u8], ttn: u8) -> Option<(u8, u8)> {
-    let sector = be32_at(vmg, VMG_TT_SRPT_PTR)? as usize;
+    // Sector 0 is the start of the file itself: there is no table.
+    let sector = be32_at(vmg, VMG_TT_SRPT_PTR).filter(|&s| s != 0)? as usize;
     let table = vmg.get(sector.checked_mul(SECTOR_BYTES)?..)?;
     let n = (be16_at(table, 0)? as usize).min(MAX_TT_SRPT_TITLES);
     let i = usize::from(ttn).checked_sub(1).filter(|&i| i < n)?;

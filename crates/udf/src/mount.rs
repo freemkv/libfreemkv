@@ -9,7 +9,8 @@ use super::{
 };
 use crate::bytes::{le16, le32, le64};
 use crate::error::{Error, Result};
-use crate::{SECTOR_BYTES, SECTOR_BYTES_U64, SectorRead};
+use crate::{Fault, SECTOR_BYTES, SECTOR_BYTES_U64, SectorRead};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MetadataMirror {
@@ -54,42 +55,12 @@ fn read_anchor(reader: &mut dyn SectorRead, capacity: u32) -> Result<(u32, [u8; 
     Err(first)
 }
 
-// The extent of a descriptor sequence that `block` records at `at`, `None` for none: its first
-// sector, and its sectors, of which VDS_MAX_SECTORS are read.
-fn sequence_extent(block: &[u8], at: usize) -> Option<(u32, u32)> {
-    let (sectors, start) = (le32(block, at) / SECTOR_BYTES as u32, le32(block, at + 4));
-    (sectors > 0 && start.checked_add(sectors).is_some())
-        .then_some((start, sectors.min(VDS_MAX_SECTORS)))
-}
-
-// The sectors of a descriptor sequence, which goes on where a pointer in it says.
-struct Sequence {
-    sectors: std::ops::Range<u32>,
-    pointers: u32,
-}
-
-impl Sequence {
-    const POINTER: u16 = 3;
-
-    fn new((start, sectors): (u32, u32)) -> Self {
-        Sequence {
-            sectors: start..start.saturating_add(sectors),
-            pointers: 0,
-        }
-    }
-
-    fn sector(&mut self) -> Option<u32> {
-        self.sectors.next()
-    }
-
-    // Goes on in the extent that `pointer` names (ECMA-167 3/10.3), and returns it. Nothing behind
-    // the pointer counts. A loop of pointers ends.
-    fn follow(&mut self, pointer: &[u8]) -> Option<(u32, u32)> {
-        self.pointers += 1;
-        let next = sequence_extent(pointer, 20).filter(|_| self.pointers <= VDS_MAX_POINTERS);
-        self.sectors = Self::new(next.unwrap_or_default()).sectors;
-        next
-    }
+// Whether a descriptor sequence is given up after a failed read, and how many it `lost`. One bad
+// sector costs one descriptor. More, or a drive that gives no answer, cost a timeout each: the
+// sequence has a copy.
+fn gives_up(fault: Option<Fault>, lost: &mut u32) -> bool {
+    *lost += 1;
+    *lost > 1 || fault != Some(Fault::Sector)
 }
 
 // Mounts the volume. A `scan` reads leaf file sizes and takes the recorded backups; a mount for
@@ -111,7 +82,7 @@ impl UdfFs {
     ) -> Result<()> {
         let mut walk = Walk::new(&mut reader, &self.meta, scan);
         let root = walk.root(self.root.meta_lba)?;
-        self.incomplete = walk.incomplete;
+        self.incomplete = walk.incomplete.into_iter().collect();
         self.root = root;
         Ok(())
     }
@@ -125,6 +96,145 @@ pub fn open_volume<R: SectorRead + ?Sized>(
     capacity: u32,
 ) -> Result<UdfFs> {
     volume(&mut reader, scan, capacity, Partition::Named)
+}
+
+// The extent of a descriptor sequence that `block` records at `at`, `None` for none: its first
+// sector, and its sectors, of which VDS_MAX_SECTORS are read.
+fn sequence_extent(block: &[u8], at: usize) -> Option<(u32, u32)> {
+    let (len, start) = (le32(block, at), le32(block, at + 4));
+    let sectors = len.div_ceil(SECTOR_BYTES as u32);
+    (sectors > 0 && start.checked_add(sectors).is_some())
+        .then_some((start, sectors.min(VDS_MAX_SECTORS)))
+}
+
+// What one Volume Descriptor Sequence holds, the newest of each (ECMA-167 3/8.4.3).
+#[derive(Default)]
+struct Sequence {
+    // The names of the volume and of its set.
+    names: Option<(String, [u8; 128])>,
+    // The Logical Volume Descriptor.
+    lvd: Option<[u8; SECTOR_BYTES]>,
+    // Each partition: (number, sequence number, start). UDF 2.50 allows two.
+    parts: Vec<(u16, u32, u32)>,
+    // How many sectors did not read or are damaged, and whether that ended it.
+    lost: u32,
+    given_up: bool,
+    // Where it goes on, as its pointers say.
+    more: Vec<(u32, u32)>,
+}
+
+impl Sequence {
+    // Puts the last error of a sector that did not read in `failed`. `Err` once reading is over.
+    fn read(
+        reader: &mut dyn SectorRead,
+        (start, sectors): (u32, u32),
+        failed: &mut Option<Error>,
+    ) -> Result<Self> {
+        let mut found = Sequence::default();
+        let (mut newest, mut seen) = ([0u32; 2], [false; 2]);
+        let mut sectors = start..start.saturating_add(sectors);
+        while let Some(lba) = sectors.next() {
+            let mut desc = [0u8; SECTOR_BYTES];
+            if let Err(e) = read_sector(reader, lba, &mut desc) {
+                if e.ends(reader) {
+                    return Err(e);
+                }
+                found.given_up = gives_up(e.fault(reader), &mut found.lost);
+                *failed = Some(e);
+                if found.given_up {
+                    break;
+                }
+                continue;
+            }
+            let seq = le32(&desc, 16);
+            let kind = match le16(&desc, 0) {
+                1 => 0,
+                6 => 1,
+                // Another partition's descriptor supersedes nothing.
+                5 => {
+                    let (number, start) = (le16(&desc, 22), le32(&desc, 188));
+                    // None starts at sector 0: that descriptor is damaged, and as good as lost.
+                    if start == 0 {
+                        found.lost += 1;
+                        continue;
+                    }
+                    found.parts.retain(|p| p.0 != number || p.1 > seq);
+                    if !found.parts.iter().any(|p| p.0 == number) {
+                        found.parts.push((number, seq, start));
+                    }
+                    continue;
+                }
+                // A pointer (ECMA-167 3/10.3): nothing behind it counts. A loop of them ends.
+                3 => {
+                    let next =
+                        sequence_extent(&desc, 20).filter(|_| found.more.len() < VDS_MAX_POINTERS);
+                    let (start, count) = next.unwrap_or_default();
+                    sectors = start..start.saturating_add(count);
+                    found.more.extend(next);
+                    continue;
+                }
+                // The Terminating Descriptor.
+                8 => break,
+                _ => continue,
+            };
+            // Behind a lost sector, which may have been the end, the reserve may follow.
+            if seq < newest[kind] || (found.lost > 0 && seq == newest[kind] && seen[kind]) {
+                continue;
+            }
+            (newest[kind], seen[kind]) = (seq, true);
+            if kind == 0 {
+                let mut set = [0; 128];
+                set.copy_from_slice(&desc[72..200]);
+                found.names = Some((parse_dstring(&desc[24..56]), set));
+            } else {
+                found.lvd = Some(desc);
+            }
+        }
+        Ok(found)
+    }
+
+    // Takes from `other`, a later candidate, what is missing here. A Logical Volume Descriptor
+    // counts with the partitions beside it.
+    fn add(&mut self, mut other: Sequence) {
+        let names = self.names.take().or(other.names.take());
+        if self.lvd.is_none() && other.lvd.is_some() {
+            std::mem::swap(self, &mut other);
+        }
+        self.names = names;
+        // The last partition may be asked for. What is added goes first, except where a sector was
+        // lost and the other sequence has all that is here: then the order is that of this copy.
+        let own = std::mem::take(&mut self.parts);
+        let of = |parts: &[(u16, u32, u32)], n: u16| parts.iter().find(|p| p.0 == n).copied();
+        let copy = self.lost > 0 && own.iter().all(|p| of(&other.parts, p.0).is_some());
+        let (more, order) = match copy {
+            true => (&own, &other.parts),
+            false => (&other.parts, &own),
+        };
+        self.parts = (more.iter().filter(|p| of(order, p.0).is_none()))
+            .chain(order)
+            .map(|p| of(&own, p.0).unwrap_or(*p))
+            .collect();
+    }
+
+    // The number of the `wanted` partition: the Logical Volume Descriptor's map names it (ECMA-167
+    // 3/10.7.2), or the caller does.
+    fn number(&self, wanted: Partition) -> Option<u16> {
+        let by_map =
+            |lvd: &[u8; SECTOR_BYTES]| (lvd[440] == 1 && lvd[441] == 6).then(|| le16(lvd, 444));
+        match wanted {
+            Partition::Named => self.lvd.as_ref().and_then(by_map),
+            Partition::Last => None,
+            Partition::Number(n) => Some(n),
+        }
+    }
+
+    // Where the `wanted` partition starts, and whether it is surely that one, as it has the number.
+    fn partition(&self, wanted: Partition) -> Option<(u32, bool)> {
+        let number = self.number(wanted);
+        let sure = self.parts.iter().find(|p| Some(p.0) == number);
+        let last = (self.parts.last()).filter(|_| !matches!(wanted, Partition::Number(_)));
+        Some((sure.or(last)?.2, sure.is_some()))
+    }
 }
 
 pub(super) fn volume(
@@ -154,13 +264,6 @@ pub(super) fn volume(
         }
     }
 
-    let mut partition_start: u32 = 0;
-    let mut num_partition_maps: u32 = 0;
-    let mut lvd_sector: Option<u32> = None;
-    let mut fsd_block: Option<u32> = None;
-    let mut lvd_partition: Option<u16> = None;
-    let mut volume_id = String::new();
-    let mut volume_set_id = [0u8; 128];
     let mut metadata_size_bytes: u32 = 0;
     // A read fault inside a sweep must not abort before the next candidate is
     // tried, but it must not vanish either: if no candidate yields a partition,
@@ -168,90 +271,52 @@ pub(super) fn volume(
     let mut sweep_err = None;
     let mut mirror_err = None;
 
-    for (vds_start, vds_sectors) in candidates {
-        mount_ranges.push((vds_start, vds_sectors));
-        // The newest sequence number taken of each descriptor (ECMA-167 3/8.4.3).
-        let mut newest = [0u32; 2];
-        // Each partition's newest descriptor: (number, sequence, start). UDF 2.50 allows two.
-        let mut parts: Vec<(u16, u32, u32)> = Vec::new();
-        let mut sequence = Sequence::new((vds_start, vds_sectors));
-        while let Some(i) = sequence.sector() {
-            let mut desc = [0u8; SECTOR_BYTES];
-            if let Err(e) = read_sector(reader, i, &mut desc) {
-                sweep_err = Some(e);
-                break;
-            }
-
-            let desc_tag = le16(&desc, 0);
-            let seq = le32(&desc, 16);
-            if desc_tag == Sequence::POINTER {
-                mount_ranges.extend(sequence.follow(&desc));
-                continue;
-            }
-            // Partition Descriptor: another partition's supersedes nothing.
-            if desc_tag == 5 {
-                let number = le16(&desc, 22);
-                let start = le32(&desc, 188);
-                parts.retain(|p| p.0 != number || p.1 > seq);
-                if !parts.iter().any(|p| p.0 == number) {
-                    parts.push((number, seq, start));
-                }
-                continue;
-            }
-            let kind = match desc_tag {
-                1 => 0,
-                6 => 1,
-                // Terminating Descriptor — end of VDS
-                8 => break,
-                _ => continue,
-            };
-            if seq < newest[kind] {
-                continue;
-            }
-            newest[kind] = seq;
-            if desc_tag == 1 {
-                // Primary Volume Descriptor — volume identifier at offset 24, 32-byte d-string
-                volume_id = parse_dstring(&desc[24..56]);
-                volume_set_id.copy_from_slice(&desc[72..200]);
-            } else {
-                // Logical Volume Descriptor — contains FSD location and partition maps
-                num_partition_maps = le32(&desc, 268);
-                lvd_sector = Some(i);
-                // Logical Volume Contents Use: FSD long_ad (length @248, block @252).
-                fsd_block = Some(le32(&desc, 252)).filter(|&b| b != 0);
-                lvd_partition = (desc[440] == 1 && desc[441] == 6).then(|| le16(&desc, 444));
-            }
+    let mut volume = Sequence::default();
+    let (mut given_up, mut lost) = (Vec::new(), false);
+    let mut candidates = std::collections::VecDeque::from(candidates);
+    while let Some(candidate) = candidates.pop_front() {
+        // It would end at the same sector, perhaps after another long timeout.
+        if given_up.contains(&candidate.0) {
+            continue;
         }
-        // The partition the Logical Volume Descriptor's map names (ECMA-167 3/10.7.2), else the
-        // last one.
-        let numbered = |n: Option<u16>| parts.iter().find(|p| Some(p.0) == n);
-        let chosen = match partition {
-            Partition::Named => numbered(lvd_partition).or(parts.last()),
-            Partition::Last => parts.last(),
-            Partition::Number(n) => numbered(Some(n)),
+        mount_ranges.push(candidate);
+        let mut sequence = Sequence::read(reader, candidate, &mut sweep_err)?;
+        mount_ranges.append(&mut sequence.more);
+        if sequence.given_up {
+            given_up.push(candidate.0);
+        }
+        // A whole sequence makes up for what another one lost.
+        let whole = sequence.lvd.is_some() && !sequence.parts.is_empty();
+        lost = sequence.lost > 0 || (lost && !whole);
+        // Then the reserve is the better source: any other disc's rest may be at sector 32.
+        if lost && reserve.is_some() && candidates.back().copied() == reserve {
+            candidates.rotate_right(1);
+        }
+        volume.add(sequence);
+        // After a lost sector only what is surely there is enough: a later candidate may have the
+        // rest. A fault is only surfaced below where the disc would otherwise read as not UDF.
+        let enough = match volume.partition(partition) {
+            Some((_, sure)) => volume.lvd.is_some() && (!lost || sure && volume.names.is_some()),
+            None => false,
         };
-        // Without a Logical Volume Descriptor the first partition found is a last resort.
-        if let Some(&(_, _, start)) = chosen
-            && (partition_start == 0 || lvd_sector.is_some())
-        {
-            partition_start = start;
-        }
-        // A sequence that lost a descriptor leaves the next candidate to try; a fault is only
-        // surfaced below where the disc would otherwise read as not UDF.
-        if partition_start != 0 && lvd_sector.is_some() {
-            let candidate = Some((vds_start, vds_sectors));
-            if candidate == reserve && candidate != recorded {
-                tracing::warn!(target: "udf", lba = vds_start, "main volume descriptor sequence unusable; using the reserve");
+        if enough {
+            if Some(candidate) == reserve && Some(candidate) != recorded {
+                tracing::warn!(target: "udf", lba = candidate.0, "main volume descriptor sequence damaged; using the reserve");
             }
             break;
         }
     }
 
-    if partition_start == 0 {
-        // No Partition Descriptor anywhere. A failed read may work the next time; only sectors that
-        // did read make it no UDF disc.
-        return Err(sweep_err.unwrap_or(Error::NotUdf));
-    }
+    // Where a sector was lost, a partition of another number is not the one asked for.
+    let wrong = |sure: bool| lost && !sure && volume.number(partition).is_some();
+    let partition_start = match volume.partition(partition) {
+        Some((start, sure)) if !wrong(sure) => start,
+        // A failed read may work the next time; only sectors that did read make it no UDF disc.
+        _ => return Err(sweep_err.unwrap_or(Error::NotUdf)),
+    };
+    let (volume_id, volume_set_id) = volume.names.unwrap_or((String::new(), [0; 128]));
+    // Logical Volume Contents Use: FSD long_ad (length @248, block @252).
+    let fsd_block = (volume.lvd.as_ref().map(|lvd| le32(lvd, 252))).filter(|&b| b != 0);
 
     // Step 3: the LVD's partition maps. A BD-ROM's (UDF 2.50) Type 2 "*UDF Metadata Partition" map
     // names the block of the Metadata File's File Entry; block 0 of the partition is the fallback.
@@ -259,12 +324,10 @@ pub(super) fn volume(
     let mut meta = MetaMap::contiguous(partition_start);
     let mut meta_file_entry: Option<u32> = None;
     let mut meta_mirror = None;
-    let mut lvd = [0u8; SECTOR_BYTES];
-    if num_partition_maps >= 2 {
-        let lvd_sec = lvd_sector.ok_or_else(|| sweep_err.take().unwrap_or(Error::unread(0)))?;
-        // Read LVD to check partition map type
-        read_sector(reader, lvd_sec, &mut lvd)?;
-    }
+    let lvd = volume
+        .lvd
+        .filter(|lvd| le32(lvd, 268) >= 2)
+        .unwrap_or([0; SECTOR_BYTES]);
     // The partition maps start at offset 440: map 0 = Type 1 (physical), map 1 = Type 2 (metadata).
     let pm1_len = usize::from(lvd[441]);
     let pm2_map = 440 + pm1_len;
@@ -284,52 +347,61 @@ pub(super) fn volume(
         // A failed read is kept: it is no proof that there is no File Entry.
         let mut last_err = None;
         let located = recorded.map(|l| (l, true));
-        let mut fe = None;
+        // The File Entry's sector, and what it says.
+        let mut found = None;
         for (cand, by_map) in located.into_iter().chain([(partition_start, false)]) {
-            match read_sector(reader, cand, &mut meta_icb) {
+            let read = read_sector(reader, cand, &mut meta_icb).and_then(|()| {
                 // 261 only where the map points: a plain File Entry may sit at block 0.
-                Ok(()) => match le16(&meta_icb, 0) {
-                    266 => fe = Some(cand),
-                    261 if by_map => fe = Some(cand),
-                    _ => {}
-                },
+                let tag = le16(&meta_icb, 0);
+                if tag != 266 && !(tag == 261 && by_map) {
+                    return Ok(None);
+                }
+                decode_metadata_file_extents(&meta_icb, partition_start, cand, false).map(Some)
+            });
+            match read {
+                Ok(Some(file)) => {
+                    found = Some((cand, file));
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) if e.ends(reader) => return Err(e),
                 Err(e) => last_err = Some(e),
-            }
-            if fe.is_some() {
-                break;
             }
         }
         // UDF 2.50 2.2.10: the Metadata Mirror File describes the same partition.
         let mirror = meta_mirror
             .filter(|m| scan && !matches!(m.location, 0 | u32::MAX))
             .and_then(|m| partition_start.checked_add(m.location));
-        if fe.is_none()
+        if found.is_none()
             && let Some(lba) = mirror
         {
             let mut icb = [0u8; SECTOR_BYTES];
-            match read_sector(reader, lba, &mut icb) {
-                Ok(()) if matches!(le16(&icb, 0), 261 | 266) => {
-                    tracing::warn!(target: "udf", lba, "Metadata File Entry unusable; using the metadata mirror");
-                    meta_icb = icb;
-                    fe = Some(lba);
+            let read = read_sector(reader, lba, &mut icb).and_then(|()| match le16(&icb, 0) {
+                261 | 266 => {
+                    decode_metadata_file_extents(&icb, partition_start, lba, false).map(Some)
                 }
+                _ => Ok(None),
+            });
+            match read {
+                Ok(Some(file)) => {
+                    tracing::warn!(target: "udf", lba, "Metadata File Entry unusable; using the metadata mirror");
+                    found = Some((lba, file));
+                }
+                Ok(None) => {}
                 Err(e) if e.ends(reader) => return Err(e),
-                Ok(()) => {}
                 Err(e) => mirror_err = Some(e),
             }
         }
-        if fe.is_none()
+        if found.is_none()
             && let Some(e) = last_err
         {
             return Err(e);
         }
 
-        if let Some(meta_file_lba) = fe {
-            let (extents, first_bytes) =
-                decode_metadata_file_extents(&meta_icb, partition_start, meta_file_lba, false)?;
-            metadata_size_bytes = first_bytes;
-            meta = MetaMap(extents);
-            meta_file_entry = fe;
+        if let Some((lba, file)) = found {
+            metadata_size_bytes = file.first_bytes;
+            meta = file.map;
+            meta_file_entry = Some(lba);
         } else if meta_icb.iter().all(|&b| b == 0)
             && let Some(start) =
                 locate_metadata_by_fsd(reader, partition_start, fsd_block.unwrap_or(0))?
@@ -361,6 +433,7 @@ pub(super) fn volume(
                 break;
             }
             Ok(_) => {}
+            Err(e) if e.ends(reader) => return Err(e),
             Err(e) => fsd_err = Some(e),
         }
     }
@@ -393,7 +466,7 @@ pub(super) fn volume(
         meta_file_lba: meta_file_entry,
         meta_mirror,
         mount_ranges,
-        incomplete: Vec::new(),
+        incomplete: HashSet::new(),
     })
 }
 
@@ -416,33 +489,37 @@ fn locate_metadata_by_fsd(
         let n = BATCH.min(end - lba);
         let bytes = n as usize * SECTOR_BYTES;
         let read = reader.read_sectors(lba, &mut buf[..bytes], false);
-        if read.map_err(Error::Read)? < bytes {
-            return Ok(None);
-        }
-        for (i, s) in buf[..bytes]
-            .as_chunks::<SECTOR_BYTES>()
-            .0
-            .iter()
-            .enumerate()
-        {
+        let held = read.map_err(Error::Read)?.min(bytes);
+        for (i, s) in (0u32..).zip(buf[..held].as_chunks::<SECTOR_BYTES>().0) {
             if le16(s, 0) == 256 && le32(s, 12) == fsd_block {
-                return Ok((lba + i as u32).checked_sub(fsd_block));
+                return Ok((lba + i).checked_sub(fsd_block));
             }
+        }
+        // The image ends here.
+        if held < bytes {
+            break;
         }
         lba += n;
     }
     Ok(None)
 }
 
-// The Metadata File's extents `(abs_start, sectors)`, never none, and the first one's bytes. Only
-// recorded (type 0) ADs hold metadata. Reading (not `bounded`) keeps its historical permissive
+// Where the metadata partition is by its Metadata File, and the bytes of its first extent.
+#[derive(Debug)]
+pub(super) struct MetadataFile {
+    // It has at least one extent.
+    pub(super) map: MetaMap,
+    pub(super) first_bytes: u32,
+}
+
+// Only recorded (type 0) ADs hold metadata. Reading (not `bounded`) keeps its historical permissive
 // prefix; write targets require declared AD bounds and whole sectors within the file's length.
 pub(super) fn decode_metadata_file_extents(
     fe: &[u8; SECTOR_BYTES],
     partition_start: u32,
     fe_lba: u32,
     bounded: bool,
-) -> Result<(Vec<(u32, u32)>, u32)> {
+) -> Result<MetadataFile> {
     let bad = Error::unread(fe_lba);
     let ea_at = match le16(fe, 0) {
         261 => 168,
@@ -482,16 +559,18 @@ pub(super) fn decode_metadata_file_extents(
     let mut remaining = le64(fe, 56) / SECTOR_BYTES as u64;
     let mut extents = Vec::new();
     let mut first_bytes = 0;
+    let mut open = !bounded;
     for i in 0..n {
         let o = ad_off + i * ad_size;
         let raw = le32(fe, o);
         let len = raw & 0x3FFF_FFFF;
-        // Metadata lives only in recorded (type 0) ADs: a bad first AD is fatal,
-        // a later one ends the map.
+        // Metadata lives only in recorded (type 0) ADs: a bad first AD is fatal, a later one ends
+        // the map, and the blocks behind it are not where the last extent runs on.
         if raw >> 30 != 0 {
             if i == 0 {
                 return Err(bad);
             }
+            open &= len == 0;
             break;
         }
         if len == 0 && i > 0 {
@@ -523,7 +602,10 @@ pub(super) fn decode_metadata_file_extents(
             extents.push((abs, len.div_ceil(SECTOR_BYTES as u32)));
         }
     }
-    Ok((extents, first_bytes))
+    Ok(MetadataFile {
+        map: MetaMap { extents, open },
+        first_bytes,
+    })
 }
 
 // UDF 2.50 2.2.10 Metadata File Location: partition-relative block of the Metadata File's File

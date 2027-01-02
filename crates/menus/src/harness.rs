@@ -25,11 +25,14 @@ fn bdnav_mobj_parse_never_panics() {
 
 #[test]
 fn dvd_nav_resolve_never_panics() {
-    // The DVD First-Play resolver parses VMGI (FP_PGC + TT_SRPT, all
-    // attacker-controlled) and executes an untrusted command list on a bounded
-    // VM. Magic is the VMGI signature, so the sweep reaches the executor.
+    // Random bytes almost never say where the commands are, so each case is also run as the commands
+    // of a file that does: its First Play is at 0x200 and its command table at 0x2F0.
+    let mut head = vec![0u8; 0x2F8];
+    head[..12].copy_from_slice(crate::dvd::VMG_MAGIC);
+    (head[0x86], head[0x2E5], head[0x2F1]) = (2, 0xF0, 128);
     sweep("dvd_nav", b"DVDVIDEO-VMG", |b| {
         let _ = crate::dvd::first_play(b);
+        let _ = crate::dvd::first_play(&[&head[..], b].concat());
     });
 }
 
