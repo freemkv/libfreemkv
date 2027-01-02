@@ -28,6 +28,9 @@ const DYN_3_2: [&str; 15] = [
 const DYN_3_1_2_2: [&str; 5] = ["T2 T3", "T2 -", "- T3", "- -", "T23 -"];
 const DYN_3_0_2_1: [&str; 2] = ["T2", "-"];
 
+// The one allocation the writer sends in the multichannel subbands.
+const MC_ALLOC: u8 = 1;
+
 /// One multichannel extension for the writer; field names follow §2.5.1.13/15.
 #[derive(Clone, Copy)]
 pub struct Mc {
@@ -39,10 +42,8 @@ pub struct Mc {
     pub tc: u8,
     pub tc_sbgr_select: bool,
     pub dyn_mode: Option<u8>,
-    pub dyn_lr: bool,
     pub second_stereo: bool,
     pub prediction: bool,
-    pub mc_alloc: u8,
 }
 
 /// 3/2 + LFE, everything in the base frame (ext '0').
@@ -55,10 +56,8 @@ pub const MC_3_2_LFE: Mc = Mc {
     tc: 0,
     tc_sbgr_select: true,
     dyn_mode: None,
-    dyn_lr: false,
     second_stereo: false,
     prediction: false,
-    mc_alloc: 1,
 };
 
 /// A synthetic Layer II frame; `alloc` is written in every base subband and channel.
@@ -72,7 +71,6 @@ pub struct Spec {
     pub mode: u8,
     pub mode_ext: u8,
     pub alloc: u8,
-    pub scfsi: u8,
     pub mc: Option<Mc>,
     pub bad_frame_crc: bool,
     pub bad_mc_crc: bool,
@@ -88,7 +86,6 @@ pub const STEREO_256: Spec = Spec {
     mode: 0b00,
     mode_ext: 0,
     alloc: 1,
-    scfsi: 0,
     mc: None,
     bad_frame_crc: false,
     bad_mc_crc: false,
@@ -178,21 +175,19 @@ fn writer_channel(
         return (false, 0); // §2.5.2.13 centre '11': "subbands above subband 11 are not transmitted"
     }
     let r2 = if mc.centre != 0 { 4 } else { 3 };
-    let dyn_rows_apply = mode.is_some() && !rows.is_empty();
     if mc.surround == 0b11 && mode.is_some() && mc.second_stereo && t == r2 {
-        return (false, mc.mc_alloc); // dyn_second_stereo: R2 "copied from L2"
+        return (false, MC_ALLOC); // dyn_second_stereo: R2 "copied from L2"
     }
-    let mode = mode.unwrap_or(0) as usize;
-    if !dyn_rows_apply || t - 2 >= rows[mode].split(' ').count() {
-        return (true, mc.mc_alloc);
-    }
-    let cells: Vec<&str> = rows[mode].split(' ').collect();
-    if cells[t - 2] != "-" {
-        return (true, mc.mc_alloc);
+    let cells: Vec<&str> = match mode {
+        Some(m) if !rows.is_empty() => rows[m as usize].split(' ').collect(),
+        _ => Vec::new(),
+    };
+    if cells.get(t - 2) != Some(&"-") {
+        return (true, MC_ALLOC);
     }
     let digit = char::from(b'0' + t as u8);
     let copied = cells.iter().any(|c| c.len() > 2 && c[2..].contains(digit));
-    (false, if copied { mc.mc_alloc } else { base })
+    (false, if copied { MC_ALLOC } else { base })
 }
 
 /// Writes `s` per 11172-3 §2.4.1.6 and 13818-3 §2.5.1.3/13/14/15/17; returns the frame and the
@@ -253,9 +248,7 @@ pub(crate) fn write_with_dyn_modes(
     }
     if s.alloc != 0 {
         at.push(("scfsi", w.bits.len()));
-        for _ in 0..sblimit * nch {
-            w.put(u32::from(s.scfsi), 2);
-        }
+        w.put(0, 2 * sblimit * nch);
     }
     if s.protection_bit == 0 {
         let crc = w.crc(&[(16, 32), (audio_start, w.bits.len())]);
@@ -263,12 +256,7 @@ pub(crate) fn write_with_dyn_modes(
     }
     if s.alloc != 0 {
         at.push(("scalefactor", w.bits.len()));
-        let per = match s.scfsi {
-            0 => 3,
-            2 => 1,
-            _ => 2,
-        };
-        w.put(0, sblimit * nch * per * 6);
+        w.put(0, sblimit * nch * 3 * 6); // scfsi 0: three scalefactors each
     }
     let granule: usize = (0..sblimit)
         .map(|sb| (if sb < bound { nch } else { 1 }) * writer_granule_bits(table_ab, sb, s.alloc))
@@ -310,7 +298,7 @@ pub(crate) fn write_with_dyn_modes(
         }
         if let Some(modes) = dyn_modes {
             at.push(("dyn_cross_LR", w.bits.len()));
-            w.put(u32::from(mc.dyn_lr), 1);
+            w.put(0, 1);
             for mode in modes {
                 w.put(u32::from(mode), dyn_bits);
                 if mc.surround == 0b11 {

@@ -305,8 +305,7 @@ fn walk_base(frame: &[u8], h: &Header, end: usize) -> Result<Base, Fallback> {
     let table = allocation_table(h, kbps);
     let sblimit = table.len();
     let nch = h.nch() as usize;
-    // §2.4.2.3 mode_extension "bound==4" ... "bound==16", capped at sblimit as FFmpeg
-    // (mp_decode_layer2 "if (bound > sblimit) bound = sblimit") does for the joint loop.
+    // §2.4.2.3 mode_extension "bound==4" ... "bound==16", capped at sblimit for the joint loop.
     let bound = if h.mode == MODE_JOINT_STEREO {
         (4 * (h.mode_extension as usize + 1)).min(sblimit)
     } else {

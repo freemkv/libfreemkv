@@ -23,7 +23,9 @@ use crate::types::HostCert;
 pub struct Unlocked {
     /// The Volume ID.
     pub vid: Option<[u8; 16]>,
-    /// The read data key, for the bus encryption of a UHD drive. `None` when the drive has none.
+    /// The read data key, for the bus encryption of a UHD drive. `None` when the drive has none,
+    /// and also when it did not hand it over: then the sectors of a bus-encrypted disc stay
+    /// encrypted, and the log says why.
     pub bus_key: Option<[u8; 16]>,
 }
 
@@ -38,7 +40,7 @@ impl std::fmt::Debug for Unlocked {
     }
 }
 
-/// The host certificate login. It accepts only drives and certificates that the AACS authority
+/// The host certificate login. It accepts only a drive whose certificate the AACS authority
 /// signed.
 #[derive(Default)]
 pub struct Login {
@@ -49,6 +51,7 @@ pub struct Login {
 }
 
 impl Login {
+    /// A login that trusts the AACS authority.
     pub fn new() -> Self {
         Login::default()
     }
@@ -66,7 +69,8 @@ impl Login {
     }
 
     /// Logs in with the first of `host_certs` that works. At most three reach the drive, a second
-    /// apart, as more can hang it. [`Login::unlock_from`] checks each certificate more strictly.
+    /// apart, as more can hang it. A certificate without the authority's signature is sent too;
+    /// [`Login::unlock_from`] holds it back.
     pub fn unlock(
         &self,
         scsi: &mut dyn ScsiTransport,
@@ -123,8 +127,9 @@ impl Login {
 
     /// The Pre-recorded Media Serial Number of a pressed disc, which few discs have. It logs
     /// in once more, so call it only for a report, never for a scan or a rip. `None`: the disc
-    /// has none, or no certificate of `supply` opened the drive. An error is a dead bus or a
-    /// Stop. The number identifies one copy of a disc: do not log it.
+    /// has none, the drive gives none that can be trusted, or no certificate of `supply` opened
+    /// the drive. An error is a dead bus or a Stop. The number identifies one copy of a disc: do
+    /// not log it.
     pub fn read_media_serial(
         &self,
         scsi: &mut dyn ScsiTransport,

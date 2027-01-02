@@ -19,6 +19,7 @@ pub enum CopyControl {
 /// The Basic CCI of one CPS unit (`[BD]` §3.9.4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BasicCci {
+    /// How often the unit may be copied.
     pub copy_control: CopyControl,
     /// Encryption Plus Non-assertion is asserted: copies are free, but must stay encrypted.
     /// It means something only with [`CopyControl::Free`].
@@ -38,7 +39,7 @@ pub struct BasicCci {
 
 /// The Basic CCI of a CPS Unit Usage File (`[BD]` §3.9.4): a 16-byte header with the number of
 /// blocks, then blocks of type, version, length and data, up to the end of the first sector.
-/// `None` is "unknown": a damaged file, one without a Basic CCI of version 0x0100, or an AACS 2
+/// `None` is "unknown": a file damaged up to its Basic CCI, one without a Basic CCI of version 0x0100, or an AACS 2
 /// disc, whose format is not published.
 pub fn parse_cps_unit_usage(data: &[u8], version: AacsVersion) -> Option<BasicCci> {
     basic_cci(basic_cci_data(data, version)?)
@@ -62,9 +63,7 @@ pub fn basic_cci_data(data: &[u8], version: AacsVersion) -> Option<&[u8; 132]> {
 /// Whether the content of the CPS unit must be unencrypted (`[BD]` §3.9.4.2, §7.2): copies are
 /// free, nothing limits the outputs, and no title is enhanced. `false` for a damaged file.
 pub fn is_unencrypted(data: &[u8], version: AacsVersion) -> bool {
-    let kinds = blocks(data).map_while(|block| Some(block?.0));
-    let mut kinds = kinds.take_while(|kind| *kind != BASIC_CCI);
-    if kinds.any(|kind| kind[..2] == ENHANCED_TITLE_USAGE) {
+    if blocks(data).any(|block| block.is_none_or(|(kind, _)| kind[..2] == ENHANCED_TITLE_USAGE)) {
         return false;
     }
     parse_cps_unit_usage(data, version).is_some_and(|cci| {

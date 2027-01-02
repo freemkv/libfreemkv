@@ -72,11 +72,6 @@ fn mpeg2_frame(seq: Option<bool>, coding: u8, structure: u8) -> Vec<u8> {
     mpeg2_frame_at(2, seq, coding, structure)
 }
 
-/// The same at 25 Hz (frame_rate_code 3: a field is 1800 ticks).
-fn mpeg2_frame_25(seq: Option<bool>, coding: u8, structure: u8) -> Vec<u8> {
-    mpeg2_frame_at(3, seq, coding, structure)
-}
-
 fn mpeg2_frame_at(frc: u8, seq: Option<bool>, coding: u8, structure: u8) -> Vec<u8> {
     let mut es = seq
         .map(|low_delay| mpeg2_seq(frc, low_delay))
@@ -146,7 +141,7 @@ fn mpeg2_field_pairs_across_ir_frames_are_one_unit_each() {
             let seq = (i == 0).then_some(false);
             (
                 B + pts[i] * fp,
-                mpeg2_frame_25(seq, types[i], if i % 2 == 0 { 1 } else { 2 }),
+                mpeg2_frame_at(3, seq, types[i], if i % 2 == 0 { 1 } else { 2 }),
             )
         })
         .collect();
@@ -189,8 +184,8 @@ fn mpeg2_cross_frame_pairing_only_within_one_field_period_plus_one_tick() {
     let fp = 1_800; // 25 Hz, frame_rate_code 3
     for (gap, units) in [(fp, 1), (fp + 1, 1), (fp + 2, 2), (2 * fp, 2)] {
         let mut d = mpeg2();
-        d.push(B, &mpeg2_frame_25(Some(false), 1, 1));
-        d.push(B + gap, &mpeg2_frame_25(None, 1, 2));
+        d.push(B, &mpeg2_frame_at(3, Some(false), 1, 1));
+        d.push(B + gap, &mpeg2_frame_at(3, None, 1, 2));
         assert_eq!(
             d.core.units, units,
             "second field {gap} ticks after the first"
@@ -198,8 +193,8 @@ fn mpeg2_cross_frame_pairing_only_within_one_field_period_plus_one_tick() {
     }
     // Same parity never pairs.
     let mut d = mpeg2();
-    d.push(B, &mpeg2_frame_25(Some(false), 1, 1));
-    d.push(B + fp, &mpeg2_frame_25(None, 1, 1));
+    d.push(B, &mpeg2_frame_at(3, Some(false), 1, 1));
+    d.push(B + fp, &mpeg2_frame_at(3, None, 1, 1));
     assert_eq!(d.core.units, 2, "two top fields are two non-paired units");
 }
 
@@ -244,7 +239,11 @@ fn mpeg2_ip_only_without_low_delay_gets_r1_dts_on_p_pictures() {
     // low_delay = 0 declares R = 1 even without B pictures (design §2.3 "What S0 changes").
     let frames = mpeg2_frames(&[0, 1, 2], &[1, 2, 2], false);
     let dts = run(&mut mpeg2(), &frames);
-    assert_eq!(dts, vec![Some(B - F), Some(B), Some(B + F)]);
+    assert_eq!(
+        dts,
+        vec![Some(B - F), Some(B), Some(B + F)],
+        "{SPEC_REORDER_FROM_START}"
+    );
     assert_conformant(&frames, &dts);
 }
 
@@ -306,18 +305,53 @@ fn without_a_stated_frame_rate_t_is_the_smallest_window_gap() {
     assert_eq!(min_gap(&[B, B, B + 7]), 7);
 }
 
-#[test]
-fn h264_paff_pairs_come_from_the_slice_header() {
-    let sps = H264Sps {
+// An interlaced SPS: `timing` as VUI states it, `reorder` frames of reordering.
+fn paff_sps(timing: Option<(u32, u32)>, reorder: u32) -> H264Sps {
+    H264Sps {
         frame_mbs_only: false,
         height_map_units: 34,
         vui: Some(H264Vui {
-            timing: Some((1, 50)),
-            restriction: Some((1, 2)),
+            timing,
+            restriction: Some((reorder, reorder + 1)),
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+// Field pairs 1800 ticks apart, the pair at `base + order[u] * gap`, the SPS and IDR first.
+fn paff_frames(sps: &H264Sps, order: &[i64], base: i64, gap: i64) -> Vec<(i64, Vec<u8>)> {
+    let mut frames = Vec::new();
+    for (u, o) in order.iter().enumerate() {
+        for bottom in [false, true] {
+            let first = u == 0 && !bottom;
+            let mut es = if first {
+                length_prefixed(&[sps.nal()])
+            } else {
+                Vec::new()
+            };
+            let slice = h264_slice(sps, first, 0, u as u32, Some(bottom));
+            es.extend(length_prefixed(&[slice]));
+            frames.push((base + o * gap + i64::from(bottom) * 1_800, es));
+        }
+    }
+    frames
+}
+
+// A frame picture, behind its SPS when it is the clip's first (an IDR).
+fn headed_frame(sps: &H264Sps, first: bool, frame_num: u32) -> Vec<u8> {
+    let mut es = if first {
+        length_prefixed(&[sps.nal()])
+    } else {
+        Vec::new()
     };
+    es.extend(h264_frame(sps, first, frame_num));
+    es
+}
+
+#[test]
+fn h264_paff_pairs_come_from_the_slice_header() {
+    let sps = paff_sps(Some((1, 50)), 1);
     let field =
         |idr, fnum, bottom| length_prefixed(&[h264_slice(&sps, idr, 0, fnum, Some(bottom))]);
     let mut d = DtsDeriver::for_codec(Codec::H264, None);
@@ -361,29 +395,9 @@ fn start_up_spacing_is_floored_at_two_field_periods() {
     // PAFF at R = 1 with no stated frame rate: T is the smallest first-field gap (1500),
     // below 2 x the 1800-tick field delta, so the floor keeps the second field's start-up
     // DTS below the next unit's.
-    let sps = H264Sps {
-        frame_mbs_only: false,
-        height_map_units: 34,
-        vui: Some(H264Vui {
-            restriction: Some((1, 2)),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let (gap, field) = (1_500, 1_800);
-    let mut frames = Vec::new();
-    for u in 0..4i64 {
-        for bottom in [false, true] {
-            let mut es = if u == 0 && !bottom {
-                length_prefixed(&[sps.nal()])
-            } else {
-                Vec::new()
-            };
-            let slice = h264_slice(&sps, u == 0 && !bottom, 0, u as u32, Some(bottom));
-            es.extend(length_prefixed(&[slice]));
-            frames.push((B + u * gap + bottom as i64 * field, es));
-        }
-    }
+    let sps = paff_sps(None, 1);
+    let field = 1_800;
+    let mut frames = paff_frames(&sps, &[0, 1], B, 1_500);
     // The start-up window: first field, its second field, and the next unit.
     frames.truncate(3);
     let mut d = DtsDeriver::for_codec(Codec::H264, None);
@@ -423,44 +437,13 @@ fn reorder_depth_is_clamped_and_the_order_statistic_window_is_exact_at_the_clamp
 fn h264_field_coded_r_upgrade_allots_one_slot_per_field() {
     // 25 fps PAFF: clip 1 R = 0 (I/P), clip 2 IDR activates R = 2 (B-pyramid). The
     // re-start places 4 field slots in (DTS_last, S_new[0]); no guard firing.
-    let clip = |reorder| H264Sps {
-        frame_mbs_only: false,
-        height_map_units: 34,
-        vui: Some(H264Vui {
-            timing: Some((1, 50)),
-            restriction: Some((reorder, reorder + 1)),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let clip = |reorder| paff_sps(Some((1, 50)), reorder);
     let (sps0, sps2) = (clip(0), clip(2));
     let (frame, field) = (3_600, 1_800);
-    let mut frames = Vec::new();
-    for u in 0..4i64 {
-        for bottom in [false, true] {
-            let mut es = if u == 0 && !bottom {
-                length_prefixed(&[sps0.nal()])
-            } else {
-                Vec::new()
-            };
-            let slice = h264_slice(&sps0, u == 0 && !bottom, 0, u as u32, Some(bottom));
-            es.extend(length_prefixed(&[slice]));
-            frames.push((B + u * frame + bottom as i64 * field, es));
-        }
-    }
+    let mut frames = paff_frames(&sps0, &[0, 1, 2, 3], B, frame);
     let base2 = B + 4 * frame;
-    for (i, o) in [0i64, 4, 2, 1, 3, 8, 6, 5, 7].into_iter().enumerate() {
-        for bottom in [false, true] {
-            let mut es = if i == 0 && !bottom {
-                length_prefixed(&[sps2.nal()])
-            } else {
-                Vec::new()
-            };
-            let slice = h264_slice(&sps2, i == 0 && !bottom, 0, i as u32, Some(bottom));
-            es.extend(length_prefixed(&[slice]));
-            frames.push((base2 + o * frame + bottom as i64 * field, es));
-        }
-    }
+    let order = [0, 4, 2, 1, 3, 8, 6, 5, 7];
+    frames.extend(paff_frames(&sps2, &order, base2, frame));
     let mut d = DtsDeriver::for_codec(Codec::H264, None);
     let dts = run(&mut d, &frames);
     assert!(
@@ -486,28 +469,14 @@ fn h264_field_coded_r_upgrade_allots_one_slot_per_field() {
 
 #[test]
 fn r_is_parsed_from_the_start_and_only_increases() {
-    let _ = SPEC_REORDER_FROM_START;
     // R = 0 then R = 2 (IPPP, then IDR + B-pyramid): re-start spaced in (DTS_last, S_new[0]).
     let (sps0, sps2) = (sps_with_reorder(0), sps_with_reorder(2));
-    let mut frames = Vec::new();
-    for u in 0..3i64 {
-        let mut es = if u == 0 {
-            length_prefixed(&[sps0.nal()])
-        } else {
-            Vec::new()
-        };
-        es.extend(h264_frame(&sps0, u == 0, u as u32));
-        frames.push((B + u * F, es));
-    }
+    let mut frames: Vec<_> = (0..3i64)
+        .map(|u| (B + u * F, headed_frame(&sps0, u == 0, u as u32)))
+        .collect();
     let base2 = B + 3 * F;
     for (i, o) in [0i64, 4, 2, 1, 3].into_iter().enumerate() {
-        let mut es = if i == 0 {
-            length_prefixed(&[sps2.nal()])
-        } else {
-            Vec::new()
-        };
-        es.extend(h264_frame(&sps2, i == 0, i as u32));
-        frames.push((base2 + o * F, es));
+        frames.push((base2 + o * F, headed_frame(&sps2, i == 0, i as u32)));
     }
     let mut d = DtsDeriver::for_codec(Codec::H264, None);
     let dts = run(&mut d, &frames);
@@ -524,9 +493,7 @@ fn r_is_parsed_from_the_start_and_only_increases() {
     for u in 0..3i64 {
         d.push(B + u * F, &h264_frame(&sps2, u == 0, u as u32));
     }
-    let mut es = length_prefixed(&[sps0.nal()]);
-    es.extend(h264_frame(&sps0, true, 0));
-    d.push(B + 3 * F, &es);
+    d.push(B + 3 * F, &headed_frame(&sps0, true, 0));
     d.push(B + 4 * F, &h264_frame(&sps0, false, 1));
     let out: Vec<_> = std::iter::from_fn(|| d.pop()).collect();
     assert_eq!(
@@ -559,9 +526,7 @@ fn first_parameter_set_after_written_units_runs_the_upgrade_rule() {
     let bare = length_prefixed(&[vec![0x65, 0x88, 0x80]]);
     d.push(B, &bare);
     d.push(B + F, &bare);
-    let mut es = length_prefixed(&[sps.nal()]);
-    es.extend(h264_frame(&sps, true, 0));
-    d.push(B + 3 * F, &es);
+    d.push(B + 3 * F, &headed_frame(&sps, true, 0));
     assert!(d.pending(), "the first parse starts a hold");
     d.push(B + 2 * F, &h264_frame(&sps, false, 1));
     let out: Vec<_> = std::iter::from_fn(|| d.pop()).collect();
@@ -665,13 +630,16 @@ fn h264_sps_parser_walks_scaling_lists_poc1_hrd_and_emulation_prevention() {
 
 #[test]
 fn hevc_r_is_sps_max_num_reorder_pics_at_the_highest_sub_layer() {
-    assert_eq!(hevc::parse_sps_reorder(&hevc_sps(0, &[(4, 2, 0)])), Some(2));
     assert_eq!(
-        hevc::parse_sps_reorder(&hevc_sps(2, &[(2, 0, 0), (3, 1, 0), (5, 3, 0)])),
+        hevc::parse_sps_dts(&hevc_sps(0, &[(4, 2, 0)])).map(|x| x.0),
+        Some(2)
+    );
+    assert_eq!(
+        hevc::parse_sps_dts(&hevc_sps(2, &[(2, 0, 0), (3, 1, 0), (5, 3, 0)])).map(|x| x.0),
         Some(3)
     );
     assert_eq!(
-        hevc::parse_sps_reorder(&hevc_sps(2, &[(5, 4, 0)])),
+        hevc::parse_sps_dts(&hevc_sps(2, &[(5, 4, 0)])).map(|x| x.0),
         Some(4),
         "info_present = 0"
     );

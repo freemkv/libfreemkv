@@ -12,8 +12,8 @@ publish = false
 name = "aacs"
 
 [features]
-# `aacs::test_util`, `aacs::login::test_util` and the encrypting helpers: synthetic key files,
-# certificates and packs for tests, never in a release.
+# `aacs::test_util` and `aacs::login::test_util`: synthetic key files, certificates and packs for
+# tests, never in a release.
 test-util = []
 
 [dependencies]
@@ -27,6 +27,3 @@ sha2 = "0.11"
 tracing = "0.1"
 # Wipes host private keys and what the login derives from them.
 zeroize = { version = "1", features = ["derive"] }
-
-[dev-dependencies]
-serde_json = "1"

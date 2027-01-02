@@ -57,6 +57,7 @@ fn cap(declared: usize) -> usize {
     declared.max(MAX_SPU_BYTES)
 }
 
+#[derive(Default)]
 pub struct DvdSubParser {
     /// Pre-formatted VobSub .idx palette header for codec_private.
     codec_data: Option<Vec<u8>>,
@@ -78,11 +79,7 @@ impl DvdSubParser {
     pub fn new(codec_data: Option<Vec<u8>>) -> Self {
         Self {
             codec_data,
-            pending: None,
-            mismatched: 0,
-            lost: 0,
-            cut: false,
-            malformed_warned: false,
+            ..Self::default()
         }
     }
 
@@ -120,10 +117,7 @@ impl DvdSubParser {
             }
             return None;
         }
-        // Guaranteed Some: `pending` is only ever created from a PES with
-        // `pts.is_some()` (L054 dropped the no-PTS orphan path), so this
-        // never takes the fallback; kept as unwrap_or, never a prod unwrap.
-        let pts_ns = facts.presentation_ns().unwrap_or(0);
+        let pts_ns = facts.pts_ns.unwrap_or(0);
         Some(AccessUnit {
             source: facts.source,
             pts_ns,
@@ -167,35 +161,31 @@ impl CodecParser for DvdSubParser {
                 if pes.discontinuity && self.pending.take().is_some() {
                     tracing::debug!(target: "packetizer", "dvdsub: a subpicture unit cut by a gap or join is left out");
                 }
-                if self.pending.is_some() {
-                    // Continuation: append, bounded by the unit's cap.
-                    if let Some((_, size, buf)) = self.pending.as_mut() {
-                        let room = size.map_or(MAX_HD_SPU_BYTES, cap).saturating_sub(buf.len());
-                        let take = room.min(pes.data.len());
-                        buf.extend_from_slice(&pes.data[..take]);
-                        if size.is_none() {
-                            match declared_size(buf) {
-                                Declared::Size(n) => {
-                                    buf.truncate(cap(n));
-                                    *size = Some(n);
-                                }
-                                Declared::Partial => {}
-                                Declared::Malformed => {
-                                    self.pending = None;
-                                    self.note_malformed();
-                                    return;
-                                }
-                            }
+                // Continuation: append, bounded by the unit's cap. With no open unit it is an
+                // orphan, dropped: a new SPU at PTS 0 would put a garbage bitmap at 00:00:00.
+                let Some((_, size, buf)) = self.pending.as_mut() else {
+                    return;
+                };
+                let room = size.map_or(MAX_HD_SPU_BYTES, cap).saturating_sub(buf.len());
+                let take = room.min(pes.data.len());
+                buf.extend_from_slice(&pes.data[..take]);
+                if size.is_none() {
+                    match declared_size(buf) {
+                        Declared::Size(n) => {
+                            buf.truncate(cap(n));
+                            *size = Some(n);
+                        }
+                        Declared::Partial => {}
+                        Declared::Malformed => {
+                            self.pending = None;
+                            self.note_malformed();
+                            return;
                         }
                     }
-                    if let Some(frame) = self.take_if_complete(false) {
-                        out.push(frame);
-                    }
-                    return;
                 }
-                // Orphan continuation (no pending, no PTS): a fresh SPU at
-                // pts 0 would put a garbage bitmap at 00:00:00. PGS drops
-                // the same case, so drop here too (L054).
+                if let Some(frame) = self.take_if_complete(false) {
+                    out.push(frame);
+                }
                 return;
             }
             Some(_) => {

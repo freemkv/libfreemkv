@@ -13,7 +13,9 @@
 //! A wrong key passes one check with at most ~1e-4 (video start code), and a pass needs four
 //! checks and no failure (for a borrowed key few): ~1e-16 for four packs. A sample of
 //! n packs with start codes alone gives up to about C(n, 4) times that (3e-7 for 500), and an
-//! aligned start code past 0x80 counts twice. A next-packet or audio check fails a wrong key.
+//! aligned start code past 0x80 counts twice. A next-packet or audio check fails a wrong key. Except
+//! in `verify_key`, a pack that fails a check but shows another sign of being open, as any start
+//! code in video, counts as one that passed a check.
 
 use super::keyless::ENCRYPTED_START;
 use super::{keyless, lfsr, scrambled_at, with_flags_at_0x14};
@@ -159,9 +161,16 @@ fn not_plain(sectors: &[u8]) -> impl Iterator<Item = &[u8]> {
     sectors.filter(|s| raw_verdict([*s]) != Verdict::Pass)
 }
 
-// Whether `key` may open the packs marked scrambled among `sectors`: no check speaks against it.
+// Whether `key` may open the packs marked scrambled among `sectors`: none speaks against it.
 pub(crate) fn fits(key: &[u8; 5], sectors: &[u8]) -> bool {
-    verify_key(key, not_plain(sectors)) != Verdict::Fail
+    tally(key, not_plain(sectors)).2 == 0
+}
+
+// Whether `key` is proven on the packs marked scrambled among `sectors`: none speaks against it
+// and `MIN_PASSES` checks pass.
+pub(crate) fn proven(key: &[u8; 5], sectors: &[u8]) -> bool {
+    let (passes, _, failed) = tally(key, sectors.chunks(2048));
+    passes >= MIN_PASSES && failed == 0
 }
 
 /// Whether `key` opens the packs marked scrambled among `sectors`, but for damaged ones: no check
@@ -209,9 +218,9 @@ pub(crate) fn verify_key<'a>(
 ) -> Verdict {
     let mut passes = 0;
     for sector in sectors {
-        match passed(key, sector) {
-            Some((n, crib)) => passes += n + usize::from(crib),
-            None => return Verdict::Fail,
+        match judged(key, sector) {
+            Some((n, crib, true)) => passes += n + usize::from(crib),
+            _ => return Verdict::Fail,
         }
     }
     if passes >= MIN_PASSES {
@@ -222,16 +231,21 @@ pub(crate) fn verify_key<'a>(
 }
 
 // The checks `key` passes on the scrambled pack `sector`, and whether its crib shows
-// (`(0, false)`: none applies, or it is clear); `None` when one fails.
+// (`(0, false)`: none applies, or it is clear). `None` when one fails and nothing else shows that
+// the key opens it: an encoder's wrong length or pointer fails the right key too.
 pub(crate) fn passed(key: &[u8; 5], sector: &[u8]) -> Option<(usize, bool)> {
-    let Some(at) = (sector.len() >= 2048)
-        .then(|| scrambled_at(sector))
-        .flatten()
-    else {
-        return Some((0, false));
+    judged(key, sector).map(|(n, crib, _)| (n, crib))
+}
+
+// As [`passed`], and whether no check failed.
+fn judged(key: &[u8; 5], sector: &[u8]) -> Option<(usize, bool, bool)> {
+    let clear = Some((0, false, true));
+    let Some(mut copy) = sector.first_chunk::<2048>().copied() else {
+        return clear;
     };
-    let mut copy = [0u8; 2048];
-    copy.copy_from_slice(&sector[..2048]);
+    let Some(at) = scrambled_at(&copy) else {
+        return clear;
+    };
     let crib = with_flags_at_0x14(&mut copy, at, |c| {
         let crib = keyless::attack_crib(c);
         lfsr::descramble_sector(key, c);
@@ -239,9 +253,12 @@ pub(crate) fn passed(key: &[u8; 5], sector: &[u8]) -> Option<(usize, bool)> {
     });
     let shows = crib.is_some_and(|crib| copy[CRIB_WINDOW] == crib);
     match check_pack(&copy, at) {
-        Some((n, true)) => Some((n, shows)),
-        Some((_, false)) => None,
-        None => Some((0, shows)),
+        Some((n, true)) => Some((n, shows, true)),
+        Some((_, false)) => {
+            let plain = pes_span(&copy, at).is_some_and(|span| surely_plain(&copy, at, span.1));
+            (plain || shows).then_some((usize::from(plain), shows, false))
+        }
+        None => Some((0, shows, true)),
     }
 }
 
@@ -340,32 +357,42 @@ pub(crate) fn placed(pack: &[u8; 2048], at: usize) -> Option<bool> {
     }
 }
 
+// Whether a start code or the filler of one value follows the PES of `pack`, or a start code
+// stands in its payload if that is not audio. A wrong key leaves one of these in about 1 pack in
+// 10,000, no more often than it passes a check.
+fn surely_plain(pack: &[u8; 2048], at: usize, pes_end: usize) -> bool {
+    let tail = &pack[pes_end..];
+    let video = || {
+        let payload = &pack[ENCRYPTED_START.min(pes_end)..pes_end];
+        pack[at - 3] != 0xBD && payload.windows(4).any(|w| w[..3] == [0, 0, 1])
+    };
+    tail.starts_with(&[0, 0, 1])
+        || (tail.len() >= 6 && tail.iter().all(|&b| b == tail[0]))
+        || video()
+}
+
 /// Whether `pack`, descrambled from `raw`, is plain although [`placed`] fails it: an encoder's
-/// wrong pointer or filler, not the key's fault. Its crib shows, a start code or the filler of
-/// one value follows the PES, or the payload holds a start code (video) or a sync word (audio).
-/// A wrong key leaves such a sync word in about 3 % of packs, the other signs hardly ever.
+/// wrong pointer or filler, not the key's fault. Its crib shows, or [`surely_plain`] says so, or
+/// audio holds a sync word, as it does under a wrong key in about 3 % of packs.
 pub(crate) fn plain_all_the_same(pack: &[u8; 2048], raw: &[u8; 2048], at: usize) -> bool {
     let Some((payload, pes_end)) = pes_span(pack, at) else {
         return true;
     };
-    let tail = &pack[pes_end..];
-    if tail.starts_with(&[0, 0, 1]) || (tail.len() >= 6 && tail.iter().all(|&b| b == tail[0])) {
+    if surely_plain(pack, at, pes_end) {
         return true;
     }
-    let sign = |w: &[u8]| match pack[at - 3] {
-        0xBD => w[..2] == [0x0B, 0x77] || w[..] == [0x7F, 0xFE, 0x80, 0x01],
-        _ => w[..3] == [0, 0, 1],
+    // A sync word in the clear bytes, before the place the pointer names, shows that the pointer
+    // is wrong, not the key. It says nothing of a missing next packet.
+    let from = if (ENCRYPTED_START..=pack.len() - 6).contains(&pes_end) {
+        ENCRYPTED_START
+    } else {
+        payload + 4
     };
-    // Audio from its first byte: a sync word before the place the pointer names shows that the
-    // pointer is wrong, not the key.
-    let from = match pack[at - 3] {
-        0xBD => payload + 4,
-        _ => ENCRYPTED_START,
-    };
+    let sync = |w: &[u8]| w[..2] == [0x0B, 0x77] || w[..] == [0x7F, 0xFE, 0x80, 0x01];
     let mut copy = *raw;
     let crib = with_flags_at_0x14(&mut copy, at, |c| keyless::attack_crib(c));
     crib.is_some_and(|crib| pack[CRIB_WINDOW] == crib)
-        || pack[from.min(pes_end)..pes_end].windows(4).any(sign)
+        || (pack[at - 3] == 0xBD && pack[from.min(pes_end)..pes_end].windows(4).any(sync))
 }
 
 #[cfg(test)]

@@ -28,3 +28,15 @@ fn a_key_block_past_the_file_is_refused() {
     data[..4].copy_from_slice(&u32::MAX.to_be_bytes());
     assert!(parse_unit_key_ro(&data, AacsVersion::V10).is_none());
 }
+
+// A lost sector reads as zeros. Taken for a file without keys, it would hide the disc's copy.
+#[test]
+fn a_file_lost_to_a_bad_sector_is_refused() {
+    assert!(parse_unit_key_ro(&[0; 4096], AacsVersion::V10).is_none());
+    // With 600 titles the keys lie in the second sector.
+    let mut file = crate::test_util::unit_key_ro(AacsVersion::V10, &[[7; 16]], &[1; 600]);
+    file.resize(3 * 2048, 0);
+    assert!(parse_unit_key_ro(&file, AacsVersion::V10).is_some());
+    file[2048..4096].fill(0);
+    assert!(parse_unit_key_ro(&file, AacsVersion::V10).is_none());
+}

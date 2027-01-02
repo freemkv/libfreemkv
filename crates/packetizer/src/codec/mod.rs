@@ -75,19 +75,12 @@ pub struct AccessUnit {
     pub discontinuity: bool,
     /// Frame data (elementary stream bytes).
     pub data: Vec<u8>,
-    /// Optional duration in nanoseconds, set by parsers that can tell one: AC-3, DTS, ADTS/MPEG
-    /// audio, MPEG-2 and the reorder path. A complete visible PGS set has `None` (its consumer
-    /// ends it at the next set), a PGS clear has 0, and a PGS set whose END never came has the
-    /// time to the next set or a fallback. When `Some`, the MKV muxer emits a `BlockGroup` with
-    /// `BlockDuration` instead of a `SimpleBlock`; without it players guess the display
-    /// interval (subtitles linger past their end-time).
+    /// Duration in nanoseconds, where the parser can tell one: the MKV muxer then writes a
+    /// `BlockDuration`. A complete visible PGS set has `None` (the next set ends it), a clear 0,
+    /// and a set whose END never came the time to the next set or a fallback.
     pub duration_ns: Option<u64>,
-    /// Codec-agnostic per-picture coding info, set by the video parsers that
-    /// decode it (MPEG-2 fully; H.264/HEVC/VC-1 coding-type only); `None` for
-    /// audio/subtitle frames. Carried additively through the highway and
-    /// forwarded onto [`crate::Frame::coding`] so the muxer can read
-    /// field order / pulldown off the frame instead of assuming it. Default
-    /// `None` keeps non-video frames paying nothing.
+    /// Per-picture coding info from the video parsers (MPEG-2 fully; H.264/HEVC/VC-1
+    /// coding type only), forwarded onto [`crate::Frame::coding`].
     pub coding: Option<PictureInfo>,
     /// Source position of this frame's first byte, carried from the demux seam
     /// (where each PES is stamped) through the parser. `None` for synthetic
@@ -98,11 +91,11 @@ pub struct AccessUnit {
 
 /// Largest parameter set repeated in front of every keyframe. Real ones are under 1 KiB;
 /// repeating a multi-MiB one would multiply a hostile stream thousands of times.
-pub(crate) const MAX_REASSERT_BYTES: usize = 4 * 1024;
+const MAX_REASSERT_BYTES: usize = 4 * 1024;
 
 /// The part of a parameter set worth keeping: one byte more than a 16-bit length can carry, so a
 /// longer one is still refused for codecPrivate and never equals the set it was cut from.
-pub(crate) fn kept_set(nal: &[u8]) -> Vec<u8> {
+fn kept_set(nal: &[u8]) -> Vec<u8> {
     nal[..nal.len().min(0x1_0000)].to_vec()
 }
 
@@ -136,26 +129,14 @@ impl ReassertCredit {
     ) -> [Option<&'a [u8]>; N] {
         let sets = sets.map(|s| s.filter(|s| s.len() <= MAX_REASSERT_BYTES));
         let bytes: usize = sets.iter().flatten().map(|s| s.len()).sum();
-        if self.take(bytes) { sets } else { [None; N] }
-    }
-
-    fn take(&mut self, bytes: usize) -> bool {
-        let left = self.left.checked_sub(bytes);
-        if left.is_none() && !std::mem::replace(&mut self.warned, true) {
-            tracing::warn!(target: "packetizer", bytes, "keyframes smaller than their parameter sets: the sets are not repeated at each one");
-        }
-        self.left = left.unwrap_or(self.left);
-        left.is_some()
-    }
-}
-
-/// Report a parameter set too large to repeat at keyframes: a warning the first time, debug
-/// after that, so a hostile stream cannot flood the log.
-pub(crate) fn warn_oversized_param_set(codec: &'static str, bytes: usize, warned: &mut bool) {
-    if std::mem::replace(warned, true) {
-        tracing::debug!(target: "packetizer", codec, bytes, "oversized parameter set: not repeated at keyframes");
-    } else {
-        tracing::warn!(target: "packetizer", codec, bytes, "oversized parameter set: not repeated at keyframes");
+        let Some(left) = self.left.checked_sub(bytes) else {
+            if !std::mem::replace(&mut self.warned, true) {
+                tracing::warn!(target: "packetizer", bytes, "keyframes smaller than their parameter sets: the sets are not repeated at each one");
+            }
+            return [None; N];
+        };
+        self.left = left;
+        sets
     }
 }
 
@@ -198,7 +179,13 @@ impl ParamSet {
         }
         let oversized = nal.len() > MAX_REASSERT_BYTES;
         if changed && oversized {
-            warn_oversized_param_set(codec, nal.len(), warned);
+            let bytes = nal.len();
+            // A warning the first time, debug after that, so a hostile stream cannot flood the log.
+            if std::mem::replace(warned, true) {
+                tracing::debug!(target: "packetizer", codec, bytes, "oversized parameter set: not repeated at keyframes");
+            } else {
+                tracing::warn!(target: "packetizer", codec, bytes, "oversized parameter set: not repeated at keyframes");
+            }
         }
         // Strip the seeding occurrence (the decoder gets it from codecPrivate) and any NAL that
         // does not change the active set. An oversized first set is not re-asserted later, so it
@@ -332,8 +319,10 @@ pub trait CodecParser: Send {
     }
 
     /// Get codec initialization data (e.g., SPS+PPS for H.264).
-    /// Returns None until enough data has been seen.
-    fn codec_private(&self) -> Option<Vec<u8>>;
+    /// Returns None until enough data has been seen. Default: the codec has none.
+    fn codec_private(&self) -> Option<Vec<u8>> {
+        None
+    }
 
     /// Frames whose in-band config differs from the kept first config.
     fn config_changes(&self) -> u64 {
@@ -357,12 +346,9 @@ pub(crate) fn parse_cloned(parser: &mut impl CodecParser, pes: &Packet) -> Vec<A
 
 /// Passthrough parser — treats each PES as one frame, no parsing.
 ///
-/// Used for Opus (and any audio codec with no dedicated parser) whose PES
-/// boundaries already line up with frame boundaries. AC3/E-AC3, DTS, TrueHD,
-/// AAC(ADTS), MP2/MP3 and FLAC now have their own gating parsers; PGS/DvdSub
-/// have their own subtitle parsers. Video codecs must NOT use the all-keyframe
-/// form of this parser — see `parser_for_codec`.
-pub struct PassthroughParser {
+/// Used for Opus and other codecs with no parser of their own, whose PES boundaries are frame
+/// boundaries. Video codecs must NOT use its all-keyframe form — see `parser_for_codec`.
+struct PassthroughParser {
     keyframe: bool,
     /// PTS (ns) of the last frame: a PES without a timestamp repeats it.
     last_pts_ns: Option<i64>,
@@ -449,11 +435,10 @@ pub fn parser_for_codec(
             );
             Box::new(PassthroughParser::new(false))
         }
-        // Opus (PES = frame): all-keyframe passthrough is correct. Subtitle/Unknown
-        // also land here; the keyframe flag is irrelevant for them. (Aac/Mp2/Mp3/Flac
-        // have dedicated parsers dispatched earlier in the match.)
-        Codec::Opus => Box::new(PassthroughParser::new(true)),
-        Codec::Srt | Codec::Ssa | Codec::Unknown(_) => Box::new(PassthroughParser::new(true)),
+        // Opus: PES = frame. Text subtitles and unknown codecs: the keyframe flag is irrelevant.
+        Codec::Opus | Codec::Srt | Codec::Ssa | Codec::Unknown(_) => {
+            Box::new(PassthroughParser::new(true))
+        }
     }
 }
 

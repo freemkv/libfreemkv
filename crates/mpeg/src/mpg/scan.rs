@@ -126,6 +126,18 @@ fn signalled_colour(es: &[u8]) -> Option<ColorSpace> {
     }
 }
 
+// frame_rate_code 1-8 of a sequence header.
+const FRAME_RATES: [FrameRate; 8] = [
+    FrameRate::F23_976,
+    FrameRate::F24,
+    FrameRate::F25,
+    FrameRate::F29_97,
+    FrameRate::F30,
+    FrameRate::F50,
+    FrameRate::F59_94,
+    FrameRate::F60,
+];
+
 // MPEG-2 (or MPEG-1) video probed from its sequence header.
 fn probe_video(es: &[u8], map_type: Option<u8>) -> Option<Probed> {
     let seq = es.windows(4).position(|w| w == [0, 0, 1, 0xB3]);
@@ -166,17 +178,8 @@ fn probe_video(es: &[u8], map_type: Option<u8>) -> Option<Probed> {
             (1080 | 1088, false) => Resolution::R1080i,
             (h, _) => Resolution::from_height(h),
         };
-        rate = match h[3] & 0x0F {
-            1 => FrameRate::F23_976,
-            2 => FrameRate::F24,
-            3 => FrameRate::F25,
-            4 => FrameRate::F29_97,
-            5 => FrameRate::F30,
-            6 => FrameRate::F50,
-            7 => FrameRate::F59_94,
-            8 => FrameRate::F60,
-            _ => FrameRate::Unknown,
-        };
+        let code = usize::from(h[3] & 0x0F);
+        rate = (FRAME_RATES.get(code.wrapping_sub(1)).copied()).unwrap_or(FrameRate::Unknown);
         // aspect_ratio_information: 1 = square pixels (coded size). 2/3/4 are 4:3, 16:9, 2.21:1
         // only in 13818-2; in 11172-2 they are pel ratios, so MPEG-1 leaves them unknown.
         let width = (u32::from(h[0]) << 4) | u32::from(h[1] >> 4);

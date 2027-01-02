@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_util::{checkable_sectors, sector};
+use crate::test_util::{checkable_sectors, sector, with_pes_end};
 use std::io;
 use udf::fixture::{
     MemDisc, PART_START, build_file_icb_ads, build_udf_skeleton, dir_at, file, lay_dir,
@@ -191,8 +191,15 @@ fn a_vob_with_a_damaged_file_entry_does_not_refuse_the_others() {
     let (fs, mut disc) = parsed_with(files, |disc| {
         disc.inner.put_bytes(PART_START + 101, &[0; 2048]);
     });
-    let keys = DiscKeys::new(&fs, &mut disc, None).unwrap();
+    let mut keys = DiscKeys::new(&fs, &mut disc, None).unwrap();
     assert_eq!(keys.groups.len(), 1);
+    // Its own sectors are those of a hidden VOB: a key that does not verify may not garble them.
+    let (mut buf, _) = sector(&super::tests::B, false);
+    let mut other = Some(super::tests::A);
+    keys.decrypt(PART_START + 12_000, &mut buf, &mut other)
+        .unwrap();
+    assert!(buf == [0; 2048]);
+    assert_eq!(keys.take_unopened(), 1);
 }
 
 // Three title sets of 60,000 sectors each.
@@ -737,4 +744,84 @@ fn a_cribbed_key_proves_css_for_hidden_packs() {
         .unwrap();
     assert!(buf == [0; 2048], "no key may garble it");
     assert_eq!(css.take_unopened(), 1);
+}
+
+// The right key fails a check on a pack the encoder laid out wrongly. Another sign shows that the
+// pack is open: its crib, or start codes in its payload.
+#[test]
+fn a_hidden_pack_with_an_encoders_wrong_length_is_opened() {
+    use super::tests::B;
+    let at = PART_START + 50_000;
+    let (wire, plain) = sector(&B, true);
+    let mut css = hidden_vobs();
+    let mut buf = with_pes_end(wire.clone(), 0x700);
+    css.decrypt(at, &mut buf, &mut None).unwrap();
+    assert!(buf == with_pes_end(plain.clone(), 0x700), "its crib shows");
+    assert_eq!(css.take_unopened(), 0);
+
+    let (video, video_plain) = checkable_sectors(&B, 1, 3);
+    let (last, last_plain) = sector(&B, false);
+    let mut css = hidden_vobs();
+    let mut buf = [wire, with_pes_end(video, 0x600), last].concat();
+    css.decrypt(at, &mut buf, &mut None).unwrap();
+    let want = [plain, with_pes_end(video_plain, 0x600), last_plain].concat();
+    assert!(buf == want, "nor does it cost the pack behind it the key");
+    assert_eq!(css.take_unopened(), 0);
+}
+
+// The key of the sectors before carries on over such a pack, with no crib to prove it again.
+#[test]
+fn a_wrong_length_does_not_stop_the_key_of_a_hidden_vob() {
+    use super::tests::B;
+    let at = PART_START + 50_000;
+    let (mut first, _) = sector(&B, true);
+    let (video, video_plain) = checkable_sectors(&B, 1, 3);
+    let (last, last_plain) = sector(&B, false);
+    let mut css = hidden_vobs();
+    css.decrypt(at, &mut first, &mut None).unwrap();
+    let mut buf = [with_pes_end(video, 0x600), last].concat();
+    css.decrypt(at + 1, &mut buf, &mut None).unwrap();
+    assert!(buf == [with_pes_end(video_plain, 0x600), last_plain].concat());
+    assert_eq!(css.take_unopened(), 0);
+}
+
+// Nor does it stop the key of another file, which must be proven on the run.
+#[test]
+fn a_wrong_length_does_not_stop_a_key_held_for_another_file() {
+    use super::tests::B;
+    let (wire, plain) = checkable_sectors(&B, 8, 5);
+    let odd = |packs: &[u8]| {
+        [
+            &with_pes_end(packs[..2048].to_vec(), 0x600)[..],
+            &packs[2048..],
+        ]
+        .concat()
+    };
+    let (mut buf, mut css) = (odd(&wire), hidden_vobs());
+    css.decrypt(PART_START + 50_000, &mut buf, &mut Some(B))
+        .unwrap();
+    assert!(buf == odd(&plain));
+    assert_eq!(css.take_unopened(), 0);
+}
+
+#[test]
+fn one_key_is_searched_for_once_in_a_hidden_run() {
+    use super::tests::B;
+    use crate::test_util::CRIB_SEARCHES;
+    let (wire, plain) = sector(&B, true);
+    let mut css = hidden_vobs();
+    let mut buf = with_pes_end(wire, 0x700).repeat(6);
+    css.decrypt(PART_START + 50_000, &mut buf, &mut None)
+        .unwrap();
+    assert!(buf == with_pes_end(plain, 0x700).repeat(6));
+
+    CRIB_SEARCHES.with(|n| n.set(0));
+    let mut keys = vec![B];
+    add_crib_keys(
+        &with_pes_end(sector(&B, true).0, 0x700).repeat(6),
+        &mut keys,
+    );
+    assert_eq!(keys, [B]);
+    // At most one: the first pack shows that the key is known.
+    assert!(CRIB_SEARCHES.with(|n| n.get()) <= 1);
 }

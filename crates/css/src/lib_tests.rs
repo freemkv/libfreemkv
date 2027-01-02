@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_util::{
     RECRACK_ATTEMPTS, checkable_sectors, crackable_sector, dvd_pack_header,
-    false_positive_scrambled_pack,
+    false_positive_scrambled_pack, sector, with_pes_end,
 };
 
 // A crib mismatch whose re-crack fails keeps the CACHED key and descrambles with it — it
@@ -30,11 +30,9 @@ fn a_crib_false_positive_keeps_the_cached_key_rather_than_failing() {
         1,
         "the sector must reach the failed re-crack, not be skipped"
     );
-    assert_eq!(
-        sector[0x14] & 0x30,
-        0,
-        "the cached key must still be applied"
-    );
+    let mut want = false_positive_scrambled_pack();
+    descramble_sector(&key_before, &mut want);
+    assert!(sector == want, "the cached key must still be applied");
 
     assert_eq!(
         key, key_before,
@@ -208,6 +206,8 @@ fn a_map_first_pack_is_judged_by_the_pes_after_it() {
     for id in [0xBB, 0xBC, 0xBE, 0xBF, 0xF0, 0xF1, 0xF2, 0xF8, 0xFF] {
         let lead = [0, 0, 1, id, 0, 4, 0xB0, 0xB0, 0xB0, 0xB0];
         assert_eq!(scrambled_at(&pack_after(&lead, 0x81).1), None, "{id:#x}");
+        let (at, scrambled) = pack_after(&lead, 0x91);
+        assert_eq!(scrambled_at(&scrambled), Some(at), "{id:#x}");
     }
 }
 
@@ -389,4 +389,39 @@ fn a_key_change_at_the_end_of_a_buffer_is_picked_up() {
         buf[2048..] == plain,
         "packs after the key change are garbled"
     );
+}
+
+// Packs with a false crib behind a key change: their place says which key they are under, whether
+// the false crib is met between two re-cracks (4) or is itself re-cracked in vain (16).
+#[test]
+fn a_false_crib_behind_a_key_change_takes_the_new_key() {
+    let (old, new) = ([0xAA; 5], [0x11, 0x22, 0x33, 0x44, 0x55]);
+    let false_crib = false_positive_scrambled_pack().to_vec();
+    let real = crackable_sector(&new, &[0x00, 0xFF, 0x80, 0x7F, 0x01], 5);
+    let wire: Vec<_> = (0..17)
+        .map(|i| [&real, &false_crib][usize::from([0, 4, 16].contains(&i))].clone())
+        .collect();
+    let mut buf = wire.concat();
+    let mut key = old;
+    descramble_region(&mut buf, &mut key);
+    assert_eq!(key, new);
+    for (i, (got, wire)) in buf.chunks(2048).zip(&wire).enumerate() {
+        let mut want = wire.clone();
+        // Nothing before the first pack says that the key has changed.
+        descramble_sector(if i == 0 { &old } else { &new }, &mut want);
+        assert!(got == want, "pack {i}");
+    }
+}
+
+// The new key gets a second try at the packs before the one that gave it, also at one whose layout
+// is wrong on the disc.
+#[test]
+fn a_wrong_layout_before_a_change_of_the_key_is_opened() {
+    const NEW: [u8; 5] = [0x07, 0x5A, 0xC3, 0x10, 0x88];
+    let (odd, odd_plain) = checkable_sectors(&NEW, 1, 3);
+    let (crib, crib_plain) = sector(&NEW, true);
+    let mut buf = [with_pes_end(odd, 0x600), crib].concat();
+    let mut key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
+    assert_eq!(descramble_checked(&mut buf, &mut key), 0);
+    assert!(key == NEW && buf == [with_pes_end(odd_plain, 0x600), crib_plain].concat());
 }

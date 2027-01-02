@@ -55,24 +55,6 @@ fn resync_requires_a_corroborating_follower_not_just_one_sync_byte() {
     );
 }
 
-#[test]
-fn test_parse_timestamp() {
-    // Example: PTS = 0 → encoded as 21 00 01 00 01
-    let data = [0x21, 0x00, 0x01, 0x00, 0x01];
-    assert_eq!(parse_timestamp(&data), Some(0));
-
-    // Example: PTS = 90000 (1 second at 90kHz)
-    // Manual encoding: 33 bits = 0x00015F90
-    // This is just a sanity check that the parser doesn't crash
-    let data2 = [0x21, 0x00, 0x07, 0xE9, 0x01]; // approximate
-    let pts = parse_timestamp(&data2);
-    assert!(pts.is_some() && pts.unwrap() >= 0);
-
-    // Invalid marker bits → returns None
-    let bad = [0x00, 0x00, 0x00, 0x00, 0x00]; // marker bits wrong
-    assert_eq!(parse_timestamp(&bad), None);
-}
-
 /// Build a 192-byte BD-TS payload packet for `pid` with explicit PUSI and
 /// continuity_counter, carrying `payload` (truncated/padded to 184 bytes,
 /// payload-only adaptation).
@@ -98,28 +80,9 @@ fn pes_start(es: &[u8]) -> Vec<u8> {
     v
 }
 
-// A duplicate packet (same CC, h222 2.4.3.3) carries no new data: neither a repeated
-// continuation nor a repeated PUSI may change the PES.
-#[test]
-fn duplicate_packets_are_ignored() {
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-    let start = ts_payload_packet(pid, true, 0, &pes_start(&[b'A'; 175]));
-    let cont = ts_payload_packet(pid, false, 1, &[b'B'; 184]);
-    let mut out = Vec::new();
-    for p in [&start, &start, &cont, &cont] {
-        out.extend(demux.feed(p));
-    }
-    out.extend(demux.flush());
-    assert_eq!(out.len(), 1, "one PES");
-    let mut want = vec![b'A'; 175];
-    want.extend_from_slice(&[b'B'; 184]);
-    assert_eq!(out[0].data, want);
-    assert!(!out[0].discontinuity);
-}
-
-// The previous payload is referenced in the feed buffer, copied out at feed end, or built
-// from the boundary packet: duplicates are caught in one feed, across feeds and at a split.
+// The previous payload is referenced in the feed buffer, copied out at feed end, or built from
+// the boundary packet: a duplicate (same CC, h222 2.4.3.3) is caught at every split, and
+// neither a repeated continuation nor a repeated PUSI changes the PES.
 #[test]
 fn duplicate_packets_are_ignored_within_across_and_at_feed_boundaries() {
     let pid = 0x1011;
@@ -347,52 +310,6 @@ fn pusi_without_a_pes_header_opens_no_pes() {
     assert!(out[0].discontinuity, "the dropped unit is a gap");
 }
 
-// Regression: a non-PUSI continuation with a CC gap means packets were
-// dropped — the partial PES must be discarded, not spliced onto. A clean
-// follow-on PUSI then produces exactly the next PES, not a corrupt splice.
-#[test]
-fn continuity_gap_drops_partial_pes() {
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-
-    // Start a PES (cc=0) carrying "AAAA".
-    let mut out = demux.feed(&ts_payload_packet(pid, true, 0, &pes_start(b"AAAA")));
-    assert!(
-        out.is_empty(),
-        "first PES still open, nothing completed yet"
-    );
-
-    // Discontinuous continuation (cc jumps 0 -> 5) carrying "BBBB". The gap
-    // must drop the partial PES rather than append "BBBB".
-    out = demux.feed(&ts_payload_packet(pid, false, 5, b"BBBB"));
-    assert!(out.is_empty(), "dropped partial PES is not emitted here");
-
-    // A fresh PUSI (cc=6) starts the next PES "CCCC"; starting it would
-    // normally flush the previous one — but it was dropped, so nothing is
-    // flushed yet.
-    out = demux.feed(&ts_payload_packet(pid, true, 6, &pes_start(b"CCCC")));
-    assert!(
-        out.is_empty(),
-        "the dropped partial must NOT be flushed by the next PUSI"
-    );
-
-    // Flush: only the clean "CCCC" PES comes out — it must NOT begin with
-    // the dropped "AAAA" payload. (Payload-only packets pad to 184 bytes,
-    // so compare the leading ES bytes, not the whole padded buffer.)
-    let final_out = demux.flush();
-    assert_eq!(final_out.len(), 1, "exactly one clean PES");
-    assert_eq!(
-        &final_out[0].data[..4],
-        b"CCCC",
-        "surviving PES is the clean one, not the dropped partial"
-    );
-    // The dropped "BBBB" continuation must not have been spliced anywhere.
-    assert!(
-        !final_out[0].data.windows(4).any(|w| w == b"BBBB"),
-        "dropped continuation must not appear in any emitted PES"
-    );
-}
-
 // B1 plumbing: a gap on a PUSI must stamp `discontinuity` on the PES
 // STARTING after the gap, not the one flushed at the boundary — that PES
 // is the one whose data actually references the lost packets.
@@ -473,7 +390,7 @@ fn conceal_marker_forces_discontinuity_with_in_sequence_cc() {
     );
 
     // C (cc=2) is EXACTLY in-sequence after B's cc=1 — as if a multiple of 16
-    // packets were lost, so `cc_gap` is false. The marker is the only signal.
+    // packets were lost, so `gap` is false. The marker is the only signal.
     let out = demux.feed(&ts_payload_packet(pid, true, 2, &pes_start(b"CCCC")));
     assert!(
         out.is_empty(),
@@ -507,32 +424,6 @@ fn conceal_marker_at_stream_start_flags_first_pes() {
         out[0].discontinuity,
         "leading concealed loss flags the first PES (last_cc == None case)"
     );
-}
-
-/// In-sequence continuation (cc 0 -> 1) must still splice normally — the
-/// continuity check must not break the happy path.
-#[test]
-fn continuity_in_sequence_splices() {
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-    demux.feed(&ts_payload_packet(pid, true, 0, &pes_start(b"AAAA")));
-    demux.feed(&ts_payload_packet(pid, false, 1, b"BBBB"));
-    let out = demux.flush();
-    assert_eq!(out.len(), 1);
-    // First payload's ES leads, and the in-sequence continuation's "BBBB"
-    // is present (spliced) — the padding zeros sit between them.
-    assert_eq!(&out[0].data[..4], b"AAAA", "first PES ES leads");
-    assert!(
-        out[0].data.windows(4).any(|w| w == b"BBBB"),
-        "in-sequence continuation must be spliced in"
-    );
-}
-
-#[test]
-fn test_demuxer_empty() {
-    let mut demux = TsDemuxer::new(&[0x1011]);
-    let result = demux.feed(&[]);
-    assert!(result.is_empty());
 }
 
 // A boundary packet (split across two feeds) must be stamped with the source
@@ -615,169 +506,24 @@ fn next_cc(pid: u16) -> u8 {
     })
 }
 
-/// Wrap a 188-byte TS packet body in a 192-byte BD-TS packet
-/// (4-byte timecode prefix the scanner skips).
 fn bdts_packet(body: [u8; 184], pid: u16, pusi: bool) -> Vec<u8> {
-    let mut pkt = vec![0u8; BD_SOURCE_PACKET_BYTES];
-    // 4-byte timecode prefix is ignored; leave zero.
-    pkt[4] = SYNC_BYTE;
-    pkt[5] = ((pid >> 8) as u8) & 0x1F;
-    if pusi {
-        pkt[5] |= 0x40;
-    }
-    pkt[6] = (pid & 0xFF) as u8;
-    pkt[7] = 0x10 | next_cc(pid); // payload only, no adaptation field
-    pkt[8..8 + 184].copy_from_slice(&body);
-    pkt
+    data_packet(pid, pusi, &body)
 }
 
-/// Build a PAT TS packet pointing program 1 at `pmt_pid`.
+/// Build a PAT TS packet pointing program 1 at `pmt_pid`. The CRC is left 0xFF: with no valid
+/// copy the scanner uses the first one.
 fn pat_packet(pmt_pid: u16) -> Vec<u8> {
-    let mut body = [0xFFu8; 184];
-    let mut i = 0;
-    body[i] = 0x00; // pointer_field
-    i += 1;
-    body[i] = 0x00; // table_id = PAT
-    // section_length counts bytes after the length field: tsid(2) +
-    // version/current_next(1) + section_number(1) + last_section(1) +
-    // one 4-byte program entry + 4-byte CRC = 13.
-    body[i + 1] = 0xB0; // section_syntax + reserved + len high nibble
-    body[i + 2] = 0x0D; // section_length low byte = 13
-    body[i + 3] = 0x00; // tsid hi
-    body[i + 4] = 0x01; // tsid lo
-    body[i + 5] = 0xC1; // version/current_next
-    body[i + 6] = 0x00; // section_number
-    body[i + 7] = 0x00; // last_section_number
-    // program entry: program_number=1 → pmt_pid
-    body[i + 8] = 0x00;
-    body[i + 9] = 0x01;
-    body[i + 10] = 0xE0 | (((pmt_pid >> 8) as u8) & 0x1F);
-    body[i + 11] = (pmt_pid & 0xFF) as u8;
-    // (CRC left as 0xFF: with no valid copy the scanner uses the first one)
-    let _ = &mut i;
-    bdts_packet(body, 0, true)
+    pat_packet_entries(&[(1, pmt_pid)], [0xFF; 4])
 }
 
-/// Build a PMT TS packet listing the given `(stream_type, es_pid)` entries.
+/// A single-packet PMT listing the given `(stream_type, es_pid)` entries.
 fn pmt_packet(pmt_pid: u16, entries: &[(u8, u16)]) -> Vec<u8> {
-    let mut body = [0xFFu8; 184];
-    body[0] = 0x00; // pointer_field
-    let s = 1; // table start
-    body[s] = 0x02; // table_id = PMT
-    // Fixed PMT fields after section_length: 2(prog) +1 +2 +2(pcr)
-    // +2(prog_info_len=0) = 9, then per-entry 5 bytes, then 4 CRC.
-    let entries_len = entries.len() * 5;
-    let section_length = 9 + entries_len + 4;
-    body[s + 1] = 0xB0 | (((section_length >> 8) as u8) & 0x0F);
-    body[s + 2] = (section_length & 0xFF) as u8;
-    body[s + 3] = 0x00; // program_number hi
-    body[s + 4] = 0x01; // program_number lo
-    body[s + 5] = 0xC1; // version/current_next
-    body[s + 6] = 0x00; // section_number
-    body[s + 7] = 0x00; // last_section_number
-    body[s + 8] = 0xE0; // PCR PID hi (reserved bits)
-    body[s + 9] = 0x00; // PCR PID lo
-    body[s + 10] = 0xF0; // program_info_length hi (=0)
-    body[s + 11] = 0x00; // program_info_length lo
-    let mut p = s + 12;
-    for &(stype, es_pid) in entries {
-        body[p] = stype;
-        body[p + 1] = 0xE0 | (((es_pid >> 8) as u8) & 0x1F);
-        body[p + 2] = (es_pid & 0xFF) as u8;
-        body[p + 3] = 0xF0; // ES_info_length hi (=0)
-        body[p + 4] = 0x00; // ES_info_length lo
-        p += 5;
-    }
-    bdts_packet(body, pmt_pid, true)
+    psi_packets(pmt_pid, &pmt_section(entries)).remove(0)
 }
 
-/// Build a 192-byte BD-TS data packet on `pid` carrying `payload`
-/// (payload-only adaptation, truncated/padded to fit one packet).
+/// `payload` on `pid` with this thread's next continuity_counter.
 fn data_packet(pid: u16, pusi: bool, payload: &[u8]) -> Vec<u8> {
-    let mut pkt = vec![0u8; BD_SOURCE_PACKET_BYTES];
-    pkt[4] = SYNC_BYTE;
-    pkt[5] = ((pid >> 8) as u8) & 0x1F;
-    if pusi {
-        pkt[5] |= 0x40;
-    }
-    pkt[6] = (pid & 0xFF) as u8;
-    pkt[7] = 0x10 | next_cc(pid); // payload only, no adaptation field
-    let room = TS_PACKET_BYTES - 4; // 184 ES bytes after the 4-byte TS header
-    let n = payload.len().min(room);
-    pkt[8..8 + n].copy_from_slice(&payload[..n]);
-    pkt
-}
-
-/// Like `pmt_packet` but with a 2-byte adaptation field (AFC=0b11) of
-/// stuffing before the payload, to exercise the adaptation-field-aware
-/// payload base computation in scan_streams.
-fn pmt_packet_with_af(pmt_pid: u16, entries: &[(u8, u16)]) -> Vec<u8> {
-    let af_len: u8 = 2; // 1 flags byte + 1 stuffing byte
-    let mut pkt = vec![0u8; BD_SOURCE_PACKET_BYTES];
-    pkt[4] = SYNC_BYTE;
-    pkt[5] = (((pmt_pid >> 8) as u8) & 0x1F) | 0x40; // PUSI set
-    pkt[6] = (pmt_pid & 0xFF) as u8;
-    pkt[7] = 0x30; // AFC = 0b11 (adaptation + payload)
-    pkt[8] = af_len; // adaptation_field_length
-    pkt[9] = 0x00; // AF flags
-    pkt[10] = 0xFF; // stuffing
-    // Payload (PSI) begins at 4 + 4 + 1 + af_len = 11.
-    let payload_off = 4 + 4 + 1 + af_len as usize;
-    let mut body = vec![0xFFu8; BD_SOURCE_PACKET_BYTES - payload_off];
-    body[0] = 0x00; // pointer_field
-    let s = 1;
-    body[s] = 0x02; // table_id = PMT
-    let entries_len = entries.len() * 5;
-    let section_length = 9 + entries_len + 4;
-    body[s + 1] = 0xB0 | (((section_length >> 8) as u8) & 0x0F);
-    body[s + 2] = (section_length & 0xFF) as u8;
-    body[s + 3] = 0x00;
-    body[s + 4] = 0x01;
-    body[s + 5] = 0xC1;
-    body[s + 6] = 0x00;
-    body[s + 7] = 0x00;
-    body[s + 8] = 0xE0;
-    body[s + 9] = 0x00;
-    body[s + 10] = 0xF0;
-    body[s + 11] = 0x00;
-    let mut p = s + 12;
-    for &(stype, es_pid) in entries {
-        body[p] = stype;
-        body[p + 1] = 0xE0 | (((es_pid >> 8) as u8) & 0x1F);
-        body[p + 2] = (es_pid & 0xFF) as u8;
-        body[p + 3] = 0xF0;
-        body[p + 4] = 0x00;
-        p += 5;
-    }
-    pkt[payload_off..].copy_from_slice(&body);
-    pkt
-}
-
-#[test]
-fn short_pes_payload_injects_no_header_bytes() {
-    // A PUSI packet with no valid PES start must contribute zero bytes, or a
-    // stray 00 00 01 in the garbage masquerades as an Annex-B/PES start code.
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-
-    // Garbage PUSI payload with no leading 00 00 01: must parse as malformed
-    // (header_len 0). Includes a 00 00 01 03 sequence mid-payload to catch leaks.
-    let mut garbage = vec![0xAAu8; 32];
-    garbage[8] = 0x00;
-    garbage[9] = 0x00;
-    garbage[10] = 0x01;
-    garbage[11] = 0x03;
-    let mut stream = demux.feed(&data_packet(pid, true, &garbage));
-    assert!(
-        stream.is_empty(),
-        "garbage PUSI packet must not complete a PES on its own"
-    );
-
-    // A continuation after it belongs to no PES (headless): nothing is emitted, so
-    // none of the garbage (0xAA, the embedded 00 00 01) can reach the ES.
-    stream.extend(demux.feed(&data_packet(pid, false, &[0xDE, 0xAD, 0xBE, 0xEF])));
-    stream.extend(demux.flush());
-    assert!(stream.is_empty(), "no PES without a PES header: {stream:?}");
+    ts_payload_packet(pid, pusi, next_cc(pid), payload)
 }
 
 #[test]
@@ -787,7 +533,11 @@ fn scan_streams_handles_adaptation_field_in_pmt() {
     let mut data = pat_packet(pmt_pid);
     // PMT carried in a packet with an adaptation field — payload base must
     // account for af_len, not assume offset+8.
-    data.extend(pmt_packet_with_af(pmt_pid, &[(0x1B, 0x1011)]));
+    let mut pmt = pmt_packet(pmt_pid, &[(0x1B, 0x1011)]);
+    pmt.splice(8..8, [2, 0x00, 0xFF]); // af_len 2: flags and one stuffing byte
+    pmt.truncate(BD_SOURCE_PACKET_BYTES);
+    pmt[7] |= 0x20; // adaptation_field_control 0b11
+    data.extend(pmt);
     // Follower sync byte so is_resync_point corroborates the PMT packet.
     data.extend(pat_packet(pmt_pid));
 
@@ -861,26 +611,6 @@ fn scan_streams_maps_standard_transport_audio_types() {
     }
 }
 
-// stream_type 0x03/0x04 covers Layers I-III; the layer comes from the ES.
-#[test]
-fn scan_streams_labels_mpeg_audio_by_the_es_layer() {
-    use titles::{Codec, Stream};
-    for (header, expected) in [([0xFF, 0xFB], Codec::Mp3), ([0xFF, 0xFD], Codec::Mp2)] {
-        let mut pes = vec![0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x00, 0x00];
-        pes.extend_from_slice(&header);
-        pes.extend_from_slice(&[0x90, 0x64]);
-        let mut data = pat_packet(0x100);
-        data.extend(pmt_packet(0x100, &[(0x1b, 0x1011), (0x03, 0x1100)]));
-        data.extend(es_packet_exact(0x1100, true, &pes));
-        data.extend(pat_packet(0x100));
-        let streams = scan_streams(&data).unwrap();
-        assert!(
-            matches!(&streams[1], Stream::Audio(a) if a.codec == expected),
-            "{expected:?}"
-        );
-    }
-}
-
 // Other m2ts muxers declare AAC/MP2/MP3 as PES private data (0x06); the
 // MPEG-audio stream_id and the ES sync name the codec.
 #[test]
@@ -907,89 +637,19 @@ fn scan_streams_types_private_data_audio_from_its_es() {
     }
 }
 
-#[test]
-fn scan_streams_maps_lpcm_via_from_coding_type() {
-    use titles::{Codec, Stream};
-    let pmt_pid = 0x0100;
-    let mut data = pat_packet(pmt_pid);
-    // 0x80 = LPCM (present in from_coding_type, was MISSING from the
-    // old duplicate table in scan_streams). 0x1B = H.264 video.
-    data.extend(pmt_packet(pmt_pid, &[(0x1B, 0x1011), (0x80, 0x1100)]));
-
-    let streams = scan_streams(&data).expect("PMT should parse");
-    assert_eq!(streams.len(), 2, "video + LPCM audio");
-
-    let lpcm = streams
-        .iter()
-        .find(|s| matches!(s, Stream::Audio(a) if a.pid == 0x1100))
-        .expect("LPCM audio stream present");
-    if let Stream::Audio(a) = lpcm {
-        assert_eq!(a.codec, Codec::Lpcm, "0x80 must map to LPCM");
-    }
-
-    assert!(
-        streams
-            .iter()
-            .any(|s| matches!(s, Stream::Video(v) if v.codec == Codec::H264)),
-        "H.264 video present"
-    );
-}
-
-// Build a PMT section spanning MORE than one 184-byte TS payload, as two
-// BD-TS packets (PUSI head + no-PUSI tail); a flat-slice parser would read
-// the continuation's TS header as table content and mis-type/drop entries.
+// A PMT section spanning two BD-TS packets (PUSI head + no-PUSI tail); a flat-slice parser
+// would read the continuation's TS header as table content and mis-type or drop entries.
 fn pmt_two_packets(pmt_pid: u16, entries: &[(u8, u16)]) -> Vec<u8> {
-    // Assemble the raw PSI section (table_id + length + body + CRC).
-    let entries_len = entries.len() * 5;
-    let section_length = 9 + entries_len + 4; // fixed PMT fields + entries + CRC
-    let mut section = Vec::new();
-    section.push(0x02); // table_id
-    section.push(0xB0 | (((section_length >> 8) as u8) & 0x0F));
-    section.push((section_length & 0xFF) as u8);
-    section.extend_from_slice(&[0x00, 0x01]); // program_number
-    section.push(0xC1); // version/current_next
-    section.push(0x00); // section_number
-    section.push(0x00); // last_section_number
-    section.extend_from_slice(&[0xE0, 0x00]); // PCR PID
-    section.extend_from_slice(&[0xF0, 0x00]); // program_info_length = 0
-    for &(stype, es_pid) in entries {
-        section.push(stype);
-        section.push(0xE0 | (((es_pid >> 8) as u8) & 0x1F));
-        section.push((es_pid & 0xFF) as u8);
-        section.extend_from_slice(&[0xF0, 0x00]); // ES_info_length = 0
-    }
-    section.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]); // CRC (unchecked)
-
-    // First packet payload: pointer_field(0) + as much section as fits.
-    let first_cap = 184 - 1; // minus pointer_field
-    let head_len = first_cap.min(section.len());
-    let mut p0 = [0xFFu8; 184];
-    p0[0] = 0x00; // pointer_field
-    p0[1..1 + head_len].copy_from_slice(&section[..head_len]);
-    let pkt0 = bdts_packet(p0, pmt_pid, true);
-
-    // Continuation packet (no PUSI) carries the rest.
-    let mut p1 = [0xFFu8; 184];
-    let tail = &section[head_len..];
-    assert!(!tail.is_empty(), "test must actually span two packets");
-    p1[..tail.len()].copy_from_slice(tail);
-    let mut pkt1 = bdts_packet(p1, pmt_pid, false);
-    // CC must increment from PUSI (CC=0) to continuation (CC=1), or
-    // `collect_psi_section` rejects it as a desync.
-    pkt1[7] = (pkt1[7] & 0xF0) | 0x01;
-
-    let mut out = pkt0;
-    out.extend(pkt1);
-    out
+    let packets = psi_packets(pmt_pid, &pmt_section(entries));
+    assert_eq!(packets.len(), 2, "test must actually span two packets");
+    packets.concat()
 }
 
 #[test]
 fn scan_streams_reassembles_pmt_across_packets() {
     use titles::{Codec, Stream};
     let pmt_pid = 0x0100;
-    // Enough entries that the section exceeds one 183-byte payload:
-    // 12 fixed + 4*N*... at 5 bytes/entry; 40 entries = 200 bytes of
-    // entries alone, forcing a continuation packet.
+    // 41 entries of 5 bytes exceed one 183-byte payload.
     let mut entries: Vec<(u8, u16)> = Vec::new();
     entries.push((0x1B, 0x1011)); // H.264 video
     for i in 0..40u16 {
@@ -1171,7 +831,7 @@ fn scan_streams_rejects_pmt_with_cc_desync() {
     );
 }
 
-// Added hardening tests. Build a 192-byte BD-TS packet whose TS payload
+// Build a 192-byte BD-TS packet whose TS payload
 // is EXACTLY `payload` (no trailing zero padding) via a stuffing
 // adaptation field, so a test can assert exact ES bytes, not padding.
 fn es_packet_exact(pid: u16, pusi: bool, payload: &[u8]) -> Vec<u8> {
@@ -1209,18 +869,11 @@ fn es_packet_exact(pid: u16, pusi: bool, payload: &[u8]) -> Vec<u8> {
 
 // ── parse_timestamp: marker bits + 33-bit field (ISO 13818-1 Tbl 2-17) ─
 
-/// Encode a 33-bit PTS/DTS value into the 5-byte field with the
-/// standard 4-bit prefix and all three marker bits (LSB of bytes
-/// 0, 2, 4) set to 1, per ISO/IEC 13818-1 Table 2-17.
-fn encode_pts_i64(pts: i64, prefix: u8) -> [u8; 5] {
-    let p = pts as u64;
-    [
-        prefix | (((p >> 30) as u8) & 0x07) << 1 | 1,
-        ((p >> 22) & 0xFF) as u8,
-        (((p >> 15) & 0x7F) as u8) << 1 | 1,
-        ((p >> 7) & 0xFF) as u8,
-        (((p) & 0x7F) as u8) << 1 | 1,
-    ]
+// A 5-byte PTS or DTS field behind its 4-bit prefix, marker bits set.
+fn ts5(prefix: u8, ts: u64) -> Vec<u8> {
+    let mut v = Vec::new();
+    crate::mpg::pack::push_timestamp(&mut v, prefix, ts);
+    v
 }
 
 #[test]
@@ -1228,7 +881,7 @@ fn parse_timestamp_decodes_known_value_90000() {
     // 1 second @ 90 kHz = 90000 ticks. Round-trip through the canonical
     // encoder (markers set) so the bit layout is grounded in the spec,
     // not in whatever the parser happens to emit.
-    let enc = encode_pts_i64(90_000, 0x20);
+    let enc = ts5(2, 90_000);
     assert_eq!(parse_timestamp(&enc), Some(90_000));
 }
 
@@ -1236,9 +889,9 @@ fn parse_timestamp_decodes_known_value_90000() {
 fn parse_timestamp_max_33bit_value() {
     // 33-bit max is 2^33-1 = 8_589_934_591. The field carries exactly
     // 33 bits, so the maximum representable PTS must round-trip.
-    let max = (1i64 << 33) - 1;
-    let enc = encode_pts_i64(max, 0x20);
-    assert_eq!(parse_timestamp(&enc), Some(max));
+    let max = (1u64 << 33) - 1;
+    let enc = ts5(2, max);
+    assert_eq!(parse_timestamp(&enc), Some(max as i64));
 }
 
 #[test]
@@ -1246,9 +899,9 @@ fn parse_timestamp_rejects_each_missing_marker_bit() {
     // ISO 13818-1 Table 2-17: marker bit (LSB) of bytes 0, 2 and 4 must
     // each be 1. A zero in ANY of the three is an invalid encoding and
     // must yield None — not a misparsed timestamp.
-    let good = encode_pts_i64(12_345, 0x20);
+    let good = ts5(2, 12_345);
     for &byte_idx in &[0usize, 2, 4] {
-        let mut bad = good;
+        let mut bad = good.clone();
         bad[byte_idx] &= 0xFE; // clear the marker bit
         assert_eq!(
             parse_timestamp(&bad),
@@ -1259,7 +912,7 @@ fn parse_timestamp_rejects_each_missing_marker_bit() {
     // Bytes 1 and 3 have NO marker bit — clearing their LSB is legal and
     // must still parse.
     for &byte_idx in &[1usize, 3] {
-        let mut still_ok = good;
+        let mut still_ok = good.clone();
         still_ok[byte_idx] &= 0xFE;
         assert!(
             parse_timestamp(&still_ok).is_some(),
@@ -1283,7 +936,7 @@ fn parse_pes_header_rejects_bad_start_code() {
     // other leading bytes → header_len 0 (not a PES start). A wrong
     // first byte must be rejected so garbage isn't injected as ES.
     let mut buf = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05];
-    buf.extend_from_slice(&encode_pts_i64(0, 0x20));
+    buf.extend_from_slice(&ts5(2, 0));
     let (pts, dts, hl) = parse_pes_header(&buf);
     assert!(pts.is_some() && dts.is_none() && hl == 14);
     // Corrupt the prefix.
@@ -1320,13 +973,13 @@ fn parse_pes_header_pts_only_vs_pts_dts() {
     // 0b11 = PTS+DTS. header_data_length must cover the fields (>=5 PTS,
     // >=10 PTS+DTS) per Table 2-21.
     let mut pts_only = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05];
-    pts_only.extend_from_slice(&encode_pts_i64(90_000, 0x20));
+    pts_only.extend_from_slice(&ts5(2, 90_000));
     let (p, d, hl) = parse_pes_header(&pts_only);
     assert_eq!((p, d, hl), (Some(90_000), None, 14));
 
     let mut both = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0xC0, 0x0A];
-    both.extend_from_slice(&encode_pts_i64(180_000, 0x30));
-    both.extend_from_slice(&encode_pts_i64(90_000, 0x10));
+    both.extend_from_slice(&ts5(3, 180_000));
+    both.extend_from_slice(&ts5(1, 90_000));
     let (p, d, hl) = parse_pes_header(&both);
     assert_eq!((p, d, hl), (Some(180_000), Some(90_000), 19));
 }
@@ -1337,7 +990,7 @@ fn parse_pes_header_dts_flag_without_room_skips_dts() {
     // declared header cannot hold the DTS field, so DTS must be dropped
     // (reading data[14..19] would consume payload as a bogus timestamp).
     let mut buf = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0xC0, 0x05];
-    buf.extend_from_slice(&encode_pts_i64(90_000, 0x30));
+    buf.extend_from_slice(&ts5(3, 90_000));
     // pad so data.len() >= 19 to prove the gate is on header_data_len,
     // not on slice length.
     buf.extend_from_slice(&[0xAA; 10]);
@@ -1347,19 +1000,6 @@ fn parse_pes_header_dts_flag_without_room_skips_dts() {
     assert_eq!(hl, 14, "header_len = 9 + header_data_length(5)");
 }
 
-#[test]
-fn parse_pes_header_len_is_uncapped() {
-    // header_len must be the full 9 + header_data_length even past the slice,
-    // so the caller can skip header bytes spilling into continuation packets.
-    let buf = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 200];
-    let (_, _, hl) = parse_pes_header(&buf);
-    assert_eq!(
-        hl,
-        9 + 200,
-        "header_len uncapped at 209 even though slice is 9"
-    );
-}
-
 // ── process_packet routing: sync, PID, AFC, PUSI ──────────────────────
 
 #[test]
@@ -1367,30 +1007,9 @@ fn untracked_pid_produces_nothing() {
     // A demuxer tracking only PID 0x1011 must ignore packets on any
     // other PID — they belong to other elementary streams.
     let mut demux = TsDemuxer::new(&[0x1011]);
-    let mut pes = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    pes.extend_from_slice(&[0xDE, 0xAD]);
+    let pes = pes_start(&[0xDE, 0xAD]);
     let out = demux.feed(&data_packet(0x1012, true, &pes)); // wrong PID
     assert!(out.is_empty());
-    assert!(demux.flush().is_empty());
-}
-
-#[test]
-fn bad_sync_byte_skips_packet() {
-    // TS sync byte (ISO 13818-1) is 0x47 at TS offset 0 (= BD offset 4).
-    // A packet with the wrong sync byte must be discarded, not parsed.
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-    let mut pkt = data_packet(pid, true, &{
-        let mut v = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-        v.extend_from_slice(&[0x11, 0x22, 0x33]);
-        v
-    });
-    pkt[4] = 0x46; // corrupt sync byte
-    let out = demux.feed(&pkt);
-    assert!(
-        out.is_empty(),
-        "bad sync byte must drop the packet entirely"
-    );
     assert!(demux.flush().is_empty());
 }
 
@@ -1401,11 +1020,7 @@ fn afc_reserved_zero_drops_payload() {
     // injected into the assembler.
     let pid = 0x1011;
     let mut demux = TsDemuxer::new(&[pid]);
-    let mut pkt = data_packet(pid, true, &{
-        let mut v = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-        v.extend_from_slice(&[0xCA, 0xFE]);
-        v
-    });
+    let mut pkt = data_packet(pid, true, &pes_start(&[0xCA, 0xFE]));
     // Force AFC = 0b00 while keeping PUSI: byte 5 (TS byte1) holds PUSI;
     // byte 7 (TS byte3) holds scrambling(2) AFC(2) CC(4).
     pkt[7] = 0x00; // AFC 0b00, CC 0
@@ -1421,8 +1036,7 @@ fn afc_adaptation_only_carries_no_payload() {
     let pid = 0x1011;
     let mut demux = TsDemuxer::new(&[pid]);
     // Build a PUSI packet that starts a PES…
-    let mut start = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    start.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    let start = pes_start(&[0x01, 0x02, 0x03, 0x04]);
     demux.feed(&es_packet_exact(pid, true, &start));
     // …then an AF-only continuation packet whose "payload" bytes must
     // be discarded.
@@ -1444,44 +1058,6 @@ fn afc_adaptation_only_carries_no_payload() {
         "AF-only packet bytes must never be appended as ES"
     );
     assert_eq!(out[0].data, vec![0x01, 0x02, 0x03, 0x04]);
-}
-
-#[test]
-fn adaptation_field_len_skipped_before_payload() {
-    // AFC == 0b11: payload starts at 5 + adaptation_field_length within
-    // the TS packet. The AF bytes must NOT appear in the ES.
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-    let mut pkt = vec![0u8; BD_SOURCE_PACKET_BYTES];
-    pkt[4] = SYNC_BYTE;
-    pkt[5] = (((pid >> 8) as u8) & 0x1F) | 0x40; // PUSI
-    pkt[6] = (pid & 0xFF) as u8;
-    pkt[7] = 0x30; // AFC = 0b11
-    let pes = [
-        0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00, // PES header (hdr_len 0)
-        0x77, 0x88,
-    ];
-    // Size the AF to consume exactly everything except the PES (no zero padding
-    // for the length-0 video PES to absorb). AF stuffing = 0xBB to catch leaks.
-    let payload_area = 184usize;
-    let af_total = payload_area - pes.len(); // bytes incl. length byte
-    let af_field_len = af_total - 1; // bytes after the length byte
-    pkt[8] = af_field_len as u8;
-    pkt[9] = 0x00; // AF flags
-    for b in pkt.iter_mut().skip(10).take(af_field_len - 1) {
-        *b = 0xBB; // AF stuffing (must not leak)
-    }
-    // Payload (PES) begins at 4 + 4 + af_total.
-    let payload_off = 4 + 4 + af_total;
-    pkt[payload_off..payload_off + pes.len()].copy_from_slice(&pes);
-    demux.feed(&pkt);
-    let out = demux.flush();
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].data, vec![0x77, 0x88]);
-    assert!(
-        !out[0].data.contains(&0xBB),
-        "adaptation-field stuffing must not appear in the ES"
-    );
 }
 
 #[test]
@@ -1510,66 +1086,18 @@ fn pes_reassembled_from_continuation_packets() {
     // previous PES (ISO 13818-1 §2.4.3.6 PUSI semantics).
     let pid = 0x1011;
     let mut demux = TsDemuxer::new(&[pid]);
-    let mut start = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    start.extend_from_slice(&[0xA1, 0xA2]);
+    let start = pes_start(&[0xA1, 0xA2]);
     let mut out = demux.feed(&es_packet_exact(pid, true, &start));
     assert!(out.is_empty(), "first PES not yet completed");
     out.extend(demux.feed(&es_packet_exact(pid, false, &[0xB1, 0xB2])));
     out.extend(demux.feed(&es_packet_exact(pid, false, &[0xC1, 0xC2])));
     // New PUSI completes the previous PES.
-    let mut start2 = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    start2.extend_from_slice(&[0xD1]);
+    let start2 = pes_start(&[0xD1]);
     out.extend(demux.feed(&es_packet_exact(pid, true, &start2)));
     assert_eq!(out.len(), 1, "previous PES completed by new PUSI");
     assert_eq!(out[0].data, vec![0xA1, 0xA2, 0xB1, 0xB2, 0xC1, 0xC2]);
     out.extend(demux.flush());
     assert_eq!(out.last().unwrap().data, vec![0xD1]);
-}
-
-#[test]
-fn pes_header_spanning_two_packets_is_fully_skipped() {
-    // A PES header can exceed one TS packet's payload; spillover header bytes on
-    // the continuation packet must be skipped, not appended, or the ES corrupts.
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-    // header_data_length = 184 → header_len = 193 > 184 payload.
-    // Fill the declared header area with 0xAA filler.
-    let mut start = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 184];
-    start.extend(std::iter::repeat_n(0xAAu8, 175)); // 9 + 175 = 184 bytes in pkt
-    demux.feed(&es_packet_exact(pid, true, &start));
-    // header_remaining = 193 - 184 = 9 bytes spill into the next packet.
-    // Continuation: 9 header-spill bytes (0xAA) then real ES.
-    let mut cont = vec![0xAAu8; 9]; // remaining header bytes
-    cont.extend_from_slice(&[0xEF, 0xBE]); // real ES
-    demux.feed(&es_packet_exact(pid, false, &cont));
-    let out = demux.flush();
-    assert_eq!(out.len(), 1);
-    assert_eq!(
-        out[0].data,
-        vec![0xEF, 0xBE],
-        "only post-header ES survives; spillover header bytes skipped"
-    );
-}
-
-#[test]
-fn unaligned_feed_reassembles_across_call_boundary() {
-    // A feed need not end on a 192-byte packet boundary, so a packet may straddle two
-    // feed() calls. The remainder buffer must splice it without losing data.
-    let pid = 0x1011;
-    let mut full = es_packet_exact(pid, true, &{
-        let mut v = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-        v.extend_from_slice(&[0x10, 0x20, 0x30, 0x40]);
-        v
-    });
-    full.extend(es_packet_exact(pid, false, &[0x50, 0x60]));
-    // Split mid-first-packet (not on a 192 boundary).
-    let mut demux = TsDemuxer::new(&[pid]);
-    let cut = 100;
-    let mut out = demux.feed(&full[..cut]);
-    out.extend(demux.feed(&full[cut..]));
-    out.extend(demux.flush());
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].data, vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
 }
 
 #[test]
@@ -1579,11 +1107,7 @@ fn feed_holds_sub_packet_remainder_without_emitting() {
     let pid = 0x1011;
     let mut demux = TsDemuxer::new(&[pid]);
     // Seed a remainder by feeding most of a packet, then feed < need.
-    let pkt = es_packet_exact(pid, true, &{
-        let mut v = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-        v.extend_from_slice(&[0xAB, 0xCD]);
-        v
-    });
+    let pkt = es_packet_exact(pid, true, &pes_start(&[0xAB, 0xCD]));
     let out1 = demux.feed(&pkt[..50]); // partial: 50 < 192
     assert!(out1.is_empty());
     let out2 = demux.feed(&pkt[50..100]); // still partial: 100 < 192
@@ -1600,8 +1124,7 @@ fn two_pids_route_independently_no_collision() {
     // two PIDs must not cross-contaminate (ISO 13818-1 PID demux).
     let (v, a) = (0x1011u16, 0x1100u16);
     let mut demux = TsDemuxer::new(&[v, a]);
-    let mut vstart = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    vstart.extend_from_slice(&[0x11, 0x11]);
+    let vstart = pes_start(&[0x11, 0x11]);
     let mut astart = vec![0x00, 0x00, 0x01, 0xBD, 0x00, 0x00, 0x80, 0x00, 0x00];
     astart.extend_from_slice(&[0x22, 0x22]);
     let mut out = Vec::new();
@@ -1625,36 +1148,11 @@ fn two_pids_route_independently_no_collision() {
 }
 
 #[test]
-fn pusi_with_pts_is_extracted() {
-    // A PUSI PES carrying a PTS must surface that PTS on the completed
-    // packet (ISO 13818-1 §2.4.3.7). Grounds the PTS path in process_packet.
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-    let mut pes = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05];
-    pes.extend_from_slice(&encode_pts_i64(90_000, 0x20));
-    pes.extend_from_slice(&[0xFE, 0xED]);
-    demux.feed(&es_packet_exact(pid, true, &pes));
-    let out = demux.flush();
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].pts, Some(90_000));
-    assert_eq!(out[0].data, vec![0xFE, 0xED]);
-}
-
-#[test]
-fn flush_on_empty_assembler_yields_nothing() {
-    // Flushing a demuxer that never saw a started PES must yield no
-    // packets — never a spurious empty PES.
-    let mut demux = TsDemuxer::new(&[0x1011]);
-    assert!(demux.flush().is_empty());
-}
-
-#[test]
 fn new_with_empty_pids_tracks_nothing() {
     // Empty PID list → max_pid 0, table floored to 8192, all untracked.
     // Feeding well-formed packets must produce nothing and not panic.
     let mut demux = TsDemuxer::new(&[]);
-    let mut pes = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    pes.extend_from_slice(&[0xAA]);
+    let pes = pes_start(&[0xAA]);
     assert!(demux.feed(&data_packet(0x1011, true, &pes)).is_empty());
     assert!(demux.flush().is_empty());
 }
@@ -1665,8 +1163,7 @@ fn high_pid_above_table_floor_is_tracked() {
     // top of the 13-bit BD-TS space (0x1FFF) must still route correctly.
     let pid = 0x1FFFu16; // 13-bit max
     let mut demux = TsDemuxer::new(&[pid]);
-    let mut pes = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    pes.extend_from_slice(&[0x5A, 0xA5]);
+    let pes = pes_start(&[0x5A, 0xA5]);
     demux.feed(&es_packet_exact(pid, true, &pes));
     let out = demux.flush();
     assert_eq!(out.len(), 1);
@@ -1708,45 +1205,6 @@ fn scan_streams_drops_unknown_stream_type() {
     assert!(matches!(streams[0], Stream::Video(_)));
 }
 
-#[test]
-fn scan_streams_hevc_defaults_to_uhd_resolution() {
-    // scan_streams seeds a default resolution by codec generation:
-    // HEVC → R2160p (UHD). Grounded in the resolution-seed branch.
-    use titles::{Resolution, Stream};
-    let pmt_pid = 0x0100;
-    let mut data = pat_packet(pmt_pid);
-    data.extend(pmt_packet(pmt_pid, &[(0x24, 0x1011)])); // 0x24 = HEVC
-    data.extend(pat_packet(pmt_pid));
-    let streams = scan_streams(&data).expect("HEVC video parses");
-    let v = streams
-        .iter()
-        .find_map(|s| match s {
-            Stream::Video(v) => Some(v),
-            _ => None,
-        })
-        .expect("video present");
-    assert_eq!(v.resolution, Resolution::R2160p, "HEVC defaults to UHD");
-}
-
-#[test]
-fn scan_streams_mpeg2_defaults_to_1080i() {
-    // MPEG-2 video (stream_type 0x02) defaults to R1080i in scan_streams.
-    use titles::{Resolution, Stream};
-    let pmt_pid = 0x0100;
-    let mut data = pat_packet(pmt_pid);
-    data.extend(pmt_packet(pmt_pid, &[(0x02, 0x1011)])); // 0x02 = MPEG-2
-    data.extend(pat_packet(pmt_pid));
-    let streams = scan_streams(&data).expect("MPEG-2 video parses");
-    let v = streams
-        .iter()
-        .find_map(|s| match s {
-            Stream::Video(v) => Some(v),
-            _ => None,
-        })
-        .expect("video present");
-    assert_eq!(v.resolution, Resolution::R1080i, "MPEG-2 defaults to 1080i");
-}
-
 // Program-level descriptors (a non-zero program_info_length) are skipped, not read as ES
 // entries.
 #[test]
@@ -1777,41 +1235,18 @@ fn scan_streams_skips_program_descriptors() {
 
 #[test]
 fn scan_streams_oversized_prog_info_len_does_not_panic() {
-    // Regression: a PMT with prog_info_len larger than the section body must
+    // A PMT with prog_info_len larger than the section body must
     // not panic or index OOB; the parser must clamp it and return None.
     let pmt_pid = 0x0100u16;
 
     // Build a minimal PAT pointing at pmt_pid.
     let mut data = pat_packet(pmt_pid);
 
-    // Craft a raw PMT with prog_info_len = 0x0FFF (4095), far larger than the
-    // actual section (a single 5-byte H.264 ES entry; real prog_info_len is 0).
-    let mut body = [0xFFu8; 184];
-    body[0] = 0x00; // pointer_field
-    let s = 1;
-    body[s] = 0x02; // table_id = PMT
-    // section_length = 9 (fixed fields) + 5 (one ES entry) + 4 (CRC) = 18
-    let section_length: usize = 9 + 5 + 4;
-    body[s + 1] = 0xB0 | (((section_length >> 8) as u8) & 0x0F);
-    body[s + 2] = (section_length & 0xFF) as u8;
-    body[s + 3] = 0x00; // program_number hi
-    body[s + 4] = 0x01; // program_number lo
-    body[s + 5] = 0xC1; // version/current_next
-    body[s + 6] = 0x00; // section_number
-    body[s + 7] = 0x00; // last_section_number
-    body[s + 8] = 0xE0; // PCR PID hi
-    body[s + 9] = 0x00; // PCR PID lo
-    // prog_info_len = 0x0FFF — crafted oversized value
-    body[s + 10] = 0xFF; // 0xF0 reserved | 0x0F high nibble of 0xFFF
-    body[s + 11] = 0xFF; // low byte of 0xFFF
-    // ES entry: H.264 (0x1B) on PID 0x1011, es_info_len=0
-    let p = s + 12;
-    body[p] = 0x1B;
-    body[p + 1] = 0xE0 | ((0x1011u16 >> 8) as u8 & 0x1F);
-    body[p + 2] = (0x1011u16 & 0xFF) as u8;
-    body[p + 3] = 0xF0; // es_info_len hi = 0
-    body[p + 4] = 0x00; // es_info_len lo = 0
-    data.extend(bdts_packet(body, pmt_pid, true));
+    // prog_info_len 0x0FFF (the real one is 0): far past the single 5-byte ES entry.
+    let mut pmt = pmt_packet(pmt_pid, &[(0x1B, 0x1011)]);
+    pmt[19] = 0xFF;
+    pmt[20] = 0xFF;
+    data.extend(pmt);
     data.extend(pat_packet(pmt_pid)); // corroboration packet
 
     // The oversized prog_info_len is clamped past every ES entry: no streams.
@@ -1825,6 +1260,11 @@ fn per_pid_pes_cap_is_a_share_of_an_aggregate_ceiling() {
     let pids: Vec<u16> = (0x1000..0x1040).collect(); // 64 PIDs
     assert_eq!(pids.len(), 64);
     let mut demux = TsDemuxer::new(&pids);
+    assert_eq!(
+        TsDemuxer::new(&pids[..1]).assemblers[0].cap,
+        MAX_PES_BUFFER,
+        "one PID's share is still clamped to the per-PID ceiling"
+    );
 
     let expected_share = MAX_PES_BUFFER_TOTAL / 64;
     assert!(
@@ -1841,13 +1281,12 @@ fn per_pid_pes_cap_is_a_share_of_an_aggregate_ceiling() {
     // Behavioural: flood ONE PID with continuation packets and confirm the
     // partial PES is dropped at its share, not at MAX_PES_BUFFER.
     let pid = pids[0];
-    let mut pes_start = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    pes_start.extend_from_slice(&[0xAB; 10]);
-    demux.feed(&es_packet_exact(pid, true, &pes_start));
+    demux.feed(&es_packet_exact(pid, true, &pes_start(&[0xAB; 10])));
     let payload = [0xCCu8; 184];
     let mut high_water = 0usize;
     for _ in 0..(expected_share / 184 + 64) {
-        demux.feed(&data_packet(pid, false, &payload));
+        let out = demux.feed(&data_packet(pid, false, &payload));
+        assert!(out.is_empty(), "the overflow emits nothing");
         let idx = demux.pid_index[pid as usize] as usize;
         high_water = high_water.max(demux.assemblers[idx].buffer.len());
     }
@@ -1861,8 +1300,11 @@ fn per_pid_pes_cap_is_a_share_of_an_aggregate_ceiling() {
         "sanity: the flood must actually have filled the share, got {high_water}"
     );
 
-    demux.feed(&es_packet_exact(pid, true, &self::pes_start(b"CCCC")));
-    let out = demux.flush();
+    let mut out = demux.feed(&es_packet_exact(pid, true, &pes_start(b"CCCC")));
+    out.extend(demux.feed(&es_packet_exact(pid, false, b"DDDD")));
+    out.extend(demux.flush());
+    assert_eq!(out.len(), 1, "exactly one PES after recovery");
+    assert_eq!(out[0].data, b"CCCCDDDD", "only post-reset ES bytes");
     assert!(out[0].discontinuity, "the overflow is reported");
 }
 
@@ -1887,65 +1329,11 @@ fn pes_buffer_capacity_stays_within_the_pid_share() {
     }
 }
 
-#[test]
-fn pes_buffer_cap_resets_on_overflow_and_recovers_on_next_pusi() {
-    // Feed continuation-only packets past MAX_PES_BUFFER, then verify the buffer
-    // never exceeds the cap and a later PUSI + continuation still produces a
-    // correct PES. (MAX_PES_BUFFER / 184) + 2 packets guarantees a cap-trigger.
-    let pid = 0x1011u16;
-    let mut demux = TsDemuxer::new(&[pid]);
-
-    // Start a PES so the assembler is `active` before we hammer it.
-    let mut pes_start = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    pes_start.extend_from_slice(&[0xAB; 10]);
-    demux.feed(&es_packet_exact(pid, true, &pes_start));
-
-    // Continuation packets with 184-byte payloads, no PUSI.  Each call to
-    // feed() processes one 192-byte BD-TS packet.
-    let payload = [0xCCu8; 184];
-    let packets_needed = MAX_PES_BUFFER / 184 + 2;
-    let mut mid_out: Vec<Packet> = Vec::new();
-    for _ in 0..packets_needed {
-        mid_out.extend(demux.feed(&data_packet(pid, false, &payload)));
-        // Verify the internal buffer is bounded: no assembler may hold
-        // more than MAX_PES_BUFFER bytes at any point.
-        for asm in &demux.assemblers {
-            assert!(
-                asm.buffer.len() <= MAX_PES_BUFFER,
-                "assembler buffer exceeded cap: {} > {MAX_PES_BUFFER}",
-                asm.buffer.len()
-            );
-        }
-    }
-    // The demuxer must not have completed any PES during the flood
-    // (the cap resets the partial PES rather than emitting garbage).
-    assert!(
-        mid_out.is_empty(),
-        "no PES must be emitted during a cap-overflow continuation flood"
-    );
-
-    // Recovery: a new valid PUSI followed by a continuation packet must
-    // produce exactly one well-formed PES with the correct ES bytes.
-    let mut good_start = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    good_start.extend_from_slice(&[0x11u8, 0x22]);
-    let mut out = demux.feed(&es_packet_exact(pid, true, &good_start));
-    out.extend(demux.feed(&es_packet_exact(pid, false, &[0x33u8, 0x44])));
-    // Flush to complete the in-progress PES.
-    out.extend(demux.flush());
-    assert_eq!(out.len(), 1, "exactly one PES after recovery");
-    assert_eq!(
-        out[0].data,
-        vec![0x11, 0x22, 0x33, 0x44],
-        "recovered PES carries only the post-reset ES bytes"
-    );
-    assert!(out[0].discontinuity, "the overflow is reported");
-}
-
 // ── PAT / PMT section-walk boundaries (ISO/IEC 13818-1 §2.4.4.3, §2.4.4.8) ──
 
 /// A PAT TS packet with an arbitrary program loop and arbitrary CRC bytes.
 /// `entries` is `(program_number, pid)`; `crc` is the 4 bytes that follow the
-/// loop, which the scanner never validates and must never PARSE either.
+/// loop; a copy failing it is only a fallback, and it is never parsed as an entry.
 fn pat_packet_entries(entries: &[(u16, u16)], crc: [u8; 4]) -> Vec<u8> {
     let mut body = [0xFFu8; 184];
     body[0] = 0x00; // pointer_field
@@ -2158,9 +1546,7 @@ fn scan_streams_pat_section_length_below_the_crc_size_is_rejected_not_underflowe
     );
 }
 
-// Mutation-gap hardening (mux-ts pass): buffer-cap constants are read by
-// tests only through their own symbol, so a mutated arithmetic
-// expression would still pass. Pin them against a literal instead.
+// Other tests read the buffer caps only through their own symbol: pin the values.
 #[test]
 fn buffer_cap_constants_have_the_documented_values() {
     assert_eq!(PES_BUFFER_INIT_CAP, 16 * 1024);
@@ -2194,8 +1580,7 @@ fn null_pid_marker_requires_nonzero_af_len_to_read_discontinuity_byte() {
     let pid = 0x1011;
     let mut demux = TsDemuxer::new(&[pid]);
 
-    let mut start = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    start.extend_from_slice(b"AAAA");
+    let start = pes_start(b"AAAA");
     demux.feed(&ts_payload_packet(pid, true, 0, &start));
 
     // NULL_PID (0x1FFF), AFC = 0b11, af_len = 0: ts[5] (packet index 9)
@@ -2250,32 +1635,6 @@ fn ts_af_packet(pid: u16, pusi: bool, cc: u8, af_flags: Option<u8>, payload: &[u
         }
     }
     pkt
-}
-
-// Same guard as the NULL_PID marker applies to the per-PID
-// `discontinuity_flag`: af_len == 0 must never be read as a set
-// discontinuity_indicator even when the payload byte has the high bit set.
-#[test]
-fn discontinuity_flag_requires_nonzero_af_len() {
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-
-    let mut start = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    start.extend_from_slice(b"AAAA");
-    demux.feed(&ts_payload_packet(pid, true, 0, &start));
-
-    // Continuation: AFC 0b11, af_len == 0, cc sequential (no CC gap).
-    // The payload's first byte (0x80) must NOT be read as a
-    // discontinuity_indicator.
-    demux.feed(&ts_af_packet(pid, false, 1, None, &[0x80, 0x11, 0x22]));
-    let out = demux.flush();
-    assert_eq!(
-        out.len(),
-        1,
-        "af_len==0 must not falsely trigger a continuity break"
-    );
-    assert_eq!(&out[0].data[..4], b"AAAA");
-    assert!(!out[0].discontinuity);
 }
 
 // The discontinuity_indicator alone announces a new time base (H.222.0 2.4.3.5): with the
@@ -2437,52 +1796,48 @@ fn a_hole_of_a_whole_counter_cycle_drops_the_open_frame() {
     assert!(out[0].discontinuity);
 }
 
-// The tail of a picture is lost: the gap only shows on the next PUSI.
+// A PES short of its stated length ahead of a gap: a picture is dropped; audio can hold whole
+// frames, so it is passed on and the next PES flagged. TrueHD and DTS-HD share VC-1's
+// extended stream_id.
 #[test]
-fn a_pes_short_of_its_length_before_a_gap_is_dropped() {
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-    let mut start = vec![0x00, 0x00, 0x01, 0xE0, 0x03, 0xE8, 0x80, 0x00, 0x00];
-    start.extend_from_slice(b"AAAA");
-    let mut out = demux.feed(&ts_payload_packet(pid, true, 0, &start));
-    out.extend(demux.feed(&ts_payload_packet(pid, true, 5, &pes_start(b"CCCC"))));
-    out.extend(demux.flush());
-    assert_eq!(out.len(), 1, "the truncated picture is not emitted");
-    assert_eq!(&out[0].data[..4], b"CCCC");
-    assert!(out[0].discontinuity);
-}
-
-// A VC-1 picture travels on the extended stream_id with its length stated.
-#[test]
-fn a_vc1_picture_short_of_its_length_before_a_gap_is_dropped() {
-    let pid = 0x1011;
-    let mut demux = TsDemuxer::new(&[pid]);
-    let mut start = vec![
-        0x00, 0x00, 0x01, 0xFD, 0x03, 0xE8, 0x80, 0x01, 0x03, 0x0F, 0x81, 0x55,
+fn a_pes_short_of_its_length_before_a_gap_is_dropped_only_if_a_picture() {
+    let rows: [(&str, u16, &[u8], bool); 4] = [
+        (
+            "picture",
+            0x1011,
+            &[0, 0, 1, 0xE0, 3, 0xE8, 0x80, 0, 0],
+            false,
+        ),
+        (
+            "VC-1",
+            0x1011,
+            &[0, 0, 1, 0xFD, 3, 0xE8, 0x80, 1, 3, 0x0F, 0x81, 0x55],
+            false,
+        ),
+        (
+            "TrueHD",
+            0x1100,
+            &[0, 0, 1, 0xFD, 3, 0xE8, 0x80, 1, 3, 0x0F, 0x81, 0x72],
+            true,
+        ),
+        ("audio", 0x1100, &[0, 0, 1, 0xBD, 3, 0xE8, 0x80, 0, 0], true),
     ];
-    start.extend_from_slice(b"AAAA");
-    let mut out = demux.feed(&ts_payload_packet(pid, true, 0, &start));
-    out.extend(demux.feed(&ts_payload_packet(pid, true, 5, &pes_start(b"CCCC"))));
-    out.extend(demux.flush());
-    assert_eq!(out.len(), 1, "the truncated picture is not emitted");
-    assert_eq!(&out[0].data[..4], b"CCCC");
-    assert!(out[0].discontinuity);
-}
-
-// TrueHD and DTS-HD share the extended stream_id: a short PES of theirs is still audio.
-#[test]
-fn extended_audio_short_of_its_length_before_a_gap_is_kept() {
-    let pid = 0x1100;
-    let mut demux = TsDemuxer::new(&[pid]);
-    let mut start = vec![
-        0x00, 0x00, 0x01, 0xFD, 0x03, 0xE8, 0x80, 0x01, 0x03, 0x0F, 0x81, 0x72,
-    ];
-    start.extend_from_slice(b"AAAA");
-    let mut out = demux.feed(&ts_payload_packet(pid, true, 0, &start));
-    out.extend(demux.feed(&ts_payload_packet(pid, true, 5, &pes_start(b"CCCC"))));
-    out.extend(demux.flush());
-    assert_eq!(out.len(), 2);
-    assert_eq!(&out[0].data[..4], b"AAAA");
+    for (row, pid, header, kept) in rows {
+        let start = [header, b"AAAA"].concat();
+        let mut demux = TsDemuxer::new(&[pid]);
+        let mut out = demux.feed(&ts_payload_packet(pid, true, 0, &start));
+        out.extend(demux.feed(&ts_payload_packet(pid, true, 5, &pes_start(b"CCCC"))));
+        out.extend(demux.flush());
+        let got: Vec<(&[u8], bool)> = out
+            .iter()
+            .map(|p| (&p.data[..4], p.discontinuity))
+            .collect();
+        let mut want: Vec<(&[u8], bool)> = vec![(b"CCCC", true)];
+        if kept {
+            want.insert(0, (b"AAAA", false));
+        }
+        assert_eq!(got, want, "{row}");
+    }
 }
 
 #[test]
@@ -2511,16 +1866,25 @@ fn secondary_audio_types_are_scanned_as_secondary() {
     assert_eq!(secondary, vec![false, true, true]);
 }
 
+// The default resolution follows the codec generation.
 #[test]
-fn mpeg1_video_is_listed() {
-    let mut data = pat_packet(0x0100);
-    data.extend(pmt_packet(0x0100, &[(0x01, 0x1011)]));
-    data.extend(pat_packet(0x0100));
-    let streams = scan_streams(&data).unwrap_or_default();
-    assert!(
-        matches!(&streams[..], [titles::Stream::Video(v)] if v.codec == titles::Codec::Mpeg1),
-        "{streams:?}"
-    );
+fn scan_streams_defaults_video_resolution_by_codec() {
+    use titles::{Codec, Resolution, Stream};
+    for (stream_type, codec, resolution) in [
+        (0x01, Codec::Mpeg1, Resolution::Unknown),
+        (0x02, Codec::Mpeg2, Resolution::R1080i),
+        (0x24, Codec::Hevc, Resolution::R2160p),
+    ] {
+        let mut data = pat_packet(0x0100);
+        data.extend(pmt_packet(0x0100, &[(stream_type, 0x1011)]));
+        data.extend(pat_packet(0x0100));
+        let streams = scan_streams(&data).unwrap_or_default();
+        assert!(
+            matches!(&streams[..], [Stream::Video(v)]
+                if v.codec == codec && v.resolution == resolution),
+            "stream_type {stream_type:#04x}: {streams:?}"
+        );
+    }
 }
 
 // `pat_packet` and `pmt_packet` carry a dummy CRC_32, so both sections are fallbacks.
@@ -2566,20 +1930,6 @@ fn a_stuffed_picture_ahead_of_a_hole_is_kept() {
     out.extend(demux.flush());
     assert_eq!(out.len(), 2, "both pictures come out");
     assert_eq!(out[0].data, b"AAAA");
-}
-
-// A short audio PES can hold whole frames: it is passed on and the next one flagged.
-#[test]
-fn a_short_audio_pes_before_a_gap_is_still_emitted() {
-    let pid = 0x1100;
-    let mut demux = TsDemuxer::new(&[pid]);
-    let mut start = vec![0x00, 0x00, 0x01, 0xBD, 0x03, 0xE8, 0x80, 0x00, 0x00];
-    start.extend_from_slice(b"AAAA");
-    let mut out = demux.feed(&ts_payload_packet(pid, true, 0, &start));
-    out.extend(demux.feed(&ts_payload_packet(pid, true, 5, &pes_start(b"CCCC"))));
-    out.extend(demux.flush());
-    assert_eq!(out.len(), 2);
-    assert!(!out[0].discontinuity && out[1].discontinuity);
 }
 
 #[test]

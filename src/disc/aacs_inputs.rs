@@ -79,10 +79,8 @@ impl Disc {
             // change its header.
             let need = crate::aacs::mkb::mkb_prefix_end(&buf).err();
             let Some(need) = need.filter(|_| buf.len() >= want && want < MAX_BYTES) else {
-                // The prefix buffer is sized for the padded file; release the unused capacity.
-                let mut mkb = crate::aacs::mkb::trim_mkb(buf);
-                mkb.shrink_to_fit();
-                return Ok(mkb);
+                // The prefix buffer is sized for the padded file; this gives the rest back.
+                return Ok(crate::aacs::mkb::trim_mkb(buf));
             };
             want = (want * 2).max(need).min(MAX_BYTES);
         }

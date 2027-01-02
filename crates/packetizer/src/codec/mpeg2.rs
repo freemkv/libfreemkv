@@ -659,10 +659,8 @@ fn extract_seq_header(au: &[u8]) -> Option<Vec<u8>> {
 /// Parse frame rate code from sequence header.
 fn parse_frame_rate(hdr: &[u8]) -> Option<(u32, u32)> {
     let frame_rate_code = usize::from(hdr.get(7)? & 0x0F);
-    if frame_rate_code == 0 {
-        return None;
-    }
-    FRAME_RATES.get(frame_rate_code).copied()
+    // Code 0 is forbidden: the table's zero rate.
+    (FRAME_RATES.get(frame_rate_code).copied()).filter(|&(n, _)| n != 0)
 }
 
 // The first extension whose id nibble is `id`, from that byte on.

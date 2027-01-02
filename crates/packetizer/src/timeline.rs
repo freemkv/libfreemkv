@@ -34,7 +34,7 @@ pub(crate) const PTS_WRAP_NS: i64 = (1i64 << 33) * 100_000 / 9;
 pub(crate) const CLIP_START_TOLERANCE_NS: i64 = 250_000_000;
 
 /// MPLS 45 kHz tick → nanoseconds. PlayItem `in_time`/`out_time` are 45 kHz
-/// (`disc::Clip`, and `titles::mpls` divides by 45000.0 for the same reason).
+/// (`titles::Clip`, and `titles::mpls` divides by 45000.0 for the same reason).
 pub fn mpls_ticks_to_ns(ticks: u32) -> i64 {
     // Rounded as the PES PTS is, so a picture exactly on a mark compares equal to it.
     crate::codec::pts_to_ns(i64::from(ticks) * 2)
@@ -320,16 +320,9 @@ impl SeamPlan {
         if cum == 0 {
             return None;
         }
-        // Log both flags once here: `distinct < clips` reveals when clips share a
-        // feed span (a seamlessly branched title re-referencing one clip file).
-        let mut distinct_spans = 0usize;
-        let mut seen: Option<(u64, u64)> = None;
-        for c in &out {
-            if c.feed_span != seen {
-                distinct_spans += 1;
-                seen = c.feed_span;
-            }
-        }
+        // `distinct_spans < clips`: clips share a feed span (a seamlessly branched title).
+        let runs = out.chunk_by(|a, b| a.feed_span == b.feed_span).count();
+        let distinct_spans = runs - usize::from(out[0].feed_span.is_none());
 
         tracing::info!(
             target: "packetizer",
@@ -488,7 +481,7 @@ impl SeamPlan {
     /// Total playable duration (ns) — the sum of every clip's `out − in`. This
     /// is the length the title actually is, and what the output timeline must
     /// end at.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(test)]
     pub fn total_ns(&self) -> i64 {
         self.clips
             .iter()
@@ -608,8 +601,7 @@ impl SeamPlan {
             && let Some(run) = self.run_at_byte(b)
         {
             // One FILE can be referenced by several PlayItems sharing one feed span, so
-            // provenance narrows only to the RUN; timestamp then picks the reference —
-            // without it, frames past the first PlayItem's OUT were wrongly dropped.
+            // provenance narrows only to the RUN; timestamp then picks the reference.
             let found = self.clip_in_run_for(run, raw_ns);
             let c = self.clips[found];
             let placed = c.place(raw_ns);
@@ -681,7 +673,7 @@ impl SeamPlan {
         }
 
         // Invariant enforced directly, not just via heuristics: output must never run
-        // backwards (a stale cursor once caused 65s of uncounted rewind). Tolerance is
+        // backwards, as a stale cursor would make it. Tolerance is
         // DISCONTINUITY_BACKSTEP_NS (B-frame jitter); a failing candidate is rejected, or dropped.
         let rewinds = |c: &SeamClip| {
             let out = raw_ns.saturating_add(c.offset_ns);
@@ -837,11 +829,9 @@ impl TimelineContinuity {
     pub fn with_clips(clips: &[titles::Clip]) -> Self {
         // Only marks on the PES clock plan seams: marks on another clock (HD DVD XPL times)
         // would drop content the PTS wasn't measured against, so those keep inference.
-        let seams = if clips.iter().all(|c| c.marks_on_pes_clock) {
-            SeamPlan::from_clips(clips)
-        } else {
-            None
-        };
+        let seams = (clips.iter().all(|c| c.marks_on_pes_clock))
+            .then(|| SeamPlan::from_clips(clips))
+            .flatten();
         Self {
             seams,
             ..Self::new()

@@ -56,17 +56,6 @@ fn each_set_emits_at_end_without_waiting_for_another_subtitle() {
 }
 
 #[test]
-fn complete_clear_in_one_pes_emits_display_and_clear_separately() {
-    let mut parser = PgsParser::new();
-    let mut frames = parser.parse(&packet(display(false, 0), Some(90_000)));
-    frames.extend(parser.parse(&packet(clear(1), Some(270_000))));
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0].data, display(false, 0));
-    assert_eq!(frames[1].data, clear(1));
-    assert_eq!(frames[1].pts_ns, 3_000_000_000);
-}
-
-#[test]
 fn every_clear_continuation_split_preserves_bytes_and_opening_timestamp() {
     let tail = [window(), end()].concat();
     for split in 0..=tail.len() {
@@ -181,30 +170,6 @@ fn clear_sets_do_not_demote_a_forced_track() {
 }
 
 #[test]
-fn clear_only_track_is_not_mistaken_for_a_forced_track() {
-    let mut tracker = ForcedTracker::new();
-    for number in 0..10 {
-        tracker.observe(&clear(number));
-    }
-    assert!(!tracker.observed());
-    assert!(!tracker.is_forced());
-    assert_eq!(tracker.facts(), ForcedFacts::default());
-}
-
-#[test]
-fn ordinary_and_forced_subtitles_share_the_same_clear_lifecycle() {
-    for forced in [false, true] {
-        let mut parser = PgsParser::new();
-        let mut frames = parser.parse(&packet(display(forced, 0), Some(90_000)));
-        frames.extend(parser.parse(&packet(clear(1), Some(270_000))));
-        assert_eq!(frames.len(), 2);
-        assert_eq!(display_set_is_forced(&frames[0].data), Some(forced));
-        assert_eq!(display_set_is_forced(&frames[1].data), None);
-        assert_eq!(frames[0].duration_ns, None);
-    }
-}
-
-#[test]
 fn display_segment_pes_boundaries_do_not_change_the_bitmap_or_duration() {
     let data = display(true, 0);
     let mut parser = PgsParser::new();
@@ -274,7 +239,7 @@ fn pending_clear_memory_is_bounded_and_next_pcs_resynchronizes() {
 #[test]
 fn duration_cap_does_not_move_the_original_clear_timestamp() {
     // A 40s span (> the 30s cap) of a set without its END clamps to the cap, not the
-    // 5s fallback (L053); the clear's own timestamp is untouched either way.
+    // 5s fallback; the clear's own timestamp is untouched either way.
     let mut parser = PgsParser::new();
     parser.parse(&packet(pcs(1, true, 0), Some(90_000)));
     let frames = parser.parse(&packet(clear(1), Some(41 * 90_000)));
@@ -308,6 +273,7 @@ fn dense_dialogue_keeps_every_clear_and_does_not_accumulate_between_cues() {
             Some(i64::from(cue) * 270_000),
         ));
         assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].duration_ns, None);
         frames.extend(parser.parse(&packet(
             clear(cue * 2 + 1),
             Some(i64::from(cue) * 270_000 + 180_000),

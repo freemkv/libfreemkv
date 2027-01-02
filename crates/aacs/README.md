@@ -78,7 +78,10 @@ certificate and no private key is among them.
 | `derive` | From a device, processing, media or volume key down to the unit keys |
 | `variant` | The Media Key of an AACS 2.1 disc |
 | `content` | Blu-ray and UHD: units of 6144 bytes, and the bus encryption of a UHD drive |
+| `bus_removal` | Takes the bus encryption off what a UHD drive sends, where there is some |
 | `hddvd` | HD DVD: packs of 2048 bytes, and the files of its menus |
 | `segment` | The forensic segments of an AACS 2.1 disc |
+| `types` | The keys and ids, each a type of its own that hides its bytes in debug output |
+| `hex` | Keys and ids from hexadecimal digits |
 
 Part of [freemkv](https://github.com/freemkv/freemkv). MIT licence.

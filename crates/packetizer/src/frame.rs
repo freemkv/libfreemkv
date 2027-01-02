@@ -20,24 +20,19 @@ pub struct Packet {
     pub source: Option<SourcePos>,
     /// True when one or more packets for this stream were lost before this PES —
     /// a continuity break (CC gap, zeroed stretch or short PES) on a tracked PID,
-    /// or an externally-authored NULL-TS concealment marker (the mux itself no
-    /// longer emits such markers). This PES is the FIRST whose data is entirely
-    /// after the gap: a mid-frame loss drops the truncated partial and flags the
-    /// next complete PES; a loss on a PES boundary flags the PES starting after
-    /// it. Inter-coded video may reference lost data up to the next IRAP/IDR;
-    /// codec-parse consumers should drop forward to the next keyframe.
+    /// or an externally-authored NULL-TS concealment marker. This PES is the
+    /// FIRST whose data is entirely after the gap: a mid-frame loss drops the truncated partial
+    /// and flags the next complete PES; a loss on a PES boundary flags the PES starting after it.
+    /// Inter-coded video may reference lost data up to the next IRAP/IDR; codec-parse consumers
+    /// should drop forward to the next keyframe.
     pub discontinuity: bool,
 }
 
 /// Where a unit's first byte came from in the SOURCE address space.
 ///
-/// `byte` is the absolute byte offset of the unit's first byte within the
-/// source stream the producer emits (the decrypted sector stream / ISO);
-/// `sector` is that offset's 2048-byte logical sector (`byte / 2048`). One
-/// value, **stamped once at the demux seam and propagated unchanged** through
-/// every pipeline stage to the emitted frame — no stage recomputes it. This is
-/// the load-bearing column for a frame-accurate source index (random-access
-/// position) and is reusable for loss-to-timestamp mapping and seek indexing.
+/// An offset in the stream the producer emits (the decrypted sector stream / ISO), **stamped
+/// once at the demux seam and propagated unchanged** to the emitted frame, for source indexing
+/// and seeking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourcePos {
     /// Source logical sector (2048-byte) of the unit's first byte.

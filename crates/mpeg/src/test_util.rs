@@ -16,31 +16,21 @@ use titles::{
 /// A millisecond in nanoseconds.
 pub const MS: i64 = 1_000_000;
 
-/// A 13818-2 sequence header (4:3, bit_rate 0x3FFFF) with its sequence_extension (MP@ML).
-pub fn seq_header(w: u16, h: u16, frc: u8, vbv: u16, low_delay: bool) -> Vec<u8> {
-    let bits: u64 = (u64::from(w) << 52)
+/// A 13818-2 sequence header of 720 x `h` (4:3, 25 fps, bit_rate 0x3FFFF, vbv_buffer_size 112)
+/// with its sequence_extension (MP@ML).
+pub fn seq_header(h: u16) -> Vec<u8> {
+    let bits: u64 = (720 << 52)
         | (u64::from(h) << 40)
         | (2 << 36)
-        | (u64::from(frc) << 32)
+        | (3 << 32)
         | (0x3FFFF << 14)
         | (1 << 13)
-        | (u64::from(vbv & 0x3FF) << 3);
+        | (112 << 3);
     let mut v = vec![0, 0, 1, 0xB3];
     v.extend_from_slice(&bits.to_be_bytes());
     // extension id 1, profile_and_level 0x48, progressive 0, 4:2:0, no size/rate
-    // extensions, marker, vbv extension 0, low_delay, frame rate extensions 0.
-    v.extend_from_slice(&[
-        0,
-        0,
-        1,
-        0xB5,
-        0x14,
-        0x82,
-        0x00,
-        0x01,
-        0x00,
-        u8::from(low_delay) << 7,
-    ]);
+    // extensions, marker, vbv extension 0, low_delay 0, frame rate extensions 0.
+    v.extend_from_slice(&[0, 0, 1, 0xB5, 0x14, 0x82, 0x00, 0x01, 0x00, 0x00]);
     v
 }
 
@@ -148,8 +138,6 @@ pub fn fixture(o: &Opts) -> Fx {
         if let Some((kk, mark)) = k {
             aus.entry(kk).or_default().push((data.len(), mark));
         }
-        let seq = ev.len();
-        let _ = seq;
         ev.push((key_ns, track, pes_frame(track, pts, key, data)));
     };
     // Video: closed GOPs of 10, decode I0 P3 B1 B2 P6 B4 B5 P9 B7 B8, 25 fps.
@@ -177,7 +165,7 @@ pub fn fixture(o: &Opts) -> Fx {
         for (k, &(d, coding)) in order.iter().enumerate() {
             let mut data = Vec::new();
             if k == 0 {
-                data.extend(seq_header(720, 576, 3, 112, false));
+                data.extend(seq_header(576));
                 data.extend(gop_header());
             }
             let mark = data.len();
@@ -328,15 +316,6 @@ pub fn clear_ps_with_lead(mpeg1: bool, stuffing: usize, lead: usize) -> (Vec<u8>
         es.extend(test_es::mpeg2_pic(if k == 0 { 1 } else { 2 }, 3));
         es.resize(es.len() + 5_000, 0x55);
     }
-    let ts = |prefix: u8, t: u64| {
-        [
-            (prefix << 4) | (((t >> 29) & 0x0E) as u8) | 1,
-            (t >> 22) as u8,
-            1 | (((t >> 14) & 0xFE) as u8),
-            (t >> 7) as u8,
-            1 | (((t << 1) & 0xFE) as u8),
-        ]
-    };
     let mut out = Vec::new();
     let mut at = 0;
     let mut scr = 0u64;
@@ -357,7 +336,7 @@ pub fn clear_ps_with_lead(mpeg1: bool, stuffing: usize, lead: usize) -> (Vec<u8>
             let n = room.min(es.len() - at);
             let mut body = vec![0x40 | 0x20, 46]; // STD buffer: scale 1, 46 KiB
             match t {
-                Some(t) => body.extend_from_slice(&ts(0b0010, t)),
+                Some(t) => pack::push_timestamp(&mut body, 0b0010, t),
                 None => body.push(0x0F),
             }
             body.extend_from_slice(&es[at..at + n]);

@@ -134,9 +134,10 @@ pub fn descramble_sector(title_key: &[u8; 5], sector: &mut [u8]) {
 // A buffer that ends in between tries its last and first open mismatch once more.
 const RECRACK_RETRY_EVERY: u32 = 16;
 
-/// Descrambles many packs in place, re-cracking the title key on a VOB region boundary.
-/// `title_key` is a CACHE of the last crack: validated against the clear-header crib on every
-/// scrambled sector and re-cracked on a miss. A crib-less sector rides the cached key.
+/// Descrambles many packs in place and follows a change of the key, which it leaves in
+/// `title_key`. Packs that give a key away are checked against it; when it does not fit, a new one
+/// is searched for in the first such pack and then in every 16th. Other packs take the key in
+/// force at their place.
 pub fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) {
     // Consecutive crib mismatches: the first is re-cracked, then one in RECRACK_RETRY_EVERY.
     let mut mismatches_since_attempt: u32 = 0;
@@ -195,35 +196,29 @@ pub fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) {
 }
 
 // Gives the packs left scrambled since the key was last proven the `fresh` one, from the first
-// whose crib it opens. A later one whose crib it misses keeps the old key: a false crib.
+// whose crib it opens. One behind it whose crib it misses has a false crib: its place decides.
 fn rekey(
     buf: &[u8],
     later: &mut [Option<(u8, [u8; 5])>],
     unproven: &mut Vec<(usize, [u8; 10])>,
     fresh: &[u8; 5],
 ) {
-    let mut from = None;
-    let mut missed = Vec::new();
-    for (i, crib) in unproven.drain(..) {
-        let Some((at, _)) = later[i] else { continue };
+    let opens = |&(i, crib): &(usize, [u8; 10])| {
+        let Some((at, _)) = later[i] else {
+            return false;
+        };
         let mut copy = [0u8; 2048];
         copy.copy_from_slice(&buf[i * 2048..(i + 1) * 2048]);
         with_flags_at_0x14(&mut copy, usize::from(at), |s| {
             lfsr::descramble_sector(fresh, s)
         });
-        if copy[verify::CRIB_WINDOW] == crib {
-            from.get_or_insert(i);
-        } else {
-            missed.push(i);
-        }
-    }
+        copy[verify::CRIB_WINDOW] == crib
+    };
+    let from = unproven.iter().find(|u| opens(u)).map(|u| u.0);
+    unproven.clear();
     let Some(from) = from else { return };
-    for (i, slot) in later.iter_mut().enumerate().skip(from) {
-        if let Some((_, key)) = slot
-            && missed.binary_search(&i).is_err()
-        {
-            *key = *fresh;
-        }
+    for (_, key) in later[from..].iter_mut().flatten() {
+        *key = *fresh;
     }
 }
 
@@ -257,7 +252,7 @@ pub fn descramble_checked(buf: &mut [u8], title_key: &mut [u8; 5]) -> u64 {
             if now != held {
                 with_flags_at_0x14(&mut again, *at, |s| lfsr::descramble_sector(&now, s));
             }
-            if now != held && verify::placed(&again, *at) == Some(true) {
+            if now != held && verify::passed(&now, raw).is_some_and(|(n, crib)| n > 0 || crib) {
                 *pack = again;
             } else {
                 *pack = [0; 2048];
@@ -274,7 +269,7 @@ enum Step {
     Done,
     /// The cached key opened its crib.
     Proven,
-    /// Crib-less: left scrambled until the key at its place is settled.
+    /// Without a crib, or with a false one: left scrambled until the key at its place is settled.
     Waits,
     /// The cached key missed its crib (given here) between two re-cracks: left scrambled.
     Unproven([u8; 10]),
@@ -311,8 +306,9 @@ fn descramble_cribbed(
             *mismatches_since_attempt = 0;
             Step::Fresh
         }
+        // No key gives this crib, so the crib is wrong: its place says which key opens it.
+        None if *mismatches_since_attempt > 1 => Step::Waits,
         None => {
-            // No key gives this crib, so the crib is wrong and the cached key stays.
             lfsr::descramble_sector(title_key, chunk);
             Step::Done
         }
