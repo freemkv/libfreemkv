@@ -71,7 +71,7 @@ enum Ciphers {
     #[default]
     None,
     // And what undoes the encryption of the bus, if there is one.
-    Units(Vec<UnitCipher>, Option<Box<BusCipher>>),
+    Units(Vec<Option<UnitCipher>>, Option<Box<BusCipher>>),
     HdDvd(Mutex<Playlist>),
 }
 
@@ -136,15 +136,11 @@ impl Aacs {
             _ => path.clone().map_or(Files::Nowhere, Files::at),
         };
         // Nothing of a disc that was open before is true for this one.
-        *disc = Disc {
-            files,
-            path,
-            key_file,
-            ..Disc::new(disc.caching)
-        };
+        *disc = Disc::new(disc.caching);
+        (disc.files, disc.path, disc.key_file) = (files, path, key_file);
         let (ciphers, error) = match disc.open() {
             Ok(Content::Units(keys, bus)) => {
-                let keys = keys.iter().map(UnitCipher::new);
+                let keys = keys.iter().map(|key| key.as_ref().map(UnitCipher::new));
                 let bus = bus.as_ref().map(|key| Box::new(BusCipher::new(key)));
                 (Ciphers::Units(keys.collect(), bus), SUCCESS)
             }
@@ -178,22 +174,23 @@ impl Aacs {
     }
 
     // Decrypts an aligned unit with the key in use, or looks for the one that fits.
-    fn decrypt(&self, keys: &[UnitCipher], unit: &mut [u8]) -> bool {
+    fn decrypt(&self, keys: &[Option<UnitCipher>], unit: &mut [u8]) -> bool {
         let known = match keys {
             [_] => 0,
             _ => self.unit.load(Ordering::Relaxed),
         };
         if known != NOT_KNOWN {
-            return keys.get(known).is_some_and(|key| opens(key, unit));
+            let key = keys.get(known).and_then(Option::as_ref);
+            return key.is_some_and(|key| opens(key, unit));
         }
         self.search(keys, unit)
     }
 
     // Decrypts an aligned unit with the key that fits, and keeps to that key.
-    fn search(&self, keys: &[UnitCipher], unit: &mut [u8]) -> bool {
+    fn search(&self, keys: &[Option<UnitCipher>], unit: &mut [u8]) -> bool {
         keys.iter().enumerate().any(|(at, key)| {
             let mut copy = unit.to_vec();
-            let fits = opens(key, &mut copy);
+            let fits = key.as_ref().is_some_and(|key| opens(key, &mut copy));
             if fits {
                 unit.copy_from_slice(&copy);
                 // A title that was selected meanwhile stays.

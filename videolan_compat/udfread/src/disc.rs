@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_void};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
-use udf::{DirEntry, FileMap, FileSectorSource, Partition, SectorRead, UdfFs, VolumeDescriptor};
+use udf::{DirEntry, FileMap, FileSectorSource, Partition, SectorRead, UdfFs};
 
 use crate::BLOCK;
 use crate::log::Log;
@@ -134,14 +134,11 @@ impl Disc {
     pub fn open(mut input: Input, partition: Partition, log: &Arc<Log>) -> udf::Result<Self> {
         let fs = udf::open_partition(&mut input, partition)?;
         let root = items(fs.read_folder(&mut input, &fs.root)?);
-        let names = ids(&mut input);
-        let (volume_id, volume_set_id) =
-            names.unwrap_or_else(|| (fs.volume_id.clone(), *fs.volume_set_id()));
         Ok(Disc {
             log: Arc::clone(log),
             input: Mutex::new(Some(input)),
-            volume_id: mutf8(&volume_id),
-            volume_set_id,
+            volume_id: mutf8(&fs.volume_id),
+            volume_set_id: *fs.volume_set_id(),
             folders: Mutex::new(HashMap::from([(fs.root.meta_lba, Arc::new(root))])),
             fs,
         })
@@ -247,43 +244,6 @@ impl Disc {
         input.set_flags(0);
         done
     }
-}
-
-type Ids = (String, [u8; 128]);
-
-// The names of the volume and of its set as libudfread finds them. It wants all three descriptors
-// under one number, which ECMA-167 does not ask for. Where a sequence has no such set it goes on to
-// the reserve, and the last names count, which are others in an image of genisoimage.
-fn ids(input: &mut Input) -> Option<Ids> {
-    let mut last = None;
-    for reserve in [false, true] {
-        let found = udf::volume_descriptors(input, reserve).unwrap_or_default();
-        let mut whole: Option<(u32, Ids)> = None;
-        for set in found.chunk_by(|a, b| a.0 == b.0) {
-            let (number, mut names) = (set[0].0, None);
-            let (mut partition, mut logical) = (false, false);
-            for (_, descriptor) in set {
-                match descriptor {
-                    VolumeDescriptor::Primary {
-                        volume_id,
-                        volume_set_id,
-                    } => names = Some((volume_id.clone(), *volume_set_id)),
-                    VolumeDescriptor::Partition => partition = true,
-                    VolumeDescriptor::LogicalVolume => logical = true,
-                }
-            }
-            let Some(names) = names else { continue };
-            if !(partition && logical) {
-                last = Some(names);
-            } else if whole.as_ref().is_none_or(|w| number > w.0) {
-                whole = Some((number, names));
-            }
-        }
-        if let Some((_, names)) = whole {
-            return Some(names);
-        }
-    }
-    last
 }
 
 fn items(entries: Vec<DirEntry>) -> Folder {

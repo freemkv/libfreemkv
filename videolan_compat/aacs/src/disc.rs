@@ -106,9 +106,9 @@ impl Files {
 
 /// How the content is decrypted.
 pub enum Content {
-    /// The unit keys of a Blu-ray, none when they are not needed, and the key of what the drive puts
-    /// on top, if it does.
-    Units(Vec<[u8; 16]>, Option<[u8; 16]>),
+    /// The key of each unit of a Blu-ray as far as it is known, none when they are not needed, and
+    /// the key of what the drive puts on top, if it does.
+    Units(Vec<Option<[u8; 16]>>, Option<[u8; 16]>),
     HdDvd,
 }
 
@@ -187,7 +187,7 @@ impl Disc {
             .map_or(AacsVersion::V10, |cert| cert.version)
     }
 
-    fn unit_keys(&mut self, sealed: &[[u8; 16]]) -> Result<Vec<[u8; 16]>, c_int> {
+    fn unit_keys(&mut self, sealed: &[[u8; 16]]) -> Result<Vec<Option<[u8; 16]>>, c_int> {
         if sealed.is_empty() {
             return Ok(Vec::new());
         }
@@ -195,18 +195,18 @@ impl Disc {
             Ok(key) => {
                 let keys = sealed
                     .iter()
-                    .map(|unit| derive::decrypt_unit_key(&key, unit));
+                    .map(|unit| Some(derive::decrypt_unit_key(&key, unit)));
                 return Ok(keys.collect());
             }
             Err(e) => e,
         };
-        // In the order of the file, whatever their numbers are.
-        let given = self
-            .entry()
-            .map(|disc| disc.unit_keys.iter().map(|key| key.1));
-        let given: Vec<_> = given.into_iter().flatten().collect();
-        if !given.is_empty() {
-            return Ok(given);
+        if let Some(entry) = self.entry() {
+            let key = |unit| entry.unit_keys.iter().find(|key| key.0 == unit);
+            let units = (1..).take(sealed.len());
+            let given: Vec<_> = units.map(|unit| key(unit).map(|key| key.1)).collect();
+            if given.iter().any(Option::is_some) {
+                return Ok(given);
+            }
         }
         let version = self.version();
         let clear = (1..=sealed.len()).all(|unit| {

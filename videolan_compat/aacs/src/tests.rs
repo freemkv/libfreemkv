@@ -325,6 +325,25 @@ fn a_disc_without_limits_and_keys_opens_when_its_usage_files_say_so() {
     assert_eq!(unsafe { aacs_decrypt_unit(aacs.0, clear.as_mut_ptr()) }, 1);
 }
 
+// Whatever their order is in the key file.
+#[test]
+fn a_unit_key_of_the_key_file_is_for_the_unit_of_its_number() {
+    let test = Test::blu_ray();
+    let [a, b] = UNITS.map(|key| hex(&key));
+    test.keys(&format!("| U | 2-{b} | 1-{a}"));
+    let aacs = test.opened();
+    for (key, title) in UNITS.iter().zip(1..) {
+        unsafe { aacs_select_title(aacs.0, title) };
+        assert!(plays(&aacs, key, 1), "{title}");
+    }
+    test.keys(&format!("| U | 2-{b}"));
+    let aacs = test.opened();
+    for (key, title) in UNITS.iter().zip(1..) {
+        unsafe { aacs_select_title(aacs.0, title) };
+        assert_eq!(plays(&aacs, key, 1), title == 2, "{title}");
+    }
+}
+
 #[test]
 fn a_damaged_file_is_read_from_its_copy() {
     let test = Test::blu_ray();

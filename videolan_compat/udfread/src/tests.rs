@@ -424,12 +424,12 @@ fn the_names_of_the_disc_and_of_its_set() {
     disc.close();
 }
 
-// The second copy of the descriptors names another set, as in an image of genisoimage, which also
-// gives each descriptor a number of its own.
+// The reserve copy of the descriptors counts only when the main one is damaged (ECMA-167 3/8.4.2).
+// Here it names another set, as in an image of genisoimage.
 #[test]
-fn the_set_is_the_one_that_libudfread_names() {
+fn the_names_are_those_of_the_main_copy() {
     // The numbers of the partition, the logical volume and the primary descriptor.
-    for (numbers, counts) in [([2, 3, 0], 0xBB), ([1, 1, 1], 0xAA)] {
+    for numbers in [[2, 3, 0], [1, 1, 1]] {
         let mut bytes = image().0;
         for (copy, set) in [(32, 0xAA), (64, 0xBB)] {
             for (n, number) in numbers.into_iter().enumerate() {
@@ -450,7 +450,7 @@ fn the_set_is_the_one_that_libudfread_names() {
         let disc = open(memory(bytes));
         let mut got = [0u8; 128];
         let size = unsafe { udfread_get_volume_set_id(disc.0, got.as_mut_ptr().cast(), 128) };
-        assert_eq!((size, got), (128, [counts; 128]), "{numbers:?}");
+        assert_eq!((size, got), (128, [0xAA; 128]), "{numbers:?}");
         let name = unsafe { CStr::from_ptr(udfread_get_volume_id(disc.0)) };
         assert_eq!(name, c"MY_CD");
         disc.close();

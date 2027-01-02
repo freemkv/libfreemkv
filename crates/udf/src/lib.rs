@@ -25,7 +25,6 @@ pub use file::{File, FileMap};
 pub use file_sector_source::FileSectorSource;
 #[doc(hidden)]
 pub use mount::{ANCHOR_LBA, open_volume};
-pub use mount::{VolumeDescriptor, volume_descriptors};
 #[doc(hidden)]
 pub use names::parse_udf_name;
 #[doc(hidden)]

@@ -30,6 +30,8 @@ Without them nothing is printed until the program calls `udfread_set_log` or
 
 ## What differs from libudfread
 
+- The volume ID and the volume set ID are those of the main volume descriptors. The reserve copy counts
+  only when the main one is damaged.
 - A folder whose list is longer than 32 MiB cannot be opened.
 - Control characters are left out of names, and blanks at their ends.
 - `UDFREAD_PARTITION_FIRST` takes the partition that the volume names as its own, which is the first

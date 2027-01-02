@@ -878,9 +878,18 @@ fn a_blu_ray_image_has_the_files_of_the_folder() {
     assert_eq!(read(&mut img, "/BDMV/STREAM/00000.m2ts"), clip);
     let last = "/BDMV/AUXDATA/a longer name for sound 59.bdmv";
     assert_eq!(read(&mut img, last), [59; 10]);
-    let all = udf::volume_descriptors(&mut img, false).unwrap();
-    assert_eq!(all.len(), 3, "all are intact");
-    assert_eq!(all, udf::volume_descriptors(&mut img, true).unwrap());
+    // Both copies of the volume descriptors say the same. Their tags name their own sector.
+    let mut anchor = [0; SECTOR];
+    img.read_sectors(256, &mut anchor, true).unwrap();
+    let [main, reserve] = [20, 28].map(|at| {
+        let lba = u32::from_le_bytes(anchor[at..at + 4].try_into().unwrap());
+        let mut blocks = vec![0; 3 * SECTOR];
+        img.read_sectors(lba, &mut blocks, true).unwrap();
+        blocks
+    });
+    for (a, b) in main.chunks(SECTOR).zip(reserve.chunks(SECTOR)) {
+        assert!(a[0] != 0 && a[16..] == b[16..]);
+    }
 
     // The mirror takes over when the first metadata file is damaged.
     let entry = fs.partition_start() + 1;
