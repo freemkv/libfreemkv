@@ -26,6 +26,10 @@ fn title(streams: Vec<Stream>) -> DiscTitle {
     }
 }
 
+fn private(sub_id: u8, kind: PrivateKind) -> Option<Carriage> {
+    Some(Carriage::Private { sub_id, kind })
+}
+
 #[test]
 fn a_dvd_title_keeps_its_source_ids() {
     let t = title(vec![
@@ -53,37 +57,14 @@ fn a_dvd_title_keeps_its_source_ids() {
             base: 1
         })
     );
-    assert!(matches!(
-        p.carriage[3],
-        Some(Carriage::Private {
-            sub_id: 0x81,
-            kind: PrivateKind::Ac3
-        })
-    ));
-    assert!(matches!(
-        p.carriage[4],
-        Some(Carriage::Private {
-            sub_id: 0x89,
-            kind: PrivateKind::Dts
-        })
-    ));
-    assert!(matches!(
-        p.carriage[5],
-        Some(Carriage::Private {
-            sub_id: 0xA2,
-            kind: PrivateKind::Lpcm {
-                channels: 2,
-                rate: 48_000
-            }
-        })
-    ));
-    assert!(matches!(
-        p.carriage[6],
-        Some(Carriage::Private {
-            sub_id: 0x25,
-            kind: PrivateKind::Subpicture
-        })
-    ));
+    assert_eq!(p.carriage[3], private(0x81, PrivateKind::Ac3));
+    assert_eq!(p.carriage[4], private(0x89, PrivateKind::Dts));
+    let lpcm = PrivateKind::Lpcm {
+        channels: 2,
+        rate: 48_000,
+    };
+    assert_eq!(p.carriage[5], private(0xA2, lpcm));
+    assert_eq!(p.carriage[6], private(0x25, PrivateKind::Subpicture));
 }
 
 // J24 (coordinator JUDGEMENT): H.264/HEVC/VC-1 go through the excluded-track note until
@@ -131,13 +112,7 @@ fn a_full_range_is_no_stream_id() {
         p.report.skipped,
         vec![(9, SkipReason::NoStreamId), (18, SkipReason::NoStreamId)]
     );
-    assert_eq!(
-        p.carriage[1],
-        Some(Carriage::Private {
-            sub_id: 0x80,
-            kind: PrivateKind::Ac3
-        })
-    );
+    assert_eq!(p.carriage[1], private(0x80, PrivateKind::Ac3));
     assert_eq!(
         p.carriage[10],
         Some(Carriage::MpegAudio { stream_id: 0xC0 })
@@ -155,12 +130,7 @@ fn source_sub_ids_out_of_range_or_duplicated_are_reallocated() {
         audio(0xBD81, Codec::Ac3, SampleRate::S48, ""),
     ]);
     let p = plan(&t);
-    let ac3 = |sub_id| {
-        Some(Carriage::Private {
-            sub_id,
-            kind: PrivateKind::Ac3,
-        })
-    };
+    let ac3 = |sub_id| private(sub_id, PrivateKind::Ac3);
     assert_eq!(p.carriage[1], ac3(0x80), "0x89 is DTS range, not kept");
     assert_eq!(p.carriage[2], ac3(0x81), "first 0x81 keeps its id");
     assert_eq!(

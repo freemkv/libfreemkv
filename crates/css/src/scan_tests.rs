@@ -132,6 +132,20 @@ fn a_scan_whose_reads_all_fail_gives_the_first_error() {
         "{outcome:?}"
     );
     assert_eq!(src.reads.borrow().len(), 10, "an error does not end it");
+
+    // A source whose first failure differs from the later ones.
+    struct Failing(u32);
+    impl SectorRead for Failing {
+        fn capacity_sectors(&self) -> u32 {
+            0
+        }
+        fn read_sectors(&mut self, _: u32, _: &mut [u8], _: bool) -> io::Result<usize> {
+            self.0 += 1;
+            Err(io::Error::other(format!("failure {}", self.0)))
+        }
+    }
+    let outcome = crack_key_outcome(&mut Failing(0), &[(0, 10)], 1, None);
+    assert!(matches!(&outcome, CrackOutcome::Unreadable(e) if e.to_string() == "failure 1"));
 }
 
 // A refusal proves encryption; a long run of them ends the scan early.
@@ -267,4 +281,68 @@ fn a_scan_that_finds_a_key_still_says_what_it_missed() {
     let got = crack_rest(&mut src, &[(0, 4)], 1, None).unwrap();
     assert!(got.key.is_some());
     assert!(got.missed, "the locked sector was never inspected");
+    let scan = crack_key_scan(&mut src, &[(0, 4)], 1, None, MAX_TRIES);
+    assert!(scan.locked, "nor does the key hide that one was locked");
+}
+
+#[test]
+fn a_stop_ends_the_search_for_the_rest() {
+    let mut src = MockSource::new(0x00);
+    let r = crack_rest(&mut src, &[(0, 4)], 1, Some(&|| true));
+    assert!(matches!(r, Err(Error::Stopped)));
+}
+
+// An image cut off after `len` clear packs: reads past it are empty. Keeps the longest read.
+struct CutImage {
+    len: u32,
+    longest: usize,
+}
+
+impl SectorRead for CutImage {
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], _retry: bool) -> io::Result<usize> {
+        self.longest = self.longest.max(buf.len() / 2048);
+        let there = (self.len.saturating_sub(lba) as usize).min(buf.len() / 2048);
+        for pack in buf.chunks_mut(2048).take(there) {
+            pack.fill(0);
+            dvd_pack_header(pack, 0xE0);
+        }
+        Ok(there * 2048)
+    }
+}
+
+// Sectors a cut image lacks were not looked at, so the scan gives no clear verdict; what was
+// read is clear all the same.
+#[test]
+fn a_scan_past_the_end_of_an_image_is_lost() {
+    for (spans, lost) in [([(0, 200)], true), ([(0, 50)], false)] {
+        let mut src = CutImage {
+            len: 50,
+            longest: 0,
+        };
+        let got = crack_key_scan(&mut src, &spans, 4, None, MAX_TRIES);
+        assert!(matches!(got.outcome, CrackOutcome::Unencrypted));
+        assert_eq!(got.lost, lost, "{spans:?}");
+    }
+}
+
+#[test]
+fn a_scan_reads_no_more_than_its_budget() {
+    let mut src = CutImage {
+        len: 50,
+        longest: 0,
+    };
+    let got = crack_key_scan(&mut src, &[(0, 50)], 16, None, 4);
+    assert_eq!((got.tried, src.longest), (4, 4));
+}
+
+// 100 packs under no key that can be found, of which the scan keeps the first.
+#[test]
+fn a_scan_keeps_a_sample_of_the_packs_it_met() {
+    let mut src = MockSource::new(0x30);
+    let got = crack_key_scan(&mut src, &[(0, 100)], 16, None, MAX_TRIES);
+    assert_eq!(got.packs.len(), SCAN_PACKS * 2048);
 }

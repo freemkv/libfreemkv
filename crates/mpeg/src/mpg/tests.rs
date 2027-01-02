@@ -34,6 +34,21 @@ fn run(fx: &Fx) -> Run {
     }
 }
 
+// MPEG-2 video and the sound tracks alone: no LPCM, no subpictures.
+fn av() -> Opts {
+    Opts {
+        lpcm: false,
+        spu_tracks: 0,
+        ..Opts::default()
+    }
+}
+
+// The bytes fed to `track`.
+fn input_es(fx: &Fx, track: usize) -> Vec<u8> {
+    let frames = fx.input[&track].iter();
+    frames.flat_map(|f| f.1.iter().copied()).collect()
+}
+
 fn es_of(p: &Parsed, key: Key) -> Vec<u8> {
     p.pes
         .iter()
@@ -53,15 +68,11 @@ fn assert_replays(r: &Run, fx: &Fx) {
     );
 }
 
-// B1: an empty frame (a Matroska empty Block) is no AU: it never wedges its stream, and
+// An empty frame (a Matroska empty Block) is no AU: it never wedges its stream, and
 // every frame after it is written.
 #[test]
 fn an_empty_frame_never_wedges_its_stream() {
-    let mut fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let mut fx = fixture(&av());
     // An empty AC-3 frame, and an empty video frame after the first keyframe.
     for (track, key) in [(3, true), (0, false)] {
         let at = fx
@@ -75,24 +86,17 @@ fn an_empty_frame_never_wedges_its_stream() {
     }
     let r = run(&fx);
     for (track, key) in [(0usize, (0xE0u8, None)), (3, (0xBD, Some(0x80u8)))] {
-        let want: Vec<u8> = fx.input[&track]
-            .iter()
-            .flat_map(|f| f.1.iter().copied())
-            .collect();
+        let want = input_es(&fx, track);
         assert_eq!(es_of(&r.parsed, key).len(), want.len(), "{key:?} ES bytes");
     }
     assert_replays(&r, &fx);
 }
 
-// B1: user data ahead of the picture start code puts the commencement byte past any PES of
+// User data ahead of the picture start code puts the commencement byte past any PES of
 // a fresh pack; the AU is still written, its PTS in the PES that holds the picture start.
 #[test]
 fn a_picture_start_past_one_pack_is_written() {
-    let mut fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let mut fx = fixture(&av());
     for f in fx.frames.iter_mut().filter(|f| f.track == 0 && f.keyframe) {
         let at = replay::picture_start(&f.data);
         let mut user = vec![0, 0, 1, 0xB2];
@@ -101,10 +105,7 @@ fn a_picture_start_past_one_pack_is_written() {
     }
     let fx = rebuild_aus(fx);
     let r = run(&fx);
-    let want: Vec<u8> = fx.input[&0]
-        .iter()
-        .flat_map(|f| f.1.iter().copied())
-        .collect();
+    let want = input_es(&fx, 0);
     assert_eq!(es_of(&r.parsed, (0xE0, None)), want, "video ES bytes");
     assert_replays(&r, &fx);
 }
@@ -114,25 +115,33 @@ fn a_picture_start_past_one_pack_is_written() {
 // 0x14 off the first PES's flags, where CSS scrambling detection reads a VOB pack.
 #[test]
 fn no_pack_header_carries_stuffing() {
-    for o in [
-        Opts::default(),
-        Opts {
-            spu_tracks: 12,
-            ..Opts::default()
-        },
-        Opts {
-            i_size: 180_000,
-            ..Opts::default()
-        },
+    for (name, o) in [
+        ("default", Opts::default()),
+        // Design §2.4 (MPG2-6d): many subpictures with coincident PTS share one 0xBD buffer.
+        (
+            "12 subpicture tracks",
+            Opts {
+                spu_tracks: 12,
+                ..Opts::default()
+            },
+        ),
+        (
+            "180 KB I pictures",
+            Opts {
+                i_size: 180_000,
+                ..Opts::default()
+            },
+        ),
     ] {
+        println!("case: {name}"); // shown with a failure
         let fx = fixture(&o);
         let r = run(&fx);
         assert_replays(&r, &fx);
         for pk in r.out.as_chunks::<{ pack::PACK_BYTES }>().0 {
-            assert_eq!(pk[13] & 7, 0, "pack_stuffing_length");
+            assert_eq!(pk[13] & 7, 0, "{name}: pack_stuffing_length");
             assert!(
                 !css::is_scrambled_pack(pk),
-                "a clear pack reads as scrambled"
+                "{name}: a clear pack reads as scrambled"
             );
         }
     }
@@ -156,9 +165,7 @@ fn a_dvd_like_title_replays_clean_with_nothing_counted() {
 fn an_au_larger_than_its_buffer_is_counted_late() {
     let fx = fixture(&Opts {
         i_size: 300_000,
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
+        ..av()
     });
     let r = run(&fx);
     assert_replays(&r, &fx);
@@ -180,10 +187,7 @@ fn es_bytes_and_pts_round_trip_exactly() {
     ];
     let mut offset = None;
     for (track, key) in keys {
-        let want: Vec<u8> = fx.input[&track]
-            .iter()
-            .flat_map(|f| f.1.iter().copied())
-            .collect();
+        let want = input_es(&fx, track);
         assert_eq!(es_of(&r.parsed, key), want, "{key:?} ES bytes");
         let pts: Vec<u64> = r
             .parsed
@@ -219,10 +223,7 @@ fn es_bytes_and_pts_round_trip_exactly() {
                 ir.extend(f.data);
             }
         }
-        let want: Vec<u8> = fx.input[&track]
-            .iter()
-            .flat_map(|f| f.1.iter().copied())
-            .collect();
+        let want = input_es(&fx, track);
         assert_eq!(ir, native_depth(want), "LPCM {sub:#x} round trip");
     }
 }
@@ -279,7 +280,7 @@ fn every_lpcm_pes_holds_whole_sample_groups() {
     let fx = fixture(&Opts::default());
     let r = run(&fx);
     for (sub, bits) in [(0xA0u8, 16u8), (0xA1, 24)] {
-        let unit = super::pstd::lpcm_unit_for_test(2, bits);
+        let unit = packetizer::codec::lpcm::dvd_unit_bytes(2, bits);
         for x in r.parsed.pes.iter().filter(|x| x.key == (0xBD, Some(sub))) {
             assert_eq!(x.es.len() % unit, 0, "LPCM {sub:#x}: {} B", x.es.len());
             assert_eq!(
@@ -419,13 +420,10 @@ fn rebuild_aus(mut fx: Fx) -> Fx {
             2 => Some(((0xD0, None), 0)),
             3 => Some(((0xBD, Some(0x80)), 0)),
             4 => Some(((0xBD, Some(0x88)), 0)),
-            t if matches!(fx.title.streams[t], DiscStream::Subtitle(_)) => {
-                let DiscStream::Subtitle(s) = &fx.title.streams[t] else {
-                    unreachable!()
-                };
-                Some(((0xBD, Some(s.pid as u8)), 0))
-            }
-            _ => None,
+            t => match &fx.title.streams[t] {
+                DiscStream::Subtitle(s) => Some(((0xBD, Some(s.pid as u8)), 0)),
+                _ => None,
+            },
         };
         if let Some((k, mark)) = key {
             aus.entry(k).or_default().push((f.data.len(), mark));
@@ -462,18 +460,7 @@ fn audio_leading_video_sets_the_origin() {
     assert_eq!(first_video, Some(ORIGIN_TICKS as u64 + 2 * 90_000));
 }
 
-// Design §2.4 (MPG2-6d): many subpictures with coincident PTS share the one 0xBD buffer.
-#[test]
-fn many_subpicture_streams_share_the_private_buffer() {
-    let fx = fixture(&Opts {
-        spu_tracks: 12,
-        ..Opts::default()
-    });
-    let r = run(&fx);
-    assert_replays(&r, &fx);
-}
-
-// A high-rate burst: 250 KB I pictures raise the per-pack rate, never the delay past 1 s.
+// A high-rate burst: 180 KB I pictures raise the per-pack rate, never the delay past 1 s.
 #[test]
 fn a_high_rate_burst_raises_the_pack_rate() {
     let fx = fixture(&Opts {
@@ -507,10 +494,7 @@ fn the_ps_demuxer_reads_the_output_back() {
         (3, (0xBD, Some(0x80u8))),
         (7, (0xBD, Some(0x20))),
     ] {
-        let want: Vec<u8> = fx.input[&track]
-            .iter()
-            .flat_map(|f| f.1.iter().copied())
-            .collect();
+        let want = input_es(&fx, track);
         assert_eq!(got.get(&key), Some(&want), "{key:?}");
     }
 }
@@ -535,6 +519,8 @@ fn a_short_input_is_written_and_nothing_is_an_error() {
     let mut empty = MpgSink::create(Vec::new(), &fx.title).unwrap();
     let e = empty.finish().unwrap_err();
     assert_eq!(e.downcast::<crate::Error>().unwrap(), crate::Error::Empty);
+    // A failed finish stays failed: a retry is not an Ok on a truncated stream.
+    assert!(empty.finish().is_err());
 }
 
 // Video before the first keyframe is dropped (nothing decodes without it), as tsmux does.
@@ -562,25 +548,19 @@ fn video_before_the_first_keyframe_is_dropped() {
         .map(|e| e.field("dropped"))
         .collect();
     assert_eq!(dropped, [Some("1")]);
+    // Video dropped ahead of the first keyframe is not a lost track.
+    assert!(sink.undelivered_streams().is_empty());
     let out = sink.mux.take().unwrap().into_writer();
     let parsed = replay::parse(&out).unwrap();
-    let want: Vec<u8> = fx.input[&0]
-        .iter()
-        .flat_map(|f| f.1.iter().copied())
-        .collect();
-    assert_eq!(es_of(&parsed, (0xE0, None)), want);
+    assert_eq!(es_of(&parsed, (0xE0, None)), input_es(&fx, 0));
 }
 
 // A Matroska-style source keeps the sequence header in codec_private: it is put back ahead
 // of the first picture.
 #[test]
 fn a_sequence_header_from_codec_private_is_restored() {
-    let mut fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
-    let seq = seq_header(720, 576, 3, 112, false);
+    let mut fx = fixture(&av());
+    let seq = seq_header(576);
     fx.title.codec_privates[0] = Some(seq.clone());
     for f in fx.frames.iter_mut().filter(|f| f.track == 0 && f.keyframe) {
         let at = replay::picture_start(&f.data);
@@ -600,7 +580,7 @@ fn write_owned_is_byte_identical_to_write() {
         audio_lead_ms: 200,
         ..Opts::default()
     });
-    let seq = seq_header(720, 576, 3, 112, false);
+    let seq = seq_header(576);
     fx.title.codec_privates[0] = Some(seq);
     for f in fx.frames.iter_mut().filter(|f| f.track == 0 && f.keyframe) {
         let at = replay::picture_start(&f.data);
@@ -621,29 +601,12 @@ fn write_owned_is_byte_identical_to_write() {
     assert!(owned == borrowed, "write_owned output differs from write");
 }
 
-// §7 unit: vbv_buffer_size and the palette line parse.
-#[test]
-fn vbv_and_palette_parse() {
-    assert_eq!(
-        vbv_bytes(&seq_header(720, 576, 3, 112, false)),
-        Some(112 * 2048)
-    );
-    let p = titles::dvd_streams::format_palette(&[[0, 0x80, 0x80, 0x80]; 16], 720, 576);
-    assert!(idx_palette(&p).is_some());
-    assert_eq!(idx_palette(b"palette: 000000"), None);
-}
-
 // Design §2.3 (MPG4-1b) and MPG2-11: a slideshow DVD, I at 0 s and P at 5 s with audio between.
 // The hold cap releases, the P gets DTS_last + 1 (no duplicate), both counted; the replay
 // allows exactly the counted AUs.
 #[test]
 fn a_slideshow_is_counted_not_refused() {
-    let base = fixture(&Opts {
-        secs: 6,
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let base = fixture(&Opts { secs: 6, ..av() });
     let mut frames: Vec<Frame> = base
         .frames
         .iter()
@@ -651,11 +614,7 @@ fn a_slideshow_is_counted_not_refused() {
         .cloned()
         .collect();
     let pic = |coding: u8, seq: bool| {
-        let mut d = if seq {
-            seq_header(720, 576, 3, 112, false)
-        } else {
-            Vec::new()
-        };
+        let mut d = if seq { seq_header(576) } else { Vec::new() };
         d.extend(test_es::mpeg2_pic(coding, 3));
         d.resize(20_000, 0x55);
         d
@@ -684,11 +643,7 @@ fn a_slideshow_is_counted_not_refused() {
 // always an MPEG-2 program stream (design §4, J6).
 #[test]
 fn mpeg1_video_is_stream_type_1() {
-    let mut fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let mut fx = fixture(&av());
     if let DiscStream::Video(v) = &mut fx.title.streams[0] {
         v.codec = Codec::Mpeg1;
     }
@@ -762,11 +717,7 @@ fn lpcm_pts_reanchor_on_every_frame() {
 // interleave by 3 s is held until the audio catches up; nothing is late.
 #[test]
 fn a_lagging_audio_interleave_is_waited_for() {
-    let base = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let base = fixture(&av());
     let mut frames = base.frames.clone();
     let key = |f: &Frame| {
         if f.track == 0 {
@@ -786,11 +737,7 @@ fn a_lagging_audio_interleave_is_waited_for() {
 // extension whose base is not carried is reported once its packets arrive (J23).
 #[test]
 fn skipped_tracks_are_dropped_and_an_orphan_extension_is_reported() {
-    let mut fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let mut fx = fixture(&av());
     fx.title
         .streams
         .push(DiscStream::Subtitle(subtitle_stream(0x1200, Codec::Pgs)));
@@ -819,12 +766,7 @@ fn skipped_tracks_are_dropped_and_an_orphan_extension_is_reported() {
 // the origin window is left out and reported, as the map no longer can describe it.
 #[test]
 fn a_declared_only_extension_is_neither_waited_for_nor_described() {
-    let base = fixture(&Opts {
-        secs: 14,
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let base = fixture(&Opts { secs: 14, ..av() });
     let fx = rebuild_aus(Fx {
         frames: base
             .frames
@@ -857,11 +799,7 @@ fn a_declared_only_extension_is_neither_waited_for_nor_described() {
     assert!(sh[12..].chunks(3).all(|e| e[0] != 0xD0), "no 0xD0 bound");
 
     // First seen after the origin window: left out, and reported once its packets arrive.
-    let late = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let late = fixture(&av());
     let frames: Vec<Frame> = late
         .frames
         .iter()
@@ -887,11 +825,7 @@ fn a_declared_only_extension_is_neither_waited_for_nor_described() {
 // The replayer is not vacuous: tampered output fails it (design §7 "never more").
 #[test]
 fn the_replayer_rejects_tampered_streams() {
-    let fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let fx = fixture(&av());
     let r = run(&fx);
     // MS-16: shrink the video bound in the system header (and first PES) to 16 KiB.
     let mut p = replay::parse(&r.out).unwrap();
@@ -934,35 +868,43 @@ fn the_replayer_rejects_tampered_streams() {
 }
 
 // Design §4 step 3: without a map, 0xD0-0xD7 are classified by sync — `0x7FF` ext_syncword
-// is an extension, `0xFFF` an ordinary MPEG audio stream (a foreign PS with audio at 0xD2).
+// is an extension, `0xFFF` an ordinary audio stream (as at 0xD2); mid-frame, the first sync counts.
 #[test]
 fn without_a_map_d0_streams_are_classified_by_sync() {
-    let mut ps = Vec::new();
-    let pack2 = [0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8];
-    let pes = |id: u8, data: &[u8]| {
-        let mut p = vec![0, 0, 1, id, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1];
-        p.extend_from_slice(data);
-        let len = (p.len() - 6) as u16;
-        p[4..6].copy_from_slice(&len.to_be_bytes());
-        p
-    };
-    ps.extend_from_slice(&pack2);
-    let mut v = seq_header(720, 576, 3, 112, false);
-    v.extend(test_es::mpeg2_pic(1, 3));
-    ps.extend(pes(0xE0, &v));
-    ps.extend(pes(0xC0, &[0xFF, 0xFD, 0xC4, 0x00, 0, 0]));
-    ps.extend(pes(0xD0, &[0x7F, 0xF1, 0x23, 0x45]));
-    ps.extend(pes(0xD2, &[0xFF, 0xFD, 0xC4, 0xC0, 0, 0]));
+    let ps = scan_pack(
+        &[
+            (0xE0, scan_video()),
+            (0xC0, vec![0xFF, 0xFD, 0xC4, 0x00, 0, 0]),
+            (0xD0, vec![0x12, 0x34, 0x00, 0x7F, 0xF1, 0x23, 0x45]),
+            (0xD2, vec![0xFF, 0xFD, 0xC4, 0xC0, 0, 0]),
+        ],
+        None,
+    );
     let s = scan::scan_streams(&ps).unwrap();
-    let ids: Vec<(u16, bool)> = s
+    assert_eq!(
+        audio_flags(&s),
+        vec![(0xC0, false), (0xD0, true), (0xD2, false)]
+    );
+    assert!(matches!(&s[3], DiscStream::Audio(a) if a.channels == AudioChannels::Mono));
+}
+
+// `(pid, is an MPEG-2 extension)` of each audio stream.
+fn audio_flags(streams: &[DiscStream]) -> Vec<(u16, bool)> {
+    streams
         .iter()
         .filter_map(|x| match x {
             DiscStream::Audio(a) => Some((a.pid, a.is_mp2_extension())),
             _ => None,
         })
-        .collect();
-    assert_eq!(ids, vec![(0xC0, false), (0xD0, true), (0xD2, false)]);
-    assert!(matches!(&s[3], DiscStream::Audio(a) if a.channels == AudioChannels::Mono));
+        .collect()
+}
+
+fn entry(stream_type: u8, stream_id: u8, descriptors: Vec<u8>) -> pack::PsmEntry {
+    pack::PsmEntry {
+        stream_type,
+        stream_id,
+        descriptors,
+    }
 }
 
 // A pack of one MPEG-2 PES per `(stream_id, payload)`, PTS 90 000, for scan tests.
@@ -982,7 +924,7 @@ fn scan_pack(pes: &[(u8, Vec<u8>)], map: Option<&[u8]>) -> Vec<u8> {
 }
 
 fn scan_video() -> Vec<u8> {
-    let mut v = seq_header(720, 576, 3, 112, false);
+    let mut v = seq_header(576);
     v.extend(test_es::mpeg2_pic(1, 3));
     v
 }
@@ -999,46 +941,16 @@ fn scan_sets_the_video_display_aspect() {
     );
 }
 
-// Design §4 step 3: without a map, a `0xD0-0xD7` packet that starts mid-frame is classified
-// by the first sync word in its bytes, not by its first two bytes.
-#[test]
-fn sync_classification_finds_the_first_sync() {
-    let ps = scan_pack(
-        &[
-            (0xE0, scan_video()),
-            (0xC0, vec![0xFF, 0xFD, 0xC4, 0x00, 0, 0]),
-            (0xD0, vec![0x12, 0x34, 0x00, 0x7F, 0xF1, 0x23, 0x45]),
-        ],
-        None,
-    );
-    let s = scan::scan_streams(&ps).unwrap();
-    assert!(
-        matches!(&s[2], DiscStream::Audio(a) if a.is_mp2_extension()),
-        "{:?}",
-        s[2]
-    );
-}
-
 // MS-23 / design §4 step 3: the map pairs an extension with its base by
 // hierarchy_embedded_layer_index, wherever the base sits in the map.
 #[test]
 fn the_map_pairs_an_extension_by_its_embedded_layer_index() {
+    let ext = pack::hierarchy_descriptor(pack::HIERARCHY_EXTENSION, 3, 2).to_vec();
+    let base = pack::hierarchy_descriptor(pack::HIERARCHY_BASE, 2, 0).to_vec();
     let e = [
-        pack::PsmEntry {
-            stream_type: 0x02,
-            stream_id: 0xE0,
-            descriptors: vec![],
-        },
-        pack::PsmEntry {
-            stream_type: 0x04,
-            stream_id: 0xD1,
-            descriptors: pack::hierarchy_descriptor(pack::HIERARCHY_EXTENSION, 3, 2).to_vec(),
-        },
-        pack::PsmEntry {
-            stream_type: 0x04,
-            stream_id: 0xC1,
-            descriptors: pack::hierarchy_descriptor(pack::HIERARCHY_BASE, 2, 0).to_vec(),
-        },
+        entry(0x02, 0xE0, vec![]),
+        entry(0x04, 0xD1, ext),
+        entry(0x04, 0xC1, base),
     ];
     let m = pack::psm(&[], &e).unwrap();
     let ps = scan_pack(
@@ -1050,14 +962,7 @@ fn the_map_pairs_an_extension_by_its_embedded_layer_index() {
         Some(&m),
     );
     let s = scan::scan_streams(&ps).unwrap();
-    let audio: Vec<(u16, bool)> = s
-        .iter()
-        .filter_map(|x| match x {
-            DiscStream::Audio(a) => Some((a.pid, a.is_mp2_extension())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(audio, vec![(0xD1, true), (0xC1, false)]);
+    assert_eq!(audio_flags(&s), vec![(0xD1, true), (0xC1, false)]);
 }
 
 // Design §4 step 3 (MPEG audio: "header + mc_header"): a 13818-3 multichannel base reports
@@ -1079,29 +984,11 @@ fn mpeg_audio_channels_come_from_the_mc_header() {
     );
 }
 
-#[test]
-fn a_map_with_a_bad_crc_is_ignored() {
-    let e = [pack::PsmEntry {
-        stream_type: 0x02,
-        stream_id: 0xE0,
-        descriptors: vec![],
-    }];
-    let mut m = pack::psm(&[], &e).unwrap();
-    assert!(scan::parse_map(&m).is_some());
-    let n = m.len();
-    m[n - 1] ^= 1;
-    assert!(scan::parse_map(&m).is_none());
-}
-
 // An extension listed before its base still routes to the base's output, so the base keeps
 // its hierarchy descriptor.
 #[test]
 fn an_extension_ahead_of_its_base_still_finds_it() {
-    let mut fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let mut fx = fixture(&av());
     fx.title.streams.swap(1, 2);
     let sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
     let ext = sink
@@ -1119,47 +1006,11 @@ fn an_extension_ahead_of_its_base_still_finds_it() {
     ));
 }
 
-// A source that never spans the 1 s origin window cannot grow the window without bound.
-#[test]
-fn the_origin_window_is_byte_capped() {
-    let fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
-    let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
-    let f = pes_frame(1, VIDEO_START_NS, true, vec![0x55; 1 << 20]);
-    for _ in 0..(HOLD_CAP_BYTES >> 20) + 2 {
-        sink.write(&f).unwrap();
-    }
-    assert!(sink.offset.is_some(), "the origin was never forced");
-    assert!(sink.window_bytes <= HOLD_CAP_BYTES);
-}
-
-// A failed finish stays failed: a retry is not an Ok on a truncated stream.
-#[test]
-fn a_second_finish_after_an_error_is_an_error() {
-    let fx = fixture(&Opts::default());
-    let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
-    assert!(sink.finish().is_err());
-    assert!(sink.finish().is_err());
-}
-
 // One 0xBD entry in the map expands to the FMKV sub-streams once, however often it is listed.
 #[test]
 fn repeated_private_map_entries_do_not_multiply_tracks() {
-    let mut e = vec![pack::PsmEntry {
-        stream_type: 0x02,
-        stream_id: 0xE0,
-        descriptors: vec![],
-    }];
-    for _ in 0..40 {
-        e.push(pack::PsmEntry {
-            stream_type: 0x06,
-            stream_id: 0xBD,
-            descriptors: vec![],
-        });
-    }
+    let mut e = vec![entry(0x02, 0xE0, vec![])];
+    e.extend((0..40).map(|_| entry(0x06, 0xBD, vec![])));
     let subs: Vec<pack::SubStreamInfo> = (0x80..0x84)
         .map(|sub_id| pack::SubStreamInfo {
             sub_id,
@@ -1179,7 +1030,7 @@ fn repeated_private_map_entries_do_not_multiply_tracks() {
 #[test]
 fn scanned_sd_video_takes_its_standards_colour() {
     let colour = |h: u16| {
-        let mut v = seq_header(720, h, 3, 112, false);
+        let mut v = seq_header(h);
         v.extend(test_es::mpeg2_pic(1, 3));
         let s = scan::scan_streams(&scan_pack(&[(0xE0, v)], None)).unwrap();
         match &s[0] {
@@ -1196,7 +1047,7 @@ fn scanned_sd_video_takes_its_standards_colour() {
 // A sequence_display_extension that signals BT.709 wins over the SD line count.
 #[test]
 fn scanned_sd_video_keeps_its_signalled_colour() {
-    let mut v = seq_header(720, 480, 3, 112, false);
+    let mut v = seq_header(480);
     v.extend([0, 0, 1, 0xB5, 0x23, 1, 1, 1, 0, 0, 0, 0]);
     v.extend(test_es::mpeg2_pic(1, 3));
     let s = scan::scan_streams(&scan_pack(&[(0xE0, v)], None)).unwrap();
@@ -1228,14 +1079,7 @@ fn a_clip_join_pts_reset_continues_the_timeline() {
         lpcm: false,
         ..Opts::default()
     });
-    let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
-    for _clip in 0..2 {
-        for f in &fx.frames {
-            sink.write(f).expect("write");
-        }
-    }
-    sink.finish().expect("finish");
-    let out = sink.into_writer();
+    let out = write_mpg(&fx.title, &[&fx.frames[..], &fx.frames[..]].concat());
     let parsed = replay::parse(&out).expect("parses");
     let pts: Vec<u64> = parsed
         .pes
@@ -1252,16 +1096,15 @@ fn a_clip_join_pts_reset_continues_the_timeline() {
 // to 0 and counted, never wrapped through a negative-to-unsigned cast.
 #[test]
 fn a_timestamp_below_the_origin_is_clamped_and_counted() {
-    let fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let fx = fixture(&av());
     let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
     let mut f = pes_frame(1, VIDEO_START_NS, true, vec![0x55; 1 << 20]);
     for _ in 0..(HOLD_CAP_BYTES >> 20) + 2 {
         sink.write(&f).unwrap();
     }
+    // A source that never spans the 1 s origin window cannot grow it without bound.
+    assert!(sink.offset.is_some(), "the origin was never forced");
+    assert!(sink.window_bytes <= HOLD_CAP_BYTES);
     assert_eq!(sink.counters().origin_saturated, 0);
     f.pts = VIDEO_START_NS - 3_000 * MS;
     f.data = vec![0x55; 64];
@@ -1297,7 +1140,7 @@ fn the_system_header_states_the_bounds() {
 // The sequence_extension's vbv_buffer_size_extension carries the high bits of the buffer size.
 #[test]
 fn vbv_extension_bits_extend_the_size() {
-    let mut h = seq_header(720, 576, 3, 112, false);
+    let mut h = seq_header(576);
     let e = h.windows(4).position(|w| w == [0, 0, 1, 0xB5]).unwrap() + 4;
     h[e + 4] = 2;
     assert_eq!(vbv_bytes(&h), Some(((2u64 << 10) | 112) * 2048));
@@ -1325,12 +1168,7 @@ fn the_base_rate_follows_the_picture_height() {
 #[test]
 fn the_mp2_stream_type_follows_the_header_id_bit() {
     let stream_type = |id_byte: u8| {
-        let mut fx = fixture(&Opts {
-            lpcm: false,
-            spu_tracks: 0,
-            secs: 2,
-            ..Opts::default()
-        });
+        let mut fx = fixture(&Opts { secs: 2, ..av() });
         fx.title.streams.truncate(2);
         for f in fx.frames.iter_mut().filter(|f| f.track == 1) {
             f.data[1] = id_byte;
@@ -1424,11 +1262,6 @@ fn an_unmapped_scan_orders_tracks_and_labels_private_audio() {
 // whose base is itself an extension.
 #[test]
 fn a_map_pairing_an_extension_with_the_wrong_base_drops_it() {
-    let entry = |stream_type, stream_id, descriptors| pack::PsmEntry {
-        stream_type,
-        stream_id,
-        descriptors,
-    };
     let e = [
         entry(0x02, 0xE0, vec![]),
         entry(
@@ -1459,25 +1292,13 @@ fn a_map_pairing_an_extension_with_the_wrong_base_drops_it() {
         Some(&m),
     );
     let s = scan::scan_streams(&ps).unwrap();
-    let pids: Vec<u16> = s
-        .iter()
-        .filter_map(|x| match x {
-            DiscStream::Audio(a) => Some(a.pid),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(pids, vec![0xC0, 0xC1]);
+    assert_eq!(audio_flags(&s), vec![(0xC0, false), (0xC1, false)]);
 }
 
 // The pack clock never moves back, so a return from damaged timestamps must land after them.
 #[test]
 fn a_damaged_forward_jump_does_not_strand_the_rest() {
-    let mut fx = fixture(&Opts {
-        secs: 3,
-        spu_tracks: 0,
-        lpcm: false,
-        ..Opts::default()
-    });
+    let mut fx = fixture(&Opts { secs: 3, ..av() });
     let video = fx.frames.iter_mut().filter(|f| f.track == 0);
     for f in video.skip(20).take(2) {
         f.pts += 600_000 * MS;
@@ -1499,11 +1320,7 @@ fn a_damaged_forward_jump_does_not_strand_the_rest() {
 
 #[test]
 fn the_origin_window_charges_tiny_frames() {
-    let fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let fx = fixture(&av());
     let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
     let f = pes_frame(1, VIDEO_START_NS, true, vec![0x55]);
     for _ in 0..1000 {
@@ -1648,31 +1465,13 @@ fn video_that_never_reached_a_keyframe_is_undelivered() {
     }
     sink.finish().unwrap();
     assert_eq!(sink.undelivered_streams(), vec![0]);
-
-    // Control: video dropped ahead of the first keyframe is not a lost track.
-    let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
-    let early = fx
-        .frames
-        .iter()
-        .find(|f| f.track == 0 && !f.keyframe)
-        .unwrap();
-    sink.write(early).unwrap();
-    for f in &fx.frames {
-        sink.write(f).unwrap();
-    }
-    sink.finish().unwrap();
-    assert!(sink.undelivered_streams().is_empty());
 }
 
 #[test]
 fn a_mapped_aac_stream_is_left_out_with_a_warning() {
     use packetizer::test_util::mp2::{STEREO_256, write};
-    let entry = |stream_type, stream_id| pack::PsmEntry {
-        stream_type,
-        stream_id,
-        descriptors: Vec::new(),
-    };
-    let map = pack::psm(&[], &[entry(0x02, 0xE0), entry(0x0F, 0xC0)]).unwrap();
+    let e = [entry(0x02, 0xE0, vec![]), entry(0x0F, 0xC0, vec![])];
+    let map = pack::psm(&[], &e).unwrap();
     let adts = vec![0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x1F, 0xFC, 0, 0, 0];
     let ps = scan_pack(&[(0xE0, scan_video()), (0xC0, adts)], Some(&map));
     let (s, events) = crate::testlog::capture(|| scan::scan_streams(&ps).unwrap());
@@ -1725,15 +1524,7 @@ fn a_second_palette_is_reported() {
 
 #[test]
 fn an_inconsistent_map_is_not_called_a_crc_failure() {
-    let mut m = pack::psm(
-        &[],
-        &[pack::PsmEntry {
-            stream_type: 0x02,
-            stream_id: 0xE0,
-            descriptors: vec![],
-        }],
-    )
-    .unwrap();
+    let mut m = pack::psm(&[], &[entry(0x02, 0xE0, vec![])]).unwrap();
     // program_stream_info_length past the end, under a CRC_32 that is right.
     m[9] = 0xF0;
     let n = m.len() - 4;
@@ -1754,28 +1545,15 @@ fn an_inconsistent_map_is_not_called_a_crc_failure() {
 // Marks on a third of the clip's file: more is dropped than kept, and the mux is whole.
 #[test]
 fn a_half_shown_clip_finishes() {
-    let mut fx = fixture(&Opts {
-        secs: 12,
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let mut fx = fixture(&Opts { secs: 12, ..av() });
     fx.title.clips = vec![clip("00001", 202_500, 382_500)];
-    let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
-    for f in &fx.frames {
-        sink.write(f).expect("write");
-    }
-    sink.finish().expect("finishes");
+    write_mpg(&fx.title, &fx.frames);
 }
 
 // Frames of one damaged far time say nothing about how much the window holds.
 #[test]
 fn far_timestamps_do_not_close_the_origin_window() {
-    let fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
+    let fx = fixture(&av());
     let video = fx.frames.iter().find(|f| f.track == 0).unwrap();
     for n in [1, 2] {
         let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
@@ -1791,41 +1569,12 @@ fn far_timestamps_do_not_close_the_origin_window() {
     }
 }
 
-// One sound frame with a damaged early time must not push the whole title back.
+// One damaged PES time, on one sound frame or several, must not push the whole title back.
 #[test]
-fn a_lone_early_timestamp_is_not_the_start() {
-    let mut fx = fixture(&Opts {
-        lpcm: false,
-        spu_tracks: 0,
-        ..Opts::default()
-    });
-    for f in &mut fx.frames {
-        f.pts += 199_500 * MS;
-    }
-    let mut early = fx.frames.iter().find(|f| f.track == 1).unwrap().clone();
-    early.pts = 100_000 * MS;
-    fx.frames.insert(0, early);
-    let r = run(&fx);
-    let first_video = r
-        .parsed
-        .pes
-        .iter()
-        .find(|x| x.key.0 == 0xE0)
-        .and_then(|x| x.pts)
-        .expect("video");
-    assert!(first_video <= ORIGIN_TICKS as u64 + 90_000, "{first_video}");
-}
-
-// One damaged PES time stamps several sound frames: they are not the title's start.
-#[test]
-fn a_run_of_early_timestamps_is_not_the_start() {
+fn early_timestamps_are_not_the_start() {
     // `n` frames of the first sound track, 24 ms apart from `from`, ahead of a late title.
     let early = |from: i64, n: i64| {
-        let mut fx = fixture(&Opts {
-            lpcm: false,
-            spu_tracks: 0,
-            ..Opts::default()
-        });
+        let mut fx = fixture(&av());
         for f in &mut fx.frames {
             f.pts += 199_500 * MS;
         }
@@ -1839,16 +1588,23 @@ fn a_run_of_early_timestamps_is_not_the_start() {
         fx.frames.splice(0..0, stamped);
         fx
     };
-    let r = run(&early(180_000 * MS, 2));
-    let first_video = r
-        .parsed
-        .pes
-        .iter()
-        .find(|x| x.key.0 == 0xE0)
-        .and_then(|x| x.pts)
-        .expect("video");
-    assert!(first_video <= ORIGIN_TICKS as u64 + 90_000, "{first_video}");
-    assert_eq!(r.counters.origin_dropped, 2);
+    for (from, n) in [(100_000 * MS, 1), (180_000 * MS, 2)] {
+        let r = run(&early(from, n));
+        let first_video = r
+            .parsed
+            .pes
+            .iter()
+            .find(|x| x.key.0 == 0xE0)
+            .and_then(|x| x.pts)
+            .expect("video");
+        assert!(
+            first_video <= ORIGIN_TICKS as u64 + 90_000,
+            "{n} early frames: {first_video}"
+        );
+        if n == 2 {
+            assert_eq!(r.counters.origin_dropped, 2);
+        }
+    }
     // Over a second of them is a real start.
     assert_eq!(run(&early(188_000 * MS, 50)).counters.origin_dropped, 0);
 }
@@ -1858,6 +1614,7 @@ fn a_stray_byte_does_not_lose_the_palette() {
     let clean = titles::dvd_streams::format_palette(&[[0, 0x80, 0x80, 0x80]; 16], 720, 576);
     let stray = [&b"# \xFF\n"[..], &clean[..]].concat();
     assert!(idx_palette(&stray).is_some());
+    assert_eq!(idx_palette(b"palette: 000000"), None);
     assert_eq!(idx_palette(&stray), idx_palette(&clean));
 }
 
@@ -1865,12 +1622,7 @@ fn a_stray_byte_does_not_lose_the_palette() {
 #[test]
 fn a_track_emptied_by_the_marks_is_named() {
     for (shift, want) in [(100_000 * MS, vec![4usize]), (0, vec![])] {
-        let mut fx = fixture(&Opts {
-            secs: 12,
-            lpcm: false,
-            spu_tracks: 0,
-            ..Opts::default()
-        });
+        let mut fx = fixture(&Opts { secs: 12, ..av() });
         fx.title.clips = vec![clip("00001", 0, 13 * 45_000)];
         let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
         for f in &mut fx.frames {

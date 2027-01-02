@@ -33,27 +33,13 @@ fn reconstructs_monotonic_display_pts_from_one_anchor_per_gop() {
     let dur = 41_708_333i64;
     let mut r = SparsePtsReorder::new();
     let mut got: Vec<i64> = Vec::new();
-    // GOP 1: anchor on the I at t=0.
-    for (k, (ct, pts)) in [(I, Some(0i64)), (P, None), (B, None), (P, None), (B, None)]
-        .into_iter()
-        .enumerate()
-    {
-        let out = r.push(pts, frame(ct, k == 0));
-        got.extend(out.iter().map(|f| f.pts_ns));
-    }
-    // GOP 2: anchor on the I at t = 5*dur (its true display time).
-    for (k, (ct, pts)) in [
-        (I, Some(5 * dur)),
-        (P, None),
-        (B, None),
-        (P, None),
-        (B, None),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let out = r.push(pts, frame(ct, k == 0));
-        got.extend(out.iter().map(|f| f.pts_ns));
+    // The second GOP's I is anchored at its true display time, 5 frames on.
+    for anchor in [0, 5 * dur] {
+        for (k, ct) in [I, P, B, P, B].into_iter().enumerate() {
+            let pts = (k == 0).then_some(anchor);
+            let out = r.push(pts, frame(ct, k == 0));
+            got.extend(out.iter().map(|f| f.pts_ns));
+        }
     }
     got.extend(r.flush().iter().map(|f| f.pts_ns));
 
@@ -155,26 +141,6 @@ fn calibration_discounts_the_held_gops_leading_display_offset() {
     }
     got.extend(r.flush().iter().map(|f| f.pts_ns));
     assert_eq!(&got[..4], &[2 * dur, 0, dur, 3 * dur]);
-}
-
-#[test]
-fn no_pts_collisions_within_a_gop() {
-    use CodingType::*;
-    // Every frame distinct in DISPLAY order — the property the mkv muxer
-    // needs so a decoder can derive monotonic DTS.
-    let mut r = SparsePtsReorder::new();
-    let mut all: Vec<i64> = Vec::new();
-    for gop in 0..3 {
-        for (k, ct) in [I, P, B, P, B].into_iter().enumerate() {
-            let pts = (k == 0).then_some(gop as i64 * 5 * 41_708_333);
-            all.extend(r.push(pts, frame(ct, k == 0)).iter().map(|f| f.pts_ns));
-        }
-    }
-    all.extend(r.flush().iter().map(|f| f.pts_ns));
-    let mut sorted = all.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    assert_eq!(sorted.len(), all.len(), "no two frames share a display PTS");
 }
 
 #[test]
@@ -312,41 +278,24 @@ fn a_gop_of_a_few_pictures_does_not_retime_the_next_one() {
 }
 
 #[test]
-fn a_first_gop_without_a_timestamp_is_placed_before_the_next() {
+fn untimed_opening_gops_are_placed_before_the_first_clock() {
     use CodingType::*;
-    let next = 1_000_000_000;
-    let mut r = SparsePtsReorder::new();
-    let mut out = Vec::new();
-    for anchor in [None, Some(next)] {
-        for (k, ct) in [I, P, P].into_iter().enumerate() {
-            let pts = anchor.filter(|_| k == 0);
-            out.extend(r.push(pts, frame(ct, k == 0)));
+    for (untimed, next) in [(1, 1_000_000_000), (2, 600_000_000_000)] {
+        let mut r = SparsePtsReorder::new();
+        let mut out = Vec::new();
+        for anchor in std::iter::repeat_n(None, untimed).chain([Some(next)]) {
+            for (k, ct) in [I, P, P].into_iter().enumerate() {
+                let pts = anchor.filter(|_| k == 0);
+                out.extend(r.push(pts, frame(ct, k == 0)));
+            }
         }
+        out.extend(r.flush());
+        let pts: Vec<i64> = out.iter().map(|f| f.pts_ns).collect();
+        assert_eq!(pts.len(), 3 * (untimed + 1), "{untimed} untimed");
+        let first = next - 3 * untimed as i64 * FALLBACK_FRAME_DUR_NS;
+        assert_eq!(pts[0], first, "{untimed} untimed");
+        assert!(pts.windows(2).all(|w| w[0] < w[1]), "{pts:?}");
     }
-    out.extend(r.flush());
-    let pts: Vec<i64> = out.iter().map(|f| f.pts_ns).collect();
-    assert_eq!(pts.len(), 6);
-    assert_eq!(pts[0], next - 3 * FALLBACK_FRAME_DUR_NS);
-    assert!(pts.windows(2).all(|w| w[0] < w[1]), "{pts:?}");
-}
-
-#[test]
-fn a_run_of_untimed_opening_gops_is_placed_before_the_first_clock() {
-    use CodingType::*;
-    let next = 600_000_000_000;
-    let mut r = SparsePtsReorder::new();
-    let mut out = Vec::new();
-    for anchor in [None, None, Some(next)] {
-        for (k, ct) in [I, P, P].into_iter().enumerate() {
-            let pts = anchor.filter(|_| k == 0);
-            out.extend(r.push(pts, frame(ct, k == 0)));
-        }
-    }
-    out.extend(r.flush());
-    let pts: Vec<i64> = out.iter().map(|f| f.pts_ns).collect();
-    assert_eq!(pts.len(), 9);
-    assert_eq!(pts[0], next - 6 * FALLBACK_FRAME_DUR_NS);
-    assert!(pts.windows(2).all(|w| w[0] < w[1]), "{pts:?}");
 }
 
 #[test]

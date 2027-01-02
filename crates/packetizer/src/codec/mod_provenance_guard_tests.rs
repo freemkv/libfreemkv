@@ -1,8 +1,5 @@
-//! Every emitted frame must carry the source byte offset of the packet it came from. That
-//! invariant held only for video for as long as it existed: several audio/subtitle parsers
-//! built frames with `source: None`, so a multi-clip title fell back to inferring the clip
-//! from timestamps — which made branched titles run minutes long. This is a brace-balanced
-//! scan of the tree, as a test.
+//! Every emitted frame must carry the source byte offset of the packet it came from, or a
+//! multi-clip title has to infer the clip from timestamps. A brace-balanced scan, as a test.
 
 /// Every parser module's source, checked for an `AccessUnit` built without a
 /// source. Paired with `every_codec_module_is_covered` below, which fails
@@ -44,12 +41,6 @@ const NON_PARSER_MODULES: &[&str] = &[
 // Strip line comments before scanning: a comment merely mentioning `source: None` isn't a
 // construction.
 fn code_only(src: &str) -> String {
-    // The guard itself constructs no AccessUnit; it only talks about them, in
-    // prose and in string literals. Scanning its own body matches both.
-    let src = match src.find("mod provenance_guard") {
-        Some(i) => &src[..i],
-        None => src,
-    };
     src.lines()
         .map(|l| match l.find("//") {
             // Not inside a string literal: no quote before the slashes.

@@ -214,7 +214,7 @@ fn a_small_mkb_is_searched_on_the_calling_thread() {
     let slots: Vec<_> = (0..8).map(|i| (16, 0x1100 + (i << 8))).collect();
     let mkb = mkb_of(&slots, &[[0; 16]; 8]);
     KEY_EXPANSIONS.with(|c| c.set(0));
-    assert!(recover_dk_position(&mkb, &[0xFF; 16], 1).is_none());
+    assert!(recover_dk_position(&mkb, &[0xFF; 16], 8).is_none());
     assert!(KEY_EXPANSIONS.with(|c| c.get()) >= 8);
 }
 

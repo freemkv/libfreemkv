@@ -120,6 +120,16 @@ fn only_a_unit_without_any_limit_is_unencrypted() {
         !of(&[(0x0111, 0x0100, &[7; 9]), (0x0101, 0x0100, &free)]),
         "online"
     );
+    assert!(
+        !of(&[(0x0101, 0x0100, &free), (0x0111, 0x0100, &[7; 9])]),
+        "online, said behind the Basic CCI"
+    );
+    let mut cut = usage_file(&[(0x0101, 0x0100, &free), (0x0111, 0x0100, &[7; 9])]);
+    cut.truncate(16 + 6 + free.len() + 8);
+    assert!(
+        !is_unencrypted(&cut, AacsVersion::V10),
+        "a block is cut off"
+    );
     for (at, value) in [
         (0, 0b101),
         (0, 0),

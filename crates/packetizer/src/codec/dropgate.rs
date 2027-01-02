@@ -17,6 +17,7 @@
 const TRACK_VERDICT_MIN_AUS: u64 = 200;
 
 /// Per-track drop bookkeeping shared by the audio codec parsers.
+#[derive(Default)]
 pub(crate) struct DropTally {
     /// Static codec label for log lines (e.g. `"dts"`, `"ac3"`).
     codec: &'static str,
@@ -42,13 +43,7 @@ impl DropTally {
     pub(crate) fn new(codec: &'static str) -> Self {
         Self {
             codec,
-            kept: 0,
-            dropped: 0,
-            verified_dropped: 0,
-            edge: 0,
-            early: 0,
-            dropped_dur_ns: 0,
-            poisoned: false,
+            ..Self::default()
         }
     }
 
@@ -59,8 +54,8 @@ impl DropTally {
         self.poisoned
     }
 
-    /// Access units dropped as undecodable so far. [`Self::log_summary`] reports it, the audio
-    /// parsers expose it, and the LPCM parser warns on the first drop by it.
+    /// Access units dropped as undecodable so far. [`Self::log_summary`] reports it, and the
+    /// LPCM parser warns on the first drop by it.
     pub(crate) fn dropped_frames(&self) -> u64 {
         self.dropped
     }
@@ -75,6 +70,7 @@ impl DropTally {
     }
 
     /// Total decoded duration (ns) of dropped AUs — the audio silence introduced.
+    #[cfg(test)]
     pub(crate) fn dropped_duration_ns(&self) -> u64 {
         self.dropped_dur_ns
     }
@@ -104,8 +100,29 @@ impl DropTally {
     /// verdict. `reason` is a short static label for the check that failed.
     pub(crate) fn record_drop(&mut self, pts_ns: i64, dur_ns: i64, bytes: usize, reason: &str) {
         self.verified_dropped += 1;
-        self.record_drop_common(pts_ns, dur_ns, bytes, reason);
+        self.record_collateral_drop(pts_ns, dur_ns, bytes, reason);
         self.maybe_poison();
+    }
+
+    // A unit cut by the end of the stream or by a gap: logged and counted as dropped, but no
+    // loss of its own (a clean join or title end looks the same).
+    pub(crate) fn record_edge_drop(
+        &mut self,
+        pts_ns: i64,
+        dur_ns: i64,
+        bytes: usize,
+        reason: &str,
+    ) {
+        self.record_collateral_drop(pts_ns, dur_ns, bytes, reason);
+        self.excuse_last();
+    }
+
+    // Excuse the drop just recorded: it opened in the fragment a gap left behind.
+    pub(crate) fn excuse_last(&mut self) {
+        // Before the first kept unit `early` already excuses it.
+        if self.kept > 0 {
+            self.edge += 1;
+        }
     }
 
     // Collateral: caused by another AU's corruption (TrueHD resync-forward, or an
@@ -118,33 +135,6 @@ impl DropTally {
         bytes: usize,
         reason: &str,
     ) {
-        self.record_drop_common(pts_ns, dur_ns, bytes, reason);
-    }
-
-    // A unit cut by the end of the stream or by a gap: logged and counted as dropped, but no
-    // loss of its own (a clean join or title end looks the same).
-    pub(crate) fn record_edge_drop(
-        &mut self,
-        pts_ns: i64,
-        dur_ns: i64,
-        bytes: usize,
-        reason: &str,
-    ) {
-        // Before the first kept unit the common count already excuses it.
-        if self.kept > 0 {
-            self.edge += 1;
-        }
-        self.record_drop_common(pts_ns, dur_ns, bytes, reason);
-    }
-
-    // Excuse the drop just recorded: it opened in the fragment a gap left behind.
-    pub(crate) fn excuse_last(&mut self) {
-        if self.kept > 0 {
-            self.edge += 1;
-        }
-    }
-
-    fn record_drop_common(&mut self, pts_ns: i64, dur_ns: i64, bytes: usize, reason: &str) {
         self.dropped += 1;
         if self.kept == 0 {
             self.early += 1;

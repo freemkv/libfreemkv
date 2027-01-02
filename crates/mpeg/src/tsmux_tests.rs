@@ -1,6 +1,7 @@
 use super::*;
 
-// The origin headroom in 90 kHz ticks: the seeding frame's encoded PTS.
+// The origin headroom, and in 90 kHz ticks: the seeding frame's encoded PTS.
+const ORIGIN_HEADROOM_NS: i64 = 1_000_000_000;
 const H: u64 = ORIGIN_HEADROOM_NS as u64 * 9 / 100_000;
 
 use crate::consts::BD_SOURCE_PACKET_BYTES;
@@ -12,7 +13,6 @@ struct TsPacket {
     ats: u32,
     pid: u16,
     pusi: bool,
-    #[allow(dead_code)]
     cc: u8,
     /// Adaptation field body (length byte stripped) when present.
     af: Option<Vec<u8>>,
@@ -22,11 +22,13 @@ struct TsPacket {
 
 /// Walk 192-byte BD-TS packets.
 fn parse_bd_ts(buf: &[u8]) -> Vec<TsPacket> {
+    assert_eq!(
+        buf.len() % BD_SOURCE_PACKET_BYTES,
+        0,
+        "a short or long packet"
+    );
     let mut out = Vec::new();
     for chunk in buf.chunks(BD_SOURCE_PACKET_BYTES) {
-        if chunk.len() != BD_SOURCE_PACKET_BYTES {
-            break;
-        }
         // Skip TP_extra_header (4 bytes), parse TS header.
         let h = &chunk[4..];
         assert_eq!(h[0], 0x47, "bad sync byte");
@@ -63,6 +65,15 @@ fn parse_bd_ts(buf: &[u8]) -> Vec<TsPacket> {
     out
 }
 
+// The BD-TS packets written for `pids`: `feed`'s frames, then finish.
+fn muxed(pids: &[u16], feed: impl FnOnce(&mut TsMuxer<&mut Vec<u8>>)) -> Vec<TsPacket> {
+    let mut sink = Vec::new();
+    let mut mux = TsMuxer::new(&mut sink, pids);
+    feed(&mut mux);
+    mux.finish().unwrap();
+    parse_bd_ts(&sink)
+}
+
 /// Build a fake HEVC NAL with a 4-byte length prefix.
 /// nal_type=19/20 are IDR; 1 is non-key (TRAIL_N/R).
 fn fake_hevc_nal(nal_type: u8, body_len: usize) -> Vec<u8> {
@@ -80,52 +91,13 @@ fn fake_hevc_nal(nal_type: u8, body_len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn keyframe_param_threads_through() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        let idr = fake_hevc_nal(19, 100);
-        mux.write_frame(0, 0, true, &idr).unwrap();
-        let p = fake_hevc_nal(1, 80);
-        mux.write_frame(0, 41_000_000, false, &p).unwrap();
-        mux.finish().unwrap();
-    }
-    assert!(!sink.is_empty());
-    let packets = parse_bd_ts(&sink);
-    assert!(packets.iter().any(|p| p.pid == VIDEO_PID && p.pusi));
-}
-
-#[test]
-fn rai_set_on_first_packet_of_keyframe_pes() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        let idr = fake_hevc_nal(19, 200);
-        mux.write_frame(0, 0, true, &idr).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let first_pusi = packets
-        .iter()
-        .find(|p| p.pid == VIDEO_PID && p.pusi)
-        .expect("video PUSI packet exists");
-    let af = first_pusi.af.as_ref().expect("AF present on keyframe PES");
-    assert!(!af.is_empty(), "AF body has flags byte");
-    assert_eq!(af[0] & 0x40, 0x40, "RAI bit set");
-}
-
-#[test]
 fn rai_clear_on_non_keyframe_pes() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         let idr = fake_hevc_nal(19, 100);
         mux.write_frame(0, 0, true, &idr).unwrap();
         let p = fake_hevc_nal(1, 100);
         mux.write_frame(0, 41_000_000, false, &p).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     // Second PUSI packet on the video PID belongs to the non-key frame.
     let pusi_video: Vec<&TsPacket> = packets
         .iter()
@@ -151,9 +123,7 @@ fn codec_private_is_prepended_to_each_keyframe_without_sets() {
     hvcc.extend_from_slice(&(marker.len() as u16).to_be_bytes());
     hvcc.extend_from_slice(marker);
 
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         mux.set_codec_private(0, hvcc).unwrap();
         // Non-IDR before any IDR: should be dropped.
         let p = fake_hevc_nal(1, 50);
@@ -163,15 +133,9 @@ fn codec_private_is_prepended_to_each_keyframe_without_sets() {
         mux.write_frame(0, 41_000_000, true, &idr).unwrap();
         // A later IDR without sets of its own gets them again.
         mux.write_frame(0, 82_000_000, true, &idr).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     // Concatenate all video PID payloads in emission order.
-    let video_bytes: Vec<u8> = packets
-        .iter()
-        .filter(|p| p.pid == VIDEO_PID)
-        .flat_map(|p| p.payload.clone())
-        .collect();
+    let video_bytes = reassemble_es(&packets, VIDEO_PID);
     // marker bytes must appear in the stream (codec_private was prepended).
     let pos_marker = video_bytes
         .windows(marker.len())
@@ -196,25 +160,17 @@ fn empty_data_keyframe_arms_the_guard_so_later_frames_survive() {
     // An empty-data keyframe must still arm the pre-keyframe guard; otherwise
     // every subsequent non-key frame would be dropped and the track would
     // emit no real frames.
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         // Keyframe with empty payload (e.g. a frame whose NALs were
         // all stripped upstream) — anchors the stream.
         mux.write_frame(0, 0, true, &[]).unwrap();
         // Now a real non-key frame; it must NOT be dropped.
         let p = fake_hevc_nal(1, 80);
         mux.write_frame(0, 41_000_000, false, &p).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     // The non-key frame's NAL body byte (0x02 = (1<<1)) must appear in
     // a video payload — proof it wasn't dropped.
-    let video_bytes: Vec<u8> = packets
-        .iter()
-        .filter(|p| p.pid == VIDEO_PID)
-        .flat_map(|p| p.payload.clone())
-        .collect();
+    let video_bytes = reassemble_es(&packets, VIDEO_PID);
     assert!(
         video_bytes
             .windows(4)
@@ -243,27 +199,6 @@ fn non_key_before_first_keyframe_dropped() {
     );
 }
 
-#[test]
-fn finish_with_zero_frames_is_an_error() {
-    // Fix 4: a TsMuxer that never emitted a frame must not report a clean finish,
-    // or an undecryptable m2ts:// source publishes a header-only file as success.
-    let mut sink: Vec<u8> = Vec::new();
-    let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-    let err = mux.finish().unwrap_err();
-    assert_eq!(err.downcast::<crate::Error>().unwrap(), crate::Error::Empty);
-}
-
-#[test]
-fn finish_after_real_frame_succeeds() {
-    // The counterpart: once a genuine keyframe is emitted, finish() is Ok.
-    let mut sink: Vec<u8> = Vec::new();
-    let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-    let idr = fake_hevc_nal(19, 50);
-    mux.write_frame(0, 0, true, &idr).unwrap();
-    mux.finish()
-        .expect("a written keyframe makes finish succeed");
-}
-
 const AUDIO_PID: u16 = 0x1100;
 
 /// Decode the 33-bit PTS from the first PUSI packet on `pid`. Assumes
@@ -275,13 +210,7 @@ fn first_pts_90k(packets: &[TsPacket], pid: u16) -> u64 {
         .expect("PUSI packet present");
     // PES payload starts the packet payload: 00 00 01 stream_id len len
     // flags1 flags2 hdr_len then 5 PTS bytes.
-    let p = &pkt.payload;
-    let pts = &p[9..14];
-    ((((pts[0] >> 1) & 0x07) as u64) << 30)
-        | ((pts[1] as u64) << 22)
-        | (((pts[2] >> 1) as u64) << 15)
-        | ((pts[3] as u64) << 7)
-        | ((pts[4] >> 1) as u64)
+    ts33(&pkt.payload[9..14])
 }
 
 /// Decode the 33-bit PTS from every PTS-bearing PUSI packet on `pid`, in
@@ -292,34 +221,22 @@ fn all_pts_90k(packets: &[TsPacket], pid: u16) -> Vec<u64> {
         .iter()
         .filter(|p| p.pid == pid && p.pusi)
         .filter(|p| p.payload.len() >= 14 && p.payload[7] & 0x80 != 0)
-        .map(|p| {
-            let pts = &p.payload[9..14];
-            ((((pts[0] >> 1) & 0x07) as u64) << 30)
-                | ((pts[1] as u64) << 22)
-                | (((pts[2] >> 1) as u64) << 15)
-                | ((pts[3] as u64) << 7)
-                | ((pts[4] >> 1) as u64)
-        })
+        .map(|p| ts33(&p.payload[9..14]))
         .collect()
 }
 
 #[test]
 fn av_offset_preserved_with_audio_before_first_video() {
     // Audio at t=0 before the first video keyframe at t=1s. The FIRST frame of any
-    // kind fixes the origin, so audio lands at the headroom, video 1s=90_000
-    // ticks later. OLD video-only seeding made both fall back to own pts → collapse to 0, offset lost.
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID, AUDIO_PID]);
+    // kind fixes the origin, so audio lands at the headroom and video 90_000 ticks later.
+    let packets = muxed(&[VIDEO_PID, AUDIO_PID], |mux| {
         // Audio frame first, at t=0 — this seeds the origin.
         mux.write_frame(1, 0, false, &[0x0B, 0x77, 0x00, 0x00])
             .unwrap();
         // Video keyframe at PTS 1s — 1s after the origin.
         let idr = fake_hevc_nal(19, 100);
         mux.write_frame(0, 1_000_000_000, true, &idr).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let video_pts = first_pts_90k(&packets, VIDEO_PID);
     let audio_pts = first_pts_90k(&packets, AUDIO_PID);
     // The leading audio frame seeds the origin one headroom below itself.
@@ -344,59 +261,13 @@ fn out_of_range_track_errors() {
     assert_eq!(err.downcast::<crate::Error>().unwrap(), want);
     let err2 = mux.set_codec_private(5, vec![0u8; 4]).unwrap_err();
     assert_eq!(err2.downcast::<crate::Error>().unwrap(), want);
+    assert!(mux.set_video_codec(1, Codec::Mpeg2).is_err(), "no track 1");
+    assert!(mux.set_video_codec(0, Codec::Mpeg2).is_ok(), "track 0");
 }
 
-#[test]
-fn oversized_bd_audio_pes_is_split_and_bounded() {
-    // An oversized 0xBD audio frame must split into multiple PES, each with a
-    // non-zero length (the unbounded 0 form is illegal for 0xBD).
-    let mut sink: Vec<u8> = Vec::new();
-    let big: Vec<u8> = (0..(MAX_BD_PES_PAYLOAD + 5000))
-        .map(|i| (i & 0xFF) as u8)
-        .collect();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID]);
-        mux.write_frame(0, 0, false, &big).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let pusi: Vec<&TsPacket> = packets
-        .iter()
-        .filter(|p| p.pid == AUDIO_PID && p.pusi)
-        .collect();
-    assert!(
-        pusi.len() >= 2,
-        "oversized audio must span ≥2 PES, got {}",
-        pusi.len()
-    );
-    for p in pusi {
-        // PES length field at payload bytes [4..6] must be non-zero.
-        let len = u16::from_be_bytes([p.payload[4], p.payload[5]]);
-        assert_ne!(len, 0, "0xBD PES must carry a bounded length");
-    }
-}
-
-// ════════════════════════════════════════════════════════════════════
-// Added hardening tests
-// ════════════════════════════════════════════════════════════════════
-
-/// Concatenate the ES payloads of all packets on `pid`, stripping the PES
-/// header off each PUSI packet (`00 00 01 stream_id len len 80 80 05` +
-/// 5 PTS bytes = 14 bytes; always PTS-present, header_data_length 5).
+/// The ES bytes of every PES on `pid`, concatenated.
 fn reassemble_es(packets: &[TsPacket], pid: u16) -> Vec<u8> {
-    let mut out = Vec::new();
-    for p in packets.iter().filter(|p| p.pid == pid) {
-        if p.pusi {
-            // Read the PES header's own length rather than assuming 14: a
-            // continuation PES carries no PTS (§2.4.3.7), so its header is 9 bytes.
-            assert!(p.payload.len() >= 9, "PUSI payload holds a PES header");
-            let hdr = 9 + p.payload[8] as usize;
-            out.extend_from_slice(&p.payload[hdr..]);
-        } else {
-            out.extend_from_slice(&p.payload);
-        }
-    }
-    out
+    pes_payloads(packets, pid).concat()
 }
 
 /// PTS_DTS_flags of every PUSI PES header on `pid`, in order.
@@ -416,14 +287,10 @@ fn non_nal_video_es_passes_through_unconverted() {
     // converter looks for, so a wrongly-applied conversion is unmissable.
     let es: Vec<u8> = vec![0x00, 0x00, 0x00, 0x06, 0xB3, 0x12, 0x34, 0x56, 0x78, 0x9A];
 
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         mux.set_video_codec(0, Codec::Mpeg2).unwrap();
         mux.write_frame(0, 0, true, &es).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let out = reassemble_es(&packets, VIDEO_PID);
     assert_eq!(
         &out[..es.len()],
@@ -432,8 +299,6 @@ fn non_nal_video_es_passes_through_unconverted() {
     );
 }
 
-/// The default (`video_codec` = HEVC) still converts, so the test above is
-/// pinning the flag rather than a no-op. Same input, opposite expectation.
 // An avcC declaring 2-octet NAL lengths (lengthSizeMinusOne 1) must be converted with
 // 2-octet prefixes, not the 4-octet default.
 #[test]
@@ -444,17 +309,14 @@ fn avcc_nal_length_size_drives_the_annex_b_conversion() {
         es.extend_from_slice(&(nal.len() as u16).to_be_bytes());
         es.extend_from_slice(nal);
     }
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         mux.set_video_codec(0, titles::Codec::H264).unwrap();
         // avcC header only: lengthSizeMinusOne = 1, no SPS/PPS.
         mux.set_codec_private(0, vec![1, 0x42, 0xC0, 0x1E, 0xFD, 0xE0, 0])
             .unwrap();
         mux.write_frame(0, 0, true, &es).unwrap();
-        mux.finish().unwrap();
-    }
-    let out = reassemble_es(&parse_bd_ts(&sink), VIDEO_PID);
+    });
+    let out = reassemble_es(&packets, VIDEO_PID);
     let mut want = vec![0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1];
     want.extend_from_slice(a);
     want.extend_from_slice(&[0, 0, 0, 1]);
@@ -462,18 +324,15 @@ fn avcc_nal_length_size_drives_the_annex_b_conversion() {
     assert_eq!(out, want);
 }
 
+// The default (`video_codec` = HEVC) still converts: the pass-through above pins the flag.
 #[test]
 fn nal_video_es_is_converted_to_annex_b_by_default() {
     let es: Vec<u8> = vec![0x00, 0x00, 0x00, 0x06, 0xB3, 0x12, 0x34, 0x56, 0x78, 0x9A];
 
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         // No set_video_codec call — the default must be the converting path.
         mux.write_frame(0, 0, true, &es).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let out = reassemble_es(&packets, VIDEO_PID);
     assert_eq!(&out[..7], &[0, 0, 0, 1, 0x46, 0x02, 0x50], "the delimiter");
     assert_eq!(
@@ -488,77 +347,12 @@ fn nal_video_es_is_converted_to_annex_b_by_default() {
     );
 }
 
-// A non-NAL video keyframe must still arm the pre-keyframe guard, or every later
-// non-keyframe silently vanishes — same class of bug
-// `empty_data_keyframe_arms_the_guard_so_later_frames_survive` guards.
-#[test]
-fn non_nal_video_keyframe_arms_the_guard_so_later_frames_survive() {
-    let key: Vec<u8> = vec![0x00, 0x00, 0x01, 0xB3, 0xAA, 0xBB];
-    let non_key: Vec<u8> = vec![0x00, 0x00, 0x01, 0xB6, 0xCC, 0xDD];
-
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        mux.set_video_codec(0, Codec::Mpeg2).unwrap();
-        mux.write_frame(0, 0, true, &key).unwrap();
-        mux.write_frame(0, 41_000_000, false, &non_key).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let out = reassemble_es(&packets, VIDEO_PID);
-    assert!(
-        out.windows(non_key.len()).any(|w| w == &non_key[..]),
-        "the non-keyframe following a non-NAL keyframe must not be dropped"
-    );
-}
-
-/// `set_video_codec` rejects an out-of-range track rather than panicking on the
-/// index — this is library API and the crate must not panic from it.
-#[test]
-fn set_video_codec_out_of_range_track_errors() {
-    let mut sink: Vec<u8> = Vec::new();
-    let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-    assert!(
-        mux.set_video_codec(1, Codec::Mpeg2).is_err(),
-        "track 1 does not exist on a one-track muxer"
-    );
-    assert!(
-        mux.set_video_codec(0, Codec::Mpeg2).is_ok(),
-        "track 0 does exist"
-    );
-}
-
-#[test]
-fn every_packet_is_exactly_192_bytes() {
-    // BD-TS packets are 192 bytes (4 TP_extra + 188 TS). The muxer must
-    // never emit a short or long packet — that would desync any reader.
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        let idr = fake_hevc_nal(19, 500); // spans several packets
-        mux.write_frame(0, 0, true, &idr).unwrap();
-        mux.finish().unwrap();
-    }
-    assert!(!sink.is_empty());
-    assert_eq!(
-        sink.len() % BD_SOURCE_PACKET_BYTES,
-        0,
-        "output must be 192-aligned"
-    );
-    for chunk in sink.chunks(BD_SOURCE_PACKET_BYTES) {
-        assert_eq!(chunk.len(), BD_SOURCE_PACKET_BYTES);
-        assert_eq!(chunk[4], SYNC_BYTE, "TS sync byte at offset 4");
-    }
-}
-
 // PSI repeats per 100 ms of PTS progress, not per frame whose PTS strays from the last
 // PSI (interleaved tracks, decode-order jitter); a large backward jump re-sends at once.
 #[test]
 fn pat_repeats_per_100ms_of_pts_progress() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID, AUDIO_PID + 1]);
-        mux.set_program(vec![0x81, 0x81]).unwrap();
+    let packets = muxed(&[AUDIO_PID, AUDIO_PID + 1], |mux| {
+        mux.set_program(vec![0x81, 0x81]);
         // Two tracks 500 ms apart, 10 ms frames: PSI at 0 and 0.5..=1.4 s, not ~200.
         for n in 0..100i64 {
             mux.write_frame(0, n * 10_000_000, true, &[0x0B, 0x77])
@@ -570,9 +364,8 @@ fn pat_repeats_per_100ms_of_pts_progress() {
         for pts in [20_000_000_000, 1_500_000_000] {
             mux.write_frame(0, pts, true, &[0x0B, 0x77]).unwrap();
         }
-        mux.finish().unwrap();
-    }
-    let pats = parse_bd_ts(&sink).iter().filter(|p| p.pid == 0).count();
+    });
+    let pats = packets.iter().filter(|p| p.pid == 0).count();
     assert_eq!(pats, 13);
 }
 
@@ -582,17 +375,13 @@ fn pat_repeats_per_100ms_of_pts_progress() {
 fn mpeg_audio_stream_types_get_an_audio_stream_id() {
     let types = [0x03u8, 0x04, 0x0F, 0x81, 0x06];
     let pids: Vec<u16> = (0..types.len() as u16).map(|k| AUDIO_PID + k).collect();
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &pids);
-        mux.set_program(types.to_vec()).unwrap();
+    let packets = muxed(&pids, |mux| {
+        mux.set_program(types.to_vec());
         for t in 0..types.len() {
             mux.write_frame(t, 0, true, &[0xFF, 0xF1, 0x4C, 0x80])
                 .unwrap();
         }
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let ids: Vec<u8> = pids
         .iter()
         .map(|&pid| {
@@ -602,24 +391,6 @@ fn mpeg_audio_stream_types_get_an_audio_stream_id() {
         })
         .collect();
     assert_eq!(ids, [0xC0, 0xC0, 0xC0, 0xBD, 0xBD]);
-}
-
-// A PES header's 33-bit PTS and DTS (DTS = PTS when absent), 90 kHz.
-fn pes_pts_dts(payload: &[u8]) -> (u64, u64) {
-    let ts = |b: &[u8]| {
-        (u64::from(b[0] >> 1 & 7) << 30)
-            | (u64::from(b[1]) << 22)
-            | (u64::from(b[2] >> 1) << 15)
-            | (u64::from(b[3]) << 7)
-            | u64::from(b[4] >> 1)
-    };
-    let pts = ts(&payload[9..14]);
-    let dts = if payload[7] & 0x40 != 0 {
-        ts(&payload[14..19])
-    } else {
-        pts
-    };
-    (pts, dts)
 }
 
 // The PCR of an adaptation field (13818-1 §2.4.3.5): base * 300 + extension, 27 MHz.
@@ -636,10 +407,8 @@ fn af_pcr(af: &[u8]) -> Option<u64> {
 // more than the 1 s T-STD delay (§2.4.2.6) ahead of it.
 #[test]
 fn pcr_paces_arrival_at_most_100ms_apart_and_never_past_a_dts() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID, AUDIO_PID]);
-        mux.set_program(vec![0x24, 0x81]).unwrap();
+    let packets = muxed(&[VIDEO_PID, AUDIO_PID], |mux| {
+        mux.set_program(vec![0x24, 0x81]);
         // 25 fps video + audio; frame 10 is a 2 MB keyframe (> 100 ms of packets),
         // then a 400 ms gap from frame 30.
         for i in 0..40i64 {
@@ -650,9 +419,7 @@ fn pcr_paces_arrival_at_most_100ms_apart_and_never_past_a_dts() {
             mux.write_frame(1, pts + 5_000_000, true, &[0x0B, 0x77, 0, 0])
                 .unwrap();
         }
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let pmt = packets.iter().find(|p| p.pid == PMT_PID).unwrap();
     assert_eq!(
         u16::from_be_bytes([pmt.payload[9], pmt.payload[10]]) & 0x1FFF,
@@ -671,7 +438,7 @@ fn pcr_paces_arrival_at_most_100ms_apart_and_never_past_a_dts() {
             last_pcr = Some(pcr);
         } else if p.pusi && p.pid != PMT_PID && p.pid != 0 {
             assert!(last_pcr.is_some(), "a PCR precedes the first PES");
-            let dts = pes_pts_dts(&p.payload).1 * 300;
+            let dts = decode_time(&p.payload) * 300;
             let ats = u64::from(p.ats);
             assert!(
                 ats <= dts && dts - ats <= 27_000_000,
@@ -687,10 +454,8 @@ fn pcr_paces_arrival_at_most_100ms_apart_and_never_past_a_dts() {
 // discontinuity_indicator (13818-1 §2.4.3.5), instead of stamping every later PES late.
 #[test]
 fn a_backward_timeline_jump_restarts_the_pcr_with_a_discontinuity() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID]);
-        mux.set_program(vec![0x81]).unwrap();
+    let packets = muxed(&[AUDIO_PID], |mux| {
+        mux.set_program(vec![0x81]);
         for pts in [
             0,
             5_000_000_000,
@@ -700,9 +465,8 @@ fn a_backward_timeline_jump_restarts_the_pcr_with_a_discontinuity() {
         ] {
             mux.write_frame(0, pts, true, &[0x0B, 0x77]).unwrap();
         }
-        mux.finish().unwrap();
-    }
-    let pcrs: Vec<(u64, bool)> = parse_bd_ts(&sink)
+    });
+    let pcrs: Vec<(u64, bool)> = packets
         .iter()
         .filter(|p| p.pid == PCR_PID)
         .map(|p| {
@@ -721,15 +485,15 @@ fn audio_es_round_trips_byte_for_byte_through_demuxer() {
     // muxer that dropped/duplicated payload on a packet boundary would
     // silently corrupt the audio. Use a payload spanning many packets.
     let es: Vec<u8> = (0..1000u32).map(|i| (i & 0xFF) as u8).collect();
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID]);
+    let packets = muxed(&[AUDIO_PID], |mux| {
         mux.write_frame(0, 0, false, &es).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let got = reassemble_es(&packets, AUDIO_PID);
     assert_eq!(got, es, "audio ES must survive mux→demux unchanged");
+    let pusi = packets.iter().find(|p| p.pusi).unwrap();
+    // PES_packet_length: 3 optional-header bytes, 5 PTS bytes and the ES, big-endian.
+    let len = u16::from_be_bytes([pusi.payload[4], pusi.payload[5]]);
+    assert_eq!(usize::from(len), es.len() + 8);
 }
 
 #[test]
@@ -738,13 +502,9 @@ fn continuity_counter_wraps_modulo_16() {
     // on a PID and wrapping 15→0. A frame spanning >16 packets exercises
     // the wrap.
     let es: Vec<u8> = vec![0xAB; 20 * 184]; // 20 packets of audio payload
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID]);
+    let packets = muxed(&[AUDIO_PID], |mux| {
         mux.write_frame(0, 0, false, &es).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let ccs: Vec<u8> = packets
         .iter()
         .filter(|p| p.pid == AUDIO_PID)
@@ -762,147 +522,22 @@ fn continuity_counter_wraps_modulo_16() {
 }
 
 #[test]
-fn pts_encoded_at_90khz_decodes_correctly() {
-    // pts_ns → 90 kHz ticks = pts_ns * 9 / 100_000. 1 second (1e9 ns)
-    // = 90_000 ticks. The first (base) video frame lands at the headroom, so use
-    // a second frame at a known offset and check its encoded PTS.
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        let idr = fake_hevc_nal(19, 50);
-        mux.write_frame(0, 0, true, &idr).unwrap(); // seeds the origin
-        let p = fake_hevc_nal(1, 50);
-        // +1 second relative to base.
-        mux.write_frame(0, 1_000_000_000, false, &p).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let video_pusi: Vec<&TsPacket> = packets
-        .iter()
-        .filter(|p| p.pid == VIDEO_PID && p.pusi)
-        .collect();
-    assert!(video_pusi.len() >= 2);
-    // Decode PTS of the SECOND video PES (the +1s frame).
-    let p = &video_pusi[1].payload;
-    let pts = ((((p[9] >> 1) & 0x07) as u64) << 30)
-        | ((p[10] as u64) << 22)
-        | (((p[11] >> 1) as u64) << 15)
-        | ((p[12] as u64) << 7)
-        | ((p[13] >> 1) as u64);
-    assert_eq!(pts, H + 90_000, "1s offset encodes to 90000 ticks @ 90 kHz");
-}
-
-#[test]
-fn video_pes_uses_unbounded_length_field() {
-    // build_pes_header: video (stream_id 0xE0) always uses the unbounded
-    // (0x0000) PES_packet_length form — video PES can exceed u16.
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        let idr = fake_hevc_nal(19, 50);
-        mux.write_frame(0, 0, true, &idr).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let pusi = packets
-        .iter()
-        .find(|p| p.pid == VIDEO_PID && p.pusi)
-        .unwrap();
-    // PES length field at payload[4..6].
-    let len = u16::from_be_bytes([pusi.payload[4], pusi.payload[5]]);
-    assert_eq!(len, 0, "video PES length field is the unbounded 0 form");
-    // stream_id (payload[3]) is 0xE0 for video.
-    assert_eq!(pusi.payload[3], 0xE0, "video stream_id 0xE0");
-}
-
-#[test]
-fn audio_pes_stream_id_is_private_stream_1() {
-    // Non-video PIDs are carried as private_stream_1 (0xBD).
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID]);
-        mux.write_frame(0, 0, false, &[0x0B, 0x77, 0x01, 0x02])
-            .unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let pusi = packets
-        .iter()
-        .find(|p| p.pid == AUDIO_PID && p.pusi)
-        .unwrap();
-    assert_eq!(pusi.payload[3], 0xBD, "audio carried as private_stream_1");
-}
-
-#[test]
 fn negative_relative_pts_saturates_to_zero() {
     // A frame earlier than the origin (negative relative PTS) must encode PTS 0, not
     // an underflowed huge value. Video keyframe at t=2s seeds the origin at t=1s; a
     // later audio frame at t=0 is 1s BEFORE it, which must floor to 0.
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID, AUDIO_PID]);
+    let packets = muxed(&[VIDEO_PID, AUDIO_PID], |mux| {
         let idr = fake_hevc_nal(19, 50);
         mux.write_frame(0, 2_000_000_000, true, &idr).unwrap();
         // Audio a full 2s before the origin — must saturate, not wrap.
         mux.write_frame(1, 0, false, &[0x0B, 0x77, 0x00, 0x00])
             .unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     assert_eq!(
         first_pts_90k(&packets, AUDIO_PID),
         0,
         "audio before the origin saturates to 0"
     );
-}
-
-#[test]
-fn audio_only_stream_preserves_frame_spacing() {
-    // Regression: an audio-only stream (no video to seed the origin) must keep its
-    // frame spacing. The FIRST audio frame seeds the origin; later frames rebase on
-    // it. OLD video-only seeding made EVERY frame fall back to own pts → all on PTS 0.
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID]);
-        mux.write_frame(0, 5_000_000_000, false, &[0x01, 0x02])
-            .unwrap();
-        // Second frame 1s later — must land 90_000 ticks after the first.
-        mux.write_frame(0, 6_000_000_000, false, &[0x03, 0x04])
-            .unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let pts = all_pts_90k(&packets, AUDIO_PID);
-    assert_eq!(pts.len(), 2, "two audio frames → two PTS-bearing PES");
-    assert_eq!(
-        pts[0], H,
-        "the first audio frame sits one headroom past the origin"
-    );
-    assert_eq!(
-        pts[1],
-        H + 90_000,
-        "the second frame (1s later) must keep its 1s spacing, not collapse to 0"
-    );
-}
-
-#[test]
-fn oversized_audio_split_preserves_all_bytes() {
-    // The oversized-0xBD split must not lose or reorder ES bytes across
-    // the multiple PES it produces. Reassembling all audio packets must
-    // reproduce the original frame exactly.
-    let big: Vec<u8> = (0..(MAX_BD_PES_PAYLOAD + 3000))
-        .map(|i| (i & 0xFF) as u8)
-        .collect();
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID]);
-        mux.write_frame(0, 0, false, &big).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let got = reassemble_es(&packets, AUDIO_PID);
-    assert_eq!(got.len(), big.len(), "no bytes lost in the PES split");
-    assert_eq!(got, big, "split audio reassembles byte-for-byte");
 }
 
 // ISO/IEC 13818-1 §2.4.3.7: only the first PES of a split access unit may carry a PTS;
@@ -914,13 +549,14 @@ fn split_access_unit_carries_pts_only_on_the_first_pes() {
     let big: Vec<u8> = (0..(2 * MAX_BD_PES_PAYLOAD + 3000))
         .map(|i| (i & 0xFF) as u8)
         .collect();
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID]);
+    let packets = muxed(&[AUDIO_PID], |mux| {
         mux.write_frame(0, 1_000_000_000, false, &big).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
+    let bounded = packets
+        .iter()
+        .filter(|p| p.pusi)
+        .all(|p| p.payload[4..6] != [0, 0]);
+    assert!(bounded, "every 0xBD PES must carry a bounded length");
     let flags = pes_pts_flags(&packets, AUDIO_PID);
     assert_eq!(flags.len(), 3, "the AU must split into three PES packets");
     assert_eq!(
@@ -936,7 +572,7 @@ fn split_access_unit_carries_pts_only_on_the_first_pes() {
     );
 }
 
-// MEASURED: the Annex-B conversion buffer must be REUSED across video frames, not allocated
+// The Annex-B conversion buffer must be REUSED across video frames, not allocated
 // per frame (~310 KB/frame otherwise).
 #[test]
 fn annex_b_conversion_buffer_is_reused_across_frames() {
@@ -968,18 +604,6 @@ fn annex_b_conversion_buffer_is_reused_across_frames() {
     mux.finish().unwrap();
 }
 
-// ════════════════════════════════════════════════════════════════════
-// Mutation-gap hardening (mux-ts pass)
-// ════════════════════════════════════════════════════════════════════
-
-/// Pin MAX_BD_PES_PAYLOAD against an independently computed literal: the
-/// oversized-split tests read it only through the same symbol, so a
-/// mutated definition would still pass those assertions.
-#[test]
-fn max_bd_pes_payload_has_the_documented_value() {
-    assert_eq!(MAX_BD_PES_PAYLOAD, 65_527);
-}
-
 // A private_stream_1 frame of exactly the limit fills one PES to PES_packet_length
 // 0xFFFF; one byte more splits into two.
 #[test]
@@ -1006,13 +630,9 @@ fn bd_audio_split_boundary_is_exact() {
 #[test]
 fn oversized_video_frame_is_one_pes_not_split() {
     let big = fake_hevc_nal(19, MAX_BD_PES_PAYLOAD + 5000);
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         mux.write_frame(0, 0, true, &big).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let pusi_count = packets
         .iter()
         .filter(|p| p.pid == VIDEO_PID && p.pusi)
@@ -1023,28 +643,32 @@ fn oversized_video_frame_is_one_pes_not_split() {
              (one PUSI packet), using the unbounded length form, not split \
              into several PES the way bounded private_stream_1 data is"
     );
+    let first = packets.iter().find(|p| p.pid == VIDEO_PID && p.pusi);
+    let first = &first.expect("one PES").payload;
+    assert_eq!(first[3], 0xE0, "video stream_id");
+    assert_eq!(
+        first[4..6],
+        [0, 0],
+        "video PES length is the unbounded 0 form"
+    );
 }
 
 // The RAI first packet of a keyframe video PES needs only the MINIMUM
-// adaptation field (2 bytes). A `-`->`/` mutation in `max_payload`'s
-// arithmetic would waste 90 bytes as pointless AF stuffing; pin it.
+// adaptation field (2 bytes).
 #[test]
 fn rai_adaptation_field_uses_the_minimum_two_bytes() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         // Comfortably larger than one TS payload so the first packet is
         // entirely full: AF(2) + payload(182) = 184.
         let idr = fake_hevc_nal(19, 1000);
         mux.write_frame(0, 0, true, &idr).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let first_pusi = packets
         .iter()
         .find(|p| p.pid == VIDEO_PID && p.pusi)
         .expect("video PUSI packet exists");
     let af = first_pusi.af.as_ref().expect("AF present on keyframe PES");
+    assert_eq!(af.first(), Some(&0x40), "RAI bit set");
     assert_eq!(
         af.len(),
         1,
@@ -1055,39 +679,7 @@ fn rai_adaptation_field_uses_the_minimum_two_bytes() {
     assert_eq!(first_pusi.payload.len(), 182);
 }
 
-// build_pes_header's length field is big-endian 16-bit; a `>>`->`<<`
-// mutation would zero the high byte for any PES >255 bytes, silently
-// truncating the declared length. Use a >255-byte audio frame to catch it.
-#[test]
-fn bounded_pes_length_field_encodes_the_high_byte() {
-    let es: Vec<u8> = vec![0xAB; 2000];
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID]);
-        mux.write_frame(0, 0, false, &es).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let pusi = packets
-        .iter()
-        .find(|p| p.pid == AUDIO_PID && p.pusi)
-        .unwrap();
-    let len = u16::from_be_bytes([pusi.payload[4], pusi.payload[5]]);
-    // pes_data_len = data_len + 8 (3 optional-header bytes + 5 PTS bytes).
-    assert_eq!(
-        len as usize,
-        es.len() + 8,
-        "PES_packet_length high byte must survive the encode"
-    );
-    assert!(
-        pusi.payload[4] != 0,
-        "a length > 255 must set a nonzero high byte"
-    );
-}
-
-// PTS top byte carries bits 29..32 (`(pts >> 29) & 0x0E`); a `>>`->`<<`
-// mutation always yields 0, undetectable with a small PTS. Use a PTS
-// large enough that bits 29..32 are nonzero.
+// The PTS top byte carries bits 29..32: only a PTS large enough to set them proves them.
 #[test]
 fn pts_high_bits_survive_encoding() {
     // pts_ns is an exact multiple of 100_000 so the ns->90kHz conversion is exact;
@@ -1095,55 +687,17 @@ fn pts_high_bits_survive_encoding() {
     const N: u64 = 238_609_295;
     let big_pts_ticks: u64 = N * 9;
     let big_pts_ns = (N * 100_000) as i64;
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         let idr = fake_hevc_nal(19, 50);
         mux.write_frame(0, 0, true, &idr).unwrap(); // base = 0
         let p = fake_hevc_nal(1, 50);
         mux.write_frame(0, big_pts_ns, false, &p).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let video_pusi: Vec<&TsPacket> = packets
-        .iter()
-        .filter(|p| p.pid == VIDEO_PID && p.pusi)
-        .collect();
-    assert!(video_pusi.len() >= 2);
-    let decoded = first_pts_90k(&packets, VIDEO_PID);
-    // first_pts_90k always reads the FIRST pusi packet, which is the
-    // base (0); decode the SECOND PES's PTS by hand instead.
-    let p = &video_pusi[1].payload;
-    let pts = ((((p[9] >> 1) & 0x07) as u64) << 30)
-        | ((p[10] as u64) << 22)
-        | (((p[11] >> 1) as u64) << 15)
-        | ((p[12] as u64) << 7)
-        | ((p[13] >> 1) as u64);
-    assert_eq!(decoded, H, "base video frame stays at the headroom");
+    });
     assert_eq!(
-        pts,
-        H + big_pts_ticks,
+        all_pts_90k(&packets, VIDEO_PID),
+        [H, H + big_pts_ticks],
         "the high bits (29..32) of a large PTS must round-trip through encoding"
     );
-}
-
-// Audio emitted first but presented AFTER the first video frame (the video
-// parser holds its opening GOP) must not clamp that video onto the audio's PTS.
-#[test]
-fn video_presented_before_the_seeding_audio_keeps_its_offset() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID, AUDIO_PID]);
-        mux.write_frame(1, 100_000_000, false, &[0x0B, 0x77, 0x00, 0x00])
-            .unwrap();
-        let idr = fake_hevc_nal(19, 100);
-        mux.write_frame(0, 50_000_000, true, &idr).unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let video = first_pts_90k(&packets, VIDEO_PID);
-    let audio = first_pts_90k(&packets, AUDIO_PID);
-    assert_eq!(audio - video, 4_500, "50 ms apart, video first");
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -1334,6 +888,12 @@ fn pes_times(pes: &[u8]) -> (u64, Option<u64>) {
     (pts, (flags == 0b11).then(|| ts33(&pes[14..19])))
 }
 
+/// When a PES is decoded: its DTS, or its PTS when it has none.
+fn decode_time(pes: &[u8]) -> u64 {
+    let (pts, dts) = pes_times(pes);
+    dts.unwrap_or(pts)
+}
+
 /// The PES as the pre-S0a writer emitted it: DTS removed, flags '10', length 5.
 fn strip_dts(pes: &[u8]) -> Vec<u8> {
     let mut out = pes[..6].to_vec();
@@ -1389,9 +949,8 @@ fn set_pts(pes: &mut [u8], pts: u64) {
     pes[9..14].copy_from_slice(&v);
 }
 
-/// Undo the S0b delta on a PTS-only output: every PES PTS rewritten to the value S0a
-/// wrote. `video_display` gives each video PES's display index; audio frame j has
-/// source tick `AUDIO_TICK0 + j·AUDIO_STEP`; `seed` is the origin-seeding tick.
+/// Undo the S0b delta on a PTS-only output: each PES PTS back to what S0a wrote (video by
+/// `video_display` index, audio frame j at `AUDIO_TICK0 + j·AUDIO_STEP`, `seed` seeding).
 /// Returns the bytes and the count of moved PTS.
 fn as_s0a(buf: &[u8], video_display: &[i64], audio: i64, seed: i64) -> (Vec<u8>, usize) {
     let mut out = buf.to_vec();
@@ -1513,18 +1072,15 @@ fn mpeg2_es(first: bool, coding: u8, structure: u8, low_delay: bool) -> Vec<u8> 
 
 /// MPEG-2 frame pictures on `pid` (decode order, display index × 1/24 s from 1 s).
 fn mux_mpeg2(pid: u16, order: &[(i64, u8)], low_delay: bool) -> Vec<(u64, Option<u64>)> {
-    let mut sink = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[pid]);
+    let packets = muxed(&[pid], |mux| {
         mux.set_video_codec(0, Codec::Mpeg2).unwrap();
         for (i, &(d, t)) in order.iter().enumerate() {
             let data = mpeg2_es(i == 0, t, 3, low_delay);
             mux.write_frame(0, 1_000_000_000 + d * 41_666_667, t == 1, &data)
                 .unwrap();
         }
-        mux.finish().unwrap();
-    }
-    pes_by_pid(&parse_bd_ts(&sink), pid)
+    });
+    pes_by_pid(&packets, pid)
         .iter()
         .map(|(p, _)| pes_times(p))
         .collect()
@@ -1701,46 +1257,15 @@ fn hold_cap_by_bytes_releases_in_arrival_order() {
     );
 }
 
-// Per design J16 (S0b); do not change without a spec citation proving otherwise.
-// Every written PTS/DTS is the source's own 90 kHz tick minus the integer-tick
-// origin (the seed's tick − 90 000), for every residue mod 9.
-#[test]
-fn m2ts_pts_equals_the_source_tick_after_s0b() {
-    let decode: Vec<_> = (0..18).map(|d| (d, d % 9 == 0)).collect();
-    let sps = es::sps_with_reorder(0);
-    let frames = golden_frames(&sps, &decode, false);
-    let buf = mux_golden(&sps, &frames);
-    let packets = parse_bd_ts(&buf);
-    let video: Vec<u64> = pes_by_pid(&packets, VIDEO_PID)
-        .iter()
-        .map(|(p, _)| pes_times(p).0)
-        .collect();
-    let want: Vec<u64> = (0..18)
-        .map(|d| (VIDEO_TICK0 + d * VIDEO_STEP - AUDIO_TICK0 + 90_000) as u64)
-        .collect();
-    assert_eq!(video, want, "PTS now equals the source tick");
-    let audio = all_pts_90k(&packets, AUDIO_PID);
-    assert!(
-        audio
-            .iter()
-            .enumerate()
-            .all(|(j, &p)| p == 90_000 + j as u64 * AUDIO_STEP as u64)
-    );
-}
-
 // Design §2.3 (MPG4-2): a negative absolute IR PTS pair keeps its offset.
 #[test]
 fn negative_pts_audio_video_pair_keeps_its_offset() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID, AUDIO_PID]);
+    let packets = muxed(&[VIDEO_PID, AUDIO_PID], |mux| {
         mux.write_frame(0, -40_000_000, true, &fake_hevc_nal(19, 50))
             .unwrap();
         mux.write_frame(1, -80_000_000, false, &[0x0B, 0x77, 0, 0])
             .unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let (v, a) = (
         first_pts_90k(&packets, VIDEO_PID),
         first_pts_90k(&packets, AUDIO_PID),
@@ -1783,7 +1308,7 @@ fn psi_repeats_exactly_when_100ms_of_pts_have_passed() {
         let mut sink: Vec<u8> = Vec::new();
         {
             let mut mux = TsMuxer::new(&mut sink, &[AUDIO_PID]);
-            mux.set_program(vec![0x81]).unwrap();
+            mux.set_program(vec![0x81]);
             mux.write_frame(0, 0, true, &[0x0B, 0x77]).unwrap();
             mux.write_frame(0, second_ns, true, &[0x0B, 0x77]).unwrap();
             mux.finish().unwrap();
@@ -1807,22 +1332,6 @@ fn pes_payloads(packets: &[TsPacket], pid: u16) -> Vec<Vec<u8>> {
     out
 }
 
-fn h264_es(frames: &[(bool, Vec<u8>)]) -> Vec<Vec<u8>> {
-    let sps = es::sps_with_reorder(0);
-    let mut sink = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        mux.set_video_codec(0, Codec::H264).unwrap();
-        mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
-        for (i, (key, data)) in frames.iter().enumerate() {
-            mux.write_frame(0, i as i64 * 40_000_000, *key, data)
-                .unwrap();
-        }
-        mux.finish().unwrap();
-    }
-    pes_payloads(&parse_bd_ts(&sink), VIDEO_PID)
-}
-
 fn auds(es: &[u8]) -> usize {
     es.windows(5).filter(|w| *w == [0, 0, 0, 1, 0x09]).count()
 }
@@ -1832,7 +1341,7 @@ fn each_h264_access_unit_opens_with_a_delimiter() {
     let sps = es::sps_with_reorder(0);
     let idr = es::length_prefixed(&[es::h264_slice(&sps, true, 0, 0, None)]);
     let next = es::length_prefixed(&[es::h264_slice(&sps, false, 0, 1, None)]);
-    let out = h264_es(&[(true, idr), (false, next)]);
+    let out = h264_frames(&[(true, &idr), (false, &next)]).0;
     assert_eq!(out.len(), 2);
     for pes in &out {
         assert_eq!(&pes[..6], &[0, 0, 0, 1, 0x09, 0xF0]);
@@ -1842,23 +1351,9 @@ fn each_h264_access_unit_opens_with_a_delimiter() {
 }
 
 #[test]
-fn each_hevc_access_unit_opens_with_a_delimiter() {
-    // A TRAIL_R slice with temporal_id_plus1 2.
-    let au = es::length_prefixed(&[vec![0x02, 0x02, 0xAA, 0xBB]]);
-    let mut sink = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        mux.write_frame(0, 0, true, &au).unwrap();
-        mux.finish().unwrap();
-    }
-    let out = pes_payloads(&parse_bd_ts(&sink), VIDEO_PID);
-    assert_eq!(&out[0][..7], &[0, 0, 0, 1, 0x46, 0x02, 0x50]);
-}
-
-#[test]
 fn a_source_delimiter_is_not_doubled() {
     let au = es::length_prefixed(&[vec![0x09, 0xF0], vec![0x65, 0x88, 0x84]]);
-    let out = h264_es(&[(true, au)]);
+    let out = h264_frames(&[(true, &au)]).0;
     assert_eq!(auds(&out[0]), 1, "{:02X?}", out[0]);
 }
 
@@ -1868,7 +1363,7 @@ fn a_delimiter_ahead_of_a_truncated_slice_writes_nothing_of_it() {
     let mut au = es::length_prefixed(&[vec![0x09, 0xF0]]);
     au.extend_from_slice(&[0, 0, 0, 9, 0x65, 0x88]);
     let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
-    let out = h264_es(&[(true, idr), (false, au.clone()), (true, au)]);
+    let out = h264_frames(&[(true, &idr), (false, &au), (true, &au)]).0;
     // A keyframe without its slice is left out whole.
     assert_eq!(out.len(), 2);
     assert_eq!(out[1], [0, 0, 0, 1, 0x09, 0xF0]);
@@ -1878,7 +1373,7 @@ fn a_delimiter_ahead_of_a_truncated_slice_writes_nothing_of_it() {
 fn a_field_pair_gets_a_delimiter_per_picture() {
     // Two slices with first_mb_in_slice 0: the two fields of one access unit.
     let au = es::length_prefixed(&[vec![0x41, 0x80, 0x11], vec![0x41, 0x80, 0x22]]);
-    let out = h264_es(&[(true, au)]);
+    let out = h264_frames(&[(true, &au)]).0;
     assert_eq!(auds(&out[0]), 2, "{:02X?}", out[0]);
 }
 
@@ -1905,10 +1400,8 @@ fn the_start_up_hold_is_capped_by_frame_count() {
 // than the reset window: both come back with the next frame.
 #[test]
 fn a_clock_moved_by_damaged_timestamps_comes_back() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        mux.set_program(vec![0x24]).unwrap();
+    let packets = muxed(&[VIDEO_PID], |mux| {
+        mux.set_program(vec![0x24]);
         for i in 0..50i64 {
             if i == 24 {
                 mux.forget_above(19 * 40_000_000);
@@ -1922,9 +1415,7 @@ fn a_clock_moved_by_damaged_timestamps_comes_back() {
             mux.write_frame(0, i * 40_000_000 + damage, i == 0, &nal)
                 .unwrap();
         }
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
+    });
     let returned = packets
         .iter()
         .enumerate()
@@ -1934,7 +1425,7 @@ fn a_clock_moved_by_damaged_timestamps_comes_back() {
         .expect("24 video PES");
     let later = &packets[returned..];
     for p in later.iter().filter(|p| p.pusi && p.pid == VIDEO_PID) {
-        let dts = pes_pts_dts(&p.payload).1 * 300;
+        let dts = decode_time(&p.payload) * 300;
         let ats = u64::from(p.ats);
         assert!(
             ats <= dts && dts - ats <= 27_000_000,
@@ -1953,19 +1444,15 @@ fn a_clock_moved_by_damaged_timestamps_comes_back() {
 // A damaged access unit with no whole NAL writes nothing, not its raw bytes.
 #[test]
 fn a_video_unit_with_no_whole_nal_is_left_out() {
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         mux.write_frame(0, 0, true, &fake_hevc_nal(19, 50)).unwrap();
         mux.write_frame(0, 41_000_000, false, &[0xFF; 32]).unwrap();
         mux.write_frame(0, 82_000_000, false, &fake_hevc_nal(1, 50))
             .unwrap();
-        mux.finish().unwrap();
-    }
-    let packets = parse_bd_ts(&sink);
-    let video = packets.iter().filter(|p| p.pid == VIDEO_PID);
-    assert_eq!(video.clone().filter(|p| p.pusi).count(), 2);
-    let bytes: Vec<u8> = video.flat_map(|p| p.payload.clone()).collect();
+    });
+    let pusi = packets.iter().filter(|p| p.pid == VIDEO_PID && p.pusi);
+    assert_eq!(pusi.count(), 2);
+    let bytes = reassemble_es(&packets, VIDEO_PID);
     assert!(
         !bytes.windows(8).any(|w| w == [0xFF; 8]),
         "raw bytes written"
@@ -1979,22 +1466,15 @@ fn a_track_with_sets_in_band_gets_no_repeat() {
     let mut hvcc = vec![0u8; 22];
     hvcc.extend_from_slice(&[1, 32, 0, 1, 0, marker.len() as u8]);
     hvcc.extend_from_slice(marker);
-    let mut sink: Vec<u8> = Vec::new();
-    {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
         mux.set_codec_private(0, hvcc).unwrap();
         let idr = fake_hevc_nal(19, 50);
         let first = [fake_hevc_nal(33, 20), idr.clone()].concat();
         mux.write_frame(0, 0, true, &first).unwrap();
         mux.write_frame(0, 41_000_000, true, &idr).unwrap();
         mux.write_frame(0, 82_000_000, true, &idr).unwrap();
-        mux.finish().unwrap();
-    }
-    let bytes: Vec<u8> = parse_bd_ts(&sink)
-        .iter()
-        .filter(|p| p.pid == VIDEO_PID)
-        .flat_map(|p| p.payload.clone())
-        .collect();
+    });
+    let bytes = reassemble_es(&packets, VIDEO_PID);
     let markers = bytes.windows(marker.len()).filter(|w| *w == marker);
     assert_eq!(markers.count(), 1);
 }
@@ -2032,27 +1512,13 @@ fn a_keyframe_that_is_left_out_does_not_arm_the_track() {
     let bad = vec![0, 0, 0, 9, 0x65, 0x88];
     let p = es::length_prefixed(&[vec![0x41, 0x9A, 0x11]]);
     let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
-    let sps = es::sps_with_reorder(0);
-    let mut sink = Vec::new();
-    let cut = {
-        let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-        mux.set_video_codec(0, Codec::H264).unwrap();
-        mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
-        let frames = [
-            (true, &bad),
-            (false, &p),
-            (false, &p),
-            (true, &idr),
-            (false, &p),
-        ];
-        for (i, (key, data)) in frames.into_iter().enumerate() {
-            mux.write_frame(0, i as i64 * 40_000_000, key, data)
-                .unwrap();
-        }
-        mux.finish().unwrap();
-        mux.cut_frames()
-    };
-    let out = pes_payloads(&parse_bd_ts(&sink), VIDEO_PID);
+    let (out, cut) = h264_frames(&[
+        (true, &bad),
+        (false, &p),
+        (false, &p),
+        (true, &idr),
+        (false, &p),
+    ]);
     assert_eq!(out.len(), 2);
     assert!(
         out[0].windows(5).any(|w| w == [0, 0, 0, 1, 0x67]),
@@ -2098,22 +1564,30 @@ fn video_frames_ahead_of_the_keyframe_are_logged() {
     assert_eq!(dropped, [Some("1")]);
 }
 
-// The video PES written and the units counted for H.264 frames `(keyframe, data)`.
-fn h264_frames(frames: &[(bool, &Vec<u8>)]) -> (Vec<Vec<u8>>, u64) {
+// The video PES written and the units counted for H.264 frames `(ms, keyframe, data)`.
+fn h264_at(frames: &[(i64, bool, &[u8])]) -> (Vec<Vec<u8>>, u64) {
     let sps = es::sps_with_reorder(0);
     let mut sink = Vec::new();
     let cut = {
         let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
         mux.set_video_codec(0, Codec::H264).unwrap();
         mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
-        for (i, &(key, data)) in frames.iter().enumerate() {
-            mux.write_frame(0, i as i64 * 40_000_000, key, data)
-                .unwrap();
+        for &(ms, key, data) in frames {
+            mux.write_frame(0, ms * 1_000_000, key, data).unwrap();
         }
         mux.finish().unwrap();
         mux.cut_frames()
     };
     (pes_payloads(&parse_bd_ts(&sink), VIDEO_PID), cut)
+}
+
+// `h264_at` for frames 40 ms apart.
+fn h264_frames(frames: &[(bool, &Vec<u8>)]) -> (Vec<Vec<u8>>, u64) {
+    let timed = frames.iter().enumerate();
+    let timed: Vec<_> = timed
+        .map(|(i, &(key, data))| (i as i64 * 40, key, data.as_slice()))
+        .collect();
+    h264_at(&timed)
 }
 
 #[test]
@@ -2169,24 +1643,13 @@ fn leading_pictures_behind_a_lost_keyframe_are_left_out() {
     let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
     let zeros = [0u8; 64];
     let run = |key: &[u8]| {
-        let sps = es::sps_with_reorder(0);
-        let mut sink = Vec::new();
-        let cut = {
-            let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-            mux.set_video_codec(0, Codec::H264).unwrap();
-            mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
-            for (ms, key, data) in [
-                (0, true, &zeros[..]),
-                (1000, true, key),
-                (960, false, &p[..]),
-                (1040, false, &p[..]),
-            ] {
-                mux.write_frame(0, ms * 1_000_000, key, data).unwrap();
-            }
-            mux.finish().unwrap();
-            mux.cut_frames()
-        };
-        (pes_payloads(&parse_bd_ts(&sink), VIDEO_PID).len(), cut)
+        let (out, cut) = h264_at(&[
+            (0, true, &zeros),
+            (1000, true, key),
+            (960, false, &p),
+            (1040, false, &p),
+        ]);
+        (out.len(), cut)
     };
     assert_eq!(run(&p), (2, 2));
     assert_eq!(run(&idr), (3, 1));

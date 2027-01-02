@@ -254,3 +254,46 @@ fn a_borrowed_key_may_fail_on_a_few_packs_only() {
     let audio = checkable_sectors(&KEY, 2, 1).0;
     assert_eq!(verify_most(&KEY, &audio[2048..]), Verdict::Inconclusive);
 }
+
+// Audio whose sync word stands in the clear bytes: it is there under every key, so it does not
+// excuse a key after which no packet follows where the clear length says.
+#[test]
+fn a_sync_word_in_the_clear_bytes_does_not_excuse_a_wrong_key() {
+    let (_, mut plain) = checkable_sectors(&KEY, 1, 1);
+    plain[0x11] = 0xBD;
+    plain[0x17..0x1B].copy_from_slice(&[0x80, 0, 0, 0]); // no frame starts in this pack
+    plain[0x40..0x42].copy_from_slice(&[0x0B, 0x77]);
+    let wire = scramble(&plain, &KEY);
+    let mut buf = wire.clone();
+    let mut key = KEY;
+    assert_eq!(crate::descramble_checked(&mut buf, &mut key), 0);
+    assert!(buf == plain);
+    let mut buf = wire;
+    let sealed = crate::descramble_checked(&mut buf, &mut [0x07, 0x5A, 0xC3, 0x10, 0x88]);
+    assert_eq!(sealed, 1);
+    assert!(buf == [0; 2048], "no garbled pack is passed on");
+}
+
+// Audio that fills the pack, so that no next packet is looked for, and a pointer to a place where
+// no frame starts: the sync word in the clear bytes shows that the pointer is wrong, not the key.
+#[test]
+fn a_sync_word_in_the_clear_bytes_excuses_a_wrong_pointer() {
+    let (_, mut plain) = crate::test_util::sector(&KEY, false);
+    plain[0x11] = 0xBD;
+    plain[0x15..0x17].fill(0);
+    plain[0x17..0x1B].copy_from_slice(&[0x80, 1, 2, 0]);
+    plain[0x40..0x42].copy_from_slice(&[0x0B, 0x77]);
+    let mut buf = scramble(&plain, &KEY);
+    let mut key = KEY;
+    assert_eq!(crate::descramble_checked(&mut buf, &mut key), 0);
+    assert!(buf == plain);
+}
+
+// Only the strict check lets one broken layout fail a key that opens the pack for certain.
+#[test]
+fn a_key_fits_a_pack_whose_layout_is_wrong() {
+    let odd = crate::test_util::with_pes_end(checkable_sectors(&KEY, 1, 3).0, 0x600);
+    assert!(fits(&KEY, &odd) && opens_most(&KEY, &odd));
+    assert_eq!(verify_key(&KEY, chunks(&odd)), Verdict::Fail);
+    assert!(!fits(&[9, 9, 9, 9, 9], &odd) && !opens_most(&[9, 9, 9, 9, 9], &odd));
+}

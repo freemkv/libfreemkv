@@ -9,6 +9,9 @@
 //! private stream 1 (AC3, DTS, LPCM, subtitles via sub-stream ID)
 
 use crate::bytes::{be16_at, be32_at};
+use crate::consts::pes_stream_id::{
+    PADDING_STREAM, PRIVATE_STREAM_1, PRIVATE_STREAM_2, PROGRAM_STREAM_MAP, SYSTEM_HEADER,
+};
 use memchr::memmem::Finder;
 use packetizer::codec::startcode::find_start_code;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,20 +23,9 @@ use titles::dvd_streams::{
 /// Pack header start code suffix.
 const PACK_HEADER_ID: u8 = 0xBA;
 
-/// System header start code suffix.
-const SYSTEM_HEADER_ID: u8 = crate::consts::pes_stream_id::SYSTEM_HEADER;
-
 /// Program end start code suffix.
 const PROGRAM_END_ID: u8 = 0xB9;
 
-/// program_stream_map start code suffix (MS-27 `1011 1100`).
-const PROGRAM_STREAM_MAP_ID: u8 = crate::consts::pes_stream_id::PROGRAM_STREAM_MAP;
-
-/// Private stream 1 (AC3, DTS, LPCM, subtitles).
-const PRIVATE_STREAM_1: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_1;
-/// Private stream 2 (0xBF) — DVD navigation (PCI/DSI). Carries no muxable
-/// elementary stream; expected to be dropped on every disc.
-const PRIVATE_STREAM_2: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_2;
 /// Extended stream id (0xFD) — H.222.0 escape: real id is the `stream_id_extension` in the PES
 /// extension. HD-DVD `.evo` VC-1/HD audio.
 pub const EXTENDED_STREAM_ID: u8 = 0xFD;
@@ -479,22 +471,14 @@ impl PsPacket {
 ///
 /// Accepts raw PS bytes via `feed()` and produces demuxed PES packets.
 /// Handles non-aligned input by buffering leftover bytes between calls.
+#[derive(Default)]
 pub struct PsDemuxer {
     buffer: Vec<u8>,
-    /// Absolute source byte offset of `buffer[0]` — the running base that turns
-    /// an in-buffer unit position into a [`packetizer::SourcePos`]. Advanced as
-    /// the buffer drains. `has_base` gates stamping so non-provenance callers
-    /// stay byte-identical.
-    buffer_base: u64,
-    has_base: bool,
-    /// Boundary-scan cursor for an unbounded (length-0) PES still waiting
-    /// for its terminating PS-layer unit: `(buffer offset of the PES start
-    /// code, buffer offset up to which the search has already proved there
-    /// is no boundary)`. Buffer-relative; rebased when the buffer drains,
-    /// cleared when the PES is emitted.
-    ///
-    /// Without it, every `feed` would re-search the whole accumulated payload from the PES
-    /// header.
+    /// Absolute source byte offset of `buffer[0]`, advanced as the buffer drains, which turns
+    /// a unit's position into a [`packetizer::SourcePos`]; `None` stamps nothing.
+    buffer_base: Option<u64>,
+    /// For an unbounded (length-0) PES still waiting for the unit that ends it: `(offset of its
+    /// start code, offset up to which no boundary is)` in `buffer`, so no feed searches twice.
     pending_scan: Option<(usize, usize)>,
     /// Test-only: total bytes examined by `find_ps_boundary`. Pins the cursor
     /// above — the property it exists for is a WORK bound, which no
@@ -512,26 +496,12 @@ pub struct PsDemuxer {
     malformed_warned: bool,
 }
 
-impl Default for PsDemuxer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl PsDemuxer {
     /// Create a new Program Stream demuxer.
     pub fn new() -> Self {
         Self {
             buffer: Vec::with_capacity(64 * 1024),
-            buffer_base: 0,
-            has_base: false,
-            pending_scan: None,
-            #[cfg(test)]
-            boundary_bytes_scanned: 0,
-            mpeg1: false,
-            psm: None,
-            malformed: Arc::default(),
-            malformed_warned: false,
+            ..Self::default()
         }
     }
 
@@ -545,24 +515,16 @@ impl PsDemuxer {
         self.psm.as_deref()
     }
 
-    /// Feed raw MPEG-2 PS bytes, returning any completely parsed PES packets.
-    pub fn feed(&mut self, data: &[u8]) -> Vec<PsPacket> {
-        self.feed_inner(data)
-    }
-
     /// Like [`feed`](Self::feed) but records the absolute source byte offset of
     /// `data[0]`, so every PES this call completes is stamped with a
     /// [`packetizer::SourcePos`]. The provenance-stamping entry point; the
     /// highway calls this with each batch's known source offset.
     pub fn feed_at(&mut self, base_offset: u64, data: &[u8]) -> Vec<PsPacket> {
-        if !self.has_base {
-            // First base seen: the offset of data[0] is base_offset, and data[0]
-            // lands at buffer[buffer.len()], so buffer[0] is base_offset minus
-            // the bytes already buffered.
-            self.buffer_base = base_offset.saturating_sub(self.buffer.len() as u64);
-            self.has_base = true;
-        }
-        self.feed_inner(data)
+        // First base seen: data[0] lands at buffer[buffer.len()], so buffer[0] is base_offset
+        // minus the bytes already buffered.
+        self.buffer_base
+            .get_or_insert(base_offset.saturating_sub(self.buffer.len() as u64));
+        self.feed(data)
     }
 
     /// Flush remaining buffered data, returning any final PES packets.
@@ -574,7 +536,7 @@ impl PsDemuxer {
         self.extract_buffered(true, &mut packets);
         // The mux (`feed_at`) reads to the title's end, so a packet still open there is lost
         // content. A probe (`feed`) stops anywhere: nothing to report.
-        if self.has_base
+        if self.buffer_base.is_some()
             && let Some(sc) = find_start_code(&self.buffer, 0)
             && let Some(&id) = self.buffer.get(sc + 3)
         {
@@ -582,12 +544,8 @@ impl PsDemuxer {
             if is_lost_packet(id) {
                 self.malformed.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "mpeg", stream_id = id, bytes, "ps: the last PES packet is cut short; it is left out");
-            } else if matches!(
-                id,
-                SYSTEM_HEADER_ID
-                    | PROGRAM_STREAM_MAP_ID
-                    | crate::consts::pes_stream_id::PADDING_STREAM
-            ) && packet_follows(&self.buffer, sc + 4)
+            } else if matches!(id, SYSTEM_HEADER | PROGRAM_STREAM_MAP | PADDING_STREAM)
+                && packet_follows(&self.buffer, sc + 4)
             {
                 self.malformed.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "mpeg", stream_id = id, bytes, "ps: an unfinished header hides the packets after it; they are left out");
@@ -603,15 +561,16 @@ impl PsDemuxer {
         packets
     }
 
-    // Parse `data` (the bytes after `buffer`). Units carried in `buffer` are completed by
-    // appending `data` a step at a time; once nothing carried is left, the rest of `data`
-    // is parsed where it lies and only its unconsumed tail is kept. Same units as one buffer.
-    fn feed_inner(&mut self, data: &[u8]) -> Vec<PsPacket> {
+    /// Feed raw MPEG-2 PS bytes, returning any completely parsed PES packets.
+    pub fn feed(&mut self, data: &[u8]) -> Vec<PsPacket> {
+        // Units carried in `buffer` are completed by appending `data` a step at a time; once
+        // nothing carried is left, the rest of `data` is parsed where it lies and only its
+        // unconsumed tail is kept. Same units as one buffer.
         let mut packets = Vec::with_capacity(4);
         let mut rest = data;
         while !self.buffer.is_empty() && !rest.is_empty() {
-            // An unbounded PES awaiting its end takes the whole feed, as before, so the
-            // buffer cap that truncates a runaway one sees exactly the same bytes.
+            // An unbounded PES awaiting its end takes the whole feed, so the buffer cap that
+            // truncates a runaway one sees all of it.
             let take = match self.pending_scan {
                 Some(_) => rest.len(),
                 None => rest.len().min(CARRY_STEP),
@@ -675,7 +634,7 @@ impl PsDemuxer {
                         _ => break, // wait for more data
                     }
                 }
-                PROGRAM_STREAM_MAP_ID | SYSTEM_HEADER_ID => {
+                PROGRAM_STREAM_MAP | SYSTEM_HEADER => {
                     // Both are length-prefixed (MS-8): 00 00 01 [id] [length:2] ...
                     let Some(&[hi, lo]) = buf.get(sc + 4..sc + 6) else {
                         break;
@@ -684,7 +643,7 @@ impl PsDemuxer {
                     let Some(body) = buf.get(sc + 6..sc + total) else {
                         break;
                     };
-                    let is_map = code == PROGRAM_STREAM_MAP_ID;
+                    let is_map = code == PROGRAM_STREAM_MAP;
                     if (is_map && holds_pack(body)) || (!is_map && packet_follows(body, 0)) {
                         self.note_hidden(code, total);
                     }
@@ -717,37 +676,31 @@ impl PsDemuxer {
                         {
                             self.boundary_bytes_scanned += searched_to.saturating_sub(from) as u64;
                         }
-                        match found {
-                            Some(next) => {
-                                self.pending_scan = None;
-                                next
-                            }
+                        let end = match found {
+                            Some(next) => next,
                             // At EOF the rest of the buffer is this PES's
                             // payload — emit it.
-                            None if flushing => {
-                                self.pending_scan = None;
+                            None if flushing => buf.len(),
+                            // No boundary buffered yet — normally wait for more data, but
+                            // a corrupt unbounded PES could stream endless non-boundary
+                            // bytes; cap the buffer to stop unbounded alloc, then flush.
+                            None if buf.len() - sc > MAX_PS_BUFFER => {
+                                tracing::warn!(
+                                    target: "mpeg",
+                                    stream_id = id,
+                                    "ps: unbounded PES passed the buffer cap; emitted truncated"
+                                );
+                                // What is past the cap is lost.
+                                self.malformed.fetch_add(1, Ordering::Relaxed);
                                 buf.len()
                             }
                             None => {
-                                // No boundary buffered yet — normally wait for more data, but
-                                // a corrupt unbounded PES could stream endless non-boundary
-                                // bytes; cap the buffer to stop unbounded alloc, then flush.
-                                if buf.len() - sc > MAX_PS_BUFFER {
-                                    tracing::warn!(
-                                        target: "mpeg",
-                                        stream_id = id,
-                                        "ps: unbounded PES passed the buffer cap; emitted truncated"
-                                    );
-                                    // What is past the cap is lost.
-                                    self.malformed.fetch_add(1, Ordering::Relaxed);
-                                    self.pending_scan = None;
-                                    buf.len()
-                                } else {
-                                    self.pending_scan = Some((sc, searched_to));
-                                    break; // wait for more data
-                                }
+                                self.pending_scan = Some((sc, searched_to));
+                                break; // wait for more data
                             }
-                        }
+                        };
+                        self.pending_scan = None;
+                        end
                     } else {
                         let e = sc + 6 + pes_packet_len;
                         if e > buf.len() && !flushing {
@@ -771,12 +724,11 @@ impl PsDemuxer {
                         if next != end {
                             self.note_hidden(id, end - sc);
                         }
-                        if self.has_base {
-                            pkt.source =
-                                Some(packetizer::SourcePos::at_byte(self.buffer_base + sc as u64));
-                        }
+                        pkt.source = self
+                            .buffer_base
+                            .map(|base| packetizer::SourcePos::at_byte(base + sc as u64));
                         packets.push(pkt);
-                    } else if id != crate::consts::pes_stream_id::PADDING_STREAM {
+                    } else if id != PADDING_STREAM {
                         if !std::mem::replace(&mut self.malformed_warned, true) {
                             tracing::warn!(target: "mpeg", stream_id = id, "ps: malformed PES packet dropped; counted until EOF");
                         }
@@ -809,8 +761,8 @@ impl PsDemuxer {
         if pos > 0 {
             // Advance the absolute base past the drained bytes so subsequent
             // units stamp from the correct offset.
-            if self.has_base {
-                self.buffer_base += pos as u64;
+            if let Some(base) = &mut self.buffer_base {
+                *base += pos as u64;
             }
             // The cursor is a BUFFER offset, so it moves with the drain. A pending PES
             // always starts at or after `pos` (the loop broke on it, having consumed
@@ -827,8 +779,8 @@ impl PsDemuxer {
         {
             let drop = self.buffer.len() - START_CODE_PREFIX_KEEP;
             self.buffer.drain(..drop);
-            if self.has_base {
-                self.buffer_base += drop as u64;
+            if let Some(base) = &mut self.buffer_base {
+                *base += drop as u64;
             }
             // A pending PES implies a start code IS in the buffer, so this
             // branch cannot run while one is open; drop the cursor anyway
@@ -864,7 +816,7 @@ fn find_ps_boundary(data: &[u8], from: usize) -> (Option<usize>, usize) {
             // A start code whose ID byte has not arrived yet: undecided, so
             // the next scan must look at it again.
             None => return (None, sc),
-            Some(PACK_HEADER_ID | SYSTEM_HEADER_ID | PROGRAM_END_ID) => return (Some(sc), sc),
+            Some(PACK_HEADER_ID | SYSTEM_HEADER | PROGRAM_END_ID) => return (Some(sc), sc),
             Some(id) if is_pes_stream_id(id) => return (Some(sc), sc),
             Some(_) => {}
         }
@@ -881,7 +833,7 @@ fn is_pes_stream_id(id: u8) -> bool {
 
 // A packet whose loss is lost content: padding carries none.
 fn is_lost_packet(id: u8) -> bool {
-    is_pes_stream_id(id) && id != crate::consts::pes_stream_id::PADDING_STREAM
+    is_pes_stream_id(id) && id != PADDING_STREAM
 }
 
 // Whether a packet with content starts at or after `from`.
@@ -943,7 +895,7 @@ fn packets_run_over(buf: &[u8], at: usize, end: usize) -> Option<bool> {
                 0 => return Some(false),
                 n => n,
             },
-            _ if id == SYSTEM_HEADER_ID || id == PROGRAM_STREAM_MAP_ID || is_pes_stream_id(id) => {
+            _ if id == SYSTEM_HEADER || id == PROGRAM_STREAM_MAP || is_pes_stream_id(id) => {
                 let len = usize::from(u16::from_be_bytes([*head.get(4)?, *head.get(5)?]));
                 if len == 0 {
                     return Some(false);
@@ -1004,7 +956,7 @@ fn own_end(buf: &[u8], sc: usize, end: usize, mpeg1: bool, flushing: bool) -> Op
 fn padding_before(body: &[u8]) -> Option<usize> {
     start_codes(body, 0).map(|(sc, _)| sc).find(|&sc| {
         matches!(body.get(sc + 3..sc + 6), Some(&[id, hi, lo])
-            if id == crate::consts::pes_stream_id::PADDING_STREAM
+            if id == PADDING_STREAM
                 && sc + 6 + usize::from(u16::from_be_bytes([hi, lo])) == body.len())
     })
 }
@@ -1013,13 +965,8 @@ fn padding_before(body: &[u8]) -> Option<usize> {
 // the PES extension and read the 7-bit stream_id_extension — the real stream
 // id. `data` starts at the start code; fields are bounds-checked against `header_end`.
 pub(super) fn parse_stream_id_extension(data: &[u8], flags2: u8, header_end: usize) -> Option<u8> {
-    let get = |p: usize| -> Option<u8> {
-        if p < header_end {
-            data.get(p).copied()
-        } else {
-            None
-        }
-    };
+    let header = &data[..header_end.min(data.len())];
+    let get = |p: usize| header.get(p).copied();
     let mut pos = 9usize;
     let pts_dts = (flags2 >> 6) & 0x03;
     if pts_dts & 0x02 != 0 {
@@ -1066,9 +1013,7 @@ pub(super) fn parse_stream_id_extension(data: &[u8], flags2: u8, header_end: usi
     }
     // PES_extension_field_length (7 bits, marker in the top bit), then the
     // stream_id_extension byte: present when its top bit (the extension flag) is 0.
-    let _field_len = get(pos)? & 0x7F;
-    pos += 1;
-    let b = get(pos)?;
+    let b = get(pos + 1)?;
     (b & 0x80 == 0).then_some(b & 0x7F)
 }
 
@@ -1080,7 +1025,7 @@ fn parse_mpeg1_packet(data: &[u8]) -> Option<PsPacket> {
         return None;
     }
     let stream_id = data[3];
-    if stream_id == crate::consts::pes_stream_id::PADDING_STREAM {
+    if stream_id == PADDING_STREAM {
         return None;
     }
     if stream_id == PRIVATE_STREAM_2 {
@@ -1116,26 +1061,25 @@ fn parse_pes_packet(data: &[u8]) -> Option<PsPacket> {
     if data.len() < 6 {
         return None;
     }
-    if data[0] != 0x00 || data[1] != 0x00 || data[2] != 0x01 {
+    if data[..3] != [0, 0, 1] {
         return None;
     }
 
     let stream_id = data[3];
 
     // Padding stream — skip entirely.
-    if stream_id == crate::consts::pes_stream_id::PADDING_STREAM {
+    if stream_id == PADDING_STREAM {
         return None;
     }
 
     // Streams without standard PES header extension.
     if stream_id == PRIVATE_STREAM_2 {
-        let payload = if data.len() > 6 { &data[6..] } else { &[] };
         return Some(PsPacket {
             stream_id,
             sub_stream_id: None,
             pts: None,
             dts: None,
-            data: payload.to_vec(),
+            data: data[6..].to_vec(),
             // Stamped by the demuxer (extract_from) when a source base is
             // threaded; the free function has no absolute offset of its own.
             source: None,
@@ -1147,26 +1091,14 @@ fn parse_pes_packet(data: &[u8]) -> Option<PsPacket> {
         return None;
     }
 
-    let pts_dts_flags = (data[7] >> 6) & 0x03;
-    let header_data_len = data[8] as usize;
-    let header_end = 9 + header_data_len;
+    let header_end = 9 + data[8] as usize;
 
     if header_end > data.len() {
         return None;
     }
 
-    let mut pts = None;
-    let mut dts = None;
-
-    // PTS (data[9..14]) and DTS (data[14..19]) live INSIDE the PES header, so gate on
-    // header_data_len covering them (>=5 PTS, >=10 PTS+DTS), not total length: a packet
-    // setting the flags with a too-short header would read payload as a bogus timestamp.
-    if pts_dts_flags >= 2 && header_data_len >= 5 && data.len() >= 14 {
-        pts = parse_pts(&data[9..14]);
-    }
-    if pts_dts_flags == 3 && header_data_len >= 10 && data.len() >= 19 {
-        dts = parse_pts(&data[14..19]);
-    }
+    let (pts, dts) = super::ts::pes_times(data);
+    let (pts, dts) = (pts.map(|t| t as u64), dts.map(|t| t as u64));
 
     let flags2 = data[7];
     let mut pkt = finish_packet(stream_id, pts, dts, data, header_end)?;
@@ -1189,26 +1121,19 @@ fn finish_packet(
 
     // For private stream 1, the first payload byte is the sub-stream ID,
     // followed by a sub-header whose length depends on the sub-stream type.
-    let (sub_stream_id, es_data) = if stream_id == EXTENDED_STREAM_ID {
-        // HD-DVD extended-stream-id: real stream id is the stream_id_extension inside
-        // the PES extension (filled in by the MPEG-2 caller). No leading sub-header byte on
-        // the payload (unlike private_stream_1), so the ES is the payload verbatim.
-        (None, payload.to_vec())
-    } else if stream_id == PRIVATE_STREAM_1 && !payload.is_empty() {
+    let (sub_stream_id, es_data) = if stream_id == PRIVATE_STREAM_1 && !payload.is_empty() {
         let sub_id = payload[0];
         let skip = match sub_id {
-            0x80..=0x8F => 4, // AC3/DTS: sub_id + frame_count + access_unit_ptr(2)
-            // E-AC-3 (G17: 0xC0..=0xCF): a 4-byte sub-header like DVD AC-3, verified on a
-            // real HD-DVD EVO; a shorter skip splices sub-header into a frame.
-            0xC0..=0xCF => 4,
-            // LPCM: sub_id + frames + ptr(2); the 3-byte audio header (quant/rate/channels)
-            // is left for `LpcmParser`, which needs it to unpack 20/24-bit samples.
-            0xA0..=0xA7 => 4,
+            // sub_id + frame_count + access_unit_ptr(2). E-AC-3 (G17: 0xC0..=0xCF) has it like
+            // DVD AC-3, verified on a real HD-DVD EVO. LPCM's 3-byte audio header is left for
+            // `LpcmParser`, which needs it to unpack 20/24-bit samples.
+            0x80..=0x8F | 0xA0..=0xA7 | 0xC0..=0xCF => 4,
             _ => 1,
         };
         let start = skip.min(payload.len());
         (Some(sub_id), payload[start..].to_vec())
     } else {
+        // 0xFD included: its ES is the payload, and the caller reads its stream_id_extension.
         (None, payload.to_vec())
     };
 

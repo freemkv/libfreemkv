@@ -10,9 +10,9 @@ pub(crate) const AACS_IV: [u8; 16] = [
     0x0B, 0xA0, 0xF8, 0xDD, 0xFE, 0xA6, 0x1F, 0xB3, 0xD8, 0xDF, 0x9F, 0x56, 0x6A, 0x05, 0x0F, 0x78,
 ];
 
-// Key schedules this thread built through `new_cipher_for` and `new_decrypt_cipher`.
 #[cfg(any(test, feature = "test-util"))]
 thread_local! {
+    /// Key schedules this thread built through `new_cipher_for` and `new_decrypt_cipher`.
     pub static KEY_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -25,9 +25,9 @@ pub(crate) fn new_cipher_for(key: &[u8; 16]) -> Aes128 {
     Aes128::new(&(*key).into())
 }
 
-// Per-thread count of unit-key schedules built (test-only): a read builds one per key it uses.
 #[cfg(any(test, feature = "test-util"))]
 thread_local! {
+    /// Unit-key schedules this thread built: a read builds one per key it uses.
     pub static UNIT_KEY_SCHEDULES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

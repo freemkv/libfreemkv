@@ -340,7 +340,6 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "rand",
- "serde_json",
  "sha1",
  "sha2",
  "tracing",

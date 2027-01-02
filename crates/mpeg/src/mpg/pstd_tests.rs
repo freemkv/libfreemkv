@@ -1,18 +1,39 @@
 use super::*;
 
-fn video_mux() -> Mux<Vec<u8>> {
-    let spec = StreamSpec {
-        stream_id: 0xE0,
-        payload: Payload::Plain,
-        buffer: 0,
-        sparse: false,
-    };
-    let buf = BufferSpec {
-        stream_id: 0xE0,
+fn stream(stream_id: u8, payload: Payload, buffer: usize, sparse: bool) -> StreamSpec {
+    StreamSpec {
+        stream_id,
+        payload,
+        buffer,
+        sparse,
+    }
+}
+
+// A buffer whose size is in units of 1024 bytes.
+fn buffer(stream_id: u8, size: u16) -> BufferSpec {
+    BufferSpec {
+        stream_id,
         scale_1024: true,
-        size: 232,
-    };
+        size,
+    }
+}
+
+// A mux of one private_stream_1 output.
+fn private_mux(payload: Payload, size: u16) -> Mux<Vec<u8>> {
+    let spec = stream(pack::PRIVATE_STREAM_1, payload, 0, false);
+    let buf = buffer(pack::PRIVATE_STREAM_1, size);
     Mux::new(Vec::new(), vec![spec], vec![buf], Vec::new(), 25_200)
+}
+
+fn video_mux() -> Mux<Vec<u8>> {
+    let spec = stream(0xE0, Payload::Plain, 0, false);
+    Mux::new(
+        Vec::new(),
+        vec![spec],
+        vec![buffer(0xE0, 232)],
+        Vec::new(),
+        25_200,
+    )
 }
 
 fn au(pts: u64, len: usize, mark: usize) -> Au {
@@ -40,23 +61,6 @@ fn scrs(out: &[u8]) -> Vec<u64> {
         v.push(base * 300 + ((b(8) & 3) << 7 | b(9) >> 1));
     }
     v
-}
-
-// A far-future timestamp is re-based, not bridged with millions of padding packs.
-#[test]
-fn a_huge_forward_gap_is_rebased() {
-    let mut m = video_mux();
-    m.push(0, au(9_000, 100, 0));
-    m.push(0, au(9_000 + 2 * 3_600 * 90_000, 100, 0));
-    m.finish().unwrap();
-    assert_eq!(m.counters().rebased_gaps, 1);
-    let out = m.into_writer();
-    assert!(out.len() < 1 << 20, "{}", out.len());
-    let s = scrs(&out);
-    assert!(
-        s.windows(2)
-            .all(|w| w[1] >= w[0] && w[1] - w[0] <= MAX_SCR_GAP27)
-    );
 }
 
 // Many 59-minute steps: padding stays a small multiple of the input.
@@ -133,16 +137,19 @@ fn a_forced_drain_then_huge_gaps_still_finishes() {
     assert_eq!(done, Ok(true), "the forced drain never finished");
 }
 
-// A re-base lands the next SCR at most 0.7 s after the last one (MS-17), whatever
-// the alignment of the last SCR.
+// A far-future time is re-based, not padded out to, and the next SCR lands at most 0.7 s after
+// the last (MS-17), whatever the alignment of the last SCR.
 #[test]
-fn a_rebase_never_steps_scr_past_the_limit() {
+fn a_far_future_timestamp_is_rebased_within_the_scr_limit() {
     for len in (100..4_000).step_by(37) {
         let mut m = video_mux();
         m.push(0, au(9_000, len, 0));
         m.push(0, au(9_000 + 2 * 3_600 * 90_000, 100, 0));
         m.finish().unwrap();
-        let s = scrs(&m.into_writer());
+        assert_eq!(m.counters().rebased_gaps, 1, "len {len}");
+        let out = m.into_writer();
+        assert!(out.len() < 1 << 20, "len {len}: {} B", out.len());
+        let s = scrs(&out);
         let step = s.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
         assert!(step <= MAX_SCR_GAP27, "len {len}: step {step}");
     }
@@ -189,7 +196,8 @@ fn a_rebase_keeps_written_aus_in_the_buffer() {
     }
 }
 
-// Nit (r2): the forced EOF pass that lifts the 0.95 s lead is counted, not silent.
+// The forced EOF pass that lifts the 0.95 s lead is counted, and at EOF nothing is left
+// behind: a zero-length AU must not wedge its stream.
 #[test]
 fn a_forced_eof_drain_is_counted() {
     let mut m = video_mux();
@@ -197,6 +205,10 @@ fn a_forced_eof_drain_is_counted() {
     m.push(0, au(12_600, 100, 0));
     m.finish().unwrap();
     assert_eq!(m.counters().forced_eof, 1);
+    assert!(
+        m.streams.iter().all(|s| s.queue.is_empty()),
+        "AUs left queued"
+    );
     let mut clean = video_mux();
     clean.push(0, au(9_000, 100, 0));
     clean.finish().unwrap();
@@ -207,22 +219,12 @@ fn a_forced_eof_drain_is_counted() {
 // silent Ok with the AUs dropped: an LPCM AU shorter than one packing unit.
 #[test]
 fn eof_with_untakeable_aus_is_an_error() {
-    let spec = StreamSpec {
-        stream_id: pack::PRIVATE_STREAM_1,
-        payload: Payload::Lpcm {
-            sub_id: 0xA0,
-            channels: 2,
-            rate: 48_000,
-        },
-        buffer: 0,
-        sparse: false,
+    let lpcm = Payload::Lpcm {
+        sub_id: 0xA0,
+        channels: 2,
+        rate: 48_000,
     };
-    let buf = BufferSpec {
-        stream_id: pack::PRIVATE_STREAM_1,
-        scale_1024: true,
-        size: 232,
-    };
-    let mut m = Mux::new(Vec::new(), vec![spec], vec![buf], Vec::new(), 25_200);
+    let mut m = private_mux(lpcm, 232);
     m.push(
         0,
         Au {
@@ -242,30 +244,7 @@ fn eof_with_untakeable_aus_is_an_error() {
 // interleave cap, counted; before the cap the clock waits for it.
 #[test]
 fn a_silent_audio_track_is_passed_at_the_interleave_cap() {
-    let video = StreamSpec {
-        stream_id: 0xE0,
-        payload: Payload::Plain,
-        buffer: 0,
-        sparse: false,
-    };
-    let audio = StreamSpec {
-        stream_id: 0xC0,
-        buffer: 1,
-        ..video.clone()
-    };
-    let bufs = vec![
-        BufferSpec {
-            stream_id: 0xE0,
-            scale_1024: true,
-            size: 232,
-        },
-        BufferSpec {
-            stream_id: 0xC0,
-            scale_1024: false,
-            size: 128,
-        },
-    ];
-    let mut m = Mux::new(Vec::new(), vec![video, audio], bufs, Vec::new(), 25_200);
+    let mut m = two_stream_mux();
     m.push(0, au(90_000, 100, 0));
     for k in 1..=7u64 {
         m.push(0, au(90_000 + k * 90_000, 100, 0));
@@ -281,35 +260,7 @@ fn a_silent_audio_track_is_passed_at_the_interleave_cap() {
     assert!(!m.writer.is_empty());
 }
 
-// B1: at EOF nothing is left behind. A zero-length AU used to wedge its stream and
-// every AU after it; `finish` returned Ok with them queued.
-#[test]
-fn eof_never_leaves_aus_behind() {
-    let mut m = video_mux();
-    m.push(0, au(9_000, 0, 0));
-    m.push(0, au(12_600, 100, 0));
-    m.finish().unwrap();
-    assert!(
-        m.streams.iter().all(|s| s.queue.is_empty()),
-        "AUs left queued"
-    );
-}
-
-// B1: a picture start code no PES of a fresh pack can reach (a long sequence header or
-// user data ahead of it): the bytes before it go first, without a PTS.
-#[test]
-fn a_commencement_past_a_packs_reach_still_goes() {
-    let mut m = video_mux();
-    m.push(0, au(9_000, 5_000, 3_000));
-    m.push(0, au(12_600, 100, 0));
-    m.finish().unwrap();
-    assert!(
-        m.streams.iter().all(|s| s.queue.is_empty()),
-        "AUs left queued"
-    );
-}
-
-// D1: a tail that ends short of the picture start never crosses it without a PTS: with
+// A tail that ends short of the picture start never crosses it without a PTS: with
 // 494 bytes left and the mark 484 away, the commencing PES cannot fit (cap 480) and the
 // tail stops at the mark.
 #[test]
@@ -324,8 +275,8 @@ fn a_tail_never_crosses_the_picture_start() {
     assert_eq!((p.len, p.start), (484, false));
 }
 
-// An AU's first byte and its commencement byte share one PES: a PES ends before the next
-// AU's first byte, never between its sequence header and its picture start code (MS-15).
+// An AU's first byte and its picture start share one PES (MS-15), and a PES with a PTS begins at
+// its AU: a tail of the previous AU goes alone, or readers would give that tail the PTS.
 #[test]
 fn a_pes_never_splits_an_au_from_its_picture_start() {
     let mut m = video_mux();
@@ -338,52 +289,23 @@ fn a_pes_never_splits_an_au_from_its_picture_start() {
         "stops at the next AU's first byte, not its picture start"
     );
     m.streams[0].queue[0].sent = 90;
-    let tail = m.plan_pes(0, 30, 0).unwrap();
+    let tail = m.plan_pes(0, 1_000, 0).unwrap();
     assert_eq!((tail.len, tail.start), (10, false));
-}
-
-// A PES that carries a PTS begins at its AU's first byte, as a DVD encoder writes it: PS
-// readers (our AuAssembler) give a PES's PTS to the AU holding its first byte, so a tail
-// of the previous AU in front would take the PTS.
-#[test]
-fn a_pts_pes_begins_at_its_au() {
-    let mut m = video_mux();
-    m.push(0, au(9_000, 100, 0));
-    m.push(0, au(12_600, 1_000, 20));
-    m.streams[0].queue[0].sent = 90;
-    let p = m.plan_pes(0, 1_000, 0).unwrap();
-    assert_eq!((p.len, p.start), (10, false), "the tail goes alone");
 }
 
 // An audio frame that fits one PES goes whole: PS readers time a frame by the PES its
 // first byte is in, and some (our Ac3Parser) only when it completes there.
 #[test]
 fn an_audio_frame_that_fits_goes_whole() {
-    let spec = StreamSpec {
-        stream_id: 0xBD,
-        payload: Payload::Frames { sub_id: 0x80 },
-        buffer: 0,
-        sparse: false,
-    };
-    let buf = BufferSpec {
-        stream_id: 0xBD,
-        scale_1024: true,
-        size: 8191,
-    };
-    let mut m = Mux::new(Vec::new(), vec![spec], vec![buf], Vec::new(), 25_200);
+    let frames = Payload::Frames { sub_id: 0x80 };
+    let mut m = private_mux(frames, 8_191);
     m.push(0, au(9_000, 1_792, 0));
     assert!(
         m.plan_pes(0, 500, 0).is_none(),
         "no 480-byte start: wait for a pack"
     );
     assert_eq!(m.plan_pes(0, 2_034, 0).map(|p| p.len), Some(1_792));
-    let mut big = Mux::new(
-        Vec::new(),
-        vec![m.streams[0].spec.clone()],
-        vec![buf],
-        Vec::new(),
-        25_200,
-    );
+    let mut big = private_mux(frames, 8_191);
     big.push(0, au(9_000, 2_560, 0));
     assert!(
         big.plan_pes(0, 2_034, 0).is_some_and(|p| p.len < 2_560),
@@ -394,21 +316,18 @@ fn an_audio_frame_that_fits_goes_whole() {
 #[test]
 fn lpcm_unit_is_the_packed_byte_size_of_one_unit() {
     use packetizer::codec::lpcm::dvd_unit_frames;
+    let lpcm = |channels| Payload::Lpcm {
+        sub_id: 0,
+        channels,
+        rate: 48_000,
+    };
     for ch in [1usize, 2, 3, 5, 6, 8] {
         let f = dvd_unit_frames(ch, 24);
-        assert_eq!(lpcm_unit_for_test(ch, 16), 2 * ch, "16-bit, {ch} ch");
-        assert_eq!(lpcm_unit_for_test(ch, 24), f * ch * 3, "24-bit, {ch} ch");
-        assert_eq!(
-            lpcm_unit_for_test(ch, 20),
-            f * ch * 5 / 2,
-            "20-bit, {ch} ch"
-        );
+        assert_eq!(lpcm_unit(lpcm(ch), 16), 2 * ch, "16-bit, {ch} ch");
+        assert_eq!(lpcm_unit(lpcm(ch), 24), f * ch * 3, "24-bit, {ch} ch");
+        assert_eq!(lpcm_unit(lpcm(ch), 20), f * ch * 5 / 2, "20-bit, {ch} ch");
     }
-}
-
-#[test]
-fn a_non_lpcm_payload_has_unit_one() {
-    assert_eq!(lpcm_unit(Payload::Plain, 24), 1);
+    assert_eq!(lpcm_unit(Payload::Plain, 24), 1, "not LPCM");
 }
 
 #[test]
@@ -422,18 +341,7 @@ fn a_tiny_au_is_charged_its_record() {
 // the buffer size must not wedge on them.
 #[test]
 fn an_au_its_sub_headers_overfill_still_drains() {
-    let spec = StreamSpec {
-        stream_id: pack::PRIVATE_STREAM_1,
-        payload: Payload::Frames { sub_id: 0x80 },
-        buffer: 0,
-        sparse: false,
-    };
-    let buf = BufferSpec {
-        stream_id: pack::PRIVATE_STREAM_1,
-        scale_1024: true,
-        size: 16,
-    };
-    let mut m = Mux::new(Vec::new(), vec![spec], vec![buf], Vec::new(), 25_200);
+    let mut m = private_mux(Payload::Frames { sub_id: 0x80 }, 16);
     m.push(0, au(9_000, 16_376, 0));
     m.push(0, au(12_600, 100, 0));
     m.finish().unwrap();
@@ -461,25 +369,8 @@ fn six_spare_bytes_become_header_stuffing() {
 // again by walking the others.
 #[test]
 fn many_tiny_aus_at_one_time_cost_linear_work() {
-    let spec = StreamSpec {
-        stream_id: pack::PRIVATE_STREAM_1,
-        payload: Payload::Frames { sub_id: 0x80 },
-        buffer: 0,
-        sparse: false,
-    };
-    let buf = BufferSpec {
-        stream_id: pack::PRIVATE_STREAM_1,
-        scale_1024: true,
-        size: 8_191,
-    };
     for n in [2_000u64, 4_000] {
-        let mut m = Mux::new(
-            Vec::new(),
-            vec![spec.clone()],
-            vec![buf],
-            Vec::new(),
-            25_200,
-        );
+        let mut m = private_mux(Payload::Frames { sub_id: 0x80 }, 8_191);
         for _ in 0..n {
             m.push(0, au(900_000, 4, 0));
         }
@@ -509,12 +400,6 @@ const PINNED_COUNTERS: &str = "PstdCounters { late_aus: 1, pts_gaps: 2, interlea
 #[test]
 fn the_written_stream_is_pinned() {
     use sha2::Digest;
-    let stream = |stream_id, payload, buffer, sparse| StreamSpec {
-        stream_id,
-        payload,
-        buffer,
-        sparse,
-    };
     let private = pack::PRIVATE_STREAM_1;
     let streams = vec![
         stream(0xE0, Payload::Plain, 0, false),
@@ -522,11 +407,6 @@ fn the_written_stream_is_pinned() {
         stream(private, Payload::Frames { sub_id: 0x81 }, 1, false),
         stream(private, Payload::SubId { sub_id: 0x20 }, 1, true),
     ];
-    let buffer = |stream_id, size| BufferSpec {
-        stream_id,
-        scale_1024: true,
-        size,
-    };
     let buffers = vec![buffer(0xE0, 232), buffer(private, 58)];
     let mut m = Mux::new(Vec::new(), streams, buffers, Vec::new(), 25_200);
     for i in 0..300u64 {
@@ -569,31 +449,15 @@ fn the_written_stream_is_pinned() {
     );
 }
 
-// Video and one audio track, as in `a_silent_audio_track_is_passed_at_the_interleave_cap`.
+// Video and one audio track.
 fn two_stream_mux() -> Mux<Vec<u8>> {
-    let video = StreamSpec {
-        stream_id: 0xE0,
-        payload: Payload::Plain,
-        buffer: 0,
-        sparse: false,
+    let video = stream(0xE0, Payload::Plain, 0, false);
+    let audio = stream(0xC0, Payload::Plain, 1, false);
+    let audio_buffer = BufferSpec {
+        scale_1024: false,
+        ..buffer(0xC0, 128)
     };
-    let audio = StreamSpec {
-        stream_id: 0xC0,
-        buffer: 1,
-        ..video.clone()
-    };
-    let bufs = vec![
-        BufferSpec {
-            stream_id: 0xE0,
-            scale_1024: true,
-            size: 232,
-        },
-        BufferSpec {
-            stream_id: 0xC0,
-            scale_1024: false,
-            size: 128,
-        },
-    ];
+    let bufs = vec![buffer(0xE0, 232), audio_buffer];
     Mux::new(Vec::new(), vec![video, audio], bufs, Vec::new(), 25_200)
 }
 
@@ -601,19 +465,29 @@ fn two_stream_mux() -> Mux<Vec<u8>> {
 const TEN_MIN: u64 = 600 * 90_000;
 
 #[test]
-fn one_far_audio_timestamp_does_not_move_the_clock() {
-    for far in [50..51u64, 50..53] {
+fn far_audio_timestamps_do_not_move_the_clock() {
+    // Each case: (audio unit, seconds its time is off). `pts_gaps` is checked for the pairs.
+    let cases: [&[(u64, u64)]; 4] = [
+        &[(50, 3_600)],
+        &[(50, 3_600), (51, 3_600), (52, 3_600)],
+        &[(50, 36_000), (51, 10_800)],
+        &[(50, 10_800), (51, 36_000)],
+    ];
+    for far in cases {
         let mut m = two_stream_mux();
         for k in 0..200u64 {
             let pts = TEN_MIN + k * 3_600;
-            let jump = if far.contains(&k) { 3_600 * 90_000 } else { 0 };
+            let jump = far.iter().find(|f| f.0 == k).map_or(0, |f| f.1);
             m.push(0, au(pts, 100, 0));
-            m.push(1, au(pts + jump, 100, 0));
+            m.push(1, au(pts + jump * 90_000, 100, 0));
             m.pump(false).unwrap();
         }
         m.finish().unwrap();
         let c = m.counters();
         assert_eq!((c.rebased_gaps, c.interleave_cap), (0, 0), "{far:?}");
+        if far.len() == 2 {
+            assert_eq!(c.pts_gaps, 0, "{far:?}");
+        }
     }
 }
 
@@ -647,31 +521,6 @@ fn a_real_jump_seen_first_on_audio_is_still_rebased() {
 }
 
 #[test]
-fn two_far_audio_timestamps_do_not_move_the_clock() {
-    for (first, second) in [(36_000, 10_800), (10_800, 36_000)] {
-        let mut m = two_stream_mux();
-        for k in 0..200u64 {
-            let pts = TEN_MIN + k * 3_600;
-            let jump = match k {
-                50 => first,
-                51 => second,
-                _ => 0,
-            };
-            m.push(0, au(pts, 100, 0));
-            m.push(1, au(pts + jump * 90_000, 100, 0));
-            m.pump(false).unwrap();
-        }
-        m.finish().unwrap();
-        let c = m.counters();
-        assert_eq!(
-            (c.rebased_gaps, c.interleave_cap, c.pts_gaps),
-            (0, 0, 0),
-            "{first} then {second}"
-        );
-    }
-}
-
-#[test]
 fn a_far_first_audio_timestamp_does_not_move_the_clock() {
     let mut m = two_stream_mux();
     for k in 0..200u64 {
@@ -689,30 +538,10 @@ fn a_far_first_audio_timestamp_does_not_move_the_clock() {
 
 // Video and one subtitle track.
 fn subtitle_mux() -> Mux<Vec<u8>> {
-    let video = StreamSpec {
-        stream_id: 0xE0,
-        payload: Payload::Plain,
-        buffer: 0,
-        sparse: false,
-    };
-    let subtitle = StreamSpec {
-        stream_id: pack::PRIVATE_STREAM_1,
-        payload: Payload::SubId { sub_id: 0x20 },
-        buffer: 1,
-        sparse: true,
-    };
-    let bufs = vec![
-        BufferSpec {
-            stream_id: 0xE0,
-            scale_1024: true,
-            size: 232,
-        },
-        BufferSpec {
-            stream_id: pack::PRIVATE_STREAM_1,
-            scale_1024: true,
-            size: 8_191,
-        },
-    ];
+    let video = stream(0xE0, Payload::Plain, 0, false);
+    let sub = Payload::SubId { sub_id: 0x20 };
+    let subtitle = stream(pack::PRIVATE_STREAM_1, sub, 1, true);
+    let bufs = vec![buffer(0xE0, 232), buffer(pack::PRIVATE_STREAM_1, 8_191)];
     Mux::new(Vec::new(), vec![video, subtitle], bufs, Vec::new(), 25_200)
 }
 

@@ -87,22 +87,39 @@ impl Files {
         })
     }
 
-    // The records of the MKB file `name`, without the zeros after them, which can be 100 MB.
-    fn read_mkb(&mut self, name: &str) -> Option<Vec<u8>> {
+    // The records of the MKB file `name`, without the zeros after them, which can be 100 MB, and
+    // whether none is lost, as far as can be seen.
+    fn read_mkb(&mut self, name: &str) -> Option<(Vec<u8>, bool)> {
         self.with(name, |file, size| {
+            let size = size.min(MAX_MKB);
             let mut data = Vec::new();
-            while let Err(need) = mkb::mkb_prefix_end(&data) {
+            // Where the first record starts that was not seen whole.
+            let mut next = 0;
+            while let Err(need) = mkb::mkb_prefix_end(&data[next..]) {
+                let need = next + need;
                 let more = size.min(need as u64).saturating_sub(data.len() as u64);
-                let mut file = Read::take(&mut *file, more);
-                if more == 0 || file.read_to_end(&mut data).ok()? == 0 {
+                Read::take(&mut *file, more).read_to_end(&mut data).ok()?;
+                if data.len() < need {
                     break;
                 }
+                next = need - 4;
             }
-            data.truncate(mkb::mkb_content_len(&data));
-            (!data.is_empty()).then_some(data)
+            let end = mkb::mkb_content_len(&data);
+            // A lost block is zeros in an image, like the end: what follows tells them apart.
+            let more = size.min((end + LOST_BLOCK) as u64);
+            let more = more.saturating_sub(data.len() as u64);
+            let read = Read::take(&mut *file, more).read_to_end(&mut data);
+            let whole = read.is_ok() && data[end..].iter().all(|&b| b == 0);
+            data.truncate(end);
+            (!data.is_empty()).then_some((data, whole))
         })
     }
 }
+
+// The most that is read of an MKB. A real one has a few megabytes of records.
+const MAX_MKB: u64 = 64 << 20;
+// Past the 32 sectors that a Blu-ray or an HD DVD loses together.
+const LOST_BLOCK: usize = 33 * udf::SECTOR_BYTES;
 
 /// How the content is decrypted.
 pub enum Content {
@@ -166,10 +183,12 @@ impl Disc {
             self.cert = inf::parse_content_cert(&cert);
         }
         let version = self.version();
-        let units = self.either("Unit_Key_RO.inf", |data| {
-            inf::parse_unit_key_ro(data, version)
-        });
-        let Some(units) = units else {
+        // A key of zeros lay in a sector that an image lost: the copy may have it.
+        let parse = |data: &[u8]| inf::parse_unit_key_ro(data, version);
+        let whole = |units: &UnitKeyFile| units.encrypted_keys.iter().all(|key| key.1 != [0; 16]);
+        let name = "Unit_Key_RO.inf";
+        let units = self.either(name, |data| parse(data).filter(whole));
+        let Some(units) = units.or_else(|| self.either(name, parse)) else {
             log::error(format_args!("cannot read AACS/Unit_Key_RO.inf"));
             return Err(CORRUPTED_DISC);
         };
@@ -239,7 +258,15 @@ impl Disc {
             true => ["AACS/MKBROM.AACS", "AACS_BAK/MKBROM.AACS"],
             false => ["AACS/MKB_RO.inf", "AACS/DUPLICATE/MKB_RO.inf"],
         };
-        names.iter().find_map(|name| self.files.read_mkb(name))
+        let mut cut = None;
+        for name in names {
+            match self.files.read_mkb(name) {
+                Some((mkb, true)) => return Some(mkb),
+                Some((mkb, false)) => cut = cut.or(Some(mkb)),
+                None => {}
+            }
+        }
+        cut
     }
 
     pub fn mkb_version(&mut self) -> u32 {

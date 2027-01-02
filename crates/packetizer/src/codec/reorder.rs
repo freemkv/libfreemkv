@@ -50,11 +50,10 @@ struct Pending {
 /// A completed GOP, buffered until the NEXT GOP's anchor is known so a per-frame
 /// duration can be calibrated from the two anchors before its frames are emitted.
 struct Gop {
+    /// The GOP's pictures, in decode order.
     pend: Vec<Pending>,
     /// Display index (0-based) of each `pend` entry, in `pend` (decode) order.
     dispidx: Vec<i64>,
-    /// Display-frame count (== `pend.len()`).
-    count: i64,
     /// The anchor: `(explicit_pts, dispidx)` of the first buffered frame that
     /// carried an explicit PTS, used to lock the display origin. `None` when the
     /// GOP carried no PTS at all (origin then continues from the running base).
@@ -62,6 +61,7 @@ struct Gop {
 }
 
 /// Reconstructs display-order PTS for a sparse-PTS video elementary stream.
+#[derive(Default)]
 pub(crate) struct SparsePtsReorder {
     /// Frames of the GOP currently accumulating, in decode order.
     cur: Vec<Pending>,
@@ -86,14 +86,15 @@ pub(crate) struct SparsePtsReorder {
 
 impl SparsePtsReorder {
     pub(crate) fn new() -> Self {
-        Self {
-            cur: Vec::new(),
-            cur_bytes: 0,
-            held: None,
-            dur_ns: 0,
-            longer: None,
-            next_start_ns: 0,
-            placed: false,
+        Self::default()
+    }
+
+    // The frame duration in use.
+    fn dur(&self) -> i64 {
+        if self.dur_ns > 0 {
+            self.dur_ns
+        } else {
+            FALLBACK_FRAME_DUR_NS
         }
     }
 
@@ -157,7 +158,6 @@ impl SparsePtsReorder {
         self.cur_bytes = 0;
         let dispidx =
             order_indices(&pend).unwrap_or_else(|| display_indices(pend.iter().map(|p| p.ctype)));
-        let count = pend.len() as i64;
         let anchor = pend
             .iter()
             .zip(&dispidx)
@@ -165,7 +165,6 @@ impl SparsePtsReorder {
         let mut gop = Gop {
             pend,
             dispidx,
-            count,
             anchor,
         };
 
@@ -186,10 +185,9 @@ impl SparsePtsReorder {
                     && held.pend.len() + gop.pend.len() <= MAX_GOP_FRAMES
                     && bytes(&held) + bytes(&gop) <= MAX_GOP_BYTES
                 {
-                    let before = held.count;
+                    let before = held.pend.len() as i64;
                     held.dispidx.extend(gop.dispidx.iter().map(|d| d + before));
                     held.pend.append(&mut gop.pend);
-                    held.count += gop.count;
                     self.held = Some(held);
                     return out;
                 }
@@ -201,7 +199,7 @@ impl SparsePtsReorder {
                     // Slots between the anchors: the held GOP's frames after its
                     // anchor plus the next anchor's own display offset.
                     let span = p_next - p_held;
-                    let slots = held.count - d_held + d_next;
+                    let slots = held.pend.len() as i64 - d_held + d_next;
                     // Pulldown rounds a GOP's span to whole fields: over 5% of fewer than 5 pictures.
                     if slots > 0 && (self.dur_ns == 0 || slots >= 5) {
                         self.adopt_duration(span / slots);
@@ -212,12 +210,7 @@ impl SparsePtsReorder {
                     && held.anchor.is_none()
                     && let Some((p, d)) = gop.anchor
                 {
-                    let dur = if self.dur_ns > 0 {
-                        self.dur_ns
-                    } else {
-                        FALLBACK_FRAME_DUR_NS
-                    };
-                    self.next_start_ns = p - (d + held.count) * dur;
+                    self.next_start_ns = p - (d + held.pend.len() as i64) * self.dur();
                 }
                 out = self.emit_gop(held);
                 self.held = Some(gop);
@@ -258,23 +251,15 @@ impl SparsePtsReorder {
                 self.adopt_duration((t1 - t0) / (d1 - d0));
             }
         }
-        let dur = if self.dur_ns > 0 {
-            self.dur_ns
-        } else {
-            FALLBACK_FRAME_DUR_NS
-        };
+        let dur = self.dur();
         // Lock the display origin: prefer the GOP's own anchor PTS (back out its
         // display offset); otherwise continue from the running base.
         let origin = match gop.anchor {
             Some((pts, didx)) => pts - didx * dur,
             None => self.next_start_ns,
         };
-        let Gop {
-            pend,
-            dispidx,
-            count,
-            ..
-        } = gop;
+        let Gop { pend, dispidx, .. } = gop;
+        let count = pend.len() as i64;
         let mut out = Vec::with_capacity(pend.len());
         for (mut p, didx) in pend.into_iter().zip(dispidx) {
             p.frame.pts_ns = origin + didx * dur;

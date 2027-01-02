@@ -1,5 +1,5 @@
-//! Keys and ids in hexadecimal digits. Every function here takes digits of either case, with or
-//! without a `0x` or `0X` before them and blanks around them, and gives `None` for anything else.
+//! Keys and ids in hexadecimal digits. Every `parse_` function takes digits of either case, with
+//! or without a `0x` or `0X` before them and blanks around them, and gives `None` for anything else.
 
 /// The bytes of an even number of digits; none for an empty text.
 pub fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {

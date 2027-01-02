@@ -153,7 +153,7 @@ pub fn attack_crib(sector: &[u8]) -> Option<[u8; 10]> {
         }
     }
 
-    // Need at least a few repeated bytes and at least one full cycle.
+    // Need at least a few repeated bytes and at least two full cycles.
     if best_plen > 3 && best_p > 0 && best_plen / best_p >= 2 {
         // Crib starts at `0x80 - cycles*best_p`; bytes at/after 0x80 are
         // predicted by the run repeating with period best_p.

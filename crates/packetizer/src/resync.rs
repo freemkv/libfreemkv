@@ -17,13 +17,8 @@ pub struct ResyncGate {
     /// Count of frames dropped in the CURRENT armed run. Reset at each resync,
     /// so it answers "how expensive was this gap" and nothing else.
     dropped: u64,
-    /// Every frame this gate has ever dropped, across all runs. NOT reset on
-    /// resync.
-    ///
-    /// `dropped` alone cannot report loss: it is zeroed the moment a keyframe
-    /// disarms the gate, so a mid-title gap that resolves before EOF leaves no
-    /// trace at all. That is the common case — most gaps do resolve — which
-    /// made concealed video loss invisible to every consumer.
+    /// Every frame dropped across all runs, for reporting loss: not reset on resync, as
+    /// `dropped` is.
     dropped_total: u64,
 }
 
@@ -38,22 +33,18 @@ impl ResyncGate {
         if !is_video {
             return true;
         }
-        if discontinuity {
-            self.armed = true;
+        self.armed |= discontinuity;
+        if !self.armed {
+            return true;
         }
-        if self.armed {
-            if keyframe {
-                self.armed = false;
-                self.dropped = 0;
-                true
-            } else {
-                self.dropped += 1;
-                self.dropped_total += 1;
-                false
-            }
+        if keyframe {
+            self.armed = false;
+            self.dropped = 0;
         } else {
-            true
+            self.dropped += 1;
+            self.dropped_total += 1;
         }
+        keyframe
     }
 
     /// Frames dropped so far in the CURRENT armed run (0 when not armed / just

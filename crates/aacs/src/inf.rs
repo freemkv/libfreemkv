@@ -55,7 +55,9 @@ pub fn disc_hash_hex(hash: &[u8; 20]) -> String {
     s
 }
 
-/// Parses a `Unit_Key_RO.inf`. `None` when it is cut short of a key or a title it declares.
+/// Parses a `Unit_Key_RO.inf`. `None` when it is cut short of a key or a title it declares, or when
+/// the sector in which its keys start is all zeros, as an image holds a lost one. A key in a later
+/// lost sector is given as zeros.
 ///
 /// Format (from AACS spec):
 /// ```text
@@ -81,6 +83,9 @@ pub fn parse_unit_key_ro(data: &[u8], version: AacsVersion) -> Option<UnitKeyFil
 
     let be16 = |at: usize| Some(u16::from_be_bytes(*data.get(at..)?.first_chunk()?));
     let uk_pos = u32::from_be_bytes(*data.first_chunk()?) as usize;
+    if crate::starts_blank(data.get(uk_pos - uk_pos % crate::SECTOR_BYTES..)?) {
+        return None;
+    }
     let num_uk = be16(uk_pos)?;
     let keys = (0..num_uk).map(|i| {
         let at = uk_pos.checked_add(48 + usize::from(i) * version.unit_key_stride())?;
