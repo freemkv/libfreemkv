@@ -7,7 +7,7 @@
 //! Drive enumeration and the media-presence probe use the IOKit registry directly and never
 //! take exclusive access.
 
-use super::hold_mark::HoldMark;
+use super::hold_mark::{HoldMark, RELEASE_SETTLE};
 use super::reopen::{ReopenTarget, SeenDrive, reopen_budget, reopen_within};
 use super::{DataDirection, ScsiResult, ScsiTransport};
 use crate::error::{Error, Result};
