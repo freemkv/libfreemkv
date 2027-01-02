@@ -105,3 +105,72 @@ fn iso639_1_normalizes_input_and_never_guesses() {
     // A three-letter code is not ISO 639-1 input — that is menu_lang's job.
     assert_eq!(iso639_1_to_iso639_2("eng"), None);
 }
+
+#[test]
+fn iso639_b_codes_map_to_their_t_codes() {
+    for (b, t) in [
+        ("alb", "sqi"),
+        ("arm", "hye"),
+        ("baq", "eus"),
+        ("bur", "mya"),
+        ("chi", "zho"),
+        ("cze", "ces"),
+        ("dut", "nld"),
+        ("fre", "fra"),
+        ("geo", "kat"),
+        ("ger", "deu"),
+        ("gre", "ell"),
+        ("ice", "isl"),
+        ("mac", "mkd"),
+        ("mao", "mri"),
+        ("may", "msa"),
+        ("per", "fas"),
+        ("rum", "ron"),
+        ("slo", "slk"),
+        ("tib", "bod"),
+        ("wel", "cym"),
+    ] {
+        assert_eq!(to_iso639_t(b), t, "{b}");
+        assert_eq!(to_iso639_t(&b.to_ascii_uppercase()), t, "{b}");
+        assert!(same_language(b, t), "{b}");
+    }
+    assert_eq!(to_iso639_t("eng"), "eng");
+}
+
+// The withdrawn and more specific codes the default-audio choice maps match here too.
+#[test]
+fn withdrawn_and_specific_language_codes_match_their_language() {
+    for (code, t) in [
+        ("cmn", "zho"),
+        ("yue", "zho"),
+        ("mol", "ron"),
+        ("nob", "nor"),
+        ("nno", "nor"),
+        ("scc", "srp"),
+        ("scr", "hrv"),
+    ] {
+        assert!(same_language(code, t), "{code}");
+        assert!(same_language(code, code), "{code}");
+    }
+    assert!(same_language("mol", "rum"));
+    assert!(!same_language("scc", "scr"));
+}
+
+// The /B -> /T table holds spellings of one language only; a specific language is no spelling
+// of its general code, so normalising one must leave it alone.
+#[test]
+fn the_synonym_table_names_no_specific_language() {
+    for (from, to) in ISO639_B_TO_T {
+        assert!(!is_specific_language(from) && !is_specific_language(to));
+        assert_eq!(iso639_b_to_t(to), None, "{to} is the end of its chain");
+    }
+    for (code, general) in SPECIFIC_LANGUAGES {
+        assert!(is_specific_language(code) && is_specific_language(&code.to_uppercase()));
+        assert!(!is_specific_language(general));
+        assert_eq!(iso639_b_to_t(code), None);
+        assert!(same_language(code, general) && !same_code(code, general));
+        for (other, _) in SPECIFIC_LANGUAGES {
+            assert_eq!(same_language(code, other), code == other, "{code}, {other}");
+        }
+    }
+}

@@ -727,6 +727,49 @@ fn playlist_channels(audio_format: u8, codec: Codec) -> AudioChannels {
     }
 }
 
+/// The clips carrying `title`'s streams, as the scan of its playlist recorded them. Without a
+/// record only a title on one clip says which clip that is; `None` otherwise.
+pub(super) fn title_clips<'a>(
+    title: &DiscTitle,
+    playlists: &'a Playlists,
+) -> Option<Cow<'a, StreamClips>> {
+    if let Some(recorded) = playlists.title_clips(&title.playlist) {
+        return Some(Cow::Borrowed(recorded));
+    }
+    let first = &title.clips.first()?.clip_id;
+    let one_clip = title.clips.iter().all(|c| c.clip_id == *first);
+    one_clip.then(|| Cow::Owned(StreamClips::all_in(first.clone())))
+}
+
+// Per-type numbering list an STN entry belongs to, or None if unlabellable. MUST agree with
+// titles::bluray's stream list.
+fn label_type_for(entry: &crate::mpls::StreamEntry) -> Option<StreamLabelType> {
+    use crate::consts::coding_type as c;
+    use crate::mpls as m;
+    if entry.coding_type == 0 || entry.pid == 0 {
+        return None;
+    }
+    match entry.stream_type {
+        m::STREAM_CATEGORY_AUDIO | m::STREAM_CATEGORY_SECONDARY_AUDIO
+            if entry.coding_type == c::IG =>
+        {
+            None
+        }
+        m::STREAM_CATEGORY_AUDIO | m::STREAM_CATEGORY_SECONDARY_AUDIO
+            if entry.coding_type == c::PG =>
+        {
+            Some(StreamLabelType::Subtitle)
+        }
+        m::STREAM_CATEGORY_AUDIO | m::STREAM_CATEGORY_SECONDARY_AUDIO => {
+            Some(StreamLabelType::Audio)
+        }
+        // PiP PG is the secondary-video overlay, not a stream of the title.
+        m::STREAM_CATEGORY_PG_SUBTITLE if entry.secondary => None,
+        m::STREAM_CATEGORY_PG_SUBTITLE => Some(StreamLabelType::Subtitle),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "bluray_tests.rs"]
 mod tests;

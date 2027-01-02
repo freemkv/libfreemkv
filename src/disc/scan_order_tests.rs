@@ -1931,3 +1931,49 @@ fn a_live_disc_with_a_cut_root_list_is_not_taken_as_clear() {
         assert_eq!(disc.encrypted, encrypted, "scan");
     }
 }
+
+#[test]
+fn a_stop_ends_an_image_scan_at_the_next_read() {
+    // Serves `inner`, and asks for a Stop when sector `at` is read.
+    struct StopsAt {
+        inner: MemDisc,
+        at: u32,
+        halt: Halt,
+        reads: Vec<u32>,
+    }
+    impl SectorSource for StopsAt {
+        fn read_sectors(
+            &mut self,
+            lba: u32,
+            count: u16,
+            buf: &mut [u8],
+            recovery: bool,
+        ) -> Result<usize> {
+            self.reads.push(lba);
+            if lba == self.at {
+                self.halt.cancel();
+            }
+            self.inner.read_sectors(lba, count, buf, recovery)
+        }
+    }
+    let mut disc = MemDisc::new();
+    // "Blu-ray" is a placeholder, so the second file is tried.
+    let udf = meta_fs(
+        &mut disc,
+        &[("bdmt_eng.xml", "Blu-ray"), ("bdmt_deu.xml", "Der Film")],
+    );
+    let halt = Halt::new();
+    let mut src = StopsAt {
+        inner: disc,
+        at: PART_START + 50000,
+        halt: halt.clone(),
+        reads: Vec::new(),
+    };
+    let opts = ScanOptions {
+        halt: Some(halt),
+        ..Default::default()
+    };
+    let got = Disc::scan_fs(&mut src, 500_000, &opts, udf);
+    assert!(matches!(got, Err(Error::Halted)));
+    assert!(!src.reads.contains(&(PART_START + 50010)));
+}
