@@ -393,6 +393,39 @@ fn the_names_of_the_disc_and_of_its_set() {
     disc.close();
 }
 
+// The second copy of the descriptors names another set, as in an image of genisoimage, which also
+// gives each descriptor a number of its own.
+#[test]
+fn the_set_is_the_one_that_libudfread_names() {
+    // The numbers of the partition, the logical volume and the primary descriptor.
+    for (numbers, counts) in [([2, 3, 0], 0xBB), ([1, 1, 1], 0xAA)] {
+        let mut bytes = image().0;
+        for (copy, set) in [(32, 0xAA), (64, 0xBB)] {
+            for (n, number) in numbers.into_iter().enumerate() {
+                let (from, to) = ((32 + n) * BLOCK, (copy + n) * BLOCK);
+                bytes.copy_within(from..from + BLOCK, to);
+                let block = &mut bytes[to..to + BLOCK];
+                block[16] = number;
+                if block[0] == 1 {
+                    block[72..200].fill(set);
+                }
+                block[4] = udf::image::tag_checksum(block);
+            }
+        }
+        for (field, value) in [(16, 16 * 2048), (20, 32), (24, 16 * 2048), (28, 64u32)] {
+            let at = 256 * BLOCK + field;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let disc = open(memory(bytes));
+        let mut got = [0u8; 128];
+        let size = unsafe { udfread_get_volume_set_id(disc.0, got.as_mut_ptr().cast(), 128) };
+        assert_eq!((size, got), (128, [counts; 128]), "{numbers:?}");
+        let name = unsafe { CStr::from_ptr(udfread_get_volume_id(disc.0)) };
+        assert_eq!(name, c"MY_CD");
+        disc.close();
+    }
+}
+
 // The image has one partition, number 0.
 #[test]
 fn a_partition_is_chosen_before_the_open() {

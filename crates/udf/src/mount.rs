@@ -4,6 +4,7 @@
 use super::directory::Walk;
 use super::extents::MetaMap;
 use super::names::parse_dstring;
+use super::rename::tag_intact;
 use super::{
     DirEntry, Partition, UdfFs, VDS_FALLBACK_START, VDS_MAX_SECTORS, VDS_MIN_SECTORS, read_sector,
 };
@@ -52,6 +53,57 @@ fn read_anchor(reader: &mut dyn SectorRead, capacity: u32) -> Result<(u32, [u8; 
         }
     }
     Err(first)
+}
+
+/// A descriptor of the volume, as [`volume_descriptors`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeDescriptor {
+    Primary {
+        volume_id: String,
+        /// As recorded.
+        volume_set_id: [u8; 128],
+    },
+    Partition,
+    LogicalVolume,
+}
+
+/// The intact descriptors of the main sequence, or of its `reserve` copy (ECMA-167 3/8.4.2), in
+/// their order and each with its sequence number. A mount needs the reserve only when the main one
+/// is damaged; some programs write another name into it.
+pub fn volume_descriptors<R: SectorRead + ?Sized>(
+    mut reader: &mut R,
+    reserve: bool,
+) -> Result<Vec<(u32, VolumeDescriptor)>> {
+    let capacity = reader.capacity_sectors();
+    let (_, avdp) = read_anchor(&mut reader, capacity)?;
+    let at = if reserve { 24 } else { 16 };
+    let sectors = le32(&avdp, at) / SECTOR_BYTES as u32;
+    let start = le32(&avdp, at + 4);
+    let mut found = Vec::new();
+    for lba in start..start.saturating_add(sectors.min(VDS_MAX_SECTORS)) {
+        let mut desc = [0u8; SECTOR_BYTES];
+        match read_sector(&mut reader, lba, &mut desc) {
+            Err(e) if e.ends(&reader) => return Err(e),
+            Ok(()) if tag_intact(&desc, le16(&desc, 10).into()) => {}
+            _ => continue,
+        }
+        let descriptor = match le16(&desc, 0) {
+            1 => {
+                let mut volume_set_id = [0; 128];
+                volume_set_id.copy_from_slice(&desc[72..200]);
+                VolumeDescriptor::Primary {
+                    volume_id: parse_dstring(&desc[24..56]),
+                    volume_set_id,
+                }
+            }
+            5 => VolumeDescriptor::Partition,
+            6 => VolumeDescriptor::LogicalVolume,
+            8 => break,
+            _ => continue,
+        };
+        found.push((le32(&desc, 16), descriptor));
+    }
+    Ok(found)
 }
 
 // Mounts the volume. A `scan` reads leaf file sizes and takes the recorded backups; a mount for

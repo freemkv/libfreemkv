@@ -3,7 +3,7 @@
 use std::ffi::{CString, c_int, c_void};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
-use udf::{DirEntry, FileMap, FileSectorSource, Partition, SectorRead, UdfFs};
+use udf::{DirEntry, FileMap, FileSectorSource, Partition, SectorRead, UdfFs, VolumeDescriptor};
 
 use crate::BLOCK;
 use crate::log::Log;
@@ -115,6 +115,7 @@ pub struct Disc {
     input: Mutex<Option<Input>>,
     fs: UdfFs,
     pub volume_id: CString,
+    pub volume_set_id: [u8; 128],
     // The root is the first.
     pub folders: Vec<Folder>,
 }
@@ -144,12 +145,16 @@ impl Disc {
     /// Mounts `input`. It is dropped, not closed, when that fails.
     pub fn open(mut input: Input, partition: Partition, log: &Arc<Log>) -> udf::Result<Self> {
         let fs = udf::read_partition(&mut input, partition)?;
+        let names = ids(&mut input);
+        let (volume_id, volume_set_id) =
+            names.unwrap_or_else(|| (fs.volume_id.clone(), *fs.volume_set_id()));
         let mut folders = Vec::new();
         list(&fs, &fs.root, &mut folders);
         Ok(Disc {
             log: Arc::clone(log),
             input: Mutex::new(Some(input)),
-            volume_id: mutf8(&fs.volume_id),
+            volume_id: mutf8(&volume_id),
+            volume_set_id,
             fs,
             folders,
         })
@@ -160,10 +165,6 @@ impl Disc {
         if let Some(input) = input.take() {
             input.close();
         }
-    }
-
-    pub fn volume_set_id(&self) -> &[u8; 128] {
-        self.fs.volume_set_id()
     }
 
     /// What `path` names; the root for a path of slashes alone.
@@ -252,6 +253,43 @@ impl Disc {
         input.set_flags(0);
         done
     }
+}
+
+type Ids = (String, [u8; 128]);
+
+// The names of the volume and of its set as libudfread finds them. It wants all three descriptors
+// under one number, which ECMA-167 does not ask for. Where a sequence has no such set it goes on to
+// the reserve, and the last names count, which are others in an image of genisoimage.
+fn ids(input: &mut Input) -> Option<Ids> {
+    let mut last = None;
+    for reserve in [false, true] {
+        let found = udf::volume_descriptors(input, reserve).unwrap_or_default();
+        let mut whole: Option<(u32, Ids)> = None;
+        for set in found.chunk_by(|a, b| a.0 == b.0) {
+            let (number, mut names) = (set[0].0, None);
+            let (mut partition, mut logical) = (false, false);
+            for (_, descriptor) in set {
+                match descriptor {
+                    VolumeDescriptor::Primary {
+                        volume_id,
+                        volume_set_id,
+                    } => names = Some((volume_id.clone(), *volume_set_id)),
+                    VolumeDescriptor::Partition => partition = true,
+                    VolumeDescriptor::LogicalVolume => logical = true,
+                }
+            }
+            let Some(names) = names else { continue };
+            if !(partition && logical) {
+                last = Some(names);
+            } else if whole.as_ref().is_none_or(|w| number > w.0) {
+                whole = Some((number, names));
+            }
+        }
+        if let Some((_, names)) = whole {
+            return Some(names);
+        }
+    }
+    last
 }
 
 // Adds `dir` and what is below it to `folders`, and returns its place there.

@@ -357,7 +357,7 @@ pub unsafe extern "C" fn udfread_get_volume_set_id(
         return 0;
     }
     let none = [0; 128];
-    let id = udf.disc.as_ref().map_or(&none, |d| d.volume_set_id());
+    let id = udf.disc.as_ref().map_or(&none, |d| &d.volume_set_id);
     // SAFETY: the buffer has room for `size` bytes, and `id` holds 128.
     unsafe {
         buffer

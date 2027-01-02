@@ -1,5 +1,7 @@
 use crate::fixture::{MemDisc, PART_START, dir, file_ads, file_with, mount, volume};
-use crate::{Error, Partition, read_filesystem, read_partition};
+use crate::{
+    Error, Partition, VolumeDescriptor, read_filesystem, read_partition, volume_descriptors,
+};
 
 fn disc() -> MemDisc {
     let root = dir(
@@ -49,6 +51,51 @@ fn the_volume_set_identifier_is_given_as_recorded() {
     disc.put_bytes(35, &[8, 0]);
     let fs = read_filesystem(&mut disc).expect("mount");
     assert_eq!(fs.volume_set_id()[..], set[..]);
+}
+
+#[test]
+fn both_copies_of_the_descriptors_can_be_read() {
+    let mut disc = disc();
+    let none = volume_descriptors(&mut disc, false).expect("none");
+    assert!(none.is_empty());
+    let mut anchor = [0u8; 2048];
+    anchor[0] = 2;
+    for (field, value) in [(16, 16 * 2048), (20, 32), (24, 16 * 2048), (28, 64u32)] {
+        anchor[field..field + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    disc.put_bytes(256, &anchor);
+    for (start, set) in [(32, 0xAA), (64, 0xBB)] {
+        for (lba, tag, number) in [
+            (0, 1, 7),
+            (1, 5, 8),
+            (2, 6, 9),
+            (3, 1, 10),
+            (4, 8, 11),
+            (5, 5, 12),
+        ] {
+            let mut block = [0u8; 2048];
+            (block[0], block[16]) = (tag, number);
+            if tag == 1 {
+                block[72..200].fill(set);
+            }
+            block[4] = crate::image::tag_checksum(&block);
+            // The fourth is damaged.
+            block[4] ^= u8::from(lba == 3);
+            disc.put_bytes(start + lba, &block);
+        }
+    }
+    for (reserve, set) in [(false, 0xAA), (true, 0xBB)] {
+        let primary = VolumeDescriptor::Primary {
+            volume_id: String::new(),
+            volume_set_id: [set; 128],
+        };
+        let want = [
+            (7, primary),
+            (8, VolumeDescriptor::Partition),
+            (9, VolumeDescriptor::LogicalVolume),
+        ];
+        assert_eq!(volume_descriptors(&mut disc, reserve).expect("read"), want);
+    }
 }
 
 #[test]
