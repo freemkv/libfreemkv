@@ -10,6 +10,10 @@
 - **UDF as a library of its own.** `crates/udf` (library name `udf`) reads the file system of a DVD, HD DVD, Blu-ray or UHD disc from anything that reads sectors, such as an open image file: the directory tree, whole files, and a file to seek in (`UdfFs::open`). It depends on nothing else of freemkv. `libfreemkv::{UdfFs, read_filesystem}` stay where they were.
 - `aacs::variant_error_code` and `aacs::mkb_class_error_code` give the error codes (E7100–E7109) of a failed media key derivation.
 
+### Changed
+
+- `DiscInputs::volume_label` is removed, as no key source is given the title of a disc any more. `ResolveCtx::title` has a default and goes next.
+
 ### Fixed
 
 - **Much less CPU to decrypt.** DVD packs are descrambled eight bytes at a time, and every disc is decrypted on one thread, as sharing the work between cores cost more than it saved. The decrypt thread setting now only speeds up the search for a device key.

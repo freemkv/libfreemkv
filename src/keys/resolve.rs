@@ -565,7 +565,6 @@ pub(crate) fn acquire(
         mkb: aacs.mkb.clone(),
         unit_key_ro: aacs.unit_key_ro.clone(),
         samples: Vec::new(),
-        volume_label: aacs.volume_label.clone(),
     };
     let enc_keys: Arc<[[u8; 16]]> = crate::keysource::parse_enc_title_keys(&inputs).into();
     let built = sources();
