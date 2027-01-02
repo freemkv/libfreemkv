@@ -204,7 +204,7 @@ fn generate_audio_label_inner(
     if channel_str.is_empty() {
         codec_name.to_string()
     } else {
-        format!("{} {}", codec_name, channel_str)
+        format!("{codec_name} {channel_str}")
     }
 }
 

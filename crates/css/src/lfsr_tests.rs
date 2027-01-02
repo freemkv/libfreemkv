@@ -48,7 +48,7 @@ fn descramble_modifies_scrambled() {
         if i == 0x14 {
             continue;
         }
-        assert_eq!(sector[i], original[i], "header byte {} changed", i);
+        assert_eq!(sector[i], original[i], "header byte {i} changed");
     }
     // Encrypted region should be different
     assert_ne!(&sector[128..256], &original[128..256]);
@@ -83,7 +83,7 @@ fn css_descramble_inverts_scramble_over_body() {
         if i == 0x14 {
             continue;
         }
-        assert_eq!(sector[i], original[i], "header byte {} changed", i);
+        assert_eq!(sector[i], original[i], "header byte {i} changed");
     }
     // Encrypted region modified
     assert_ne!(&sector[128..256], &original[128..256]);
@@ -104,7 +104,7 @@ fn css_tab1_is_permutation() {
     let mut seen = [false; 256];
     for tab1_val in &TAB1 {
         let v = *tab1_val as usize;
-        assert!(!seen[v], "TAB1 maps two inputs to {:#04x}", v);
+        assert!(!seen[v], "TAB1 maps two inputs to {v:#04x}");
         seen[v] = true;
     }
 }
@@ -126,8 +126,7 @@ fn css_tab4_is_bit_reversal() {
     for i in 0..256 {
         assert_eq!(
             TAB4[TAB4[i] as usize], i as u8,
-            "TAB4 is not an involution at {:#04x}",
-            i
+            "TAB4 is not an involution at {i:#04x}"
         );
     }
 }
