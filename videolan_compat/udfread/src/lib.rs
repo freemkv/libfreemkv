@@ -11,16 +11,19 @@ mod shared;
 #[cfg(test)]
 mod tests;
 
-use disc::{BlockInput, Disc, Folder, Input, named};
+use disc::{BlockInput, Blocks, Disc, Folder, Input, named};
 use log::{Log, Logger};
 use shared::{guard, path_of};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
-use std::ptr::null_mut;
+use std::io::{Read, Seek, SeekFrom};
+use std::ptr::{null, null_mut};
 use std::sync::Arc;
-use udf::{DirEntry, FileMap, FileSectorSource, Partition};
+use udf::{DirEntry, FileSectorSource, Partition};
 
 const BLOCK: usize = udf::SECTOR_BYTES;
 const VERSION: [c_int; 3] = [1, 3, 0];
+// The bytes of a Volume Set Identifier.
+const SET_ID: usize = 128;
 
 const PARTITION_FIRST: c_int = -1;
 const PARTITION_LAST: c_int = -2;
@@ -49,11 +52,7 @@ pub struct UdfDir {
 /// A file, `UDFFILE`.
 pub struct UdfFile {
     disc: Arc<Disc>,
-    map: FileMap,
-    pos: u64,
-    // The block of the file that `block` holds.
-    held: Option<u64>,
-    block: [u8; BLOCK],
+    file: udf::File<Blocks>,
 }
 
 /// `struct udfread_dirent`.
@@ -68,48 +67,74 @@ fn banner() -> String {
     format!("libudfread {major}.{minor}.{micro} (freemkv)\n")
 }
 
-/// The bytes of a C string, `None` for NULL and for an empty one.
-///
-/// # Safety
-/// `text` is NULL or a C string that lives as long as the result is used.
-unsafe fn text_of<'a>(text: *const c_char) -> Option<&'a [u8]> {
-    if text.is_null() {
-        return None;
-    }
-    // SAFETY: the caller's word, and not null.
-    let text = unsafe { CStr::from_ptr(text) }.to_bytes();
-    (!text.is_empty()).then_some(text)
+// The answer 0, or -1 for `None`.
+fn code(body: impl FnOnce() -> Option<()>) -> c_int {
+    guard(-1, || body().map_or(-1, |()| 0))
 }
 
-// A handle for the program, NULL for none.
-fn handed_over<T>(made: Option<T>) -> *mut T {
-    made.map_or(null_mut(), |made| Box::into_raw(Box::new(made)))
+// A handle for the program, NULL for `None`.
+fn handle<T>(body: impl FnOnce() -> Option<T>) -> *mut T {
+    guard(null_mut(), || {
+        body().map_or(null_mut(), |made| Box::into_raw(Box::new(made)))
+    })
 }
 
-/// Takes back what `handed_over` gave.
+/// Takes back what `handle` gave.
 ///
 /// # Safety
-/// `made` is NULL or comes from `handed_over`, and is not used any more.
+/// `made` is NULL or comes from `handle`, and is not used any more.
 unsafe fn take_back<T>(made: *mut T) -> Option<Box<T>> {
     // SAFETY: the caller's word, and not null.
     (!made.is_null()).then(|| unsafe { Box::from_raw(made) })
 }
 
+/// The bytes of a C string, `None` for NULL and for an empty one.
+///
+/// # Safety
+/// `text` is NULL or a C string that lives as long as the result is used.
+unsafe fn text_of<'a>(text: *const c_char) -> Option<&'a [u8]> {
+    // SAFETY: the caller's word, and not null.
+    let text = (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_bytes());
+    text.filter(|text| !text.is_empty())
+}
+
+/// A handle whose image is not open yet.
+///
+/// # Safety
+/// `udf` is NULL or a handle of `udfread_init`, which no other thread uses before the open.
+unsafe fn unopened<'a>(udf: *mut Udfread) -> Option<&'a mut Udfread> {
+    // SAFETY: the caller's word.
+    unsafe { udf.as_mut() }.filter(|udf| udf.disc.is_none())
+}
+
+/// The open image of a handle.
+///
+/// # Safety
+/// `udf` is NULL or a handle of `udfread_init`.
+unsafe fn opened<'a>(udf: *mut Udfread) -> Option<&'a Arc<Disc>> {
+    // SAFETY: the caller's word.
+    unsafe { udf.as_ref() }?.disc.as_ref()
+}
+
+/// The program's buffer, `None` for NULL and for a size that no buffer has.
+///
+/// # Safety
+/// `buf` is NULL or has room for `bytes` bytes.
+unsafe fn room<'a>(buf: *mut c_void, bytes: Option<usize>) -> Option<&'a mut [u8]> {
+    let bytes = bytes.filter(|&n| isize::try_from(n).is_ok() && !buf.is_null())?;
+    // SAFETY: the caller's word, and not null. Any byte is a valid u8.
+    Some(unsafe { std::slice::from_raw_parts_mut(buf.cast(), bytes) })
+}
+
 impl Udfread {
-    fn open(&mut self, input: Input) -> c_int {
-        match Disc::open(input, self.partition, &self.log) {
-            Ok(disc) => {
-                let name = &disc.volume_id;
-                self.log.info(format_args!("Volume Identifier: {name:?}"));
-                self.disc = Some(Arc::new(disc));
-                0
-            }
-            Err(e) => {
-                self.log
-                    .error(format_args!("cannot read the file system: {e}"));
-                -1
-            }
-        }
+    fn open(&mut self, input: Input) -> Option<()> {
+        let disc = Disc::open(input, self.partition, &self.log);
+        let disc = self.log.ok("read the file system", disc)?;
+        let name = &disc.volume_id;
+        self.log
+            .print(log::INFO, format_args!("Volume Identifier: {name:?}"));
+        self.disc = Some(Arc::new(disc));
+        Some(())
     }
 }
 
@@ -125,83 +150,55 @@ impl UdfDir {
 
 impl UdfFile {
     fn open(disc: &Arc<Disc>, file: &DirEntry) -> Option<Self> {
-        if file.is_dir {
-            disc.log
-                .info(format_args!("cannot open a folder as a file"));
-            return None;
-        }
         Some(UdfFile {
-            map: disc.map(file)?,
+            file: udf::File::new(Blocks(Arc::clone(disc), 0), disc.map(file)?),
             disc: Arc::clone(disc),
-            pos: 0,
-            held: None,
-            block: [0; BLOCK],
         })
     }
 
-    // Reads on from `pos`. Returns what was read before an error, `None` when that is nothing.
-    fn read(&mut self, buf: &mut [u8]) -> Option<usize> {
-        let left = self.map.size().saturating_sub(self.pos);
-        let want = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
-        let buf = &mut buf[..want];
-        if let Some(bytes) = self.map.inline() {
-            let held = usize::try_from(self.pos)
-                .ok()
-                .and_then(|at| bytes.get(at..));
-            let held = held.unwrap_or_default();
-            let n = held.len().min(want);
-            buf[..n].copy_from_slice(&held[..n]);
-            buf[n..].fill(0);
-            self.pos += want as u64;
-            return Some(want);
-        }
+    // Reads on, up to what does not read. -1 when that comes first.
+    fn read(&mut self, buf: &mut [u8]) -> isize {
         let mut done = 0;
-        while done < want {
-            match self.read_some(&mut buf[done..]) {
-                0 if done == 0 => return None,
-                0 => break,
-                n => {
-                    done += n;
-                    self.pos += n as u64;
-                }
+        while let Some(left) = buf.get_mut(done..).filter(|left| !left.is_empty()) {
+            match self.disc.log.ok("read a file", self.file.read(left)) {
+                Some(0) => break,
+                Some(n) => done += n,
+                None if done == 0 => return -1,
+                None => break,
             }
         }
-        Some(done)
+        done as isize
     }
 
-    // Reads whole blocks, or a part of one. 0 when that fails; `buf` is not empty.
-    fn read_some(&mut self, buf: &mut [u8]) -> usize {
-        let block = self.pos / BLOCK as u64;
-        let at = (self.pos % BLOCK as u64) as usize;
-        if at == 0 && buf.len() >= BLOCK {
-            return self.disc.read(&self.map, block, buf, 0) * BLOCK;
+    // Reads whole blocks from `first` on, and returns how many.
+    fn read_blocks(&self, first: u32, buf: &mut [u8], flags: c_int) -> u32 {
+        let log = &self.disc.log;
+        let wanted = buf.len() / BLOCK;
+        log.print(log::TRACE, format_args!("{wanted} blocks from {first}"));
+        let mut blocks = Blocks(Arc::clone(&self.disc), flags);
+        let read = (self.file.map()).read_sectors(&mut blocks, first.into(), buf);
+        let read = log.ok("read the blocks of a file", read).unwrap_or(0) / BLOCK;
+        if read < wanted {
+            let bad = first as usize + read;
+            log.print(log::ERROR, format_args!("no block {bad} of a file"));
         }
-        if self.held != Some(block) {
-            self.held = None;
-            if self.disc.read(&self.map, block, &mut self.block, 0) != 1 {
-                return 0;
-            }
-            self.held = Some(block);
-        }
-        let n = buf.len().min(BLOCK - at);
-        buf[..n].copy_from_slice(&self.block[at..at + n]);
-        n
+        read as u32
     }
 
-    fn seek(&mut self, by: i64, whence: c_int) -> i64 {
+    fn tell(&mut self) -> i64 {
+        self.file.stream_position().map_or(-1, signed)
+    }
+
+    fn seek(&mut self, by: i64, whence: c_int) -> Option<i64> {
         let from = match whence {
             SEEK_SET => 0,
-            SEEK_CUR => signed(self.pos),
-            SEEK_END => signed(self.map.size()),
-            _ => return -1,
+            SEEK_CUR => self.tell(),
+            SEEK_END => signed(self.file.map().size()),
+            _ => return None,
         };
-        match from.checked_add(by) {
-            Some(to @ 0..) => {
-                self.pos = to.cast_unsigned();
-                to
-            }
-            _ => -1,
-        }
+        let to = from.checked_add(by)?;
+        let at = SeekFrom::Start(u64::try_from(to).ok()?);
+        self.file.seek(at).ok().map(signed)
     }
 }
 
@@ -212,33 +209,31 @@ fn signed(n: u64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn udfread_init() -> *mut Udfread {
-    guard(null_mut(), || {
+    handle(|| {
         let log = Log::from_env();
-        log.info(format_args!("{}", banner().trim_end()));
-        handed_over(Some(Udfread {
+        log.print(log::INFO, format_args!("{}", banner().trim_end()));
+        Some(Udfread {
             partition: Partition::Named,
             log: Arc::new(log),
             disc: None,
-        }))
+        })
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_select_partition(udf: *mut Udfread, partition: c_int) -> c_int {
-    guard(-1, || {
-        // SAFETY: null, or a handle of `udfread_init` that no other thread uses before the open.
-        let Some(udf) = (unsafe { udf.as_mut() }).filter(|u| u.disc.is_none()) else {
-            return -1;
-        };
+    code(|| {
+        // SAFETY: a handle of `udfread_init` or null, as the header asks.
+        let udf = unsafe { unopened(udf) }?;
         udf.partition = match partition {
             // A disc has one. Of two, the one its files are in.
             PARTITION_FIRST => Partition::Named,
             PARTITION_LAST => Partition::Last,
-            ..PARTITION_LAST => return -1,
+            ..PARTITION_LAST => return None,
             // No number is past 16 bits: this one is on no disc.
             _ => Partition::Number(u16::try_from(partition).unwrap_or(u16::MAX)),
         };
-        0
+        Some(())
     })
 }
 
@@ -248,66 +243,41 @@ pub unsafe extern "C" fn udfread_set_log(
     ctx: *mut c_void,
     logger: Option<Logger>,
 ) -> c_int {
-    guard(-1, || {
+    code(|| {
         // SAFETY: as in `udfread_select_partition`.
-        let Some(udf) = (unsafe { udf.as_ref() }).filter(|u| u.disc.is_none()) else {
-            return -1;
-        };
-        udf.log.send_to(logger, ctx);
-        if logger.is_some() {
-            udf.log.write(&banner());
-        }
-        0
+        let log = &unsafe { unopened(udf) }?.log;
+        log.send_to(logger, ctx);
+        logger.is_some().then(|| log.write(&banner()));
+        Some(())
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_set_log_level(udf: *mut Udfread, level: c_int) -> c_int {
-    guard(-1, || {
-        // SAFETY: null, or a handle of `udfread_init`. Nothing is changed through it but an atomic.
-        let Some(udf) = (unsafe { udf.as_ref() }) else {
-            return -1;
-        };
-        if !(log::NONE..=log::TRACE).contains(&level) {
-            return -1;
-        }
-        udf.log.set_level(level);
-        0
-    })
+    // SAFETY: null, or a handle of `udfread_init`. Nothing is changed through it but an atomic.
+    code(|| unsafe { udf.as_ref() }?.log.set_level(level))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_open_input(udf: *mut Udfread, input: *mut BlockInput) -> c_int {
-    guard(-1, || {
-        // SAFETY: as in `udfread_select_partition`.
-        let Some(udf) = (unsafe { udf.as_mut() }).filter(|u| u.disc.is_none()) else {
-            return -1;
-        };
-        // SAFETY: null, or the program's filled structure.
-        if (unsafe { input.as_ref() }).is_none_or(|i| i.read.is_none()) {
-            return -1;
-        }
-        udf.open(Input::program(input))
+    code(|| {
+        // SAFETY: as in `udfread_select_partition`, and the program's filled structure or null.
+        let (udf, filled) = unsafe { (unopened(udf)?, input.as_ref()?) };
+        filled.read?;
+        udf.open(Input::Program(input))
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_open(udf: *mut Udfread, path: *const c_char) -> c_int {
-    guard(-1, || {
-        // SAFETY: as in `udfread_select_partition`.
-        let Some(udf) = (unsafe { udf.as_mut() }).filter(|u| u.disc.is_none()) else {
-            return -1;
-        };
-        // SAFETY: the header asks for a C string or NULL.
-        let Some(path) = (unsafe { text_of(path) }) else {
-            return -1;
-        };
-        let file = path_of(&device_name(path)).ok();
-        let Some(file) = file.and_then(|path| FileSectorSource::open(&path).ok()) else {
-            udf.log.error(format_args!("cannot open the image"));
-            return -1;
-        };
-        udf.open(Input::File(file))
+    code(|| {
+        // SAFETY: as in `udfread_select_partition`, and a C string or null.
+        let (udf, path) = unsafe { (unopened(udf)?, text_of(path)?) };
+        let path = udf.log.ok("use the path", path_of(&device_name(path)))?;
+        let image = udf
+            .log
+            .ok("open the image", FileSectorSource::open(&path))?;
+        udf.open(Input::File(image))
     })
 }
 
@@ -325,9 +295,7 @@ fn device_name(path: &[u8]) -> Vec<u8> {
 pub unsafe extern "C" fn udfread_close(udf: *mut Udfread) {
     guard((), || {
         // SAFETY: NULL, or a handle of `udfread_init` that is closed once.
-        let udf = unsafe { take_back(udf) };
-        if let Some(disc) = udf.and_then(|udf| udf.disc) {
-            // A file still open finds no input any more.
+        if let Some(disc) = unsafe { take_back(udf) }.and_then(|udf| udf.disc) {
             disc.close();
         }
     })
@@ -336,8 +304,7 @@ pub unsafe extern "C" fn udfread_close(udf: *mut Udfread) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_get_volume_id(udf: *mut Udfread) -> *const c_char {
     // SAFETY: null, or a handle of `udfread_init`.
-    let disc = unsafe { udf.as_ref() }.and_then(|u| u.disc.as_ref());
-    disc.map_or(std::ptr::null(), |disc| disc.volume_id.as_ptr())
+    unsafe { opened(udf) }.map_or(null(), |disc| disc.volume_id.as_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -346,60 +313,51 @@ pub unsafe extern "C" fn udfread_get_volume_set_id(
     buffer: *mut c_void,
     size: usize,
 ) -> usize {
-    // SAFETY: null, or a handle of `udfread_init`.
-    let Some(udf) = (unsafe { udf.as_ref() }) else {
-        return 0;
-    };
-    if buffer.is_null() {
-        return 0;
-    }
-    let none = [0; 128];
-    let id = udf.disc.as_ref().map_or(&none, |d| &d.volume_set_id);
-    // SAFETY: the buffer has room for `size` bytes, and `id` holds 128.
-    unsafe {
-        buffer
-            .cast::<u8>()
-            .copy_from(id.as_ptr(), size.min(id.len()))
-    };
-    id.len()
+    guard(0, || {
+        // SAFETY: null, or a handle of `udfread_init`; null, or room for `size` bytes.
+        let (udf, buffer) = unsafe { (udf.as_ref(), room(buffer, Some(size.min(SET_ID)))) };
+        let (Some(udf), Some(buffer)) = (udf, buffer) else {
+            return 0;
+        };
+        let disc = udf.disc.as_ref();
+        let id = disc.map_or(&[0; SET_ID], |disc| disc.fs.volume_set_id());
+        buffer.copy_from_slice(&id[..buffer.len()]);
+        SET_ID
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_opendir(udf: *mut Udfread, path: *const c_char) -> *mut UdfDir {
-    guard(null_mut(), || {
+    handle(|| {
         // SAFETY: a handle of `udfread_init` and a C string, or null.
-        let (udf, path) = unsafe { (udf.as_ref(), text_of(path)) };
-        let disc = udf.and_then(|u| u.disc.as_ref());
-        handed_over(disc.and_then(|disc| UdfDir::open(disc, &disc.find(path?)?)))
+        let (disc, path) = unsafe { (opened(udf)?, text_of(path)?) };
+        UdfDir::open(disc, &disc.find(path)?)
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_opendir_at(dir: *mut UdfDir, name: *const c_char) -> *mut UdfDir {
-    guard(null_mut(), || {
+    handle(|| {
         // SAFETY: a handle of `udfread_opendir` and a C string, or null.
-        let (dir, name) = unsafe { (dir.as_ref(), text_of(name)) };
-        handed_over(dir.and_then(|d| UdfDir::open(&d.disc, &named(&d.folder, name?)?)))
+        let (dir, name) = unsafe { (dir.as_ref()?, text_of(name)?) };
+        UdfDir::open(&dir.disc, &named(&dir.folder, name)?)
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_readdir(dir: *mut UdfDir, entry: *mut Dirent) -> *mut Dirent {
-    guard(null_mut(), || {
+    let next = || {
         // SAFETY: null, or a handle of `udfread_opendir` that no other thread uses.
-        let Some(dir) = (unsafe { dir.as_mut() }).filter(|_| !entry.is_null()) else {
-            return null_mut();
-        };
-        let Some(item) = dir.folder.get(dir.next) else {
-            return null_mut();
-        };
+        let dir = unsafe { dir.as_mut() }.filter(|_| !entry.is_null())?;
+        let (name, item) = dir.folder.get(dir.next)?;
         dir.next += 1;
-        let kind = if item.entry.is_dir { DT_DIR } else { DT_REG };
-        let name = item.name.as_ptr();
+        let kind = if item.is_dir { DT_DIR } else { DT_REG };
+        let name = name.as_ptr();
         // SAFETY: not null, and the program's structure to fill in.
         unsafe { entry.write(Dirent { kind, name }) };
-        entry
-    })
+        Some(entry)
+    };
+    guard(null_mut(), || next().unwrap_or(null_mut()))
 }
 
 #[unsafe(no_mangle)]
@@ -418,11 +376,10 @@ pub unsafe extern "C" fn udfread_closedir(dir: *mut UdfDir) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_file_open(udf: *mut Udfread, path: *const c_char) -> *mut UdfFile {
-    guard(null_mut(), || {
+    handle(|| {
         // SAFETY: a handle of `udfread_init` and a C string, or null.
-        let (udf, path) = unsafe { (udf.as_ref(), text_of(path)) };
-        let disc = udf.and_then(|u| u.disc.as_ref());
-        handed_over(disc.and_then(|disc| UdfFile::open(disc, &disc.find(path?)?)))
+        let (disc, path) = unsafe { (opened(udf)?, text_of(path)?) };
+        UdfFile::open(disc, &disc.find(path)?)
     })
 }
 
@@ -431,10 +388,10 @@ pub unsafe extern "C" fn udfread_file_openat(
     dir: *mut UdfDir,
     name: *const c_char,
 ) -> *mut UdfFile {
-    guard(null_mut(), || {
+    handle(|| {
         // SAFETY: a handle of `udfread_opendir` and a C string, or null.
-        let (dir, name) = unsafe { (dir.as_ref(), text_of(name)) };
-        handed_over(dir.and_then(|d| UdfFile::open(&d.disc, &named(&d.folder, name?)?)))
+        let (dir, name) = unsafe { (dir.as_ref()?, text_of(name)?) };
+        UdfFile::open(&dir.disc, &named(&dir.folder, name)?)
     })
 }
 
@@ -447,13 +404,13 @@ pub unsafe extern "C" fn udfread_file_close(file: *mut UdfFile) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_file_size(file: *mut UdfFile) -> i64 {
     // SAFETY: null, or a handle of `udfread_file_open`.
-    unsafe { file.as_ref() }.map_or(-1, |file| signed(file.map.size()))
+    unsafe { file.as_ref() }.map_or(-1, |file| signed(file.file.map().size()))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_file_lba(file: *mut UdfFile, block: u32) -> u32 {
     // SAFETY: null, or a handle of `udfread_file_open`.
-    let lba = unsafe { file.as_ref() }.and_then(|file| file.map.lba(block.into()));
+    let lba = unsafe { file.as_ref() }.and_then(|file| file.file.map().lba(block.into()));
     lba.unwrap_or(0)
 }
 
@@ -466,19 +423,10 @@ pub unsafe extern "C" fn udfread_read_blocks(
     flags: c_int,
 ) -> u32 {
     guard(0, || {
-        // SAFETY: null, or a handle of `udfread_file_open`.
-        let Some(file) = (unsafe { file.as_ref() }) else {
-            return 0;
-        };
-        let bytes = usize::try_from(blocks)
-            .ok()
-            .and_then(|n| n.checked_mul(BLOCK));
-        let Some(bytes) = bytes.filter(|&n| n > 0 && !buf.is_null()) else {
-            return 0;
-        };
-        // SAFETY: not null, and the program gives room for `blocks` blocks. Any byte is a valid u8.
-        let buf = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), bytes) };
-        file.disc.read(&file.map, block.into(), buf, flags) as u32
+        let bytes = (blocks as usize).checked_mul(BLOCK);
+        // SAFETY: null, or a handle of `udfread_file_open`; null, or room for `blocks` blocks.
+        let (file, buf) = unsafe { (file.as_ref(), room(buf, bytes)) };
+        (file.zip(buf)).map_or(0, |(file, buf)| file.read_blocks(block, buf, flags))
     })
 }
 
@@ -489,29 +437,24 @@ pub unsafe extern "C" fn udfread_file_read(
     bytes: usize,
 ) -> isize {
     guard(-1, || {
-        // SAFETY: null, or a handle of `udfread_file_open` that no other thread uses.
-        let Some(file) = (unsafe { file.as_mut() }) else {
-            return -1;
-        };
-        if buf.is_null() || isize::try_from(bytes).is_err() {
-            return -1;
-        }
-        // SAFETY: not null, and the program gives room for `bytes` bytes. Any byte is a valid u8.
-        let buf = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), bytes) };
-        file.read(buf).map_or(-1, |n| n as isize)
+        // SAFETY: null, or a handle of `udfread_file_open` that no other thread uses; null, or room
+        // for `bytes` bytes.
+        let (file, buf) = unsafe { (file.as_mut(), room(buf, Some(bytes))) };
+        file.zip(buf).map_or(-1, |(file, buf)| file.read(buf))
     })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_file_tell(file: *mut UdfFile) -> i64 {
-    // SAFETY: null, or a handle of `udfread_file_open`.
-    unsafe { file.as_ref() }.map_or(-1, |file| signed(file.pos))
+    // SAFETY: null, or a handle of `udfread_file_open` that no other thread uses.
+    unsafe { file.as_mut() }.map_or(-1, UdfFile::tell)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udfread_file_seek(file: *mut UdfFile, pos: i64, whence: c_int) -> i64 {
-    // SAFETY: null, or a handle of `udfread_file_open` that no other thread uses.
-    unsafe { file.as_mut() }.map_or(-1, |file| file.seek(pos, whence))
+    // SAFETY: as in `udfread_file_tell`.
+    let file = unsafe { file.as_mut() };
+    file.and_then(|file| file.seek(pos, whence)).unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]

@@ -1,7 +1,7 @@
 //! The directory-tree walk: File Identifier Descriptors, its limits and what damage costs it.
 
 use super::extents::{FileEntry, MetaMap};
-use super::names::parse_udf_name;
+use super::names::{parse_udf_name, recorded_name};
 use super::{DirEntry, UdfFs, read_sector, rename};
 use crate::bytes::{le16, le32};
 use crate::error::{Error, Result};
@@ -299,7 +299,10 @@ impl<'a> Walk<'a> {
             if !listed {
                 continue;
             }
-            let name = parse_udf_name(&dir_data[fid.name]);
+            let name = match self.alone {
+                true => recorded_name(&dir_data[fid.name]).unwrap_or_default(),
+                false => parse_udf_name(&dir_data[fid.name]),
+            };
             if name.is_empty() {
                 nameless += 1;
                 continue;
@@ -404,7 +407,7 @@ impl<'a> Walk<'a> {
 impl UdfFs {
     /// The entries of the folder `dir`, read now: files without their sizes (0), and folders
     /// without what is in them, which another call reads. However deep the folder is, and however
-    /// many entries it has.
+    /// many entries it has. The names are as recorded, with control characters and blanks.
     ///
     /// Its list counts as far as its extents go, also past the length it states. Zeros end it, so
     /// what stood in a lost sector is missing. Other bytes that are no entry are an `Err`.
