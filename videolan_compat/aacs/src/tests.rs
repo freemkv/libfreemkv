@@ -125,7 +125,7 @@ fn bytes<'a>(at: *const u8, len: usize) -> Option<&'a [u8]> {
 // A unit of a stream as the disc has it, and as it is meant to be read.
 fn unit(key: &[u8; 16], seed: u8) -> (Vec<u8>, Vec<u8>) {
     let byte = |i: usize| match i % 192 {
-        0 => 0xC0 | seed & 0x3F,
+        0 => 0xC0 | (seed & 0x3F),
         4 => 0x47,
         at => (at as u8).wrapping_mul(seed | 1),
     };
@@ -541,7 +541,7 @@ fn the_program_can_open_all_files_itself() {
     assert!(plays(&aacs, &UNITS[0], 1));
     let second = aacs_register_file(first);
     assert_eq!(
-        second.map(|f| f as usize),
+        second.map(|f| f as *const () as usize),
         Some(open_noting as *const () as usize)
     );
     let opened = lock(&OPENED);

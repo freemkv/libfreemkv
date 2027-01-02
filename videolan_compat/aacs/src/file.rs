@@ -136,10 +136,10 @@ pub unsafe extern "C" fn open_native(path: *const c_char, mode: *const c_char) -
     })
 }
 
-// The file behind `file`.
-//
-// # Safety
-// `file` comes from `open_native`, is open, and no other thread uses it.
+/// The file behind `file`.
+///
+/// # Safety
+/// `file` comes from `open_native`, is open, and no other thread uses it.
 unsafe fn native<'a>(file: *mut FileH) -> &'a mut Native {
     // SAFETY: the caller's word; `open_native` put a `Native` there.
     unsafe { &mut *(*file).internal.cast::<Native>() }

@@ -1,0 +1,19 @@
+[package]
+name = "freemkv-compat-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Makes the discs on which the C libraries are compared with those they stand in for"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[[bin]]
+name = "compat-discs"
+path = "src/main.rs"
+test = false
+doc = false
+
+[dependencies]
+aacs = { workspace = true, features = ["test-util"] }
+css = { workspace = true, features = ["test-util"] }

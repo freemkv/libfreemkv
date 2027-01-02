@@ -110,10 +110,10 @@ fn give_away<T: Copy>(items: &[T]) -> *mut T {
     to
 }
 
-// A path of the program, `None` for NULL.
-//
-// # Safety
-// `path` is NULL or a C string.
+/// A path of the program, `None` for NULL.
+///
+/// # Safety
+/// `path` is NULL or a C string.
 unsafe fn path_from(path: *const c_char) -> Option<PathBuf> {
     // SAFETY: the caller's word, and not null.
     let path = (!path.is_null()).then(|| unsafe { CStr::from_ptr(path) })?;
@@ -379,10 +379,10 @@ pub unsafe extern "C" fn aacs_decrypt_file(aacs: *mut Aacs, buf: *mut u8, size: 
     })
 }
 
-// What `get` finds out about the disc, `none` without a handle.
-//
-// # Safety
-// `aacs` is NULL or an open handle.
+/// What `get` finds out about the disc, `none` without a handle.
+///
+/// # Safety
+/// `aacs` is NULL or an open handle.
 unsafe fn ask<T: Copy>(aacs: *mut Aacs, none: T, get: impl FnOnce(&mut Disc) -> T) -> T {
     // SAFETY: the caller's word; all the state is behind locks.
     let aacs = unsafe { aacs.as_ref() };
@@ -546,10 +546,10 @@ pub unsafe extern "C" fn aacs_get_drl(
     unsafe { revoked(Revoked::Drives, num_entries, mkb_version) }
 }
 
-// The list for the program, and its two numbers.
-//
-// # Safety
-// Each pointer is NULL or a number to fill in.
+/// The list for the program, and its two numbers.
+///
+/// # Safety
+/// Each pointer is NULL or a number to fill in.
 unsafe fn revoked(who: Revoked, count: *mut c_int, version: *mut c_int) -> *mut RlEntry {
     guard(null_mut(), || {
         let (mkb, ids) = disc::kept_list(who).unwrap_or_default();

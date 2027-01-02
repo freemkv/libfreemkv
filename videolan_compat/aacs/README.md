@@ -12,7 +12,7 @@ It is an independent implementation and not made by VideoLAN. How to put it in p
 |---|---|---|
 | Linux, FreeBSD | `libaacs.so` | `libaacs.so.0` |
 | macOS | `libaacs.dylib` | `@rpath/libaacs.0.dylib` |
-| Windows | `aacs.dll` | the name that the program was made with |
+| Windows | `aacs.dll` | `libaacs.dll`, by libbluray |
 
 It reads the folder of a disc, an image, and whatever the program opens for it, of Blu-rays and
 HD DVDs. It does not log in to drives yet: a disc in a drive opens by the folder it is mounted at,

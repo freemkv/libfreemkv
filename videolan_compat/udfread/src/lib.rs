@@ -68,10 +68,10 @@ fn banner() -> String {
     format!("libudfread {major}.{minor}.{micro} (freemkv)\n")
 }
 
-// The bytes of a C string, `None` for NULL and for an empty one.
-//
-// # Safety
-// `text` is NULL or a C string that lives as long as the result is used.
+/// The bytes of a C string, `None` for NULL and for an empty one.
+///
+/// # Safety
+/// `text` is NULL or a C string that lives as long as the result is used.
 unsafe fn text_of<'a>(text: *const c_char) -> Option<&'a [u8]> {
     if text.is_null() {
         return None;
@@ -86,10 +86,10 @@ fn handed_over<T>(made: Option<T>) -> *mut T {
     made.map_or(null_mut(), |made| Box::into_raw(Box::new(made)))
 }
 
-// Takes back what `handed_over` gave.
-//
-// # Safety
-// `made` is NULL or comes from `handed_over`, and is not used any more.
+/// Takes back what `handed_over` gave.
+///
+/// # Safety
+/// `made` is NULL or comes from `handed_over`, and is not used any more.
 unsafe fn take_back<T>(made: *mut T) -> Option<Box<T>> {
     // SAFETY: the caller's word, and not null.
     (!made.is_null()).then(|| unsafe { Box::from_raw(made) })
