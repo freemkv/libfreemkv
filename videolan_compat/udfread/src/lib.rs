@@ -11,13 +11,13 @@ mod shared;
 #[cfg(test)]
 mod tests;
 
-use disc::{BlockInput, Disc, Input, Kind};
+use disc::{BlockInput, Disc, Folder, Input, named};
 use log::{Log, Logger};
 use shared::{guard, path_of};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr::null_mut;
 use std::sync::Arc;
-use udf::{FileMap, FileSectorSource, Partition};
+use udf::{DirEntry, FileMap, FileSectorSource, Partition};
 
 const BLOCK: usize = udf::SECTOR_BYTES;
 const VERSION: [c_int; 3] = [1, 3, 0];
@@ -42,7 +42,7 @@ pub struct Udfread {
 /// A list of a folder, `UDFDIR`.
 pub struct UdfDir {
     disc: Arc<Disc>,
-    folder: usize,
+    folder: Arc<Folder>,
     next: usize,
 }
 
@@ -114,25 +114,22 @@ impl Udfread {
 }
 
 impl UdfDir {
-    fn open(disc: &Arc<Disc>, kind: &Kind) -> Option<Self> {
-        match *kind {
-            Kind::Folder(folder) if !disc.folders[folder].broken => Some(UdfDir {
-                disc: Arc::clone(disc),
-                folder,
-                next: 0,
-            }),
-            _ => None,
-        }
+    fn open(disc: &Arc<Disc>, dir: &DirEntry) -> Option<Self> {
+        Some(UdfDir {
+            folder: disc.folder(dir)?,
+            disc: Arc::clone(disc),
+            next: 0,
+        })
     }
 }
 
 impl UdfFile {
-    fn open(disc: &Arc<Disc>, kind: &Kind) -> Option<Self> {
-        let Kind::File(file) = kind else {
+    fn open(disc: &Arc<Disc>, file: &DirEntry) -> Option<Self> {
+        if file.is_dir {
             disc.log
                 .info(format_args!("cannot open a folder as a file"));
             return None;
-        };
+        }
         Some(UdfFile {
             map: disc.map(file)?,
             disc: Arc::clone(disc),
@@ -373,7 +370,7 @@ pub unsafe extern "C" fn udfread_opendir(udf: *mut Udfread, path: *const c_char)
         // SAFETY: a handle of `udfread_init` and a C string, or null.
         let (udf, path) = unsafe { (udf.as_ref(), text_of(path)) };
         let disc = udf.and_then(|u| u.disc.as_ref());
-        handed_over(disc.and_then(|disc| UdfDir::open(disc, disc.find(path?)?)))
+        handed_over(disc.and_then(|disc| UdfDir::open(disc, &disc.find(path?)?)))
     })
 }
 
@@ -382,7 +379,7 @@ pub unsafe extern "C" fn udfread_opendir_at(dir: *mut UdfDir, name: *const c_cha
     guard(null_mut(), || {
         // SAFETY: a handle of `udfread_opendir` and a C string, or null.
         let (dir, name) = unsafe { (dir.as_ref(), text_of(name)) };
-        handed_over(dir.and_then(|d| UdfDir::open(&d.disc, d.disc.find_in(d.folder, name?)?)))
+        handed_over(dir.and_then(|d| UdfDir::open(&d.disc, &named(&d.folder, name?)?)))
     })
 }
 
@@ -393,14 +390,11 @@ pub unsafe extern "C" fn udfread_readdir(dir: *mut UdfDir, entry: *mut Dirent) -
         let Some(dir) = (unsafe { dir.as_mut() }).filter(|_| !entry.is_null()) else {
             return null_mut();
         };
-        let Some(item) = dir.disc.folders[dir.folder].items.get(dir.next) else {
+        let Some(item) = dir.folder.get(dir.next) else {
             return null_mut();
         };
         dir.next += 1;
-        let kind = match item.kind {
-            Kind::Folder(_) => DT_DIR,
-            Kind::File(_) => DT_REG,
-        };
+        let kind = if item.entry.is_dir { DT_DIR } else { DT_REG };
         let name = item.name.as_ptr();
         // SAFETY: not null, and the program's structure to fill in.
         unsafe { entry.write(Dirent { kind, name }) };
@@ -428,7 +422,7 @@ pub unsafe extern "C" fn udfread_file_open(udf: *mut Udfread, path: *const c_cha
         // SAFETY: a handle of `udfread_init` and a C string, or null.
         let (udf, path) = unsafe { (udf.as_ref(), text_of(path)) };
         let disc = udf.and_then(|u| u.disc.as_ref());
-        handed_over(disc.and_then(|disc| UdfFile::open(disc, disc.find(path?)?)))
+        handed_over(disc.and_then(|disc| UdfFile::open(disc, &disc.find(path?)?)))
     })
 }
 
@@ -440,7 +434,7 @@ pub unsafe extern "C" fn udfread_file_openat(
     guard(null_mut(), || {
         // SAFETY: a handle of `udfread_opendir` and a C string, or null.
         let (dir, name) = unsafe { (dir.as_ref(), text_of(name)) };
-        handed_over(dir.and_then(|d| UdfFile::open(&d.disc, d.disc.find_in(d.folder, name?)?)))
+        handed_over(dir.and_then(|d| UdfFile::open(&d.disc, &named(&d.folder, name?)?)))
     })
 }
 

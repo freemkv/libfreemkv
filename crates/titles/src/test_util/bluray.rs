@@ -14,7 +14,7 @@ pub fn play_item(
 ) -> Vec<u8> {
     let mut item = clip.to_vec();
     item.extend_from_slice(b"M2TS");
-    item.extend_from_slice(&[0; 3]); // reserved, angle flag, STC id
+    item.extend_from_slice(&[0, 1, 0]); // reserved, angle flag and connection (1: a cut), STC id
     item.extend_from_slice(&ticks.start.to_be_bytes());
     item.extend_from_slice(&ticks.end.to_be_bytes());
     item.resize(36, 0); // UO mask, still mode, then the table's length and a reserved word
