@@ -1703,3 +1703,36 @@ fn a_major_sync_with_a_damaged_length_is_not_a_frame() {
     assert_eq!(frames.last().map(|f| &f.data), Some(&last));
     assert!(parser.lost_units() >= 1);
 }
+
+// The units of several packets, one of them cut by a packet end and one behind a gap, land in
+// the caller's list whole, in order and behind what it already holds.
+#[test]
+fn units_are_added_to_the_callers_list_byte_for_byte() {
+    let unit = |mut u: Vec<u8>, mark: u8| {
+        u[60] = mark;
+        u
+    };
+    let units = [
+        unit(valid_major_sync(), 1),
+        unit(valid_normal_au(), 2),
+        unit(valid_normal_au(), 3),
+        unit(valid_major_sync(), 4),
+        unit(valid_normal_au(), 5),
+    ];
+    let before = units[..3].concat();
+    let (head, rest) = before.split_at(units[0].len() + 70);
+    let mut parser = TrueHdParser::new();
+    let mut out = Vec::new();
+    parser.parse_into(make_pes(head.to_vec(), Some(90_000)), &mut out);
+    parser.parse_into(make_pes(rest.to_vec(), Some(90_075)), &mut out);
+    let gap = PesPacket {
+        discontinuity: true,
+        ..make_pes(units[3..].concat(), Some(180_000))
+    };
+    parser.parse_into(gap, &mut out);
+    let got: Vec<&[u8]> = out.iter().map(|f| &f.data[..]).collect();
+    assert_eq!(got, units);
+    assert_eq!(out[0].pts_ns, pts_to_ns(90_000));
+    assert_eq!(out[2].pts_ns, pts_to_ns(90_000) + 2 * AU_DURATION_NS);
+    assert_eq!(out[3].pts_ns, pts_to_ns(180_000));
+}
