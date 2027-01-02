@@ -278,6 +278,52 @@ pub fn drive_revocation_list(mkb: &[u8]) -> Option<RevocationList> {
     revocation_list(mkb, REC_DRIVE_REVOCATION_LIST)
 }
 
+/// Whom a revocation list is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revoked {
+    Hosts,
+    Drives,
+}
+
+impl Revoked {
+    fn record(self) -> u8 {
+        match self {
+            Revoked::Hosts => REC_HOST_REVOCATION_LIST,
+            Revoked::Drives => REC_DRIVE_REVOCATION_LIST,
+        }
+    }
+}
+
+/// An entry of a revocation list: the id `first` and the `range` that follow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokedIds {
+    pub range: u16,
+    pub first: [u8; 6],
+}
+
+/// The entries of the MKB's list of revoked hosts or drives; `None` as for
+/// [`host_revocation_list`].
+pub fn revoked_ids(mkb: &[u8], who: Revoked) -> Option<Vec<RevokedIds>> {
+    revocation_list(mkb, who.record())?;
+    let entries = revocation_blocks(find_record_slice(mkb, who.record())?).flatten();
+    let entries = entries.map(|&[high, low, first @ ..]| RevokedIds {
+        range: u16::from_be_bytes([high, low]),
+        first,
+    });
+    Some(entries.collect())
+}
+
+/// The part of an MKB that says who is revoked, itself an MKB: its version record and the list.
+/// `None` as for [`host_revocation_list`].
+pub fn revocation_excerpt(mkb: &[u8], who: Revoked) -> Option<Vec<u8>> {
+    revocation_list(mkb, who.record())?;
+    let record = |kind| {
+        let (at, _, len) = mkb_records(mkb).find(|&(_, rt, len)| rt == kind && len > 4)?;
+        Some(&mkb[at..at + len])
+    };
+    Some([record(REC_TYPE_AND_VERSION)?, record(who.record())?].concat())
+}
+
 fn revocation_list(mkb: &[u8], record: u8) -> Option<RevocationList> {
     let list = find_record_slice(mkb, record)?;
     let entries = u32::from_be_bytes(*list.first_chunk()?);

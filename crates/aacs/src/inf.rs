@@ -196,6 +196,8 @@ const VTKF_ENTRY_LEN: usize = 0x24;
 const VTKF_KEY_OFF: usize = 4;
 /// Number of Title Key Entry slots in a VTKF (Table 3-8): a fixed 64.
 const VTKF_MAX_ENTRIES: usize = 64;
+/// Length of the whole file (Table 3-8), its MAC the last 16 bytes.
+const VTKF_LEN: usize = 2480;
 /// `BIFO` bit 7 (`AV_FLG`): set = this slot carries an available title key.
 const VTKF_AV_FLG: u8 = 0x80;
 
@@ -254,6 +256,35 @@ pub fn parse_vtkf(data: &[u8]) -> Option<UnitKeyFile> {
         encrypted_keys,
         title_cps_unit: Vec::new(),
     })
+}
+
+/// The Title Keys of an HD DVD playlist (`VPLST000.XPL`) from its Title Key File and the Volume
+/// Unique Key, each with its number from 1. `None` when the file is damaged, belongs to another
+/// playlist, or has a MAC that is not made with this key, which tells a wrong key.
+/// A key that is bound to more than the volume, which a pressed disc has not, is left out.
+pub fn vtkf_title_keys(
+    file: &[u8],
+    playlist: &str,
+    vuk: &[u8; 16],
+) -> Option<Vec<(u32, [u8; 16])>> {
+    let (file, mac) = file.get(..VTKF_LEN)?.split_last_chunk::<16>()?;
+    if !file.starts_with(VTKF_MAGIC)
+        || file[0x0C..0x10] != (VTKF_LEN as u32).to_be_bytes()
+        || file[0x10..0x1C] != *playlist.as_bytes()
+        || crate::crypto::cmac(vuk, file) != *mac
+    {
+        return None;
+    }
+    let (entries, _) = file[VTKF_HEADER_LEN..].as_chunks::<VTKF_ENTRY_LEN>();
+    let entries = (1..).zip(entries).take(VTKF_MAX_ENTRIES);
+    // BIFO: AV_FLG, then three bits that say what the key is bound to.
+    let there = entries.filter(|(_, entry)| entry[0] & 0xF0 == VTKF_AV_FLG);
+    there
+        .map(|(number, entry)| {
+            let key = entry[VTKF_KEY_OFF..].first_chunk()?;
+            Some((number, crate::derive::decrypt_unit_key(vuk, key)))
+        })
+        .collect()
 }
 
 /// Parse a disc's title-key file, dispatching on the self-describing magic:
