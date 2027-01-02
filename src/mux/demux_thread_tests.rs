@@ -21,7 +21,7 @@ pub(crate) fn spawn_over(
         *buf = batch?;
         Ok(true)
     };
-    Ok((spawn_thread(false, &ctx.halt, out, next)?, rx))
+    Ok((spawn_thread("demux", false, &ctx.halt, out, next)?, rx))
 }
 
 // Build one 192-byte BD-TS packet on `pid` carrying a complete PES
@@ -534,4 +534,110 @@ fn a_cancel_ends_a_worker_blocked_on_a_full_channel() {
     );
     drop(rx);
     drop(dt); // the worker has exited: joins at once
+}
+
+// A disc of AACS units, each of 32 whole PES; reading unit `bad` panics.
+struct Units {
+    data: Vec<u8>,
+    bad: Option<u32>,
+}
+
+const UNITS_PID: u16 = 0x1011;
+
+impl Units {
+    fn new(units: usize, bad: Option<u32>) -> Self {
+        let pes = |i: usize| {
+            let mut pkt = bdts_pes_packet(UNITS_PID, &(i as u32).to_be_bytes());
+            pkt[7] |= i as u8 & 0x0F; // continuity counter
+            pkt
+        };
+        let data = (0..units * 32).flat_map(pes).collect();
+        Units { data, bad }
+    }
+}
+
+impl SectorSource for Units {
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        _: bool,
+    ) -> crate::error::Result<usize> {
+        assert_ne!(Some(lba / 3), self.bad, "a fault in the reader");
+        let (at, n) = (lba as usize * 2048, count as usize * 2048);
+        buf[..n].copy_from_slice(&self.data[at..at + n]);
+        Ok(n)
+    }
+}
+
+// Both threads over `units`, one unit to a batch.
+fn spawn_units(units: Units) -> (PrefetchShell, Receiver<DemuxBatch>) {
+    let ctx = crate::ctx::Ctx::default();
+    let extents = vec![crate::disc::Extent {
+        start_lba: 0,
+        sector_count: (units.data.len() / 2048) as u32,
+    }];
+    let policy = crate::sector::read_stage::ReadPolicy::Image { batch: 3 };
+    let walk = ExtentWalk::new(extents, policy, 3, &ctx).unwrap();
+    let ts = super::super::ts::TsDemuxer::new(&[UNITS_PID]);
+    spawn(units, walk, None, &ctx, Some(ts), None).unwrap()
+}
+
+// The payloads in `batches`, in order.
+fn payloads(batches: &[DemuxBatch]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for b in batches {
+        if let DemuxBatch::Ts(pes) = b {
+            out.extend(pes.iter().map(|p| p.data.clone()));
+        }
+    }
+    out
+}
+
+/// Every batch crosses both threads once and in order, more of them than there are buffers.
+#[test]
+fn the_two_threads_lose_and_reorder_nothing() {
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    let (shell, rx) = spawn_units(Units::new(20, None));
+    let batches = collect_batches(&rx, Duration::from_secs(10));
+    assert!(matches!(batches.last(), Some(DemuxBatch::Eof)));
+    let want: Vec<Vec<u8>> = (0..20 * 32u32).map(|i| i.to_be_bytes().to_vec()).collect();
+    assert_eq!(payloads(&batches), want);
+    drop(rx);
+    drop(shell);
+}
+
+/// A panic on the read thread is an error after the batches before it, never the title's end.
+#[test]
+fn a_panic_on_the_read_thread_is_not_the_end_of_the_title() {
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    let (shell, rx) = spawn_units(Units::new(20, Some(7)));
+    let batches = collect_batches(&rx, Duration::from_secs(10));
+    assert!(matches!(batches.last(), Some(DemuxBatch::Err(_))));
+    // The last PES of unit 6 is open: only the next start would end it.
+    assert_eq!(payloads(&batches).len(), 7 * 32 - 1);
+    drop(rx);
+    drop(shell);
+}
+
+/// A consumer that leaves releases both threads, each of which may wait for the other.
+#[test]
+fn a_gone_consumer_releases_both_threads() {
+    let _serial = crate::sector::prefetched::holder_test_lock();
+    for taken in [0, 1, 5] {
+        let (shell, rx) = spawn_units(Units::new(200, None));
+        for _ in 0..taken {
+            rx.recv_timeout(Duration::from_secs(10)).expect("a batch");
+        }
+        drop(rx);
+        let (done_tx, done_rx) = bounded::<()>(1);
+        std::thread::spawn(move || {
+            drop(shell);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the join is stuck");
+    }
 }

@@ -1,6 +1,7 @@
 //! A whole rip of a synthetic title, image to MKV, no drive: read, CSS, demux, parse, queue,
-//! mux and write. `bluray` is clear BD-TS with H.264 and two AC-3 tracks; `dvd` is a CSS
-//! program stream with MPEG-2 and one AC-3 track, its key cracked as on a disc.
+//! mux and write. `bluray` is clear BD-TS with H.264 and two AC-3 tracks, `aacs` the same
+//! encrypted; `dvd` is a CSS program stream with MPEG-2 and one AC-3 track, its key cracked as
+//! on a disc, and `mpg` the same read as a loose file.
 //!
 //! `cargo bench --bench rip` (`FREEMKV_BENCH_MIB`, `FREEMKV_BENCH_DIR` as in `iso_read_path`).
 //! `-- --exact 'bluray to mkv'` runs one of them.
@@ -11,9 +12,10 @@ use libfreemkv::disc::{
     AudioChannels, AudioStream, Codec, ColorSpace, ContentFormat, DiscTitle, Extent, FrameRate,
     HdrFormat, Resolution, SampleRate, Stream, VideoStream,
 };
+use libfreemkv::keys::{AcquireOptions, KeyRing, KeyScope};
 use libfreemkv::mux::__bench::ac3_frame;
 use libfreemkv::{Ctx, MuxOptions, ScannedTitle, Source, mux_with_keys};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 #[path = "common/alloc.rs"]
@@ -29,6 +31,7 @@ const GOP: u64 = 24;
 const PICTURE: u64 = 3754;
 const AC3: u64 = 2880;
 const KEY: [u8; 5] = [0x42, 0x13, 0x37, 0xBE, 0xEF];
+const UNIT_KEY: [u8; 16] = [0x5A; 16];
 
 fn main() {
     let mib = common::bench_mib(512) as u64;
@@ -40,7 +43,12 @@ fn main() {
     let image = dir.path().join("bench.iso");
     let mkv = format!("mkv://{}", dir.path().join("bench.mkv").display());
     type Build = fn(&Path, u64) -> DiscTitle;
-    for (name, build) in [("bluray", bluray as Build), ("dvd", dvd)] {
+    for (name, build) in [
+        ("bluray", bluray as Build),
+        ("aacs", aacs),
+        ("dvd", dvd),
+        ("mpg", dvd),
+    ] {
         let cases = [("mkv", mkv.as_str()), ("null", "null://")]
             .map(|(to, dest)| (format!("{name} to {to}"), dest));
         let cases: Vec<_> = cases.iter().filter(|c| common::wanted(&c.0)).collect();
@@ -48,30 +56,37 @@ fn main() {
             continue;
         }
         let title = common::setup(|| build(&image, mib << 20));
+        let keys = (name == "aacs").then(|| ring(&image, &title));
+        let source = || match name {
+            "mpg" => {
+                let url = format!("mpg://{}", image.display());
+                libfreemkv::open_source(&url, Default::default(), &Ctx::default()).expect("open")
+            }
+            _ => Source::from_image(
+                &image,
+                ScannedTitle::new(title.clone(), title.content_format),
+            ),
+        };
         for (name, dest) in cases {
             for _ in 0..common::repeat() {
-                rip(name, &image, &title, dest);
+                rip(name, source(), &title, keys.as_ref(), dest);
             }
         }
     }
 }
 
-fn rip(name: &str, image: &Path, title: &DiscTitle, dest: &str) {
-    let source = Source::from_image(
-        image,
-        ScannedTitle::new(title.clone(), title.content_format),
-    );
+fn rip(name: &str, source: Source, title: &DiscTitle, keys: Option<&KeyRing>, dest: &str) {
     let mut done = None;
     let (mut wall, mut cpu) = Default::default();
     let (peak, (allocs, bytes, ())) = alloc::peak(|| {
         alloc::measure(|| {
             (wall, cpu) = common::measure(|| {
-                // 1.8.15 refuses an image without a batch size, and both versions must read alike.
+                // Each version reads as it does in the app.
                 let opts = MuxOptions {
-                    batch_sectors: 510,
+                    batch_sectors: libfreemkv::mux::resolve::ISO_MUX_BATCH_SECTORS,
                     ..MuxOptions::default()
                 };
-                done = Some(mux_with_keys(source, None, dest, &opts, &Ctx::default()));
+                done = Some(mux_with_keys(source, keys, dest, &opts, &Ctx::default()));
             });
         })
     });
@@ -207,13 +222,92 @@ fn bluray(path: &Path, len: u64) -> DiscTitle {
         out.write_all(&pkt).expect("write");
         packets += 1;
     }
-    out.flush().expect("flush");
+    common::on_disk(out);
     title(
         ContentFormat::BdTs,
         packets * 192 / SECTOR as u64,
         (0x1011, Codec::H264),
         &audio,
     )
+}
+
+// The Blu-ray with every aligned unit encrypted.
+fn aacs(path: &Path, len: u64) -> DiscTitle {
+    let title = bluray(path, len);
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path);
+    let mut file = open.expect("image");
+    let mut units = vec![0u8; 170 * 6144];
+    for at in (0..title.size_bytes).step_by(units.len()) {
+        let n = units.len().min((title.size_bytes - at) as usize);
+        file.seek(std::io::SeekFrom::Start(at)).expect("seek");
+        file.read_exact(&mut units[..n]).expect("read");
+        for unit in units[..n].chunks_mut(6144) {
+            unit.iter_mut().step_by(192).for_each(|b| *b |= 0xC0);
+            assert!(libfreemkv::test_util::encrypt_unit(unit, &UNIT_KEY));
+        }
+        file.seek(std::io::SeekFrom::Start(at)).expect("seek");
+        file.write_all(&units[..n]).expect("write");
+    }
+    file.sync_all().expect("sync image");
+    title
+}
+
+// The key source of `aacs`, and its keys as a rip gets them: proven on units of the title.
+struct Held;
+
+impl libfreemkv::KeySource for Held {
+    fn get_unit_keys(
+        &self,
+        _: &dyn libfreemkv::keysource::ResolveCtx,
+    ) -> Result<Vec<libfreemkv::aacs::UnitKey>, libfreemkv::Error> {
+        Ok(vec![libfreemkv::aacs::UnitKey {
+            idx: 0,
+            key: UNIT_KEY,
+            index_number: 0,
+        }])
+    }
+}
+
+fn ring(image: &Path, title: &DiscTitle) -> KeyRing {
+    use libfreemkv::aacs::mkb::AacsVersion;
+    use libfreemkv::test_util::{aacs_state, unit_key_ro};
+    let sectors = (title.size_bytes / SECTOR as u64) as u32;
+    let disc = libfreemkv::Disc {
+        volume_id: "BENCH".into(),
+        meta_title: None,
+        format: libfreemkv::DiscFormat::BluRay,
+        capacity_sectors: sectors,
+        capacity_bytes: title.size_bytes,
+        layers: 1,
+        layer_map: None,
+        titles: vec![title.clone()],
+        region: libfreemkv::disc::DiscRegion::Free,
+        aacs: Some(
+            aacs_state()
+                .uk_ro(unit_key_ro(AacsVersion::V10, &[UNIT_KEY], &[1]))
+                .build(),
+        ),
+        css: None,
+        encrypted: true,
+        aacs_error: None,
+        css_error: None,
+        content_format: title.content_format,
+    };
+    let sources: libfreemkv::KeySourceFactory =
+        std::sync::Arc::new(|| vec![Box::new(Held) as Box<dyn libfreemkv::KeySource>]);
+    let mut reader = libfreemkv::FileSectorSource::open(image).expect("image");
+    let keys = KeyRing::acquire_for_disc(
+        &disc,
+        &mut reader,
+        KeyScope::Titles(vec![0]),
+        &sources,
+        AcquireOptions::default(),
+        &Ctx::default(),
+    );
+    keys.expect("keys").keys
 }
 
 // One PES cut into 192-byte source packets; returns how many.
@@ -311,7 +405,7 @@ fn dvd(path: &Path, len: u64) -> DiscTitle {
             sound += 1;
         }
     }
-    out.flush().expect("flush");
+    common::on_disk(out);
     title(ContentFormat::DvdPs, packs, (0xE0, Codec::Mpeg2), &[0x80])
 }
 

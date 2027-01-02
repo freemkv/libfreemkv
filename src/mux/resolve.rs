@@ -20,12 +20,10 @@ use std::path::{Path, PathBuf};
 /// than on many small ones.
 pub(crate) const IO_BUF_SIZE: usize = 4 * 1024 * 1024;
 
-/// File-backed ISO mux read size: 1 MiB, a whole number of 6144-byte AACS units.
-/// The pipeline holds several batches at once (prefetch pool, demux channel), so each
-/// MiB here is about 8 per mux; a sequential file read gets OS readahead and gains
-/// nothing from a larger batch.
+/// File-backed ISO mux read size: 2 MiB, a whole number of 6144-byte AACS units. Reads of 1 MiB cost
+/// up to twice the CPU from a disk; 3 MiB gain nothing more, and a mux holds several batches.
 /// Image remux uses the same reader pipeline and should use this value too.
-pub const ISO_MUX_BATCH_SECTORS: u16 = 510;
+pub const ISO_MUX_BATCH_SECTORS: u16 = 1020;
 
 /// Parsed stream URL.
 #[derive(Debug, Clone)]
