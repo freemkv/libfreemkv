@@ -33,7 +33,7 @@ pub fn no_replace(source: &Path, target: &Path) -> io::Result<()> {
 /// Why the Unix claim fallback refused to finish a publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Fault {
+pub(crate) enum Fault {
     /// Our zero-length claim vanished or changed before it could be released.
     ClaimChanged,
     /// Another file took the target between releasing the claim and renaming.

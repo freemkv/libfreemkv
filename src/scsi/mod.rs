@@ -102,18 +102,18 @@ use std::path::Path;
 /// SPC-4 TEST UNIT READY — six-byte CDB, no data transfer. Used by
 /// [`drive_has_disc`] as the cheapest "is the drive responsive / does
 /// it have media?" probe.
-pub const SCSI_TEST_UNIT_READY: u8 = 0x00;
+pub(crate) const SCSI_TEST_UNIT_READY: u8 = 0x00;
 pub(crate) const SCSI_INQUIRY: u8 = 0x12;
-pub const SCSI_READ_CAPACITY: u8 = 0x25;
+pub(crate) const SCSI_READ_CAPACITY: u8 = 0x25;
 pub const SCSI_READ_10: u8 = 0x28;
-pub const SCSI_READ_BUFFER: u8 = 0x3C;
+pub(crate) const SCSI_READ_BUFFER: u8 = 0x3C;
 pub(crate) const SCSI_READ_TOC: u8 = 0x43;
-pub const SCSI_GET_CONFIGURATION: u8 = 0x46;
-pub const SCSI_SET_CD_SPEED: u8 = 0xBB;
+pub(crate) const SCSI_GET_CONFIGURATION: u8 = 0x46;
+pub(crate) const SCSI_SET_CD_SPEED: u8 = 0xBB;
 pub(crate) const SCSI_SET_STREAMING: u8 = 0xB6;
 pub(crate) const SCSI_GET_PERFORMANCE: u8 = 0xAC;
-pub const SCSI_SEND_KEY: u8 = 0xA3;
-pub const SCSI_REPORT_KEY: u8 = 0xA4;
+pub(crate) const SCSI_SEND_KEY: u8 = 0xA3;
+pub(crate) const SCSI_REPORT_KEY: u8 = 0xA4;
 pub(crate) const SCSI_READ_12: u8 = 0xA8;
 #[cfg(feature = "rip")]
 pub(crate) const SCSI_READ_16: u8 = 0x88;
@@ -121,13 +121,13 @@ pub(crate) const SCSI_READ_16: u8 = 0x88;
 pub(crate) const SCSI_READ_CD: u8 = 0xBE;
 #[cfg(feature = "rip")]
 pub(crate) const SCSI_READ_CD_MSF: u8 = 0xB9;
-pub const SCSI_READ_DISC_STRUCTURE: u8 = 0xAD;
+pub(crate) const SCSI_READ_DISC_STRUCTURE: u8 = 0xAD;
 #[cfg(any(feature = "rip", target_os = "macos"))]
 pub(crate) const SCSI_START_STOP_UNIT: u8 = 0x1B;
 pub(crate) const SCSI_PREVENT_ALLOW: u8 = 0x1E;
 
 /// AACS key class for REPORT KEY / SEND KEY commands.
-pub const AACS_KEY_CLASS: u8 = 0x02;
+pub(crate) const AACS_KEY_CLASS: u8 = 0x02;
 
 // Timeout for TEST UNIT READY: cheapest SCSI op, no data transfer, 5s is generous. Used by the
 // Linux, FreeBSD and Windows presence probes and by `Drive::wait_ready` on every platform; a macOS
@@ -803,7 +803,7 @@ pub(crate) fn parse_get_performance(buf: &[u8]) -> Option<u32> {
 }
 
 /// Build a SET CD SPEED CDB.
-pub fn build_set_cd_speed(read_speed: u16) -> [u8; 12] {
+pub(crate) fn build_set_cd_speed(read_speed: u16) -> [u8; 12] {
     [
         SCSI_SET_CD_SPEED,
         0x00,
@@ -880,7 +880,7 @@ pub enum DiscPresence {
 impl DiscPresence {
     /// The [`drive_has_disc`] answer: `Settling` counts as a disc, so a poll loop
     /// never drops a session while a mounted disc re-spins.
-    pub fn has_disc(self) -> bool {
+    pub(crate) fn has_disc(self) -> bool {
         self != DiscPresence::Absent
     }
 }

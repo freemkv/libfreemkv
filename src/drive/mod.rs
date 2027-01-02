@@ -975,7 +975,7 @@ impl Drive {
 
     /// The unlocker that unlocked this drive at `init()`.
     #[deprecated(note = "use unlocked_by")]
-    pub fn unlocker_name(&self) -> Option<&str> {
+    pub(crate) fn unlocker_name(&self) -> Option<&str> {
         self.unlocked_by
     }
 
@@ -1622,7 +1622,7 @@ impl Drive {
 
     /// Whether an unlocker claims this drive by identity.
     #[deprecated(note = "use claimed_by().is_some()")]
-    pub fn is_unlocked(&self) -> bool {
+    pub(crate) fn is_unlocked(&self) -> bool {
         self.claimed_by().is_some()
     }
 
@@ -1872,7 +1872,7 @@ impl Drive {
 
     /// Ask for a read speed. Best-effort: an error is logged. A changed disc reported here is
     /// given by the next read.
-    pub fn set_speed(&mut self, speed_kbs: u16) {
+    pub(crate) fn set_speed(&mut self, speed_kbs: u16) {
         // SET STREAMING first: DVD and BD drives honour it where they ignore SET CD SPEED.
         let (cdb, mut desc) = crate::scsi::build_set_streaming(speed_kbs);
         let dir = DataDirection::ToDevice;

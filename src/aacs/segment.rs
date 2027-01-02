@@ -129,7 +129,7 @@ pub(crate) fn parse_individual_segments(tbl: &[u8]) -> Option<Vec<Segment>> {
 /// offsets in [`Segment`] are clip-relative source-packet numbers, so this is how
 /// a segment's `spn` range becomes disc LBAs. `None` if the offset is past the
 /// clip.
-pub fn clip_byte_to_lba(extents: &[crate::disc::Extent], clip_byte: u64) -> Option<u32> {
+pub(crate) fn clip_byte_to_lba(extents: &[crate::disc::Extent], clip_byte: u64) -> Option<u32> {
     let mut cum = 0u64;
     for e in extents {
         let len = e.sector_count as u64 * crate::consts::SECTOR_BYTES as u64;

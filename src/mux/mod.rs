@@ -110,7 +110,7 @@ pub(crate) type Mp4FitReport = fit::FitReport;
 // and two of its inclusions can still be dropped at `finish()`.
 pub(crate) use mp4::fit_report as mp4_fit_report;
 #[allow(unused_imports)]
-pub(crate) use mp4::Mp4Sink;
+pub(crate) use mp4::{Mp4Sink};
 #[allow(unused_imports)]
 pub(crate) use mpg::{MpgSink};
 pub use network::{is_blocked_ip};

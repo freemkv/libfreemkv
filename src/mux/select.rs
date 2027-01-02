@@ -46,7 +46,7 @@ impl StreamSelection {
     ///
     /// Errors [`Error::SelectionPidUnknown`] if a filter lists a PID absent
     /// from `title.streams`; the title is left unmodified on error.
-    pub fn apply(&self, title: &mut DiscTitle) -> Result<()> {
+    pub(crate) fn apply(&self, title: &mut DiscTitle) -> Result<()> {
         if self.is_all() {
             return Ok(());
         }

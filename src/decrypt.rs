@@ -266,7 +266,7 @@ impl AacsKeyMap {
     /// The distinct key indices this map selects — the CPS units / segments the
     /// title actually reaches. The resolver secures exactly these up front. Computed
     /// once at construction (see `from_ranges_phased`).
-    pub fn key_indices(&self) -> &[usize] {
+    pub(crate) fn key_indices(&self) -> &[usize] {
         &self.key_indices
     }
 

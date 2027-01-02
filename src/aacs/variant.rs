@@ -34,7 +34,7 @@ const KEY_CORRECTION_DATA: [u8; 16] = [0u8; 16];
 /// carry only the classical `0x05` Media Key Data and no `0x0c`/`0x2d`/`0x2f`).
 /// The earlier `0x82`/`0x83` guess was speculative and never appeared in any
 /// real MKB.
-pub fn is_variant_mkb(records: &[MkbRecord]) -> bool {
+pub(crate) fn is_variant_mkb(records: &[MkbRecord]) -> bool {
     records
         .iter()
         .any(|r| matches!(r.rec_type, REC_VARIANT_DATA_AND_NONCE | REC_VKD_TABLE))
@@ -124,7 +124,7 @@ fn records_find_mk_dv(records: &[MkbRecord]) -> Option<[u8; 16]> {
 /// This is the AACS-2.1 **variant** walk (classical walk: [`super::derive`]). Kept separate on
 /// purpose — different cvalue-record order (`0x0c` first) and input framing; do NOT route the
 /// classical DK path through this function.
-pub fn walk_processing_key(
+pub(crate) fn walk_processing_key(
     records: &[MkbRecord],
     device_keys: &[DeviceKey],
 ) -> Option<ProcessingKeyMatch> {
@@ -344,7 +344,7 @@ fn km_from_slot_inputs(
 /// `VariantsTableUnavailable` (a slot's tables are short) and, when no slot verified,
 /// `ProcessingKeyUnavailable`, `SoftCorrectionRequired` or `OnlineChallengeRequired`. The
 /// last two read bits of an unverified Kmp, so a key that covers no slot gets them too.
-pub fn derive_media_key_variant(
+pub(crate) fn derive_media_key_variant(
     mkb_records: &[MkbRecord],
     pk: &[u8; 16],
 ) -> Result<[u8; 16], MediaKeyVariantError> {
@@ -411,7 +411,7 @@ pub fn derive_media_key_variant(
 /// `MediaKeyVerifyFailed`: also as `SoftCorrectionRequired`, `OnlineChallengeRequired` or
 /// `VkdIndexOutOfRange`, which are read from unverified values. `vid` is not checked: a wrong
 /// Volume ID returns `Ok` with a wrong `Kvu`.
-pub fn media_key_variant_from_kp(
+pub(crate) fn media_key_variant_from_kp(
     kp: &[u8; 16],
     c_block: &[u8; 16],
     uv: u32,

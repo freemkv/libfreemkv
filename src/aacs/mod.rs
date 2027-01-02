@@ -315,7 +315,9 @@ where
 // for the unit length, the VUK derivation and the typed key primitives downstream crates name.
 pub use content::{ALIGNED_UNIT_LEN};
 pub use derive::{derive_vuk};
-pub use types::{DeviceKey, HostCert, MediaKey, ProcessingKey, UnitKey, Vid, Vuk};
+pub use types::{DeviceKey, HostCert, MediaKey, UnitKey, Vid, Vuk};
+#[allow(unused_imports)]
+pub(crate) use types::{ProcessingKey};
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]

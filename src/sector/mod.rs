@@ -196,7 +196,9 @@ impl SectorSource for &mut (dyn SectorSource + '_) {
 }
 
 pub use crate::io::file_sector_source::{FileSectorSource};
-pub use decrypting::{DecryptingSectorSource, Keying};
+pub use decrypting::{DecryptingSectorSource};
+#[allow(unused_imports)]
+pub(crate) use decrypting::{Keying};
 #[allow(unused_imports)]
 pub(crate) use prefetched::{PrefetchedSectorSource};
 

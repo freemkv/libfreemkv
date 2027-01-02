@@ -54,7 +54,7 @@ pub enum BatchSizeReason {
 
 /// A consumer of [`Event`]s. Called from stage threads (the read producer, the mux pump):
 /// keep it cheap and non-blocking.
-pub trait Events: Send + Sync {
+pub(crate) trait Events: Send + Sync {
     /// One event. The default ignores it.
     fn event(&self, _e: &Event<'_>) {}
 }

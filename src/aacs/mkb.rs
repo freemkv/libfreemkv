@@ -36,7 +36,7 @@ pub(crate) const REC_HOST_REVOCATION_LIST: u8 = 0x21;
 
 /// A single MKB record produced by [`walk_mkb`].
 #[derive(Debug, Clone)]
-pub struct MkbRecord {
+pub(crate) struct MkbRecord {
     /// Byte offset of the record within the MKB.
     pub offset: usize,
     /// Record type byte.
@@ -56,7 +56,7 @@ const MAX_MKB_RECORDS: usize = 65_536;
 /// INCLUDING the 4-byte header, followed by payload. The walker stops
 /// at the first `(type=0, len=0)` end marker or at end of buffer.
 /// At most 65,536 records are returned.
-pub fn walk_mkb(mkb: &[u8]) -> Vec<MkbRecord> {
+pub(crate) fn walk_mkb(mkb: &[u8]) -> Vec<MkbRecord> {
     let mut records = mkb_records(mkb);
     let out: Vec<MkbRecord> = records
         .by_ref()
@@ -324,7 +324,7 @@ pub(crate) fn mkb_prefix_end(buf: &[u8]) -> std::result::Result<usize, usize> {
 /// never resolve. So a 0 (or a length that isn't strictly inside the buffer)
 /// leaves the MKB untouched. A 0.31.0 regression dropped this guard and
 /// `truncate`-d unconditionally, zeroing unrecognised MKBs.
-pub fn trim_mkb(mut mkb: Vec<u8>) -> Vec<u8> {
+pub(crate) fn trim_mkb(mut mkb: Vec<u8>) -> Vec<u8> {
     let n = mkb_content_len(&mkb);
     if n > 0 && n < mkb.len() {
         mkb.truncate(n);
@@ -362,7 +362,7 @@ pub(crate) const MKB_21_CATEGORY_C: u32 = 0x4815_1003;
 
 /// The AACS MKB Type field, decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MkbType {
+pub(crate) enum MkbType {
     /// Type 3 — recordable media.
     Recordable,
     /// Type 4 — AACS 1.0 pre-recorded content (KCD). Standard Blu-ray.
@@ -415,7 +415,7 @@ pub(crate) fn mkb_type_raw(mkb: &[u8]) -> Option<u32> {
 }
 
 /// Decode an MKB's Type field. `None` if no Type-and-Version record is present.
-pub fn mkb_type(mkb: &[u8]) -> Option<MkbType> {
+pub(crate) fn mkb_type(mkb: &[u8]) -> Option<MkbType> {
     mkb_type_raw(mkb).map(MkbType::from_raw)
 }
 

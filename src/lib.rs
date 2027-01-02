@@ -177,13 +177,13 @@ pub(crate) use io::image_writer::write_image;
 
 // ─── Run context: halt, events, loss counters (pipeline design §2.5) ────────
 #[cfg(feature = "rip")]
-pub use ctx::{Ctx, Diag, Stats};
+pub use ctx::{Ctx, Diag};
 #[allow(unused_imports)]
-pub(crate) use ctx::{LossReport};
+pub(crate) use ctx::{LossReport, Stats};
 #[cfg(feature = "rip")]
-pub use event::{BatchSizeReason, Event, Events};
+pub use event::{BatchSizeReason, Event};
 #[allow(unused_imports)]
-pub(crate) use event::{NoEvents};
+pub(crate) use event::{Events, NoEvents};
 #[cfg(feature = "rip")]
 pub use identity::{DriveId};
 

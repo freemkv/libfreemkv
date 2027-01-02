@@ -260,7 +260,7 @@ pub fn derive_media_key_from_dk(mkb: &[u8], device_keys: &[DeviceKey]) -> Option
 /// node — the value `calc_pk_from_dk` produces immediately before it
 /// validates into the Media Key. Returns `Some((mk, pk))` for the first DK
 /// that walks a uv slot whose Processing Key validates against the MKB.
-pub fn derive_media_key_and_pk_from_dk(
+pub(crate) fn derive_media_key_and_pk_from_dk(
     mkb: &[u8],
     device_keys: &[DeviceKey],
 ) -> Option<([u8; 16], [u8; 16])> {
@@ -297,7 +297,7 @@ fn dk_walk(t: &MkbTables<'_>, device_keys: &[DeviceKey]) -> Option<([u8; 16], [u
 /// the key across all discs — and resolves a gate-passing `node`. Returns a
 /// [`DeviceKey`] ready to bank and reuse on every future disc via [`derive_media_key_from_dk`].
 /// `None` if the key does not apply to this MKB, or no 16-bit `node` passes its gate.
-pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
+pub(crate) fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<DeviceKey> {
     let t = MkbTables::parse(mkb)?;
     let mk_dv = t.mk_dv;
     let uvs = &t.uvs.as_chunks::<5>().0[..sd_slots(t.uvs)];
@@ -403,7 +403,7 @@ pub mod probe {
     use super::super::crypto::aes_ecb_decrypt;
 
     /// `mk_dv` from the MKB's Verify-Media-Key record (type 0x81 / 0x86).
-    pub fn mkb_mk_dv(mkb: &[u8]) -> Option<[u8; 16]> {
+    pub(crate) fn mkb_mk_dv(mkb: &[u8]) -> Option<[u8; 16]> {
         super::mkb_find_mk_dv(mkb)
     }
 
@@ -426,13 +426,13 @@ pub mod probe {
     }
 
     /// AES-128-ECB single-block decrypt (the AACS verify primitive).
-    pub fn aes_dec(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
+    pub(crate) fn aes_dec(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
         aes_ecb_decrypt(key, block)
     }
 
     /// Does `km` satisfy the MKB's Verify-Media-Key relation?
     /// `AES-D(km, mk_dv)[0..8] == 01 23 45 67 89 AB CD EF`.
-    pub fn km_verifies(mkb: &[u8], km: &[u8; 16]) -> bool {
+    pub(crate) fn km_verifies(mkb: &[u8], km: &[u8; 16]) -> bool {
         match super::mkb_find_mk_dv(mkb) {
             Some(mk_dv) => aes_ecb_decrypt(km, &mk_dv)[..8] == super::VERIFY_MAGIC,
             None => false,
@@ -472,7 +472,7 @@ pub(crate) fn derive_unit_keys(uk_file: &UnitKeyFile, vuk: &[u8; 16]) -> Vec<(u3
 /// POSITIONED [`DeviceKey`] — recover an unpositioned one with
 /// [`recover_dk_position`] first).
 #[derive(Debug, Clone)]
-pub enum KeyCandidate {
+pub(crate) enum KeyCandidate {
     Uk(UnitKey),
     Vuk(Vuk),
     Mk(MediaKey),
@@ -522,7 +522,7 @@ impl std::fmt::Debug for ResolvedChain {
 ///
 /// PURE DERIVATION: no sampling, no validation, no position recovery. Returns `None` only when
 /// derivation itself cannot proceed.
-pub fn resolve_candidate(
+pub(crate) fn resolve_candidate(
     candidate: &KeyCandidate,
     mkb: &[u8],
     unit_key_ro: &[u8],

@@ -18,7 +18,7 @@ use super::crypto::{AACS_IV, aes_cbc_decrypt};
 pub const ALIGNED_UNIT_LEN: usize = 6144;
 
 /// An AACS aligned unit spans this many 2048-byte sectors (3).
-pub const ALIGNED_UNIT_SECTORS: u32 = (ALIGNED_UNIT_LEN / SECTOR_BYTES) as u32;
+pub(crate) const ALIGNED_UNIT_SECTORS: u32 = (ALIGNED_UNIT_LEN / SECTOR_BYTES) as u32;
 
 /// Whether `lba` sits on an AACS aligned-unit boundary, measured **relative to
 /// the encrypted region's base LBA** (`unit_base` = the clip/extent `start_lba`,
@@ -51,7 +51,7 @@ const TS_SYNC: u8 = 0x47;
 ///
 /// Readable WITHOUT a key. Only meaningful when `unit` is read at the correct
 /// clip-FILE-anchored boundary.
-pub fn aacs_unit_encrypted(unit: &[u8], format: crate::disc::ContentFormat) -> bool {
+pub(crate) fn aacs_unit_encrypted(unit: &[u8], format: crate::disc::ContentFormat) -> bool {
     use crate::disc::ContentFormat;
     match format {
         ContentFormat::BdTs => unit.len() >= ALIGNED_UNIT_LEN && (unit[0] & 0xC0) != 0,
@@ -127,7 +127,7 @@ pub(crate) fn aacs_unit_on_grid(unit: &[u8], format: crate::disc::ContentFormat)
 /// diagnosis) get a stable answer. A unit freemkv decrypted has its flag CLEARED (KS-5 `[BD]`
 /// §3.10.2: "00₂ if the data is not encrypted"; KU design §5.4), so it reads clear here; a
 /// unit left as ciphertext keeps it. Only meaningful at the clip-FILE-anchored boundary.
-pub fn aacs_unit_needs_decrypt(unit: &[u8], format: crate::disc::ContentFormat) -> bool {
+pub(crate) fn aacs_unit_needs_decrypt(unit: &[u8], format: crate::disc::ContentFormat) -> bool {
     // "Still needs key" = flagged encrypted AND not structurally clean per the
     // ONE definition, [`is_clean`]'s min(E,4) proof floor. Never a second threshold:
     // the old >50% majority false-flagged bad-but-opened units, causing re-sample storms.
@@ -191,7 +191,7 @@ fn ts_packet_counts(unit: &[u8]) -> (usize, usize) {
 /// Behind the `keyproof` feature so the default public API still cannot decrypt AACS: a
 /// key oracle, not a decryptor (KU §2.2; see `keys::public_api_cannot_decrypt_aacs`).
 #[cfg(feature = "keyproof")]
-pub fn unit_key_opens(
+pub(crate) fn unit_key_opens(
     unit: &[u8],
     unit_key: &[u8; 16],
     format: crate::disc::ContentFormat,
@@ -289,7 +289,7 @@ fn ts_unit_key_proof(unit: &[u8], unit_key: &[u8; 16]) -> (usize, usize) {
 /// TS packet). A clear or correctly-decrypted m2ts unit shows ~one per
 /// packet; an encrypted unit, or a non-content unit decrypted under a key
 /// that doesn't apply, shows ~none.
-pub fn ts_sync_count(unit: &[u8]) -> usize {
+pub(crate) fn ts_sync_count(unit: &[u8]) -> usize {
     let mut count = 0;
     let mut offset = 4;
     while offset < unit.len() {

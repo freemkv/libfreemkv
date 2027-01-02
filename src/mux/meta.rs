@@ -264,7 +264,7 @@ impl M2tsMeta {
     }
 
     /// Decoder timing of stream `track` (default when the header has none).
-    pub fn timing(&self, track: usize) -> crate::pes::TrackTiming {
+    pub(crate) fn timing(&self, track: usize) -> crate::pes::TrackTiming {
         self.timings
             .iter()
             .find(|t| t.track == track)
@@ -276,7 +276,7 @@ impl M2tsMeta {
     }
 
     /// Convert back to a library Title (for remux).
-    pub fn to_title(&self) -> DiscTitle {
+    pub(crate) fn to_title(&self) -> DiscTitle {
         let streams = self
             .streams
             .iter()

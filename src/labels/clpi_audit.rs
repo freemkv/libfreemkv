@@ -95,7 +95,7 @@ impl ClpiVsMplsAudit {
     /// Count rows by class, returned in the fixed order
     /// `(clpi_only, mpls_only, matches, divergent)` matching the
     /// [`ClpiVsMplsClass`] variants.
-    pub fn class_counts(&self) -> (usize, usize, usize, usize) {
+    pub(crate) fn class_counts(&self) -> (usize, usize, usize, usize) {
         let mut clpi_only = 0;
         let mut mpls_only = 0;
         let mut matches = 0;
@@ -151,7 +151,7 @@ impl Side {
 /// A clip with no `.clpi` at all still shows as MPLS-only, unless the folder's list is damaged.
 /// When a playlist cannot be read whole, or may be missing from a damaged list, no CLPI-only row
 /// is reported: it may name the stream.
-pub fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
+pub(crate) fn audit(reader: &mut dyn SectorSource, udf: &UdfFs) -> ClpiVsMplsAudit {
     audit_within(reader, udf, MAX_AUDIT_ENTRIES)
 }
 

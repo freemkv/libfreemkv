@@ -35,7 +35,7 @@ pub(crate) const FVI_SECTOR_SIZE: u32 = crate::consts::SECTOR_BYTES as u32;
 /// primary video, derived from the disc's [`ColorSpace`]. `full_range` is the
 /// video-range flag (`false` = limited / TV range, the disc norm).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Colour {
+pub(crate) struct Colour {
     pub primaries: u8,
     pub transfer: u8,
     pub matrix: u8,

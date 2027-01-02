@@ -103,9 +103,8 @@ use crate::udf;
 // these to display text in their own locale.
 pub use crate::labels::{LabelPurpose, LabelQualifier};
 pub use extract::{ExtractOptions, ExtractResult, FileResult};
-pub use profile::{AudioTrack, DiscProfile, SubtitleTrack, VideoTrack};
 #[allow(unused_imports)]
-pub(crate) use profile::{TitleProfile};
+pub(crate) use profile::{AudioTrack, DiscProfile, SubtitleTrack, TitleProfile, VideoTrack};
 
 // ─── Public types ───────────────────────────────────────────────────────────
 

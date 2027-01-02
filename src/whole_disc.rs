@@ -24,7 +24,7 @@ const PROBES: u64 = 32;
 /// The decrypting reader a whole-disc copy reads through.
 pub(crate) type PreparedReader<S> = UnitAligned<DecryptingSectorSource<S>>;
 /// Compatibility name for the prepared reader used by image copies.
-pub type WholeDiscReader<S> = PreparedReader<S>;
+pub(crate) type WholeDiscReader<S> = PreparedReader<S>;
 
 mod image_names;
 pub use image_names::{DecryptedNames, ImageNames, Masked, NamesKept, check_image_names, plan_image_names};
@@ -506,7 +506,7 @@ impl<S: SectorSource> UnitAligned<S> {
     /// Where a block of sectors `[start, end)` should end so consecutive blocks tile each
     /// file's unit grid: `end` pulled back to its unit's head when that unit straddles it
     /// (else a bad sector there fails both neighbouring blocks). Never at or before `start`.
-    pub fn unit_block_end(&self, start: u64, end: u64) -> u64 {
+    pub(crate) fn unit_block_end(&self, start: u64, end: u64) -> u64 {
         match span_at(&self.spans, end) {
             Some((s, _, anchor)) if end > anchor => {
                 let head = anchor + (end - anchor) / self.unit * self.unit;
@@ -524,7 +524,7 @@ impl<S: SectorSource> UnitAligned<S> {
 impl<S: SectorSource> UnitAligned<crate::sector::DecryptingSectorSource<S>> {
     /// Damaged AACS units the decrypting reader blanked so far (see
     /// [`DecryptingSectorSource::blanked_units`](crate::sector::DecryptingSectorSource::blanked_units)).
-    pub fn blanked_units(&self) -> u64 {
+    pub(crate) fn blanked_units(&self) -> u64 {
         self.inner.blanked_units()
     }
 

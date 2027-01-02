@@ -44,7 +44,7 @@ impl Default for JoinTiming {
 
 // Cached FREEMKV_DEBUG lookup ("1", "true" or "yes" enables per-item debug tracing) — called
 // per item on the mux hot loop, so the env lock is paid once, not per call.
-pub fn debug_enabled() -> bool {
+pub(crate) fn debug_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("FREEMKV_DEBUG")
@@ -75,10 +75,10 @@ fn consumer_panicked(payload: Box<dyn std::any::Any + Send>) -> Error {
 // compare-exchange out of RUNNING so abandon vs. finalise stays mutually exclusive.
 mod state {
     /// Consumer is running; neither side has committed yet.
-    pub const RUNNING: u8 = 0;
+    pub(crate) const RUNNING: u8 = 0;
     /// The caller gave up on the consumer and will report failure — the consumer
     /// must NOT finalise the output.
-    pub const ABANDONED: u8 = 1;
+    pub(crate) const ABANDONED: u8 = 1;
     /// The consumer has committed to `close()` (finalising the output). The caller
     /// can no longer abandon it; it must wait for the result it is about to
     /// produce.

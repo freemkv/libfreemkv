@@ -143,7 +143,7 @@ impl StreamUrl {
     ///
     /// NOT the CLI's live-drive `engine::is_disc_source`: a `dir://` routed down the
     /// live-drive rip path would open, lock and eject an unrelated drive.
-    pub fn is_disc_source(&self) -> bool {
+    pub(crate) fn is_disc_source(&self) -> bool {
         matches!(
             self.info().source,
             Some(super::scheme::SourceKind::Drive | super::scheme::SourceKind::Image)

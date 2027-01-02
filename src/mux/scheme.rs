@@ -169,7 +169,7 @@ impl SchemeInfo {
     }
 
     /// An output whose URL is the scheme alone: no file, folder or address to name.
-    pub fn is_scheme_only_sink(&self) -> bool {
+    pub(crate) fn is_scheme_only_sink(&self) -> bool {
         self.sink.is_some() && self.target == UrlTarget::None
     }
 }

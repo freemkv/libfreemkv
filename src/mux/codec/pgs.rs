@@ -132,7 +132,7 @@ impl ForcedTracker {
 
     /// Fold one emitted PGS block into the verdict. Non-display blocks (clear
     /// PCS, other segments) are ignored.
-    pub fn observe(&mut self, frame_data: &[u8]) {
+    pub(crate) fn observe(&mut self, frame_data: &[u8]) {
         if let Some(forced) = display_set_is_forced(frame_data) {
             self.unforced |= !forced;
             // Saturating: the counts drive a shape comparison between tracks, so

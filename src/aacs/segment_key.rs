@@ -21,7 +21,7 @@ const RECORD_HEADER_LEN: usize = 8;
 /// The on-disc segment-key table container. Borrows the file bytes; a record is
 /// looked up by the 16-bit variant selector.
 #[derive(Clone, Copy)]
-pub struct SegmentKeyTable<'a> {
+pub(crate) struct SegmentKeyTable<'a> {
     data: &'a [u8],
     /// Number of records (the selector index space, e.g. 65536).
     count: usize,
@@ -76,12 +76,12 @@ impl<'a> SegmentKeyTable<'a> {
     }
 
     /// Number of records (the selector index space).
-    pub fn record_count(&self) -> usize {
+    pub(crate) fn record_count(&self) -> usize {
         self.count
     }
 
     /// Bytes per record.
-    pub fn record_size(&self) -> usize {
+    pub(crate) fn record_size(&self) -> usize {
         self.record_size
     }
 

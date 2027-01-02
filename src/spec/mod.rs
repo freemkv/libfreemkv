@@ -50,7 +50,7 @@ pub(crate) struct SpecQuote {
 }
 
 /// Every quote group, one per submodule. New designs append their group.
-pub const ALL: &[&[&SpecQuote]] = &[keys::ALL, stop::ALL, mpg::ALL];
+pub(crate) const ALL: &[&[&SpecQuote]] = &[keys::ALL, stop::ALL, mpg::ALL];
 
 /// Every quote in [`ALL`], group by group.
 pub fn quotes() -> impl Iterator<Item = &'static SpecQuote> {

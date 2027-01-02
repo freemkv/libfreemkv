@@ -390,7 +390,7 @@ impl Liveness {
 /// Holds a [`Liveness`] busy until dropped.
 #[must_use = "the span is busy only while the guard lives"]
 #[derive(Debug)]
-pub struct BusyGuard(Liveness);
+pub(crate) struct BusyGuard(Liveness);
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {

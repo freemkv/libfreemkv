@@ -415,7 +415,7 @@ pub(super) fn for_each_jar_with<R>(
 }
 
 /// A seekable byte source for a jar: in memory, or read from disc on demand.
-pub trait ReadSeek: Read + Seek {}
+pub(crate) trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
 /// A jar opened by [`visit_jars`].

@@ -68,7 +68,7 @@ impl std::fmt::Debug for Ctx {
 /// Loss counters every source reports through, so a count means the same thing on every
 /// path. Atomic: the read producer and the mux pump update them while the run goes.
 #[derive(Debug, Default)]
-pub struct Stats {
+pub(crate) struct Stats {
     read_skips: AtomicU64,
     bytes_lost: AtomicU64,
     sectors_blanked: AtomicU64,

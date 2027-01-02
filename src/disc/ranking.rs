@@ -129,7 +129,7 @@ impl Disc {
     /// The base of [`Self::main_feature_order`], which puts [`Self::MAIN_FEATURE_ORDER_KEYS`]
     /// above it and gives `Disc::titles` its final order. Not a plain duration sort: a branching
     /// disc's play-all can report more than the disc holds.
-    pub const CANONICAL_TITLE_ORDER_KEYS: &'static [&'static str] = &[
+    pub(crate) const CANONICAL_TITLE_ORDER_KEYS: &'static [&'static str] = &[
         "fits-disc",
         "largest-size",
         "longest",

@@ -233,7 +233,7 @@ pub(crate) const SS_23_RELEASE_ACQUIRE: SpecQuote = SpecQuote {
 };
 
 /// Every `SS-n` quote, in ID order.
-pub const ALL: &[&SpecQuote] = &[
+pub(crate) const ALL: &[&SpecQuote] = &[
     &SS_1_SENSE_PROGRESS,
     &SS_2_DESCRIPTOR_SENSE,
     &SS_3_READINESS_ERRORS,

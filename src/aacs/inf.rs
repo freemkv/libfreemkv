@@ -79,7 +79,7 @@ pub fn disc_hash_hex(hash: &[u8; 20]) -> String {
 ///                         AACS 1.0: 48-byte stride
 ///                         AACS 2.0 / 2.1: 64-byte stride (48 + 16 extra)
 /// ```
-pub fn parse_unit_key_ro(data: &[u8], version: AacsVersion) -> Option<UnitKeyFile> {
+pub(crate) fn parse_unit_key_ro(data: &[u8], version: AacsVersion) -> Option<UnitKeyFile> {
     if data.len() < 20 {
         return None;
     }
@@ -262,7 +262,7 @@ pub fn parse_vtkf(data: &[u8]) -> Option<UnitKeyFile> {
 /// [`UnitKeyFile`], so every downstream AACS derivation stays container-agnostic
 /// — the single seam where BD-vs-HD-DVD key layout is resolved (mirrors the key
 /// service, which classifies HD DVD by the very same magic).
-pub fn parse_title_keys(data: &[u8], version: AacsVersion) -> Option<UnitKeyFile> {
+pub(crate) fn parse_title_keys(data: &[u8], version: AacsVersion) -> Option<UnitKeyFile> {
     if data.len() >= 12 && &data[..12] == VTKF_MAGIC {
         parse_vtkf(data)
     } else {
@@ -370,7 +370,7 @@ pub(crate) struct ContentCert {
 }
 
 /// Parse a Content Certificate (ContentXXX.cer) file.
-pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
+pub(crate) fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
     if data.len() < 20 {
         return None;
     }

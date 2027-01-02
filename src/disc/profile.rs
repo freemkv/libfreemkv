@@ -19,7 +19,7 @@ use super::{
 /// A disc's complete normalized profile: identity plus every title's typed
 /// track breakdown, with the main-feature selection hoisted to `main_title`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DiscProfile {
+pub(crate) struct DiscProfile {
     /// Disc container family (`"bluray"`, `"uhd"`, `"dvd"`, `"hddvd"`, …).
     pub format: String,
     /// Best available display name (disc metadata title, else volume id).
@@ -72,7 +72,7 @@ pub(crate) struct TitleProfile {
 
 /// A normalized video track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct VideoTrack {
+pub(crate) struct VideoTrack {
     /// Compact codec id (e.g. `"hevc"`, `"h264"`, `"vc1"`, `"mpeg2"`).
     pub codec: String,
     /// Resolution label (e.g. `"2160p"`, `"1080p"`, `"576i"`).
@@ -89,7 +89,7 @@ pub struct VideoTrack {
 
 /// A normalized audio track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AudioTrack {
+pub(crate) struct AudioTrack {
     /// ISO 639-2 language code, `"und"` when the source stated none.
     pub language: String,
     /// Compact codec id (e.g. `"truehd"`, `"dtshd_ma"`, `"ac3"`).
@@ -110,7 +110,7 @@ pub struct AudioTrack {
 
 /// A normalized subtitle track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SubtitleTrack {
+pub(crate) struct SubtitleTrack {
     /// ISO 639-2 language code, `"und"` when the source stated none.
     pub language: String,
     /// Compact codec id (e.g. `"pgs"`, `"dvdsub"`).
@@ -229,12 +229,12 @@ impl TitleProfile {
     }
 
     /// The title's video tracks.
-    pub fn video(&self) -> &[VideoTrack] {
+    pub(crate) fn video(&self) -> &[VideoTrack] {
         &self.video
     }
 
     /// The title's audio tracks.
-    pub fn audio(&self) -> &[AudioTrack] {
+    pub(crate) fn audio(&self) -> &[AudioTrack] {
         &self.audio
     }
 
@@ -275,7 +275,7 @@ impl DiscProfile {
     /// titles (a data-only image with no /BDMV, /HVDVD_TS or /VIDEO_TS). Never
     /// panics — mirrors the `Option`-returning main-feature accessors elsewhere
     /// (`titles.first()`, `dvdnav::resolve_main_title`).
-    pub fn main_title(&self) -> Option<&TitleProfile> {
+    pub(crate) fn main_title(&self) -> Option<&TitleProfile> {
         self.titles.get(self.main_title)
     }
 }

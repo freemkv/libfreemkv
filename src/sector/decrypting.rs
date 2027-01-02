@@ -225,7 +225,7 @@ fn span_touches_content(content: Option<&[(u32, u32)]>, lba: u32, count: u16) ->
 /// Built from [`DecryptKeys`] (CSS title keys, or none: clear or raw), from a
 /// [`KeyRing`](crate::keys::KeyRing)'s view (its per-unit map and on-arrival proof), or as
 /// the content-detected stage that reaches its verdict on the first read.
-pub struct Keying(KeyingKind);
+pub(crate) struct Keying(KeyingKind);
 
 enum KeyingKind {
     Keys(DecryptKeys),
@@ -448,7 +448,7 @@ impl<S: SectorSource> DecryptingSectorSource<S> {
     /// third of one): AACS data and CSS packs that no key opens, blanked (zero-filled), or in a
     /// DVD title read left as they are where nothing can judge them. The rip carries on past all
     /// of them.
-    pub fn blanked_units(&self) -> u64 {
+    pub(crate) fn blanked_units(&self) -> u64 {
         self.blanked.0.units()
     }
 

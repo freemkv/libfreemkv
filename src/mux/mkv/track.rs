@@ -115,10 +115,10 @@ pub(crate) fn fit_refusal(s: &crate::disc::Stream) -> Option<super::fit::SkipRea
 // Test shorthands for [`MkvTrack::from_stream`] on a stream known to be mappable.
 #[cfg(test)]
 impl MkvTrack {
-    pub fn video(v: &VideoStream) -> Self {
+    pub(crate) fn video(v: &VideoStream) -> Self {
         Self::try_video(v).expect("mappable video codec")
     }
-    pub fn audio(a: &AudioStream) -> Self {
+    pub(crate) fn audio(a: &AudioStream) -> Self {
         Self::try_audio(a).expect("mappable audio codec")
     }
     pub fn subtitle(s: &SubtitleStream) -> Self {

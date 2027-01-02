@@ -95,7 +95,7 @@ impl Disc {
     /// Unit Key out-of-band: the key reaches a read only through
     /// [`KeyRing`](crate::keys::KeyRing). libfreemkv never makes a network call.
     /// The MKB is empty when the disc has none or it cannot be read.
-    pub fn read_aacs_inputs(iso_path: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>, u8)> {
+    pub(crate) fn read_aacs_inputs(iso_path: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>, u8)> {
         // Preserve the underlying open error (E5000) instead of collapsing
         // ENOENT/EPERM into `Error::AacsNoKeys` (E7000): a missing ISO is an
         // I/O fault, not a key-resolution failure, and `.code()` callers must differ.

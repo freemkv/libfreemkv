@@ -374,7 +374,7 @@ pub(crate) const KS_31_HDDVD_CPI_EVIDENCE: SpecQuote = SpecQuote {
 };
 
 /// Every `KS-n` quote, in ID order.
-pub const ALL: &[&SpecQuote] = &[
+pub(crate) const ALL: &[&SpecQuote] = &[
     &KS_1_ENCRYPT_EVERY_UNIT,
     &KS_2_ALIGNED_UNIT,
     &KS_3_CBC_PER_UNIT,

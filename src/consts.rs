@@ -13,7 +13,7 @@
 /// Rust *requires* `usize` (`vec![0u8; SECTOR_BYTES]`, `buf.len() < SECTOR_BYTES`).
 /// For byte-offset / capacity arithmetic — which is `u64` because a disc can
 /// exceed 4 GiB — use [`SECTOR_BYTES_U64`] instead of casting at each site.
-pub const SECTOR_BYTES: usize = 2048;
+pub(crate) const SECTOR_BYTES: usize = 2048;
 
 /// [`SECTOR_BYTES`] as `u64`, for byte-offset and capacity arithmetic. The
 /// single `usize → u64` boundary cast lives here, once, so offset math across
@@ -22,7 +22,7 @@ pub const SECTOR_BYTES_U64: u64 = SECTOR_BYTES as u64;
 
 /// Milliseconds per second. For turning a byte count ÷ bytes-per-second into a
 /// movie-time figure (`bytes / bps * MILLIS_PER_SEC`) without a bare `1000.0`.
-pub const MILLIS_PER_SEC: f64 = 1_000.0;
+pub(crate) const MILLIS_PER_SEC: f64 = 1_000.0;
 
 /// Bytes per MPEG-2 transport-stream packet. Common to all MPEG-TS, not just
 /// Blu-ray — prefixed by the format, not a disc type.

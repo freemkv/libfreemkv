@@ -101,7 +101,7 @@ impl StreamLabel {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StreamLabelType {
+pub(crate) enum StreamLabelType {
     Audio,
     Subtitle,
 }
@@ -140,7 +140,7 @@ type ParseFn = fn(&mut dyn SectorSource, &UdfFs) -> Option<ParseResult>;
 /// or a Deluxe decode that lost sync. Registry prefers `High > Medium > Low`; ties fall to
 /// array order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Confidence {
+pub(crate) enum Confidence {
     Low,
     Medium,
     High,
@@ -330,7 +330,7 @@ const PARSERS: &[(&str, DetectFn, ParseFn)] = &[
 /// toward it. Label binding onto streams is a side effect on `titles`. A label that names its
 /// stream by clip binds to a title on several clips only during a [`Disc`](crate::Disc) scan,
 /// which alone knows which clip carries each stream.
-pub fn apply(
+pub(crate) fn apply(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
     titles: &mut [DiscTitle],
@@ -1396,7 +1396,7 @@ fn select_index(results: &[(&'static str, ParseResult)]) -> Option<usize> {
 /// paths. It is the same registry run as [`apply`]'s; only the return shape
 /// is richer (includes confidence and all detected parsers).
 #[doc(hidden)]
-pub fn analyze(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
+pub(crate) fn analyze(reader: &mut dyn SectorSource, udf: &UdfFs) -> LabelAnalysis {
     jar::with_jar_cache(|| analyze_cached(reader, udf))
 }
 

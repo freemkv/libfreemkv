@@ -44,7 +44,7 @@ pub struct Vuk(pub [u8; 16]);
 /// Media Key. A leaked/precomputed PK in the keydb, or the intermediate PK a
 /// device-key walk derives at its matching SD node.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ProcessingKey(pub [u8; 16]);
+pub(crate) struct ProcessingKey(pub [u8; 16]);
 
 /// One decrypted per-CPS-unit AACS title key.
 ///

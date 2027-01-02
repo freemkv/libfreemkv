@@ -322,7 +322,7 @@ pub(crate) const MS_31_PES_HEADER_STREAM_IDS: SpecQuote = SpecQuote {
 };
 
 /// Every `MS-n` quote, in ID order.
-pub const ALL: &[&SpecQuote] = &[
+pub(crate) const ALL: &[&SpecQuote] = &[
     &MS_1_PACK,
     &MS_2_PACK_HEADER,
     &MS_3_MUX_RATE,

@@ -457,7 +457,7 @@ fn read_exact_bounded(r: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
 // Matroska Element IDs
 
 // EBML Header
-pub const EBML: u32 = 0x1A45_DFA3;
+pub(crate) const EBML: u32 = 0x1A45_DFA3;
 pub(crate) const EBML_VERSION: u32 = 0x4286;
 pub(crate) const EBML_READ_VERSION: u32 = 0x42F7;
 pub(crate) const EBML_MAX_ID_LENGTH: u32 = 0x42F2;
@@ -467,11 +467,11 @@ pub(crate) const EBML_DOC_TYPE_VERSION: u32 = 0x4287;
 pub(crate) const EBML_DOC_TYPE_READ_VERSION: u32 = 0x4285;
 
 // Segment
-pub const SEGMENT: u32 = 0x1853_8067;
+pub(crate) const SEGMENT: u32 = 0x1853_8067;
 
 // SeekHead
-pub const SEEK_HEAD: u32 = 0x114D_9B74;
-pub const SEEK: u32 = 0x4DBB;
+pub(crate) const SEEK_HEAD: u32 = 0x114D_9B74;
+pub(crate) const SEEK: u32 = 0x4DBB;
 /// Void (RFC 8794 11.3.2), an EBML global element. Used to neutralise a
 /// reserved-but-unused region (e.g. the CUES SeekHead entry when no Cues element
 /// is written) so it carries no meaning to a parser.
@@ -485,8 +485,8 @@ pub(crate) const PREV_SIZE: u32 = 0xAB;
 /// Attachments (RFC 9559).
 pub(crate) const ATTACHMENTS: u32 = 0x1941_A469;
 
-pub const SEEK_ID: u32 = 0x53AB;
-pub const SEEK_POSITION: u32 = 0x53AC;
+pub(crate) const SEEK_ID: u32 = 0x53AB;
+pub(crate) const SEEK_POSITION: u32 = 0x53AC;
 
 // Segment Info
 pub const INFO: u32 = 0x1549_A966;
@@ -497,8 +497,8 @@ pub(crate) const WRITING_APP: u32 = 0x5741;
 pub const TITLE: u32 = 0x7BA9;
 
 // Tracks
-pub const TRACKS: u32 = 0x1654_AE6B;
-pub const TRACK_ENTRY: u32 = 0xAE;
+pub(crate) const TRACKS: u32 = 0x1654_AE6B;
+pub(crate) const TRACK_ENTRY: u32 = 0xAE;
 pub(crate) const TRACK_NUMBER: u32 = 0xD7;
 pub(crate) const TRACK_UID: u32 = 0x73C5;
 pub(crate) const TRACK_TYPE: u32 = 0x83;
@@ -595,26 +595,26 @@ pub(crate) const CODEC_DELAY: u32 = 0x56AA;
 pub(crate) const SEEK_PRE_ROLL: u32 = 0x56BB;
 
 // Audio
-pub const AUDIO: u32 = 0xE1;
+pub(crate) const AUDIO: u32 = 0xE1;
 pub(crate) const SAMPLING_FREQUENCY: u32 = 0xB5;
-pub const CHANNELS: u32 = 0x9F;
+pub(crate) const CHANNELS: u32 = 0x9F;
 pub(crate) const BIT_DEPTH: u32 = 0x6264;
 
 // Cluster
-pub const CLUSTER: u32 = 0x1F43_B675;
-pub const CLUSTER_TIMESTAMP: u32 = 0xE7;
-pub const SIMPLE_BLOCK: u32 = 0xA3;
-pub const BLOCK_GROUP: u32 = 0xA0;
-pub const BLOCK: u32 = 0xA1;
+pub(crate) const CLUSTER: u32 = 0x1F43_B675;
+pub(crate) const CLUSTER_TIMESTAMP: u32 = 0xE7;
+pub(crate) const SIMPLE_BLOCK: u32 = 0xA3;
+pub(crate) const BLOCK_GROUP: u32 = 0xA0;
+pub(crate) const BLOCK: u32 = 0xA1;
 pub(crate) const BLOCK_DURATION: u32 = 0x9B;
 
 // Cues
-pub const CUES: u32 = 0x1C53_BB6B;
-pub const CUE_POINT: u32 = 0xBB;
-pub const CUE_TIME: u32 = 0xB3;
-pub const CUE_TRACK_POSITIONS: u32 = 0xB7;
+pub(crate) const CUES: u32 = 0x1C53_BB6B;
+pub(crate) const CUE_POINT: u32 = 0xBB;
+pub(crate) const CUE_TIME: u32 = 0xB3;
+pub(crate) const CUE_TRACK_POSITIONS: u32 = 0xB7;
 pub(crate) const CUE_TRACK: u32 = 0xF7;
-pub const CUE_CLUSTER_POSITION: u32 = 0xF1;
+pub(crate) const CUE_CLUSTER_POSITION: u32 = 0xF1;
 
 // Tags — mkvmerge convention: a `BPS` SimpleTag per track carries bits-per-second
 // so readers relying on the container tag (e.g. Explorer's MKV handler) show a
