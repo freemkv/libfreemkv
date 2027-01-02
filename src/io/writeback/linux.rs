@@ -423,7 +423,7 @@ impl WritebackPipeline {
         };
         if new != old {
             self.chunk_bytes = new;
-            tracing::info!(
+            tracing::debug!(
                 target: "mux",
                 "WritebackPipeline adaptive chunk_bytes {} -> {} p95_ms={p95}",
                 old,

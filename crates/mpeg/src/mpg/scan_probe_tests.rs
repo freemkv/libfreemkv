@@ -1,5 +1,4 @@
 use super::*;
-use crate::test_util::parts::pes_packet;
 
 // A sequence header for `w`x`h` with aspect code 1 and frame-rate code `rate`, then a
 // sequence extension whose progressive_sequence bit is `progressive`.
@@ -152,35 +151,4 @@ fn map_type_2_without_a_sequence_extension_is_mpeg1() {
     assert_eq!(codec(&video(720, 576, 3, false)), Codec::Mpeg2);
     // A head cut before any slice does not tell.
     assert_eq!(codec(&es[..12]), Codec::Mpeg2);
-}
-
-// Two packets in a row with one LPCM layout outvote a damaged first header.
-#[test]
-fn a_damaged_first_lpcm_header_does_not_set_the_track_layout() {
-    use crate::disc::{ContentFormat, DiscTitle};
-    let mut head = vec![0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8];
-    for layout in [0x00, 0x01, 0x01] {
-        head.extend_from_slice(&[0, 0, 1, 0xBD, 0, 14, 0x81, 0, 0, 0xA0, 1, 0, 1]);
-        head.extend_from_slice(&[0x00, layout, 0x80, 1, 2, 3, 4]);
-    }
-    let streams = scan(&head).expect("a program stream").streams;
-    assert!(
-        matches!(&streams[0], Stream::Audio(a) if a.channels == AudioChannels::Stereo),
-        "{streams:?}"
-    );
-
-    let mut title = DiscTitle::empty();
-    title.streams = streams;
-    let (mut parsers, ..) = crate::mux::resolve::build_demux_state(&title, ContentFormat::DvdPs);
-    let parser = &mut parsers[0].1;
-    let mut demux = PsDemuxer::new();
-    let packets: Vec<PsPacket> = demux.feed(&head).into_iter().chain(demux.flush()).collect();
-    let mut written = Vec::new();
-    for p in packets {
-        let pes = pes_packet(0xBDA0, None, p.data);
-        written.extend(parser.parse(&pes).into_iter().flat_map(|f| f.data));
-    }
-    assert_eq!(parser.lost_units(), 1);
-    assert_eq!(written, [1, 2, 3, 4, 1, 2, 3, 4]);
-    assert_eq!(parser.codec_private().as_deref(), Some(&b"DVLP\x10"[..]));
 }

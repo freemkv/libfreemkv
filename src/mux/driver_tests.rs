@@ -545,7 +545,7 @@ fn every_sink_that_cannot_store_an_mp2_extension_reports_it_once_seen() {
         assert_eq!(sink.undelivered_streams(), vec![1], "{url}");
     }
     // mp4's pre-mux plan never lists it; the sink does once packets arrive (mp4 tests).
-    let fit = crate::mux::mp4::fit_report(&title);
+    let fit = mp4::fit_report(&title);
     assert!(
         !fit.skipped.iter().any(|&(i, _)| i == 1),
         "{:?}",

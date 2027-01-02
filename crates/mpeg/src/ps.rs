@@ -8,15 +8,14 @@
 //! Stream IDs: 0xE0-0xEF video (usually 0xE0), 0xC0-0xDF MPEG audio, 0xBD
 //! private stream 1 (AC3, DTS, LPCM, subtitles via sub-stream ID)
 
-pub(crate) use titles::dvd_streams::{
-    dvd_audio_pid, dvd_mpeg_audio_extension_pid, dvd_mpeg_audio_pid, dvd_subtitle_pid,
-};
-
 use crate::bytes::{be16_at, be32_at};
 use memchr::memmem::Finder;
 use packetizer::codec::startcode::find_start_code;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+use titles::dvd_streams::{
+    dvd_audio_pid, dvd_mpeg_audio_extension_pid, dvd_mpeg_audio_pid, dvd_subtitle_pid,
+};
 
 /// Pack header start code suffix.
 const PACK_HEADER_ID: u8 = 0xBA;
@@ -35,9 +34,12 @@ const PRIVATE_STREAM_1: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_1;
 /// Private stream 2 (0xBF) — DVD navigation (PCI/DSI). Carries no muxable
 /// elementary stream; expected to be dropped on every disc.
 const PRIVATE_STREAM_2: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_2;
-// Extended stream id (0xFD) — H.222.0 escape: real id is the `stream_id_extension` in the PES
-// extension. HD-DVD `.evo` VC-1/HD audio.
-pub(crate) const EXTENDED_STREAM_ID: u8 = 0xFD;
+/// Extended stream id (0xFD) — H.222.0 escape: real id is the `stream_id_extension` in the PES
+/// extension. HD-DVD `.evo` VC-1/HD audio.
+pub const EXTENDED_STREAM_ID: u8 = 0xFD;
+
+// Bytes in a sector of a DVD, and in a pack.
+const SECTOR_BYTES: u64 = 2048;
 
 // Hard cap on the demuxer's reassembly buffer, so a corrupt unbounded PES can't drive unbounded
 // allocation.
@@ -79,13 +81,14 @@ pub fn dvd_mpeg_audio_extension_base(ext_pid: u16) -> Option<u16> {
 /// or undeclared DVD stream drops every packet, so each id warns once at first sight and
 /// its count is reported at end of stream.
 #[derive(Debug, Default)]
-pub(crate) struct DroppedPs {
+pub struct DroppedPs {
     seen: Vec<((u8, Option<u8>), u64)>,
 }
 
 impl DroppedPs {
     /// Count one dropped packet; `pid` is its DVD PID (`None`: no DVD mapping at all).
-    pub(crate) fn drop_packet(&mut self, ps: &PsPacket, pid: Option<u16>) {
+    #[inline]
+    pub fn drop_packet(&mut self, ps: &PsPacket, pid: Option<u16>) {
         let key = (ps.stream_id, ps.sub_stream_id);
         if let Some((_, n)) = self.seen.iter_mut().find(|(k, _)| *k == key) {
             *n += 1;
@@ -94,13 +97,13 @@ impl DroppedPs {
         self.seen.push((key, 1));
         match pid {
             Some(pid) => tracing::warn!(
-                target: "mux",
+                target: "mpeg",
                 "dropping PS packets for unmapped PID {pid:#06x} (stream_id={:#04x}, sub_stream_id={:?}); counted until EOF",
                 ps.stream_id,
                 ps.sub_stream_id,
             ),
             None => tracing::warn!(
-                target: "mux",
+                target: "mpeg",
                 "dropping unmappable PS packets (stream_id={:#04x}, sub_stream_id={:?}); counted until EOF",
                 ps.stream_id,
                 ps.sub_stream_id,
@@ -110,18 +113,18 @@ impl DroppedPs {
 
     /// The per-id drop counts, once at end of stream; `warn` when the title's streams
     /// were chosen from a head scan, so a dropped one is content left out.
-    pub(crate) fn report(&self, warn: bool) {
+    pub fn report(&self, warn: bool) {
         for ((stream_id, sub_stream_id), n) in &self.seen {
             if warn {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mpeg",
                     packets = n,
                     "left out: PS stream_id={stream_id:#04x} sub_stream_id={sub_stream_id:?} is not a selected track of the title",
                 );
                 continue;
             }
             tracing::debug!(
-                target: "mux",
+                target: "mpeg",
                 "dropped PS stream_id={stream_id:#04x} sub_stream_id={sub_stream_id:?} packets={n}",
             );
         }
@@ -139,7 +142,7 @@ impl DroppedPs {
 /// kept VOBU does not start where the last one ended, every later packet is shifted to close
 /// the jump: the title plays as one timeline, on every track at once.
 #[derive(Debug, Default)]
-pub(crate) struct VobuNav {
+pub struct VobuNav {
     // Feed byte offset at which each extent ends, in read order.
     ends: Vec<u64>,
     extent: usize,
@@ -150,7 +153,8 @@ pub(crate) struct VobuNav {
     // Where the last kept VOBU ended, in shifted time, and the shift in force (90 kHz).
     end: Option<i64>,
     shift: i64,
-    pub(crate) dropped_vobus: u64,
+    /// VOBUs of another program that were left out.
+    pub dropped_vobus: u64,
     pub(crate) joins: u64,
     // Sector where the next navigation pack must be, whether one was missed since the last
     // kept VOBU, and that VOBU's VOB, cell and extent.
@@ -167,8 +171,8 @@ pub(crate) struct VobuNav {
     skipped: bool,
     // A clock jump after a skip was closed and no video packet has carried it yet.
     joined: bool,
-    // Joins over skipped content so far; each audio and subtitle track reads the change.
-    pub(crate) skip_joins: u64,
+    /// Joins over skipped content so far; each audio and subtitle track reads the change.
+    pub skip_joins: u64,
 }
 
 // A jump smaller than this (1 ms) is rounding, not a new clock.
@@ -176,12 +180,12 @@ const JOIN_SLACK_TICKS: i64 = 90;
 
 impl VobuNav {
     /// Navigation for a title read as `extents`, back to back.
-    pub(crate) fn new(extents: &[crate::disc::Extent]) -> Self {
+    pub fn new(extents: &[titles::Extent]) -> Self {
         let mut end = 0u64;
         let ends = extents
             .iter()
             .map(|e| {
-                end += e.sector_count as u64 * crate::consts::SECTOR_BYTES_U64;
+                end += e.sector_count as u64 * SECTOR_BYTES;
                 end
             })
             .collect();
@@ -206,14 +210,15 @@ impl VobuNav {
 
     /// Whether `ps` belongs to the cell being read; a kept packet is moved onto the title's
     /// timeline. Packets without a source position pass untouched.
-    pub(crate) fn admit(&mut self, ps: &mut PsPacket) -> bool {
+    #[inline]
+    pub fn admit(&mut self, ps: &mut PsPacket) -> bool {
         let Some(at) = ps.source.map(|s| s.byte) else {
             return true;
         };
         while let Some(&end) = self.ends.get(self.extent)
             && at >= end
         {
-            let end = end / crate::consts::SECTOR_BYTES_U64;
+            let end = end / SECTOR_BYTES;
             self.lost |= self.due.is_some_and(|due| due != end);
             self.due = Some(end);
             self.extent += 1;
@@ -225,7 +230,7 @@ impl VobuNav {
         if ps.is_nav() {
             match ps.data.first() {
                 Some(0x00) => self.pci = pci_times(&ps.data),
-                Some(0x01) => self.on_dsi(&ps.data, at / crate::consts::SECTOR_BYTES_U64),
+                Some(0x01) => self.on_dsi(&ps.data, at / SECTOR_BYTES),
                 _ => {}
             }
             return self.keep;
@@ -240,7 +245,8 @@ impl VobuNav {
 
     /// Whether a join over skipped content precedes the video packet now being read; true once
     /// per join.
-    pub(crate) fn take_join(&mut self) -> bool {
+    #[inline]
+    pub fn take_join(&mut self) -> bool {
         std::mem::take(&mut self.joined)
     }
 
@@ -297,13 +303,13 @@ impl VobuNav {
         let first = match self.extent.checked_sub(1) {
             Some(before) => self.ends.get(before).copied().unwrap_or(0),
             None => 0,
-        } / crate::consts::SECTOR_BYTES_U64;
+        } / SECTOR_BYTES;
         let next = unit.and_then(|u| u.next(sector));
         let latch = match self.other {
             None => {
                 if sector != first && !self.first_lost_logged {
                     self.first_lost_logged = true;
-                    tracing::warn!(target: "mux", sector, "dvd: a cell's first navigation pack is missing; its program is inferred");
+                    tracing::warn!(target: "mpeg", sector, "dvd: a cell's first navigation pack is missing; its program is inferred");
                 }
                 let foreign = sector != first
                     && unit.is_some_and(|u| {
@@ -405,10 +411,10 @@ fn parse_dsi(payload: &[u8]) -> Option<Dsi> {
 
 /// Reports, once at end of stream, MPEG-2 audio extension packets (`0xD0|n`, index `n`) that
 /// had no declared extension track (the IFO did not say coding mode 3) and were left out.
-pub(crate) fn warn_undeclared_extensions(packets: &[u64; 8]) {
+pub fn warn_undeclared_extensions(packets: &[u64; 8]) {
     for (n, &count) in packets.iter().enumerate().filter(|(_, c)| **c > 0) {
         tracing::warn!(
-            target: "mux",
+            target: "mpeg",
             "tag=mp2.extension stream_id={:#04x} packets={count}: MPEG-2 audio extension \
              packets with no declared extension track (IFO coding mode 3) were left out; an \
              ISO or raw copy keeps them",
@@ -439,6 +445,7 @@ impl PsPacket {
     ///
     /// Returns `None` for combinations the DVD title scanner does not assign a PID to; the
     /// caller should WARN-and-drop.
+    #[inline]
     pub fn dvd_pid(&self) -> Option<u16> {
         match self.stream_id {
             crate::consts::pes_stream_id::VIDEO..=0xEF => Some(DVD_VIDEO_PID),
@@ -462,6 +469,7 @@ impl PsPacket {
     /// count them and emit one finalize summary instead. A `dvd_pid()` of
     /// `None` for any OTHER stream_id is unexpected (a possibly-dropped real
     /// stream) and stays an individual WARN.
+    #[inline]
     pub fn is_nav(&self) -> bool {
         self.stream_id == PRIVATE_STREAM_2
     }
@@ -528,7 +536,7 @@ impl PsDemuxer {
     }
 
     /// The count of PES packets lost to damage, shared with the reader.
-    pub(crate) fn lost_packets(&self) -> Arc<AtomicU64> {
+    pub fn lost_packets(&self) -> Arc<AtomicU64> {
         self.malformed.clone()
     }
 
@@ -573,7 +581,7 @@ impl PsDemuxer {
             let bytes = self.buffer.len() - sc;
             if is_lost_packet(id) {
                 self.malformed.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "mux", stream_id = id, bytes, "ps: the last PES packet is cut short; it is left out");
+                tracing::warn!(target: "mpeg", stream_id = id, bytes, "ps: the last PES packet is cut short; it is left out");
             } else if matches!(
                 id,
                 SYSTEM_HEADER_ID
@@ -582,7 +590,7 @@ impl PsDemuxer {
             ) && packet_follows(&self.buffer, sc + 4)
             {
                 self.malformed.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "mux", stream_id = id, bytes, "ps: an unfinished header hides the packets after it; they are left out");
+                tracing::warn!(target: "mpeg", stream_id = id, bytes, "ps: an unfinished header hides the packets after it; they are left out");
             }
         }
         self.buffer.clear();
@@ -590,7 +598,7 @@ impl PsDemuxer {
         self.pending_scan = None;
         let malformed = self.malformed.load(Ordering::Relaxed);
         if malformed > 0 {
-            tracing::warn!(target: "mux", packets = malformed, "ps: PES packets were lost to damage");
+            tracing::warn!(target: "mpeg", packets = malformed, "ps: PES packets were lost to damage");
         }
         packets
     }
@@ -726,7 +734,7 @@ impl PsDemuxer {
                                 // bytes; cap the buffer to stop unbounded alloc, then flush.
                                 if buf.len() - sc > MAX_PS_BUFFER {
                                     tracing::warn!(
-                                        target: "mux",
+                                        target: "mpeg",
                                         stream_id = id,
                                         "ps: unbounded PES passed the buffer cap; emitted truncated"
                                     );
@@ -770,7 +778,7 @@ impl PsDemuxer {
                         packets.push(pkt);
                     } else if id != crate::consts::pes_stream_id::PADDING_STREAM {
                         if !std::mem::replace(&mut self.malformed_warned, true) {
-                            tracing::warn!(target: "mux", stream_id = id, "ps: malformed PES packet dropped; counted until EOF");
+                            tracing::warn!(target: "mpeg", stream_id = id, "ps: malformed PES packet dropped; counted until EOF");
                         }
                         self.malformed.fetch_add(1, Ordering::Relaxed);
                     } else if buf.get(sc + 6..end).is_some_and(holds_pack) {
@@ -791,7 +799,7 @@ impl PsDemuxer {
     // A header with a damaged length took the packets behind it with it: one loss.
     fn note_hidden(&mut self, id: u8, bytes: usize) {
         if !std::mem::replace(&mut self.malformed_warned, true) {
-            tracing::warn!(target: "mux", stream_id = id, bytes, "ps: a header with a damaged length hid the packets after it; counted until EOF");
+            tracing::warn!(target: "mpeg", stream_id = id, bytes, "ps: a header with a damaged length hid the packets after it; counted until EOF");
         }
         self.malformed.fetch_add(1, Ordering::Relaxed);
     }

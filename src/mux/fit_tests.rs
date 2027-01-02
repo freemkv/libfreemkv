@@ -93,7 +93,7 @@ fn mp4_is_the_mp4_plan_through_the_wrapper() {
         audio(0x1101, Codec::Ac3, SampleRate::S48, ""),
         pgs(),
     ]);
-    let mp4 = super::super::mp4::fit_report(&t);
+    let mp4 = mp4::fit_report(&t);
     let r = fit_report(&parse_url("mp4:///o/x.mp4"), &t);
     assert_eq!(r, mp4);
     assert_eq!(

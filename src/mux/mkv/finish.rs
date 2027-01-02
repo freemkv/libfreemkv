@@ -117,7 +117,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         }
         self.continuity
             .check_drops(self.continuity.dropped_total(), self.frame_count)
-            .map_err(crate::error_from::of_output)?;
+            .map_err(crate::error_from::of_format)?;
         // The source declared no duration up-front (DURATION was reserved as a
         // placeholder). Derive the real runtime from the muxed timeline so the
         // Segment declares it — and so the BPS tags below can be computed.

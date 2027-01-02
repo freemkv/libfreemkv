@@ -6,7 +6,7 @@
 //! mux can see (a DVD MPEG-2 multichannel extension track whose packets arrive, an
 //! mp4 track with no sample) are reported post-mux through
 //! [`FrameSink::undelivered_streams`](packetizer::FrameSink::undelivered_streams) and
-//! [`Mp4Sink::final_report`](super::mp4::Mp4Sink::final_report), never here: a
+//! [`Mp4Sink::final_report`](mp4::Mp4Sink::final_report), never here: a
 //! declared-only extension track is never planned out (J23).
 
 use super::demux_sink::TrackKind;

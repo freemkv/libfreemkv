@@ -1,21 +1,13 @@
-//! M2tsStream — BD transport stream write sink.
-//!
-//! Write: prepends FMKV metadata header, then muxes PES frames into
-//! BD-TS. The read direction lives on the pipeline highway —
-//! `m2ts://` URLs route through
-//! [`super::resolve::input`] → `build_m2ts_pipeline` →
-//! [`super::pipelined_stream::PipelinedPesStream`], so this type is
-//! write-only.
+//! M2tsStream — BD transport stream write sink. [`TsDemuxer`](crate::ts::TsDemuxer) reads one.
 
-use super::meta;
 use super::tsmux::{STREAM_TYPE_AAC_ADTS, STREAM_TYPE_MPEG1_AUDIO};
-use crate::disc::{DiscTitle, Stream as DiscStream};
 use std::io::{self, Write};
+use titles::{DiscTitle, Stream as DiscStream};
 
 /// The BD LPCM header an `m2ts://` sink re-packs an LPCM track with, or `None` when BD
-/// LPCM cannot carry its layout/rate and `create` leaves the track out. Shared with the
-/// pre-mux plan ([`fit_refusal`]) so the two cannot disagree.
-pub(crate) fn lpcm_bd_header(a: &crate::disc::AudioStream, cp: Option<&[u8]>) -> Option<[u8; 2]> {
+/// LPCM cannot carry its layout/rate and `create` leaves the track out. Shared with
+/// [`fit_refusal`] so the two cannot disagree.
+fn lpcm_bd_header(a: &titles::AudioStream, cp: Option<&[u8]>) -> Option<[u8; 2]> {
     let src = cp.and_then(packetizer::codec::lpcm::layout_byte);
     let depth = packetizer::codec::lpcm::output_depth(cp);
     packetizer::codec::lpcm::bd_header(a.channels.count(), a.sample_rate.hz() as u32, src, depth)
@@ -23,24 +15,24 @@ pub(crate) fn lpcm_bd_header(a: &crate::disc::AudioStream, cp: Option<&[u8]>) ->
 
 /// The ADTS header an `m2ts://` sink re-frames an AAC track with, or `None` when its
 /// AudioSpecificConfig is missing or not signallable in ADTS and `create` leaves it out.
-pub(crate) fn aac_adts_template(cp: Option<&[u8]>) -> Option<[u8; 7]> {
+fn aac_adts_template(cp: Option<&[u8]>) -> Option<[u8; 7]> {
     cp.and_then(packetizer::codec::adts::adts_template)
 }
 
-// The pre-mux plan's reason `m2ts://` leaves stream `i` of `title` out: an AAC or LPCM track
-// `create` cannot re-frame, or VC-1 with no start codes (the same predicates it applies).
-pub(crate) fn fit_refusal(title: &DiscTitle, i: usize) -> Option<packetizer::SkipReason> {
+/// Why [`M2tsStream`] leaves stream `i` of `title` out, if it does: an AAC or LPCM track that it
+/// cannot re-frame, or VC-1 with no start codes.
+pub fn fit_refusal(title: &DiscTitle, i: usize) -> Option<packetizer::SkipReason> {
     let cp = title.codec_privates.get(i).and_then(|c| c.as_deref());
     match title.streams.get(i)? {
         DiscStream::Video(v)
-            if v.codec == crate::disc::Codec::Vc1 && packetizer::codec::vc1::vfw_is_wmv3(cp) =>
+            if v.codec == titles::Codec::Vc1 && packetizer::codec::vc1::vfw_is_wmv3(cp) =>
         {
             Some(packetizer::SkipReason::UnmappableVideo)
         }
         DiscStream::Audio(a) => {
             let carried = match a.codec {
-                crate::disc::Codec::Aac => aac_adts_template(cp).is_some(),
-                crate::disc::Codec::Lpcm => lpcm_bd_header(a, cp).is_some(),
+                titles::Codec::Aac => aac_adts_template(cp).is_some(),
+                titles::Codec::Lpcm => lpcm_bd_header(a, cp).is_some(),
                 _ => true,
             };
             (!carried).then_some(packetizer::SkipReason::UnmappableAudio)
@@ -52,8 +44,8 @@ pub(crate) fn fit_refusal(title: &DiscTitle, i: usize) -> Option<packetizer::Ski
 // PMT stream_type (13818-1 Table 2-34; BD-ROM HDMV types under the HDMV registration);
 // codecs with no TS mapping are PES private data (0x06).
 fn stream_type(s: &DiscStream) -> u8 {
-    use crate::consts::coding_type as c;
-    use crate::disc::Codec as C;
+    use titles::Codec as C;
+    use titles::coding_type as c;
     match s {
         DiscStream::Video(v) => match v.codec {
             C::H264 if v.is_mvc_dependent() => c::H264_MVC,
@@ -118,8 +110,7 @@ fn free_pid(s: &DiscStream, used: &[bool]) -> Option<u16> {
         .find(|&p| pid_fits(s, p) && !used[p as usize])
 }
 
-/// BD transport stream write sink with embedded FMKV metadata
-/// header.
+/// BD transport stream write sink.
 pub struct M2tsStream {
     disc_title: DiscTitle,
     muxer: super::tsmux::TsMuxer<Box<dyn Write + Send>>,
@@ -143,28 +134,23 @@ pub struct M2tsStream {
 
 impl M2tsStream {
     /// Create for writing PES frames → BD-TS output.
-    /// Writes FMKV metadata header, then muxes PES frames into BD transport stream.
     /// Dropped from the output and listed by `undelivered_streams`: LPCM that BD LPCM can't carry
     /// (e.g. 44.1 kHz DVD), AAC whose config ADTS can't express, MPEG-2 extension tracks,
     /// VC-1 Simple/Main (WMV3) video, and tracks with no free PID.
     pub fn create(writer: impl Write + Send + 'static, title: &DiscTitle) -> io::Result<Self> {
-        Self::create_after(writer, title, |written| {
-            let mut header = Vec::new();
-            meta::write_header(&mut header, &meta::M2tsMeta::from_title(written))?;
-            Ok(header)
-        })
+        Self::create_after(writer, title, |_| Ok(Vec::new()))
     }
 
-    // `create` with the bytes `header` gives in front of the stream. It is told the title as
-    // written: the streams that are carried, each with its final PID.
-    fn create_after(
+    /// [`create`](Self::create) with the bytes `header` gives in front of the stream. It is told
+    /// the title as written: the streams that are carried, each with its final PID.
+    pub fn create_after(
         mut writer: impl Write + Send + 'static,
         title: &DiscTitle,
         header: impl FnOnce(&DiscTitle) -> io::Result<Vec<u8>>,
     ) -> io::Result<Self> {
         let mut out = title.clone();
         // The output is BD-TS (LPCM repacked) whatever the source; the header says so.
-        out.content_format = crate::disc::ContentFormat::BdTs;
+        out.content_format = titles::ContentFormat::BdTs;
         out.streams.clear();
         out.codec_privates.clear();
         let mut route = Vec::with_capacity(title.streams.len());
@@ -193,10 +179,10 @@ impl M2tsStream {
                 continue;
             }
             let repack = match s {
-                DiscStream::Audio(a) if a.codec == crate::disc::Codec::Aac => {
+                DiscStream::Audio(a) if a.codec == titles::Codec::Aac => {
                     let Some(h) = aac_adts_template(cp.as_deref()) else {
                         tracing::warn!(
-                            target: "mux",
+                            target: "mpeg",
                             track = i,
                             "AAC config not representable as ADTS; track omitted from M2TS"
                         );
@@ -205,10 +191,10 @@ impl M2tsStream {
                     };
                     Repack::Adts(h)
                 }
-                DiscStream::Audio(a) if a.codec == crate::disc::Codec::Lpcm => {
+                DiscStream::Audio(a) if a.codec == titles::Codec::Lpcm => {
                     let Some(h) = lpcm_bd_header(a, cp.as_deref()) else {
                         tracing::warn!(
-                            target: "mux",
+                            target: "mpeg",
                             track = i,
                             "LPCM layout/rate not representable as BD LPCM; track omitted from M2TS"
                         );
@@ -221,11 +207,11 @@ impl M2tsStream {
                     Repack::Lpcm(h)
                 }
                 DiscStream::Video(v)
-                    if v.codec == crate::disc::Codec::Vc1
+                    if v.codec == titles::Codec::Vc1
                         && packetizer::codec::vc1::vfw_is_wmv3(cp.as_deref()) =>
                 {
                     tracing::warn!(
-                        target: "mux",
+                        target: "mpeg",
                         track = i,
                         "WMV3 video has no start codes or sequence header; track omitted from M2TS"
                     );
@@ -237,7 +223,7 @@ impl M2tsStream {
             let mut s = s.clone();
             if !keep[i] {
                 let Some(pid) = free_pid(&s, &used) else {
-                    tracing::warn!(target: "mux", track = i, "no free BD-TS PID; track omitted from M2TS");
+                    tracing::warn!(target: "mpeg", track = i, "no free BD-TS PID; track omitted from M2TS");
                     route.push(None);
                     continue;
                 };
@@ -252,8 +238,6 @@ impl M2tsStream {
             out.streams.push(s);
             out.codec_privates.push(cp);
         }
-        // Unconditional: without a header a zero-stream title would read back as a
-        // non-FMKV file (read_header → Ok(None) → PMT fallback). Empty array is valid.
         writer.write_all(&header(&out)?)?;
         let pids: Vec<u16> = out.streams.iter().map(DiscStream::pid).collect();
         let boxed: Box<dyn Write + Send> = Box::new(writer);
@@ -307,7 +291,8 @@ impl M2tsStream {
         })
     }
 
-    pub(crate) fn set_lost(&mut self, lost: packetizer::LostUnits) {
+    /// Count in `lost`, at the end, the units that were left out.
+    pub fn set_lost(&mut self, lost: packetizer::LostUnits) {
         self.lost = Some(lost);
     }
 }
@@ -434,13 +419,12 @@ impl M2tsStream {
     fn finish_inner(&mut self) -> io::Result<()> {
         self.timeline.report_damaged(None, self.lost.as_ref());
         self.timeline
-            .check_drops(self.timeline.dropped_total(), self.frames_mapped)
-            .map_err(crate::error_from::of_output)?;
+            .check_drops(self.timeline.dropped_total(), self.frames_mapped)?;
         // The muxer's start-up hold is written here, so its counts are whole only after it.
         let done = self.muxer.finish();
         for (track, &units) in self.too_long.iter().enumerate().filter(|&(_, &n)| n > 0) {
             tracing::warn!(
-                target: "mux",
+                target: "mpeg",
                 track,
                 units,
                 "AAC access units too long for ADTS; left out"

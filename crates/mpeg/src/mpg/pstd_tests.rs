@@ -233,7 +233,7 @@ fn eof_with_untakeable_aus_is_an_error() {
     let e = m.finish().expect_err("an AU that cannot be packetized");
     assert!(
         e.to_string()
-            .contains(&crate::error::Error::MpgUnpacketized.to_string()),
+            .contains(&crate::Error::Unpacketized.to_string()),
         "{e}"
     );
 }

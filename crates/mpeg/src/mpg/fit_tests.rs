@@ -1,6 +1,6 @@
 use super::*;
-use crate::disc::{AudioStream, FrameRate, Resolution, SampleRate, VideoStream};
-use crate::test_util::parts::{audio_stream, subtitle_stream, video_stream};
+use titles::test_util::{audio_stream, subtitle_stream, video_stream};
+use titles::{AudioStream, FrameRate, Resolution, SampleRate, VideoStream};
 
 fn video(codec: Codec) -> Stream {
     Stream::Video(VideoStream {
@@ -35,7 +35,7 @@ fn a_dvd_title_keeps_its_source_ids() {
             0x00D1,
             Codec::Mp2,
             SampleRate::S48,
-            crate::disc::MP2_EXTENSION_LABEL,
+            titles::MP2_EXTENSION_LABEL,
         ),
         audio(0xBD81, Codec::Ac3, SampleRate::S48, ""),
         audio(0xBD89, Codec::Dts, SampleRate::S48, ""),
@@ -179,7 +179,7 @@ fn an_extension_without_a_carried_base_is_not_planned_out() {
             0x00D3,
             Codec::Mp2,
             SampleRate::S48,
-            crate::disc::MP2_EXTENSION_LABEL,
+            titles::MP2_EXTENSION_LABEL,
         ),
     ]);
     let p = plan(&t);

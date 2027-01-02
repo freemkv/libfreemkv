@@ -1,31 +1,31 @@
 //! Byte-level builders of the program stream layer: pack header, system header, program
 //! stream map (with its descriptors and CRC_32), PES headers and padding. Every field
-//! layout is the H.222.0 (2000) syntax quoted in [`crate::spec::mpg`].
+//! layout is the H.222.0 (2000) syntax quoted in `src/spec/mpg.rs`.
 
 /// Every pack is this long (mpg-output-design v5 §2.3 "Fixed **2048-byte packs**", J9).
-pub(crate) const PACK_BYTES: usize = 2048;
+pub const PACK_BYTES: usize = 2048;
 /// Pack header without stuffing (MS-2: 32 + 2 + 3 + 1 + 15 + 1 + 15 + 1 + 9 + 1 + 22 + 1 + 1
 /// + 5 + 3 bits).
-pub(crate) const PACK_HEADER_BYTES: usize = 14;
+pub const PACK_HEADER_BYTES: usize = 14;
 /// Offset in a pack of the byte holding the last bit of `system_clock_reference_base`
 /// (MS-4: the byte whose arrival time the SCR encodes).
 pub(crate) const SCR_BASE_LAST_BYTE: usize = 8;
 /// Shortest padding PES: its 6-byte header and one byte (a PES_packet_length of 0 is only
 /// for video in a transport stream, H.222.0 2.4.3.7).
-pub(crate) const MIN_PADDING_PES: usize = 7;
+pub const MIN_PADDING_PES: usize = 7;
 /// Most stuffing bytes one pack header may carry (MS-3).
 pub(crate) const MAX_PACK_STUFFING: usize = 7;
 /// `rate_bound`: the largest 22-bit value, legal for any per-pack rate (design §2.4).
 pub(crate) const RATE_BOUND: u32 = 0x3F_FFFF;
 
 pub(crate) const PSM_ID: u8 = crate::consts::pes_stream_id::PROGRAM_STREAM_MAP;
-pub(crate) const PRIVATE_STREAM_1: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_1;
+pub const PRIVATE_STREAM_1: u8 = crate::consts::pes_stream_id::PRIVATE_STREAM_1;
 pub(crate) const PADDING_STREAM: u8 = crate::consts::pes_stream_id::PADDING_STREAM;
 pub(crate) const VIDEO_ID: u8 = crate::consts::pes_stream_id::VIDEO;
 
 /// `pack_header()` (MS-2) at SCR `scr27` (27 MHz), `mux_rate` in 50 B/s units, then
 /// `stuffing` 0xFF bytes (MS-3: at most 7).
-pub(crate) fn pack_header(scr27: u64, mux_rate: u32, stuffing: usize) -> Vec<u8> {
+pub fn pack_header(scr27: u64, mux_rate: u32, stuffing: usize) -> Vec<u8> {
     // MS-2 field layout; MS-3 at most 7 stuffing bytes, rate ≠ 0;
     // MS-4: "SCR(i) = SCR_base(i) × 300 + SCR_ext(i)".
     debug_assert!(stuffing <= MAX_PACK_STUFFING && mux_rate > 0 && mux_rate <= RATE_BOUND);
@@ -94,7 +94,7 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 
 /// One elementary stream entry of the program stream map.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PsmEntry {
+pub struct PsmEntry {
     pub stream_type: u8,
     pub stream_id: u8,
     pub descriptors: Vec<u8>,
@@ -105,7 +105,7 @@ pub(crate) const MAX_PSM_LENGTH: usize = 1018;
 
 /// `program_stream_map()` (MS-8), `current_next_indicator` 1 and version 0, ending in its
 /// CRC_32 (MS-9). `None` when it would exceed the 1018-byte length cap.
-pub(crate) fn psm(info: &[u8], entries: &[PsmEntry]) -> Option<Vec<u8>> {
+pub fn psm(info: &[u8], entries: &[PsmEntry]) -> Option<Vec<u8>> {
     let mut es = Vec::new();
     for e in entries {
         es.push(e.stream_type);
@@ -212,7 +212,7 @@ pub(crate) fn fmkv_descriptors(subs: &[SubStreamInfo], palette: Option<&[[u8; 3]
 
 /// The optional fields of one PES packet header.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PesFields {
+pub struct PesFields {
     /// PTS in 90 kHz ticks.
     pub pts: Option<u64>,
     /// DTS, only where it differs from the PTS (MS-19).
@@ -233,7 +233,7 @@ pub(crate) fn push_timestamp(h: &mut Vec<u8>, prefix: u8, ts: u64) {
 }
 
 /// Header bytes a PES with `fields` takes before its payload.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn pes_header_len(fields: &PesFields) -> usize {
     9 + ts_bytes(fields.pts, fields.dts) + if fields.pstd.is_some() { 3 } else { 0 }
 }
@@ -270,7 +270,7 @@ pub(crate) fn push_times(h: &mut Vec<u8>, pts: Option<u64>, dts: Option<u64>, ex
 
 /// A PES packet header (MS-10, MS-11) for `payload_len` bytes, with a bounded
 /// `PES_packet_length` (MS-12: 0 is for Transport Stream video only).
-pub(crate) fn pes_header(stream_id: u8, fields: &PesFields, payload_len: usize) -> Vec<u8> {
+pub fn pes_header(stream_id: u8, fields: &PesFields, payload_len: usize) -> Vec<u8> {
     // MS-10 header and timestamps, MS-11 extension, MS-12 a bounded length.
     let ext = if fields.pstd.is_some() { 3 } else { 0 };
     let length = 3 + ts_bytes(fields.pts, fields.dts) + ext + payload_len;
@@ -294,7 +294,7 @@ pub(crate) fn pes_header(stream_id: u8, fields: &PesFields, payload_len: usize) 
 
 /// Grow the PES header at `body[at..]` by `n` stuffing bytes (MS-10: the stuffing loop after
 /// the optional fields; MS-13: at most 32 per header), fixing both length fields.
-pub(crate) fn stuff_pes_header(body: &mut Vec<u8>, at: usize, n: usize) {
+pub fn stuff_pes_header(body: &mut Vec<u8>, at: usize, n: usize) {
     debug_assert!(n <= 32);
     let hdl = usize::from(body[at + 8]);
     let len = usize::from(u16::from_be_bytes([body[at + 4], body[at + 5]])) + n;
@@ -305,7 +305,7 @@ pub(crate) fn stuff_pes_header(body: &mut Vec<u8>, at: usize, n: usize) {
 }
 
 /// A padding PES (MS-11 "padding_byte") that is exactly `total` bytes long.
-pub(crate) fn padding_pes(total: usize) -> Vec<u8> {
+pub fn padding_pes(total: usize) -> Vec<u8> {
     debug_assert!(total >= MIN_PADDING_PES);
     let mut p = vec![0x00, 0x00, 0x01, PADDING_STREAM];
     p.extend_from_slice(&((total - 6) as u16).to_be_bytes());

@@ -3,8 +3,8 @@
 use super::{MAX_PENDING_BYTES, MAX_PENDING_FRAMES};
 use crate::disc::*;
 use crate::mux::mkv::{MkvMuxer, MkvTrack};
-use crate::mux::mpg::{MAX_RUN, outlier_run};
 use crate::mux::{WriteSeek, ebml};
+use packetizer::timeline::{MAX_RUN, outlier_run};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 
