@@ -1567,7 +1567,8 @@ pub fn is_halt(e: &std::io::Error) -> bool {
 /// `E_KEYDB_LOAD`, `E_AACS_NO_KEYS`, `E_CSS_NO_DISC_KEY`, an unreadable key file
 /// (`E_AACS_KEY_FILE_UNREADABLE`), a failed drive handshake (`E_AACS_NO_HOST_CERT`,
 /// `E_AACS_NO_USABLE_HOST_CERT`, `E_AACS_CERT_VERIFY`, `E_AACS_HOST_CERT_REJECTED`,
-/// `E_AACS_RAW_READ_UNSUPPORTED`, `E_AACS_VID_UNAVAILABLE`, `E_AACS_BUS_KEY_UNAVAILABLE`) and [`KEY_SERVICE_FAILURES`].
+/// `E_AACS_RAW_READ_UNSUPPORTED`, `E_AACS_VID_UNAVAILABLE`, `E_AACS_BUS_KEY_UNAVAILABLE`) and
+/// [`KEY_SERVICE_FAILURES`].
 pub fn is_disc_level_no_key(e: &std::io::Error) -> bool {
     error_code(e).is_some_and(|code| {
         matches!(

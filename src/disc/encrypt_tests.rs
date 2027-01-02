@@ -509,7 +509,10 @@ fn disc_with_cert(cert_type: u8, bus_encryption: bool) -> (MemDisc, udf::UdfFs) 
 /// a handshake-class failure so the verdict records it for a bus-encrypted disc.
 #[test]
 fn incompatible_drive_refusal_maps_to_its_own_error() {
-    let e = super::cert_route_error(freemkv_unlock::CertRouteFailure::DriveIncompatible);
+    let e = super::cert_route_error(
+        freemkv_unlock::CertRouteFailure::DriveIncompatible,
+        aacs::mkb::AACS_MAJOR_UHD,
+    );
     assert!(matches!(e, Error::AacsDriveIncompatible), "got {e:?}");
     assert_eq!(e.code(), crate::error::E_AACS_DRIVE_INCOMPATIBLE);
     // bare, language-neutral Display
