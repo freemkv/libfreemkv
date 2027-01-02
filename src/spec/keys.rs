@@ -311,7 +311,7 @@ pub const KS_26_FMTS_ANCHOR_EVIDENCE: SpecQuote = SpecQuote {
     kind: QuoteKind::Evidence,
     source: EVIDENCE,
     section: "FMTS anchor contract (key service protocol)",
-    locator: "freemkv-keysources PROTOCOL.md, POST /v1/keys",
+    locator: "freemkv-keysources PROTOCOL.md, GET /v1/disc/<id>/keys",
     url: "",
     text: "the samples of a segment request come from segments of index 1, and the answer has the \
            key of every index or is a 404",

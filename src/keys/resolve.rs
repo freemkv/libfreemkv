@@ -263,13 +263,17 @@ impl Run<'_> {
     }
 
     // Ask the sources whose answer does not depend on `samples` (a local keydb), each once.
-    fn ask_independent(&mut self, samples: &[Vec<u8>]) -> Result<()> {
+    fn ask_independent(
+        &mut self,
+        reader: &mut dyn SectorSource,
+        samples: &[Vec<u8>],
+    ) -> Result<()> {
         for i in 0..self.sources.len() {
             if self.sources[i].needs_samples() {
                 continue;
             }
             self.check_halt()?;
-            if let Asked::Keys(k, _) = self.ask(i, samples, false)? {
+            if let Asked::Keys(k, _) = self.ask(i, reader, samples, false)? {
                 self.add_keys(&k, self.sources[i].src.label());
             }
         }
@@ -323,7 +327,14 @@ impl Run<'_> {
     // One request to source `i` with `samples`, retried only while it gives no answer (J13,
     // J15): `last_failure_was_transport()`, backoff 1 s doubling to 8 s, given up after 60 s
     // with no answer. Any answer ends it; a given-up or answered-with-failure source is dead.
-    fn ask(&mut self, i: usize, samples: &[Vec<u8>], forensic: bool) -> Result<Asked> {
+    // `reader`: the disc, read only for what the source asks of it beyond the evidence.
+    fn ask(
+        &mut self,
+        i: usize,
+        reader: &mut dyn SectorSource,
+        samples: &[Vec<u8>],
+        forensic: bool,
+    ) -> Result<Asked> {
         let source = &mut self.sources[i];
         if source.dead || (!forensic && source.spent()) {
             return Ok(Asked::Nothing);
@@ -333,7 +344,8 @@ impl Run<'_> {
         // Refcounts only: the ctx borrows the inputs, the parsed keys and `samples`.
         let (inputs, enc_keys) = (Arc::clone(&self.inputs), Arc::clone(&self.enc_keys));
         let ctx = DiscInputsCtx::borrowed(&inputs, samples, &enc_keys)
-            .with_stop(Some(self.halt), self.progress);
+            .with_stop(Some(self.halt), self.progress)
+            .with_disc(reader, self.ev.media.capacity);
         let start = self.clock.now();
         let mut wait = RETRY_FIRST;
         let mut attempted = false;
@@ -801,7 +813,7 @@ fn resolve_one_unit(run: &mut Run, sampler: &mut Sampler) -> Result<Option<Inner
             continue;
         }
         run.check_halt()?;
-        let mut answer = run.ask(i, &samples, false)?;
+        let mut answer = run.ask(i, sampler.source(), &samples, false)?;
         // A service may want one key to open all it is sent, which samples of several windows can
         // rule out: ask again with one window's.
         if matches!(answer, Asked::Empty)
@@ -809,7 +821,7 @@ fn resolve_one_unit(run: &mut Run, sampler: &mut Sampler) -> Result<Option<Inner
             && samples.len() > MIN_SAMPLE_UNITS
         {
             run.check_halt()?;
-            answer = run.ask(i, &samples[..MIN_SAMPLE_UNITS], false)?;
+            answer = run.ask(i, sampler.source(), &samples[..MIN_SAMPLE_UNITS], false)?;
         }
         if let Asked::Keys(k, _) = answer {
             run.add_keys(&k, run.sources[i].src.label());
@@ -968,7 +980,7 @@ fn resolve_per_unit(run: &mut Run, sampler: &mut Sampler, n_decl: usize) -> Resu
             .any(|p| matches!(p.verdict, Verdict::Ask | Verdict::Lazy(_)))
     {
         let main = sampler.main_samples(ev.main.as_ref(), MIN_SAMPLE_UNITS, &segments, run.halt)?;
-        run.ask_independent(&main)?;
+        run.ask_independent(sampler.source(), &main)?;
         for p in &mut ps {
             settle(run, sampler, p, &mut room, false)?;
         }
@@ -1036,7 +1048,7 @@ fn resolve_per_unit(run: &mut Run, sampler: &mut Sampler, n_decl: usize) -> Resu
         let mut keys = false;
         for i in live {
             run.check_halt()?;
-            if let Asked::Keys(k, _) = run.ask(i, &samples, false)?
+            if let Asked::Keys(k, _) = run.ask(i, sampler.source(), &samples, false)?
                 && run.take(i, &k)
             {
                 keys = true;
@@ -1256,7 +1268,7 @@ fn resolve_hddvd(run: &mut Run, sampler: &mut Sampler, ps: &[Probed]) -> Result<
             if samples.len() < MIN_SAMPLE_UNITS && run.sources[i].needs_samples() {
                 continue;
             }
-            let Asked::Keys(k, idx) = run.ask(i, &samples, false)? else {
+            let Asked::Keys(k, idx) = run.ask(i, sampler.source(), &samples, false)? else {
                 continue;
             };
             let nums = idx.iter().map(|&i| title_key_number(ev, i));
@@ -1685,7 +1697,7 @@ fn resolve_bd(
             .take(SAMPLE_CAP)
             .cloned()
             .collect();
-        run.ask_independent(&samples)?;
+        run.ask_independent(sampler.source(), &samples)?;
     }
     // Step 9: verdicts from the pool, then rule 2 for the rest, largest title first.
     for p in &mut ps {
@@ -1721,7 +1733,7 @@ fn resolve_bd(
         }
         let mut keys = false;
         for s in live {
-            if let Asked::Keys(k, _) = run.ask(s, &samples, false)?
+            if let Asked::Keys(k, _) = run.ask(s, sampler.source(), &samples, false)?
                 && run.take(s, &k)
             {
                 keys = true;
@@ -1863,14 +1875,15 @@ fn resolve_forensic(run: &mut Run, sampler: &mut Sampler, layout: &Layout) -> Re
     }
     let halt = run.halt;
     // A failed request is kept as the run's first failure, not returned per batch.
-    let mut ask = |batch: &[Vec<u8>]| -> Result<Option<Vec<[u8; 16]>>> {
-        for i in 0..run.sources.len() {
-            if let Asked::Keys(k, _) = run.ask(i, batch, true)? {
-                return Ok(Some(k));
+    let mut ask =
+        |reader: &mut dyn SectorSource, batch: &[Vec<u8>]| -> Result<Option<Vec<[u8; 16]>>> {
+            for i in 0..run.sources.len() {
+                if let Asked::Keys(k, _) = run.ask(i, reader, batch, true)? {
+                    return Ok(Some(k));
+                }
             }
-        }
-        Ok(None)
-    };
+            Ok(None)
+        };
     let keys = match super::fmts::anchor(sampler.source(), layout, Some(halt), &mut ask)? {
         super::fmts::Anchor::Keys(mut k) => {
             // A key past the last index the table names opens nothing: a source cannot flood

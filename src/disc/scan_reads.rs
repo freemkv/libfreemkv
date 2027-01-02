@@ -205,6 +205,9 @@ impl SectorSource for ScanReads<'_> {
     fn random_access(&self) -> bool {
         self.inner.random_access()
     }
+    fn reopen(&self) -> Option<Box<dyn SectorSource>> {
+        self.inner.reopen()
+    }
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@
 //! a title stops, E7022.
 
 mod arrival;
+pub(crate) mod bdplus;
 pub(crate) mod evidence;
 mod fmts;
 #[cfg(doctest)]
