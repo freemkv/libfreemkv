@@ -3,10 +3,12 @@
 use udf::fixture::{MemDisc, PART_START, dir, file_with, mount};
 use udf::{SECTOR_BYTES, UdfFs};
 
+/// Writes `value` at `at`, big-endian.
 pub fn put16(data: &mut [u8], at: usize, value: u16) {
     data[at..at + 2].copy_from_slice(&value.to_be_bytes());
 }
 
+/// Writes `value` at `at`, big-endian.
 pub fn put32(data: &mut [u8], at: usize, value: u32) {
     data[at..at + 4].copy_from_slice(&value.to_be_bytes());
 }
@@ -139,8 +141,9 @@ pub fn build_ptt_srpt(titles: &[&[(u16, u16)]]) -> Vec<u8> {
     d
 }
 
-/// Where [`with_ptt`] puts the part table and [`build_vts_ifo`] the PGC table.
+/// Where [`with_ptt`] puts the part table.
 pub const PTT_SRPT: usize = SECTOR_BYTES;
+/// Where [`build_vts_ifo`] puts the PGC table.
 pub const PGCIT: usize = 2 * SECTOR_BYTES;
 
 /// A VTS_xx_0.IFO of `pgcs`, whose titles' video starts `vob_start` sectors after it.

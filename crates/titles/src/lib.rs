@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![warn(missing_docs)]
 
 // Items hidden from the documentation are for libfreemkv alone.
 
@@ -6,6 +7,7 @@ mod bluray;
 mod bytes;
 #[doc(hidden)]
 pub mod cicp;
+#[doc(hidden)]
 pub mod clpi;
 pub mod coding_type;
 #[doc(hidden)]
@@ -18,6 +20,7 @@ mod error;
 #[cfg(test)]
 mod harness;
 mod hddvd;
+#[doc(hidden)]
 pub mod ifo;
 pub mod labels;
 #[doc(hidden)]

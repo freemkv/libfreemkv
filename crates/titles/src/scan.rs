@@ -11,6 +11,7 @@ use udf::{SectorRead, UdfFs};
 pub struct Scan {
     /// In no particular order. HD DVD titles have no `streams`: the disc does not list them.
     pub titles: Vec<DiscTitle>,
+    /// Whether its files are transport or program streams.
     pub content_format: ContentFormat,
     /// The region, where the disc is a DVD.
     pub dvd_region: Option<DiscRegion>,

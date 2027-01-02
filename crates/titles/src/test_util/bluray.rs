@@ -66,6 +66,7 @@ pub fn mpls(items: &[Vec<u8>], marks: &[(u8, u16, u32)]) -> Vec<u8> {
     data
 }
 
+/// The head of a clip information file that states `source_packet_count`.
 pub fn build_clpi(source_packet_count: u32) -> Vec<u8> {
     let mut d = b"HDMV0200".to_vec();
     d.resize(56, 0);
@@ -104,6 +105,7 @@ pub fn two_playlist_bd_fs(disc: &mut MemDisc) -> udf::UdfFs {
     two_playlist_bd_fs_with_clpi(disc, build_clpi(4000))
 }
 
+/// A Blu-ray with two playlists whose clip information files are all `clpi`.
 pub fn two_playlist_bd_fs_with_clpi(disc: &mut MemDisc, clpi: Vec<u8>) -> udf::UdfFs {
     let list = mpls(&[play_item(b"00001", 0..7200 * 45000, [0; 8], &[])], &[]);
     lay_bdmv(

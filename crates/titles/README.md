@@ -1,9 +1,10 @@
 # titles
 
 Finds the titles of a DVD, HD DVD, Blu-ray or UHD disc and tells which one is the film. A title is
-its streams, chapters, clips and sectors. The parsers are here too: DVD IFO files, Blu-ray
-playlists, clip information and BD-J objects. Damage in a file costs the titles it describes, and
-never a panic.
+its streams, chapters, clips and sectors, in the same form for every kind of disc. The crate reads
+the files that describe them itself: the IFO files of a DVD, the playlists of an HD DVD or Blu-ray,
+clip information and menu programs. Damage in a file costs the titles it describes, and never a
+panic.
 
 ```rust,no_run
 use udf::SectorRead;

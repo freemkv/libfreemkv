@@ -16,6 +16,7 @@ use udf::{SECTOR_BYTES, SectorRead, UdfFs};
 /// number in that set (TTN), both from 1.
 #[derive(Debug)]
 pub struct DvdInfo {
+    /// The title sets that could be read.
     pub title_sets: Vec<DvdTitleSet>,
     /// The names of a title's chapters, from the VMG text data; `None` for a chapter without one.
     pub(crate) chapter_names: BTreeMap<(u8, u8), Vec<Option<String>>>,
@@ -47,6 +48,7 @@ pub struct DvdTitleSet {
     pub(crate) audio_streams: Vec<DvdAudioAttr>,
     /// At most 32.
     pub(crate) subtitle_streams: Vec<DvdSubtitleAttr>,
+    /// The titles that could be read.
     pub titles: Vec<DvdTitle>,
 }
 
@@ -211,8 +213,11 @@ pub(crate) struct DvdVideoAttr {
 /// What a title set says of an audio stream.
 #[derive(Debug, Clone)]
 pub struct DvdAudioAttr {
+    /// How it is coded.
     pub codec: Codec,
+    /// How many channels.
     pub channels: u8,
+    /// In hertz.
     pub sample_rate: u32,
     /// ISO 639-2, `und` when the disc gives none.
     pub language: String,

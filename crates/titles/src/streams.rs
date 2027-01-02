@@ -5,9 +5,13 @@ use crate::Lang;
 /// What an audio track is for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LabelPurpose {
+    /// The programme's own sound.
     Normal,
+    /// People talk about the film.
     Commentary,
+    /// A voice describes the picture, for those who do not see it.
     Descriptive,
+    /// The film's music alone.
     Score,
     /// Another music track, such as that of other end credits.
     Ime,
@@ -16,17 +20,24 @@ pub enum LabelPurpose {
 /// What a subtitle track adds to the dialogue.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LabelQualifier {
+    /// The dialogue alone, or nothing is known.
     None,
+    /// Sounds and speakers too, for those who do not hear them.
     Sdh,
+    /// The text of a descriptive service.
     DescriptiveService,
+    /// Only what has to be shown to everybody, such as signs and foreign speech.
     Forced,
 }
 
 /// A stream within a title.
 #[derive(Debug, Clone)]
 pub enum Stream {
+    /// A picture.
     Video(VideoStream),
+    /// An audio track.
     Audio(AudioStream),
+    /// A subtitle track.
     Subtitle(SubtitleStream),
 }
 
@@ -153,31 +164,54 @@ pub struct SubtitleStream {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Codec {
     // Video
+    /// H.265.
     Hevc,
+    /// H.264, and the MVC of a 3D disc.
     H264,
+    /// SMPTE VC-1.
     Vc1,
+    /// MPEG-2 video.
     Mpeg2,
+    /// MPEG-1 video.
     Mpeg1,
+    /// AV1.
     Av1,
     // Audio
+    /// Dolby TrueHD, lossless.
     TrueHd,
+    /// DTS-HD Master Audio, lossless.
     DtsHdMa,
+    /// DTS-HD High Resolution.
     DtsHdHr,
+    /// DTS.
     Dts,
+    /// Dolby Digital.
     Ac3,
+    /// Dolby Digital Plus (E-AC-3).
     Ac3Plus,
+    /// Sound that is not compressed.
     Lpcm,
+    /// AAC.
     Aac,
+    /// MPEG audio, layer II.
     Mp2,
+    /// MPEG audio, layer III.
     Mp3,
+    /// FLAC, lossless.
     Flac,
+    /// Opus.
     Opus,
     // Subtitle
+    /// The pictures of Blu-ray subtitles.
     Pgs,
+    /// The pictures of DVD subtitles (VobSub).
     DvdSub,
+    /// SubRip text.
     Srt,
+    /// SubStation Alpha text.
     Ssa,
     // Unknown
+    /// The disc's own code of anything else.
     Unknown(u8),
 }
 
@@ -288,22 +322,30 @@ pub enum SampleRate {
 /// HDR format.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HdrFormat {
+    /// Standard dynamic range.
     Sdr,
+    /// HDR10: one brightness range for the whole film.
     Hdr10,
+    /// HDR10+: a brightness range for each scene.
     Hdr10Plus,
+    /// Dolby Vision.
     DolbyVision,
+    /// Hybrid Log-Gamma.
     Hlg,
 }
 
 /// Color space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColorSpace {
+    /// HD (ITU-R BT.709).
     Bt709,
+    /// UHD (ITU-R BT.2020).
     Bt2020,
     /// 576-line SD (ITU-R BT.470 System B/G)
     Bt470bg,
     /// 480-line SD (SMPTE 170M, BT.601-525)
     Smpte170m,
+    /// The disc does not say.
     Unknown,
 }
 
@@ -482,9 +524,13 @@ impl Codec {
 /// Broad category of a [`Codec`] — video / audio / subtitle / unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecKind {
+    /// A picture.
     Video,
+    /// Sound.
     Audio,
+    /// Subtitles.
     Subtitle,
+    /// A codec that is not known.
     Unknown,
 }
 
