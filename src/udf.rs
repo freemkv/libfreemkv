@@ -333,3 +333,7 @@ pub(crate) mod fixture;
 #[cfg(test)]
 #[path = "udf_audit_tests.rs"]
 mod audit_tests;
+
+#[cfg(test)]
+#[path = "udf_fault_tests.rs"]
+mod fault_tests;
