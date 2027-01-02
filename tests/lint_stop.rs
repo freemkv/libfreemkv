@@ -386,6 +386,11 @@ fn no_thread_sleep_on_op_paths() {
             "10 ms slices of a bounded wait by a caller without a token",
         ),
         (
+            "crates/drive/src/scsi/macos.rs",
+            "mount_again",
+            "gives macOS its disc back, for 30 s at most, which a Stop must not leave undone",
+        ),
+        (
             "crates/aacs/src/login/scsi.rs",
             "pause",
             "the default for a caller that cannot cancel; libfreemkv brings its own",
