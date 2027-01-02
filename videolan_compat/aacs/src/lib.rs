@@ -131,10 +131,17 @@ fn bytes_or_null<const N: usize>(bytes: Option<&[u8; N]>) -> *const u8 {
 impl Aacs {
     fn open(&self, path: Option<PathBuf>, key_file: Option<PathBuf>) -> c_int {
         let mut disc = lock(&self.disc);
-        if !matches!(disc.files, Files::Program(..)) {
-            disc.files = path.clone().map_or(Files::Nowhere, Files::at);
-        }
-        (disc.path, disc.key_file) = (path, key_file);
+        let files = match std::mem::take(&mut disc.files) {
+            files @ Files::Program(..) => files,
+            _ => path.clone().map_or(Files::Nowhere, Files::at),
+        };
+        // Nothing of a disc that was open before is true for this one.
+        *disc = Disc {
+            files,
+            path,
+            key_file,
+            ..Disc::new(disc.caching)
+        };
         let (ciphers, error) = match disc.open() {
             Ok(Content::Units(keys, bus)) => {
                 let keys = keys.iter().map(UnitCipher::new);
@@ -144,7 +151,10 @@ impl Aacs {
             Ok(Content::HdDvd) => (Ciphers::HdDvd(Mutex::default()), SUCCESS),
             Err(error) => (Ciphers::None, error),
         };
-        *self.ciphers.write().unwrap_or_else(PoisonError::into_inner) = ciphers;
+        let mut current = self.ciphers.write().unwrap_or_else(PoisonError::into_inner);
+        *current = ciphers;
+        self.unit.store(NOT_KNOWN, Ordering::Relaxed);
+        drop(current);
         if error == SUCCESS {
             log::info(format_args!("disc opened"));
         } else {
@@ -186,7 +196,9 @@ impl Aacs {
             let fits = opens(key, &mut copy);
             if fits {
                 unit.copy_from_slice(&copy);
-                self.unit.store(at, Ordering::Relaxed);
+                // A title that was selected meanwhile stays.
+                let order = Ordering::Relaxed;
+                let _ = self.unit.compare_exchange(NOT_KNOWN, at, order, order);
             }
             fits
         })
