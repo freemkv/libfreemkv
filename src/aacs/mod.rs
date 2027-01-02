@@ -11,7 +11,7 @@ pub mod types;
 // These hold nothing that decrypts content, so they are public as they are.
 #[doc(hidden)]
 pub use ::aacs::segment_key;
-pub use ::aacs::{inf, mkb, variant};
+pub use ::aacs::{cci, inf, mkb, variant};
 
 // HD DVD per-pack content encryption (`[HD]` §4.3).
 pub(crate) use ::aacs::hddvd;
@@ -348,7 +348,7 @@ where
 // for the unit length, the VUK derivation and the typed key primitives downstream crates name.
 pub use content::ALIGNED_UNIT_LEN;
 pub use derive::derive_vuk;
-pub use types::{DeviceKey, HostCert, MediaKey, ProcessingKey, UnitKey, Vid, Vuk};
+pub use types::{DeviceKey, HostCert, MediaKey, MediaSerial, ProcessingKey, UnitKey, Vid, Vuk};
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]

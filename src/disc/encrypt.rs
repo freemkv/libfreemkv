@@ -410,7 +410,7 @@ pub(super) fn bus_key(cap: &AacsCapture, bus: &BusOutcome) -> Option<[u8; 16]> {
 
 // The scan's host certificates, one source at a time and only when the cert route asks: the
 // explicit credentials, then each key source in order. A source that fails counts as empty.
-struct ScanCertSupply<'a> {
+pub(super) struct ScanCertSupply<'a> {
     credentials: Option<&'a DriveCredentials>,
     sources: std::slice::Iter<'a, Box<dyn crate::KeySource>>,
     halt: Option<crate::halt::Halt>,
@@ -419,7 +419,11 @@ struct ScanCertSupply<'a> {
 }
 
 impl<'a> ScanCertSupply<'a> {
-    fn new(opts: &'a ScanOptions, mkb: &'a [u8], halt: Option<crate::halt::Halt>) -> Self {
+    pub(super) fn new(
+        opts: &'a ScanOptions,
+        mkb: &'a [u8],
+        halt: Option<crate::halt::Halt>,
+    ) -> Self {
         Self {
             credentials: opts.credentials.as_ref(),
             sources: opts.key_sources.iter(),

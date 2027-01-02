@@ -8,6 +8,8 @@
 //!   for title in &disc.titles { ... }
 //!   for stream in &title.streams { ... }
 
+mod aacs_facts;
+pub use aacs_facts::AacsFacts;
 mod aacs_inputs;
 mod aacs_present;
 #[cfg(test)]

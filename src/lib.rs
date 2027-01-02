@@ -194,7 +194,7 @@ pub use crate::aacs::trace::KeyOrigin;
 pub use dirimage::DirImage;
 #[cfg(feature = "rip")]
 pub use disc::{
-    AacsState, AudioChannels, AudioStream, BusRoute, Clip, ClipId, Codec, ColorSpace,
+    AacsFacts, AacsState, AudioChannels, AudioStream, BusRoute, Clip, ClipId, Codec, ColorSpace,
     ContentFormat, Disc, DiscFormat, DiscId, DiscTitle, DriveCredentials, Extent, ExtractOptions,
     ExtractResult, FileResult, FrameRate, HdrFormat, LabelPurpose, LabelQualifier, Lang, LayerMap,
     ProtectionLabel, Resolution, SampleRate, ScanOptions, Stream, SubtitleStream, TrackPath,

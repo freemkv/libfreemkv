@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+pub mod cci;
 pub mod content;
 mod crypto;
 pub mod derive;

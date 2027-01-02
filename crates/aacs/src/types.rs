@@ -14,6 +14,11 @@ pub struct DeviceKey {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Vid(pub [u8; 16]);
 
+/// Pre-recorded Media Serial Number (`[C]` §4.5, `[BD]` §3.6). It can identify one copy of a
+/// disc: show it to its owner only, never log or send it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MediaSerial(pub [u8; 16]);
+
 /// Media Key (Km, 16 bytes) — the MKB-scoped key derived from device keys.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MediaKey(pub [u8; 16]);
@@ -90,6 +95,12 @@ impl std::fmt::Debug for DeviceKey {
 impl std::fmt::Debug for Vid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Vid(<redacted>)")
+    }
+}
+
+impl std::fmt::Debug for MediaSerial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MediaSerial(<redacted>)")
     }
 }
 
