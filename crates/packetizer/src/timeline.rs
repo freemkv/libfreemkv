@@ -969,6 +969,7 @@ impl TimelineContinuity {
 
     // `map`, and for a video picture (`pic`) a seam plan also drops it when it predicts
     // from a picture the marks dropped.
+    #[inline]
     pub fn map_picture(
         &mut self,
         raw_pts_ns: i64,
@@ -1003,6 +1004,7 @@ impl TimelineContinuity {
 
     // Place a passive track's frame: it never advances the frontier and never opens an
     // epoch, as these tracks each run on their own (sparse or lagging) timeline.
+    #[inline]
     fn adjust_passive(&mut self, raw: i64, track: usize) -> i64 {
         if self.last_raw_ns.len() <= track {
             self.last_raw_ns.resize(track + 1, None);
@@ -1199,6 +1201,7 @@ impl TimelineContinuity {
 
     // Map a raw PES PTS (ns) onto the continuous timeline. `drives_epoch` is true only for the
     // primary video track.
+    #[inline]
     pub fn adjust(&mut self, raw_pts_ns: i64, drives_epoch: bool, track: usize) -> i64 {
         // Passive track: ride the current epoch's offset. Never advance the
         // frontier and never open an epoch — these tracks each run on their own
