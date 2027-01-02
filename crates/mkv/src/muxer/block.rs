@@ -265,7 +265,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         self.dts_hold_bytes = 0;
         self.dts_hold_span = None;
         while let Some(h) = self.dts_hold.pop_front() {
-            self.write_block(h.block())?;
+            self.write_block(&h.block())?;
         }
         Ok(())
     }
@@ -340,7 +340,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
         let first = h.pts_ns / TIMESTAMP_SCALE_NS - self.origin_lead_ticks;
         self.base_pts_ticks = Some(if self.lost_opening(first) { 0 } else { first });
         let driver = std::mem::replace(&mut self.sound_driver, h.track_idx);
-        let written = self.write_block(h.block());
+        let written = self.write_block(&h.block());
         self.sound_driver = driver;
         written
     }
@@ -359,8 +359,7 @@ impl<W: Write + Seek> MkvMuxer<W> {
     }
 
     // Write one kept frame's block. On a VfW track the block carries the frame's DTS.
-    pub(super) fn write_block(&mut self, mut block: BlockRef<'_>) -> io::Result<()> {
-        block.pts_ns = self.block_time_ns(block.track_idx, block.pts_ns);
+    pub(super) fn write_block(&mut self, block: &BlockRef<'_>) -> io::Result<()> {
         let BlockRef {
             track_idx,
             pts_ns,
@@ -369,7 +368,8 @@ impl<W: Write + Seek> MkvMuxer<W> {
             duration_ns,
             block_additional,
             discard_padding_ns,
-        } = block;
+        } = *block;
+        let pts_ns = self.block_time_ns(track_idx, pts_ns);
         let is_video = self.track_is_video.get(track_idx).copied().unwrap_or(false);
         let raw_ticks = pts_ns / TIMESTAMP_SCALE_NS;
 
@@ -679,9 +679,11 @@ impl<W: Write + Seek> MkvMuxer<W> {
 
         // The first keyframe is out: what waited for it follows (the list is empty in the
         // nested calls).
-        self.pre_key_bytes = 0;
-        for h in std::mem::take(&mut self.pre_key) {
-            self.write_block(h.block())?;
+        if !self.pre_key.is_empty() {
+            self.pre_key_bytes = 0;
+            for h in std::mem::take(&mut self.pre_key) {
+                self.write_block(&h.block())?;
+            }
         }
         Ok(())
     }
