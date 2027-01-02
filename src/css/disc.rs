@@ -364,7 +364,7 @@ impl DiscKeys {
                         self.key_from_run(i, at, run, fallback, scan)?;
                     }
                     if let DecryptKeys::Css { title_key } = &mut self.groups[i].keys {
-                        let sealed = super::descramble_checked(run, title_key)?;
+                        let sealed = super::descramble_checked(run, title_key);
                         if sealed > 0 {
                             tracing::warn!(target: "freemkv::css", file = %self.groups[i].name, lba = at, packs = sealed, "css: the file's key does not open these packs; they are blanked and counted as lost");
                             self.unopened += sealed;
@@ -577,7 +577,7 @@ impl DiscKeys {
                 // A pack that was plain under stray bits is put back; one the key does not open
                 // is blanked and counted.
                 let mut last = title_key;
-                let left = super::descramble_checked(run, &mut last)?;
+                let left = super::descramble_checked(run, &mut last);
                 let mut starts = vec![(0, title_key)];
                 // A key changed inside the run holds for certain only on its last pack.
                 if last != title_key {

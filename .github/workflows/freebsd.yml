@@ -5,7 +5,7 @@ name: FreeBSD
 on:
   push:
     branches: [dev]
-    paths: ['src/**', 'tests/**', 'build.rs', 'Cargo.toml', '.github/workflows/freebsd.yml']
+    paths: ['src/**', 'crates/**', 'tests/**', 'build.rs', 'Cargo.toml', '.github/workflows/freebsd.yml']
   pull_request:
     paths: ['src/scsi/**', 'src/io/**', 'src/platform/**', 'src/drive/**', 'src/mux/network*', 'build.rs', 'Cargo.toml', '.github/workflows/freebsd.yml']
 
@@ -48,7 +48,7 @@ jobs:
             cd "$1/libfreemkv"
             export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never
             cargo build --no-default-features --features scsi
-            cargo test --tests --no-fail-fast
+            cargo test --workspace --tests --no-fail-fast
             SCRIPT
             su -l ci -c "sh /tmp/tests.sh '$PWD'"
             # A virtual CD drive, which only root can make. It fails if the drive does not appear.

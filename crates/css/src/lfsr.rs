@@ -120,8 +120,8 @@ pub fn descramble_sector(title_key: &[u8; 5], sector: &mut [u8]) {
 }
 
 // Exact inverse of descramble_sector, for test use only (builds known ciphertext).
-#[cfg(test)]
-pub(crate) fn scramble_sector(title_key: &[u8; 5], sector: &mut [u8]) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn scramble_sector(title_key: &[u8; 5], sector: &mut [u8]) {
     if sector.len() < 2048 {
         return;
     }
@@ -159,7 +159,7 @@ pub(crate) fn scramble_sector(title_key: &[u8; 5], sector: &mut [u8]) {
 
 /// Inverse permutation of [`TAB1`], built at first use. `TAB1` is a bijection on
 /// `0..256`, so `TAB1_INV[TAB1[x]] == x`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 static TAB1_INV: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
     let mut inv = [0u8; 256];
     for (i, &v) in TAB1.iter().enumerate() {

@@ -144,7 +144,14 @@ Streams                - one PES pipeline
   └── NullStream       - discard sink
 ```
 
-Build API documentation with `cargo doc --no-deps --open`. The public
+Parts that are of use without a drive are crates of their own in this repository. libfreemkv
+re-exports what it used to offer itself:
+
+| Crate | Purpose |
+|---|---|
+| [`css`](crates/css) | Recognise, crack and descramble CSS sectors in memory |
+
+Build API documentation with `cargo doc --workspace --no-deps --open`. The public
 [FVI format specification](https://freemkv.org/docs/fvi-format/) describes exported video indexes.
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) covers common drive problems, such as USB-SATA bridge issues.
 

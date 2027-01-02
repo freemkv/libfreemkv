@@ -18,8 +18,9 @@ concurrency:
 jobs:
   doc-links:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
-    uses: freemkv/.github/.github/workflows/guard-doclinks.yml@v1
+    uses: freemkv/.github/.github/workflows/guard-doclinks.yml@ff94c26e3b7869094f0eb7ce0a959b9d29fd37d0 # v1 + a C linker
     with:
       self: libfreemkv
       checkout: freemkv-unlock
       patch: freemkv-unlock
+      doc-args: --workspace --no-deps --document-private-items --lib --bins

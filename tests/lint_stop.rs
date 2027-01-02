@@ -2,9 +2,9 @@
 //!
 //! "These replace v4's Sim-motivated `disallowed-methods` list": clippy's list is
 //! crate-wide, and these rules are scoped by directory and exempt tests. The walk
-//! follows `mod` declarations from `src/lib.rs`, drops every item or file gated on a
-//! test-only `cfg` (`test`, `feature = "test-util"`), and masks comments and literals,
-//! so only code that ships is checked. Every allow-list entry names its site and must
+//! follows `mod` declarations from `src/lib.rs` and `crates/*/src/lib.rs`, drops every
+//! item or file gated on a test-only `cfg` (`test`, `feature = "test-util"`), and masks
+//! comments and literals, so only code that ships is checked. Every allow-list entry names its site and must
 //! still match, so an entry cannot outlive its reason.
 
 use std::collections::BTreeMap;
@@ -276,11 +276,14 @@ fn fn_spans(code: &[u8]) -> Vec<(usize, usize, String)> {
     out
 }
 
-// Every production source file, reached from `src/lib.rs` through non-test `mod` items.
+// Every production source file, reached from each crate's `lib.rs` through non-test `mod` items.
 fn production() -> Vec<Src> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut out = Vec::new();
     let mut todo = vec![root.join("src/lib.rs")];
+    for krate in std::fs::read_dir(root.join("crates")).unwrap() {
+        todo.push(krate.unwrap().path().join("src/lib.rs"));
+    }
     while let Some(file) = todo.pop() {
         let raw = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
         let mut code = mask(&raw);
@@ -717,6 +720,7 @@ fn scanner_sees_production_only() {
         "src/scsi/macos.rs",
         "src/scsi/windows.rs",
         "src/halt.rs",
+        "crates/css/src/verify.rs",
     ] {
         assert!(all.iter().any(|s| s.path == must), "walk lost {must}");
     }
@@ -726,6 +730,7 @@ fn scanner_sees_production_only() {
         "src/test_util_tests.rs",
         "src/whole_disc_tests.rs",
         "src/test_util.rs",
+        "crates/css/src/test_util.rs",
     ] {
         assert!(!all.iter().any(|s| s.path == never), "walk took {never}");
     }

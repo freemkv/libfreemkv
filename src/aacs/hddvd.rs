@@ -13,7 +13,7 @@ use super::crypto::{
 };
 use crate::consts::SECTOR_BYTES;
 use crate::consts::pes_stream_id::{PRIVATE_STREAM_1, PRIVATE_STREAM_2, SYSTEM_HEADER};
-use crate::css::{PACK_START, has_pes_header};
+use crate::css::PACK_START;
 
 /// One HD DVD pack: a 2048-byte sector.
 pub(crate) const PACK_LEN: usize = SECTOR_BYTES;
@@ -28,6 +28,11 @@ const HLI_SUB_STREAM_ID: u8 = 0x08;
 // book that fixes it is not public; measured on encrypted discs (pack offset 60 of an NV_PCK).
 const CPI_IN_GCI: usize = 12;
 const SCRAMBLE_MASK: u8 = 0x30;
+
+// Whether packets of this stream id have the optional PES header with its flags byte (13818-1).
+fn has_pes_header(sid: u8) -> bool {
+    matches!(sid, 0xBD..=0xFE) && !matches!(sid, 0xBE | 0xBF | 0xF0 | 0xF1 | 0xF2 | 0xF8)
+}
 
 /// The 16-byte Content Protection Information of an EVOBU (`[HD]` §4.2, Tables 4-1 and 4-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

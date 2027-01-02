@@ -149,9 +149,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: libfreemkv
-      - run: cargo test --release --tests --no-fail-fast
+      - run: cargo test --release --workspace --tests --no-fail-fast
         working-directory: libfreemkv
-      - run: cargo test --release --doc
+      - run: cargo test --release --workspace --doc
         working-directory: libfreemkv
 
   # Independent decoder/remux verification uses generated media and belongs
@@ -195,7 +195,7 @@ jobs:
         with:
           workspaces: libfreemkv
       - run: rustup target add x86_64-unknown-linux-gnu
-      - run: cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+      - run: cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
         working-directory: libfreemkv
 
   # Windows compiles the tests but does not run them, and only here: ci.yml has no Windows job.
@@ -224,6 +224,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: libfreemkv
-      - run: cargo build --release --tests
+      - run: cargo build --release --workspace --tests
         shell: bash
         working-directory: libfreemkv

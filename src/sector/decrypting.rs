@@ -652,7 +652,7 @@ impl<S: SectorSource> SectorSource for DecryptingSectorSource<S> {
         // extents) or clear pass-through. Mapless AACS here is a bug and fails loud.
         let sealed = match &mut self.keys {
             DecryptKeys::Css { title_key } => {
-                crate::css::descramble_checked(&mut buf[..n], title_key)?
+                crate::css::descramble_checked(&mut buf[..n], title_key)
             }
             keys => {
                 decrypt_sectors(&mut buf[..n], keys)?;

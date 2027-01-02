@@ -8,7 +8,7 @@
 use super::lfsr::descramble_sector;
 use super::tables::{TAB1, TAB2, TAB3, TAB4, TAB5};
 
-use crate::consts::SECTOR_BYTES;
+use crate::SECTOR_LEN;
 pub(super) const ENCRYPTED_START: usize = 0x80; // byte 128
 const SEED_OFFSET: usize = 0x54; // sector seed at bytes 0x54-0x58
 const FLAG_BYTE: usize = 0x14;
@@ -152,7 +152,7 @@ fn descramble_matches(sector: &[u8], title: &[u8; 5], plain: &[u8]) -> bool {
     let mut test = sector.to_vec();
     test[FLAG_BYTE] |= 0x10; // ensure scramble flag set for the descrambler
     descramble_sector(title, &mut test);
-    let n = plain.len().min(SECTOR_BYTES - ENCRYPTED_START);
+    let n = plain.len().min(SECTOR_LEN - ENCRYPTED_START);
     test[ENCRYPTED_START..ENCRYPTED_START + n] == plain[..n]
 }
 
@@ -160,7 +160,7 @@ fn descramble_matches(sector: &[u8], title: &[u8; 5], plain: &[u8]) -> bool {
 /// The crib is the periodic cleartext run before 0x80 (see `attack_crib`),
 /// continued into the encrypted region and fed to `recover_title_key_from_plain`.
 pub fn crack_title_key(sector: &[u8]) -> Option<[u8; 5]> {
-    if sector.len() < SECTOR_BYTES {
+    if sector.len() < SECTOR_LEN {
         return None;
     }
     if sector[FLAG_BYTE] & 0x30 == 0 {
@@ -177,7 +177,7 @@ pub fn crack_title_key(sector: &[u8]) -> Option<[u8; 5]> {
     let elapsed = crack_t0.elapsed();
     if elapsed.as_secs_f64() > 2.0 {
         tracing::warn!(
-            target: "freemkv::css",
+            target: "css",
             elapsed_ms = elapsed.as_millis() as u64,
             found = result.is_some(),
             "css crack: single-sector recovery exceeded 2s (runaway guard)"
@@ -188,8 +188,8 @@ pub fn crack_title_key(sector: &[u8]) -> Option<[u8; 5]> {
 
 // Crib: the predicted 10-byte plaintext at byte 0x80, from the longest periodic run in the
 // clear header. Also the decrypt path's cached-key oracle.
-pub(crate) fn attack_crib(sector: &[u8]) -> Option<[u8; 10]> {
-    if sector.len() < SECTOR_BYTES || sector[FLAG_BYTE] & 0x30 == 0 {
+pub fn attack_crib(sector: &[u8]) -> Option<[u8; 10]> {
+    if sector.len() < SECTOR_LEN || sector[FLAG_BYTE] & 0x30 == 0 {
         return None;
     }
     let clear = &sector[..ENCRYPTED_START];

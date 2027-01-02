@@ -14,6 +14,14 @@ exclude = ["CLAUDE.md"]
 # so libfreemkv itself can only be consumed by git tag. Clients git-tag-pin it.
 publish = false
 
+[workspace]
+members = ["crates/*"]
+exclude = ["fuzz"]
+
+# Package names carry a prefix; everything else uses the library names.
+[workspace.dependencies]
+css = { package = "freemkv-css", path = "crates/css" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -38,6 +46,7 @@ default = ["rip", "scsi"]
 scsi = ["dep:tracing"]
 rip = [
     "scsi",
+    "dep:css",
     "dep:serde",
     "dep:serde_json",
     "dep:sha1",
@@ -56,7 +65,7 @@ rip = [
 # `test-util`: `libfreemkv::test_util` fixtures for consumers' tests (dev-dependency
 # only; never in a release build). Implies the rip tree the fixtures build on.
 # Mux sinks use a fixed application stamp so parity goldens survive version bumps.
-test-util = ["rip"]
+test-util = ["rip", "css/test-util"]
 # `keyproof`: exposes `aacs::content::unit_key_opens` — a data-free key→content
 # ORACLE (one bit, never plaintext) for a PRIVATE offline key-resolver (kdb).
 # NOT in `default`, so the open public API still cannot decrypt AACS (KU §2.2;
@@ -68,6 +77,7 @@ keyproof = ["rip"]
 bench-internals = ["rip"]
 
 [dependencies]
+css = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 sha1 = { version = "0.11", optional = true }
