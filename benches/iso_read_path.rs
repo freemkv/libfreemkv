@@ -13,6 +13,10 @@ use libfreemkv::sector::{FileSectorSource, SectorSource};
 use libfreemkv::test_util::keyed_reader;
 use std::io::Write;
 
+// The allocator the app uses.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const KEY: [u8; 16] = [0xA5; 16];
 const SECTOR: usize = 2048;
 // Clear sectors before the stream file, as a UDF image's metadata sits before its data.

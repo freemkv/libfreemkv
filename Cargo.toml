@@ -132,6 +132,8 @@ freemkv-unlock = { version = "1.8", features = ["test-util"] }
 libfreemkv = { path = ".", features = ["test-util", "bench-internals"] }
 # Mux micro-benches (`benches/mux_*.rs`); no plotting.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+# The app's allocator, so that the benches measure what it does. Never a dependency of the library.
+mimalloc = "0.1"
 
 # Permutation model checker for the `scsi::fd_handoff` atomics — the fd
 # hand-off between a Linux recovery thread and `SgIoTransport::drop`. A normal

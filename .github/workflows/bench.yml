@@ -15,6 +15,10 @@ on:
       benches:
         description: The benches to run, by name, separated by spaces
         default: decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan
+      musl:
+        description: Build for musl, as the released CLI is
+        type: boolean
+        default: false
   push:
     branches: ['bench/**']
 
@@ -67,6 +71,10 @@ jobs:
             grep -q "^name = \"$b\"" base/Cargo.toml ||
               printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> base/Cargo.toml
           done
+          # The app's allocator, in the same version on both sides.
+          v=$(grep -A1 '^name = "mimalloc"' libfreemkv/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          grep -q '^mimalloc = ' base/Cargo.toml ||
+            sed -i "s/^\[dev-dependencies\]\$/&\nmimalloc = \"=$v\"/" base/Cargo.toml
       - name: Read the crate's MSRV
         id: msrv
         working-directory: libfreemkv
@@ -74,6 +82,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ steps.msrv.outputs.v }}
+      - name: Build for musl
+        if: inputs.musl
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          echo CARGO_BUILD_TARGET=x86_64-unknown-linux-musl >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |

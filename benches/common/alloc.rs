@@ -1,8 +1,9 @@
 // Counting global allocator shared by the mux benches: allocations and bytes
 // requested (alloc + realloc growth), read before and after a measured run, and the most
-// bytes held at once.
+// bytes held at once. Over mimalloc, as the app is built.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use mimalloc::MiMalloc;
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 pub struct Counting;
@@ -24,14 +25,14 @@ unsafe impl GlobalAlloc for Counting {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         held(layout.size() as i64);
-        // SAFETY: forwarded unchanged to the system allocator.
-        unsafe { System.alloc(layout) }
+        // SAFETY: forwarded unchanged to mimalloc.
+        unsafe { MiMalloc.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         held(-(layout.size() as i64));
-        // SAFETY: `ptr` came from `System` with this layout.
-        unsafe { System.dealloc(ptr, layout) }
+        // SAFETY: `ptr` came from `MiMalloc` with this layout.
+        unsafe { MiMalloc.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -41,8 +42,8 @@ unsafe impl GlobalAlloc for Counting {
             Ordering::Relaxed,
         );
         held(new_size as i64 - layout.size() as i64);
-        // SAFETY: `ptr`/`layout` came from `System`; forwarded unchanged.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        // SAFETY: `ptr`/`layout` came from `MiMalloc`; forwarded unchanged.
+        unsafe { MiMalloc.realloc(ptr, layout, new_size) }
     }
 }
 

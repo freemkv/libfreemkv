@@ -12,6 +12,10 @@ use libfreemkv::decrypt::DecryptKeys;
 use libfreemkv::sector::{DecryptingSectorSource, SectorSource};
 use libfreemkv::test_util::{MemSource, decrypt_unit, keyed_reader};
 
+// The allocator the app uses.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const KEY: [u8; 16] = [0x5A; 16];
 const UNIT: usize = 6144;
 const SECTOR: usize = 2048;
