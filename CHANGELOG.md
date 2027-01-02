@@ -150,7 +150,7 @@
 - Mapfiles for `/dev/null` runs are separate for each disc and never use a reserved Windows name.
 - Crafted images can no longer exhaust memory or stall a scan through shared File Entries or descriptor chains. A sector read that returns less than asked is a read error, not zeros.
 - Errors about folder files name the real file, and folder names are escaped in the log.
-- **HD DVD: interlaced VC-1 video plays in the right order.** Its B-pictures were timestamped in decode order, which made motion judder. Pictures of the BI type are placed correctly too.
+- **HD DVD: interlaced VC-1 video plays in the right order and in step with the sound.** Its B-pictures were timestamped in decode order, which made motion judder, and in one film the picture was 0.1 to 0.17 seconds late almost throughout. Pictures of the BI type are placed correctly too.
 - HD DVD: H.264 video that uses reference B-pictures is timestamped in display order.
 - HD DVD: a loss or clock jump near the start of a title no longer sets the wrong frame spacing for the whole title.
 - DVD: at a jump between two parts of a title, the pictures that need the skipped part are left out instead of shown broken.
