@@ -303,8 +303,7 @@ pub(crate) fn mkb_prefix_end(buf: &[u8]) -> std::result::Result<usize, usize> {
 /// MKB whose first record cannot be parsed; truncating to 0 in that case would
 /// hand downstream consumers (and the online key service) an EMPTY MKB that can
 /// never resolve. So a 0 (or a length that isn't strictly inside the buffer)
-/// leaves the MKB untouched. A 0.31.0 regression dropped this guard and
-/// `truncate`-d unconditionally, zeroing unrecognised MKBs.
+/// leaves the MKB untouched.
 pub fn trim_mkb(mut mkb: Vec<u8>) -> Vec<u8> {
     let n = mkb_content_len(&mkb);
     if n > 0 && n < mkb.len() {

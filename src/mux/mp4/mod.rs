@@ -588,8 +588,7 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
         };
         let t = &mut self.tracks[slot];
         // Derive the audio sample entry opportunistically from whichever frame parses
-        // first; it's only needed at finish(). Dropping unparseable leading frames
-        // here used to lose audio silently — finish() now reports that case loudly.
+        // first; it's only needed at finish(), which reports a track that got none.
         if t.media == Media::Audio
             && t.audio_entry.is_none()
             && let Some(entry) =

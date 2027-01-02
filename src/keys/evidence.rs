@@ -181,9 +181,8 @@ impl KeyEvidence {
         &self.pieces
     }
 
-    /// Evidence from a scanned disc over its raw `reader` (the interim adapter until the
-    /// Layout stage supplies pieces). Reads the filesystem for the stream files and the
-    /// forensic layout. An unreadable filesystem fails a `WholeDisc` scope and an AACS 2.1
+    /// Evidence from a scanned disc over its raw `reader`. Reads the filesystem for the stream
+    /// files and the forensic layout. An unreadable filesystem fails a `WholeDisc` scope and an AACS 2.1
     /// disc, whose forensic layout it holds; another title scope falls back to its title
     /// extents. A Stop, or a drive that no longer answers, ends it in every scope. A clear
     /// disc, a DVD, or `KeyScope::None`, reads nothing.

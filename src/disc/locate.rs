@@ -29,7 +29,7 @@ pub fn bytes_bad_in_title(title: &DiscTitle, bad_ranges: &[(u64, u64)]) -> u64 {
 
 // Byte offset of `lba` within `title`'s extents (concatenated in order), or
 // `None` if outside every extent — maps a disc LBA into the title's virtual
-// contiguous stream. (Moved from autorip — clients must not re-derive it.)
+// contiguous stream.
 pub(super) fn byte_offset_in_title(lba: u32, title: &DiscTitle) -> Option<u64> {
     let mut cumulative = 0u64;
     for ext in &title.extents {
@@ -50,8 +50,7 @@ pub(super) fn byte_offset_in_title(lba: u32, title: &DiscTitle) -> Option<u64> {
 /// The 1-based chapter index + movie-time offset a byte position within a title
 /// falls in, or `None` if the title has no size/chapters. Pure helper for the
 /// range→chapter/time annotation the progress drilldown ([`locate_ranges`])
-/// renders — also used by autorip's done-card range annotation. (Formerly lived
-/// in the removed standalone sector-verify module.)
+/// renders.
 pub fn chapter_at_offset(
     chapters: &[Chapter],
     byte_offset: u64,

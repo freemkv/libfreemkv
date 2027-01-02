@@ -168,7 +168,7 @@ impl M2tsMeta {
         use base64::Engine;
         // Per-stream codec init data, base64-encoded. Preserved for ALL stream
         // kinds (video/audio/subtitle) so an FMKV-header-driven remux matches a
-        // direct disc rip — previously only video round-tripped.
+        // direct disc rip.
         let codec_private_b64 = |i: usize| -> Option<String> {
             title
                 .codec_privates
@@ -576,8 +576,7 @@ pub fn write_header(w: &mut impl Write, meta: &M2tsMeta) -> io::Result<()> {
     }
 
     // Guard the length field against truncation: `as u32` would silently wrap a
-    // >=4 GiB JSON into a wrong, smaller length. Near-impossible for real
-    // metadata, but a v1.0 primitive shouldn't truncate.
+    // >=4 GiB JSON into a wrong, smaller length.
     let json_len = u32::try_from(json.len()).map_err(|_| crate::error::Error::NoMetadata)?;
     let raw_len = 8 + 4 + json.len(); // magic + len + json
     let padded_len = header_len(json.len());

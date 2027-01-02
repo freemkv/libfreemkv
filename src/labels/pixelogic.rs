@@ -299,9 +299,8 @@ fn parse_token(s: &str, unknown: &mut UnknownParts) -> Option<StreamLabel> {
         } else if part.starts_with("PGSTREAM") {
             is_subtitle = true;
         } else {
-            // Unknown token component — skip this single part rather than discarding the
-            // whole stream record (pre-refactor `return None` dropped streams over one
-            // uncatalogued token). Recorded so the parse downgrades to Medium confidence.
+            // Unknown token component — skip this single part, not the whole
+            // stream record. Recorded so the parse downgrades to Medium confidence.
             tracing::debug!(part = ?part, "pixelogic: unrecognized token component, skipping");
             unknown.record(part);
         }

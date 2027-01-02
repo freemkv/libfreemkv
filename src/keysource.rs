@@ -99,7 +99,7 @@ pub struct DiscInputs {
     pub samples: Vec<Vec<u8>>,
 }
 
-// Redacting Debug: a derived impl used to print the Volume ID, the whole Unit_Key_RO.inf, the
+// Redacting Debug: a derived impl would print the Volume ID, the whole Unit_Key_RO.inf, the
 // MKB and every ciphertext sample verbatim into a bug report's log.
 impl std::fmt::Debug for DiscInputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

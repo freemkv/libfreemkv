@@ -129,7 +129,7 @@ fn merge(ls: Vec<StreamLabel>, mb: Vec<StreamLabel>) -> Vec<StreamLabel> {
 }
 
 // Prefix denotes a commentary group if it has a `commentary`/`comm`
-// segment (split on `_`) — not a substring scan, which used to
+// segment (split on `_`) — not a substring scan, which would
 // over-match `common_*`/`community_*`.
 fn prefix_is_commentary(prefix: &str) -> bool {
     prefix

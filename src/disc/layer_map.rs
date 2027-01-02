@@ -40,20 +40,12 @@ const ALLOC: usize = 4100;
 /// caller keeps its capacity estimate.
 pub(crate) fn read(drive: &mut Drive, dvd_family: bool, capacity: u32) -> Option<LayerMap> {
     let media = if dvd_family { MEDIA_DVD } else { MEDIA_BD };
-    let cdb = [
-        SCSI_READ_DISC_STRUCTURE,
-        media,
-        0,
-        0,
-        0,
-        0,
-        0, // layer 0
-        0x00,
-        (ALLOC >> 8) as u8,
-        (ALLOC & 0xFF) as u8,
-        0,
-        0,
-    ];
+    // Layer 0 (byte 6) from address 0.
+    let mut cdb = [0u8; 12];
+    cdb[0] = SCSI_READ_DISC_STRUCTURE;
+    cdb[1] = media;
+    cdb[8] = (ALLOC >> 8) as u8;
+    cdb[9] = (ALLOC & 0xFF) as u8;
     let mut buf = vec![0u8; ALLOC];
     let r = match drive.scsi_execute(&cdb, DataDirection::FromDevice, &mut buf, 10_000) {
         Ok(r) => r,

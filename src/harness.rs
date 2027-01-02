@@ -396,8 +396,7 @@ fn ps_demuxer_feed_never_panics() {
 
 #[test]
 fn mkv_lacing_split_never_panics() {
-    // All four lacing modes, including the reserved bit pattern. A degenerate
-    // fixed lace was a real defect found by audit round 5.
+    // All four lacing modes, including the reserved bit pattern.
     sweep("mkv_lacing", &[0x00], |b| {
         for lacing in 0u8..=3 {
             let _ = crate::mux::mkvstream::split_lacing(lacing, b);

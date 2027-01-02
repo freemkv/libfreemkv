@@ -1110,18 +1110,11 @@ impl Drive {
     /// Uses GET EVENT STATUS NOTIFICATION which works regardless of firmware state.
     pub fn drive_status(&mut self) -> DriveStatus {
         // GET EVENT STATUS NOTIFICATION: polled, media event class (0x10)
-        let cdb = [
-            SCSI_GET_EVENT_STATUS,
-            0x01,
-            0x00,
-            0x00,
-            0x10,
-            0x00,
-            0x00,
-            0x00,
-            0x08,
-            0x00,
-        ];
+        let mut cdb = [0u8; 10];
+        cdb[0] = SCSI_GET_EVENT_STATUS;
+        cdb[1] = 0x01;
+        cdb[4] = 0x10;
+        cdb[8] = 0x08;
         let mut buf = [0u8; 8];
         let reply = self.exec(&cdb, DataDirection::FromDevice, &mut buf, 5_000);
 
@@ -1230,18 +1223,10 @@ impl Drive {
     // MMC command that works before any unlock. `None` if the drive does not tell; only a Stop
     // is an error.
     fn current_profile(&mut self) -> Result<Option<u16>> {
-        let cdb = [
-            crate::scsi::SCSI_GET_CONFIGURATION,
-            0x00, // RT=0: header carries the Current Profile
-            0x00,
-            0x00, // starting feature 0
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x08, // allocation length = 8 (header only)
-            0x00,
-        ];
+        let mut cdb = [0u8; 10];
+        // RT = 0 from feature 0: the header carries the Current Profile.
+        cdb[0] = crate::scsi::SCSI_GET_CONFIGURATION;
+        cdb[8] = 0x08; // allocation length = 8 (header only)
         let (mut faulted, mut attentions) = (false, 0);
         loop {
             let mut buf = [0u8; 8];
@@ -1494,18 +1479,12 @@ impl Drive {
     /// Returns the feature descriptor (without the 8-byte header), or None if the
     /// drive does not report that feature.
     pub fn get_config_feature(&mut self, feature_code: u16) -> Option<Vec<u8>> {
-        let cdb = [
-            crate::scsi::SCSI_GET_CONFIGURATION,
-            0x02,
-            (feature_code >> 8) as u8,
-            feature_code as u8,
-            0x00,
-            0x00,
-            0x00,
-            0x01,
-            0x00,
-            0x00,
-        ];
+        let mut cdb = [0u8; 10];
+        cdb[0] = crate::scsi::SCSI_GET_CONFIGURATION;
+        cdb[1] = 0x02;
+        cdb[2] = (feature_code >> 8) as u8;
+        cdb[3] = feature_code as u8;
+        cdb[7] = 0x01;
         let mut buf = vec![0u8; 256];
         let dir = DataDirection::FromDevice;
         let r = self.exec(&cdb, dir, &mut buf, 5_000);
@@ -1516,37 +1495,19 @@ impl Drive {
 
     /// Read REPORT KEY RPC state (region playback control).
     pub fn report_key_rpc_state(&mut self) -> Option<Vec<u8>> {
-        let cdb = [
-            SCSI_REPORT_KEY,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x08,
-            0x08,
-            0x00,
-        ];
+        let mut cdb = [0u8; 12];
+        cdb[0] = SCSI_REPORT_KEY;
+        cdb[9] = 0x08;
+        cdb[10] = 0x08;
         self.data_in(&cdb, vec![0u8; 8])
     }
 
     /// Read MODE SENSE page data.
     pub fn mode_sense_page(&mut self, page: u8) -> Option<Vec<u8>> {
-        let cdb = [
-            SCSI_MODE_SENSE,
-            0x00,
-            page,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0xFC,
-            0x00,
-        ];
+        let mut cdb = [0u8; 10];
+        cdb[0] = SCSI_MODE_SENSE;
+        cdb[2] = page;
+        cdb[8] = 0xFC;
         self.data_in(&cdb, vec![0u8; 252])
     }
 
@@ -1571,18 +1532,11 @@ impl Drive {
         let was_on = sense[error_recovery_flags_at(&sense)?] & ERP_FLAG_PER != 0;
         // MODE SELECT(10): PF=1 (page format), parameter list length = payload.
         let len = payload.len() as u16;
-        let cdb = [
-            SCSI_MODE_SELECT,
-            0x10, // PF=1, SP=0 (don't persist across power cycles)
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            (len >> 8) as u8,
-            len as u8,
-            0x00,
-        ];
+        let mut cdb = [0u8; 10];
+        cdb[0] = SCSI_MODE_SELECT;
+        cdb[1] = 0x10; // PF=1, SP=0 (don't persist across power cycles)
+        cdb[7] = (len >> 8) as u8;
+        cdb[8] = len as u8;
         let mut buf = payload;
         match self.exec(&cdb, DataDirection::ToDevice, &mut buf, 5_000) {
             Ok(_) => {
@@ -1827,18 +1781,8 @@ impl Drive {
 
     /// Read the disc capacity in sectors (2048 bytes each).
     pub fn read_capacity(&mut self) -> Result<u32> {
-        let cdb = [
-            crate::scsi::SCSI_READ_CAPACITY,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-        ];
+        let mut cdb = [0u8; 10];
+        cdb[0] = crate::scsi::SCSI_READ_CAPACITY;
         let mut buf = [0u8; 8];
         let result = self.exec(&cdb, DataDirection::FromDevice, &mut buf, 5_000)?;
         decode_read_capacity(&buf, result.bytes_transferred)

@@ -302,8 +302,7 @@ impl SeamPlan {
         if cum == 0 {
             return None;
         }
-        // Log both flags once here: which placement strategy a title got was
-        // previously invisible, and `distinct < clips` reveals when clips share a
+        // Log both flags once here: `distinct < clips` reveals when clips share a
         // feed span (a seamlessly branched title re-referencing one clip file).
         let mut distinct_spans = 0usize;
         let mut seen: Option<(u64, u64)> = None;

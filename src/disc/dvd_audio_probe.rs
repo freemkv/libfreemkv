@@ -2,9 +2,8 @@
 //!
 //! Reads the head of a title's feature and reports each physical `private_stream_1` AC-3
 //! sub-stream's REAL channel count under `--log-level 3`, so a log alone shows whether the
-//! IFO's declared layout matches the VOB. It no longer re-routes anything: the scanner routes
-//! audio by the PGC's AST_CTL, the map every player follows, and a channel-count heuristic
-//! layered on top could only move a stream off the track the disc actually plays.
+//! IFO's declared layout matches the VOB. It re-routes nothing: the scanner routes audio by
+//! the PGC's AST_CTL, the map every player follows.
 
 use crate::disc::Stream;
 use crate::mux::codec::ac3;
