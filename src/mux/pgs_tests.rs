@@ -1,9 +1,9 @@
 //! PGS subtitles through Matroska and over the wire, and what FFmpeg makes of them.
 
 use crate::disc::Codec;
-use crate::mux::mkv::{MkvMuxer, MkvTrack};
-use crate::mux::mkvstream::MkvStream;
+use crate::mux::MkvStream;
 use crate::test_util::parts::{pes_frame, subtitle_stream};
+use mkv::{MkvMuxer, MkvTrack};
 use packetizer::codec::pgs::PgsParser;
 use packetizer::codec::{AccessUnit, CodecParser};
 use packetizer::test_util::pgs::{clear, display, packet, sparse_sequence};

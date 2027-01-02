@@ -29,18 +29,14 @@ pub const SECTOR_LEN: usize = 2048;
 /// untouched, so this signature survives scrambling.
 pub const PACK_START: [u8; 4] = [0x00, 0x00, 0x01, 0xBA];
 
-/// Check if a sector is a CSS-scrambled pack: a 13818-1 pack whose first PES header (past any
-/// pack stuffing and packets with no PES header: system header, map, padding, nav) is MPEG-2
-/// and carries scramble bits. The one test the crack scan and every descramble share, disc and
-/// file alike. An IFO/UDF sector, an 11172-1 pack and an MPEG-1 PES are never scrambled.
+/// Whether a sector is a CSS-scrambled pack: see [`scrambled_at`]. An IFO or UDF sector, an
+/// 11172-1 pack and an MPEG-1 PES never are.
 #[inline]
 pub fn is_scrambled_pack(sector: &[u8]) -> bool {
     scrambled_at(sector).is_some()
 }
 
-/// Whether stream id `sid` has the optional PES header with its flags byte. MS-31: "if (stream_id
-/// != program_stream_map && stream_id != padding_stream && stream_id != private_stream_2 &&
-/// stream_id != ECM && stream_id != EMM && …". 0xBB, the system header, is no PES packet.
+// Whether stream id `sid` has the optional PES header with its flags byte (13818-1 Table 2-21).
 fn has_pes_header(sid: u8) -> bool {
     matches!(sid, 0xBD..=0xFE) && !matches!(sid, 0xBE | 0xBF | 0xF0 | 0xF1 | 0xF2 | 0xF8)
 }
@@ -95,9 +91,8 @@ pub fn crack_title_key(sector: &[u8]) -> Option<[u8; 5]> {
     crack_pack_at(sector, scrambled_at(sector)?)
 }
 
-/// The title key of one scrambled pack whose flags sit at `at`, when its crib cracks it.
-#[doc(hidden)]
-pub fn crack_pack_at(sect: &[u8], at: usize) -> Option<[u8; 5]> {
+// The title key of one scrambled pack whose flags sit at `at`, when its crib cracks it.
+pub(crate) fn crack_pack_at(sect: &[u8], at: usize) -> Option<[u8; 5]> {
     #[cfg(any(test, feature = "test-util"))]
     test_util::CRIB_SEARCHES.with(|n| n.set(n.get() + 1));
     // A stuffed pack's flags sit past 0x14; a DVD-Video pack's never do.
@@ -126,9 +121,7 @@ pub fn crack_buffer(buf: &[u8]) -> Option<Option<[u8; 5]>> {
 
 /// Descrambles one pack in place with its title key and clears its scrambling flag.
 ///
-/// A no-op unless the sector is a scrambled MPEG-2 PS PACK ([`is_scrambled_pack`]): byte 0x14
-/// alone is unreliable outside a pack. Making the guard part of the function, rather than
-/// something each caller must remember, is what keeps the safe path the easy one.
+/// Any other sector ([`is_scrambled_pack`]) is left alone: outside a pack, byte 0x14 is no flag.
 pub fn descramble_sector(title_key: &[u8; 5], sector: &mut [u8]) {
     let Some(at) = scrambled_at(sector) else {
         return;
@@ -145,16 +138,12 @@ const RECRACK_RETRY_EVERY: u32 = 16;
 /// `title_key` is a CACHE of the last crack: validated against the clear-header crib on every
 /// scrambled sector and re-cracked on a miss. A crib-less sector rides the cached key.
 pub fn descramble_region(buf: &mut [u8], title_key: &mut [u8; 5]) {
-    // Consecutive crib mismatches since the last re-crack attempt (0 = none
-    // pending). Reset by a validated cache hit; a fresh run always attempts
-    // on its first mismatch, then at most once every RECRACK_RETRY_EVERY.
+    // Consecutive crib mismatches: the first is re-cracked, then one in RECRACK_RETRY_EVERY.
     let mut mismatches_since_attempt: u32 = 0;
     // Packs left for the end, each with its flags offset and the key it gets.
     let mut later: Vec<Option<(u8, [u8; 5])>> = Vec::new();
     // Those of them whose crib the cached key missed, since a key was last proven.
     let mut unproven: Vec<(usize, [u8; 10])> = Vec::new();
-    // The pack test, NOT raw byte 0x14: this sees arbitrary regions (IFO/UDF/ISO 9660).
-    // Measured: an IFO misread by 0x14 alone was destroyed, dropping titles 38→10.
     for i in 0..buf.len() / 2048 {
         let chunk = &mut buf[i * 2048..(i + 1) * 2048];
         let Some(at) = scrambled_at(chunk) else {
@@ -300,25 +289,19 @@ fn descramble_cribbed(
     title_key: &mut [u8; 5],
     mismatches_since_attempt: &mut u32,
 ) -> Step {
-    // Snapshot the ciphertext (chunk is exactly 2048 here) to restore it for a re-crack.
     let mut original = [0u8; 2048];
     original.copy_from_slice(chunk);
     lfsr::descramble_sector(title_key, chunk);
     if chunk[verify::CRIB_WINDOW] == crib[..] {
-        *mismatches_since_attempt = 0; // validated: cached key still matches
+        *mismatches_since_attempt = 0;
         return Step::Proven;
     }
+    chunk.copy_from_slice(&original);
     *mismatches_since_attempt += 1;
     if *mismatches_since_attempt % RECRACK_RETRY_EVERY != 1 {
-        // Within a suppressed run, not yet due for its periodic retry: a retry further
-        // on may show the key changed here.
-        chunk.copy_from_slice(&original);
+        // A retry further on may show that the key changed here.
         return Step::Unproven(crib);
     }
-    // Due for an attempt: either the first mismatch of a run, or a
-    // periodic retry into an ongoing one. Restore the ciphertext and
-    // crack this sector's own key.
-    chunk.copy_from_slice(&original);
     #[cfg(any(test, feature = "test-util"))]
     test_util::RECRACK_ATTEMPTS.with(|c| c.set(c.get() + 1));
     match keyless::crack_title_key(chunk) {
@@ -329,9 +312,7 @@ fn descramble_cribbed(
             Step::Fresh
         }
         None => {
-            // Re-crack found nothing; descramble with the CACHED key
-            // anyway — mismatch+failure signals a crib false positive,
-            // not a stale key (`DecryptFailed` here made discs unrippable).
+            // No key gives this crib, so the crib is wrong and the cached key stays.
             lfsr::descramble_sector(title_key, chunk);
             Step::Done
         }

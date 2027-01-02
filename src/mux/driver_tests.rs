@@ -390,7 +390,7 @@ fn a_truehd_track_name_describes_the_feature_not_the_bumper() {
     let url = format!("mkv://{}", out.display());
     drive_mux(Box::new(s), &url, &Ctx::default(), None, None).expect("muxes cleanly");
     let file = std::fs::File::open(&out).unwrap();
-    let back = crate::mux::mkvstream::MkvStream::open(file).unwrap();
+    let back = crate::mux::MkvStream::open(file).unwrap();
     let Stream::Audio(a) = &back.info().streams[0] else {
         panic!("audio")
     };
@@ -1256,9 +1256,8 @@ fn late_aac_config_is_backpatched_into_a_seekable_mkv() {
     )
     .expect("mux succeeds");
     assert!(out.completed);
-    let back =
-        crate::mux::mkvstream::MkvStream::open(std::fs::File::open(&path).expect("output exists"))
-            .expect("output parses");
+    let back = crate::mux::MkvStream::open(std::fs::File::open(&path).expect("output exists"))
+        .expect("output parses");
     assert_eq!(
         back.codec_private(1),
         Some(vec![0x12, 0x10]),
@@ -1279,8 +1278,7 @@ fn mkv_late_codec_private_fills_every_reserve_shape() {
         .extend([aac.clone(), aac.clone(), aac.clone(), aac]);
     title.codec_privates = vec![Some(vec![1, 0x64, 0, 0x28, 0xFF, 0xE0, 0, 0])];
     let file = std::fs::File::create(&path).expect("create");
-    let mut mkv =
-        crate::mux::mkvstream::MkvStream::create(Box::new(file), &title, None).expect("create mkv");
+    let mut mkv = crate::mux::MkvStream::create(Box::new(file), &title, None).expect("create mkv");
     let frame = |track: usize| pes_frame(track, 0, true, vec![0x11; 32]);
     // Before activation the config lands in the pending track header.
     assert!(mkv.set_codec_private(5, &[0x11, 0x90]).expect("pending"));
@@ -1295,8 +1293,7 @@ fn mkv_late_codec_private_fills_every_reserve_shape() {
     assert!(!mkv.set_codec_private(4, &[0; 126]).expect("too big"));
     mkv.write(&frame(1)).expect("audio frame");
     mkv.finish().expect("finish");
-    let back = crate::mux::mkvstream::MkvStream::open(std::fs::File::open(&path).unwrap())
-        .expect("parses");
+    let back = crate::mux::MkvStream::open(std::fs::File::open(&path).unwrap()).expect("parses");
     for (i, cp) in cps.iter().enumerate() {
         assert_eq!(
             back.codec_private(i + 1).as_ref(),
@@ -1328,8 +1325,7 @@ fn mkv_late_codec_private_follows_the_mvc_track_remap() {
     title.streams.insert(1, crate::disc::Stream::Video(dep));
     title.codec_privates = vec![Some(vec![1, 0x64, 0, 0x28, 0xFF, 0xE0, 0, 0])];
     let file = std::fs::File::create(&path).expect("create");
-    let mut mkv =
-        crate::mux::mkvstream::MkvStream::create(Box::new(file), &title, None).expect("create mkv");
+    let mut mkv = crate::mux::MkvStream::create(Box::new(file), &title, None).expect("create mkv");
     assert!(
         !mkv.set_codec_private(1, &[1])
             .expect("dependent has no track")
@@ -1338,8 +1334,7 @@ fn mkv_late_codec_private_follows_the_mvc_track_remap() {
     mkv.write(&pes_frame(0, 0, true, vec![0x11; 32]))
         .expect("video");
     mkv.finish().expect("finish");
-    let back = crate::mux::mkvstream::MkvStream::open(std::fs::File::open(&path).unwrap())
-        .expect("parses");
+    let back = crate::mux::MkvStream::open(std::fs::File::open(&path).unwrap()).expect("parses");
     assert_eq!(back.info().streams.len(), 2, "dependent folded into base");
     assert_eq!(back.codec_private(1), Some(vec![0x12, 0x10]));
 }
@@ -2003,7 +1998,7 @@ fn a_send_timeout_bounds_the_final_join() {
 #[test]
 fn track_timing_propagates_from_source_to_mkv_output() {
     use crate::disc::{Codec, FrameRate, VideoStream};
-    use crate::mux::mkvstream::MkvStream;
+    use crate::mux::MkvStream;
     let dir = tempfile::tempdir().expect("tempdir");
     let src = dir.path().join("src.mkv");
     let dst = dir.path().join("dst.mkv");
@@ -2999,8 +2994,7 @@ fn a_late_16_bit_lpcm_track_is_widened() {
     let src = LateLpcmStream::new(b"DVLP\x10".to_vec());
     let out = drive_mux(Box::new(src), &url, &Ctx::default(), None, None).expect("muxes");
     assert!(out.completed && out.undelivered_streams.is_empty());
-    let mut back =
-        crate::mux::mkvstream::MkvStream::open(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut back = crate::mux::MkvStream::open(std::fs::File::open(&path).unwrap()).unwrap();
     let mut audio = 0;
     while let Some(f) = back.read().unwrap() {
         if f.track != 1 {

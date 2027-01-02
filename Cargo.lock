@@ -418,6 +418,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "freemkv-mkv"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "freemkv-packetizer",
+ "freemkv-titles",
+ "memchr",
+ "tracing",
+]
+
+[[package]]
 name = "freemkv-mp4"
 version = "0.1.0"
 dependencies = [
@@ -604,10 +615,10 @@ dependencies = [
  "base64",
  "criterion",
  "crossbeam-channel",
- "flate2",
  "freemkv-aacs",
  "freemkv-css",
  "freemkv-drive",
+ "freemkv-mkv",
  "freemkv-mp4",
  "freemkv-mpeg",
  "freemkv-packetizer",

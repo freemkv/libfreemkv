@@ -143,24 +143,34 @@ pub fn mkb_record(kind: u8, body: &[u8]) -> Vec<u8> {
     [&[kind, len[1], len[2], len[3]][..], body].concat()
 }
 
+/// The value an MKB has to prove `media_key`, `[C]` §3.2.5.1.4.
+pub(crate) fn media_key_proof(media_key: &[u8; 16]) -> [u8; 16] {
+    let mut proof = [0x11; 16];
+    proof[..8].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]);
+    aes_ecb_encrypt(media_key, &proof)
+}
+
+/// `media_key` as an MKB has it for the slot `uv`, which `processing_key` opens, `[C]` §3.2.4.
+pub(crate) fn sealed_media_key(
+    processing_key: &[u8; 16],
+    media_key: &[u8; 16],
+    uv: u32,
+) -> [u8; 16] {
+    let sealed = u128::from_be_bytes(*media_key) ^ u128::from(uv);
+    aes_ecb_encrypt(processing_key, &sealed.to_be_bytes())
+}
+
 /// An MKB of AACS 1.0 from which `processing_key` leads to `media_key`.
 pub fn mkb(version: u32, processing_key: &[u8; 16], media_key: &[u8; 16]) -> Vec<u8> {
     const NODE: u32 = 0x400;
-    let sealed = u128::from_be_bytes(*media_key) ^ u128::from(NODE);
-    // The eight bytes that prove a media key, `[C]` §3.2.5.1.4.
-    let mut proof = [0x11; 16];
-    proof[..8].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]);
     let mut kind = crate::mkb::MKB_TYPE_4_PRERECORDED.to_be_bytes().to_vec();
     kind.extend(version.to_be_bytes());
     let [a, b, c, d] = NODE.to_be_bytes();
     [
         mkb_record(0x10, &kind),
-        mkb_record(0x81, &aes_ecb_encrypt(media_key, &proof)),
+        mkb_record(0x81, &media_key_proof(media_key)),
         mkb_record(0x04, &[0, a, b, c, d]),
-        mkb_record(
-            0x05,
-            &aes_ecb_encrypt(processing_key, &sealed.to_be_bytes()),
-        ),
+        mkb_record(0x05, &sealed_media_key(processing_key, media_key, NODE)),
     ]
     .concat()
 }

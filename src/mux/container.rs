@@ -3,10 +3,13 @@
 
 use super::meta;
 use crate::disc::DiscTitle;
+use crate::error::is_halt;
 use crate::error_from::of_format;
+use mkv::{MkvProbe, WriteSeek};
 use packetizer::{Frame, FrameSink, FrameSource, TrackTiming};
-use std::io::{self, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::ops::{Deref, DerefMut};
+use std::path::Path;
 
 /// A reader or writer of a format crate, whose errors are [`Error`](crate::error::Error)s.
 pub struct Container<S>(S);
@@ -97,6 +100,68 @@ impl<S: FrameSink> FrameSink for Container<S> {
     fn undelivered_streams(&self) -> Vec<usize> {
         self.0.undelivered_streams()
     }
+}
+
+/// Matroska container stream.
+pub type MkvStream = Container<mkv::MkvStream>;
+
+// The writing program that a file names. A golden masks it, so in tests it is a mask of one
+// length for every version.
+#[cfg(not(any(test, feature = "test-util")))]
+const WRITING_APP: &str = crate::MUX_APP;
+#[cfg(any(test, feature = "test-util"))]
+pub(super) const WRITING_APP: &str = "########################";
+
+impl MkvStream {
+    /// Create for writing PES frames → MKV container. Codec privates come from
+    /// `title.codec_privates` (populated by the input stream).
+    ///
+    /// `output_path` (when known) enables the `--log-level 3` opening-frame
+    /// capture to `<output>.opening.bin`; `None` (e.g. an in-memory / stdio sink)
+    /// silently skips the side-file capture — the per-track TrackEntry dump still
+    /// fires either way.
+    pub fn create(
+        writer: Box<dyn WriteSeek + Send>,
+        title: &DiscTitle,
+        output_path: Option<&Path>,
+    ) -> io::Result<Self> {
+        Self::create_with_default_audio(writer, title, output_path, None)
+    }
+
+    // `create` with the language of the audio track that gets `FlagDefault=1`.
+    pub(crate) fn create_with_default_audio(
+        writer: Box<dyn WriteSeek + Send>,
+        title: &DiscTitle,
+        output_path: Option<&Path>,
+        default_audio_language: Option<&str>,
+    ) -> io::Result<Self> {
+        let options = mkv::WriteOptions {
+            app: Some(WRITING_APP),
+            default_audio_language,
+            output_path,
+        };
+        Self::of(mkv::MkvStream::create(writer, title, &options))
+    }
+
+    /// Open an MKV file for reading → PES frames.
+    pub fn open(reader: impl Read + Send + 'static) -> io::Result<Self> {
+        Self::of(mkv::MkvStream::open_with_stop(reader, is_halt))
+    }
+}
+
+/// Read the EBML header, Segment Info and Tracks of a Matroska file and stop:
+/// no cluster, Chapters, Attachments or Tags is touched, so this is cheap
+/// enough to run over a whole library.
+pub fn probe_mkv(r: impl Read) -> io::Result<MkvProbe> {
+    mkv::probe_mkv(r).map_err(of_format)
+}
+
+/// [`probe_mkv`] plus `last_cue_secs`: follows the SeekHead to the Cues element
+/// (seeking over clusters, never reading one). `last_cue_secs` stays `None`
+/// when the file announces no Cues. A file that announces Cues it does not hold
+/// (unfinished, or cut short) is `MkvSourceInvalid`; [`probe_mkv`] still reads its header.
+pub fn probe_mkv_with_cues(r: impl Read + Seek) -> io::Result<MkvProbe> {
+    mkv::probe_mkv_with_cues(r).map_err(of_format)
 }
 
 /// Progressive MP4 sink. Owns a seekable writer so it can seek back to patch the

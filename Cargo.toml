@@ -24,6 +24,7 @@ aacs = { package = "freemkv-aacs", path = "crates/aacs" }
 css = { package = "freemkv-css", path = "crates/css" }
 drive = { package = "freemkv-drive", path = "crates/drive" }
 menus = { package = "freemkv-menus", path = "crates/menus" }
+mkv = { package = "freemkv-mkv", path = "crates/mkv" }
 mp4 = { package = "freemkv-mp4", path = "crates/mp4" }
 mpeg = { package = "freemkv-mpeg", path = "crates/mpeg" }
 packetizer = { package = "freemkv-packetizer", path = "crates/packetizer" }
@@ -39,7 +40,7 @@ codegen-units = 1
 #           none of the ripping dependency tree.
 # `rip`   — the full ripping tree (disc/UDF/MPLS/CLPI parsing,
 #           AACS/CSS decrypt, PES/mux pipeline, freemkv-unlock seam). All
-#           heavy deps (the crates beside this one, serde, flate2, crossbeam, memchr,
+#           heavy deps (the crates beside this one, serde, crossbeam, memchr,
 #           sha2, base64, socket2, rustix, freemkv-unlock, serde_json) live here.
 # `default = ["rip", "scsi"]` preserves today's full build byte-for-byte;
 # consumers wanting transport only use `default-features = false, features =
@@ -51,6 +52,7 @@ rip = [
     "scsi",
     "dep:aacs",
     "dep:css",
+    "dep:mkv",
     "dep:mp4",
     "dep:mpeg",
     "dep:packetizer",
@@ -60,7 +62,6 @@ rip = [
     "dep:serde_json",
     "dep:sha2",
     "dep:freemkv-unlock",
-    "dep:flate2",
     "dep:base64",
     "dep:crossbeam-channel",
     "drive/crossbeam-channel",
@@ -71,7 +72,7 @@ rip = [
 # `test-util`: `libfreemkv::test_util` fixtures for consumers' tests (dev-dependency
 # only; never in a release build). Implies the rip tree the fixtures build on.
 # Mux sinks use a fixed application stamp so parity goldens survive version bumps.
-test-util = ["rip", "aacs/test-util", "css/test-util", "drive/test-util", "mpeg/test-util", "packetizer/test-util", "titles/test-util", "udf/test-util"]
+test-util = ["rip", "aacs/test-util", "css/test-util", "drive/test-util", "mkv/test-util", "mpeg/test-util", "packetizer/test-util", "titles/test-util", "udf/test-util"]
 # `keyproof`: exposes `aacs::content::unit_key_opens` — a data-free check
 # (one bit, never plaintext) for an offline tool that checks candidate keys.
 # NOT in `default`, so the open public API still cannot decrypt AACS (KU §2.2;
@@ -86,6 +87,7 @@ bench-internals = ["rip"]
 aacs = { workspace = true, optional = true }
 css = { workspace = true, optional = true }
 drive = { workspace = true }
+mkv = { workspace = true, optional = true }
 mp4 = { workspace = true, optional = true }
 mpeg = { workspace = true, optional = true }
 packetizer = { workspace = true, optional = true }
@@ -98,9 +100,6 @@ sha2 = { version = "0.11", optional = true }
 # Resolved by the git-tag [patch.crates-io] below (re-pinned by
 # release-orchestrate.yml); local dev patches it to ../freemkv-unlock.
 freemkv-unlock = { version = "1.8", optional = true }
-# zlib for Matroska ContentCompression (mkvmerge compresses S_VOBSUB by default); the
-# backend `zip` in `titles` pulls in too.
-flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"], optional = true }
 base64 = { version = "0.23", optional = true }
 # Safe TCP keepalive setup for `network://` receive (dead-peer detection);
 # `all` provides TcpKeepalive::with_retries.

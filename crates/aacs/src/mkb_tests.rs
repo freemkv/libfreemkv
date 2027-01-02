@@ -1,17 +1,16 @@
 use super::*;
+use crate::test_util::mkb_record as rec;
 
 // One stride resolver: cert, then a pre-recorded MKB's type, then index.bdmv, then UHD.
 // Each later signal is consulted only when every earlier one is missing.
 #[test]
 fn resolve_aacs_version_ranks_cert_then_mkb_then_index() {
-    let rec = |t: u32| {
-        let mut m = vec![0x10, 0x00, 0x00, 0x0C];
-        m.extend_from_slice(&t.to_be_bytes());
-        m.extend_from_slice(&[0, 0, 0, 1]);
-        m
-    };
-    let (bd, uhd21) = (rec(MKB_TYPE_4_PRERECORDED), rec(MKB_21_CATEGORY_C));
-    let class2 = rec(MKB_TYPE_10_CLASS_II);
+    let [bd, uhd21, class2] = [
+        MKB_TYPE_4_PRERECORDED,
+        MKB_21_CATEGORY_C,
+        MKB_TYPE_10_CLASS_II,
+    ]
+    .map(|t| type_and_version(t, 1));
     use AacsVersion::*;
     // The certificate wins over a disagreeing MKB and index.
     assert_eq!(
@@ -33,14 +32,6 @@ fn resolve_aacs_version_ranks_cert_then_mkb_then_index() {
     assert_eq!(resolve_aacs_version(None, &[], None), V20);
 }
 
-/// One MKB record: 1 type byte + big-endian 24-bit total length + body.
-fn rec(rec_type: u8, body: &[u8]) -> Vec<u8> {
-    let len = 4 + body.len();
-    let mut v = vec![rec_type, (len >> 16) as u8, (len >> 8) as u8, len as u8];
-    v.extend_from_slice(body);
-    v
-}
-
 /// Type-and-Version record (0x10): body = 4-byte MKBType + 4-byte version.
 fn type_and_version(mkb_type: u32, version: u32) -> Vec<u8> {
     let mut body = mkb_type.to_be_bytes().to_vec();
@@ -48,84 +39,68 @@ fn type_and_version(mkb_type: u32, version: u32) -> Vec<u8> {
     rec(REC_TYPE_AND_VERSION, &body)
 }
 
+// The length of a record counts its 4-byte header, and all three bytes of it do.
 #[test]
-fn walker_frames_records_and_stops_at_end_marker() {
-    let mut mkb = type_and_version(MKB_20_CATEGORY_C, 77);
-    mkb.extend(rec(REC_VKD_TABLE, &[0xAA; 16]));
-    mkb.extend([0x00, 0x00, 0x00, 0x00]); // end marker
-    mkb.extend(rec(0x99, &[0xFF; 8])); // must NOT be walked (past the marker)
-
-    let recs = walk_mkb(&mkb);
-    assert_eq!(recs.len(), 2, "walk stops at the 00 000000 end marker");
-    assert_eq!(recs[0].rec_type, REC_TYPE_AND_VERSION);
-    assert_eq!(recs[1].rec_type, REC_VKD_TABLE);
-    assert_eq!(recs[1].body, vec![0xAA; 16]);
+fn an_mkb_is_walked_record_by_record() {
+    let two = [rec(0x10, &[1; 2]), rec(0x05, &[2; 4])].concat();
+    let long = [rec(0x2F, &[3; 0x010C]), rec(0x2F, &[4; 0x1_0000])].concat();
+    let framed = [(0, 0x10, 6), (6, 0x05, 8)];
+    for (what, tail, more) in [
+        ("the end of the file", &[][..], &[][..]),
+        ("an end marker", &[0, 0, 0, 0, 0x99, 0, 0, 4], &[]),
+        ("a length below 4", &[0x99, 0, 0, 2], &[]),
+        ("a length past the end", &[0x99, 0, 0xFF, 0xFF], &[]),
+        ("a cut header", &[0x99, 0], &[]),
+        (
+            "a record of a header alone",
+            &[0x99, 0, 0, 4],
+            &[(14, 0x99, 4)],
+        ),
+        ("type 0 with a length", &[0, 0, 0, 5, 9], &[(14, 0, 5)]),
+        (
+            "long records",
+            &long,
+            &[(14, 0x2F, 0x110), (0x11E, 0x2F, 0x1_0004)],
+        ),
+    ] {
+        let mkb = [&two[..], tail].concat();
+        let want = [&framed[..], more].concat();
+        assert_eq!(mkb_records(&mkb).collect::<Vec<_>>(), want, "{what}");
+        let walked = walk_mkb(&mkb);
+        assert_eq!(walked.len(), want.len(), "{what}");
+        for (record, (at, kind, len)) in walked.iter().zip(want) {
+            assert_eq!(
+                (record.offset, record.rec_type, record.rec_len),
+                (at, kind, len)
+            );
+            assert!(record.body == mkb[at + 4..at + len], "{what}");
+        }
+    }
 }
 
+// Real discs have an MKB of version 1. A type that is not known is given as it is.
 #[test]
-fn walker_stops_on_malformed_or_out_of_bounds_length() {
-    // A record whose declared length runs past the buffer end must terminate
-    // the walk rather than panic or read OOB.
-    let mkb = vec![REC_VKD_TABLE, 0x00, 0xFF, 0xFF, 0x01, 0x02]; // len=0xFFFF, only 6 bytes
-    assert!(
-        walk_mkb(&mkb).is_empty(),
-        "over-long record yields no records"
-    );
-    // A sub-4 length (shorter than the header itself) is also rejected.
-    let short = vec![REC_VKD_TABLE, 0x00, 0x00, 0x02];
-    assert!(walk_mkb(&short).is_empty(), "sub-4 length is rejected");
-    // A truncated header (< 4 bytes) yields nothing.
-    assert!(walk_mkb(&[0x10, 0x00]).is_empty());
-}
-
-#[test]
-fn mkb_type_and_version_decode_from_the_type_record() {
-    let mut mkb = type_and_version(MKB_21_CATEGORY_C, 100);
-    mkb.extend([0x00, 0x00, 0x00, 0x00]);
-    assert_eq!(mkb_type_raw(&mkb), Some(MKB_21_CATEGORY_C));
-    assert_eq!(mkb_version(&mkb), Some(100));
-    assert_eq!(
-        mkb_type(&mkb).map(MkbType::is_uhd),
-        Some(true),
-        "2.1 Category C is UHD"
-    );
-
-    let bd = type_and_version(MKB_TYPE_4_PRERECORDED, 68);
-    assert_eq!(
-        mkb_type(&bd).map(MkbType::is_uhd),
-        Some(false),
-        "AACS 1.0 prerecorded is not UHD"
-    );
-    // No Type record → None (not a panic, not a fabricated value).
-    assert_eq!(mkb_version(&rec(REC_VKD_TABLE, &[0; 16])), None);
-    assert_eq!(mkb_type_raw(&[]), None);
-}
-
-// A genuinely-old AACS 1.0 Blu-ray really does carry MKB version 1 (the "50
-// First Dates" disc, MKB 12628 bytes, is a real example). `mkb_version` must
-// read that `00 00 00 01` verbatim — never reject/clamp a low value as garbage.
-#[test]
-fn mkb_version_reads_a_genuine_version_one_prerecorded_mkb() {
-    // Realistic early-BD layout: Type-and-Version (type 0x00041003, v1)
-    // followed by another framed record, then the end marker.
-    let mut mkb = type_and_version(MKB_TYPE_4_PRERECORDED, 1);
-    mkb.extend(rec(REC_MEDIA_KEY_DATA, &[0x5A; 32]));
-    mkb.extend([0x00, 0x00, 0x00, 0x00]); // end marker
-    assert_eq!(
-        mkb_version(&mkb),
-        Some(1),
-        "version 1 is a real, valid MKB version and must be read verbatim"
-    );
-    assert_eq!(
-        mkb_type(&mkb),
-        Some(MkbType::Prerecorded),
-        "AACS 1.0 pre-recorded Blu-ray type must still decode alongside v1"
-    );
-    assert_eq!(
-        mkb_type(&mkb).map(MkbType::is_uhd),
-        Some(false),
-        "a v1 BD is not UHD"
-    );
+fn the_type_record_gives_type_and_version() {
+    for (raw, kind) in [
+        (MKB_TYPE_3_RECORDABLE, MkbType::Recordable),
+        (MKB_TYPE_4_PRERECORDED, MkbType::Prerecorded),
+        (MKB_TYPE_10_CLASS_II, MkbType::ClassII),
+        (MKB_20_CATEGORY_C, MkbType::CategoryC20),
+        (MKB_21_CATEGORY_C, MkbType::CategoryC21),
+        (0xDEAD_BEEF, MkbType::Other(0xDEAD_BEEF)),
+    ] {
+        for version in [1, 100] {
+            let mkb = type_and_version(raw, version);
+            assert_eq!(MkbType::from_raw(raw), kind);
+            assert_eq!(mkb_type(&mkb), Some(kind));
+            assert_eq!(mkb_type_raw(&mkb), Some(raw));
+            assert_eq!(mkb_version(&mkb), Some(version));
+        }
+    }
+    for none in [rec(REC_VKD_TABLE, &[0; 16]), Vec::new()] {
+        assert_eq!((mkb_type(&none), mkb_type_raw(&none)), (None, None));
+        assert_eq!(mkb_version(&none), None);
+    }
 }
 
 #[test]
@@ -140,121 +115,6 @@ fn trim_mkb_keeps_only_the_framed_records() {
         content_len,
         "trim keeps the framed records, dropping the end marker and padding"
     );
-}
-
-// BE24 length field (all THREE bytes): a walker that dropped the high byte would mis-frame
-// every large record (real cvalue/variant tables).
-#[test]
-fn mkb_records_honors_the_high_byte_of_the_be24_length() {
-    const TOTAL: usize = 0x0001_0004; // 65_540 — high byte 0x01
-    let mut mkb = vec![REC_VKD_TABLE, 0x01, 0x00, 0x04];
-    mkb.resize(TOTAL, 0xAB);
-    // A second record follows, so a walker that mis-read the length would
-    // frame a different number of records rather than merely a short one.
-    mkb.extend(rec(REC_TYPE_AND_VERSION, &[0x11; 8]));
-
-    let recs = walk_mkb(&mkb);
-    assert_eq!(recs.len(), 2, "the big record must be framed as ONE record");
-    assert_eq!(
-        recs[0].rec_len, TOTAL,
-        "rec_len must include the high BE24 byte"
-    );
-    assert_eq!(recs[0].body.len(), TOTAL - 4);
-    assert_eq!(
-        recs[1].rec_type, REC_TYPE_AND_VERSION,
-        "the following record must start where the big one ends"
-    );
-}
-
-// Header-only records and the exact end marker: `rec_len == 4` is a well-formed HEADER-ONLY
-// record, including one at the buffer end.
-#[test]
-fn mkb_records_yields_a_header_only_record_at_the_buffer_end() {
-    let mut mkb = rec(REC_TYPE_AND_VERSION, &[0xAA, 0xBB]);
-    mkb.extend([REC_VKD_TABLE, 0x00, 0x00, 0x04]); // 4-byte, empty body, at EOF
-    assert_eq!(
-        mkb.len(),
-        10,
-        "sanity: the last record ends at the buffer end"
-    );
-
-    let recs = walk_mkb(&mkb);
-    assert_eq!(recs.len(), 2, "the trailing header-only record is a record");
-    assert_eq!(recs[1].rec_type, REC_VKD_TABLE);
-    assert_eq!(recs[1].rec_len, 4);
-    assert!(recs[1].body.is_empty());
-}
-
-// ONLY the exact `00 00 00 00` marker ends the walk. A type-0 record with a
-// real length is a record, not the end — stopping there would truncate
-// everything after it, including the cvalue/verify records.
-#[test]
-fn mkb_records_stops_only_on_the_all_zero_end_marker() {
-    // A type-0 record of length 8, then a normal record, then the marker.
-    let mut mkb = vec![0x00, 0x00, 0x00, 0x08, 1, 2, 3, 4];
-    mkb.extend(rec(REC_VKD_TABLE, &[0x55; 16]));
-    mkb.extend([0x00, 0x00, 0x00, 0x00]); // the real end marker
-    mkb.extend(rec(0x99, &[0xFF; 4])); // past the marker: not walked
-
-    let recs = walk_mkb(&mkb);
-    assert_eq!(
-        recs.len(),
-        2,
-        "a type-0 record with a non-zero length is a record, not the end"
-    );
-    assert_eq!(recs[0].rec_type, 0x00);
-    assert_eq!(recs[0].rec_len, 8);
-    assert_eq!(recs[1].rec_type, REC_VKD_TABLE);
-    assert_eq!(recs[1].body, vec![0x55; 16]);
-}
-
-// `mkb_type_raw` reports the 32-bit MKBType field verbatim, including unrecognised values;
-// all four bytes must come from the record body.
-#[test]
-fn mkb_type_raw_reads_all_four_body_bytes() {
-    const RAW: u32 = 0xDEAD_BEEF;
-    let mkb = type_and_version(RAW, 7);
-    assert_eq!(
-        mkb_type_raw(&mkb),
-        Some(RAW),
-        "every byte of the MKBType field must come from the record body"
-    );
-    assert_eq!(mkb_version(&mkb), Some(7));
-}
-
-// Every MkbType category the Type-and-Version field can name must decode to
-// its variant, and an unknown value must round-trip verbatim through
-// `Other(raw)` — the categorisation the stride/generation dispatch keys on.
-#[test]
-fn mkb_type_classifies_every_category_byte() {
-    let cases: &[(u32, MkbType)] = &[
-        (MKB_TYPE_3_RECORDABLE, MkbType::Recordable),
-        (MKB_TYPE_4_PRERECORDED, MkbType::Prerecorded),
-        (MKB_TYPE_10_CLASS_II, MkbType::ClassII),
-        (MKB_20_CATEGORY_C, MkbType::CategoryC20),
-        (MKB_21_CATEGORY_C, MkbType::CategoryC21),
-    ];
-    for &(raw, expected) in cases {
-        assert_eq!(
-            MkbType::from_raw(raw),
-            expected,
-            "raw {raw:#010x} must decode to {expected:?}"
-        );
-        // …and through the byte-level path a real MKB takes.
-        let mut mkb = type_and_version(raw, 1);
-        mkb.extend([0, 0, 0, 0]);
-        assert_eq!(mkb_type(&mkb), Some(expected));
-    }
-    // An unrecognised MKBType is preserved, not coerced to a known variant.
-    const UNKNOWN: u32 = 0x1234_5678;
-    assert_eq!(MkbType::from_raw(UNKNOWN), MkbType::Other(UNKNOWN));
-    assert!(!matches!(
-        MkbType::from_raw(UNKNOWN),
-        MkbType::CategoryC20 | MkbType::CategoryC21
-    ));
-    // No Type-and-Version record at all → no classification (not a default).
-    assert_eq!(mkb_type(&[]), None);
-    assert_eq!(mkb_type_raw(&[]), None);
 }
 
 // generation()/major()/is_uhd()/unit_key_stride() must agree per category:

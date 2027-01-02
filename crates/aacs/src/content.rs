@@ -46,7 +46,7 @@ pub fn on_grid(unit: &[u8]) -> bool {
 pub fn mark_clear(unit: &mut [u8]) {
     // KS-5 [BD] §3.10.2: "shall be set to 11₂ if the data is encrypted, or … 00₂ if the data
     // is not encrypted"; KS-6: CPI is the top 2 of TP_extra_header's 32 bits (ATS kept).
-    // KS-22 libaacs `_verify_ts` (corroboration): "buf[i] &= ~0xc0;" per 192-byte packet.
+    // KS-22 says the same of every 192-byte packet.
     for packet in unit.chunks_mut(BD_SOURCE_PACKET_BYTES) {
         packet[0] &= 0x3F;
     }
@@ -56,9 +56,7 @@ pub fn mark_clear(unit: &mut [u8]) {
 /// For a buffer of whole decrypted units only.
 #[cfg(any(test, feature = "test-util"))]
 pub fn cpi_cleared(mut plain: Vec<u8>) -> Vec<u8> {
-    for packet in plain.chunks_mut(BD_SOURCE_PACKET_BYTES) {
-        packet[0] &= 0x3F;
-    }
+    mark_clear(&mut plain);
     plain
 }
 
@@ -192,21 +190,11 @@ fn ts_unit_key_proof(unit: &[u8], unit_key: &[u8; 16]) -> (usize, usize) {
     (content, synced)
 }
 
-/// Count the MPEG-TS sync bytes (`0x47`) present at the BD-TS packet stride
-/// (offset 4 and every 192 bytes after — 4-byte TP_extra_header + 188-byte
-/// TS packet). A clear or correctly-decrypted m2ts unit shows ~one per
-/// packet; an encrypted unit, or a non-content unit decrypted under a key
-/// that doesn't apply, shows ~none.
+/// How many source packets of `unit` have their sync byte: in plain content nearly all, in
+/// ciphertext nearly none.
 pub fn ts_sync_count(unit: &[u8]) -> usize {
-    let mut count = 0;
-    let mut offset = 4;
-    while offset < unit.len() {
-        if unit[offset] == TS_SYNC {
-            count += 1;
-        }
-        offset += BD_SOURCE_PACKET_BYTES;
-    }
-    count
+    let heads = unit.iter().skip(4).step_by(BD_SOURCE_PACKET_BYTES);
+    heads.filter(|&&b| b == TS_SYNC).count()
 }
 
 // ── Ciphers ─────────────────────────────────────────────────────────────────
@@ -258,9 +246,8 @@ impl UnitCipher {
     }
 }
 
-/// Encrypt one AACS aligned unit (6144 bytes) IN PLACE — the exact inverse of
-/// [`UnitCipher::decrypt`].
-/// Caller must set the encrypted flag BEFORE calling and check the returned bool.
+/// Encrypts one 6144-byte unit in place, the exact inverse of [`UnitCipher::decrypt`]. Set the
+/// encrypted flag before. `false` for a slice that is too short, which stays plain.
 #[must_use = "returns false when the slice is too short to encrypt, leaving \
               plaintext behind a flag that already says 'encrypted'"]
 pub fn encrypt_unit(unit: &mut [u8], unit_key: &[u8; 16]) -> bool {
@@ -274,9 +261,6 @@ pub fn encrypt_unit(unit: &mut [u8], unit_key: &[u8; 16]) -> bool {
     for i in 0..16 {
         k[i] = derived[i] ^ header[i];
     }
-    // CBC-encrypt bytes 16.. under the fixed AACS IV — the exact forward of the
-    // `cbc_decrypt_blocks` call in the decrypt, and one key expansion for the whole
-    // unit rather than one per 16-byte block.
     aes_cbc_encrypt(&k, &mut unit[16..ALIGNED_UNIT_LEN]);
     true
 }
@@ -319,7 +303,7 @@ pub fn encrypt_bus(unit: &mut [u8], read_data_key: &[u8; 16]) {
 #[path = "content_tests.rs"]
 mod tests;
 
-// Spec guards (keys-upfront-design §7.8) on the unit decrypt. Vectors come from the `aes` crate.
+// What the specification says of the unit decrypt. Vectors come from the `aes` crate.
 #[cfg(test)]
 #[path = "content_spec_guards_tests.rs"]
 mod spec_guards;

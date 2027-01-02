@@ -849,7 +849,8 @@ fn dvd_placement_invariant_on_a_real_folder() {
 // The same folder as an image of UDF 2.50, whose metadata are elsewhere in the partition.
 #[test]
 fn a_blu_ray_image_has_the_files_of_the_folder() {
-    let (s, index, clip) = bdmv_scratch();
+    let s = bdmv_scratch();
+    let (index, clip) = (pattern(1, 100), pattern(7, 5000));
     // Names over more than one block.
     for n in 0..60 {
         s.file(

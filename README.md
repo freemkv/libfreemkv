@@ -153,6 +153,7 @@ re-exports what it used to offer itself:
 | [`css`](crates/css) | Log in to a DVD drive, find the title keys of a DVD and descramble it |
 | [`drive`](crates/drive) | List, open and identify optical drives, read their discs and eject them, on four systems |
 | [`menus`](crates/menus) | Find out what a disc plays first, from its own navigation |
+| [`mkv`](crates/mkv) | Write and read Matroska files |
 | [`mp4`](crates/mp4) | Write and read MP4 files |
 | [`mpeg`](crates/mpeg) | Read and write Blu-ray transport streams and DVD program streams |
 | [`packetizer`](crates/packetizer) | Cut video, audio and subtitles into frames and read what each says of itself |

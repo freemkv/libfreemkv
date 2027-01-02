@@ -1,9 +1,5 @@
-//! CSS title-key recovery — a divide-and-conquer known-plaintext attack,
-//! implemented from the openly published CSS cryptanalysis literature. It
-//! recovers the 5-byte CSS title key from a single scrambled DVD sector with
-//! no player keys and no disc-key crack, using only known plaintext.
-//! Implemented from that public description; nothing here is copied or
-//! translated from any particular CSS software.
+//! Finds the title key of a pack from plaintext that can be foreseen: a divide-and-conquer attack
+//! on the two registers, from the published analysis of the cipher. No player key is needed.
 
 use super::lfsr::descramble_sector;
 use super::tables::{TAB1, TAB2, TAB3, TAB4, TAB5};
@@ -21,24 +17,14 @@ pub(super) const fn lfsr0_output_tap(x: u32) -> u32 {
     (((((((x >> 3) ^ x) >> 1) ^ x) >> 8) ^ x) >> 5) & 0xff
 }
 
-// Recover the title key from cipher + known plaintext. `seed` is sector[0x54..0x59].
+// The title key under which `crypted` reads `plain`. `seed` is sector[0x54..0x59].
 fn recover_title_key_from_plain(
-    crypted: &[u8],
-    decrypted: &[u8],
+    crypted: &[u8; 10],
+    plain: &[u8; 10],
     seed: &[u8; 5],
 ) -> Option<[u8; 5]> {
-    if crypted.len() < 10 || decrypted.len() < 10 {
-        return None;
-    }
-
-    // buf[i] = TAB1[cipher[i]] ^ plain[i] — the per-byte content keystream.
-    let mut buffer = [0u8; 10];
-    for (i, b) in buffer.iter_mut().enumerate() {
-        *b = TAB1[crypted[i] as usize] ^ decrypted[i];
-    }
-
-    let mut key = [0u8; 5];
-    let mut found = false;
+    // The keystream.
+    let buffer: [u8; 10] = std::array::from_fn(|i| TAB1[usize::from(crypted[i])] ^ plain[i]);
 
     for i_try in 0u32..0x1_0000 {
         let mut i_t1 = (i_try >> 8) | 0x100;
@@ -113,81 +99,35 @@ fn recover_title_key_from_plain(
         for i_t5 in 0u32..8 {
             let val = i_t4.wrapping_add(i_t5);
             if val.wrapping_mul(2).wrapping_add(8).wrapping_sub(val & 7) == i_t3 {
-                key[0] = (i_try >> 8) as u8;
-                key[1] = (i_try & 0xff) as u8;
-                key[2] = (val & 0xff) as u8;
-                key[3] = ((val >> 8) & 0xff) as u8;
-                key[4] = ((val >> 16) & 0xff) as u8;
-                found = true;
-                break;
+                // 48 bits of keystream fit: a second key that does is as good as impossible.
+                let [_, _, k0, k1] = i_try.to_be_bytes();
+                let [_, k4, k3, k2] = val.to_be_bytes();
+                let key = [k0, k1, k2, k3, k4];
+                return Some(std::array::from_fn(|k| key[k] ^ seed[k]));
             }
         }
-        // First fully-validated candidate wins. The 48-bit keystream constraint
-        // makes a second match cryptographically negligible on real sectors, but
-        // continuing would let a later spurious match overwrite a correct key.
-        if found {
-            break;
-        }
     }
-
-    if found {
-        for (k, &s) in key.iter_mut().zip(seed.iter()) {
-            *k ^= s;
-        }
-        Some(key)
-    } else {
-        None
-    }
+    None
 }
 
-fn sector_seed(sector: &[u8]) -> [u8; 5] {
-    let mut seed = [0u8; 5];
-    seed.copy_from_slice(&sector[SEED_OFFSET..SEED_OFFSET + 5]);
-    seed
-}
-
-/// Verify a title key by descrambling a copy of `sector` and checking the
-/// known plaintext reappears at byte 0x80.
-fn descramble_matches(sector: &[u8], title: &[u8; 5], plain: &[u8]) -> bool {
+// Whether `key` gives `plain` at byte 0x80 of a scrambled sector.
+fn descramble_matches(sector: &[u8], key: &[u8; 5], plain: &[u8; 10]) -> bool {
     let mut test = sector.to_vec();
-    test[FLAG_BYTE] |= 0x10; // ensure scramble flag set for the descrambler
-    descramble_sector(title, &mut test);
-    let n = plain.len().min(SECTOR_LEN - ENCRYPTED_START);
-    test[ENCRYPTED_START..ENCRYPTED_START + n] == plain[..n]
+    descramble_sector(key, &mut test);
+    test[ENCRYPTED_START..].starts_with(plain)
 }
 
-/// Crack the CSS title key from one scrambled sector with no external crib.
-/// The crib is the periodic cleartext run before 0x80 (see `attack_crib`),
-/// continued into the encrypted region and fed to `recover_title_key_from_plain`.
+/// The title key of one scrambled sector (flags at 0x14), by the plaintext of [`attack_crib`].
 pub fn crack_title_key(sector: &[u8]) -> Option<[u8; 5]> {
-    if sector.len() < SECTOR_LEN {
-        return None;
-    }
-    if sector[FLAG_BYTE] & 0x30 == 0 {
-        return None;
-    }
-
-    // Runaway guard: this crack is a bounded 2^16 LFSR search, done well under 1s
-    // on any modern CPU. If it ever exceeds ~2s, something pathological is
-    // happening — log it so a hang is never silent.
-    let crack_t0 = std::time::Instant::now();
-
-    let result = crack_title_key_inner(sector);
-
-    let elapsed = crack_t0.elapsed();
-    if elapsed.as_secs_f64() > 2.0 {
-        tracing::warn!(
-            target: "css",
-            elapsed_ms = elapsed.as_millis() as u64,
-            found = result.is_some(),
-            "css crack: single-sector recovery exceeded 2s (runaway guard)"
-        );
-    }
-    result
+    let plain = attack_crib(sector)?;
+    let crypted = sector[ENCRYPTED_START..].first_chunk()?;
+    let seed = sector[SEED_OFFSET..].first_chunk()?;
+    let key = recover_title_key_from_plain(crypted, &plain, seed)?;
+    descramble_matches(sector, &key, &plain).then_some(key)
 }
 
-// Crib: the predicted 10-byte plaintext at byte 0x80, from the longest periodic run in the
-// clear header. Also the decrypt path's cached-key oracle.
+/// The first ten encrypted bytes as plaintext, foreseen from the longest run in the clear header
+/// that repeats itself; `None` without one. It also tells whether a key at hand still fits.
 pub fn attack_crib(sector: &[u8]) -> Option<[u8; 10]> {
     if sector.len() < SECTOR_LEN || sector[FLAG_BYTE] & 0x30 == 0 {
         return None;
@@ -230,19 +170,6 @@ pub fn attack_crib(sector: &[u8]) -> Option<[u8; 10]> {
     } else {
         None
     }
-}
-
-fn crack_title_key_inner(sector: &[u8]) -> Option<[u8; 5]> {
-    let plain = attack_crib(sector)?;
-    let seed = sector_seed(sector);
-    let crypted = &sector[ENCRYPTED_START..ENCRYPTED_START + 10];
-    if let Some(key) = recover_title_key_from_plain(crypted, &plain, &seed) {
-        // Verify against the same predicted plaintext.
-        if descramble_matches(sector, &key, &plain) {
-            return Some(key);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
