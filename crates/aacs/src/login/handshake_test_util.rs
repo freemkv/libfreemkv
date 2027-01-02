@@ -1,6 +1,7 @@
 //! Synthetic AACS 1.0 certificates: a made-up authority signs them, so no drive accepts
 //! them, and only the login from [`login`] takes them for valid.
 
+pub use super::test_drive::DriveEmu;
 use super::{BigUint, to_bytes_be_padded};
 use super::{EC_A, EC_GX, EC_GY, EC_P, EcPoint, ec_mul, ecdsa_sign, generate_host_key_pair};
 use crate::login::Login;

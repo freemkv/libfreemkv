@@ -9,13 +9,13 @@ const A: [u8; 5] = [0x42, 0x13, 0x37, 0xBE, 0xEF];
 const B: [u8; 5] = [0x07, 0x5A, 0xC3, 0x10, 0x88];
 
 // Title A at block 2, title B at block 20, a clear title at block 30, and nothing else.
-const TITLE_A: c_int = 2;
-const TITLE_B: c_int = 20;
-const TITLE_CLEAR: c_int = 30;
+pub const TITLE_A: c_int = 2;
+pub const TITLE_B: c_int = 20;
+pub const TITLE_CLEAR: c_int = 30;
 const BLOCKS: usize = 40;
 
 // The image as it is stored and as it is meant to be read.
-fn image() -> (Vec<u8>, Vec<u8>) {
+pub fn image() -> (Vec<u8>, Vec<u8>) {
     let (mut wire, mut plain) = (vec![0; BLOCKS * BLOCK], vec![0; BLOCKS * BLOCK]);
     let mut put = |at: c_int, w: &[u8], p: &[u8]| {
         let at = at as usize * BLOCK;
@@ -47,19 +47,19 @@ fn open(bytes: &[u8]) -> Open {
     Open(disc, file)
 }
 
-fn error(disc: *mut Dvdcss) -> String {
+pub fn error(disc: *mut Dvdcss) -> String {
     let text = unsafe { CStr::from_ptr(dvdcss_error(disc)) };
     text.to_str().expect("text").to_string()
 }
 
 // Reads `blocks` blocks: what the function returns, and the buffer.
-fn read(disc: *mut Dvdcss, blocks: usize, flags: c_int) -> (c_int, Vec<u8>) {
+pub fn read(disc: *mut Dvdcss, blocks: usize, flags: c_int) -> (c_int, Vec<u8>) {
     let mut buf = vec![0xEE; blocks * BLOCK];
     let got = unsafe { dvdcss_read(disc, buf.as_mut_ptr().cast(), blocks as c_int, flags) };
     (got, buf)
 }
 
-fn part(bytes: &[u8], at: c_int, blocks: usize) -> &[u8] {
+pub fn part(bytes: &[u8], at: c_int, blocks: usize) -> &[u8] {
     &bytes[at as usize * BLOCK..][..blocks * BLOCK]
 }
 
@@ -347,14 +347,6 @@ fn null_and_what_cannot_be_opened_get_the_error_value() {
         let mut buf = [0u8; BLOCK];
         assert_eq!(dvdcss_read(disc.0, buf.as_mut_ptr().cast(), -1, 0), -1);
     }
-}
-
-// Until this library reads drives.
-#[cfg(unix)]
-#[test]
-fn a_device_cannot_be_opened_yet() {
-    assert!(unsafe { dvdcss_open(c"/dev/null".as_ptr()) }.is_null());
-    assert!(unsafe { dvdcss_open(c"".as_ptr()) }.is_null());
 }
 
 #[test]

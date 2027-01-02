@@ -845,3 +845,47 @@ fn dvd_placement_invariant_on_a_real_folder() {
     }
     assert!(misplaced.is_empty(), "{misplaced:?}");
 }
+
+// The same folder as an image of UDF 2.50, whose metadata are elsewhere in the partition.
+#[test]
+fn a_blu_ray_image_has_the_files_of_the_folder() {
+    let s = bdmv_scratch();
+    let (index, clip) = (pattern(1, 100), pattern(7, 5000));
+    // Names over more than one block.
+    for n in 0..60 {
+        s.file(
+            &format!("BDMV/AUXDATA/a longer name for sound {n}.bdmv"),
+            &[n; 10],
+        );
+    }
+    let mut old = DirImage::open(s.path()).unwrap();
+    let old_fs = udf::read_filesystem(&mut old).unwrap();
+    let mut img = blu_ray_image(s.path()).unwrap();
+    let fs = udf::read_filesystem(&mut img).unwrap();
+    assert_eq!(fs.metadata_start(), fs.partition_start() + 32);
+    assert_eq!(fs.volume_id, old_fs.volume_id);
+    let names = |fs: &udf::UdfFs| -> Vec<_> {
+        let dir = fs.find_dir("/BDMV/AUXDATA").unwrap();
+        dir.entries
+            .iter()
+            .map(|e| (e.name.clone(), e.size))
+            .collect()
+    };
+    assert_eq!(names(&fs).len(), 60);
+    assert_eq!(names(&fs), names(&old_fs));
+    let read = |img: &mut DirImage, path| fs.read_file(img, path).unwrap();
+    assert_eq!(read(&mut img, "/BDMV/index.bdmv"), index);
+    assert_eq!(read(&mut img, "/BDMV/STREAM/00000.m2ts"), clip);
+    let last = "/BDMV/AUXDATA/a longer name for sound 59.bdmv";
+    assert_eq!(read(&mut img, last), [59; 10]);
+    let all = udf::volume_descriptors(&mut img, false).unwrap();
+    assert_eq!(all.len(), 3, "all are intact");
+    assert_eq!(all, udf::volume_descriptors(&mut img, true).unwrap());
+
+    // The mirror takes over when the first metadata file is damaged.
+    let entry = fs.partition_start() + 1;
+    img.meta.insert(entry, Box::new([0xFF; SECTOR]));
+    let fs = udf::read_filesystem(&mut img).unwrap();
+    assert!(fs.metadata_start() > fs.partition_start() + 4096 - 320);
+    assert_eq!(fs.read_file(&mut img, "/BDMV/index.bdmv").unwrap(), index);
+}

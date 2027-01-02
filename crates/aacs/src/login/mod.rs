@@ -10,7 +10,7 @@ mod supply;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use handshake::test_util;
-pub use handshake::{aacs1_host_cert_fault, aacs1_keypair_matches};
+pub use handshake::{aacs1_host_cert_fault, aacs1_keypair_matches, bus_encryption_capable};
 pub use scsi::{DataDirection, ScsiError, ScsiResult, ScsiTransport};
 pub use supply::{CertRouteFailure, HostCertSupply, SupplyStopped};
 
