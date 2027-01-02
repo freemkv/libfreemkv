@@ -202,14 +202,17 @@ impl<R> Seek for File<R> {
     }
 }
 
-// [`FileMap::read_sectors`] inside of the file, where no sector is damage.
+// [`FileMap::read_sectors`] inside of the file, where no sector is damage. It ends with the run, so
+// that a sector that does not read fails one read and not the one before it too.
 fn load<R: SectorRead>(
     reader: &mut R,
     map: &FileMap,
     sector: u64,
     buf: &mut [u8],
 ) -> io::Result<usize> {
-    match map.read_sectors(reader, sector, buf)? {
+    let left = map.run(sector).map_or(0, |run| run.2);
+    let most = left.min((buf.len() / SECTOR_BYTES) as u64) as usize * SECTOR_BYTES;
+    match map.read_sectors(reader, sector, &mut buf[..most])? {
         0 => Err(damaged(map.lba(sector).unwrap_or(0))),
         n => Ok(n),
     }
