@@ -141,3 +141,69 @@ fn a_stop_ends_the_reading() {
     assert!(candidates.next().is_none(), "nothing is tried after it");
     assert!(matches!(files.host_certs(Some(&halt)), Err(Error::Halted)));
 }
+
+// A program can have a way of its own to open files, such as out of an archive.
+#[test]
+fn the_caller_can_open_every_file_itself() {
+    /// Gives few bytes at a time, as a stream may.
+    struct Slow(io::Cursor<String>);
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let few = buf.len().min(7);
+            self.0.read(&mut buf[..few])
+        }
+    }
+    let digits = PK_ROW.split("0x").nth(1).unwrap().to_string();
+    // Of two rows for a disc the last counts, and a row can go over two lines.
+    let (first, last) = (key(1), key(2));
+    let rows = format!("0xaabb = A | V | {first}\n0xAABB = B \\\n | V | {last}\n0xcc = C\n");
+    let keydb = format!("{}{rows}", hc_row("HC", 5, ""));
+    let certificate = format!("{}\n{}\n", hx(7, 20), hx(7, 92));
+    let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = opened.clone();
+    let names = ["a/KEYDB.cfg", "a/list", "a/cert", "a/absent", "a/bad"].map(PathBuf::from);
+    let [one, list, cert, absent, bad] = names;
+    let files = KeyFiles::with_open(
+        [
+            KeyFile::Keydb(one),
+            KeyFile::ProcessingKeys(list),
+            KeyFile::HostCertificate(cert),
+            KeyFile::Keydb(absent),
+            KeyFile::Keydb(bad),
+        ],
+        move |path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            log.lock().unwrap().push(name.to_string());
+            let text = match name {
+                "KEYDB.cfg" => &keydb,
+                "list" => &digits,
+                "cert" => &certificate,
+                "absent" => return Ok(None),
+                _ => return Err(io::ErrorKind::PermissionDenied.into()),
+            };
+            Ok(Some(Box::new(Slow(io::Cursor::new(text.clone())))))
+        },
+    );
+    let opened = || std::mem::take(&mut *opened.lock().unwrap());
+
+    let mut disc = disc(pk_mkb(), None);
+    for _ in 0..2 {
+        let mut candidates = files.candidates(&disc, Kept::default());
+        assert!(opened().is_empty(), "nothing is read before it is needed");
+        assert!(candidates.media_key().unwrap().ok() == OPENED);
+        let volume_key = candidates.find_map(|found| found.unwrap().volume_key);
+        assert_eq!(volume_key.map(|found| found.key), Some([2; 16]));
+        assert_eq!(opened(), ["KEYDB.cfg", "absent", "bad", "list", "cert"]);
+    }
+    let certs = files.host_certs(None).unwrap();
+    let order: Vec<u8> = certs.iter().map(|cert| cert.certificate[0]).collect();
+    assert_eq!(order, [5, 7]);
+    assert_eq!(opened(), ["KEYDB.cfg", "absent", "bad", "cert"]);
+
+    let halt = Halt::new(AtomicBool::new(true));
+    disc.halt = Some(halt.clone());
+    let stopped = files.candidates(&disc, Kept::default()).media_key();
+    assert!(matches!(stopped, Err(Error::Halted)));
+    assert!(matches!(files.host_certs(Some(&halt)), Err(Error::Halted)));
+    assert!(opened().is_empty(), "no file is opened after a Stop");
+}

@@ -71,15 +71,24 @@ fn text(raw: &[u8]) -> Cow<'_, str> {
 
 impl KeydbIndex {
     /// Index the keydb read from `file` (from its current position, normally the start).
+    pub(crate) fn build(file: &File, path: &Path) -> std::io::Result<Self> {
+        Self::read(file, path, |_, _| {})
+    }
+
+    /// Index the keydb that `input` gives, which need not be a file. `each` gets every accepted disc
+    /// row, after its hash as it stands there.
     ///
     /// Errors match [`KeyDb::load`] for the same bytes: the read is capped at
     /// [`MAX_KEYDB_BYTES`] (over the cap -> `InvalidData`, checked first), and a file that is not
     /// UTF-8 and has no row -> `InvalidData`. The file is streamed line by line; reading each
     /// line's UTF-8 is the same as reading the whole file's, since `\n` never occurs inside a
     /// multi-byte sequence.
-    pub(crate) fn build(file: &File, path: &Path) -> std::io::Result<Self> {
-        let mut reader =
-            BufReader::with_capacity(256 * 1024, Read::take(file, MAX_KEYDB_BYTES + 1));
+    pub(crate) fn read(
+        input: impl Read,
+        path: &Path,
+        mut each: impl FnMut(&str, &str),
+    ) -> std::io::Result<Self> {
+        let mut reader = BufReader::with_capacity(256 * 1024, input.take(MAX_KEYDB_BYTES + 1));
         let mut keys = GlobalKeys::default();
         let mut stats = ParseStats::default();
         let mut rows: Vec<([u8; 20], u32)> = Vec::new();
@@ -95,6 +104,7 @@ impl KeydbIndex {
                 stats.disc_rejected += 1;
                 return;
             };
+            each(hash, line);
             stats.disc_damaged += usize::from(disc_row_damaged(line));
             // `start` is below the cap (asserted above), so it fits in a u32.
             let at = start as u32;

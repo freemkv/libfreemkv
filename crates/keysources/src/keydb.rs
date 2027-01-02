@@ -16,7 +16,7 @@ use crate::candidates::{Candidate, Candidates, Keys, Missing, Origin};
 use crate::halt::{self, WAIT_SLICE};
 use crate::keydb_format::{
     DiscEntry, KeyDb, KeydbHostCert, MAX_KEYDB_BYTES, ParseStats, is_parseable_entry_line,
-    rank_host_certs, rows,
+    rank_host_certs, rows, stored_hash,
 };
 use crate::keydb_index::{KeydbIndex, Lookup};
 use crate::source::{Halt, KeySource, MatchedEntry, Miss, ResolveCtx, UnitKeyResolution};
@@ -501,6 +501,27 @@ impl KeydbSource {
                 None => source.cached_index()?.0.keys.host_certs.clone(),
             })
         })
+    }
+
+    /// The keydb as `input` gives it, from start to end, and its entry for the disc with `hash`.
+    /// Nothing of it is kept for the next call.
+    pub(crate) fn read_once(
+        &self,
+        input: impl Read,
+        hash: &str,
+    ) -> std::io::Result<(KeydbIndex, Option<DiscEntry>)> {
+        let (wanted, mut entry) = (stored_hash(hash), None);
+        let index = KeydbIndex::read(input, &self.inner.path, |hash, row| {
+            if hash.eq_ignore_ascii_case(&wanted) {
+                entry = KeyDb::parse_disc_entry(row);
+            }
+        })?;
+        self.emit_parse_stats(&index.stats);
+        Ok((index, entry))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.inner.path
     }
 
     /// `read`, with `None` for a keydb that is not there.
