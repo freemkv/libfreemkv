@@ -42,7 +42,8 @@ udfread *udfread_init(void);
 #define UDFREAD_PARTITION_LAST  (-2)
 int udfread_select_partition(udfread *udf, int partition);
 
-/* Where messages go: a function like fprintf, or NULL for stderr. 0 when
+/* Where messages go: a function like fprintf, or NULL for stderr. Nowhere
+ * before this or udfread_set_log_level is called. 0 when
  * accepted. */
 int udfread_set_log(udfread *udf, void *ctx, int (*logger)(void *ctx, const char *fmt, ...));
 

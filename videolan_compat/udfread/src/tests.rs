@@ -469,6 +469,18 @@ fn messages_go_to_the_program_as_it_asks() {
 }
 
 #[test]
+fn nothing_is_printed_until_the_program_asks() {
+    let udf = udfread_init();
+    let silent = || unsafe { &*udf }.log.is_silent();
+    assert!(silent());
+    assert_eq!(unsafe { udfread_set_log_level(udf, log::NONE) }, 0);
+    assert!(silent());
+    assert_eq!(unsafe { udfread_set_log_level(udf, log::ERROR) }, 0);
+    assert!(!silent());
+    unsafe { udfread_close(udf) };
+}
+
+#[test]
 fn the_level_is_one_of_four() {
     let udf = quiet();
     for (level, answer) in [(-1, -1), (4, -1), (0, 0), (3, 0), (0, 0)] {

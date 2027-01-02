@@ -1,4 +1,4 @@
-//! Messages, which go to the program's function, a file or stderr.
+//! Messages, which go to the program's function, a file or stderr, and nowhere unless asked for.
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fmt;
@@ -22,6 +22,7 @@ pub struct Log {
 
 #[derive(Clone)]
 enum Sink {
+    Nowhere,
     Stderr,
     File(Arc<File>),
     Program(Logger, Ctx),
@@ -35,7 +36,8 @@ struct Ctx(*mut c_void);
 unsafe impl Send for Ctx {}
 
 impl Log {
-    /// As UDFREAD_LOG, UDFREAD_TRACE and UDFREAD_LOG_FILE say; without them errors go to stderr.
+    /// As UDFREAD_LOG, UDFREAD_TRACE and UDFREAD_LOG_FILE say; without them nothing is printed
+    /// until the program asks for it.
     pub fn from_env() -> Self {
         let set = |name| std::env::var_os(name).is_some();
         let level = match (set("UDFREAD_TRACE"), set("UDFREAD_LOG")) {
@@ -44,10 +46,20 @@ impl Log {
             (false, false) => ERROR,
         };
         let file = std::env::var_os("UDFREAD_LOG_FILE").and_then(|path| File::create(path).ok());
+        let sink = match file {
+            Some(file) => Sink::File(Arc::new(file)),
+            None if level > ERROR => Sink::Stderr,
+            None => Sink::Nowhere,
+        };
         Log {
             level: AtomicI32::new(level),
-            sink: Mutex::new(file.map_or(Sink::Stderr, |f| Sink::File(Arc::new(f)))),
+            sink: Mutex::new(sink),
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_silent(&self) -> bool {
+        matches!(*self.sink.lock().expect("sink"), Sink::Nowhere)
     }
 
     /// Sends the messages to the program, or to stderr without a function.
@@ -56,8 +68,13 @@ impl Log {
         *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = sink;
     }
 
+    /// Prints the messages up to `level` from now on.
     pub fn set_level(&self, level: c_int) {
         self.level.store(level, Ordering::Relaxed);
+        let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
+        if level > NONE && matches!(*sink, Sink::Nowhere) {
+            *sink = Sink::Stderr;
+        }
     }
 
     pub fn error(&self, what: fmt::Arguments) {
@@ -88,6 +105,7 @@ impl Log {
             .clone();
         // Nobody can be told that a message was lost.
         let _ = match sink {
+            Sink::Nowhere => Ok(()),
             Sink::Stderr => io::stderr().write_all(line.as_bytes()),
             Sink::File(file) => (&*file).write_all(line.as_bytes()),
             Sink::Program(logger, ctx) => {

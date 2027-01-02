@@ -23,10 +23,10 @@ drive has to be logged in to for that.
 |---|---|
 | `UDFREAD_LOG` | Prints what is opened. |
 | `UDFREAD_TRACE` | Prints every read as well. |
-| `UDFREAD_LOG_FILE` | The messages go to this file and not to stderr. |
+| `UDFREAD_LOG_FILE` | The messages, errors without the other two, go to this file and not to stderr. |
 
-Without them errors are printed to stderr, as libudfread does. `udfread_set_log_level` turns that
-off.
+Without them nothing is printed until the program calls `udfread_set_log` or
+`udfread_set_log_level`.
 
 ## What differs from libudfread
 
@@ -39,4 +39,6 @@ off.
 - Less is required of an image: a wrong checksum in a descriptor is no reason to refuse it.
 - A file or folder that is still open when the image is closed fails from then on, and is not an
   invalid pointer.
+- Errors are not printed unless a variable above or the program asks for it. libudfread prints them
+  to stderr by default.
 - The texts of the messages are our own.
