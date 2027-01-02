@@ -151,3 +151,41 @@ fn audio_codecs_emit_keyframe_frames() {
     let frames = parser_for_codec(Codec::Mp3, None, false).parse(&pes(Some(0), frame));
     assert!(frames.len() == 1 && frames[0].keyframe);
 }
+
+// `first` (big parameter sets and a keyframe), then 1000 `tiny` keyframes.
+fn parse_keyframes(p: &mut dyn CodecParser, first: Vec<u8>, tiny: &[u8]) -> Vec<AccessUnit> {
+    let mut frames = p.parse(&pes(Some(0), first));
+    for i in 1..=1000 {
+        frames.extend(p.parse(&pes(Some(i * 3750), tiny.to_vec())));
+    }
+    frames
+}
+
+// What tiny keyframes write and hold stays bounded.
+pub(super) fn assert_tiny_keyframes_stay_small(
+    p: &mut dyn CodecParser,
+    first: Vec<u8>,
+    tiny: Vec<u8>,
+) {
+    let fed = first.len() + 1000 * tiny.len();
+    let frames = parse_keyframes(p, first, &tiny);
+    let out: usize = frames.iter().map(|f| f.data.len()).sum();
+    assert!(out <= 4 * fed + 64 * 1024, "{out} bytes out for {fed} fed");
+    let last = frames.iter().rev().take(100);
+    let held: usize = last.map(|f| f.data.capacity()).sum();
+    assert!(held <= 100 * 256, "{held} bytes held by 100 tiny frames");
+}
+
+// A keyframe repeats all its parameter sets or none.
+pub(super) fn assert_repeats_all_sets_or_none(
+    p: &mut dyn CodecParser,
+    first: Vec<u8>,
+    tiny: Vec<u8>,
+) {
+    let frames = parse_keyframes(p, first, &tiny);
+    let full = frames[0].data.len();
+    let bare = frames.iter().map(|f| f.data.len()).min().unwrap();
+    assert!(bare < 16, "{bare}");
+    let lengths = frames.iter().map(|f| f.data.len());
+    assert_eq!(lengths.filter(|&n| n != full && n != bare).max(), None);
+}

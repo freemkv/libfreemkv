@@ -1,19 +1,12 @@
 //! What the core header of a DTS access unit says of itself, as a container describes it.
 
-use super::dts::{DTS_AMODE_CHANNELS, DTS_HD_EXT_SYNC};
+use super::dts::{
+    DTS_AMODE_CHANNELS, DTS_CORE_SR_VALID, DTS_CORE_SYNC, DTS_HD_EXT_SYNC, dts_core_frame_size,
+    dts_core_samples,
+};
 use titles::Codec;
 
-/// DTS core `SFREQ` (4-bit) → sample rate (Hz); 0 marks an invalid code
-/// (0, 4, 5, 9, 10). Codes 14 and 15 map to 96 kHz / 192 kHz.
-const DTS_SFREQ: [u32; 16] = [
-    0, 8_000, 16_000, 32_000, 0, 0, 11_025, 22_050, 44_100, 0, 0, 12_000, 24_000, 48_000, 96_000,
-    192_000,
-];
-// DTS core base channel count per AMODE (ETSI TS 102 114 §5.3.1), as the parser counts them.
-const DTS_AMODE_CH: [u8; 16] = DTS_AMODE_CHANNELS;
-
-// Extension substream sync word, and the XLL (lossless) one inside it.
-const DTS_EXSS_SYNC: [u8; 4] = DTS_HD_EXT_SYNC;
+// The XLL (lossless) sync word inside an extension substream.
 const DTS_XLL_SYNC: [u8; 4] = [0x41, 0xA2, 0x95, 0x47];
 
 /// Which DTS-HD variant an access unit is: lossless with an XLL component, else high
@@ -24,7 +17,7 @@ pub fn dts_hd_codec(au: &[u8]) -> Option<Codec> {
         Some(c) => au.get(c.core_size as usize..)?,
         None => au,
     };
-    let at = body.windows(4).position(|w| w == DTS_EXSS_SYNC)?;
+    let at = body.windows(4).position(|w| w == DTS_HD_EXT_SYNC)?;
     if body[at..].windows(4).any(|w| w == DTS_XLL_SYNC) {
         Some(Codec::DtsHdMa)
     } else {
@@ -49,31 +42,27 @@ pub struct DtsConfig {
 /// Parse the DTS core header (ETSI TS 102 114 §5.3.1), starting at the
 /// 0x7FFE8001 big-endian core sync. Returns `None` if too short / no sync.
 pub fn parse_dts(frame: &[u8]) -> Option<DtsConfig> {
-    let start = (0..frame.len().saturating_sub(3)).find(|&i| {
-        frame[i] == 0x7F && frame[i + 1] == 0xFE && frame[i + 2] == 0x80 && frame[i + 3] == 0x01
-    })?;
+    let start = frame.windows(4).position(|w| w == DTS_CORE_SYNC)?;
     let f = &frame[start..];
     if f.len() < 11 {
         return None;
     }
     // Bit fields after the 32-bit sync (MSB-first):
     // FTYPE1 SHORT5 CPF1 NBLKS7 FSIZE14 AMODE6 SFREQ4 RATE5 ...
-    let nblks = (((f[4] & 0x01) as u32) << 6) | ((f[5] >> 2) as u32 & 0x3F);
-    let fsize = (((f[5] & 0x03) as u32) << 12) | ((f[6] as u32) << 4) | ((f[7] >> 4) as u32 & 0x0F);
+    let core_size = dts_core_frame_size(f);
     let amode = (((f[7] & 0x0F) << 2) | ((f[8] >> 6) & 0x03)) as usize;
     let sfreq = ((f[8] >> 2) & 0x0F) as usize;
     // LFF is 2 bits at bit offset 85 → byte10 bits 2-1.
     let lff = (f[10] >> 1) & 0x03;
     let lfe = lff == 1 || lff == 2;
 
-    let sample_rate = DTS_SFREQ[sfreq];
+    let sample_rate = DTS_CORE_SR_VALID[sfreq];
     if sample_rate == 0 {
         return None;
     }
     // AMODE is a 6-bit field, so 16..=63 are reachable but RESERVED (ETSI TS 102 114) —
-    // no channel count or speaker mask is known for them. Refuse rather than guess: the
-    // old `unwrap_or(6)` invented a count the speaker mask could not match.
-    let base_ch = *DTS_AMODE_CH.get(amode)?;
+    // no channel count or speaker mask is known for them. Refuse rather than guess.
+    let base_ch = *DTS_AMODE_CHANNELS.get(amode)?;
     let mut channels = base_ch as u16 + lfe as u16;
     let mut channel_layout = dts_channel_layout(amode, lfe);
     // EXT_AUDIO_ID 0 (XCh) with EXT_AUDIO set, bits 80-83: a rear centre beside the core.
@@ -85,26 +74,25 @@ pub fn parse_dts(frame: &[u8]) -> Option<DtsConfig> {
     // DTS-HD extension substream sync after the core frame. It begins at byte core_size
     // (= fsize + 1): searching inside the compressed core would false-positive, mislabeling
     // dtsc as dtsh.
-    let ext_sync_start = (fsize as usize + 1).min(f.len());
     let has_extension = f
         .windows(4)
-        .skip(ext_sync_start)
-        .any(|w| w == DTS_EXSS_SYNC);
+        .skip(core_size.min(f.len()))
+        .any(|w| w == DTS_HD_EXT_SYNC);
 
     Some(DtsConfig {
         sample_rate,
         channels,
         amode: amode as u8,
         lfe,
-        core_size: fsize + 1,
-        frame_samples: (nblks + 1) * 32,
+        core_size: core_size as u32,
+        frame_samples: dts_core_samples(f),
         has_extension,
         channel_layout,
     })
 }
 
 // `ddts` ChannelLayout speaker mask per core AMODE (bit0=C, bit1=L/R,... bit15=Lhr/Rhr; paired
-// bits = two speakers). Must stay consistent with DTS_AMODE_CH.
+// bits = two speakers). Must stay consistent with DTS_AMODE_CHANNELS.
 const DTS_AMODE_LAYOUT: [u16; 16] = [
     0x0001, // 0  A                      → C
     0x0002, // 1  A + B (dual mono)      → L/R
@@ -137,7 +125,7 @@ pub fn dts_channel_layout(amode: usize, lfe: bool) -> u16 {
 // EXT_AUDIO_ID 2 (X96) with EXT_AUDIO set, bits 80-83: the core decodes at twice its rate
 // (ETSI TS 102 114 V1.6.1 Table 5-11).
 pub fn has_x96(frame: &[u8]) -> bool {
-    (frame.windows(4).position(|w| w == [0x7F, 0xFE, 0x80, 0x01]))
+    (frame.windows(4).position(|w| w == DTS_CORE_SYNC))
         .and_then(|at| frame.get(at + 10))
         .is_some_and(|b| b & 0xF0 == 0x50)
 }

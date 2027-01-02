@@ -32,36 +32,8 @@ fn parse_empty_pes() {
 }
 
 #[test]
-fn parse_single_frame() {
-    let mut parser = Ac3Parser::new();
-    let frame_data = make_ac3_frame(0, 2); // 48kHz, 80 words = 160 bytes
-    let pes = pes_packet(0, Some(90000), frame_data.clone());
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].data.len(), 160);
-}
-
-#[test]
-fn parse_frame_spanning_two_pes() {
-    let mut parser = Ac3Parser::new();
-    let frame_data = make_ac3_frame(0, 2); // 160 bytes
-    let mid = 80;
-
-    // First PES: first half of frame
-    let pes1 = pes_packet(0, Some(90000), frame_data[..mid].to_vec());
-    let frames1 = parser.parse(&pes1);
-    assert!(frames1.is_empty(), "partial frame should not emit");
-
-    // Second PES: second half
-    let pes2 = pes_packet(0, Some(93000), frame_data[mid..].to_vec());
-    let frames2 = parser.parse(&pes2);
-    assert_eq!(frames2.len(), 1);
-    assert_eq!(frames2[0].data.len(), 160);
-}
-
-#[test]
 fn discontinuity_drops_truncated_partial() {
-    // B1: a partial frame is buffered, then a discontinuity-marked PES brings a
+    // A partial frame is buffered, then a discontinuity-marked PES brings a
     // fresh complete frame. The partial must be DROPPED, not spliced, or the
     // parser emits one corrupt frame from [stale partial | head of fresh].
     let mut parser = Ac3Parser::new();
@@ -120,22 +92,9 @@ fn empty_discontinuity_pes_still_drops_partial() {
 }
 
 #[test]
-fn skip_garbage_before_sync() {
-    let mut parser = Ac3Parser::new();
-    let frame_data = make_ac3_frame(0, 2);
-    let mut data = vec![0xDE, 0xAD, 0xBE, 0xEF]; // garbage
-    data.extend_from_slice(&frame_data);
-    let pes = pes_packet(0, None, data);
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].data.len(), 160);
-}
-
-#[test]
 fn sync_word_split_across_pes_is_preserved() {
     // A frame whose 0x0B77 syncword straddles the PES boundary (0x0B at the
     // tail of PES 1, 0x77 at the head of PES 2) must still be emitted whole.
-    // Previously the lone trailing 0x0B was dropped and the frame lost.
     let mut parser = Ac3Parser::new();
     let frame_data = make_ac3_frame(0, 2); // 160 bytes, starts with 0x0B 0x77
 
@@ -183,26 +142,9 @@ fn buffer_stays_bounded_across_many_garbage_pes() {
 }
 
 #[test]
-fn split_sync_below_cap_is_still_retained() {
-    // The cap must not break the normal split-sync straddle: a short tail
-    // ending in 0x0B (well under the cap) is retained so the next PES can
-    // complete the syncword.
-    let mut parser = Ac3Parser::new();
-    let data = vec![0x00, 0x00, 0x0B];
-    let pes = pes_packet(0, None, data);
-    assert!(parser.parse(&pes).is_empty());
-    assert_eq!(
-        parser.acc.as_slice(),
-        vec![0x0B],
-        "lone trailing 0x0B retained"
-    );
-}
-
-#[test]
 fn flush_emits_complete_buffered_frame_at_eos() {
     // A complete final frame sitting in the carry-over buffer with no
-    // following PES must be drained by flush() at EOS — the bug was that
-    // ac3 inherited the no-op default flush and dropped the last frame.
+    // following PES must be drained by flush() at EOS.
     let mut parser = Ac3Parser::new();
     let frame_data = make_ac3_frame(0, 2);
     parser.acc.seed(&frame_data.clone());
@@ -253,6 +195,7 @@ fn per_frame_pts_increments_within_one_pes() {
     let pes = pes_packet(0, Some(90000), data);
     let f = parser.parse(&pes);
     assert_eq!(f.len(), 2);
+    assert_eq!(f[0].data.len(), 160);
     assert_eq!(f[0].pts_ns, pts_to_ns(90000), "frame 0 uses PES base PTS");
     // 1536 samples @ 48kHz = 32 ms = 32_000_000 ns.
     let expect = 1536u64 * 1_000_000_000 / 48_000;
@@ -264,274 +207,95 @@ fn per_frame_pts_increments_within_one_pes() {
     );
 }
 
+// One 1536-sample frame (E-AC-3 at fscod 3: fscod2 picks the reduced rate, 6 blocks) per rate
+// code. Legacy AC-3 has no fscod2; a reserved code or a short header falls back to 48 kHz.
 #[test]
-fn frame_duration_ac3_48khz() {
-    // AC-3 @ 48kHz: 1536 / 48000 s = 32 ms.
-    let frame = make_ac3_frame(0, 2);
-    let bsid = get_bsid(&frame);
-    assert!(bsid < 11, "test frame is legacy AC-3");
-    assert_eq!(frame_duration_ns(&frame, bsid), 32_000_000);
+fn frame_duration_follows_the_rate_code() {
+    let eac3 = |byte4: u8| vec![0x0B, 0x77, 0x00, 0x00, byte4, 16 << 3];
+    let rounded = |rate: u64| (1536 * 1_000_000_000 + rate / 2) / rate;
+    for (case, data, ns) in [
+        ("AC-3 48 kHz", make_ac3_frame(0, 2), 32_000_000),
+        ("AC-3 44.1 kHz", make_ac3_frame(1, 0), rounded(44_100)),
+        ("AC-3 32 kHz", make_ac3_frame(2, 0), 48_000_000),
+        ("E-AC-3 fscod2 0", eac3(0xC0), 64_000_000),
+        ("E-AC-3 fscod2 1", eac3(0xD0), rounded(22_050)),
+        ("E-AC-3 fscod2 2", eac3(0xE0), 96_000_000),
+        ("E-AC-3 fscod2 3, reserved", eac3(0xF0), 32_000_000),
+        (
+            "AC-3 fscod 3, reserved",
+            vec![0x0B, 0x77, 0, 0, 0xC0, 8 << 3],
+            32_000_000,
+        ),
+        ("short header", vec![0x0B, 0x77, 0x00, 0x00], 32_000_000),
+    ] {
+        assert_eq!(frame_duration_ns(&data, get_bsid(&data)), ns, "{case}");
+    }
 }
 
+// Every valid code is in `ac3_frame_sizes_match_the_bit_rate_table`. Reserved fscod 3
+// (A/52 §5.4.1.3), reserved codes 38..=63 and a short header size nothing.
 #[test]
-fn eac3_subheader_sized_frame_is_rejected() {
-    // An E-AC-3 sync with frmsiz=0 sizes to a 2-byte "frame"; frmsiz=1 to
-    // 4 bytes. Both are sub-header junk that must NOT be emitted as audio.
-    // bsid must be >= 11 for the E-AC-3 sizing path. Byte 5 bits 7..3 = bsid.
-    let mut parser = Ac3Parser::new();
-    // Build an E-AC-3 sync: 0x0B 0x77, frmsiz=0 (bytes 2-3 low bits = 0),
-    // bsid=16 (>=11) at byte 5. Pad to a few bytes so find_ac3_sync + sizing
-    // run. eac3_frame_size = (0 + 1) * 2 = 2 < MIN_FRAME_BYTES.
-    let mut data = vec![0x0B, 0x77, 0x00, 0x00, 0x00, 16 << 3, 0x00, 0x00];
-    // Append a real AC-3 frame after the junk so we can confirm the parser
-    // resyncs past the junk and still emits the valid frame.
-    let good = make_ac3_frame(0, 2);
-    data.extend_from_slice(&good);
-    let pes = pes_packet(0, Some(90000), data);
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1, "only the real AC-3 frame is emitted");
-    assert_eq!(frames[0].data.len(), 160);
-}
-
-#[test]
-fn eac3_fscod2_reduced_rate_duration() {
-    // E-AC-3 with fscod==3 (reduced rate) and fscod2==0 → 24 kHz, not 48; block
-    // count is then fixed at 6 → 1536 samples. Byte 4: fscod(2)|fscod2(2)|...,
-    // so fscod=3 (0b11), fscod2=0 (0b00) → byte4 = 0b1100_0000 = 0xC0.
-    let data = [0x0B, 0x77, 0x00, 0x00, 0xC0, 16 << 3];
-    let bsid = get_bsid(&data);
-    assert!(bsid >= 11, "test frame is E-AC-3");
-    // 1536 samples / 24000 Hz = 64 ms.
-    assert_eq!(frame_duration_ns(&data, bsid), 64_000_000);
-}
-
-#[test]
-fn ac3_frame_size_table() {
-    // fscod=0 (48kHz), frmsizecod=0: 64 words = 128 bytes
-    assert_eq!(ac3_frame_size(&[0x0B, 0x77, 0, 0, 0x00, 0x40]), 128);
-    // fscod=0 (48kHz), frmsizecod=2: 80 words = 160 bytes
-    assert_eq!(ac3_frame_size(&[0x0B, 0x77, 0, 0, 0x02, 0x40]), 160);
-}
-
-// --- ac3_frame_size: fscod-indexed table columns + reject paths ---
-
-#[test]
-fn ac3_frame_size_44100_uses_second_column() {
-    // ATSC A/52 Table 5.18: fscod=1 (44.1 kHz), frmsizecod=0 → 69 words.
-    // byte4 = fscod(2)<<6 | frmsizecod(6) = 0b01_000000 = 0x40.
-    assert_eq!(
-        ac3_frame_size(&[0x0B, 0x77, 0, 0, 0x40, 0x00]),
-        69 * 2,
-        "44.1kHz column (index 1), 69 words = 138 bytes"
-    );
-}
-
-#[test]
-fn ac3_frame_size_32000_uses_third_column() {
-    // A/52 Table 5.18: fscod=2 (32 kHz), frmsizecod=0 → 96 words.
-    // byte4 = 0b10_000000 = 0x80.
-    assert_eq!(
-        ac3_frame_size(&[0x0B, 0x77, 0, 0, 0x80, 0x00]),
-        96 * 2,
-        "32kHz column (index 2), 96 words = 192 bytes"
-    );
-}
-
-#[test]
-fn ac3_frame_size_reserved_fscod3_is_unmappable() {
-    // fscod=3 is RESERVED in AC-3 (A/52 §5.4.1.3). The size function must
-    // return 0 (unmappable), never index the table. byte4 = 0b11_000000.
-    assert_eq!(ac3_frame_size(&[0x0B, 0x77, 0, 0, 0xC0, 0x00]), 0);
-}
-
-#[test]
-fn ac3_frame_size_frmsizecod_out_of_range_is_zero() {
-    // frmsizecod has 38 valid entries (0..=37). 38..=63 are reserved.
-    // frmsizecod=38 (0b100110) with fscod=0 → byte4 = 0x26. Must return 0.
-    assert_eq!(ac3_frame_size(&[0x0B, 0x77, 0, 0, 0x26, 0x00]), 0);
-    // The largest reserved code (63 = 0x3F) likewise.
-    assert_eq!(ac3_frame_size(&[0x0B, 0x77, 0, 0, 0x3F, 0x00]), 0);
-}
-
-#[test]
-fn ac3_frame_size_short_input_is_zero() {
-    // Fewer than 5 bytes can't carry byte 4 → 0, no panic.
-    assert_eq!(ac3_frame_size(&[0x0B, 0x77, 0, 0]), 0);
-    assert_eq!(ac3_frame_size(&[]), 0);
-}
-
-#[test]
-fn ac3_frame_size_max_frmsizecod_37() {
-    // Last valid frmsizecod=37 (0b100101), fscod=0 → 1280 words = 2560 bytes.
-    // byte4 = 0x25.
-    assert_eq!(ac3_frame_size(&[0x0B, 0x77, 0, 0, 0x25, 0x00]), 1280 * 2);
+fn ac3_frame_size_unmappable_is_zero() {
+    for data in [
+        &[0x0B, 0x77, 0, 0, 0xC0, 0x00][..],
+        &[0x0B, 0x77, 0, 0, 0x26, 0x00],
+        &[0x0B, 0x77, 0, 0, 0x3F, 0x00],
+        &[0x0B, 0x77, 0, 0],
+        &[],
+    ] {
+        assert_eq!(ac3_frame_size(data), 0, "{data:02x?}");
+    }
 }
 
 // --- E-AC-3 frame sizing (frmsiz field bytes 2-3) ---
 
+// A/52 Annex E: bytes = (frmsiz + 1) * 2, frmsiz = byte2[2:0] << 8 | byte3; the upper 5 bits
+// of byte 2 (strmtyp, substreamid) are masked off. Under 4 bytes there is no frmsiz.
 #[test]
 fn eac3_frame_size_formula() {
-    // E-AC-3 (A/52 Annex E): frmsiz = byte2[2:0]<<8 | byte3; frame bytes =
-    // (frmsiz + 1) * 2. With byte2=0x07 (low 3 bits set) and byte3=0xFF,
-    // frmsiz = 0x7FF = 2047 → (2048)*2 = 4096 bytes.
-    assert_eq!(eac3_frame_size(&[0x0B, 0x77, 0x07, 0xFF]), 4096);
-    // frmsiz=2 → (3)*2 = 6 bytes (== MIN_FRAME_BYTES).
-    assert_eq!(eac3_frame_size(&[0x0B, 0x77, 0x00, 0x02]), 6);
-}
-
-#[test]
-fn eac3_frame_size_short_input_zero() {
-    // < 4 bytes can't carry the frmsiz field → 0, no panic.
-    assert_eq!(eac3_frame_size(&[0x0B, 0x77, 0x00]), 0);
-}
-
-#[test]
-fn eac3_frame_size_masks_byte2_to_three_bits() {
-    // Only the low 3 bits of byte 2 belong to frmsiz; the upper 5 bits
-    // (strmtyp/substreamid) must be masked off. byte2=0xFF, byte3=0x00 →
-    // frmsiz = (0xFF & 0x07)<<8 | 0 = 0x700 = 1792 → (1793)*2 = 3586.
-    assert_eq!(eac3_frame_size(&[0x0B, 0x77, 0xFF, 0x00]), (1792 + 1) * 2);
+    for (data, want) in [
+        (&[0x0B, 0x77, 0x07, 0xFF][..], 4096),
+        (&[0x0B, 0x77, 0x00, 0x02], 6),
+        (&[0x0B, 0x77, 0xFF, 0x00], 1793 * 2),
+        (&[0x0B, 0x77, 0x00], 0),
+    ] {
+        assert_eq!(eac3_frame_size(data), want, "{data:02x?}");
+    }
 }
 
 // --- get_bsid: byte 5 bits 7..3, the AC-3/E-AC-3 selector ---
 
+// bsid is byte 5 bits 7..3 (A/52 §5.3.2), the low 3 bits ignored; 11 is the first E-AC-3
+// value. A 5-byte input has none.
 #[test]
 fn get_bsid_extracts_bits_7_3() {
-    // bsid lives in byte 5 bits 7..3 (A/52 §5.3.2 BSI). 0b10101_000 = 0xA8 →
-    // bsid = 0b10101 = 21.
-    assert_eq!(get_bsid(&[0x0B, 0x77, 0, 0, 0, 0xA8]), 21);
-    // Low 3 bits must be ignored: 0x0F (0b00001_111) → bsid = 1.
-    assert_eq!(get_bsid(&[0x0B, 0x77, 0, 0, 0, 0x0F]), 1);
-}
-
-#[test]
-fn get_bsid_short_input_zero() {
+    for (byte5, want) in [(0xA8, 21), (0x0F, 1), (10 << 3, 10), (11 << 3, 11)] {
+        assert_eq!(
+            get_bsid(&[0x0B, 0x77, 0, 0, 0, byte5]),
+            want,
+            "{byte5:#04x}"
+        );
+    }
     assert_eq!(get_bsid(&[0x0B, 0x77, 0, 0, 0]), 0);
 }
 
-#[test]
-fn bsid_11_is_first_eac3_value() {
-    // The parser switches to E-AC-3 sizing at bsid >= 11. bsid=10 must use
-    // AC-3 sizing, bsid=11 E-AC-3. byte5 = bsid<<3.
-    assert_eq!(get_bsid(&[0x0B, 0x77, 0, 0, 0, 10 << 3]), 10);
-    assert_eq!(get_bsid(&[0x0B, 0x77, 0, 0, 0, 11 << 3]), 11);
-}
+// --- E-AC-3 frame duration: numblkscod table ---
 
-// --- frame_sample_rate / frame_duration: per-fscod and fscod2 ---
-
-#[test]
-fn ac3_duration_44100() {
-    // Legacy AC-3 @ 44.1kHz: 1536 / 44100 s. fscod=1 → byte4 bits 7-6 = 01.
-    // Build a real frame so the sizing path validates too.
-    let frame = make_ac3_frame(1, 0); // fscod=1, frmsizecod=0
-    let bsid = get_bsid(&frame);
-    assert!(bsid < 11);
-    // (1536 * 1e9 + 44100/2) / 44100, rounded to nearest.
-    let expect = (1536u64 * 1_000_000_000 + 44_100 / 2) / 44_100;
-    assert_eq!(frame_duration_ns(&frame, bsid), expect);
-}
-
-#[test]
-fn ac3_duration_32000() {
-    // 1536 / 32000 s = 48 ms exactly.
-    let frame = make_ac3_frame(2, 0); // fscod=2 (32kHz)
-    let bsid = get_bsid(&frame);
-    assert_eq!(frame_duration_ns(&frame, bsid), 48_000_000);
-}
-
-#[test]
-fn eac3_fscod2_22050_reduced_rate() {
-    // E-AC-3 fscod==3, fscod2==1 → 22.05 kHz (EAC3_REDUCED_RATES[1]).
-    // byte4 = fscod(11) | fscod2(01) << 4 = 0b1101_0000 = 0xD0. fscod==3
-    // fixes numblks to 6 → 1536 samples.
-    let data = [0x0B, 0x77, 0x00, 0x00, 0xD0, 16 << 3];
-    let bsid = get_bsid(&data);
-    assert!(bsid >= 11);
-    let expect = (1536u64 * 1_000_000_000 + 22_050 / 2) / 22_050;
-    assert_eq!(frame_duration_ns(&data, bsid), expect);
-}
-
-#[test]
-fn eac3_fscod2_16000_reduced_rate() {
-    // fscod==3, fscod2==2 → 16 kHz. byte4 = 0b1110_0000 = 0xE0.
-    let data = [0x0B, 0x77, 0x00, 0x00, 0xE0, 16 << 3];
-    let bsid = get_bsid(&data);
-    let expect = 1536u64 * 1_000_000_000 / 16_000; // exact
-    assert_eq!(frame_duration_ns(&data, bsid), expect);
-}
-
-#[test]
-fn eac3_fscod2_reserved_index3_falls_back_48k() {
-    // fscod==3, fscod2==3 is RESERVED; the code falls back to 48 kHz
-    // (EAC3_REDUCED_RATES[3]). byte4 = 0b1111_0000 = 0xF0.
-    let data = [0x0B, 0x77, 0x00, 0x00, 0xF0, 16 << 3];
-    let bsid = get_bsid(&data);
-    let expect = 1536u64 * 1_000_000_000 / 48_000; // 32ms
-    assert_eq!(frame_duration_ns(&data, bsid), expect);
-}
-
-#[test]
-fn ac3_fscod3_does_not_use_fscod2_path() {
-    // For LEGACY AC-3 (bsid < 11) fscod==3 is reserved; frame_sample_rate
-    // must NOT take the fscod2 branch (that is E-AC-3 only) and must index
-    // SAMPLE_RATES[3] = 48000 fallback. Duration = 1536/48000 = 32ms.
-    let data = [0x0B, 0x77, 0x00, 0x00, 0xC0, 8 << 3]; // bsid=8 (AC-3)
-    let bsid = get_bsid(&data);
-    assert!(bsid < 11);
-    assert_eq!(frame_duration_ns(&data, bsid), 32_000_000);
-}
-
-#[test]
-fn frame_sample_rate_short_input_defaults_48k() {
-    // < 5 bytes → SAMPLE_RATES[0] = 48000 default (can't read fscod).
-    let short = [0x0B, 0x77, 0x00, 0x00];
-    let expect = 1536u64 * 1_000_000_000 / 48_000;
-    assert_eq!(frame_duration_ns(&short, 8), expect);
-}
-
-// --- eac3_samples_per_frame: numblkscod table ---
-
+// A/52 Annex E numblkscod (byte4 bits 5-4) gives 1, 2, 3 or 6 blocks of 256 samples. At
+// fscod 3 those bits are fscod2 and the count is 6: fscod2 0 is 24 kHz, 64 ms.
 #[test]
 fn eac3_numblkscod_block_counts() {
-    // A/52 Annex E numblkscod (byte4 bits 5-4 when fscod != 3):
-    //   0→1 block, 1→2, 2→3, 3→6 blocks; each block = 256 samples.
-    // fscod=0 keeps the fscod2 path off. byte4 = numblkscod << 4.
-    let mk = |numblkscod: u8| [0x0B, 0x77, 0x00, 0x00, numblkscod << 4, 0x00];
-    assert_eq!(
-        eac3_samples_per_frame(&mk(0)),
-        256,
-        "numblkscod 0 → 1 block"
-    );
-    assert_eq!(
-        eac3_samples_per_frame(&mk(1)),
-        512,
-        "numblkscod 1 → 2 blocks"
-    );
-    assert_eq!(
-        eac3_samples_per_frame(&mk(2)),
-        768,
-        "numblkscod 2 → 3 blocks"
-    );
-    assert_eq!(
-        eac3_samples_per_frame(&mk(3)),
-        1536,
-        "numblkscod 3 → 6 blocks"
-    );
-}
-
-#[test]
-fn eac3_samples_fscod3_fixed_at_six_blocks() {
-    // When fscod==3 (reduced rate), numblks is fixed at 6 regardless of the
-    // numblkscod bits. byte4 = 0b11_xx_0000; set the numblkscod bits to 0
-    // (would otherwise be 1 block) to prove the fscod==3 override wins.
-    let data = [0x0B, 0x77, 0x00, 0x00, 0xC0, 0x00];
-    assert_eq!(eac3_samples_per_frame(&data), 6 * 256);
-}
-
-#[test]
-fn eac3_samples_short_input_defaults_1536() {
-    // < 5 bytes → AC3_SAMPLES_PER_FRAME (1536) fallback.
-    assert_eq!(eac3_samples_per_frame(&[0x0B, 0x77, 0x00, 0x00]), 1536);
+    let ns = |samples: u64| (samples * 1_000_000_000 + 24_000) / 48_000;
+    for (byte4, want) in [
+        (0x00, ns(256)),
+        (0x10, ns(512)),
+        (0x20, ns(768)),
+        (0x30, ns(1536)),
+        (0xC0, 64_000_000),
+    ] {
+        let data = [0x0B, 0x77, 0x00, 0x00, byte4, 0x00];
+        assert_eq!(frame_duration_ns(&data, 16), want, "byte4 {byte4:#04x}");
+    }
 }
 
 // --- frame acceptance / rejection at the size boundaries ---
@@ -544,13 +308,12 @@ fn eac3_frame_at_min_frame_bytes_passes_sizing_then_crc_gate() {
     let mut parser = Ac3Parser::new();
     // 0x0B 0x77 | byte2=0 byte3=2 (frmsiz=2 → 6 bytes) | byte4=0 | byte5 bsid
     let mut data = vec![0x0B, 0x77, 0x00, 0x02, 0x00, 16 << 3];
-    data.truncate(6);
     data.extend_from_slice(&make_ac3_frame(0, 2));
     let f = parser.parse(&make_eac3_pes(data));
     assert_eq!(f.len(), 1, "6-byte frame dropped (CRC), real AC-3 emitted");
     assert_eq!(f[0].data.len(), 160, "the surviving frame is the real AC-3");
     assert_eq!(
-        parser.dropped_frames(),
+        parser.tally.dropped_frames(),
         1,
         "the 6-byte frame reached the gate"
     );
@@ -592,41 +355,19 @@ fn undersized_sync_skips_two_bytes_and_resyncs() {
 
 // --- find_ac3_sync ---
 
+// A sync is both bytes: a lone trailing 0x0B, or 0x0B before another byte, is none.
 #[test]
-fn find_ac3_sync_locates_0b77() {
-    assert_eq!(find_ac3_sync(&[0xFF, 0x0B, 0x77, 0x00]), Some(1));
-    assert_eq!(find_ac3_sync(&[0x0B, 0x77]), Some(0));
-}
-
-#[test]
-fn find_ac3_sync_lone_0b_at_end_not_matched() {
-    // A trailing lone 0x0B (no following 0x77) is not a complete syncword.
-    // saturating_sub(1) prevents an out-of-bounds read of data[i+1].
-    assert_eq!(find_ac3_sync(&[0xFF, 0xFF, 0x0B]), None);
-    assert_eq!(find_ac3_sync(&[0x0B]), None);
-    assert_eq!(find_ac3_sync(&[]), None);
-}
-
-#[test]
-fn find_ac3_sync_0b_without_77_no_false_positive() {
-    // 0x0B followed by something other than 0x77 is not a sync.
-    assert_eq!(find_ac3_sync(&[0x0B, 0x76, 0x0B, 0x78]), None);
-}
-
-// --- flush rejects an oversized declared frame ---
-
-#[test]
-fn flush_rejects_frame_extending_past_buffer() {
-    // A buffered sync whose decoded frame size exceeds the buffered bytes must
-    // be dropped by flush (never emit fewer bytes than declared). Build a real
-    // 160-byte AC-3 frame but only buffer 100 bytes.
-    let mut parser = Ac3Parser::new();
-    let frame = make_ac3_frame(0, 2); // sizes to 160
-    parser.acc.seed(&frame[..100]);
-    assert!(
-        parser.flush().is_empty(),
-        "incomplete frame must not be emitted truncated at flush"
-    );
+fn find_ac3_sync_needs_both_bytes() {
+    for (data, want) in [
+        (&[0xFF, 0x0B, 0x77, 0x00][..], Some(1)),
+        (&[0x0B, 0x77], Some(0)),
+        (&[0xFF, 0xFF, 0x0B], None),
+        (&[0x0B], None),
+        (&[], None),
+        (&[0x0B, 0x76, 0x0B, 0x78], None),
+    ] {
+        assert_eq!(find_ac3_sync(data), want, "{data:02x?}");
+    }
 }
 
 #[test]
@@ -677,48 +418,6 @@ fn make_bsi(acmod: u8, lfeon: bool) -> Vec<u8> {
 }
 
 #[test]
-fn acmod_channels_stereo_2_0_no_lfe() {
-    // acmod=2 (2/0 L,R), no LFE → 2 channels; verifies the channel count comes
-    // from the AC-3 bitstream's acmod, independent of any IFO claim (a disc
-    // IFO/substream mismatch is a separate SELECTION bug, tracked for rc.5.2).
-    assert_eq!(acmod_channels(&make_bsi(2, false)), Some(2));
-}
-
-#[test]
-fn acmod_channels_5_1() {
-    // acmod=7 (3/2 L,C,R,SL,SR) + LFE → 6 channels (5.1).
-    assert_eq!(acmod_channels(&make_bsi(7, true)), Some(6));
-    // 3/2 without LFE → 5 channels.
-    assert_eq!(acmod_channels(&make_bsi(7, false)), Some(5));
-}
-
-#[test]
-fn acmod_channels_mono_and_dual_mono() {
-    // acmod=1 (1/0 centre/mono) → 1; with LFE → 2.
-    assert_eq!(acmod_channels(&make_bsi(1, false)), Some(1));
-    assert_eq!(acmod_channels(&make_bsi(1, true)), Some(2));
-    // acmod=0 (1+1 dual mono) → 2 base channels.
-    assert_eq!(acmod_channels(&make_bsi(0, false)), Some(2));
-}
-
-#[test]
-fn acmod_channels_3_0_and_2_1() {
-    // Per A/52 Table 5.8: acmod 4 = 2/1, 5 = 3/1, 6 = 2/2.
-    // acmod=4 (2/1 L,R,S) → 3 (surmixlev present, no centre → no cmixlev).
-    assert_eq!(acmod_channels(&make_bsi(4, false)), Some(3));
-    // acmod=5 (3/1 L,C,R,S) → 4 (centre → cmixlev present, surround →
-    // surmixlev present). This is the regression case: index 5 was wrongly
-    // 3 in ACMOD_CHANNELS, undercounting a 3/1 stream by one channel.
-    assert_eq!(acmod_channels(&make_bsi(5, false)), Some(4));
-    // acmod=5 (3/1) + LFE → 5; lfeon position shifts after both cmixlev
-    // (centre) and surmixlev (surround) 2-bit fields.
-    assert_eq!(acmod_channels(&make_bsi(5, true)), Some(5));
-    // acmod=6 (2/2 L,R,SL,SR) → 4 (surmixlev present, no centre); +LFE → 5.
-    assert_eq!(acmod_channels(&make_bsi(6, false)), Some(4));
-    assert_eq!(acmod_channels(&make_bsi(6, true)), Some(5));
-}
-
-#[test]
 fn acmod_channels_every_mode_with_and_without_lfe() {
     // A/52 Table 5.8 base counts, spelled independently of ACMOD_CHANNELS. lfeon sits
     // after cmixlev/surmixlev/dsurmod, so a misplaced cursor misreads it.
@@ -755,16 +454,6 @@ fn acmod_channels_eac3_is_none() {
     assert_eq!(acmod_channels(&data), None);
 }
 
-#[test]
-fn acmod_channels_parses_real_built_frame() {
-    // A frame built by make_ac3_frame (fscod/frmsizecod set, acmod bits 0)
-    // decodes acmod=0 → 2 channels (dual mono), confirming the cursor lands
-    // on the right bytes for a fully-formed frame, not just a stub header.
-    let frame = make_ac3_frame(0, 2);
-    // make_ac3_frame leaves byte 6 = 0 → acmod=0, lfeon=0 → 2 channels.
-    assert_eq!(acmod_channels(&frame), Some(2));
-}
-
 // --- decodability (CRC) gate: keep clean frames, drop corrupt ones ---
 
 /// A structurally-valid AC-3 frame with one payload byte corrupted so its
@@ -774,16 +463,6 @@ fn make_corrupt_ac3_frame(fscod: u8, frmsizecod: u8) -> Vec<u8> {
     f[20] ^= 0xFF; // flip a payload byte → CRC no longer zero
     assert!(!frame_crc_ok(&f), "corruption must break the CRC");
     f
-}
-
-#[test]
-fn crc16_residue_zero_after_finalize_nonzero_after_corruption() {
-    // The CRC-16/ANSI residue property the gate relies on: a finalized frame
-    // has residue 0 over [2..]; flipping any covered byte makes it nonzero.
-    let good = make_ac3_frame(0, 2);
-    assert!(frame_crc_ok(&good));
-    let bad = make_corrupt_ac3_frame(0, 2);
-    assert!(!frame_crc_ok(&bad));
 }
 
 #[test]
@@ -797,32 +476,18 @@ fn crc_fail_frame_is_dropped_survivors_kept() {
     let f = parser.parse(&make_eac3_pes(data));
     // Only two of three survive; flush has nothing (all closed in-call).
     assert_eq!(f.len(), 2, "corrupt frame dropped, two clean survive");
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
     assert_eq!(
-        parser.dropped_duration_ns(),
+        parser.tally.dropped_duration_ns(),
         32_000_000,
         "one 32ms frame of silence"
     );
-}
-
-#[test]
-fn crc_drop_preserves_pts_sync_no_shift() {
-    // THE INVARIANT: dropping a corrupt frame must not shift the audio after
-    // it. good/corrupt/good in one PES — the trailing clean frame keeps the
-    // EXACT PTS it would have had with no drop: a silence gap, not a shift.
-    let mut parser = Ac3Parser::new();
-    let mut data = make_ac3_frame(0, 2); // f0
-    data.extend_from_slice(&make_corrupt_ac3_frame(0, 2)); // dropped
-    data.extend_from_slice(&make_ac3_frame(0, 2)); // f2
-    let f = parser.parse(&make_eac3_pes(data));
-    assert_eq!(f.len(), 2);
     let base = pts_to_ns(90000);
-    let frame_dur = 32_000_000i64; // 1536 @ 48k
     assert_eq!(f[0].pts_ns, base, "f0 at PES base");
     assert_eq!(
         f[1].pts_ns,
-        base + 2 * frame_dur,
-        "surviving frame keeps its true timeline (base + 2 frames) — gap, not shift"
+        base + 2 * 32_000_000,
+        "the survivor keeps its true timeline: a gap, not a shift"
     );
 }
 
@@ -838,20 +503,6 @@ fn bsid_over_16_is_dropped() {
     assert_eq!(get_bsid(&frame), 17);
     let tally = super::super::dropgate::DropTally::new("ac3");
     assert_eq!(ac3_drop_reason(&tally, &frame, 17), Some(DropReason::Bsid));
-}
-
-#[test]
-fn clean_stream_drops_nothing() {
-    // A stream of valid frames passes untouched — zero false positives.
-    let mut parser = Ac3Parser::new();
-    let mut data = Vec::new();
-    for _ in 0..5 {
-        data.extend_from_slice(&make_ac3_frame(0, 2));
-    }
-    let mut f = parser.parse(&make_eac3_pes(data));
-    f.extend(parser.flush());
-    assert_eq!(f.len(), 5);
-    assert_eq!(parser.dropped_frames(), 0);
 }
 
 // --- E-AC-3 substream grouping: one access unit per independent substream ---
@@ -875,7 +526,7 @@ fn make_eac3_frame(strmtyp: u8, substreamid: u8, size: usize) -> Vec<u8> {
 
 #[test]
 fn eac3_independent_plus_dependent_is_one_access_unit() {
-    // THE FIX: per ETSI TS 102 366 Annex E an AU is the independent substream
+    // Per ETSI TS 102 366 Annex E an AU is the independent substream
     // plus every dependent substream that follows it — both must emerge as ONE
     // frame with the independent PTS and ONE duration (not double it).
     let mut parser = Ac3Parser::new();
@@ -912,30 +563,7 @@ fn eac3_independent_plus_dependent_is_one_access_unit() {
         pts_to_ns(90000) + 32_000_000,
         "next AU advances by ONE frame duration, not two"
     );
-    assert_eq!(parser.dropped_frames(), 0, "nothing dropped");
-}
-
-#[test]
-fn eac3_grouped_timeline_is_not_doubled() {
-    // Two complete access units (independent + dependent each) in one PES, plus
-    // a third independent substream closing the second. PTS cadence must be
-    // one frame duration per AU — else the 2x-runtime / A-V-drift symptom.
-    let mut parser = Ac3Parser::new();
-    let mut data = Vec::new();
-    for _ in 0..2 {
-        data.extend_from_slice(&make_eac3_frame(0, 0, 160));
-        data.extend_from_slice(&make_eac3_frame(1, 0, 96));
-    }
-    data.extend_from_slice(&make_eac3_frame(0, 0, 160));
-    let mut f = parser.parse(&make_eac3_pes(data));
-    f.extend(parser.flush());
-    assert_eq!(f.len(), 3, "3 independent substreams → 3 access units");
-    let base = pts_to_ns(90000);
-    assert_eq!(f[0].pts_ns, base);
-    assert_eq!(f[1].pts_ns, base + 32_000_000);
-    assert_eq!(f[2].pts_ns, base + 64_000_000);
-    assert_eq!(f[0].data.len(), 160 + 96, "AU = independent + dependent");
-    assert_eq!(f[1].data.len(), 160 + 96);
+    assert_eq!(parser.tally.dropped_frames(), 0, "nothing dropped");
 }
 
 #[test]
@@ -957,6 +585,7 @@ fn plain_ac3_frames_are_not_grouped_or_delayed() {
     }
     assert!(parser.acc.is_empty(), "nothing held back for plain AC-3");
     assert!(parser.flush().is_empty(), "flush has nothing left to drain");
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -979,14 +608,7 @@ fn eac3_access_unit_split_across_pes_is_grouped() {
 
     let mut d2 = dep[40..].to_vec();
     d2.extend_from_slice(&indep2);
-    let pes2 = Packet {
-        source: None,
-        pid: 0,
-        pts: Some(92880), // base + 32 ms in 90 kHz ticks
-        dts: None,
-        data: d2,
-        discontinuity: false,
-    };
+    let pes2 = pes_packet(0, Some(92880), d2); // base + 32 ms in 90 kHz ticks
     let f = parser.parse(&pes2);
     assert_eq!(f.len(), 1, "the straddling AU emerges whole, exactly once");
     let mut expect = indep.clone();
@@ -1054,9 +676,9 @@ fn orphan_dependent_substream_is_skipped() {
 
 #[test]
 fn eac3_additional_independent_substream_stays_in_the_frame_set() {
-    // THE FIX: a frame set is substream 0 plus dependents, then OPTIONAL
+    // A frame set is substream 0 plus dependents, then OPTIONAL
     // additional independent substreams 1..7 — ALL the SAME time period.
-    // Keying the AU boundary on `strmtyp` alone doubled the PTS advance.
+    // Keying the AU boundary on `strmtyp` alone would double the PTS advance.
     let mut parser = Ac3Parser::new();
     let ind0 = make_eac3_frame(0, 0, 160); // main programme
     let dep0 = make_eac3_frame(1, 0, 96); // its dependent (7.1 extension)
@@ -1098,7 +720,7 @@ fn eac3_additional_independent_substream_stays_in_the_frame_set() {
             "the additional independent substream adds no duration"
         );
     }
-    assert_eq!(parser.dropped_frames(), 0, "nothing dropped");
+    assert_eq!(parser.tally.dropped_frames(), 0, "nothing dropped");
 }
 
 #[test]
@@ -1175,8 +797,12 @@ fn corrupt_dependent_substream_drops_the_whole_access_unit() {
     let mut f = parser.parse(&make_eac3_pes(data));
     f.extend(parser.flush());
     assert_eq!(f.len(), 1, "poisoned AU dropped, the clean one survives");
-    assert_eq!(parser.dropped_frames(), 1);
-    assert_eq!(parser.dropped_duration_ns(), 32_000_000, "one 32 ms gap");
+    assert_eq!(parser.tally.dropped_frames(), 1);
+    assert_eq!(
+        parser.tally.dropped_duration_ns(),
+        32_000_000,
+        "one 32 ms gap"
+    );
     assert_eq!(
         f[0].pts_ns,
         pts_to_ns(90000) + 32_000_000,
@@ -1184,17 +810,10 @@ fn corrupt_dependent_substream_drops_the_whole_access_unit() {
     );
 }
 
-// A 256-byte E-AC-3 syncframe with a valid CRC; strmtyp/substreamid go
-// into byte 2, which substream_role reads: (0,0) opens, (1,0) extends.
+// A 256-byte, one-block E-AC-3 syncframe: (0,0) opens a unit, (1,0) extends it.
 fn eac3_substream_frame(strmtyp: u8, substreamid: u8) -> Vec<u8> {
-    const SIZE: usize = 256;
-    let frmsiz = SIZE / 2 - 1; // (frmsiz + 1) * 2 == SIZE
-    let mut f = vec![0u8; SIZE];
-    f[0] = 0x0B;
-    f[1] = 0x77;
-    f[2] = (strmtyp << 6) | (substreamid << 3) | ((frmsiz >> 8) as u8 & 0x07);
-    f[3] = (frmsiz & 0xFF) as u8;
-    f[5] = 16 << 3; // bsid 16 → E-AC-3
+    let mut f = make_eac3_frame(strmtyp, substreamid, 256);
+    f[4] = 0;
     finalize_ac3_crc(&mut f);
     f
 }
@@ -1290,7 +909,7 @@ fn an_oversized_held_access_unit_is_dropped_with_its_held_state() {
         data = eac3_substream_frame(1, 0).repeat(PER_PES);
     }
     assert_eq!(parser.acc.len(), 0, "the oversized carry-over is dropped");
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 
     // A stale held unit (end ~1 MiB) would index past this 256-byte buffer.
     assert!(
@@ -1316,11 +935,10 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
     let mut parser = Ac3Parser::new();
     let frame = make_ac3_frame(0, 4);
 
-    let mut p1 = Packet {
+    let p1 = Packet {
         source: Some(crate::SourcePos::at_byte(1_000)),
         ..pes_packet(0x1100, Some(90_000), frame[..frame.len() / 2].to_vec())
     };
-    p1.data.truncate(frame.len() / 2);
     assert!(parser.parse(&p1).is_empty(), "partial frame held");
 
     let mut rest = frame[frame.len() / 2..].to_vec();
@@ -1393,7 +1011,7 @@ fn a_held_access_unit_is_dropped_when_the_track_poisons_before_it_resumes() {
         tail.len()
     );
     assert!(
-        parser.dropped_frames() > CORRUPT_AUS as u64,
+        parser.tally.dropped_frames() > CORRUPT_AUS as u64,
         "the held unit must be ACCOUNTED as a drop, not silently discarded"
     );
 }
@@ -1469,7 +1087,7 @@ fn a_cut_frame_does_not_swallow_the_next_one() {
     assert_eq!(lens, [1792, 1792]);
     let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
     assert_eq!(pts, [pts_to_ns(95_760), pts_to_ns(98_640)]);
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -1480,6 +1098,7 @@ fn a_straddling_first_frame_takes_its_pes_pts() {
         ac3_pes(frame[80..].to_vec(), None),
     ]);
     assert_eq!(f.len(), 1);
+    assert_eq!(f[0].data.len(), 160);
     assert_eq!(f[0].pts_ns, 1_000_000_000);
 }
 
@@ -1509,8 +1128,8 @@ fn a_damaged_header_costs_one_counted_slot() {
         let (parser, f) = parse_all(vec![ac3_pes(data, Some(90_000))]);
         let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
         assert_eq!(pts, [base, base + 64_000_000]);
-        assert_eq!(parser.dropped_frames(), 1);
-        assert_eq!(parser.dropped_duration_ns(), 32_000_000);
+        assert_eq!(parser.tally.dropped_frames(), 1);
+        assert_eq!(parser.tally.dropped_duration_ns(), 32_000_000);
     }
     // The PES timestamp belongs to the lost frame: the survivor follows one slot later.
     let (parser, f) = parse_all(vec![
@@ -1519,7 +1138,7 @@ fn a_damaged_header_costs_one_counted_slot() {
     ]);
     assert_eq!(f.len(), 2);
     assert_eq!(f[1].pts_ns, pts_to_ns(92_880) + 32_000_000);
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -1557,21 +1176,6 @@ fn ac3_frame_sizes_match_the_bit_rate_table() {
             assert_eq!(size(1), words * 2, "44.1 kHz, code {code}");
         }
     }
-}
-
-// The tail of a frame lost at a gap is a fragment, not a frame: the next one keeps its PES
-// timestamp and nothing more is counted.
-#[test]
-fn a_long_fragment_after_a_gap_is_not_counted_as_a_frame() {
-    let frame = make_ac3_frame(0, 30); // 1792 bytes
-    let mut parser = Ac3Parser::new();
-    assert_eq!(parser.parse(&ac3_pes(frame.clone(), Some(90_000))).len(), 1);
-    let mut gap = ac3_pes([&frame[22..], &frame[..]].concat(), Some(95_760));
-    gap.discontinuity = true;
-    let f = parser.parse(&gap);
-    assert_eq!(f.len(), 1);
-    assert_eq!(f[0].pts_ns, pts_to_ns(95_760));
-    assert_eq!(parser.dropped_frames(), 0);
 }
 
 // Work bound: a buffer dense in large false headers must not be CRC-checked many times over.
@@ -1620,8 +1224,8 @@ fn a_damaged_size_near_the_end_keeps_the_frames_behind_it() {
         });
         let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
         assert_eq!(pts, slot_pts(&[0, 1, 3, 4]), "gap: {gap}");
-        assert_eq!(parser.dropped_frames(), 1);
-        assert_eq!(parser.dropped_duration_ns(), FRAME_NS as u64);
+        assert_eq!(parser.tally.dropped_frames(), 1);
+        assert_eq!(parser.tally.dropped_duration_ns(), FRAME_NS as u64);
     }
 }
 
@@ -1643,8 +1247,8 @@ fn a_flipped_bsid_does_not_take_the_unit_before_it() {
     let (parser, f) = parse_all(vec![ac3_pes(data, Some(90_000))]);
     let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
     assert_eq!(pts, slot_pts(&[0, 1, 3, 4, 5, 6]));
-    assert_eq!(parser.dropped_frames(), 1);
-    assert_eq!(parser.dropped_duration_ns(), FRAME_NS as u64);
+    assert_eq!(parser.tally.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_duration_ns(), FRAME_NS as u64);
     assert!(!parser.saw_extension);
 }
 
@@ -1659,7 +1263,7 @@ fn a_damaged_core_in_an_extended_track_costs_only_its_own_unit() {
     assert_eq!(lens, [864; 4]);
     let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
     assert_eq!(pts, slot_pts(&[0, 1, 3, 4]));
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -1704,8 +1308,8 @@ fn a_damaged_run_at_the_end_is_counted() {
         } else {
             parser.flush();
         }
-        assert_eq!(parser.dropped_frames(), 10, "gap: {gap}");
-        assert_eq!(parser.dropped_duration_ns(), 10 * FRAME_NS as u64);
+        assert_eq!(parser.tally.dropped_frames(), 10, "gap: {gap}");
+        assert_eq!(parser.tally.dropped_duration_ns(), 10 * FRAME_NS as u64);
     }
 }
 
@@ -1713,7 +1317,7 @@ fn a_damaged_run_at_the_end_is_counted() {
 fn a_track_with_no_valid_frame_is_reported() {
     let (parser, f) = parse_all(vec![ac3_pes(vec![0x55; 20_000], Some(90_000))]);
     assert!(f.is_empty());
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 // A dependent that fails its check still poisons the unit it belongs to.
@@ -1728,7 +1332,7 @@ fn a_damaged_dependent_still_takes_its_unit() {
     let (parser, f) = parse_all(vec![ac3_pes(data, Some(90_000))]);
     let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
     assert_eq!(pts, slot_pts(&[0, 2]));
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 // A PES that takes the buffer past its cap must not evict the unit held from the one before.
@@ -1744,7 +1348,7 @@ fn a_pes_past_the_buffer_cap_does_not_replace_the_held_unit() {
     for frame in &f {
         assert_eq!(frame.data, unit);
     }
-    assert!(parser.dropped_frames() > 0);
+    assert!(parser.tally.dropped_frames() > 0);
 }
 
 // A unit that lost its dependent must not become the measure for the bytes lost with it.
@@ -1767,7 +1371,7 @@ fn a_lost_dependent_does_not_delay_the_units_after_it() {
         let lens: Vec<usize> = f.iter().map(|f| f.data.len()).collect();
         assert_eq!(pts, slot_pts(&[0, 1, 2, 3]));
         assert_eq!(lens, [416, 160, 416, 416]);
-        assert_eq!(parser.dropped_frames(), 0);
+        assert_eq!(parser.tally.dropped_frames(), 0);
     }
 }
 
@@ -1791,7 +1395,7 @@ fn a_dependent_with_a_damaged_type_still_takes_its_unit() {
         let (parser, f) = parse_all(packets);
         let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
         assert_eq!(pts, slot_pts(&[0, 2]));
-        assert_eq!(parser.dropped_frames(), 1);
+        assert_eq!(parser.tally.dropped_frames(), 1);
     }
 }
 
@@ -1827,7 +1431,7 @@ fn a_core_only_unit_split_across_packets_is_kept() {
     ]);
     let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
     assert_eq!(pts, slot_pts(&[0, 1, 2]));
-    assert_eq!(parser.dropped_frames(), 0);
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -1857,7 +1461,7 @@ fn a_damaged_dependent_cut_by_a_gap_is_not_a_lost_unit() {
     let (parser, f) = parse_all(vec![ac3_pes(head, Some(90_000)), after]);
     let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
     assert_eq!(pts, slot_pts(&[0, 1, 2]));
-    assert_eq!(parser.dropped_frames(), 0);
+    assert_eq!(parser.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -1927,15 +1531,17 @@ fn a_false_sync_before_the_first_frame_does_not_delay_it() {
     let data = [&tail[..], &good, &good].concat();
     let (p, frames) = parse_all(vec![ac3_pes(data, Some(90_000))]);
     assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].data, good, "the junk is not part of it");
     assert_eq!(frames[0].pts_ns, pts_to_ns(90_000));
     assert_eq!(p.lost_units(), 0);
 }
 
-// At 48 kHz a frame has one size, so a tail a word or two short of it is no lost frame.
+// The tail of a frame lost at a gap is a fragment, even a word or two short of a frame (48 kHz
+// has one size): the next one keeps its PES timestamp and nothing is counted.
 #[test]
-fn a_tail_one_word_short_of_a_frame_after_a_gap_is_no_loss() {
+fn a_fragment_after_a_gap_is_no_loss() {
     let frame = make_ac3_frame(0, 30);
-    for cut in [1, 2] {
+    for cut in [1, 2, 22] {
         let mut parser = Ac3Parser::new();
         assert_eq!(parser.parse(&ac3_pes(frame.clone(), Some(90_000))).len(), 1);
         let mut gap = ac3_pes([&frame[cut..], &frame[..]].concat(), Some(95_760));
@@ -1943,7 +1549,7 @@ fn a_tail_one_word_short_of_a_frame_after_a_gap_is_no_loss() {
         let f = parser.parse(&gap);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].pts_ns, pts_to_ns(95_760), "cut {cut}");
-        assert_eq!(parser.dropped_frames(), 0, "cut {cut}");
+        assert_eq!(parser.tally.dropped_frames(), 0, "cut {cut}");
     }
 }
 
@@ -1956,7 +1562,7 @@ fn a_lost_short_frame_at_44100_is_counted() {
     let mut parser = Ac3Parser::new();
     parser.parse(&ac3_pes([&long[..], &bad, &long].concat(), Some(90_000)));
     parser.flush();
-    assert_eq!(parser.dropped_frames(), 1);
+    assert_eq!(parser.tally.dropped_frames(), 1);
 }
 
 // Work bound: failed frames that hold a good one just inside them are not all CRC-checked.

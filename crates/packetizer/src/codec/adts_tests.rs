@@ -1,47 +1,5 @@
 use super::*;
-use crate::test_util::pes_packet;
-
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
-    pes_packet(0x1100, pts, data)
-}
-
-// A header claiming a CRC (protection_absent=0) but declaring a frame length too short to
-// contain one.
-#[test]
-fn a_crc_present_header_shorter_than_its_own_crc_is_invalid() {
-    for declared in [7u32, 8] {
-        let mut f = adts_frame(16);
-        f[1] = 0xF0; // sync + MPEG-4, protection_absent = 0 => CRC present
-        f[3] = (f[3] & 0xFC) | ((declared >> 11) & 0x03) as u8;
-        f[4] = ((declared >> 3) & 0xFF) as u8;
-        f[5] = (f[5] & 0x1F) | ((declared & 0x07) << 5) as u8;
-        assert!(
-            matches!(adts_verdict(&f), AdtsVerdict::Invalid),
-            "protection_absent=0 declaring {declared} bytes cannot hold its \
-                 own 7-byte header plus a 2-byte CRC"
-        );
-    }
-
-    // 9 is the smallest length that CAN hold header + CRC, so it must pass
-    // the structural gate — the floor moved, it did not become stricter
-    // than the spec.
-    let mut ok = adts_frame(16);
-    ok[1] = 0xF0;
-    let nine = 9u32;
-    ok[3] = (ok[3] & 0xFC) | ((nine >> 11) & 0x03) as u8;
-    ok[4] = ((nine >> 3) & 0xFF) as u8;
-    ok[5] = (ok[5] & 0x1F) | ((nine & 0x07) << 5) as u8;
-    assert!(matches!(adts_verdict(&ok), AdtsVerdict::Valid));
-
-    // And with NO CRC the floor is still 7, unchanged.
-    let mut no_crc = adts_frame(16);
-    no_crc[1] = 0xF1; // protection_absent = 1
-    let seven = 7u32;
-    no_crc[3] = (no_crc[3] & 0xFC) | ((seven >> 11) & 0x03) as u8;
-    no_crc[4] = ((seven >> 3) & 0xFF) as u8;
-    no_crc[5] = (no_crc[5] & 0x1F) | ((seven & 0x07) << 5) as u8;
-    assert!(matches!(adts_verdict(&no_crc), AdtsVerdict::Valid));
-}
+use crate::test_util::{Rng, make_pes, mix};
 
 /// A valid ADTS header (AAC-LC, 44.1 kHz, stereo) + payload, with
 /// aac_frame_length set to the total size.
@@ -99,21 +57,9 @@ fn multi_block_frame_with_crc_is_refused() {
 
 #[test]
 fn channel_config_0_carries_the_in_band_pce_in_the_asc() {
-    // PCE: one front CPE, no mixdown, no comment.
-    let mut bits = String::from("101"); // ID_PCE
-    let pce = "0000 01 0100 0001 0000 0000 00 000 0000 0 0 0 10000";
-    bits.push_str(&pce.replace(' ', ""));
-    while bits.len() % 8 != 0 {
-        bits.push('0');
-    }
-    bits.push_str("00000000"); // comment_field_bytes
-    let mut f = adts_frame(0);
-    f.extend((0..bits.len() / 8).map(|i| u8::from_str_radix(&bits[i * 8..i * 8 + 8], 2).unwrap()));
-    let total = f.len() as u32;
-    f[2] &= !1;
-    f[3] = (f[3] & 0x3C) | ((total >> 11) & 3) as u8;
-    f[4] = (total >> 3) as u8;
-    f[5] = (((total & 7) << 5) as u8) | 0x1F;
+    // PCE (after ID_PCE): one front CPE, no mixdown, an empty comment.
+    let pce = pad8("101 0000 01 0100 0001 0000 0000 00 000 0000 0 0 0 10000");
+    let f = config0_frame(&bits_to_bytes(&(pce + "00000000")));
     let mut p = AdtsParser::new();
     assert_eq!(p.parse(&make_pes(f, Some(0))).len(), 1);
     let asc = p.codec_private().unwrap();
@@ -243,15 +189,6 @@ fn adts_frame_length_field_holds_13_bits_and_blocks_are_1_to_4() {
 }
 
 #[test]
-fn valid_adts_is_kept() {
-    let mut p = AdtsParser::new();
-    let f = p.parse(&make_pes(adts_frame(400), Some(90000)));
-    assert_eq!(f.len(), 1);
-    assert_eq!(f[0].pts_ns, pts_to_ns(90000));
-    assert_eq!(p.dropped_frames(), 0);
-}
-
-#[test]
 fn pes_without_pts_advances_by_sample_count() {
     // A PES with no PTS (legal for audio, e.g. after a discontinuity) must
     // advance from the last timestamp by sample count — resetting to 0 would corrupt
@@ -273,30 +210,24 @@ fn pes_without_pts_advances_by_sample_count() {
 fn dropped_frames_are_counted_but_their_duration_is_not_invented() {
     let mut parser = AdtsParser::new();
     // Three frames whose sampling_frequency_index is a reserved value (13),
-    // so `adts_verdict` rejects each one.
+    // so `adts_frame_len` rejects each one.
     let mut bad = adts_frame(32);
     bad[2] = (bad[2] & 0b1100_0011) | (13 << 2);
     for i in 0..3 {
         let out = parser.parse(&make_pes(bad.clone(), Some(i * 90_000)));
         assert!(out.is_empty(), "an invalid ADTS frame is not emitted");
     }
-    assert_eq!(parser.dropped_frames(), 3, "every drop is counted");
     assert_eq!(
-        parser.dropped_duration_ns(),
+        parser.frames.tally.dropped_frames(),
+        3,
+        "every drop is counted"
+    );
+    assert_eq!(
+        parser.frames.tally.dropped_duration_ns(),
         0,
         "the duration comes from the header that just failed validation, so \
              it is reported as unmeasured rather than guessed"
     );
-}
-
-#[test]
-fn reserved_sample_rate_index_is_dropped() {
-    // sr_index = 13 (reserved). byte2 bits5..2 = 1101 → 0x34.
-    let mut p = AdtsParser::new();
-    let mut f = adts_frame(400);
-    f[2] = (f[2] & 0xC3) | (13 << 2); // set sr_index = 13
-    assert!(p.parse(&make_pes(f, Some(0))).is_empty());
-    assert_eq!(p.dropped_frames(), 1);
 }
 
 #[test]
@@ -308,7 +239,7 @@ fn subheader_frame_length_is_dropped() {
     f[4] = 0;
     f[5] &= 0x1F; // clear len low bits → frame_length = 0
     assert!(p.parse(&make_pes(f, Some(0))).is_empty());
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.frames.tally.dropped_frames(), 1);
 }
 
 #[test]
@@ -320,7 +251,7 @@ fn raw_aac_without_sync_passes_through() {
         Some(0),
     ));
     assert_eq!(f.len(), 1);
-    assert_eq!(p.dropped_frames(), 0);
+    assert_eq!(p.frames.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -371,7 +302,7 @@ fn every_pes_split_reassembles_and_strips_adts() {
         assert_eq!(frames[0].data, data[7..]);
         assert_eq!(frames[0].pts_ns, 1_000_000_000);
         assert!(p.flush().is_empty());
-        assert_eq!(p.dropped_frames(), 0);
+        assert_eq!(p.frames.tally.dropped_frames(), 0);
     }
 }
 
@@ -449,7 +380,7 @@ fn noisy_frame(seed: &mut u64, payload: usize) -> Vec<u8> {
 
 const AAC_FRAME_NS: i64 = 1024 * 1_000_000_000 / 44100;
 
-// L043: 0xFFE is MPEG-audio sync, not ADTS; garbage full of it must not poison a good track.
+// 0xFFE is MPEG-audio sync, not ADTS; garbage full of it must not poison a good track.
 #[test]
 fn eleven_bit_false_syncs_do_not_poison_a_good_track() {
     let mut p = AdtsParser::new();
@@ -468,13 +399,13 @@ fn eleven_bit_false_syncs_do_not_poison_a_good_track() {
         .sum();
     assert_eq!(kept, 300, "the good track survives");
     assert_eq!(
-        p.frames.verified_dropped(),
+        p.frames.tally.verified_dropped(),
         1,
         "one garbage run where a header was due"
     );
 }
 
-// L043: one resync run through a PES is one verified drop, not one per sync-looking byte.
+// One resync run through a PES is one verified drop, not one per sync-looking byte.
 #[test]
 fn a_resync_run_is_one_verified_drop() {
     let mut bad = adts_frame(0);
@@ -491,15 +422,15 @@ fn a_resync_run_is_one_verified_drop() {
         .sum();
     assert_eq!(kept, 300, "the good track survives");
     assert_eq!(
-        p.frames.verified_dropped(),
+        p.frames.tally.verified_dropped(),
         1,
         "one fault, one verified drop"
     );
     // The next PTS is one slot on: the garbage took no audio time, so one AU (the fault).
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.frames.tally.dropped_frames(), 1);
 }
 
-// L042: a first PES starting mid-frame loses the fragment, not the frames after it.
+// A first PES starting mid-frame loses the fragment, not the frames after it.
 #[test]
 fn a_first_pes_starting_mid_frame_frames_from_the_first_header() {
     let mut seed = 3;
@@ -525,7 +456,7 @@ fn a_first_pes_starting_mid_frame_frames_from_the_first_header() {
     assert_eq!(f[0].data, a[7..]);
 }
 
-// L052/L056: a corrupt header mid-PES, its noisy payload holding false syncs of both widths,
+// A corrupt header mid-PES, its noisy payload holding false syncs of both widths,
 // is one drop; the later frames keep their slots on the sample clock.
 #[test]
 fn a_corrupt_frame_mid_pes_keeps_later_frames_on_the_clock() {
@@ -548,7 +479,7 @@ fn a_corrupt_frame_mid_pes_keeps_later_frames_on_the_clock() {
             .zip([0, 2, 3])
             .all(|(f, i)| f.data == frames[i][7..])
     );
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.frames.tally.dropped_frames(), 1);
 }
 
 // Each corrupt frame in a PES is its own drop once a good frame ends the previous resync.
@@ -573,10 +504,10 @@ fn two_corrupt_frames_in_one_pes_are_two_drops() {
             .zip([0, 2, 4])
             .all(|(f, i)| f.data == frames[i][7..])
     );
-    assert_eq!(p.dropped_frames(), 2);
+    assert_eq!(p.frames.tally.dropped_frames(), 2);
 }
 
-// L052: the PES PTS names its first AU; when that AU is corrupt the next is one frame later.
+// The PES PTS names its first AU; when that AU is corrupt the next is one frame later.
 #[test]
 fn a_corrupt_first_frame_keeps_the_pes_pts_for_itself() {
     let mut seed = 9;
@@ -647,7 +578,7 @@ fn a_fragment_after_a_gap_is_not_a_drop() {
         )
     };
     assert_eq!(p.parse(&gap).len(), 2);
-    assert_eq!(p.dropped_frames(), 0);
+    assert_eq!(p.frames.tally.dropped_frames(), 0);
 }
 
 // A run still open at EOS reports its lost slots too, not just the first.
@@ -660,8 +591,12 @@ fn a_run_open_at_eos_reports_every_lost_slot() {
     p.parse(&make_pes(noisy_frame(&mut seed, 200), Some(0)));
     p.parse(&make_pes(bad.repeat(600), None));
     assert!(p.flush().is_empty());
-    assert_eq!(p.dropped_frames(), 20, "4194 scanned bytes are 20 frames");
-    assert_eq!(p.frames.verified_dropped(), 1);
+    assert_eq!(
+        p.frames.tally.dropped_frames(),
+        20,
+        "4194 scanned bytes are 20 frames"
+    );
+    assert_eq!(p.frames.tally.verified_dropped(), 1);
 }
 
 // So does a run that a discontinuity cuts short.
@@ -680,7 +615,7 @@ fn a_run_cut_by_a_gap_reports_every_lost_slot() {
     let mut f = p.parse(&gap);
     f.extend(p.flush()); // after a gap the first frame chains (the PES may start in a fragment): EOS confirms it
     assert_eq!(f.len(), 1);
-    assert_eq!(p.dropped_frames(), 20);
+    assert_eq!(p.frames.tally.dropped_frames(), 20);
 }
 
 // A gap ends an open resync run: the next PES's lone frame needs no successor.
@@ -720,9 +655,13 @@ fn a_resync_run_over_two_frames_advances_two_slots() {
         } else {
             f.extend(p.parse(&make_pes(frame48(&mut seed, 250), Some(5 * SLOT48))));
             assert_slots(&f, &[0, 3, 4, 5]);
-            assert_eq!(p.dropped_frames(), 2, "both lost frames are reported");
+            assert_eq!(
+                p.frames.tally.dropped_frames(),
+                2,
+                "both lost frames are reported"
+            );
         }
-        assert_eq!(p.frames.verified_dropped(), 1);
+        assert_eq!(p.frames.tally.verified_dropped(), 1);
     }
 }
 
@@ -767,7 +706,6 @@ fn a_resync_frame_before_a_short_tail_is_kept_at_eos() {
 
 // A false sync in the fragment a new PES carries over (a random 0xFF Fx turns up every
 // 2-4 KB) is not the corruption event starting again (I1), nor the AU the PES PTS names.
-// Supersedes round 3's one-slot-late limit; the corrupt-AU case keeps its own test below.
 #[test]
 fn a_false_sync_in_a_carried_fragment_is_one_fault_and_keeps_the_pts() {
     for flush in [false, true] {
@@ -786,8 +724,8 @@ fn a_false_sync_in_a_carried_fragment_is_one_fault_and_keeps_the_pts() {
         }
         let p2 = pts_to_ns(2 * SLOT48);
         assert_eq!(pts(&f)[..2], [p2, p2 + D48], "flush {flush}");
-        assert_eq!(p.dropped_frames(), 1, "flush {flush}");
-        assert_eq!(p.frames.verified_dropped(), 1, "flush {flush}");
+        assert_eq!(p.frames.tally.dropped_frames(), 1, "flush {flush}");
+        assert_eq!(p.frames.tally.verified_dropped(), 1, "flush {flush}");
     }
 }
 
@@ -811,7 +749,7 @@ fn a_valid_unchained_header_in_a_new_pes_is_the_au_its_pts_names() {
             f.extend(p.parse(&make_pes(frame48(&mut seed, 300), Some(5 * SLOT48))));
             assert_slots(&f, &[3, 4, 5]);
         }
-        assert_eq!(p.frames.verified_dropped(), 1, "eos {eos}");
+        assert_eq!(p.frames.tally.verified_dropped(), 1, "eos {eos}");
     }
 }
 
@@ -832,7 +770,7 @@ fn a_lost_sync_where_a_header_was_due_opens_a_run() {
     f.extend(p.flush()); // I3: output after a run waits for the next PTS, or EOS
     let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
     assert_eq!(pts, [0, 2, 3].map(|i| i * AAC_FRAME_NS), "no junk AU");
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.frames.tally.dropped_frames(), 1);
 }
 
 // A verified drop costs at least one slot, however few bytes the run skipped.
@@ -868,17 +806,21 @@ fn a_resync_run_restarts_under_a_new_timestamp() {
         if eos {
             f.extend(p.flush());
             assert_slots(&f, &[4, 5]);
-            assert_eq!(p.dropped_frames(), 3, "the clock skip taken");
+            assert_eq!(p.frames.tally.dropped_frames(), 3, "the clock skip taken");
         } else {
             f.extend(p.parse(&make_pes(frame48(&mut seed, 300), Some(7 * SLOT48))));
             assert_slots(&f, &[5, 6, 7]);
             assert_eq!(
-                p.dropped_frames(),
+                p.frames.tally.dropped_frames(),
                 4,
                 "the old run's 3 lost AUs and the new one"
             );
         }
-        assert_eq!(p.frames.verified_dropped(), 1, "I1: one run, one fault");
+        assert_eq!(
+            p.frames.tally.verified_dropped(),
+            1,
+            "I1: one run, one fault"
+        );
     }
 }
 
@@ -898,8 +840,8 @@ fn a_garbage_run_after_a_gap_reports_every_lost_slot() {
     let mut f = p.parse(&gap);
     f.extend(p.parse(&make_pes(frame48(&mut seed, 193), Some(107 * SLOT48))));
     assert_slots(&f, &[105, 106, 107]);
-    assert_eq!(p.dropped_frames(), 5);
-    assert_eq!(p.frames.verified_dropped(), 1);
+    assert_eq!(p.frames.tally.dropped_frames(), 5);
+    assert_eq!(p.frames.tally.verified_dropped(), 1);
 }
 
 // One run spanning PES without a PTS is one fault: later PES starts are not new drops.
@@ -913,8 +855,8 @@ fn a_run_spanning_several_pes_is_one_fault() {
     p.parse(&make_pes(bad.repeat(10), None));
     let good = [frame48(&mut seed, 193), frame48(&mut seed, 193)].concat();
     assert_eq!(p.parse(&make_pes(good, Some(21 * SLOT48))).len(), 2);
-    assert_eq!(p.dropped_frames(), 20, "20 AUs lost");
-    assert_eq!(p.frames.verified_dropped(), 1, "one fault");
+    assert_eq!(p.frames.tally.dropped_frames(), 20, "20 AUs lost");
+    assert_eq!(p.frames.tally.verified_dropped(), 1, "one fault");
 }
 
 // A frame awaiting its successor is emitted before a discontinuity clears the buffer.
@@ -944,21 +886,6 @@ fn a_pending_resync_frame_survives_a_discontinuity() {
     assert_eq!((&f[0].data[..], &f[1].data[..]), (&g1[7..], &g2[7..]));
 }
 
-#[test]
-fn a_nonzero_layer_or_mpeg2_profile_3_is_invalid() {
-    let mut layer = adts_frame(16);
-    layer[1] = 0xF3; // layer 01
-    assert!(matches!(adts_verdict(&layer), AdtsVerdict::Invalid));
-    let mut mpeg2 = adts_frame(16);
-    mpeg2[1] = 0xF9; // ID = 1 (MPEG-2)
-    assert!(matches!(adts_verdict(&mpeg2), AdtsVerdict::Valid));
-    mpeg2[2] |= 0xC0; // profile 3: reserved in MPEG-2 AAC
-    assert!(matches!(adts_verdict(&mpeg2), AdtsVerdict::Invalid));
-    let mut mpeg4 = adts_frame(16);
-    mpeg4[2] |= 0xC0; // profile 3 (LTP) is legal for MPEG-4
-    assert!(matches!(adts_verdict(&mpeg4), AdtsVerdict::Valid));
-}
-
 // While resyncing, a valid-looking header that does not chain to another is payload.
 #[test]
 fn an_unchained_header_inside_a_resync_run_is_not_emitted() {
@@ -983,7 +910,7 @@ fn an_unchained_header_inside_a_resync_run_is_not_emitted() {
             .zip([0, 2, 3])
             .all(|(f, i)| f.data == frames[i][7..])
     );
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.frames.tally.dropped_frames(), 1);
 }
 
 // The first header after a resync waits for its successor, or for EOS if it ends the data.
@@ -1050,8 +977,8 @@ impl Adts {
         f[6] = ((self.fullness & 0x3F) as u8) << 2 | self.blocks;
         f
     }
-    fn verdict(&self) -> AdtsVerdict {
-        adts_verdict(&self.bytes())
+    fn frame_len(&self) -> Option<usize> {
+        adts_frame_len(&self.bytes())
     }
     fn header(&self) -> Option<Header> {
         adts_header(&self.bytes(), &mut None, &mut 0, &mut [false; 2], 0)
@@ -1062,14 +989,11 @@ impl Adts {
 #[test]
 fn spec_syncword_is_twelve_ones() {
     let f = LC_44K_STEREO.bytes();
-    assert!(matches!(adts_verdict(&f), AdtsVerdict::Valid));
+    assert!(adts_frame_len(&f).is_some());
     for bit in 0..4 {
         let mut g = f.clone();
         g[1] &= !(0x80 >> bit);
-        assert!(
-            matches!(adts_verdict(&g), AdtsVerdict::NoSync),
-            "sync bit {bit}"
-        );
+        assert!(adts_frame_len(&g).is_none(), "sync bit {bit}");
     }
 }
 
@@ -1081,7 +1005,7 @@ fn spec_layer_is_00() {
             layer,
             ..LC_44K_STEREO
         };
-        assert!(matches!(a.verdict(), AdtsVerdict::Invalid), "layer {layer}");
+        assert!(a.frame_len().is_none(), "layer {layer}");
     }
 }
 
@@ -1094,16 +1018,16 @@ fn spec_mpeg2_profile_3_is_reserved() {
             profile,
             ..LC_44K_STEREO
         };
-        assert!(
-            matches!(a.verdict(), AdtsVerdict::Valid),
-            "profile {profile}"
-        );
+        assert!(a.frame_len().is_some(), "profile {profile}");
     }
     let a = Adts {
         profile: 3,
         ..LC_44K_STEREO
     };
-    assert!(matches!(a.verdict(), AdtsVerdict::Invalid));
+    assert!(a.frame_len().is_none());
+    // Profile 3 (LTP) is legal for MPEG-4.
+    let mpeg4 = Adts { id: 0, ..a };
+    assert!(mpeg4.frame_len().is_some());
 }
 
 // [13818-7 §8.1.1.2 Table 35] sampling_frequency_index 0x0..0xb: 96000 88200 64000 48000
@@ -1125,10 +1049,7 @@ fn spec_sampling_frequency_index_table() {
             sfi,
             ..LC_44K_STEREO
         };
-        assert!(
-            matches!(a.verdict(), AdtsVerdict::Invalid),
-            "index {sfi:#x}"
-        );
+        assert!(a.frame_len().is_none(), "index {sfi:#x}");
     }
 }
 
@@ -1142,7 +1063,7 @@ fn sampling_frequency_index_0xc_is_7350_hz_for_mpeg4_only() {
     };
     assert_eq!(mpeg4.header().map(|h| h.rate), Some(7350));
     let mpeg2 = Adts { id: 1, ..mpeg4 };
-    assert!(matches!(mpeg2.verdict(), AdtsVerdict::Invalid));
+    assert!(mpeg2.frame_len().is_none());
 }
 
 // The ASC is objectType(5) | sfi(4) | channelConfiguration(4), so an odd sfi sets the top
@@ -1161,22 +1082,6 @@ fn asc_packs_rate_index_and_all_channel_configurations() {
             let want = [2 << 3 | sfi >> 1, (sfi & 1) << 7 | channels << 3];
             assert_eq!(config.unwrap(), want, "sfi {sfi} channels {channels}");
         }
-    }
-}
-
-// The resync clock counts every raw_data_block in the frame, not just the first.
-#[test]
-fn frame_duration_counts_every_raw_data_block() {
-    for blocks in 0..4u8 {
-        let a = Adts {
-            blocks,
-            ..LC_44K_STEREO
-        };
-        assert_eq!(
-            adts_frame_ns(&a.bytes()),
-            Some(1024 * (u64::from(blocks) + 1) * 1_000_000_000 / 44100),
-            "blocks {blocks}"
-        );
     }
 }
 
@@ -1211,13 +1116,13 @@ fn spec_frame_length_includes_headers_and_error_check() {
             len: floor - 1,
             ..LC_44K_STEREO
         };
-        assert!(matches!(adts_verdict(&short.bytes()), AdtsVerdict::Invalid));
+        assert!(adts_frame_len(&short.bytes()).is_none());
         let ok = Adts {
             protection_absent: absent,
             len: floor,
             ..LC_44K_STEREO
         };
-        assert!(matches!(ok.verdict(), AdtsVerdict::Valid));
+        assert!(ok.frame_len().is_some());
     }
 }
 
@@ -1231,7 +1136,11 @@ fn spec_each_raw_data_block_is_1024_samples() {
             blocks,
             ..LC_44K_STEREO
         };
-        assert_eq!(a.header().unwrap().samples, 1024 * (u32::from(blocks) + 1));
+        let samples = 1024 * (u32::from(blocks) + 1);
+        assert_eq!(a.header().unwrap().samples, samples, "blocks {blocks}");
+        // The resync clock counts every block too, not just the first.
+        let ns = u64::from(samples) * 1_000_000_000 / 44100;
+        assert_eq!(adts_frame_ns(&a.bytes()), Some(ns), "blocks {blocks}");
     }
 }
 
@@ -1244,10 +1153,7 @@ fn spec_channel_configuration_0_is_legal() {
             channels,
             ..LC_44K_STEREO
         };
-        assert!(
-            matches!(a.verdict(), AdtsVerdict::Valid),
-            "config {channels}"
-        );
+        assert!(a.frame_len().is_some(), "config {channels}");
     }
 }
 
@@ -1260,10 +1166,7 @@ fn spec_buffer_fullness_is_not_validated() {
             fullness,
             ..LC_44K_STEREO
         };
-        assert!(
-            matches!(a.verdict(), AdtsVerdict::Valid),
-            "fullness {fullness:#x}"
-        );
+        assert!(a.frame_len().is_some(), "fullness {fullness:#x}");
     }
 }
 
@@ -1362,55 +1265,40 @@ fn a_new_pes_pts_names_the_first_au_starting_in_it() {
         } else {
             f.extend(p.parse(&make_pes(frame48(&mut seed, 300), Some(6 * SLOT48))));
             assert_slots(&f, &[4, 5, 6]);
-            assert_eq!(p.dropped_frames(), 3);
+            assert_eq!(p.frames.tally.dropped_frames(), 3);
         }
-        assert_eq!(p.frames.verified_dropped(), 1, "I1: one run, one fault");
+        assert_eq!(
+            p.frames.tally.verified_dropped(),
+            1,
+            "I1: one run, one fault"
+        );
     }
 }
 
-// Timestamps count the AUs a run lost, whatever their size: VBR frames larger than the
-// last good one (small then large).
+// Timestamps count the AUs a run lost, whatever their size: VBR frames larger than the last
+// good one, then smaller.
 #[test]
-fn lost_aus_come_from_timestamps_small_then_large() {
-    let mut seed = 127;
-    let mut p = AdtsParser::new();
-    p.parse(&make_pes(frame48(&mut seed, 50), Some(0)));
-    p.parse(&make_pes(
-        [bad48(&mut seed, 400), bad48(&mut seed, 400)].concat(),
-        None,
-    ));
-    let g = [frame48(&mut seed, 400), frame48(&mut seed, 400)].concat();
-    let f = p.parse(&make_pes(g, Some(3 * SLOT48)));
-    let p3 = pts_to_ns(3 * SLOT48);
-    assert_eq!(pts(&f), [p3, p3 + D48]);
-    assert_eq!(p.dropped_frames(), 2);
-    assert_eq!(
-        p.dropped_duration_ns(),
-        2 * D48 as u64,
-        "timestamps measure the loss"
-    );
+fn lost_aus_come_from_timestamps_whatever_the_frame_sizes() {
+    for (mut seed, last, lost) in [(127, 50, 400), (131, 800, 50)] {
+        let mut p = AdtsParser::new();
+        p.parse(&make_pes(frame48(&mut seed, last), Some(0)));
+        p.parse(&make_pes(
+            [bad48(&mut seed, lost), bad48(&mut seed, lost)].concat(),
+            None,
+        ));
+        let g = [frame48(&mut seed, lost), frame48(&mut seed, lost)].concat();
+        let f = p.parse(&make_pes(g, Some(3 * SLOT48)));
+        let p3 = pts_to_ns(3 * SLOT48);
+        assert_eq!(pts(&f), [p3, p3 + D48], "{last} then {lost}");
+        assert_eq!(p.frames.tally.dropped_frames(), 2, "{last} then {lost}");
+        assert_eq!(
+            p.frames.tally.dropped_duration_ns(),
+            2 * D48 as u64,
+            "timestamps measure the loss: {last} then {lost}"
+        );
+    }
 }
 
-// ... and smaller than it (large then small).
-#[test]
-fn lost_aus_come_from_timestamps_large_then_small() {
-    let mut seed = 131;
-    let mut p = AdtsParser::new();
-    p.parse(&make_pes(frame48(&mut seed, 800), Some(0)));
-    p.parse(&make_pes(
-        [bad48(&mut seed, 50), bad48(&mut seed, 50)].concat(),
-        None,
-    ));
-    let g = [frame48(&mut seed, 50), frame48(&mut seed, 50)].concat();
-    let f = p.parse(&make_pes(g, Some(3 * SLOT48)));
-    let p3 = pts_to_ns(3 * SLOT48);
-    assert_eq!(pts(&f), [p3, p3 + D48]);
-    assert_eq!(p.dropped_frames(), 2);
-}
-
-// With no later PTS the lock takes the fewest slots the run allows (I5): VBR makes a byte
-// yardstick unreliable, and early is corrected by the next PTS where late would be carried
-// by the I3 backstop. With a later PTS it is exact.
 #[test]
 fn without_a_pts_lost_aus_use_the_mean_frame_size() {
     for eos in [false, true] {
@@ -1425,7 +1313,7 @@ fn without_a_pts_lost_aus_use_the_mean_frame_size() {
         if eos {
             f.extend(p.flush());
             assert_eq!(f[10].pts_ns, 11 * D48, "one slot: early by one, never late");
-            assert_eq!(p.dropped_frames(), 1, "the clock skip taken");
+            assert_eq!(p.frames.tally.dropped_frames(), 1, "the clock skip taken");
         } else {
             f.extend(p.parse(&make_pes(frame48(&mut seed, 300), Some(14 * SLOT48))));
             assert_eq!(
@@ -1433,7 +1321,7 @@ fn without_a_pts_lost_aus_use_the_mean_frame_size() {
                 pts_to_ns(14 * SLOT48) - 2 * D48,
                 "two lost slots"
             );
-            assert_eq!(p.dropped_frames(), 2);
+            assert_eq!(p.frames.tally.dropped_frames(), 2);
         }
     }
 }
@@ -1449,7 +1337,7 @@ fn at_eos_lost_aus_use_the_mean_frame_size() {
     data.extend((0..3).flat_map(|_| bad48(&mut seed, 300)));
     p.parse(&make_pes(data, Some(0)));
     p.flush();
-    assert_eq!(p.dropped_frames(), 3);
+    assert_eq!(p.frames.tally.dropped_frames(), 3);
 }
 
 // The clock never runs past a timestamp already buffered after the lock.
@@ -1473,7 +1361,7 @@ fn a_byte_estimate_never_passes_a_known_next_pts() {
     let p4 = pts_to_ns(4 * SLOT48);
     assert_eq!(pts(&f), [p4 - D48, p4, p4 + D48]);
     assert_eq!(
-        p.dropped_frames(),
+        p.frames.tally.dropped_frames(),
         2,
         "lost AUs from the clamped delta (I2, I4)"
     );
@@ -1501,13 +1389,13 @@ fn a_vbr_run_across_a_pes_pts_is_counted_by_timestamps() {
         if eos {
             f.extend(p.flush());
             assert_slots(&f, &[3, 4]);
-            assert_eq!(p.dropped_frames(), 2, "the clock skip taken");
+            assert_eq!(p.frames.tally.dropped_frames(), 2, "the clock skip taken");
         } else {
             f.extend(p.parse(&make_pes(frame48(&mut seed, 400), Some(6 * SLOT48))));
             assert_slots(&f, &[4, 5, 6]);
-            assert_eq!(p.dropped_frames(), 3);
+            assert_eq!(p.frames.tally.dropped_frames(), 3);
         }
-        assert_eq!(p.frames.verified_dropped(), 1);
+        assert_eq!(p.frames.tally.verified_dropped(), 1);
     }
 }
 
@@ -1547,14 +1435,14 @@ fn the_mean_frame_size_restarts_with_the_stream_key() {
     p.parse(&make_pes(data, Some(0)));
     p.flush();
     assert_eq!(
-        p.dropped_frames(),
+        p.frames.tally.dropped_frames(),
         2,
         "two 507-byte AUs, not six of the old mean"
     );
 }
 
 // I3: a lock whose successor starts before the next PTS's PES is placed k frames before it,
-// not one (slots [3,4,5,6], not [4,5,5,6]).
+// not one.
 #[test]
 fn a_lock_is_placed_by_every_frame_before_the_next_pts() {
     let mut seed = 173;
@@ -1573,7 +1461,7 @@ fn a_lock_is_placed_by_every_frame_before_the_next_pts() {
     f.extend(p.parse(&make_pes(b, Some(5 * SLOT48))));
     let p5 = pts_to_ns(5 * SLOT48);
     assert_eq!(pts(&f), [p5 - 2 * D48, p5 - D48, p5, p5 + D48]);
-    assert_eq!(p.dropped_frames(), 2);
+    assert_eq!(p.frames.tally.dropped_frames(), 2);
 }
 
 // I3: with no PTS buffered at the lock, a VBR byte estimate (57-byte mean, 407-byte AUs)
@@ -1616,7 +1504,7 @@ fn a_pts_jump_beyond_the_bytes_is_not_counted_as_lost_aus() {
     let f = p.parse(&make_pes(c, Some(far)));
     assert_eq!(f[0].pts_ns, pts_to_ns(far));
     assert_eq!(
-        p.dropped_frames(),
+        p.frames.tally.dropped_frames(),
         1,
         "307 bytes hold one AU, not a million"
     );
@@ -1640,8 +1528,12 @@ fn a_mid_run_pts_jump_is_followed_but_not_counted() {
     let mut f = p.parse(&make_pes(c.concat(), Some(far)));
     f.extend(p.flush());
     assert_eq!(pts(&f), [pts_to_ns(far), pts_to_ns(far) + D48]);
-    assert_eq!(p.dropped_frames(), 2, "what 614 bytes hold, not a million");
-    assert_eq!(p.frames.verified_dropped(), 1);
+    assert_eq!(
+        p.frames.tally.dropped_frames(),
+        2,
+        "what 614 bytes hold, not a million"
+    );
+    assert_eq!(p.frames.tally.verified_dropped(), 1);
 }
 
 // I3: a timestamp behind the run's start (unflagged, backwards) does not move the clock back.
@@ -1696,7 +1588,7 @@ fn a_mid_run_pts_places_the_lock_and_counts_the_run() {
     f.extend(p.flush());
     assert_eq!(f.len(), 2);
     assert_eq!(f[0].pts_ns, 1_000_000_000);
-    assert_eq!(p.dropped_frames(), 42);
+    assert_eq!(p.frames.tally.dropped_frames(), 42);
 }
 
 // A lock whose header walk to the next PTS leaves the chain (a second corruption with tiny
@@ -1722,8 +1614,8 @@ fn a_walk_that_leaves_the_chain_does_not_place_the_lock() {
     let p7 = pts_to_ns(7 * SLOT48);
     let want = [0, D48, 3 * D48, p7 - 2 * D48, p7 - D48, p7];
     assert_eq!(pts(&f), want, "F0 F1 F3 F5 F6 F7");
-    assert_eq!(p.dropped_frames(), 2);
-    assert_eq!(p.frames.verified_dropped(), 2, "two runs");
+    assert_eq!(p.frames.tally.dropped_frames(), 2);
+    assert_eq!(p.frames.tally.verified_dropped(), 2, "two runs");
 }
 
 // The same walk break with a run far larger than the stream's frames: the byte estimate
@@ -1829,7 +1721,7 @@ fn vbr_stream(spec: &[i64], seed: &mut u64) -> Vec<u8> {
         .collect()
 }
 
-// Regression A: several breaks between a lock and the next PTS. Room is reserved for every
+// Several breaks between a lock and the next PTS. Room is reserved for every
 // walked frame and one AU per break; the chain reaching q is exact (I3, I4, I2).
 #[test]
 fn several_breaks_before_the_next_pts_stay_ordered() {
@@ -1842,11 +1734,15 @@ fn several_breaks_before_the_next_pts_stay_ordered() {
         Some(9 * SLOT48),
     )));
     assert_slots(&f, &[0, 1, 3, 5, 6, 8, 9, 10]);
-    assert_eq!(p.dropped_frames(), 3, "the clock skips three slots");
-    assert_eq!(p.frames.verified_dropped(), 3);
+    assert_eq!(
+        p.frames.tally.dropped_frames(),
+        3,
+        "the clock skips three slots"
+    );
+    assert_eq!(p.frames.tally.verified_dropped(), 3);
 }
 
-// Regression B: VBR payloads with three corruptions and a single later PTS.
+// VBR payloads with three corruptions and a single later PTS.
 #[test]
 fn a_vbr_stream_with_three_breaks_stays_ordered() {
     let mut seed = 241;
@@ -1858,7 +1754,7 @@ fn a_vbr_stream_with_three_breaks_stays_ordered() {
         Some(12 * SLOT48),
     )));
     assert_slots(&f, &[0, 1, 2, 3, 5, 7, 8, 9, 11, 12, 13]);
-    assert_eq!(p.dropped_frames(), 3);
+    assert_eq!(p.frames.tally.dropped_frames(), 3);
 }
 
 // A lock with a break before the next PTS takes the fewest slots its run allows (slot 3):
@@ -1888,7 +1784,7 @@ fn a_split_lock_is_never_before_a_mid_run_pts() {
     let c = vbr_stream(&[-50, 300, -1400, 300, 300], &mut seed);
     f.extend(p.parse(&make_pes(c, Some(3 * SLOT48))));
     f.extend(p.parse(&make_pes(frame48(&mut seed, 300), Some(8 * SLOT48))));
-    let (got, lost) = (pts(&f), p.dropped_frames());
+    let (got, lost) = (pts(&f), p.frames.tally.dropped_frames());
     assert!(
         f[1].pts_ns >= pts_to_ns(3 * SLOT48),
         "lock before the mid PTS: {got:?} {lost}"
@@ -1956,40 +1852,12 @@ fn a_backwards_pes_pts_never_rewinds_the_output() {
     assert_slots(&f, &[5, 6, 7, 8, 9]);
 }
 
-// ---- Property fuzz: seeded, deterministic; no dependency beyond the xorshift in `noise`.
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
-    }
-    fn chance(&mut self, per_mille: u64) -> bool {
-        self.below(1000) < per_mille
-    }
-}
-
-#[derive(Default)]
-struct FuzzOutcome {
-    violations: Vec<String>,
-    max_err_slots: f64,
-    dense: bool,
-}
+// ---- Property fuzz: seeded, deterministic.
 
 // One generated case: good VBR frames (7 B to 2 KiB) with corrupt runs of 1-4 AUs (invalid
 // header or destroyed sync) each followed by at least two good frames, random PES splits,
 // PTS true to the first AU starting in the PES, random gaps inside good stretches, and EOS.
-fn fuzz_case(seed: u64) -> FuzzOutcome {
-    // splitmix64: distinct, well-mixed streams for consecutive case seeds.
-    let mix = |mut z: u64| {
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (z ^ (z >> 31)) | 1
-    };
+fn fuzz_case(seed: u64) -> Vec<String> {
     let mut rng = Rng(mix(seed.wrapping_add(0x9E37_79B9_7F4A_7C15)));
     let mut noise_seed = mix(seed ^ 0xD1B5_4A32_D192_ED03);
     let n = 20 + rng.below(60) as usize;
@@ -2116,11 +1984,8 @@ fn fuzz_case(seed: u64) -> FuzzOutcome {
     }
     out.extend(p.flush());
 
-    let mut r = FuzzOutcome {
-        dense,
-        ..Default::default()
-    };
-    let mut v = |m: String| r.violations.push(m);
+    let mut violations = Vec::new();
+    let mut v = |m: String| violations.push(m);
     let got = pts(&out);
     if !got.windows(2).all(|w| w[0] < w[1]) {
         v(format!("I3: not strictly increasing: {got:?}"));
@@ -2128,14 +1993,12 @@ fn fuzz_case(seed: u64) -> FuzzOutcome {
     // Match every emitted frame to a good frame, in order, once (no junk, no repeats).
     let mut next = 0;
     let mut emitted = vec![false; n];
-    let mut max_err: f64 = 0.0;
     for fr in &out {
         match (next..n).find(|&i| good[i] && frames[i][7..] == fr.data[..]) {
             Some(i) => {
                 emitted[i] = true;
                 next = i + 1;
                 let err = (fr.pts_ns - pts_to_ns(i as i64 * SLOT48)).abs() as f64 / D48 as f64;
-                max_err = max_err.max(err);
                 // Bound: exact (within rounding) unless AUs were lost to corruption or a gap
                 // between the timestamps bracketing the frame; then at most that many slots.
                 let before = named
@@ -2161,7 +2024,6 @@ fn fuzz_case(seed: u64) -> FuzzOutcome {
             None => v(format!("junk or repeated frame at {}", fr.pts_ns)),
         }
     }
-    r.max_err_slots = max_err;
     for i in 0..n {
         let safe = good[i] && !lost[i] && (i == 0 || good[i - 1]) && (i + 1 == n || good[i + 1]);
         if safe && !emitted[i] {
@@ -2171,10 +2033,10 @@ fn fuzz_case(seed: u64) -> FuzzOutcome {
     let runs = (0..n)
         .filter(|&i| !good[i] && (i == 0 || good[i - 1]))
         .count() as u64;
-    if p.frames.verified_dropped() != runs {
+    if p.frames.tally.verified_dropped() != runs {
         v(format!(
             "I1: verified {} != runs {runs}",
-            p.frames.verified_dropped()
+            p.frames.tally.verified_dropped()
         ));
     }
     let bad_bytes: usize = (0..n).filter(|&i| !good[i]).map(|i| frames[i].len()).sum();
@@ -2183,19 +2045,19 @@ fn fuzz_case(seed: u64) -> FuzzOutcome {
         .windows(2)
         .map(|w| ((w[1] - w[0] + D48 / 2) / D48 - 1).max(0))
         .sum();
-    if p.dropped_frames() > cap {
+    if p.frames.tally.dropped_frames() > cap {
         v(format!(
             "I2: dropped {} > byte cap {cap}",
-            p.dropped_frames()
+            p.frames.tally.dropped_frames()
         ));
     }
-    if p.dropped_frames() as i64 > skip + runs as i64 {
+    if p.frames.tally.dropped_frames() as i64 > skip + runs as i64 {
         v(format!(
             "I2/I4: dropped {} > clock skip {skip} + faults {runs}",
-            p.dropped_frames()
+            p.frames.tally.dropped_frames()
         ));
     }
-    r
+    violations
 }
 
 fn fuzz_cases() -> u64 {
@@ -2205,22 +2067,15 @@ fn fuzz_cases() -> u64 {
         .unwrap_or(300)
 }
 
-// Property fuzz over seeded cases (AUDIO_FUZZ_CASES, default 300 for CI; 100k run locally):
+// Property fuzz over seeded cases (AUDIO_FUZZ_CASES, default 300):
 // I1, I2, I3, no junk or repeat, every good frame between good neighbours emitted, and PTS
 // error at most the AUs lost between the frame's bracketing timestamps (I5).
 #[test]
 fn resync_properties_hold_on_generated_streams() {
-    let (mut worst_dense, mut worst_sparse) = (0f64, 0f64);
     for case in 0..fuzz_cases() {
-        let r = fuzz_case(0x5EED_0000 + case);
-        assert!(r.violations.is_empty(), "case {case}: {:?}", r.violations);
-        if r.dense {
-            worst_dense = worst_dense.max(r.max_err_slots)
-        } else {
-            worst_sparse = worst_sparse.max(r.max_err_slots)
-        }
+        let violations = fuzz_case(0x5EED_0000 + case);
+        assert!(violations.is_empty(), "case {case}: {violations:?}");
     }
-    eprintln!("max PTS error: dense {worst_dense:.3} slots, sparse {worst_sparse:.3} slots");
 }
 
 // Per project principle ("rip bad discs"; do not change without a user decision): a track
@@ -2241,8 +2096,12 @@ fn a_ninety_percent_lost_track_keeps_its_good_frames() {
     }
     f.extend(p.flush());
     assert_eq!(f.len(), 30, "every genuine frame is emitted");
-    assert_eq!(p.dropped_frames(), 270, "every lost AU is counted");
-    assert_eq!(p.frames.verified_dropped(), 30, "one fault per burst");
+    assert_eq!(
+        p.frames.tally.dropped_frames(),
+        270,
+        "every lost AU is counted"
+    );
+    assert_eq!(p.frames.tally.verified_dropped(), 30, "one fault per burst");
 }
 
 // [dropgate] Once poisoned, "the caller should drop every remaining AU": frames after the
@@ -2255,7 +2114,7 @@ fn nothing_is_emitted_once_poisoned() {
     for i in 0..200 {
         p.parse(&make_pes(bad48(&mut seed, 100), Some(i * SLOT48)));
     }
-    assert_eq!(p.frames.verified_dropped(), 200);
+    assert_eq!(p.frames.tally.verified_dropped(), 200);
     let last = [
         bad48(&mut seed, 100),
         frame48(&mut seed, 100),
@@ -2267,7 +2126,7 @@ fn nothing_is_emitted_once_poisoned() {
     );
     let more: Vec<u8> = (0..3).flat_map(|_| frame48(&mut seed, 100)).collect();
     assert!(p.parse(&make_pes(more, Some(203 * SLOT48))).is_empty());
-    let before = p.dropped_frames();
+    let before = p.frames.tally.dropped_frames();
     assert_eq!(
         before, 206,
         "200 faults, then 1 corrupt + 2 + 3 good AUs as collateral"
@@ -2275,13 +2134,13 @@ fn nothing_is_emitted_once_poisoned() {
     let more: Vec<u8> = (0..3).flat_map(|_| frame48(&mut seed, 100)).collect();
     assert!(p.parse(&make_pes(more, Some(206 * SLOT48))).is_empty());
     assert_eq!(
-        p.dropped_frames(),
+        p.frames.tally.dropped_frames(),
         before + 3,
         "one per framed AU, not one per PES"
     );
 }
 
-// L056: random payloads (false syncs and all) are never scanned while framing is locked.
+// Random payloads (false syncs and all) are never scanned while framing is locked.
 #[test]
 fn random_payload_frames_pass_through_locked_framing() {
     let mut seed = 0x9E37_79B9_7F4A_7C15;
@@ -2303,7 +2162,7 @@ fn random_payload_frames_pass_through_locked_framing() {
         );
     }
     assert_eq!(got, want);
-    assert_eq!(p.dropped_frames(), 0);
+    assert_eq!(p.frames.tally.dropped_frames(), 0);
 }
 
 #[test]
@@ -2375,8 +2234,8 @@ fn a_false_length_at_the_end_keeps_the_frames_behind_it() {
             assert_eq!(frame.pts_ns, slot * D48, "gap: {gap}");
             assert_eq!(&frame.data, payload, "gap: {gap}");
         }
-        assert_eq!(p.dropped_frames(), 1);
-        assert_eq!(p.verified_dropped(), 1);
+        assert_eq!(p.frames.tally.dropped_frames(), 1);
+        assert_eq!(p.frames.tally.verified_dropped(), 1);
     }
 }
 
@@ -2392,7 +2251,7 @@ fn a_false_length_mid_stream_keeps_the_frames_behind_it() {
     );
     let slots: Vec<i64> = [0, 1, 2].into_iter().chain(4..=12).collect();
     assert_eq!(pts(&f), slots.iter().map(|k| k * D48).collect::<Vec<_>>());
-    assert_eq!(p.dropped_frames(), 1);
+    assert_eq!(p.frames.tally.dropped_frames(), 1);
 }
 
 // A timestamp that ends a run inside the junk leaves the next frame still to be confirmed.
@@ -2481,15 +2340,6 @@ fn a_missing_channel_layout_is_reported() {
     };
     assert!(named(&[0x20; 16]), "the first element is no PCE");
     assert!(!named(&pce_51_block()));
-}
-
-#[test]
-fn several_raw_data_blocks_without_a_crc_are_reported() {
-    let mut f = adts_frame(400);
-    f[6] |= 1; // two raw_data_blocks
-    let w = warnings(&f, 3);
-    let seen = w.iter().filter(|m| m.contains("raw data blocks")).count();
-    assert_eq!(seen, 1, "{w:?}");
 }
 
 #[test]

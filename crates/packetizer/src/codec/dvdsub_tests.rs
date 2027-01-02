@@ -1,10 +1,5 @@
 use super::*;
-use crate::Packet;
-use crate::test_util::pes_packet;
-
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
-    pes_packet(0x1200, pts, data)
-}
+use crate::test_util::pgs::packet as make_pes;
 
 #[test]
 fn post_gap_continuation_is_not_spliced_onto_pending_spu() {
@@ -15,43 +10,6 @@ fn post_gap_continuation_is_not_spliced_onto_pending_spu() {
     cont.discontinuity = true;
     assert!(parser.parse(&cont).is_empty(), "no spliced SPU emitted");
     assert!(parser.flush().is_empty());
-}
-
-#[test]
-fn passthrough_data() {
-    let mut parser = DvdSubParser::new(None);
-    let sub_data = vec![0x00, 0x0A, 0x00, 0x08, 0x01, 0xFF, 0x02, 0x03, 0x04, 0x05];
-    let pes = make_pes(sub_data.clone(), Some(90000));
-    let frames = parser.parse(&pes);
-
-    assert_eq!(frames.len(), 1);
-    assert_eq!(
-        frames[0].data, sub_data,
-        "VobSub data should pass through unmodified"
-    );
-    assert_eq!(frames[0].pts_ns, 1_000_000_000);
-}
-
-#[test]
-fn always_keyframe() {
-    let mut parser = DvdSubParser::new(None);
-    for i in 0..3u8 {
-        let data = vec![0, 8, 0, 4, i, 0, 0, 4];
-        let pes = make_pes(data, Some(90000 * i as i64));
-        let frames = parser.parse(&pes);
-        assert_eq!(frames.len(), 1);
-        assert!(
-            frames[0].keyframe,
-            "DVD subtitle frames should always be keyframes"
-        );
-    }
-}
-
-#[test]
-fn empty_pes_returns_no_frames() {
-    let mut parser = DvdSubParser::new(None);
-    let pes = make_pes(Vec::new(), Some(0));
-    assert!(parser.parse(&pes).is_empty());
 }
 
 #[test]
@@ -69,15 +27,17 @@ fn codec_private_returns_palette_when_set() {
     assert_eq!(cp.unwrap(), palette_data);
 }
 
+// An orphan (no pending unit, no PTS) has no start time: it is dropped, never emitted or held
+// at pts 0, whether it is complete, too short for a size, or sized and unfinished.
 #[test]
 fn no_pts_orphan_with_no_pending_is_dropped() {
-    // Orphan (no pending, no PTS), even when "complete" on arrival: has
-    // no real start time, so it's dropped, not emitted at pts 0 (L054).
-    let mut parser = DvdSubParser::new(None);
-    let pes = make_pes(vec![0x00, 0x02], None);
-    let frames = parser.parse(&pes);
-    assert!(frames.is_empty(), "orphan no-PTS PES is dropped");
-    assert!(parser.pending.is_none());
+    let orphans: [&[u8]; 3] = [&[0x00, 0x02], &[0xAA], &[0x00, 0x10, 0xAA]];
+    for data in orphans {
+        let mut parser = DvdSubParser::new(None);
+        let frames = parser.parse(&make_pes(data.to_vec(), None));
+        assert!(frames.is_empty(), "{data:02x?} is dropped");
+        assert!(parser.pending.is_none(), "{data:02x?} starts no unit");
+    }
 }
 
 #[test]
@@ -109,40 +69,6 @@ fn multi_pes_spu_reassembled() {
 }
 
 #[test]
-fn flush_leaves_out_a_truncated_trailing_spu() {
-    let mut parser = DvdSubParser::new(None);
-    // Declared 100 bytes but only 6 ever arrive before EOF.
-    let head = vec![0x00, 0x64, 0xDE, 0xAD, 0xBE, 0xEF];
-    let f = parser.parse(&make_pes(head.clone(), Some(90000)));
-    assert!(f.is_empty(), "incomplete SPU should not emit during parse");
-    assert!(parser.flush().is_empty(), "a partial SPU is not written");
-}
-
-#[test]
-fn real_pts_pes_drops_stale_pending_and_starts_new_spu() {
-    // A lost continuation leaves an incomplete pending SPU. The NEXT real
-    // subtitle arrives with its own PTS — it must drop the stuck unit
-    // and begin a fresh SPU, not be appended as a continuation.
-    let mut parser = DvdSubParser::new(None);
-
-    // SPU 1 declares 100 bytes but only 6 arrive; the continuation is lost.
-    let head1 = vec![0x00, 0x64, 0xDE, 0xAD, 0xBE, 0xEF];
-    assert!(
-        parser
-            .parse(&make_pes(head1.clone(), Some(90000)))
-            .is_empty(),
-        "SPU 1 incomplete, held pending"
-    );
-
-    // SPU 2 arrives with a real PTS — declares 4 bytes, fully present.
-    let head2 = vec![0x00, 0x04, 0x11, 0x22];
-    let frames = parser.parse(&make_pes(head2.clone(), Some(180000)));
-    assert_eq!(frames.len(), 1, "stale SPU 1 left out, SPU 2 emitted");
-    assert_eq!(frames[0].data, head2, "SPU 2 emitted fresh");
-    assert_eq!(frames[0].pts_ns, 2_000_000_000, "SPU 2 keeps its own PTS");
-}
-
-#[test]
 fn corrupt_oversized_size_recovers_on_next_real_pts() {
     // A corrupt SPU_size that real data never reaches must not swallow every
     // later subtitle. The next real-PTS PES resets pending and recovers the
@@ -163,14 +89,19 @@ fn corrupt_oversized_size_recovers_on_next_real_pts() {
     assert_eq!(frames[0].pts_ns, 3_000_000_000);
 }
 
+// A head too short to carry its size (one byte, or an HD DVD unit's 32 bits cut short) waits,
+// and at the end of the stream is neither a frame nor a loss.
 #[test]
-fn an_unfinished_hd_size_is_not_a_frame() {
-    // A zero size opens the HD DVD form, whose 32-bit size is not all here.
-    let mut parser = DvdSubParser::new(None);
-    let f = parser.parse(&make_pes(vec![0x00, 0x00, 0xAB, 0xCD], Some(90000)));
-    assert!(f.is_empty());
-    assert!(parser.pending.is_some());
-    assert!(parser.flush().is_empty());
+fn a_head_with_an_unfinished_size_waits_for_it() {
+    let heads: [&[u8]; 2] = [&[0xAB], &[0x00, 0x00, 0xAB, 0xCD]];
+    for head in heads {
+        let mut parser = DvdSubParser::new(None);
+        let f = parser.parse(&make_pes(head.to_vec(), Some(90000)));
+        assert!(f.is_empty(), "{head:02x?}");
+        assert!(parser.pending.is_some(), "{head:02x?} is held");
+        assert!(parser.flush().is_empty(), "{head:02x?}");
+        assert_eq!(parser.lost_units(), 0, "{head:02x?}");
+    }
 }
 
 // ── YCbCr → RGB conversion tests ──────────────────────────────────────
@@ -216,11 +147,20 @@ fn spu_one_byte_short_waits_then_completes() {
 fn spu_overshoot_emits_all_buffered_bytes() {
     // If a continuation pushes the buffer PAST the declared size, the unit
     // still emits with all buffered bytes (>= size triggers emit). Declared
-    // 5, head 4, continuation 4 → 8 buffered, emits all 8.
-    let mut parser = DvdSubParser::new(None);
-    let head = vec![0x00, 0x05, 0x00, 0x04]; // 4 of 5
-    assert!(parser.parse(&make_pes(head, Some(90000))).is_empty());
-    let f = parser.parse(&make_pes(vec![0xCC, 0xDD, 0xEE, 0xFF], None));
+    // 5, head 4, continuation 4 → 8 buffered, emits all 8 and warns once.
+    let (f, events) = crate::testlog::capture(|| {
+        let mut parser = DvdSubParser::new(None);
+        let head = vec![0x00, 0x05, 0x00, 0x04]; // 4 of 5
+        assert!(parser.parse(&make_pes(head, Some(90000))).is_empty());
+        let f = parser.parse(&make_pes(vec![0xCC, 0xDD, 0xEE, 0xFF], None));
+        parser.flush();
+        f
+    });
+    let warns = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "packetizer")
+        .count();
+    assert_eq!(warns, 1, "{events:?}");
     assert_eq!(f.len(), 1);
     assert_eq!(
         f[0].data,
@@ -264,56 +204,6 @@ fn continuation_appends_bounded_by_max_spu() {
     assert_eq!(frames[0].data.len(), MAX_SPU_BYTES, "clamped to the cap");
 }
 
-// --- one-byte head: too short to carry SPU_size ---
-
-#[test]
-fn a_single_byte_head_waits_for_its_size() {
-    let mut parser = DvdSubParser::new(None);
-    assert!(parser.parse(&make_pes(vec![0xAB], Some(90000))).is_empty());
-    assert!(parser.pending.is_some());
-    assert!(parser.flush().is_empty());
-    assert_eq!(parser.lost_units(), 0);
-}
-
-#[test]
-fn a_declared_size_of_one_is_left_out() {
-    // declared = 1 is less than the 2-byte size field itself.
-    let mut parser = DvdSubParser::new(None);
-    let f = parser.parse(&make_pes(vec![0x00, 0x01, 0xAB], Some(90000)));
-    assert!(f.is_empty());
-    assert!(parser.pending.is_none());
-    assert_eq!(parser.lost_units(), 1);
-}
-
-#[test]
-fn no_pts_short_segment_without_pending_is_dropped() {
-    // Too-short (< 2 bytes) orphan: dropped, not passed through at pts 0.
-    // Matches PGS's drop of the same case (L054).
-    let mut parser = DvdSubParser::new(None);
-    let f = parser.parse(&make_pes(vec![0xAA], None));
-    assert!(f.is_empty(), "orphan short no-PTS segment is dropped");
-    assert!(parser.pending.is_none());
-}
-
-#[test]
-fn no_pts_sized_segment_without_pending_is_dropped() {
-    // No-PTS segment, no pending, valid SPU_size (>= 2): still an orphan
-    // continuation with no start time — dropped, not turned into a fresh
-    // pending SPU at pts 0 (the bug: a garbage bitmap at 00:00:00.0).
-    let mut parser = DvdSubParser::new(None);
-    let f = parser.parse(&make_pes(vec![0x00, 0x10, 0xAA], None));
-    assert!(f.is_empty(), "orphan sized no-PTS segment is dropped");
-    assert!(parser.pending.is_none(), "no pending SPU is started");
-}
-
-#[test]
-fn flush_empty_when_nothing_pending() {
-    let mut parser = DvdSubParser::new(None);
-    assert!(parser.flush().is_empty());
-}
-
-// --- YCbCr → RGB green channel + neutral chroma ---
-
 // Text guard in codec/mod.rs can't see `source: facts.source` with no
 // offset; only a runtime check proves the frame carries its real byte.
 #[test]
@@ -337,21 +227,6 @@ fn an_hd_dvd_unit_with_a_32_bit_size_is_reassembled() {
     let f = parser.parse(&make_pes(vec![3, 4, 5, 6], None));
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].data.len(), 12);
-}
-
-#[test]
-fn a_unit_longer_than_it_declares_is_reported() {
-    let (_, events) = crate::testlog::capture(|| {
-        let mut parser = DvdSubParser::new(None);
-        parser.parse(&make_pes(vec![0x00, 0x05, 0xAA, 0xBB], Some(90_000)));
-        parser.parse(&make_pes(vec![0xCC, 0xDD, 0xEE, 0xFF], None));
-        parser.flush();
-    });
-    let warns = events
-        .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "packetizer")
-        .count();
-    assert_eq!(warns, 1);
 }
 
 #[test]

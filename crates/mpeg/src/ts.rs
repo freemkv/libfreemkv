@@ -17,7 +17,7 @@ use std::sync::{
 const SYNC_BYTE: u8 = 0x47;
 // MPEG-TS null-packet PID (0x1FFF); carries no elementary stream. A 0x1FFF
 // packet with adaptation-field discontinuity_indicator is treated as a
-// concealed-gap signal; only externally-authored markers reach this now.
+// concealed-gap signal.
 const NULL_PID: u16 = 0x1FFF;
 /// BD-ROM secondary (picture-in-picture) video PIDs.
 pub const PIP_VIDEO_PIDS: std::ops::RangeInclusive<u16> = 0x1B00..=0x1B1F;
@@ -25,6 +25,7 @@ pub const PIP_VIDEO_PIDS: std::ops::RangeInclusive<u16> = 0x1B00..=0x1B1F;
 const CC_CYCLE: usize = 16;
 
 /// Per-PID PES reassembly state.
+#[derive(Default)]
 struct PesAssembler {
     pid: u16,
     /// This PID's PES-reassembly ceiling: its share of [`MAX_PES_BUFFER_TOTAL`],
@@ -38,14 +39,8 @@ struct PesAssembler {
     pts: Option<i64>,
     dts: Option<i64>,
     active: bool,
-    /// PES-header bytes still to be skipped on the next continuation
-    /// packet(s). A PES header (9 + PES_header_data_length, up to 264
-    /// bytes) can exceed a single 184-byte TS payload, spilling into the
-    /// following continuation packet. Those spillover bytes are NOT
-    /// elementary-stream data and must be skipped, or the PES start code
-    /// (`00 00 01 …`) and timestamp bytes get injected into the ES — for
-    /// HEVC/H264 that reads as a spurious start code / corrupt slice
-    /// payload. Tracks how many header bytes remain across packets.
+    /// PES-header bytes still to be skipped on the next continuation packet(s): a header of
+    /// up to 264 bytes can exceed one 184-byte payload, and its tail is not ES data.
     header_remaining: usize,
     /// Payload bytes since the PUSI while the PES header is still incomplete: h222 lets it span
     /// packets. Complete means the fixed part and any PTS/DTS; for the extended stream_id with
@@ -93,8 +88,7 @@ struct PesAssembler {
 }
 
 // Initial PES buffer cap: covers common audio/subtitle PES outright (~16 KB);
-// video PES grows via Vec doubling, hitting allocator slab caches instead of
-// the 64-page first-touch faults the old with_capacity(256 KiB) caused per PES.
+// video PES grows via Vec doubling.
 const PES_BUFFER_INIT_CAP: usize = 16 * 1024;
 // Floor and ceiling of the per-PID size hint (`PesAssembler::next_capacity`). A PES past
 // the ceiling (a large UHD I-frame) still grows by doubling from it.
@@ -118,25 +112,7 @@ impl PesAssembler {
             pid,
             cap,
             buffer: Vec::with_capacity(PES_BUFFER_INIT_CAP),
-            peak_len: 0,
-            pts: None,
-            dts: None,
-            active: false,
-            header_remaining: 0,
-            head: Vec::new(),
-            by_length: false,
-            declared_len: 0,
-            picture: false,
-            video: false,
-            ended: false,
-            hole: 0,
-            spliced: false,
-            last_cc: None,
-            last_pusi: false,
-            last_in_feed: None,
-            last_payload: Vec::new(),
-            pes_source: None,
-            pending_discontinuity: false,
+            ..Self::default()
         }
     }
 
@@ -583,8 +559,7 @@ impl TsDemuxer {
         let adaptation = (ts[3] >> 4) & 0x03;
 
         // P3/B1 concealment marker: NULL-TS (0x1FFF) with a discontinuity indicator.
-        // Only fires on externally-authored markers now (in-tree writer removed with
-        // pure-decrypt passthrough). Lost unit's PID is unknowable, so force pending discontinuity on every assembler.
+        // The lost unit's PID is unknowable, so force pending discontinuity on every assembler.
         if pid == NULL_PID
             && (adaptation == 0x02 || adaptation == 0x03)
             && (ts[4] as usize) > 0
@@ -764,13 +739,10 @@ impl TsDemuxer {
         if cut || headless || short {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
-        let mut completed = Vec::new();
-        for asm in &mut self.assemblers {
-            if let Some(pkt) = asm.flush(judge && asm.short_at_end()) {
-                completed.push(pkt);
-            }
-        }
-        completed
+        self.assemblers
+            .iter_mut()
+            .filter_map(|a| a.flush(judge && a.short_at_end()))
+            .collect()
     }
 }
 
@@ -822,25 +794,28 @@ fn parse_pes_header(data: &[u8]) -> (Option<i64>, Option<i64>, usize) {
     }
 
     // Standard PES header: [6] = flags1, [7] = flags2, [8] = header_data_length.
-    // The `data.len() < 9` precondition was already checked at the top of
-    // this function and nothing shrinks `data` since, so no re-check here.
-    let pts_dts_flags = (data[7] >> 6) & 0x03;
-    let header_data_len = data[8] as usize;
     // Full, uncapped header length. `pes_header_complete` gathers the PTS/DTS
     // before parsing; only the *skip* length may extend into later packets.
-    let header_len = 9 + header_data_len;
+    let header_len = 9 + data[8] as usize;
+    let (pts, dts) = pes_times(data);
+    (pts, dts, header_len)
+}
 
+// The PTS and DTS of a PES header of at least 9 bytes, each only where PES_header_data_length
+// covers it: a flag with too short a header would read payload as a timestamp.
+#[inline]
+pub(super) fn pes_times(data: &[u8]) -> (Option<i64>, Option<i64>) {
+    let flags = data[7] >> 6;
+    let header_data_len = data[8];
     let mut pts = None;
     let mut dts = None;
-
-    if pts_dts_flags >= 2 && header_data_len >= 5 && data.len() >= 14 {
+    if flags >= 2 && header_data_len >= 5 && data.len() >= 14 {
         pts = parse_timestamp(&data[9..14]);
     }
-    if pts_dts_flags == 3 && header_data_len >= 10 && data.len() >= 19 {
+    if flags == 3 && header_data_len >= 10 && data.len() >= 19 {
         dts = parse_timestamp(&data[14..19]);
     }
-
-    (pts, dts, header_len)
+    (pts, dts)
 }
 
 // A PES of VC-1 video: the extended stream_id with VC-1's extension. Dolby TrueHD and DTS-HD
@@ -926,22 +901,29 @@ enum AudioSync {
     Layer(u8),
 }
 
+// The next BD source packet at or after `*pos` that is at a resync point.
+// `*pos` is left behind it.
+fn next_source_packet<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    while let Some(pkt) = data.get(*pos..*pos + BD_SOURCE_PACKET_BYTES) {
+        if is_resync_point(data, *pos) {
+            *pos += BD_SOURCE_PACKET_BYTES;
+            return Some(pkt);
+        }
+        *pos += 1;
+    }
+    None
+}
+
 // Per PID, the stream_id and audio sync opening its first PES in `data` (`None` when that
 // PES has no PES/sync header), found in one walk over `data`.
 fn first_pes_heads(data: &[u8]) -> std::collections::HashMap<u16, Option<(u8, Option<AudioSync>)>> {
     let mut heads = std::collections::HashMap::new();
-    let mut offset = 0;
-    while offset + BD_SOURCE_PACKET_BYTES <= data.len() {
-        if !is_resync_point(data, offset) {
-            offset += 1;
-            continue;
-        }
-        let pkt = &data[offset..offset + BD_SOURCE_PACKET_BYTES];
+    let mut pos = 0;
+    while let Some(pkt) = next_source_packet(data, &mut pos) {
         let pkt_pid = (((pkt[5] & 0x1F) as u16) << 8) | pkt[6] as u16;
         if pkt[5] & 0x40 != 0 {
             heads.entry(pkt_pid).or_insert_with(|| first_pes_head(pkt));
         }
-        offset += BD_SOURCE_PACKET_BYTES;
     }
     heads
 }
@@ -1010,16 +992,10 @@ impl PsiUnit<'_> {
             if self.ended {
                 return Err(PsiStop::Broken);
             }
-            let at = self.scan;
-            let Some(pkt) = self.data.get(at..at + BD_SOURCE_PACKET_BYTES) else {
+            // A stray 0x47 in corrupt payload must not be read as a header.
+            let Some(pkt) = next_source_packet(self.data, &mut self.scan) else {
                 return Err(PsiStop::Truncated);
             };
-            // A stray 0x47 in corrupt payload must not be read as a header.
-            if !is_resync_point(self.data, at) {
-                self.scan += 1;
-                continue;
-            }
-            self.scan += BD_SOURCE_PACKET_BYTES;
             if ((u16::from(pkt[5] & 0x1F) << 8) | u16::from(pkt[6])) != self.pid {
                 continue;
             }
@@ -1055,35 +1031,29 @@ impl PsiUnit<'_> {
 // Reassemble a single PSI section (PAT/PMT) for `target_pid`/`table_id` across TS-packet
 // boundaries. Returns the section bytes (from table_id) or None.
 fn collect_psi_section(data: &[u8], target_pid: u16, table_id: u8) -> Option<Vec<u8>> {
-    let mut offset = 0;
+    let mut pos = 0;
     // First complete copy, used only if no copy passes `psi_section_ok`.
     let mut fallback = None;
-    while offset + BD_SOURCE_PACKET_BYTES <= data.len() {
-        if !is_resync_point(data, offset) {
-            offset += 1;
-            continue;
-        }
-        let pid = (((data[offset + 5] & 0x1F) as u16) << 8) | data[offset + 6] as u16;
-        let pusi = data[offset + 5] & 0x40 != 0;
+    while let Some(pkt) = next_source_packet(data, &mut pos) {
+        let pid = (((pkt[5] & 0x1F) as u16) << 8) | pkt[6] as u16;
+        let pusi = pkt[5] & 0x40 != 0;
 
         if pid == target_pid && pusi {
             // Locate the payload (pointer_field) accounting for any
             // adaptation field. A packet with no payload (AF only) or an
             // AF that overruns the packet is skipped.
-            let Some(payload_off) = ts_payload_base(&data[offset..offset + BD_SOURCE_PACKET_BYTES])
-            else {
-                offset += BD_SOURCE_PACKET_BYTES;
+            let Some(payload_off) = ts_payload_base(pkt) else {
                 continue;
             };
-            let payload = &data[offset + payload_off..offset + BD_SOURCE_PACKET_BYTES];
+            let payload = &pkt[payload_off..];
             // pointer_field is the first payload byte; a pointer past this packet's payload
             // is malformed.
             let mut at = 1 + usize::from(payload[0]);
             let mut unit = PsiUnit {
                 data,
                 pid: target_pid,
-                scan: offset + BD_SOURCE_PACKET_BYTES,
-                last_cc: Some(data[offset + 7] & 0x0F),
+                scan: pos,
+                last_cc: Some(pkt[7] & 0x0F),
                 buf: payload.to_vec(),
                 ended: false,
             };
@@ -1110,7 +1080,6 @@ fn collect_psi_section(data: &[u8], target_pid: u16, table_id: u8) -> Option<Vec
                 at += total;
             }
         }
-        offset += BD_SOURCE_PACKET_BYTES;
     }
     unchecked_section(fallback, target_pid, table_id)
 }
@@ -1134,25 +1103,13 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<titles::Stream>> {
     if pat_section_len < 4 {
         return None;
     }
-    let mut pat_pmt_pid: Option<u16> = None;
-    {
-        let entries_start = 8;
-        // section_length counts bytes after the length field, incl. the
-        // 4-byte CRC; the program loop stops before the CRC.
-        let entries_end = (3 + pat_section_len - 4).min(pat.len());
-        let mut e = entries_start;
-        while e + 4 <= entries_end {
-            let prog_num = ((pat[e] as u16) << 8) | pat[e + 1] as u16;
-            let p = (((pat[e + 2] & 0x1F) as u16) << 8) | pat[e + 3] as u16;
-            if prog_num != 0 {
-                pat_pmt_pid = Some(p);
-                break;
-            }
-            e += 4;
-        }
-    }
-
-    let pmt_pid = pat_pmt_pid?;
+    // section_length counts bytes after the length field, incl. the
+    // 4-byte CRC; the program loop stops before the CRC.
+    let entries_end = (3 + pat_section_len - 4).min(pat.len());
+    // The first entry whose program_number is not 0 (that one names the network PID).
+    let pmt_pid = (pat.get(8..entries_end)?.as_chunks::<4>().0.iter())
+        .find(|e| e[..2] != [0, 0])
+        .map(|e| u16::from_be_bytes([e[2], e[3]]) & 0x1FFF)?;
 
     // Pass 2: parse PMT for stream entries (table_id 0x02 on pmt_pid).
     let mut streams = Vec::new();
@@ -1303,11 +1260,7 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<titles::Stream>> {
         }
     }
 
-    if streams.is_empty() {
-        None
-    } else {
-        Some(streams)
-    }
+    (!streams.is_empty()).then_some(streams)
 }
 
 #[cfg(test)]

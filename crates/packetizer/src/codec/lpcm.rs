@@ -84,7 +84,7 @@ impl Format {
     fn bd(h: &[u8]) -> Option<Self> {
         let (channels, map) = bd_layout(h[2] >> 4)?;
         let rate = bd_rate(h[2] & 0x0F)?;
-        // 20-bit (code 2) sits in a 24-bit container, as 1.7.7 passed it: output 24-bit.
+        // 20-bit (code 2) sits in a 24-bit container: output 24-bit.
         let bytes = match h[3] >> 6 {
             1 => 2,
             2 | 3 => 3,
@@ -276,11 +276,6 @@ impl LpcmParser {
         }
     }
 
-    /// Packets dropped for a reserved or unsupported LPCM header, or a layout change.
-    pub fn dropped_frames(&self) -> u64 {
-        self.tally.dropped_frames()
-    }
-
     /// BD-TS LPCM parser (4-byte BD LPCM header per PES).
     pub fn new() -> Self {
         Self::with(true)
@@ -351,7 +346,7 @@ impl LpcmParser {
     // The held packet stood alone with its layout: its header is damaged.
     fn drop_held(&mut self, pes: &Packet) {
         self.changes += 1;
-        let pts = PesFacts::of(pes).presentation_ns().unwrap_or(0);
+        let pts = PesFacts::of(pes).pts_ns.unwrap_or(0);
         self.tally
             .record_collateral_drop(pts, 0, pes.data.len(), "layout-change");
     }
@@ -365,7 +360,7 @@ impl LpcmParser {
     // A dropped packet still sets the clock. A DVD one also holds sample blocks: keep the tail that
     // opens the next one, so later packets stay on the block boundary.
     fn skip_payload(&mut self, pes: &Packet) {
-        let own = PesFacts::of(pes).presentation_ns();
+        let own = PesFacts::of(pes).pts_ns;
         if let Some(p) = own {
             (self.anchor_ns, self.samples_since_anchor) = (p, 0);
         }
@@ -392,7 +387,7 @@ impl LpcmParser {
 impl CodecParser for LpcmParser {
     fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         let facts = PesFacts::of(pes);
-        let own = facts.presentation_ns();
+        let own = facts.pts_ns;
         let hdr = if self.bd {
             BD_LPCM_HEADER_SIZE
         } else {
@@ -412,7 +407,7 @@ impl CodecParser for LpcmParser {
         } else {
             Format::dvd(&pes.data)
         };
-        // Reserved header codes: drop the packet, as ffmpeg does (INVALIDDATA).
+        // Reserved header codes: drop the packet.
         let Some(format) = parsed else {
             if self.tally.dropped_frames() == 0 {
                 tracing::warn!(target: "packetizer", "lpcm: reserved/unsupported header; dropping packets");
@@ -497,7 +492,7 @@ impl CodecParser for LpcmParser {
         }
         self.format = Some(format);
         // PTS belongs to the first unit STARTING here, so a carried unit starts one earlier.
-        // DVD first_access_unit_pointer is ignored (as ffmpeg/VLC): <= 1 audio frame late.
+        // DVD first_access_unit_pointer is ignored: <= 1 audio frame late.
         let lead = if self.carry.is_empty() {
             0
         } else {
@@ -522,7 +517,7 @@ impl CodecParser for LpcmParser {
             format.convert(u, &mut data);
         }
         self.carry.drain(..whole);
-        // BD PES hold whole sample frames (ffmpeg drops a remainder); only DVD
+        // BD PES hold whole sample frames (a remainder is dropped); only DVD
         // blocks legitimately straddle PES.
         if self.bd {
             self.carry.clear();
@@ -581,8 +576,7 @@ impl CodecParser for LpcmParser {
 }
 
 /// Tag on the parser's codec_private, so a foreign MKV `A_PCM` CodecPrivate never
-/// passes for a BD layout byte. No released build wrote an untagged byte; any
-/// untagged value falls back to the count-default layout.
+/// passes for a BD layout byte; any untagged value falls back to the count-default layout.
 const LAYOUT_TAG: &[u8; 4] = b"BDLP";
 
 /// Tag of a DVD LPCM codec_private: depth, then header byte 1 if the tables gave another layout.
@@ -727,7 +721,7 @@ pub fn bd_payloads(pcm: &[u8], header: [u8; 2]) -> Vec<(i64, Vec<u8>)> {
     out
 }
 
-// ── DVD LPCM re-pack (the `mpg://` sink; mpg-output-design v5 §1.1 G8) ─────────
+// ── DVD LPCM re-pack (the `mpg://` sink) ──────────────────────────────────────
 // The exact inverse of `Format::Dvd::convert`, so DVD → IR → DVD is byte-identical.
 
 /// The smallest DVD LPCM quantization (16, 20 or 24 bits) that holds every sample of the

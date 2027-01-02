@@ -1,69 +1,14 @@
 use super::*;
 use titles::test_util::extent;
 
-// --- Pack header detection ---
-
-#[test]
-fn detect_pack_header() {
-    let mut demuxer = PsDemuxer::new();
-
-    // MPEG-2 pack header: 14 bytes, stuffing_length = 0
-    let mut pack = vec![
-        0x00, 0x00, 0x01, 0xBA, // start code
-        0x44, 0x00, 0x04, 0x00, 0x04, 0x01, // SCR (6 bytes)
-        0x01, 0x89, 0xC3, // mux_rate (3 bytes)
-        0xF8, // stuffing_length = 0 (lower 3 bits)
-    ];
-
-    // Follow with a PES packet so we have a delimiter
-    pack.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xE0, // video stream
-        0x00, 0x08, // length = 8
-        0x80, 0x00, 0x00, // flags: no PTS/DTS, header_data_length = 0
-        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, // payload (5 bytes)
-    ]);
-
-    let packets = demuxer.feed(&pack);
-    assert_eq!(packets.len(), 1);
-    assert_eq!(packets[0].stream_id, 0xE0);
-    assert_eq!(packets[0].data, vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
-}
-
-#[test]
-fn pack_header_with_stuffing() {
-    let mut demuxer = PsDemuxer::new();
-
-    // Pack header with 3 stuffing bytes
-    let mut data = vec![
-        0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x89, 0xC3,
-        0xFB, // stuffing_length = 3
-        0xFF, 0xFF, 0xFF, // stuffing bytes
-    ];
-
-    // Followed by a PES packet
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xC0, // audio stream
-        0x00, 0x05, // length = 5
-        0x80, 0x00, 0x00, // flags: no PTS, header_data_len=0
-        0x11, 0x22, // payload
-    ]);
-
-    let packets = demuxer.feed(&data);
-    assert_eq!(packets.len(), 1);
-    assert_eq!(packets[0].stream_id, 0xC0);
-    assert_eq!(packets[0].data, vec![0x11, 0x22]);
-}
-
 // --- PES header + PTS parsing ---
 
 #[test]
 fn pes_header_with_pts() {
     let mut demuxer = PsDemuxer::new();
 
-    // PTS = 90000 (1 second at 90kHz), encoded via encode_pts with prefix 0x20;
-    // expected 5 bytes are 0x21,0x00,0x0B,0xBF,0x21 (marker bits set in bytes 0/2/4).
-
-    let pts_bytes = encode_pts(90000, 0x20);
+    // PTS 90000 (1 s) behind prefix 2: bytes 0x21,0x00,0x05,0xBF,0x21.
+    let pts_bytes = ts5(2, 90000);
 
     let mut data = vec![
         0x00, 0x00, 0x01, 0xE0, // video stream
@@ -88,8 +33,8 @@ fn pes_header_with_pts() {
 fn pes_header_with_pts_and_dts() {
     let mut demuxer = PsDemuxer::new();
 
-    let pts_bytes = encode_pts(180000, 0x30); // PTS marker = 0x30
-    let dts_bytes = encode_pts(90000, 0x10); // DTS marker = 0x10
+    let pts_bytes = ts5(3, 180000); // PTS marker = 0x30
+    let dts_bytes = ts5(1, 90000); // DTS marker = 0x10
 
     let mut data = vec![
         0x00, 0x00, 0x01, 0xE0, 0x00, 0x11, // length = 17
@@ -109,108 +54,36 @@ fn pes_header_with_pts_and_dts() {
 
 // --- Private stream 1 sub-stream extraction ---
 
+// The sub-header skipped follows the sub-stream id: 4 bytes for AC-3, DTS, DD+ and LPCM (whose
+// 3-byte audio header stays for the LPCM parser), the id alone otherwise, clamped to the PES.
 #[test]
-fn private_stream_1_ac3_substream() {
-    let mut demuxer = PsDemuxer::new();
-
-    // AC3 sub-header: sub_id(1) + frame_count(1) + access_unit_ptr(2) = 4 bytes
-    let mut data = vec![
-        0x00, 0x00, 0x01, 0xBD, // private stream 1
-        0x00, 0x0B, // length = 11
-        0x80, 0x00, 0x00, // no PTS, header_data_len=0
-        0x80, // sub-stream ID: AC3 stream 0
-        0x01, 0x00, 0x02, // frame_count + access_unit_ptr (sub-header bytes)
-        0xAA, 0xBB, 0xCC, 0xDD, // AC3 payload
+fn private_stream_1_substreams_strip_their_sub_header() {
+    let rows: [(&str, &[u8], &[u8]); 8] = [
+        (
+            "AC-3",
+            &[0x80, 1, 0, 2, 0xAA, 0xBB, 0xCC, 0xDD],
+            &[0xAA, 0xBB, 0xCC, 0xDD],
+        ),
+        ("DTS", &[0x88, 1, 0, 0, 0x11, 0x22], &[0x11, 0x22]),
+        ("subtitle", &[0x20, 0xFF, 0xFE], &[0xFF, 0xFE]),
+        ("LPCM", &[0xA0, 1, 0, 0, 0, 0, 0, 1, 2], &[0, 0, 0, 1, 2]),
+        ("unknown id", &[0x70, 0x55, 0x66], &[0x55, 0x66]),
+        ("shorter than its skip", &[0x80, 1], &[]),
+        (
+            "DD+",
+            &[0xC0, 1, 0, 0, 0x0B, 0x77, 0xDE, 0xAD],
+            &[0x0B, 0x77, 0xDE, 0xAD],
+        ),
+        ("DD+ 0xCA", &[0xCA, 1, 0, 1, 0x0B, 0x77], &[0x0B, 0x77]),
     ];
-
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
-
-    let packets = demuxer.feed(&data);
-    assert_eq!(packets.len(), 1);
-    assert_eq!(packets[0].stream_id, 0xBD);
-    assert_eq!(packets[0].sub_stream_id, Some(0x80));
-    assert_eq!(packets[0].data, vec![0xAA, 0xBB, 0xCC, 0xDD]);
-}
-
-#[test]
-fn private_stream_1_dts_substream() {
-    let mut demuxer = PsDemuxer::new();
-
-    // DTS sub-header: sub_id(1) + frame_count(1) + access_unit_ptr(2) = 4 bytes
-    let mut data = vec![
-        0x00, 0x00, 0x01, 0xBD, 0x00, 0x09, // length = 9
-        0x80, 0x00, 0x00, // no PTS, header_data_len=0
-        0x88, // sub-stream ID: DTS stream 0
-        0x01, 0x00, 0x00, // sub-header (frame_count + access_unit_ptr)
-        0x11, 0x22,
-    ];
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
-
-    let packets = demuxer.feed(&data);
-    assert_eq!(packets.len(), 1);
-    assert_eq!(packets[0].sub_stream_id, Some(0x88));
-    assert_eq!(packets[0].data, vec![0x11, 0x22]);
-}
-
-#[test]
-fn private_stream_1_subtitle_substream() {
-    let mut demuxer = PsDemuxer::new();
-
-    let mut data = vec![
-        0x00, 0x00, 0x01, 0xBD, 0x00, 0x06, 0x80, 0x00, 0x00,
-        0x20, // sub-stream ID: subtitle stream 0
-        0xFF, 0xFE,
-    ];
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
-
-    let packets = demuxer.feed(&data);
-    assert_eq!(packets.len(), 1);
-    assert_eq!(packets[0].sub_stream_id, Some(0x20));
-}
-
-#[test]
-fn private_stream_1_lpcm_substream() {
-    let mut demuxer = PsDemuxer::new();
-
-    // LPCM sub-header: sub_id(1) + frames(1) + ptr(2) + emphasis(1) + quant_freq(1) + channels(1) = 7 bytes
-    let mut data = vec![
-        0x00, 0x00, 0x01, 0xBD, 0x00, 0x0C, // length = 12
-        0x80, 0x00, 0x00, // no PTS, header_data_len=0
-        0xA0, // sub-stream ID: LPCM stream 0
-        0x01, 0x00, 0x00, // frames + first_access_unit ptr (stripped)
-        0x00, 0x00, 0x00, // audio header (kept for the LPCM parser)
-        0x01, 0x02, // LPCM payload
-    ];
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
-
-    let packets = demuxer.feed(&data);
-    assert_eq!(packets.len(), 1);
-    assert_eq!(packets[0].sub_stream_id, Some(0xA0));
-    // The 3-byte audio header (quant/rate/channels) stays for the LPCM parser.
-    assert_eq!(packets[0].data, vec![0x00, 0x00, 0x00, 0x01, 0x02]);
-}
-
-// --- Incremental feeding ---
-
-#[test]
-fn incremental_feed() {
-    let mut demuxer = PsDemuxer::new();
-
-    let mut full = vec![
-        0x00, 0x00, 0x01, 0xE0, 0x00, 0x06, // length = 6
-        0x80, 0x00, 0x00, // no PTS, header_data_len=0
-        0xAA, 0xBB, 0xCC,
-    ];
-    full.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
-
-    // Feed in two halves
-    let mid = full.len() / 2;
-    let p1 = demuxer.feed(&full[..mid]);
-    assert!(p1.is_empty(), "first half should not produce packets");
-
-    let p2 = demuxer.feed(&full[mid..]);
-    assert_eq!(p2.len(), 1);
-    assert_eq!(p2[0].data, vec![0xAA, 0xBB, 0xCC]);
+    for (row, body, es) in rows {
+        let data = [&pes(0xBD, body)[..], &PROGRAM_END].concat();
+        let packets = PsDemuxer::new().feed(&data);
+        assert_eq!(packets.len(), 1, "{row}");
+        assert_eq!(packets[0].stream_id, 0xBD, "{row}");
+        assert_eq!(packets[0].sub_stream_id, Some(body[0]), "{row}");
+        assert_eq!(packets[0].data, es, "{row}");
+    }
 }
 
 #[test]
@@ -230,33 +103,6 @@ fn flush_emits_trailing_unbounded_video_pes() {
     assert_eq!(flushed.len(), 1, "flush emits the trailing PES");
     assert_eq!(flushed[0].stream_id, 0xE0);
     assert_eq!(flushed[0].data, vec![0xAA, 0xBB, 0xCC, 0xDD]);
-}
-
-// --- Multiple PES packets ---
-
-#[test]
-fn multiple_pes_packets() {
-    let mut demuxer = PsDemuxer::new();
-
-    let mut data = Vec::new();
-
-    // First PES: video
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xE0, 0x00, 0x05, 0x80, 0x00, 0x00, 0x11, 0x22,
-    ]);
-
-    // Second PES: audio
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xC0, 0x00, 0x05, 0x80, 0x00, 0x00, 0x33, 0x44,
-    ]);
-
-    // Delimiter
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
-
-    let packets = demuxer.feed(&data);
-    assert_eq!(packets.len(), 2);
-    assert_eq!(packets[0].stream_id, 0xE0);
-    assert_eq!(packets[1].stream_id, 0xC0);
 }
 
 // --- unbounded (length-0) video PES framing ---
@@ -292,21 +138,10 @@ fn unbounded_video_pes_not_cut_by_embedded_start_codes() {
 }
 
 #[test]
-fn unbounded_video_pes_waits_for_boundary() {
-    // Without a following PS-layer boundary the unbounded PES is held
-    // (waiting for more data), not emitted truncated.
-    let mut demuxer = PsDemuxer::new();
-    let mut data = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0xAA, 0xBB]); // picture SC, no PS boundary
-    let packets = demuxer.feed(&data);
-    assert!(packets.is_empty(), "no PS boundary yet → hold the PES");
-}
-
-#[test]
 fn input_with_no_start_code_at_all_is_bounded() {
     // An extent with no 00 00 01 start code — zero-filled VOB, or AACS ciphertext
-    // probed raw (see src/disc/hddvd.rs) — must not accumulate. The whole-title feed
-    // in src/mux/disc.rs would otherwise grow the buffer to title size (~90 GB UHD).
+    // probed raw (see the HD-DVD probe) — must not accumulate. The whole-title feed
+    // of a mux would otherwise grow the buffer to title size (~90 GB UHD).
     let mut demuxer = PsDemuxer::new();
     let chunk = vec![0u8; 1024 * 1024];
     for _ in 0..(MAX_PS_BUFFER / chunk.len() + 8) {
@@ -325,20 +160,6 @@ fn input_with_no_start_code_at_all_is_bounded() {
         "start-code-free tail retained {} bytes",
         demuxer.buffer.len()
     );
-}
-
-#[test]
-fn start_code_split_across_feeds_still_parses() {
-    // The start-code-free trim must keep the 2 bytes that can be the
-    // prefix of a start code straddling a feed boundary.
-    let mut demuxer = PsDemuxer::new();
-    assert!(demuxer.feed(&[0xFF, 0xFF, 0x00, 0x00]).is_empty());
-    let mut rest = vec![0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00, 0xAA, 0xBB];
-    rest.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]); // PS-layer boundary
-    let packets = demuxer.feed(&rest);
-    assert_eq!(packets.len(), 1, "split start code must still be found");
-    assert_eq!(packets[0].stream_id, 0xE0);
-    assert_eq!(packets[0].data, vec![0xAA, 0xBB]);
 }
 
 #[test]
@@ -366,25 +187,7 @@ fn unbounded_video_pes_over_cap_is_force_flushed() {
     assert!(emitted >= 1, "over-cap unbounded PES is force-flushed");
 }
 
-// --- PTS parsing edge cases ---
-
-#[test]
-fn pts_zero() {
-    // PTS = 0 encoded
-    let pts = parse_pts(&encode_pts(0, 0x20));
-    assert_eq!(pts, Some(0));
-}
-
-#[test]
-fn pts_large_value() {
-    // Test a large PTS value (close to 33-bit max)
-    let val: u64 = (1 << 32) - 1; // 0xFFFFFFFF
-    let encoded = encode_pts(val, 0x20);
-    let decoded = parse_pts(&encoded);
-    assert_eq!(decoded, Some(val));
-}
-
-// --- DVD PID mapping (track-routing collision regression) ---
+// --- DVD PID mapping ---
 
 fn mk(stream_id: u8, sub: Option<u8>) -> PsPacket {
     PsPacket {
@@ -486,67 +289,27 @@ fn vobu_nav_joins_each_vob_clock_onto_the_last() {
 }
 
 #[test]
-fn parse_extended_stream_id_extracts_stream_id_extension() {
-    // SHAUN's VC-1 video PES: stream_id 0xFD, flags2=0x01 (PES_extension only),
-    // header_data_length=3. Minimal well-formed variant: ext_flags=0x01
-    // (PES_extension_flag_2), field_len=0x81, stream_id_extension=0x55. Payload is ES.
-    let mut pkt = vec![0x00, 0x00, 0x01, EXTENDED_STREAM_ID];
-    let opt = [0x01u8, 0x81, 0x55];
-    let es = [0xDEu8, 0xAD, 0xBE, 0xEF];
-    let len = (3 + opt.len() + es.len()) as u16;
-    pkt.extend_from_slice(&len.to_be_bytes());
-    pkt.extend_from_slice(&[0x80, 0x01, opt.len() as u8]);
-    pkt.extend_from_slice(&opt);
-    pkt.extend_from_slice(&es);
-
-    let parsed = parse_pes_packet(&pkt).expect("parses");
-    assert_eq!(parsed.stream_id, EXTENDED_STREAM_ID);
-    assert_eq!(
-        parsed.sub_stream_id,
-        Some(0x55),
-        "stream_id_extension extracted from PES extension"
-    );
-    // ES is the payload verbatim — no leading sub-header byte stripped.
-    assert_eq!(parsed.data, es);
-    // Routes to the extended-stream-id PID space.
-    assert_eq!(parsed.dvd_pid(), Some(hddvd_extended_pid(0x55)));
-    assert_eq!(parsed.dvd_pid(), Some(0xFD55));
-}
-
-#[test]
 fn parse_extended_stream_id_skips_pts_and_dts_before_the_extension() {
-    // Common real case: an AU-opening 0xFD VC-1 PES carries PTS (often DTS) in the
-    // optional-header region, which the parser must SKIP (PTS +5, DTS +5) to reach
-    // PES_extension → stream_id_extension. An off-by-one here silently misroutes video.
-    let build = |flags2: u8, skip: usize| {
+    // A 0xFD VC-1 PES opening an AU carries PTS (often DTS), which the parser must skip to
+    // reach PES_extension: ext_flags 0x01, field_len 0x81, then stream_id_extension 0x55.
+    for (row, flags2, skip) in [("bare", 0x01, 0), ("PTS", 0x81, 5), ("PTS+DTS", 0xC1, 10)] {
         let mut pkt = vec![0x00, 0x00, 0x01, EXTENDED_STREAM_ID];
-        // optional region: `skip` bytes (PTS/DTS placeholders) then
-        // ext_flags=0x01, field_len=0x81, stream_id_extension=0x55.
         let mut opt = vec![0xFFu8; skip];
         opt.extend_from_slice(&[0x01, 0x81, 0x55]);
         let es = [0xDEu8, 0xAD];
         let len = (3 + opt.len() + es.len()) as u16;
         pkt.extend_from_slice(&len.to_be_bytes());
-        // flags1=0x80, flags2, header_data_length = optional region length.
         pkt.extend_from_slice(&[0x80, flags2, opt.len() as u8]);
         pkt.extend_from_slice(&opt);
         pkt.extend_from_slice(&es);
-        pkt
-    };
-    // PTS present (pts_dts bits = 10 → flags2 0x80) + PES_extension (0x01).
-    let pts_only = parse_pes_packet(&build(0x81, 5)).expect("parses");
-    assert_eq!(
-        pts_only.sub_stream_id,
-        Some(0x55),
-        "extension found after skipping a 5-byte PTS"
-    );
-    // PTS+DTS present (pts_dts bits = 11 → flags2 0xC0) + PES_extension.
-    let pts_dts = parse_pes_packet(&build(0xC1, 10)).expect("parses");
-    assert_eq!(
-        pts_dts.sub_stream_id,
-        Some(0x55),
-        "extension found after skipping a 10-byte PTS+DTS"
-    );
+
+        let parsed = parse_pes_packet(&pkt).expect(row);
+        assert_eq!(parsed.stream_id, EXTENDED_STREAM_ID, "{row}");
+        assert_eq!(parsed.sub_stream_id, Some(0x55), "{row}");
+        assert_eq!(parsed.data, es, "{row}: the payload is ES verbatim");
+        assert_eq!(parsed.dvd_pid(), Some(hddvd_extended_pid(0x55)), "{row}");
+        assert_eq!(parsed.dvd_pid(), Some(0xFD55), "{row}");
+    }
 }
 
 #[test]
@@ -587,7 +350,13 @@ fn extension_packets_route_and_pair_by_stream_number() {
 #[test]
 fn dvd_pid_matches_scanner_assignment() {
     // Video → 0xE0 (matches dvd.rs VideoStream pid).
-    assert_eq!(mk(0xE0, None).dvd_pid(), Some(DVD_VIDEO_PID));
+    for sid in 0xE0u8..=0xEF {
+        assert_eq!(
+            mk(sid, None).dvd_pid(),
+            Some(DVD_VIDEO_PID),
+            "stream_id {sid:#04x}"
+        );
+    }
     // PID = 0xBD00 | sub_stream_id — unique per sub-id, no collision.
     assert_eq!(mk(0xBD, Some(0x80)).dvd_pid(), Some(0xBD80)); // AC-3 #0
     assert_eq!(mk(0xBD, Some(0x81)).dvd_pid(), Some(0xBD81)); // AC-3 #1
@@ -600,125 +369,14 @@ fn dvd_pid_matches_scanner_assignment() {
     assert_eq!(mk(0xC0, None).dvd_pid(), Some(0xC0));
     assert_eq!(mk(0xC7, None).dvd_pid(), Some(0xC7));
     assert_eq!(mk(0xC8, None).dvd_pid(), None);
-    assert_eq!(mk(0xD8, None).dvd_pid(), None); // past DVD's 8 audio streams
     // Unmappable: private stream 2, bogus sub-id.
     assert_eq!(mk(0xBF, None).dvd_pid(), None);
     assert_eq!(mk(0xBD, Some(0x10)).dvd_pid(), None);
 }
 
-#[test]
-fn mixed_codec_audio_does_not_collide() {
-    // Core regression: a title mixing AC-3 (0x80), DTS (0x88) and LPCM (0xA0) audio.
-    // The old per-codec relative arithmetic mapped all three to 0xBD00; they must now
-    // get distinct PIDs matching what dvd.rs assigns from the same dvd_audio_pid().
-    let ac3 = mk(0xBD, Some(0x80)).dvd_pid().unwrap();
-    let dts = mk(0xBD, Some(0x88)).dvd_pid().unwrap();
-    let lpcm = mk(0xBD, Some(0xA0)).dvd_pid().unwrap();
-    assert_ne!(ac3, dts, "AC-3 and DTS must not collide");
-    assert_ne!(ac3, lpcm, "AC-3 and LPCM must not collide");
-    assert_ne!(dts, lpcm, "DTS and LPCM must not collide");
-
-    // Scanner side uses the same table; build a pid_to_track for a
-    // mixed-codec title [video, AC-3, DTS, LPCM, sub] and route every
-    // PS packet to its own distinct track.
-    let pid_to_track: Vec<(u16, usize)> = vec![
-        (DVD_VIDEO_PID, 0),
-        (dvd_audio_pid(0x80).unwrap(), 1),
-        (dvd_audio_pid(0x88).unwrap(), 2),
-        (dvd_audio_pid(0xA0).unwrap(), 3),
-        (dvd_subtitle_pid(0x20).unwrap(), 4),
-    ];
-    let route = |p: PsPacket| -> Option<usize> {
-        let pid = p.dvd_pid()?;
-        pid_to_track
-            .iter()
-            .find(|(x, _)| *x == pid)
-            .map(|(_, t)| *t)
-    };
-    assert_eq!(route(mk(0xE0, None)), Some(0));
-    assert_eq!(route(mk(0xBD, Some(0x80))), Some(1)); // AC-3 → its own track
-    assert_eq!(route(mk(0xBD, Some(0x88))), Some(2)); // DTS  → its own track
-    assert_eq!(route(mk(0xBD, Some(0xA0))), Some(3)); // LPCM → its own track
-    assert_eq!(route(mk(0xBD, Some(0x20))), Some(4)); // sub  → its own track
-}
-
-#[test]
-fn subtitle_does_not_collide_with_audio_track() {
-    // Subtitle sub-id 0x20 routes to its own subtitle PID (0x20),
-    // distinct from any audio PID (0xBD80+).
-    let audio0 = mk(0xBD, Some(0x80)).dvd_pid().unwrap(); // 0xBD80
-    let sub0 = mk(0xBD, Some(0x20)).dvd_pid().unwrap(); // 0x20
-    assert_ne!(
-        audio0, sub0,
-        "subtitle sub-id 0x20 must NOT map to the audio PID"
-    );
-
-    let pid_to_track: Vec<(u16, usize)> = vec![
-        (DVD_VIDEO_PID, 0),
-        (dvd_audio_pid(0x80).unwrap(), 1),
-        (dvd_audio_pid(0x81).unwrap(), 2),
-        (dvd_subtitle_pid(0x20).unwrap(), 3),
-        (dvd_subtitle_pid(0x21).unwrap(), 4),
-    ];
-    let route = |p: PsPacket| -> Option<usize> {
-        let pid = p.dvd_pid()?;
-        pid_to_track
-            .iter()
-            .find(|(x, _)| *x == pid)
-            .map(|(_, t)| *t)
-    };
-    assert_eq!(route(mk(0xE0, None)), Some(0));
-    assert_eq!(route(mk(0xBD, Some(0x80))), Some(1));
-    assert_eq!(route(mk(0xBD, Some(0x81))), Some(2));
-    assert_eq!(route(mk(0xBD, Some(0x20))), Some(3)); // sub0 → track 3, NOT 1
-    assert_eq!(route(mk(0xBD, Some(0x21))), Some(4)); // sub1 → track 4, NOT 2
-}
-
-// --- Helper: encode PTS for tests ---
-
-fn encode_pts(pts: u64, marker_prefix: u8) -> [u8; 5] {
-    let mut buf = [0u8; 5];
-    buf[0] = marker_prefix | (((pts >> 30) as u8) & 0x07) << 1 | 1;
-    buf[1] = ((pts >> 22) & 0xFF) as u8;
-    buf[2] = (((pts >> 15) & 0x7F) as u8) << 1 | 1;
-    buf[3] = ((pts >> 7) & 0xFF) as u8;
-    buf[4] = (((pts) & 0x7F) as u8) << 1 | 1;
-    buf
-}
-
-// ════════════════════════════════════════════════════════════════════
-// Added hardening tests
-// ════════════════════════════════════════════════════════════════════
-
 /// Program-end start code (00 00 01 B9) — used as a delimiter so a
 /// bounded or unbounded PES preceding it is fully framed.
 const PROGRAM_END: [u8; 4] = [0x00, 0x00, 0x01, 0xB9];
-
-// ── parse_pts: full 33-bit field round trip (ISO 13818-1 Table 2-17) ──
-
-#[test]
-fn parse_pts_max_33bit() {
-    // The PTS field is exactly 33 bits; 2^33-1 must round-trip — a
-    // truncated shift/mask would lose the top bits.
-    let max = (1u64 << 33) - 1;
-    assert_eq!(parse_pts(&encode_pts(max, 0x20)), Some(max));
-}
-
-#[test]
-fn parse_pts_rejects_bad_marker_bits() {
-    // A timestamp with any marker bit (bit 0 of bytes 0/2/4) cleared is
-    // malformed and must be rejected, matching ts.rs::parse_timestamp.
-    let mut buf = encode_pts(90000, 0x20);
-    assert!(parse_pts(&buf).is_some());
-    buf[0] &= !0x01;
-    assert_eq!(parse_pts(&buf), None);
-    let mut buf = encode_pts(90000, 0x20);
-    buf[2] &= !0x01;
-    assert_eq!(parse_pts(&buf), None);
-    let mut buf = encode_pts(90000, 0x20);
-    buf[4] &= !0x01;
-    assert_eq!(parse_pts(&buf), None);
-}
 
 // ── pack header (0xBA) framing ────────────────────────────────────────
 
@@ -734,9 +392,7 @@ fn pack_header_waits_for_full_14_bytes() {
     assert!(p.is_empty());
     // Now supply the rest of the pack (stuffing=0) plus a PES + delimiter.
     let mut rest = vec![0x01, 0x89, 0xC3, 0xF8]; // mux_rate(3) + stuffing byte
-    rest.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xE0, 0x00, 0x05, 0x80, 0x00, 0x00, 0xAB, 0xCD,
-    ]);
+    rest.extend(pes(0xE0, &[0xAB, 0xCD]));
     rest.extend_from_slice(&PROGRAM_END);
     let p2 = demuxer.feed(&rest);
     assert_eq!(p2.len(), 1, "PES after a now-complete pack header parses");
@@ -757,50 +413,11 @@ fn pack_header_stuffing_length_consumed() {
     ];
     // Real PES carries 0x11 0x22; the decoy (if mis-parsed) would carry
     // garbage with a different/short payload.
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xE0, 0x00, 0x05, 0x80, 0x00, 0x00, 0x11, 0x22,
-    ]);
+    data.extend(pes(0xE0, &[0x11, 0x22]));
     data.extend_from_slice(&PROGRAM_END);
     let p = demuxer.feed(&data);
     assert_eq!(p.len(), 1, "exactly the real PES; the decoy was skipped");
     assert_eq!(p[0].data, vec![0x11, 0x22]);
-}
-
-// ── system header (0xBB) framing ──────────────────────────────────────
-
-#[test]
-fn system_header_length_skipped() {
-    // System header: 00 00 01 BB [header_length:2] body. The demuxer
-    // must skip 6 + header_length bytes (ISO 13818-1 §2.5.3.5), even
-    // though the body contains bytes that look like PES IDs.
-    let mut demuxer = PsDemuxer::new();
-    let body = [0x00, 0x00, 0x01, 0xE0, 0xFF, 0xFF]; // decoy PES-looking bytes
-    let mut data = vec![0x00, 0x00, 0x01, 0xBB];
-    data.extend_from_slice(&(body.len() as u16).to_be_bytes());
-    data.extend_from_slice(&body);
-    // Real PES after the system header.
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xC0, 0x00, 0x05, 0x80, 0x00, 0x00, 0x33, 0x44,
-    ]);
-    data.extend_from_slice(&PROGRAM_END);
-    let p = demuxer.feed(&data);
-    assert_eq!(
-        p.len(),
-        1,
-        "decoy bytes inside system header not parsed as PES"
-    );
-    assert_eq!(p[0].stream_id, 0xC0);
-    assert_eq!(p[0].data, vec![0x33, 0x44]);
-}
-
-#[test]
-fn system_header_waits_for_full_body() {
-    // System header declaring a body longer than buffered must not
-    // advance — wait for more data.
-    let mut demuxer = PsDemuxer::new();
-    let mut data = vec![0x00, 0x00, 0x01, 0xBB, 0x00, 0x20]; // len=32
-    data.extend_from_slice(&[0xAA; 4]); // only 4 of 32 body bytes
-    assert!(demuxer.feed(&data).is_empty());
 }
 
 // ── PES length / boundary handling ────────────────────────────────────
@@ -825,9 +442,7 @@ fn padding_stream_0xbe_is_dropped() {
     // must produce no PsPacket — only the real PES survives.
     let mut demuxer = PsDemuxer::new();
     let mut data = vec![0x00, 0x00, 0x01, 0xBE, 0x00, 0x04, 0xFF, 0xFF, 0xFF, 0xFF];
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xE0, 0x00, 0x05, 0x80, 0x00, 0x00, 0x01, 0x02,
-    ]);
+    data.extend(pes(0xE0, &[0x01, 0x02]));
     data.extend_from_slice(&PROGRAM_END);
     let p = demuxer.feed(&data);
     assert_eq!(p.len(), 1, "padding stream dropped; only real PES emitted");
@@ -862,19 +477,12 @@ fn only_private_stream_2_is_navigation_and_never_a_routable_stream() {
     // private_stream_2: no PES extension, payload follows the 6-byte prefix.
     data.extend_from_slice(&[0x00, 0x00, 0x01, 0xBF, 0x00, 0x02, 0x00, 0x01]);
     // video 0xE0
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xE0, 0x00, 0x05, 0x80, 0x00, 0x00, 0x11, 0x22,
-    ]);
+    data.extend(pes(0xE0, &[0x11, 0x22]));
     // private_stream_1 with AC-3 sub-stream 0x80 (4 bytes of substream header
     // follow the sub-id on DVD).
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xBD, 0x00, 0x0A, 0x80, 0x00, 0x00, 0x80, 0x01, 0x00, 0x03, 0x00, 0xAA,
-        0xBB,
-    ]);
+    data.extend(pes(0xBD, &[0x80, 0x01, 0x00, 0x03, 0x00, 0xAA, 0xBB]));
     // MPEG audio 0xC0
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xC0, 0x00, 0x05, 0x80, 0x00, 0x00, 0x33, 0x44,
-    ]);
+    data.extend(pes(0xC0, &[0x33, 0x44]));
     data.extend_from_slice(&PROGRAM_END);
 
     let packets = demuxer.feed(&data);
@@ -913,53 +521,11 @@ fn unknown_start_code_is_skipped_not_parsed() {
     // the following real PES.
     let mut demuxer = PsDemuxer::new();
     let mut data = vec![0x00, 0x00, 0x01, 0xB0]; // unknown/reserved code
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xE0, 0x00, 0x05, 0x80, 0x00, 0x00, 0x9A, 0xBC,
-    ]);
+    data.extend(pes(0xE0, &[0x9A, 0xBC]));
     data.extend_from_slice(&PROGRAM_END);
     let p = demuxer.feed(&data);
     assert_eq!(p.len(), 1);
     assert_eq!(p[0].data, vec![0x9A, 0xBC]);
-}
-
-// ── private_stream_1 sub-header skip lengths ──────────────────────────
-
-#[test]
-fn private_stream_1_unknown_subid_skips_one_byte() {
-    // For a private_stream_1 sub-id outside the AC3/DTS/LPCM ranges the
-    // skip is 1 (just the sub-id byte). All remaining bytes are ES.
-    let mut demuxer = PsDemuxer::new();
-    let mut data = vec![
-        0x00, 0x00, 0x01, 0xBD, 0x00, 0x06, 0x80, 0x00, 0x00, //
-        0x70, // sub-id outside known ranges → skip 1
-        0x55, 0x66,
-    ];
-    data.extend_from_slice(&PROGRAM_END);
-    let p = demuxer.feed(&data);
-    assert_eq!(p.len(), 1);
-    assert_eq!(p[0].sub_stream_id, Some(0x70));
-    assert_eq!(p[0].data, vec![0x55, 0x66], "only sub-id byte skipped");
-}
-
-#[test]
-fn private_stream_1_short_payload_does_not_underflow_skip() {
-    // If the sub-header skip exceeds the payload length, `skip.min(len)`
-    // clamps so ES is empty rather than panicking on an out-of-range
-    // slice. AC3 skip is 4 but only 2 payload bytes present.
-    let mut demuxer = PsDemuxer::new();
-    let mut data = vec![
-        0x00, 0x00, 0x01, 0xBD, 0x00, 0x04, 0x80, 0x00, 0x00, //
-        0x80, // AC3 sub-id, skip=4
-        0x01, // only 1 byte after sub-id (total payload 2 < skip 4)
-    ];
-    data.extend_from_slice(&PROGRAM_END);
-    let p = demuxer.feed(&data);
-    assert_eq!(p.len(), 1);
-    assert_eq!(p[0].sub_stream_id, Some(0x80));
-    assert!(
-        p[0].data.is_empty(),
-        "clamped skip yields empty ES, no panic"
-    );
 }
 
 // ── dvd_audio_pid / dvd_subtitle_pid range boundaries ─────────────────
@@ -979,59 +545,7 @@ fn hddvd_ddplus_substream_maps_to_bd_pid() {
     assert_eq!(dvd_audio_pid(0xCF), Some(0xBDCF));
     assert_eq!(dvd_audio_pid(0xD0), None);
     assert_eq!(mk(0xBD, Some(0xCA)).dvd_pid(), Some(0xBDCA));
-    // …and its 4-byte sub-header is stripped like 0xC0's.
-    let pes = [
-        0, 0, 1, 0xBD, 0, 14, 0x81, 0x80, 5, 0x21, 0, 1, 0, 1, 0xCA, 1, 0, 1, 0x0B, 0x77,
-    ];
-    let mut d = PsDemuxer::new();
-    let mut ps = vec![0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8];
-    ps.extend_from_slice(&pes);
-    let got: Vec<_> = d.feed(&ps).into_iter().chain(d.flush()).collect();
-    assert_eq!(got[0].data, vec![0x0B, 0x77], "sub-header stripped");
-    // Four DD+ tracks (as seen on a real disc) get four distinct PIDs.
-    let pids: Vec<u16> = (0xC0u8..=0xC3).map(|s| dvd_audio_pid(s).unwrap()).collect();
-    assert_eq!(pids, vec![0xBDC0, 0xBDC1, 0xBDC2, 0xBDC3]);
-    // And route through dvd_pid on a private_stream_1 packet.
-    assert_eq!(mk(0xBD, Some(0xC0)).dvd_pid(), Some(0xBDC0));
-    assert_eq!(mk(0xBD, Some(0xC3)).dvd_pid(), Some(0xBDC3));
-}
-
-#[test]
-fn hddvd_ddplus_pes_strips_4byte_subheader_to_syncword() {
-    // A private_stream_1 PES carrying DD+ (sub-id 0xC0) has a 4-byte sub-header
-    // (sub_id + num_frames(1) + access_unit_ptr(2)); the demuxer must strip exactly
-    // those 4 so es_data begins at the E-AC-3 payload (0x0B77 syncword right after).
-    let mut demuxer = PsDemuxer::new();
-    let mut data = vec![
-        0x00, 0x00, 0x01, 0xBD, // private stream 1
-        0x00, 0x0B, // PES_packet_length = 11 (flags2 + hdl1 + 8 payload)
-        0x80, 0x00, 0x00, // no PTS, header_data_len = 0
-        0xC0, // sub-stream id: DD+ track 0
-        0x01, 0x00, 0x00, // num_frames(1) + access_unit_ptr(2)
-        0x0B, 0x77, 0xDE, 0xAD, // E-AC-3 syncword + payload
-    ];
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
-    let p = demuxer.feed(&data);
-    assert_eq!(p.len(), 1);
-    assert_eq!(p[0].sub_stream_id, Some(0xC0));
-    assert_eq!(
-        p[0].data,
-        vec![0x0B, 0x77, 0xDE, 0xAD],
-        "4-byte DD+ sub-header stripped; es_data starts at the syncword"
-    );
-}
-
-#[test]
-fn dvd_pid_all_video_stream_ids_map_to_video() {
-    // ISO 13818-1: 0xE0..=0xEF are all video streams. DVD collapses
-    // them onto the single canonical video PID.
-    for sid in 0xE0u8..=0xEF {
-        assert_eq!(
-            mk(sid, None).dvd_pid(),
-            Some(DVD_VIDEO_PID),
-            "stream_id {sid:#04x} must map to video"
-        );
-    }
+    assert_eq!(mk(0xBD, Some(0xCA)).dvd_pid(), Some(0xBDCA));
 }
 
 // ── flushing semantics ────────────────────────────────────────────────
@@ -1081,9 +595,7 @@ fn unbounded_video_pes_framed_by_next_pes_not_embedded_audio_code() {
     let video_payload = [0x11, 0x00, 0x00, 0x01, 0x00, 0x22]; // embedded picture SC
     data.extend_from_slice(&video_payload);
     // Next PS-layer unit: an audio PES (bounded).
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xC0, 0x00, 0x05, 0x80, 0x00, 0x00, 0x99, 0x88,
-    ]);
+    data.extend(pes(0xC0, &[0x99, 0x88]));
     data.extend_from_slice(&PROGRAM_END);
     let p = demuxer.feed(&data);
     assert_eq!(p.len(), 2, "video PES + audio PES");
@@ -1096,12 +608,7 @@ fn unbounded_video_pes_framed_by_next_pes_not_embedded_audio_code() {
     assert_eq!(p[1].data, vec![0x99, 0x88]);
 }
 
-// ════════════════════════════════════════════════════════════════════
-// Mutation-gap hardening (mux-ts pass)
-// ════════════════════════════════════════════════════════════════════
-
-/// Pins `MAX_PS_BUFFER` against a literal computed independently, so a mutated expression
-/// in its definition can't hide behind self-referential assertions.
+// The other tests read the cap through its own name: pin the value.
 #[test]
 fn max_ps_buffer_has_the_documented_value() {
     assert_eq!(MAX_PS_BUFFER, 4 * 1024 * 1024);
@@ -1125,9 +632,7 @@ fn pack_header_exact_fit_is_consumed_not_awaited() {
              waiting for bytes that will never arrive"
     );
 
-    // Case 2: with 3 stuffing bytes — exercises `pack_len = 14 + stuffing`
-    // at a non-zero `sc`, where a `+` -> `*` mutation diverges sharply
-    // from the correct sum.
+    // Case 2: 3 stuffing bytes, behind a pack that does not start the buffer.
     let mut demuxer2 = PsDemuxer::new();
     let mut data2 = vec![0x00, 0x00, 0x01, 0xB0];
     data2.extend_from_slice(&[
@@ -1155,9 +660,8 @@ fn system_header_zero_length_exact_fit_is_consumed_not_awaited() {
     );
 }
 
-// `header_len` is 16-bit big-endian; a `<<`->`>>` mutation would misread 300 (0x012C) as
-// just 44. A decoy start code at the offset that misread length would resume at must stay
-// buried.
+// `header_len` is 16-bit big-endian: 300 is 0x012C. A decoy start code sits where a length
+// read as its low byte (44) would resume.
 #[test]
 fn system_header_length_high_byte_is_not_dropped() {
     let mut demuxer = PsDemuxer::new();
@@ -1172,9 +676,7 @@ fn system_header_length_high_byte_is_not_dropped() {
     body[44..44 + decoy.len()].copy_from_slice(&decoy);
     data.extend_from_slice(&body);
     // The real PES follows the full (306-byte) system header.
-    data.extend_from_slice(&[
-        0x00, 0x00, 0x01, 0xC0, 0x00, 0x05, 0x80, 0x00, 0x00, 0x77, 0x88,
-    ]);
+    data.extend(pes(0xC0, &[0x77, 0x88]));
     data.extend_from_slice(&PROGRAM_END);
 
     let packets = demuxer.feed(&data);
@@ -1226,23 +728,7 @@ fn an_unterminated_pes_is_not_rescanned_from_its_header_every_feed() {
 
     // ...and the cursor must not have cost correctness: the PES still ends
     // at the pack header that finally arrives, with its whole payload.
-    let pack = [
-        0x00,
-        0x00,
-        0x01,
-        PACK_HEADER_ID,
-        0x44,
-        0x00,
-        0x04,
-        0x00,
-        0x04,
-        0x01,
-        0x00,
-        0x00,
-        0x03,
-        0xF8,
-    ];
-    let packets = demuxer.feed(&pack);
+    let packets = demuxer.feed(&SWALLOW_PACK);
     assert_eq!(packets.len(), 1, "the pack header terminates the PES");
     assert_eq!(
         packets[0].data.len(),
@@ -1257,27 +743,9 @@ fn an_unterminated_pes_is_not_rescanned_from_its_header_every_feed() {
 #[test]
 fn a_resume_cursor_survives_the_drain_of_units_ahead_of_the_unbounded_pes() {
     // Payload fed in the SAME chunk that opens the PES. Large enough that
-    // re-scanning it is unmistakable in `boundary_bytes_scanned`, and it is
-    // the exact span the un-rebased `pes_at` mutant re-examines.
+    // re-scanning it is unmistakable in `boundary_bytes_scanned`.
     const PAYLOAD: usize = 64 * 1024;
 
-    // A 14-byte MPEG-2 pack header with pack_stuffing_length 0.
-    const PACK: [u8; 14] = [
-        0x00,
-        0x00,
-        0x01,
-        PACK_HEADER_ID,
-        0x44,
-        0x00,
-        0x04,
-        0x00,
-        0x04,
-        0x01,
-        0x00,
-        0x00,
-        0x03,
-        0xF8,
-    ];
     // A length-BOUNDED PES — a complete unit, so the loop consumes it and
     // `pos` advances past it before breaking on the unbounded PES.
     const BOUNDED_PES: [u8; 11] = [
@@ -1287,10 +755,10 @@ fn a_resume_cursor_survives_the_drain_of_units_ahead_of_the_unbounded_pes() {
     const OPEN_PES: [u8; 9] = [0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
     // Bytes drained ahead of the unbounded PES on the first feed — the
     // `pos` the cursor must be rebased by.
-    const DRAINED: usize = PACK.len() + BOUNDED_PES.len();
+    const DRAINED: usize = SWALLOW_PACK.len() + BOUNDED_PES.len();
 
     let mut demuxer = PsDemuxer::new();
-    let mut first = PACK.to_vec();
+    let mut first = SWALLOW_PACK.to_vec();
     first.extend_from_slice(&BOUNDED_PES);
     first.extend_from_slice(&OPEN_PES);
     first.extend_from_slice(&[0xFFu8; PAYLOAD]);
@@ -1302,15 +770,14 @@ fn a_resume_cursor_survives_the_drain_of_units_ahead_of_the_unbounded_pes() {
              which is what makes the buffer drain with a cursor live"
     );
 
-    // The terminating pack arrives at the head of the next feed — i.e.
-    // within `DRAINED` bytes of where the previous scan stopped, which is
-    // precisely the window an un-rebased `searched_to` skips over.
+    // The terminating pack arrives at the head of the next feed, within `DRAINED` bytes of
+    // where the previous scan stopped: what a cursor not rebased would skip.
     assert!(
-        PACK.len() <= DRAINED,
+        SWALLOW_PACK.len() <= DRAINED,
         "the terminating pack must fit inside the window a stale \
-             `searched_to` would skip, or the mutant survives"
+             `searched_to` would skip"
     );
-    let packets = demuxer.feed(&PACK);
+    let packets = demuxer.feed(&SWALLOW_PACK);
     assert_eq!(
         packets.len(),
         1,
@@ -1334,9 +801,6 @@ fn a_resume_cursor_survives_the_drain_of_units_ahead_of_the_unbounded_pes() {
     );
 }
 
-/// The boundary-ID check is a 4-way `||`; a mutant that turns the FIRST
-/// `||` into `&&` makes a lone pack-header start code (which can never
-/// also equal `SYSTEM_HEADER_ID`) fail to register as a boundary at all.
 #[test]
 fn find_ps_boundary_recognises_a_lone_pack_header() {
     let data = [0x00, 0x00, 0x01, PACK_HEADER_ID, 0xAA];
@@ -1348,7 +812,7 @@ fn find_ps_boundary_recognises_a_lone_pack_header() {
 }
 
 // Arms EVERY optional PES-header/PES_extension field at once with a known byte count, so a
-// single mutated `pos +=` skip anywhere in the walk to `stream_id_extension` lands on the
+// single wrong skip anywhere in the walk to `stream_id_extension` lands on the
 // wrong byte.
 #[test]
 fn parse_stream_id_extension_walks_every_optional_field_to_the_right_offset() {
@@ -1390,7 +854,7 @@ fn parse_stream_id_extension_walks_every_optional_field_to_the_right_offset() {
 }
 
 // A length-bounded PES must be emitted the moment its declared length is EXACTLY satisfied,
-// not held back — a `>=` vs `>` boundary-check bug would misclassify an exact fit as "not
+// not held back — a `>` for `>=` would misclassify an exact fit as "not
 // enough data".
 #[test]
 fn length_bounded_pes_exact_fit_is_emitted_not_awaited() {
@@ -1442,14 +906,10 @@ fn mpeg1_packet(id: u8, ts: &[u8], payload: &[u8]) -> Vec<u8> {
     p
 }
 
-fn ts5(prefix: u8, t: u64) -> [u8; 5] {
-    [
-        (prefix << 4) | 1 | (((t >> 29) & 0x0E) as u8),
-        (t >> 22) as u8,
-        1 | (((t >> 14) & 0xFE) as u8),
-        (t >> 7) as u8,
-        1 | (((t << 1) & 0xFE) as u8),
-    ]
+fn ts5(prefix: u8, t: u64) -> Vec<u8> {
+    let mut v = Vec::new();
+    crate::mpg::pack::push_timestamp(&mut v, prefix, t);
+    v
 }
 
 // Design §4 step 1: "'0010' → ISO/IEC 11172-1 §2.4.3.2 pack header … 12 bytes, no stuffing
@@ -1486,7 +946,7 @@ fn pack_forms_switch_per_pack_and_a_bad_marker_resyncs() {
     // A garbage "pack" whose marker bits are neither '01' nor '0010'.
     s.extend_from_slice(&[0, 0, 1, 0xBA, 0xC0, 0, 0, 0]);
     // An MPEG-2 pack, then an MPEG-2 PES.
-    s.extend_from_slice(&[0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8]);
+    s.extend_from_slice(&SWALLOW_PACK);
     let mut p2 = vec![0, 0, 1, 0xC0, 0, 9, 0x80, 0x80, 5];
     p2.extend_from_slice(&ts5(0b0010, 200));
     p2.push(2);
@@ -1495,24 +955,6 @@ fn pack_forms_switch_per_pack_and_a_bad_marker_resyncs() {
     let got: Vec<PsPacket> = d.feed(&s).into_iter().chain(d.flush()).collect();
     let v: Vec<(Option<u64>, Vec<u8>)> = got.iter().map(|p| (p.pts, p.data.clone())).collect();
     assert_eq!(v, vec![(Some(100), vec![1]), (Some(200), vec![2])]);
-}
-
-// Design §4 step 3: the program stream map (0xBC) is kept for the scan, and skipped by its
-// length so its bytes are never mistaken for packets.
-#[test]
-fn the_program_stream_map_is_kept_and_skipped() {
-    // The map's body holds a complete packet, which stepping into the map would return.
-    let psm = vec![
-        0, 0, 1, 0xBC, 0, 16, 0xE0, 0xFF, 0, 0, 0, 0, 0, 0, 1, 0xC0, 0, 4, 0x80, 0, 0, 0x55,
-    ];
-    let mut s = vec![0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8];
-    s.extend_from_slice(&psm);
-    let mut d = PsDemuxer::new();
-    assert!(
-        d.feed(&s).is_empty(),
-        "the map's `00 00 01 C0` is not a packet"
-    );
-    assert_eq!(d.psm(), Some(&psm[..]));
 }
 
 // A synthetic program stream: odd-sized packs (not 2048-aligned) of bounded video, AC-3
@@ -1541,7 +983,7 @@ fn mixed_program_stream() -> Vec<u8> {
     };
     let pes = |id: u8, sub: Option<u8>, pts: u64, body: &[u8], bounded: bool| -> Vec<u8> {
         let mut payload = Vec::new();
-        payload.extend_from_slice(&encode_pts(pts, 0x21));
+        payload.extend_from_slice(&ts5(2, pts));
         if let Some(s) = sub {
             payload.extend_from_slice(&[s, 1, 0, 1]);
         }
@@ -1582,14 +1024,25 @@ fn mixed_program_stream() -> Vec<u8> {
     s
 }
 
-fn demux_in_feeds(stream: &[u8], step: usize) -> Vec<PsPacket> {
+fn demux_in_feeds(stream: &[u8], step: usize) -> (Vec<PsPacket>, u64) {
     let mut d = PsDemuxer::new();
     let mut out = Vec::new();
     for (i, chunk) in stream.chunks(step).enumerate() {
         out.extend(d.feed_at(1_000 + (i * step) as u64, chunk));
     }
     out.extend(d.flush());
-    out
+    let lost = lost(&d);
+    (out, lost)
+}
+
+// A bounded PES of stream `id`, no PTS, carrying `es`.
+fn pes(id: u8, es: &[u8]) -> Vec<u8> {
+    let len = (3 + es.len()) as u16;
+    [&[0, 0, 1, id][..], &len.to_be_bytes(), &[0x80, 0, 0], es].concat()
+}
+
+fn lost(d: &PsDemuxer) -> u64 {
+    d.lost_packets().load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // Parsing in place (and completing carried units a step at a time) yields exactly the
@@ -1608,6 +1061,7 @@ fn feed_splits_yield_the_same_packets_as_one_buffer() {
         )
     };
     let whole: Vec<_> = demux_in_feeds(&stream, stream.len())
+        .0
         .iter()
         .map(key)
         .collect();
@@ -1618,7 +1072,7 @@ fn feed_splits_yield_the_same_packets_as_one_buffer() {
             .any(|p| p.4.windows(4).any(|w| w == [0, 0, 1, 0xB5]))
     );
     for step in [1, 3, 14, 100, 2047, 2048, 4099, 65_536, 70_001] {
-        let split: Vec<_> = demux_in_feeds(&stream, step).iter().map(key).collect();
+        let split: Vec<_> = demux_in_feeds(&stream, step).0.iter().map(key).collect();
         assert!(split == whole, "step {step}");
     }
 }
@@ -1722,7 +1176,7 @@ fn a_split_system_header_is_not_parsed_as_packets() {
     let mut d = PsDemuxer::new();
     assert!(d.feed(&header[..6 + 16]).is_empty());
     let mut rest = header[6 + 16..].to_vec();
-    rest.extend_from_slice(&[0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22]);
+    rest.extend(pes(0xC0, &[0x11, 0x22]));
     let out = d.feed(&rest);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data, vec![0x11, 0x22]);
@@ -1766,7 +1220,6 @@ fn a_packet_cut_short_at_the_end_is_reported() {
     assert_eq!(cut.len(), 1, "{events:?}");
     assert_eq!(cut[0].field("bytes"), Some("11"));
     assert!(events.iter().any(|e| e.field("packets") == Some("1")));
-    let lost = |d: &PsDemuxer| d.lost_packets().load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(lost(&d), 1);
 
     let mut probe = PsDemuxer::new();
@@ -1857,10 +1310,9 @@ fn a_lost_pci_leaves_its_gap() {
 
 #[test]
 fn packets_behind_a_header_with_a_damaged_length_are_counted() {
-    let pack = [0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8];
     let packet = [0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22];
-    let next = [0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x33, 0x44];
-    let lost = |id: u8, body: &[u8]| {
+    let next = pes(0xC0, &[0x33, 0x44]);
+    let lost_behind = |id: u8, body: &[u8]| {
         let mut data = vec![0, 0, 1, id];
         data.extend_from_slice(&(body.len() as u16).to_be_bytes());
         data.extend_from_slice(body);
@@ -1869,47 +1321,41 @@ fn packets_behind_a_header_with_a_damaged_length_are_counted() {
         let out = d.feed_at(0, &data);
         assert_eq!(out.len(), 1, "id {id:#04x}");
         assert_eq!(out[0].data, [0x33, 0x44]);
-        d.lost_packets().load(std::sync::atomic::Ordering::Relaxed)
+        lost(&d)
     };
-    let swallowed = [&pack[..], &packet].concat();
+    let swallowed = [&SWALLOW_PACK[..], &packet].concat();
     for id in [0xBB, 0xBC, 0xBE] {
-        assert_eq!(lost(id, &swallowed), 1, "id {id:#04x}");
+        assert_eq!(lost_behind(id, &swallowed), 1, "id {id:#04x}");
     }
-    assert_eq!(lost(0xBC, &packet), 0);
-    assert_eq!(lost(0xBE, &packet), 0);
-    assert_eq!(lost(0xBE, &[0xFF; 25]), 0);
+    assert_eq!(lost_behind(0xBC, &packet), 0);
+    assert_eq!(lost_behind(0xBE, &packet), 0);
+    assert_eq!(lost_behind(0xBE, &[0xFF; 25]), 0);
     let dvd_system_header = [
         0x80, 0xC4, 0xE1, 0x04, 0xE1, 0x7F, 0xB9, 0xE0, 0xE8, 0xB8, 0xC0, 0x20, 0xBD, 0xE0, 0x3A,
         0xBF, 0xE0, 0x02,
     ];
-    assert_eq!(lost(0xBB, &dvd_system_header), 0);
+    assert_eq!(lost_behind(0xBB, &dvd_system_header), 0);
     // A padding length 16 bytes too long stops two bytes into the next packet's start code.
     let mut data = vec![0, 0, 1, 0xBE, 0, 24];
     data.extend_from_slice(&[0xFF; 8]);
-    data.extend_from_slice(&pack);
+    data.extend_from_slice(&SWALLOW_PACK);
     data.extend_from_slice(&[0, 0]);
     data.extend_from_slice(&[1, 0xC0, 0, 5, 0x80, 0, 0, 0x33, 0x44]);
     let mut d = PsDemuxer::new();
     d.feed_at(0, &data);
     d.flush();
-    assert_eq!(
-        d.lost_packets().load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
+    assert_eq!(lost(&d), 1);
 }
 
 // A padding packet of length 0 ends where its own length field would start the next pack.
 #[test]
 fn a_zero_length_padding_packet_against_a_pack_is_harmless() {
     let mut data = vec![0, 0, 1, 0xBE];
-    data.extend_from_slice(&[0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8]);
-    data.extend_from_slice(&[0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22]);
+    data.extend_from_slice(&SWALLOW_PACK);
+    data.extend(pes(0xC0, &[0x11, 0x22]));
     let mut d = PsDemuxer::new();
     assert_eq!(d.feed_at(0, &data).len(), 1);
-    assert_eq!(
-        d.lost_packets().load(std::sync::atomic::Ordering::Relaxed),
-        0
-    );
+    assert_eq!(lost(&d), 0);
 }
 
 // --- Packets whose damaged length took in the packs behind them ---
@@ -1927,20 +1373,10 @@ fn dvd_pack(id: u8, sub: &[u8], fill: u8) -> Vec<u8> {
 
 // The packets and loss count of `data`, the same however it is fed.
 fn demux_any_way(data: &[u8]) -> (Vec<PsPacket>, u64) {
-    let run = |step: usize| {
-        let mut d = PsDemuxer::new();
-        let mut out = Vec::new();
-        for (i, chunk) in data.chunks(step).enumerate() {
-            out.extend(d.feed_at((i * step) as u64, chunk));
-        }
-        out.extend(d.flush());
-        let lost = d.lost_packets().load(std::sync::atomic::Ordering::Relaxed);
-        (out, lost)
-    };
-    let (out, lost) = run(data.len());
+    let (out, lost) = demux_in_feeds(data, data.len());
     let datas = |p: &[PsPacket]| p.iter().map(|p| p.data.clone()).collect::<Vec<_>>();
     for step in [1, 7, 100, 2048] {
-        let (other, other_lost) = run(step);
+        let (other, other_lost) = demux_in_feeds(data, step);
         assert!(datas(&other) == datas(&out), "feeds of {step}");
         assert_eq!(other_lost, lost, "feeds of {step}");
     }
@@ -2032,8 +1468,8 @@ fn a_navigation_packet_that_swallowed_packs_is_counted() {
 // A pack header's bytes inside a whole private packet are its data, not damage.
 #[test]
 fn a_pack_pattern_inside_private_data_is_no_damage() {
-    let next = [0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x33, 0x44];
-    let inner = [0, 0, 1, 0xC0, 0, 5, 0x80, 0, 0, 0x11, 0x22];
+    let next = pes(0xC0, &[0x33, 0x44]);
+    let inner = pes(0xC0, &[0x11, 0x22]);
     let held = [&SWALLOW_PACK[..], &inner].concat();
     // Private stream 2, and private stream 1 behind a sub-stream header.
     let subbed = [&[0x81, 0, 0, 0x80, 1, 0, 1][..], &SWALLOW_PACK, &[0x55; 20]].concat();

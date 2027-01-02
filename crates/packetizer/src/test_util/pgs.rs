@@ -63,7 +63,7 @@ pub fn sparse_sequence() -> Vec<AccessUnit> {
             pcs(0, false, number + 1),
             Some((start + 3) * 90_000),
         )));
-        // Separate WDS and END PES packets reproduce the old orphaned segments.
+        // WDS and END in PES packets of their own.
         frames.extend(parser.parse(&packet(window(), Some((start + 3) * 90_000))));
         frames.extend(parser.parse(&packet(end(), Some((start + 3) * 90_000))));
     }

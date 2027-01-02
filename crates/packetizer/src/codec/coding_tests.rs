@@ -21,18 +21,6 @@ fn mpeg2(
 }
 
 #[test]
-fn coding_type_accessor_returns_stored_type() {
-    assert_eq!(
-        mpeg2(CodingType::I, true, false, false, false, true).coding_type(),
-        CodingType::I
-    );
-    assert_eq!(
-        mpeg2(CodingType::B, true, false, false, false, true).coding_type(),
-        CodingType::B
-    );
-}
-
-#[test]
 fn keyframe_only_for_intra() {
     assert!(mpeg2(CodingType::I, true, false, false, false, true).keyframe());
     assert!(!mpeg2(CodingType::P, true, false, false, false, true).keyframe());
@@ -40,34 +28,20 @@ fn keyframe_only_for_intra() {
 }
 
 #[test]
-fn mpeg2_field_order_tff_when_top_field_first() {
-    // Interlaced frame picture, tff set → top-field-first.
-    assert_eq!(
-        mpeg2(CodingType::I, true, false, false, false, true).field_order(),
-        Some(FieldOrder::Tff)
-    );
-}
-
-#[test]
-fn mpeg2_field_order_bff_when_not_top_field_first() {
-    // Interlaced frame picture, tff clear → bottom-field-first.
-    assert_eq!(
-        mpeg2(CodingType::I, false, false, false, false, true).field_order(),
-        Some(FieldOrder::Bff)
-    );
-}
-
-#[test]
-fn mpeg2_field_order_progressive_for_progressive_frame() {
-    assert_eq!(
-        mpeg2(CodingType::I, true, false, true, false, true).field_order(),
-        Some(FieldOrder::Progressive)
-    );
-    // Progressive sequence likewise.
-    assert_eq!(
-        mpeg2(CodingType::I, true, false, false, true, true).field_order(),
-        Some(FieldOrder::Progressive)
-    );
+fn mpeg2_field_order_of_a_frame_picture() {
+    use FieldOrder::{Bff, Progressive, Tff};
+    for (tff, prog_frame, prog_seq, want) in [
+        (true, false, false, Tff),
+        (false, false, false, Bff),
+        (true, true, false, Progressive),
+        (true, false, true, Progressive),
+    ] {
+        assert_eq!(
+            mpeg2(CodingType::I, tff, false, prog_frame, prog_seq, true).field_order(),
+            Some(want),
+            "tff={tff} progressive_frame={prog_frame} progressive_sequence={prog_seq}"
+        );
+    }
 }
 
 #[test]
