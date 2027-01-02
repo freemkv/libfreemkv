@@ -9,8 +9,8 @@ use super::ps::EXTENDED_STREAM_ID;
 use packetizer::codec::ns_to_ticks;
 use packetizer::decode_ts::{DtsCounters, DtsDeriver};
 use packetizer::hevc::{
-    KeyLoss, append_length_prefixed_as_annex_b_sized, avcc_to_annex_b, carries_param_sets,
-    cut_tail, has_nal, hvcc_to_annex_b, nal_length_size, prefixed_nals,
+    KeyLoss, avcc_to_annex_b, carries_param_sets, cut_tail, has_nal, hvcc_to_annex_b,
+    nal_length_size, prefixed_nals,
 };
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -173,15 +173,6 @@ pub struct TsMuxer<W: Write> {
     /// dependent view, which no player shows alone. Zero makes `finish()` return
     /// [`Error::Empty`](crate::Error::Empty), as `MkvMuxer.frame_count` does.
     frame_count: u64,
-    /// Reusable Annex-B conversion buffer for NAL video, kept across frames so
-    /// the conversion does not allocate (and free) a whole-frame buffer per
-    /// coded picture — the same reason `MkvMuxer` keeps its `block_group_buf`.
-    /// A UHD frame is ~310 KB, i.e. an mmap + first-touch page faults + munmap
-    /// per frame, ~200k times per feature. Cleared (never shrunk) per use, so it
-    /// settles at the largest frame's size. Taken out of `self` while in use, so
-    /// the borrow of the converted bytes does not conflict with the `&mut self`
-    /// the writer needs.
-    annex_b: Vec<u8>,
     /// Pictures left out because the keyframe they follow was, and keyframes left without a slice.
     behind_cut: u64,
     /// Frames of every track held, in arrival order, while a start-up window is open.
@@ -218,7 +209,6 @@ impl<W: Write> TsMuxer<W> {
             tracks: pids.iter().copied().map(Track::new).collect(),
             origin_ticks: None,
             frame_count: 0,
-            annex_b: Vec::new(),
             behind_cut: 0,
             hold: VecDeque::new(),
             hold_bytes: 0,
@@ -630,31 +620,27 @@ impl<W: Write> TsMuxer<W> {
 
         // NAL video (HEVC/H.264): convert length-prefixed NALUs to Annex B. The codec_private
         // parameter sets go before the first keyframe, and before each later one of a track
-        // whose frames carry none. Others pass through.
-        let mut annex_b = std::mem::take(&mut self.annex_b);
+        // whose frames carry none. Others pass through. The packets are filled from the parts
+        // where they lie, with no copy of the frame in between.
+        let mut delimiter = None;
+        // Taken out of `self` for the writes below.
+        let mut param_sets = Vec::new();
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(16);
         let t = &mut self.tracks[track];
+        let codec = t.codec;
         if convert {
             if !t.in_band {
                 t.in_band = carries_param_sets(t.codec, data, length_size);
             }
-            annex_b.clear();
-            // Size once for the whole frame; the slack covers any prepended
-            // parameter sets. `reserve` is a no-op once the buffer has settled at
-            // the largest frame's size.
-            annex_b.reserve(data.len() + 1024);
             #[cfg(test)]
             let omit = self.omit_aud;
             #[cfg(not(test))]
             let omit = false;
             // An MVC dependent view opens with NAL type 24, not a delimiter.
-            let delimiter = if omit || t.mvc_base.is_some() {
-                None
-            } else {
-                aud(t.codec, data, length_size)
-            };
-            if let Some(d) = &delimiter {
-                annex_b.extend_from_slice(d);
+            if !omit && t.mvc_base.is_none() {
+                delimiter = aud(t.codec, data, length_size);
             }
+            let lead = keyframe && !(t.params_written && t.in_band);
             if keyframe && !t.params_written {
                 if let Some(cp) = &t.codec_private {
                     // avcC/hvcC are different box layouts; parsing one with the other's
@@ -678,40 +664,40 @@ impl<W: Write> TsMuxer<W> {
                         );
                     }
                     t.param_sets = params.unwrap_or_default();
-                    annex_b.extend_from_slice(&t.param_sets);
                 }
                 t.params_written = true;
-            } else if keyframe && !t.in_band {
-                annex_b.extend_from_slice(&t.param_sets);
             }
-            // Write straight into the destination (avoids ~124 GB of memcpy at UHD frame
-            // rates).
+            param_sets = std::mem::take(&mut t.param_sets);
+            parts.extend(delimiter.as_deref());
+            if lead {
+                parts.push(&param_sets);
+            }
             match &delimiter {
-                Some(d) => append_access_unit(&mut annex_b, t.codec, data, length_size, d),
-                None => append_length_prefixed_as_annex_b_sized(&mut annex_b, data, length_size),
+                Some(d) => push_access_unit(&mut parts, codec, data, length_size, d),
+                None => push_annex_b(&mut parts, data, length_size),
             }
-        } else if is_video {
-            t.params_written = true;
+        } else {
+            t.params_written |= is_video;
+            parts.push(data);
         }
-        // Borrowed from a LOCAL (the taken-out buffer), never from `self`, so the
-        // `&mut self` writes below are free of it.
-        let es_data: &[u8] = if convert { &annex_b } else { data };
 
         // 0xBD private_stream_1 needs a bounded length, so oversized audio/sub units
         // split into multiple PES packets; only the first carries the PTS (§2.4.3.7) —
         // repeating it made a demuxer read one display set as two same-timestamp blocks.
-        let res = if is_video || es_data.len() <= MAX_BD_PES_PAYLOAD {
-            self.write_pes_chain(track, Some(pts_90k), dts_90k, keyframe, es_data)
+        let res = if is_video || data.len() <= MAX_BD_PES_PAYLOAD {
+            self.write_pes_chain(track, Some(pts_90k), dts_90k, keyframe, &parts)
         } else {
-            let mut pes = es_data.chunks(MAX_BD_PES_PAYLOAD).enumerate();
+            let mut pes = data.chunks(MAX_BD_PES_PAYLOAD).enumerate();
             pes.try_for_each(|(i, chunk)| {
                 let pts = (i == 0).then_some(pts_90k);
-                self.write_pes_chain(track, pts, None, keyframe && i == 0, chunk)
+                self.write_pes_chain(track, pts, None, keyframe && i == 0, &[chunk])
             })
         };
-        self.annex_b = annex_b;
-        res?;
         let t = &mut self.tracks[track];
+        if convert {
+            t.param_sets = param_sets;
+        }
+        res?;
         t.wrote = true;
         // Counts frames that reached the writer: `finish()` fails a zero-frame mux instead
         // of leaving a header-only "success". A dependent view alone does not count.
@@ -721,24 +707,25 @@ impl<W: Write> TsMuxer<W> {
         Ok(())
     }
 
-    // Wrap `es_data` in a PES header and split it into 192-byte BD-TS
-    // packets. `keyframe` drives the RAI bit on the first video packet;
-    // header and ES bytes are sliced in place (no second full-frame copy).
+    // Wrap the elementary stream `es`, in parts, in a PES header and split it into 192-byte
+    // BD-TS packets. `keyframe` drives the RAI bit on the first video packet.
     fn write_pes_chain(
         &mut self,
         track: usize,
         pts: Option<u64>,
         dts: Option<u64>,
         keyframe: bool,
-        es_data: &[u8],
+        es: &[&[u8]],
     ) -> io::Result<()> {
         let pid = self.tracks[track].pid;
-        let pes_header = build_pes_header(self.stream_id(track), pts, dts, es_data.len());
+        let es_len: usize = es.iter().map(|p| p.len()).sum();
+        let pes_header = build_pes_header(self.stream_id(track), pts, dts, es_len);
 
-        // Logical PES packet = header bytes followed by es_data. It is
-        // indexed (and written) in place, without materializing the
-        // concatenation, to avoid a second full-frame copy on the hot path.
-        let pes_len = pes_header.len() + es_data.len();
+        // The PES packet is the header and the parts, one after the other. `part` is what is
+        // left of the current one.
+        let pes_len = pes_header.len() + es_len;
+        let mut part = &pes_header[..];
+        let mut parts = es.iter();
 
         let mut offset = 0;
         let mut first = true;
@@ -797,19 +784,17 @@ impl<W: Write> TsMuxer<W> {
             }
             let mut at = 8 + af_bytes;
 
-            // The payload span [offset, offset+payload_len) may straddle the
-            // header/es_data boundary: each side is copied in turn.
-            let end = offset + payload_len;
-            let hdr_len = pes_header.len();
-            if offset < hdr_len {
-                let hdr = &pes_header[offset..end.min(hdr_len)];
-                pkt[at..at + hdr.len()].copy_from_slice(hdr);
-                at += hdr.len();
-            }
-            if end > hdr_len {
-                let es = &es_data[offset.max(hdr_len) - hdr_len..end - hdr_len];
-                pkt[at..at + es.len()].copy_from_slice(es);
-                at += es.len();
+            while at < pkt.len() {
+                if part.is_empty() {
+                    // `pes_len` counts every part, so there is a next one.
+                    let Some(next) = parts.next() else { break };
+                    part = next;
+                    continue;
+                }
+                let (now, later) = part.split_at(part.len().min(pkt.len() - at));
+                pkt[at..at + now.len()].copy_from_slice(now);
+                at += now.len();
+                part = later;
             }
             debug_assert_eq!(at, pkt.len());
             self.writer.write_all(&pkt)?;
@@ -964,9 +949,24 @@ fn second_picture_at(data: &[u8], n: usize) -> Option<usize> {
     None
 }
 
-// Append `data` as Annex B after its delimiter `aud`: a source delimiter at its head is
-// dropped, and an H.264 field pair gets one ahead of its second picture.
-fn append_access_unit(out: &mut Vec<u8>, codec: Codec, data: &[u8], n: usize, aud: &[u8]) {
+const START_CODE: &[u8] = &[0, 0, 0, 1];
+
+// The NALs of length-prefixed `data` as Annex B: a start code ahead of each.
+fn push_annex_b<'a>(parts: &mut Vec<&'a [u8]>, data: &'a [u8], n: usize) {
+    for (_, nal) in prefixed_nals(data, n) {
+        parts.extend([START_CODE, nal]);
+    }
+}
+
+// `data` as Annex B after its delimiter `aud`: a source delimiter at its head is dropped, and
+// an H.264 field pair gets one ahead of its second picture.
+fn push_access_unit<'a>(
+    parts: &mut Vec<&'a [u8]>,
+    codec: Codec,
+    data: &'a [u8],
+    n: usize,
+    aud: &'a [u8],
+) {
     let h264 = codec == Codec::H264;
     let is_aud = |nal: &[u8]| {
         if h264 {
@@ -989,11 +989,11 @@ fn append_access_unit(out: &mut Vec<u8>, codec: Codec, data: &[u8], n: usize, au
         .filter(|&at| at > start && data.get(at + n).is_some_and(|b| b & 0x1F != 9));
     match second {
         Some(at) => {
-            append_length_prefixed_as_annex_b_sized(out, &data[start..at], n);
-            out.extend_from_slice(aud);
-            append_length_prefixed_as_annex_b_sized(out, &data[at..], n);
+            push_annex_b(parts, &data[start..at], n);
+            parts.push(aud);
+            push_annex_b(parts, &data[at..], n);
         }
-        None => append_length_prefixed_as_annex_b_sized(out, &data[start..], n),
+        None => push_annex_b(parts, &data[start..], n),
     }
 }
 
