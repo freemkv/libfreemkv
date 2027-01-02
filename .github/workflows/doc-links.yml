@@ -23,4 +23,5 @@ jobs:
       checkout: freemkv-unlock
       patch: freemkv-unlock
       # The C library is named `aacs` as the crate is, and both cannot be documented at once.
+      # The workflow `VideoLAN compat` checks its links in a run of its own.
       doc-args: --workspace --exclude freemkv-compat-aacs --no-deps --document-private-items --lib --bins

@@ -56,6 +56,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: libfreemkv
+      # doc-links leaves this crate out, as its library has the name of the crate `aacs`.
+      - run: cargo doc -p freemkv-compat-aacs --no-deps --document-private-items --lib
+        env:
+          RUSTDOCFLAGS: "-D rustdoc::broken_intra_doc_links"
+        working-directory: libfreemkv
       - run: >-
           cargo build --release -p freemkv-compat-dvdcss -p freemkv-compat-udfread
           -p freemkv-compat-aacs -p freemkv-compat-tests
