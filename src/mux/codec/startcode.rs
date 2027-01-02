@@ -87,11 +87,13 @@ impl<'a> BitReader<'a> {
     /// `n` must be `<= 32`; a larger `n` shifts the earliest bits out of the
     /// `u32`, keeping only the last 32. `read_bits(0)` yields `Some(0)`.
     pub fn read_bits(&mut self, n: u32) -> Option<u32> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | self.read_bit()?;
-        }
-        Some(v)
+        let from = self.bit;
+        self.skip_bits(n)?;
+        let bytes = &self.data[from / 8..self.bit.div_ceil(8)];
+        let v = bytes.iter().fold(0u64, |v, &b| (v << 8) | u64::from(b));
+        // Without the bits behind the last one read, and without those ahead of the first.
+        let v = v >> (self.bit.next_multiple_of(8) - self.bit);
+        Some((v & ((1 << n.min(32)) - 1)) as u32)
     }
 
     /// Skip `n` bits; `None` if that would run past the end.
