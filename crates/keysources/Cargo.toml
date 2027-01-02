@@ -1,0 +1,52 @@
+[package]
+name = "freemkv-keysources"
+version.workspace = true
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Where the Unit Keys of an AACS disc come from: a local keydb.cfg, or a key service"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[features]
+default = ["online"]
+# `OnlineSource`, the client of a key service. Without it the crate has no network code.
+online = ["dep:serde_json", "dep:ureq"]
+# `set_last_decode_reachability`, for consumers' tests only (enable in dev-dependencies).
+test-hooks = ["online"]
+# Accepts `http://127.0.0.1:<port>` too, to reach the mock key service of `examples/`. For tests
+# only: never enable it in a build that others get.
+http-on-loopback = ["online"]
+
+[dependencies]
+aacs = { workspace = true }
+# A downloaded keydb can be a .zip or a .gz.
+flate2 = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+serde_json = { version = "1", optional = true }
+tracing = "0.1"
+ureq = { version = "3", optional = true }
+
+# A plain flush of the keydb to a folder that has no full one.
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+aacs = { workspace = true, features = ["test-util"] }
+serde_json = "1"
+# The hashes the mock key service checks and reports.
+sha1 = "0.11"
+sha2 = "0.11"
+
+[[test]]
+name = "key_sources"
+required-features = ["online"]
+
+[[test]]
+name = "mock_service"
+required-features = ["http-on-loopback"]
+
+# `cargo bench -p freemkv-keysources --bench keydb`
+[[bench]]
+name = "keydb"
+harness = false
