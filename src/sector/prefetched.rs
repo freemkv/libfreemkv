@@ -1,6 +1,6 @@
 //! The producer thread of a title read: `spawn_producer` walks the extent list in order, reads
-//! and decrypts each batch and hands it to a `BatchOut`. The mux's demuxes the batch on this
-//! same thread (`mux::demux_thread`), while it is still in the core's cache.
+//! and decrypts each batch and hands it to a `BatchOut`. The mux's passes it on to the demux
+//! thread (`mux::demux_thread`), which `spawn_thread` starts too.
 
 use crate::error::{Error, Result};
 use crate::halt::{DriveHolder, Halt, SendOutcome};
@@ -78,11 +78,12 @@ pub(crate) fn spawn_producer<S: SectorSource + Send + 'static>(
         view.len -= buf.len() as u64;
         Ok(true)
     };
-    spawn_thread(holds_drive, halt, out, next)
+    spawn_thread("prefetch", holds_drive, halt, out, next)
 }
 
-/// The producer thread: `next` fills a buffer (`false`: the input ended) and `out` takes it.
+/// The thread `freemkv-<role>`: `next` fills a buffer (`false`: the input ended), `out` takes it.
 pub(crate) fn spawn_thread(
+    role: &'static str,
     holds_drive: bool,
     halt: &Halt,
     mut out: impl BatchOut,
@@ -116,9 +117,9 @@ pub(crate) fn spawn_thread(
         }
     };
     let producer = match holds_drive {
-        true => crate::halt::spawn_drive_holder("prefetch", body).map(Producer::Drive),
+        true => crate::halt::spawn_drive_holder(role, body).map(Producer::Drive),
         false => std::thread::Builder::new()
-            .name("freemkv-prefetch".into())
+            .name(format!("freemkv-{role}"))
             .spawn(body)
             .map(Producer::File),
     }

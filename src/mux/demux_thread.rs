@@ -1,15 +1,17 @@
-//! The demux end of the read thread: [`DemuxOut`] runs the TS or the PS demuxer over each batch
-//! where it was read and decrypted, and sends the packets to the caller over a bounded channel,
-//! so reading and codec parse pipeline instead of serialise.
+//! The demux thread: [`DemuxOut`] runs the TS or the PS demuxer over each batch the read thread
+//! read and decrypted, and sends the packets to the caller over a bounded channel, so reading,
+//! demuxing and codec parse pipeline instead of serialise.
 //!
-//! [`spawn`] returns the thread's handle plus a `Receiver<DemuxBatch>`. Dropping the handle
-//! joins the thread, which exits only once that receiver is gone: drop the receiver FIRST (an
+//! [`spawn`] returns the threads' handle plus a `Receiver<DemuxBatch>`. Dropping the handle
+//! joins them, and they exit only once that receiver is gone: drop the receiver FIRST (an
 //! owner declares it before the handle), or a thread blocked on a full channel deadlocks the join.
 
 use crate::error::Error;
-use crate::halt::{Halt, WAIT_SLICE};
+use crate::halt::{Halt, Recv, WAIT_SLICE};
 use crate::sector::SectorSource;
-use crate::sector::prefetched::{BatchOut, ByteView, PrefetchShell, send_or_stop, spawn_producer};
+use crate::sector::prefetched::{
+    BatchOut, ByteView, PrefetchShell, send_or_stop, spawn_producer, spawn_thread,
+};
 use crate::sector::read_stage::ExtentWalk;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::time::{Duration, Instant};
@@ -18,7 +20,10 @@ use std::time::{Duration, Instant};
 /// the read thread on the next.
 const DEMUX_CHANNEL_DEPTH: usize = 2;
 
-/// One demuxed batch flowing from the read thread to the consumer.
+/// Read buffers: the read thread fills one while the demuxer works on another.
+const READ_BUFFERS: usize = 2;
+
+/// One demuxed batch flowing from the demux thread to the consumer.
 pub enum DemuxBatch {
     /// Demuxed transport-stream packets; may be empty (sent so a consumer that is gone is
     /// noticed).
@@ -35,7 +40,7 @@ pub enum DemuxBatch {
     Eof,
 }
 
-/// Read and decrypt the title on one thread, as `walk` and `view` say, and demux it there.
+/// Read and decrypt the title on one thread, as `walk` and `view` say, and demux it on another.
 pub(crate) fn spawn<S: SectorSource + Send + 'static>(
     reader: S,
     walk: ExtentWalk,
@@ -45,15 +50,77 @@ pub(crate) fn spawn<S: SectorSource + Send + 'static>(
     ps: Option<super::ps::PsDemuxer>,
 ) -> crate::error::Result<(PrefetchShell, Receiver<DemuxBatch>)> {
     let (out, rx) = DemuxOut::new(ctx, ts, ps);
-    Ok((spawn_producer(reader, walk, view, &ctx.halt, out)?, rx))
+    let (filled_tx, filled) = bounded(READ_BUFFERS);
+    let (drained, drained_rx) = bounded(READ_BUFFERS);
+    // The demux thread starts with one of them.
+    for _ in 1..READ_BUFFERS {
+        let _ = drained.send(Vec::new());
+    }
+    let to_demux = ToDemux {
+        filled: filled_tx,
+        drained: drained_rx,
+    };
+    let mut batches = Batches {
+        filled,
+        drained,
+        _reader: spawn_producer(reader, walk, view, &ctx.halt, to_demux)?,
+    };
+    let halt = ctx.halt.clone();
+    let next = move |buf: &mut Vec<u8>| batches.next(&halt, buf);
+    Ok((spawn_thread("demux", false, &ctx.halt, out, next)?, rx))
 }
 
-/// Demuxes the producer's batches and sends the packets on.
+// The read thread's end: full buffers go out, demuxed ones come back.
+struct ToDemux {
+    filled: Sender<std::io::Result<Vec<u8>>>,
+    drained: Receiver<Vec<u8>>,
+}
+
+impl BatchOut for ToDemux {
+    fn buffer(&mut self, halt: &Halt) -> Option<Vec<u8>> {
+        match halt.recv_timeout(&self.drained, Duration::MAX) {
+            Ok(Recv::Item(buf)) => Some(buf),
+            _ => None,
+        }
+    }
+
+    fn batch(&mut self, halt: &Halt, buf: Vec<u8>) -> bool {
+        send_or_stop(halt, &self.filled, Ok(buf))
+    }
+
+    // A clean end, like a Stop, only closes the channel; the demux thread tells them apart.
+    fn end(self, halt: &Halt, end: std::io::Result<()>) {
+        if let Err(e) = end {
+            send_or_stop(halt, &self.filled, Err(e));
+        }
+    }
+}
+
+// The demux thread's end. The channels are declared before the read thread's handle, so the
+// join that handle's drop does finds them closed.
+struct Batches {
+    filled: Receiver<std::io::Result<Vec<u8>>>,
+    drained: Sender<Vec<u8>>,
+    _reader: PrefetchShell,
+}
+
+impl Batches {
+    fn next(&mut self, halt: &Halt, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+        let _ = self.drained.try_send(std::mem::take(buf));
+        match halt.recv_timeout(&self.filled, Duration::MAX)? {
+            Recv::Item(batch) => *buf = batch?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+/// Demuxes the read thread's batches and sends the packets on.
 pub(crate) struct DemuxOut {
     ts: Option<super::ts::TsDemuxer>,
     ps: Option<super::ps::PsDemuxer>,
     tx: Sender<DemuxBatch>,
-    // The one read buffer, filled again once it is demuxed.
+    // The buffer last demuxed, on its way back to the read thread.
     buf: Vec<u8>,
     // Bytes fed so far: the source offset of the next batch's first byte, so every PES cut
     // from it carries its SourcePos.
@@ -137,7 +204,7 @@ impl BatchOut for DemuxOut {
     }
 }
 
-// `ctx.diag.profile`: where the read thread's time goes, logged every 5 s.
+// `ctx.diag.profile`: where the demux thread's time goes, logged every 5 s.
 struct Profile {
     since: Instant,
     mark: Instant,
