@@ -17,6 +17,7 @@ doctest = false
 
 [dependencies]
 aacs = { workspace = true }
+drive = { workspace = true }
 udf = { workspace = true }
 # The random numbers of a device binding.
 getrandom = "0.4"
