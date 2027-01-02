@@ -9,7 +9,8 @@
 //! amendments; ETSI TS 102 366 / 102 114). Codecs with no clean MP4 mapping
 //! (TrueHD, LPCM, bitmap subtitles) are excluded by the fit oracle.
 
-use super::boxes::bx;
+use super::boxes::{bx, pack};
+use crate::bytes::be32_at;
 use packetizer::codec::dolby::{
     DEC3_DATA_RATE_BITS, DEC3_MAX_DATA_RATE_KBPS, DolbyConfig, EAC3_MIN_BSID, eac3_rate_blocks,
     parse_frame_set,
@@ -20,54 +21,41 @@ use titles::Codec;
 /// The `dac3` config box (ETSI TS 102 366 Annex F.4): 24 bits —
 /// fscod(2) bsid(5) bsmod(3) acmod(3) lfeon(1) bit_rate_code(5) reserved(5).
 pub(super) fn dac3_box(c: &DolbyConfig) -> Vec<u8> {
-    let mut v: u32 = 0;
-    let mut push = |val: u32, bits: u32| v = (v << bits) | (val & ((1 << bits) - 1));
-    push(c.fscod as u32, 2);
-    push(c.bsid as u32, 5);
-    push(c.bsmod as u32, 3);
-    push(c.acmod as u32, 3);
-    push(c.lfeon as u32, 1);
-    push(c.bit_rate_code as u32, 5);
-    push(0, 5); // reserved
-    // 24 bits → the top 3 bytes of the big-endian u32.
-    let b = v.to_be_bytes();
-    bx(b"dac3", &[b[1], b[2], b[3]])
+    let fields = pack(&[
+        (c.fscod.into(), 2),
+        (c.bsid.into(), 5),
+        (c.bsmod.into(), 3),
+        (c.acmod.into(), 3),
+        (c.lfeon.into(), 1),
+        (c.bit_rate_code.into(), 5),
+        (0, 5), // reserved
+    ]);
+    bx(b"dac3", &fields)
 }
 
 /// The `dec3` config box (ETSI TS 102 366 Annex F.6): one independent substream and its
 /// dependents. data_rate(13) num_ind_sub(3) fscod(2) bsid(5) reserved(1) asvc(1) bsmod(3)
 /// acmod(3) lfeon(1) reserved(3) num_dep_sub(4), then chan_loc(9) or reserved(1).
-// data_rate must be non-zero: parse_eac3 computes it, and parse_frame_set for an access unit
-// with dependent substreams.
 pub(super) fn dec3_box(c: &DolbyConfig) -> Vec<u8> {
-    let mut v: u64 = 0;
-    let mut push = |val: u64, bits: u32| v = (v << bits) | (val & ((1u64 << bits) - 1));
-    // Saturate rather than let `push`'s mask wrap a rate that does not fit the
-    // 13-bit field: a truncated/garbage frame yielding e.g. 9000 kbit/s would
-    // otherwise be declared as 808.
-    push(
-        c.data_rate_kbps.min(DEC3_MAX_DATA_RATE_KBPS) as u64,
-        DEC3_DATA_RATE_BITS,
-    );
-    push(0, 3); // num_ind_sub - 1 = 0 (one substream)
-    push(c.fscod as u64, 2);
-    push(c.bsid as u64, 5);
-    push(0, 1); // reserved
-    push(0, 1); // asvc
-    push(c.bsmod as u64, 3);
-    push(c.acmod as u64, 3);
-    push(c.lfeon as u64, 1);
-    push(0, 3); // reserved
-    push(c.num_dep_sub as u64, 4);
-    if c.num_dep_sub == 0 {
-        push(0, 1); // reserved
-    } else {
-        push(c.chan_loc as u64, 9);
-    }
-    // 40 or 48 bits → the low 5 or 6 bytes of the big-endian u64.
-    let b = v.to_be_bytes();
-    let from = if c.num_dep_sub == 0 { 3 } else { 2 };
-    bx(b"dec3", &b[from..])
+    // Saturates: a garbage frame's rate past the field would wrap to a plausible one.
+    let rate = c.data_rate_kbps.min(DEC3_MAX_DATA_RATE_KBPS);
+    let fields = pack(&[
+        (rate.into(), DEC3_DATA_RATE_BITS),
+        (0, 3), // num_ind_sub - 1
+        (c.fscod.into(), 2),
+        (c.bsid.into(), 5),
+        (0, 2), // reserved, asvc
+        (c.bsmod.into(), 3),
+        (c.acmod.into(), 3),
+        (c.lfeon.into(), 1),
+        (0, 3), // reserved
+        (c.num_dep_sub.into(), 4),
+        match c.num_dep_sub {
+            0 => (0, 1), // reserved
+            _ => (c.chan_loc.into(), 9),
+        },
+    ]);
+    bx(b"dec3", &fields)
 }
 
 /// Build an audio sample entry (`ac-3` / `ec-3` / `dtsc` / `dtsh` / `mp4a`) with the
@@ -97,8 +85,7 @@ pub(super) fn audio_sample_entry(
 
 /// The integer sample rate `audio_sample_entry` wrote into `entry`, if it is long enough.
 pub(super) fn entry_sample_rate(entry: &[u8]) -> Option<u32> {
-    let rate = entry.get(32..36)?;
-    Some(u32::from_be_bytes([rate[0], rate[1], rate[2], rate[3]]) >> 16)
+    be32_at(entry, 32).map(|rate| rate >> 16)
 }
 
 // ── DTS (dtsc/dtsh + ddts) ───────────────────────────────────────────────────
@@ -140,46 +127,30 @@ fn ddts_box(c: &DtsConfig, max_rate: u32) -> Vec<u8> {
     let at_max = (u64::from(c.frame_samples) * u64::from(max_rate))
         .checked_div(u64::from(c.sample_rate))
         .unwrap_or(u64::from(c.frame_samples));
-    // Bit-packed tail (56 bits): FrameDuration2 StreamConstruction5 CoreLFEPresent1
-    // CoreLayout6 CoreSize14 StereoDownmix1 RepresentationType3 ChannelLayout16
-    // MultiAssetFlag1 LBRDurationMod1 ReservedBoxPresent1 Reserved5
     let frame_duration = match at_max {
         0..=512 => 0,
         513..=1024 => 1,
         1025..=2048 => 2,
         _ => 3,
     };
-    // StreamConstruction: 1 = DTS core present. Whole-AU passthrough means an
-    // HD decoder still parses the extension substreams from the stream itself.
-    let stream_construction = 1u128;
-    let mut v: u128 = 0;
-    let mut push = |val: u128, bits: u32| v = (v << bits) | (val & ((1u128 << bits) - 1));
-    push(frame_duration as u128, 2);
-    push(stream_construction, 5);
-    push(c.lfe as u128, 1);
-    // CoreLayout; 31 = see ChannelLayout (ETSI TS 102 114 V1.6.1 Table E-3).
+    // 31 = see ChannelLayout (ETSI TS 102 114 V1.6.1 Table E-3).
     let layout = match c.amode {
         0 | 2 | 4..=9 => c.amode as u128,
         _ => 31,
     };
-    push(layout, 6);
-    // CoreSize is 14 bits; core_size = FSIZE+1 (FSIZE itself 14 bits) maxes at
-    // 16384 — one past the field, which `push`'s mask would wrap to 0. Clamp to
-    // 16383 (one byte short) rather than 0 (decoder thinks the core is empty).
-    push((c.core_size as u128).min((1u128 << 14) - 1), 14);
-    push(0, 1); // StereoDownmix
-    push(0, 3); // RepresentationType
-    push(c.channel_layout as u128, 16);
-    // MultiAssetFlag signals a second audio ASSET — distinct from `has_extension`
-    // (a DTS-HD MA/HRA extension substream is still ONE asset). Deriving the flag
-    // from has_extension sent parsers hunting a nonexistent asset; 0 is the only honest value.
-    push(0, 1); // MultiAssetFlag
-    push(0, 1); // LBRDurationMod
-    push(0, 1); // ReservedBoxPresent
-    push(0, 5); // Reserved
-    // 56 bits → the low 7 bytes of the big-endian u128.
-    let b = v.to_be_bytes();
-    out.extend_from_slice(&b[9..16]);
+    out.extend_from_slice(&pack(&[
+        (frame_duration, 2),
+        (1, 5), // StreamConstruction: a DTS core; a decoder finds the extension in the stream
+        (c.lfe.into(), 1),
+        (layout, 6), // CoreLayout
+        // FSIZE + 1 is at most 16384, one past the field: one short beats the 0 of a wrap.
+        ((c.core_size as u128).min((1 << 14) - 1), 14),
+        (0, 4), // StereoDownmix, RepresentationType
+        (c.channel_layout.into(), 16),
+        // MultiAssetFlag: an extension substream is no second asset.
+        (0, 1),
+        (0, 7), // LBRDurationMod, ReservedBoxPresent, Reserved
+    ]));
     bx(b"ddts", &out)
 }
 
