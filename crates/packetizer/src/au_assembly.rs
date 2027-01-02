@@ -33,10 +33,15 @@ const MAX_AUS_PER_PUSH: usize = 65_536;
 /// One AU-complete unit drained from the buffer: its elementary-stream bytes plus
 /// the timing/source/discontinuity of the fragment that opened the AU.
 pub struct AssembledAu {
+    /// The unit's elementary-stream bytes.
     pub data: Vec<u8>,
+    /// Presentation time of the fragment that opened the unit, in 90 kHz ticks.
     pub pts: Option<i64>,
+    /// Decode time of that fragment, in 90 kHz ticks.
     pub dts: Option<i64>,
+    /// Where that fragment was read from.
     pub source: Option<SourcePos>,
+    /// Data was lost ahead of this unit.
     pub discontinuity: bool,
 }
 
@@ -174,8 +179,8 @@ pub struct AuAssembler {
 }
 
 impl AuAssembler {
-    // An assembler for `codec`. H.264/HEVC/VC-1 get a reassembling `Mode`; MPEG-2
-    // (self-reassembles) and audio/subtitle codecs (self-framing) get `Mode::Passthrough`.
+    /// An assembler for `codec`. H.264/HEVC/VC-1 get a reassembling `Mode`; MPEG-2
+    /// (self-reassembles) and audio/subtitle codecs (self-framing) get `Mode::Passthrough`.
     pub fn for_codec(codec: Codec) -> Self {
         let mode = match codec {
             Codec::H264 => Mode::StartCode(0x09), // access_unit_delimiter NAL (type 9)
@@ -191,7 +196,7 @@ impl AuAssembler {
         Self::with_mode(mode, capacity)
     }
 
-    // An assembler that reassembles MPEG-2 access units, owned directly by the MPEG-2 parser.
+    /// An assembler that reassembles MPEG-2 access units, owned directly by the MPEG-2 parser.
     pub fn mpeg2() -> Self {
         Self::with_mode(Mode::Mpeg2, 128 * 1024)
     }
@@ -219,7 +224,7 @@ impl AuAssembler {
         }
     }
 
-    // Each fragment is a unit: nothing is buffered.
+    /// Each fragment is a unit: nothing is buffered.
     pub fn is_passthrough(&self) -> bool {
         matches!(self.mode, Mode::Passthrough)
     }

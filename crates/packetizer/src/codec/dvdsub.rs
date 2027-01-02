@@ -57,6 +57,7 @@ fn cap(declared: usize) -> usize {
     declared.max(MAX_SPU_BYTES)
 }
 
+/// Joins the packets of a DVD subtitle track into whole subtitles.
 #[derive(Default)]
 pub struct DvdSubParser {
     /// Pre-formatted VobSub .idx palette header for codec_private.
@@ -82,6 +83,7 @@ pub struct DvdSubParser {
 }
 
 impl DvdSubParser {
+    /// A parser at the start of a track; `codec_data` is the palette header of an `.idx` file.
     pub fn new(codec_data: Option<Vec<u8>>) -> Self {
         Self {
             codec_data,

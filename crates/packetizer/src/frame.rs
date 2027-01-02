@@ -223,8 +223,8 @@ pub trait FrameSink: Send {
     }
 }
 
-// The body of a `finish()` that must not run twice: `run` the first time, then the same outcome
-// again, a failure as [`Error::Closed`]. `ended` is where the sink records it.
+/// The body of a `finish()` that must not run twice: `run` the first time, then the same outcome
+/// again, a failure as [`Error::Closed`]. `ended` is where the sink records it.
 pub fn finish_once<S>(
     sink: &mut S,
     ended: fn(&mut S) -> &mut Option<bool>,

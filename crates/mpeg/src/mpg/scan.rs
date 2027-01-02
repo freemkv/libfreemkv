@@ -355,6 +355,7 @@ pub(crate) fn scan_streams(head: &[u8]) -> Option<Vec<Stream>> {
 
 /// What the scan found: the streams, and the one video `stream_id` carried.
 pub struct Scan {
+    /// The tracks found, in the order of their numbers in the title.
     pub streams: Vec<Stream>,
     /// Only this video `stream_id` is routed; others are left out (one video track).
     pub video_id: Option<u8>,
