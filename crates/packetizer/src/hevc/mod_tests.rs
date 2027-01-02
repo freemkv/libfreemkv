@@ -379,6 +379,25 @@ fn two_octet_length_prefixes_convert_instead_of_leaking_raw_bytes() {
     assert!(assumed_four.is_empty(), "a wrong width finds no NAL");
 }
 
+/// A NAL of any length arrives whole: it is copied in pieces.
+#[test]
+fn a_long_nal_is_copied_whole() {
+    for len in [2047usize, 2048, 2049, 4096, 10_000] {
+        let nal: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
+        let mut data = Vec::new();
+        let mut want = Vec::new();
+        for _ in 0..2 {
+            data.extend_from_slice(&(len as u32).to_be_bytes());
+            data.extend_from_slice(&nal);
+            want.extend_from_slice(&START_CODE);
+            want.extend_from_slice(&nal);
+        }
+        let mut got = Vec::new();
+        append_length_prefixed_as_annex_b_sized(&mut got, &data, 4);
+        assert!(got == want, "NALs of {len} bytes");
+    }
+}
+
 /// A 1-octet prefix width works the same way, and an out-of-range width
 /// falls back to the crate's own 4 rather than panicking or looping.
 #[test]
