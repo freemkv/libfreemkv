@@ -216,7 +216,8 @@ fn a_damaged_jar_is_tried_in_place_unless_reading_is_over() {
         let mut disc = FaultyDisc::new(disc, &[bad], fault, sectors);
         titles::labels::apply(&mut disc, &udf, &mut []);
         // In place the jar's directory is read first, which is behind the bad sector.
-        let in_place = disc.reads.iter().any(|&l| l > bad);
+        let failed = disc.failed_at.expect("the jar is read");
+        let in_place = disc.reads[failed..].iter().any(|&l| l > bad);
         assert_eq!(in_place, again, "{:?}, {sectors} sectors", fault());
     }
 }

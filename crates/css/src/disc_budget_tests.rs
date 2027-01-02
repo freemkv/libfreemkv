@@ -326,7 +326,7 @@ fn a_scan_for_a_hidden_vob_ends_with_the_disc() {
     let at = PART_START + 50_000;
     let mut css = hidden_vobs();
     css.end_at(at + 10);
-    let mut scanned = Vec::new();
+    let mut scanned: Vec<(u32, u32)> = Vec::new();
     let mut buf = wire;
     css.decrypt_scanning(at, &mut buf, None, &mut |gap| {
         scanned.extend(gap);
@@ -426,7 +426,7 @@ fn a_scan_rules_out_only_the_sectors_it_read() {
     let (wire, _) = sector(&C, false);
     let (hi, lo) = (PART_START + 50_000, PART_START + 10_012);
     let mut css = hidden_vobs();
-    let mut scanned = Vec::new();
+    let mut scanned: Vec<(u32, u32)> = Vec::new();
     for at in [hi, hi - 3, lo] {
         let mut buf = wire.clone();
         css.decrypt_scanning(at, &mut buf, None, &mut |gap| {

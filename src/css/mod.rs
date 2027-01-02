@@ -63,7 +63,7 @@ impl ::udf::SectorRead for Searching<'_> {
     }
 
     fn capacity_sectors(&self) -> u32 {
-        self.source.capacity_sectors()
+        SectorSource::capacity_sectors(&*self.source)
     }
 
     fn fault(&self, error: &io::Error) -> ::udf::Fault {
