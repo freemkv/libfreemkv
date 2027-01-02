@@ -7,6 +7,12 @@
 use crate::disc::BusRoute;
 use freemkv_unlock as fu;
 
+/// Sets up a drive: unlocks it where its firmware has to be, freemkv before LD, and removes the
+/// limit on its read speed. See [`Drive::init`](crate::Drive::init).
+pub fn init_drive(drive: &mut crate::Drive) -> crate::Result<()> {
+    drive.init()
+}
+
 /// Map libfreemkv's drive identity to the unlock contract's `DriveId`.
 fn to_fu_drive_id(drive_id: &crate::identity::DriveId) -> fu::DriveId {
     fu::DriveId {

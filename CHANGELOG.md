@@ -13,6 +13,7 @@
   - `udf` reads the file system of a DVD, HD DVD, Blu-ray or UHD disc from anything that reads sectors, such as an open image file: the directory tree, whole files, and a file to seek in (`UdfFs::open`).
 - **A key source can ask for the BD+ files of a disc.** `ResolveCtx::bdplus_files` gives every `*.svm` file of `BDSVM`, unchanged, and not those of `BDSVM/BACKUP`. They are read only when a source calls it: from a drive at once, from an image or a folder one by one while they are used (`SectorSource::reopen`). A file that cannot be read whole is an error, never a part of it. An `OnlineSource` of freemkv-keysources sends them to the key service the user entered, when that service asks for them.
 - `aacs::variant_error_code` and `aacs::mkb_class_error_code` give the error codes (E7100–E7109) of a failed media key derivation.
+- `init_drive` sets up a drive, and `scsi::Error` and `scsi::Result` name what its commands return. Use these names in a transport of your own.
 
 ### Changed
 

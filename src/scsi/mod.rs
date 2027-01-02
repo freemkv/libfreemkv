@@ -94,7 +94,8 @@ mod reopen;
 #[cfg(any(target_os = "macos", test))]
 mod hold_mark;
 
-use crate::error::{Error, Result};
+/// What a command to a drive can fail with.
+pub use crate::error::{Error, Result};
 use std::path::Path;
 
 // ── SCSI opcodes (SPC-4, MMC-6) ────────────────────────────────────────────

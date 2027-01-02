@@ -132,6 +132,8 @@ pub(crate) use titles::{clpi, ifo, mpls};
 // the SCSI session.
 #[cfg(feature = "rip")]
 pub use drive::{Drive, DriveStatus, extract_scsi_context, find_drive};
+#[cfg(feature = "rip")]
+pub use unlock_bridge::init_drive;
 
 // ─── Disc session (drive open + SCSI bring-up hoist) ─────────────────────────
 // One entry point opens a drive, brings transport up, and forwards caller-built
@@ -177,7 +179,7 @@ pub use event::{BatchSizeReason, Event, Events, NoEvents};
 #[cfg(feature = "rip")]
 pub use identity::DriveId;
 
-// ─── Unlock seam: drive/disc unlocking (firmware, AACS cert, CSS bus-auth) lives entirely in `freemkv-unlock`; consumed via `unlock_bridge`, exposes nothing. ───
+// ─── Unlock seam: drive/disc unlocking (firmware, AACS cert, CSS bus-auth) lives entirely in `freemkv-unlock`; consumed via `unlock_bridge`, which exposes only `init_drive`. ───
 
 // ─── Decryption (AACS/CSS): AACS keys come only from `keys::KeyRing` (KU §2.2). ───
 #[cfg(feature = "rip")]
