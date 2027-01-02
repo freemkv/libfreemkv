@@ -20,7 +20,7 @@ in this library.
 
 A path such as `/dev/sr0`, `/dev/cd0`, `/dev/disk4` or `D:` opens the disc in that drive, and an empty
 path the first drive with a disc. A drive gives scrambled blocks only to a program that has logged in.
-That is done when the disc says it is protected, and needs no key.
+That is done unless the disc says it is not protected, and it needs no key.
 
 - **Linux, FreeBSD:** the user needs the right to send commands to the drive, on Linux as a rule as a
   member of the group `cdrom`. Without it the device is read as a file, and its scrambled blocks
@@ -52,6 +52,7 @@ This is tested with an imitated drive. Nobody has confirmed it with a real one y
   key of zeros.
 - `dvdcss_readv` returns -1 for a buffer that is not a number of whole blocks.
 - `dvdcss_get_encryption_type` tells what the disc in a drive says of itself, but only CSS is undone. The
-  `dvdcpxm_*` functions for DVD-Audio and recorders are not in this library. A libdvdread that loads the library while it runs, as most builds do, takes
-  that as "not supported". One that was linked with a libdvdcss that has them does not start.
+  `dvdcpxm_*` functions for DVD-Audio and recorders are not in this library. A libdvdread that loads the
+  library while it runs, as most builds do, takes that as "not supported". One that was linked with a
+  libdvdcss that has them does not start.
 - The texts of `dvdcss_error` are our own.

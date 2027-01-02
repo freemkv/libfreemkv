@@ -23,6 +23,16 @@ for name in dvdcss.so.2 udfread.so.3 aacs.so.0; do
     ln -sf "lib$name" "$work/lib/lib${name%%.*}.so"
 done
 
+# ---- Nothing of the crate that unlocks drives by their firmware is in them ----
+
+for name in dvdcss/css udfread/udf aacs/aacs; do
+    for built in "$ours/lib${name%/*}".{so,a}; do
+        ! grep -qaE 'freemkv[-_]unlock' "$built" || fail "$built has parts of freemkv-unlock"
+    done
+    # The name of a crate that is in there is found, so the search would find the other too.
+    grep -qa "crates/${name#*/}/src" "$built" || fail "$built does not name its crates"
+done
+
 # ---- They export the functions of the headers and nothing else ----
 
 exports() {
