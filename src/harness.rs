@@ -6,8 +6,6 @@
 //! exactly that: **the parser returns `Ok` or `Err`, and never panics.**
 //! The parsers of `crates/titles` have theirs there.
 
-#![cfg(test)]
-
 use crate::sweep::{sweep, sweep_n};
 
 #[test]

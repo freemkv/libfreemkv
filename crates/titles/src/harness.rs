@@ -1,7 +1,5 @@
 //! No parser panics on untrusted bytes: each returns `Ok` or `Err`.
 
-#![cfg(test)]
-
 use crate::sweep::{sweep, sweep_n};
 
 #[test]

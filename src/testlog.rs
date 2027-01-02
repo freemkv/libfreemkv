@@ -6,8 +6,6 @@
 //! [`capture`]) and routes each event to the emitting thread's own sink so
 //! `cargo test`'s parallel harness can't cross-contaminate captures.
 
-#![cfg(test)]
-
 use std::sync::{Arc, Mutex};
 
 /// One captured `tracing` event: its target, level, message and fields.
