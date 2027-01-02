@@ -38,8 +38,9 @@ pub fn discs(out: &Out, clean: &Path) -> io::Result<()> {
     assert!(!starts.is_empty());
     blu_ray(out, "clean-bd", &stream, &starts)?;
     out.put("plain/film.m2ts", &stream)?;
-    for unit in stream.chunks_exact_mut(ALIGNED_UNIT_LEN) {
-        unit.chunks_exact_mut(PACKET).for_each(|p| p[0] |= 0xC0);
+    for unit in stream.as_chunks_mut::<ALIGNED_UNIT_LEN>().0 {
+        let packets = unit.as_chunks_mut::<PACKET>().0;
+        packets.iter_mut().for_each(|p| p[0] |= 0xC0);
         assert!(encrypt_unit(unit, &UNITS[0]));
     }
     aacs_files(out, "film-bd")?;
@@ -65,7 +66,7 @@ fn starts(stream: &[u8]) -> Vec<(u32, u32)> {
         let [a, b, c, d, e] = [a >> 1 & 7, b, c >> 1, d, e >> 1].map(u64::from);
         Some(((a << 30 | b << 22 | c << 15 | d << 7 | e) / 2) as u32)
     };
-    let packets = (0..).zip(stream.chunks_exact(PACKET));
+    let packets = (0..).zip(stream.as_chunks::<PACKET>().0);
     packets
         .filter_map(|(at, packet)| Some((at, start(packet)?)))
         .collect()
@@ -73,7 +74,7 @@ fn starts(stream: &[u8]) -> Vec<(u32, u32)> {
 
 // Every pack that opens with picture or sound, as on a disc that is sold.
 fn scramble(vob: &mut [u8]) {
-    for pack in vob.chunks_exact_mut(css::SECTOR_LEN) {
+    for pack in vob.as_chunks_mut::<{ css::SECTOR_LEN }>().0 {
         let opens = pack[0x0D] & 7 == 0 && pack[0x0E..0x11] == [0, 0, 1];
         if opens && matches!(pack[0x11], 0xBD | 0xC0 | 0xE0) {
             pack[0x14] |= 0x10;
