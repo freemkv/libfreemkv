@@ -462,7 +462,7 @@ fn stn_entries_become_the_streams_of_their_group() {
         &[
             video(0x1011),
             audio(0x1100, 0x81, "eng"),
-            // No PID, or a menu, is no track: it would shift the labels of those behind it.
+            // No PID, or a menu, is no track.
             audio(0, 0x81, "deu"),
             graphics(0x1400, 0x91, "spa"),
             // A subtitle listed among the audio.

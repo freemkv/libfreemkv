@@ -125,6 +125,7 @@
 - DVD: MPEG-1 video is labelled as MPEG-1; reduced picture sizes are reported in the log.
 - Blu-ray: chapters stay in the right clip when an unreadable play item is dropped. A playlist with a cut stream table is treated as incomplete. A cut chapter table, and tracks stored in a clip that is not read, are reported in the log.
 - Blu-ray: a track that a playlist lists twice is one track, and a playlist file listed twice on the disc is one title.
+- Blu-ray: names from the disc's menus go to the right tracks when the playlist also lists an entry that is no track, such as one without a stream address. They were missing, or went to the tracks beside them.
 - Blu-ray: a damaged clip file that states an impossible size no longer makes its title the largest of the disc and hides the film.
 - **The main film is found on discs that also carry a very long but tiny looping title.** Before, the disc's own hint to the film could be ignored.
 - **Blu-ray: when a disc's menu file names a main film that is not on the disc, freemkv looks for the film in the disc's other menu data** instead of giving up.

@@ -672,14 +672,18 @@ fn a_pid_listed_twice_in_one_table_is_one_stream() {
                 (0x1101, 0x81, false),
             ][..],
         ),
-        // Padding gives way to the entry behind it.
+        // The entry behind padding is the stream, in a place of its own.
         (
             [
                 audio(0x1100, 0, "und"),
                 audio(0x1100, 0x83, "eng"),
                 audio(0x1101, 0x81, "fra"),
             ],
-            &[(0x1100, 0x83, false), (0x1101, 0x81, false)],
+            &[
+                (0x1100, 0, false),
+                (0x1100, 0x83, false),
+                (0x1101, 0x81, false),
+            ],
         ),
     ] {
         let pl = one_item([0, 3, 0, 0, 0, 0, 0, 0], &entries);
@@ -690,13 +694,15 @@ fn a_pid_listed_twice_in_one_table_is_one_stream() {
     }
 }
 
-// Each kind has numbers of its own, and an entry without a PID takes none.
+// A player counts the entries of each list, whatever they are. A subtitle among the audio has no
+// number among the subtitles.
 #[test]
-fn a_repeated_entry_takes_a_number_of_its_kind() {
+fn the_number_of_a_stream_is_its_place_in_its_list() {
     let entries = [
         audio(0x1100, 0x81, "eng"),
         audio(0x1100, 0x81, "eng"),
         audio(0, 0x81, "eng"),
+        pg(0x1210, "jpn"),
         audio(0x1101, 0x81, "fra"),
         pg(0x1200, "eng"),
         pg(0x1201, "fra"),
@@ -705,17 +711,14 @@ fn a_repeated_entry_takes_a_number_of_its_kind() {
         pg(0x1202, "deu"),
     ];
     let mut kept = Playlists::default();
-    kept.keep_title("00800.mpls", &one_item([0, 4, 5, 0, 0, 0, 0, 0], &entries));
-    for (name, kind, repeats, numbers) in [
-        ("00800.mpls", CodecKind::Audio, &[2][..], [1, 3, 4]),
-        ("00800.mpls", CodecKind::Subtitle, &[3, 4], [1, 2, 5]),
-        ("00801.mpls", CodecKind::Audio, &[], [1, 2, 3]),
+    kept.keep_title("00800.mpls", &one_item([0, 5, 5, 0, 0, 0, 0, 0], &entries));
+    for (name, kind, want) in [
+        ("00800.mpls", CodecKind::Audio, &[1, 5][..]),
+        ("00800.mpls", CodecKind::Subtitle, &[0, 1, 2, 5]),
+        ("00801.mpls", CodecKind::Audio, &[1, 2, 3]),
     ] {
-        assert!(kept.repeats(name, kind).eq(repeats.iter().copied()));
-        assert!(
-            kept.numbers(name, kind).take(3).eq(numbers),
-            "{name} {kind:?}"
-        );
+        let got: Vec<_> = kept.numbers(name, kind).take(want.len()).collect();
+        assert_eq!(got, want, "{name} {kind:?}");
     }
 }
 
@@ -780,10 +783,10 @@ fn stn_entries_past_the_cap_are_dropped_and_mark_the_playlist_truncated() {
     assert_eq!(warned.len(), 1, "{warned:?}");
 }
 
-/// PIDs have 13 bits and 0x1FFF is the null packet: entries naming a higher one are dropped from
-/// every table, which bounds the streams of a crafted union.
+/// PIDs have 13 bits and 0x1FFF is the null packet: an entry naming a higher one is no stream, which
+/// bounds the streams of a crafted union. In the table of the title it keeps its place.
 #[test]
-fn stn_entries_with_an_impossible_pid_are_dropped() {
+fn stn_entries_with_an_impossible_pid_are_no_streams() {
     let item = |ticks, pids: &[u16]| {
         let entries: Vec<_> = pids.iter().map(|&p| audio(p, 0x81, "eng")).collect();
         let counts = [0, pids.len() as u8, 0, 0, 0, 0, 0, 0];
@@ -794,8 +797,8 @@ fn stn_entries_with_an_impossible_pid_are_dropped() {
         item(9000, &[0x2000, 0x1101, 0xFFFF]),
     ];
     let (pl, warned) = parse_logged(&mpls(&items, &[]));
-    assert_eq!(pids(&pl), [0x1100, 0x1FFE, 0x1101]);
-    assert_eq!(pl.stream_items, [0, 0, 1]);
+    assert_eq!(pids(&pl), [0x1100, 0, 0x1FFE, 0x1101]);
+    assert_eq!(pl.stream_items, [0, 0, 0, 1]);
     assert_eq!(warned.len(), 1, "{warned:?}");
 
     // Every PID a u16 can name, spread over many items.
