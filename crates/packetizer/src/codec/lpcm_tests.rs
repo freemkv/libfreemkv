@@ -892,3 +892,19 @@ fn packets_that_never_agree_are_bounded() {
     }
     assert!(p.early.len() <= 2, "{} packets held", p.early.len());
 }
+
+// A dropped Blu-ray packet takes its time, whether it has a timestamp of its own or not.
+#[test]
+fn a_dropped_bd_packet_moves_the_clock_by_its_length() {
+    let pcm = [0u8; 960]; // 5 ms
+    // A reserved channel assignment, and that of six channels.
+    for channels in [0, 9] {
+        for own in [None, Some(90_450)] {
+            let mut p = LpcmParser::new();
+            p.parse(&make_pes(bd(3, 1, &pcm), Some(90_000)));
+            assert!(p.parse(&make_pes(bd(channels, 1, &pcm), own)).is_empty());
+            let f = p.parse(&make_pes(bd(3, 1, &pcm), None));
+            assert_eq!(f[0].pts_ns, 1_010_000_000, "{channels} {own:?}");
+        }
+    }
+}

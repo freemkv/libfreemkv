@@ -1431,3 +1431,113 @@ fn video_without_any_picture_is_counted() {
     assert!(frames.is_empty());
     assert_eq!(parser.lost_units(), 1);
 }
+
+#[test]
+fn a_frame_missing_inside_a_gop_keeps_its_slot() {
+    // B3 and B4 lost, then P8 lost.
+    for lost in [4..6, 6..7] {
+        let mut pes = gop15(seq_gop(true, false), 0, 0);
+        let mut want = gop15_ms(1000);
+        pes.drain(lost.clone());
+        want.drain(lost);
+        assert_eq!(pts_ms(&run(pes)), want);
+    }
+    // Field pairs: both fields of a frame have its temporal_reference.
+    let fields = [
+        field_pes(seq_gop(true, false), 1, 0, 0x01, Some(90_000)),
+        field_pes(Vec::new(), 2, 0, 0x02, None),
+        field_pes(Vec::new(), 2, 2, 0x01, None),
+        field_pes(Vec::new(), 2, 2, 0x02, None),
+    ];
+    assert_eq!(pts_ms(&run(fields)), [1000, 1080]);
+}
+
+#[test]
+fn only_a_plausible_hole_between_two_pictures_takes_slots() {
+    // 32 frames missing; 33 is a damaged temporal_reference.
+    for (tr, ms) in [(33, 2320), (34, 1040)] {
+        let pes = [
+            pic_pes(seq_gop(true, false), 1, 0, Some(90_000)),
+            pic_pes(Vec::new(), 2, tr, None),
+        ];
+        assert_eq!(pts_ms(&run(pes)), [1000, ms], "temporal_reference {tr}");
+    }
+    // A GOP cut ahead of its I picture follows the one before at once.
+    let mut pes = gop_ibbp(seq_gop(true, false), Some(90_000));
+    let mut cut = gop_ibbp(gop_flags(true, false), None);
+    cut.drain(1..3);
+    pes.extend(cut);
+    assert_eq!(pts_ms(&run(pes))[6..], [1160, 1280, 1200, 1240]);
+}
+
+#[test]
+fn b_pictures_lost_in_one_gop_do_not_cost_the_next_its_leading_ones() {
+    // Two open-ended 15-field GOPs with 2:3 pulldown, 20 ms a field. The lost B3 and B4 lasted
+    // five fields; nothing says so.
+    let gop = |head: Vec<u8>, pts: i64| -> Vec<Packet> {
+        let mut head = Some(head);
+        let pictures = [
+            (1, 2, 1),
+            (3, 0, 1),
+            (3, 1, 0),
+            (2, 5, 0),
+            (3, 3, 0),
+            (3, 4, 1),
+        ];
+        let pes = pictures.map(|(ct, tr, rff)| {
+            let pts = head.is_some().then_some(pts);
+            let mut au = head.take().unwrap_or_default();
+            au.extend(make_pulldown_picture(ct, tr, rff));
+            make_pes(au, pts)
+        });
+        Vec::from(pes)
+    };
+    let feed = |second: i64| {
+        let mut pes = gop(seq_gop(true, false), 90_000);
+        pes.truncate(4);
+        pes.extend(gop(gop_flags(false, false), second));
+        pts_ms(&run(pes))
+    };
+    let whole = feed(90_000 + 15 * 1800);
+    assert_eq!(whole.len(), 10);
+    assert_eq!(whole[4..], [1300, 1200, 1260, 1460, 1360, 1400]);
+    // A join behind such a GOP is still one.
+    assert_eq!(feed(900_000)[4..], [10_000, 10_160, 10_060, 10_100]);
+}
+
+#[test]
+fn the_frame_rate_extension_sets_the_picture_period() {
+    // low_delay (1 bit), frame_rate_extension_n (2), frame_rate_extension_d (5).
+    for (ext, ms) in [(0x80, 1040), (0x20, 1020), (0x01, 1080)] {
+        let mut head = make_seq_header(1920, 1080, 3, 3);
+        head.extend_from_slice(&[0, 0, 1, SEQ_EXT_CODE, 0x14, 0x8A, 0x00, 0x01, 0x00, ext]);
+        head.extend_from_slice(&gop_flags(true, false));
+        let pes = [
+            pic_pes(head, 1, 0, Some(90_000)),
+            pic_pes(Vec::new(), 2, 1, None),
+        ];
+        assert_eq!(pts_ms(&run(pes)), [1000, ms], "{ext:#04x}");
+    }
+}
+
+#[test]
+fn a_track_without_any_kept_picture_is_all_lost() {
+    let mut parser = Mpeg2Parser::new();
+    parser.parse(&pic_pes(seq_gop(false, false), 2, 1, Some(90_000)));
+    let frames = parse_then_flush(&mut parser, &pic_pes(Vec::new(), 3, 0, None));
+    assert!(frames.is_empty());
+    assert_eq!(parser.lost_units(), 2);
+}
+
+// One bit of a temporal_reference flips: no time is missing, so the next GOP is no join.
+#[test]
+fn a_damaged_temporal_reference_is_no_missing_picture() {
+    let mut pes = gop15(seq_gop(true, false), 0, 0);
+    let mut want = gop15_ms(1000);
+    let at = GOP15.iter().position(|&(_, tr)| tr == 13).expect("B13");
+    pes[at] = pic_pes(Vec::new(), 3, 29, None);
+    want[at] = 1000 + 40 * 29;
+    pes.extend(gop15(gop_flags(false, false), 0, 15));
+    want.extend(gop15_ms(1600));
+    assert_eq!(pts_ms(&run(pes)), want);
+}

@@ -328,3 +328,39 @@ fn a_unit_whose_size_is_split_across_packets_is_reassembled() {
         assert_eq!(parser.lost_units(), 0);
     }
 }
+
+#[test]
+fn a_unit_without_a_timestamp_is_counted_once() {
+    // (data, has a PTS, follows a gap), then the frames written and the units counted.
+    type Packet = (&'static [u8], bool, bool);
+    let whole: Packet = (&[0, 4, 1, 2], true, false);
+    let orphan: Packet = (&[0, 9, 1], false, false);
+    let cases: &[(&[Packet], usize, u64)] = &[
+        (&[whole, orphan, orphan, whole], 2, 1),
+        (&[whole, orphan, whole, orphan, orphan], 2, 2),
+        // The rest of a unit cut by the title start, by a join, or given up already.
+        (&[orphan, orphan, whole], 1, 0),
+        (&[whole, (&[0, 9, 1], false, true), orphan], 1, 0),
+        (&[whole, (&[], false, true), orphan], 1, 0),
+        (&[whole, (&[0, 1, 2, 3], true, false), orphan], 1, 1),
+    ];
+    for (i, (packets, frames, lost)) in cases.iter().enumerate() {
+        let ((written, counted), events) = crate::testlog::capture(|| {
+            let mut parser = DvdSubParser::new(None);
+            let mut written = 0;
+            for &(data, timed, gap) in *packets {
+                let mut pes = make_pes(data.to_vec(), timed.then_some(90_000));
+                pes.discontinuity = gap;
+                written += parser.parse(&pes).len();
+            }
+            written += parser.flush().len();
+            (written, parser.lost_units())
+        });
+        assert_eq!((written, counted), (*frames, *lost), "case {i}");
+        let warns = events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .count();
+        assert_eq!(warns, usize::from(*lost > 0), "case {i}: {events:?}");
+    }
+}
