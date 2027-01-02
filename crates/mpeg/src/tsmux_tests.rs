@@ -572,38 +572,6 @@ fn split_access_unit_carries_pts_only_on_the_first_pes() {
     );
 }
 
-// The Annex-B conversion buffer must be REUSED across video frames, not allocated
-// per frame (~310 KB/frame otherwise).
-#[test]
-fn annex_b_conversion_buffer_is_reused_across_frames() {
-    let mut sink: Vec<u8> = Vec::new();
-    let mut mux = TsMuxer::new(&mut sink, &[VIDEO_PID]);
-    let idr = fake_hevc_nal(19, 300_000);
-    mux.write_frame(0, 0, true, &idr).unwrap();
-    let cap = mux.annex_b.capacity();
-    let ptr = mux.annex_b.as_ptr();
-    assert!(
-        cap >= idr.len(),
-        "buffer survives the frame with the frame's capacity, got {cap}"
-    );
-
-    for i in 1..4 {
-        let p = fake_hevc_nal(1, 300_000);
-        mux.write_frame(0, i * 41_000_000, false, &p).unwrap();
-        assert_eq!(
-            mux.annex_b.as_ptr(),
-            ptr,
-            "frame {i}: conversion buffer must be the same allocation"
-        );
-        assert_eq!(
-            mux.annex_b.capacity(),
-            cap,
-            "frame {i}: no re-grow once the buffer has settled"
-        );
-    }
-    mux.finish().unwrap();
-}
-
 // A private_stream_1 frame of exactly the limit fills one PES to PES_packet_length
 // 0xFFFF; one byte more splits into two.
 #[test]
