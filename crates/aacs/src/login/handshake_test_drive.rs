@@ -136,6 +136,13 @@ impl DriveEmu {
     }
 }
 
+// A drive refuses a SEND KEY whose CDB or list header gives another length than is sent.
+pub(super) fn assert_list_lengths(cdb: &[u8], list: &[u8]) {
+    let be16 = |b: &[u8]| usize::from(u16::from_be_bytes([b[0], b[1]]));
+    assert_eq!(be16(&cdb[8..10]), list.len(), "parameter list length");
+    assert_eq!(be16(list) + 2, list.len(), "data length in the header");
+}
+
 impl ScsiTransport for DriveEmu {
     fn execute(
         &mut self,
@@ -193,6 +200,7 @@ impl ScsiTransport for DriveEmu {
                 _ => ok(vec![0u8; 2], data),
             },
             crate::login::scsi::SCSI_SEND_KEY => {
+                assert_list_lengths(cdb, data);
                 if cdb[10] & 0x3F == 0x01 {
                     // Step 4: host cert + nonce. Capture the host nonce (the
                     // drive signs it at step 6) and record the cert bytes so a

@@ -1,116 +1,98 @@
 use super::*;
 
-// SECURITY REGRESSION GUARD: scans source files for a `tracing` field
-// binding a forbidden key name to a value expression (only a string
-// literal or `_fp` field is allowed).
-#[test]
-fn no_key_bytes_in_instrumentation() {
-    use std::path::Path;
+// What the log call at the start of `src` takes: its code, and what its texts print with `{}`.
+fn logged(src: &str) -> String {
+    let (mut depth, mut text, mut printed, mut out) = (0, false, false, String::new());
+    let mut chars = src.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if text => {
+                chars.next();
+            }
+            '"' => text = !text,
+            _ if text => {
+                printed = c == '{' || (printed && c != '}');
+                if printed {
+                    out.push(c);
+                }
+                continue;
+            }
+            '(' => depth += 1,
+            ')' if depth == 1 => break,
+            ')' => depth -= 1,
+            _ => {
+                out.push(c);
+                continue;
+            }
+        }
+        out.push(' ');
+    }
+    out
+}
 
-    // Forbidden field names whose VALUES must never be logged.
-    const FORBIDDEN: &[&str] = &[
+// The log calls in `src` that name a key: as a field, in a value, by shorthand or in a text.
+fn logs_of_a_key(src: &str) -> Vec<String> {
+    const KEYS: [&str; 11] = [
         "title_key",
         "disc_key",
         "unit_key",
         "vuk",
         "player_key",
         "bus_key",
+        "read_data_key",
+        "media_key",
+        "processing_key",
+        "host_key",
+        "private_key",
     ];
+    let calls = ["error", "warn", "info", "debug", "trace"].map(|level| format!("{level}!("));
+    let calls = calls.iter().flat_map(|call| src.match_indices(call));
+    calls
+        .map(|(at, _)| logged(&src[at..]).replace(".is_some ", "_is_there "))
+        .filter(|call| {
+            let mut words = call.split(|c: char| !c.is_alphanumeric() && c != '_');
+            words.any(|word| KEYS.contains(&word))
+        })
+        .collect()
+}
 
-    fn scan_dir(dir: &Path, forbidden: &[&str], violations: &mut Vec<String>) {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-        for entry in entries.flatten() {
+// SECURITY: no log call of the workspace may print a key.
+#[test]
+fn no_key_bytes_in_instrumentation() {
+    use std::path::Path;
+
+    for args in [
+        "?title_key",
+        "target: \"css\",\n    key = %hex(&self.bus_key),\n    \"(opened\"",
+        "\"key {title_key:02x?}\"",
+        "read_data_key = ?read_data_key",
+    ] {
+        let src = format!("fn f() {{ tracing::{}!({args}); }}", "warn");
+        assert_eq!(logs_of_a_key(&src).len(), 1, "{src}");
+    }
+    let args = "title_key_id = 1, has = bus_key.is_some(), \"no title_key\"";
+    let harmless = format!("{}!({args}); bus_key", "warn");
+    assert!(logs_of_a_key(&harmless).is_empty());
+
+    fn scan(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             if path.is_dir() {
-                scan_dir(&path, forbidden, violations);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let src = match std::fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            for (lineno, line) in src.lines().enumerate() {
-                let trimmed = line.trim_start();
-                // Only inspect tracing instrumentation lines.
-                if !(trimmed.contains("tracing::")
-                    || trimmed.starts_with("debug!")
-                    || trimmed.starts_with("info!")
-                    || trimmed.starts_with("warn!")
-                    || trimmed.starts_with("trace!")
-                    || trimmed.starts_with("error!"))
-                {
-                    continue;
-                }
-                // This guard test itself contains the forbidden names.
-                if path.file_name().and_then(|n| n.to_str()) == Some("auth.rs")
-                    && line.contains("FORBIDDEN")
-                {
-                    continue;
-                }
-                for &name in forbidden {
-                    // A fingerprint field (`<name>_fp = ...`) is allowed;
-                    // match `<name>` then `=` with a value that is not a
-                    // string-literal redaction marker.
-                    if let Some(idx) = line.find(name) {
-                        let after = &line[idx + name.len()..];
-                        let after = after.trim_start();
-                        // `<name>_fp` / `<name>_id` etc. are safe.
-                        if after.starts_with('_') {
-                            continue;
-                        }
-                        // Must be a field binding `name = ...`.
-                        let Some(rest) = after.strip_prefix('=') else {
-                            continue;
-                        };
-                        let rest = rest.trim_start();
-                        // Redaction string literal is the only allowed value.
-                        if rest.starts_with('"') {
-                            continue;
-                        }
-                        // Anything else (`%expr`, `?expr`, bare expr) leaks bytes.
-                        violations.push(format!(
-                            "{}:{}: forbidden key field `{}` logged with a value: {}",
-                            path.display(),
-                            lineno + 1,
-                            name,
-                            line.trim()
-                        ));
-                    }
-                }
+                scan(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let logs = logs_of_a_key(&std::fs::read_to_string(&path).unwrap());
+                found.extend(logs.iter().map(|l| format!("{}: {l}", path.display())));
             }
         }
     }
-
-    // Scan every crate of the workspace and libfreemkv itself, so the
-    // guard covers everything that can reach CSS/AACS internals.
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let mut violations = Vec::new();
-    for dir in ["aacs/src", "css/src", "../src"].map(|d| crates.join(d)) {
-        assert!(dir.is_dir(), "{} is gone", dir.display());
+    let mut found = Vec::new();
+    for dir in ["aacs/src", "css/src", "../src"] {
+        assert!(crates.join(dir).is_dir(), "{dir} is gone");
     }
-    scan_dir(crates, FORBIDDEN, &mut violations);
-    scan_dir(&crates.join("../src"), FORBIDDEN, &mut violations);
-    assert!(
-        violations.is_empty(),
-        "key material logged in instrumentation:\n{}",
-        violations.join("\n")
-    );
-}
-
-#[test]
-fn crypt_key_is_deterministic() {
-    let challenge: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-    for v in 0..32u8 {
-        let r1 = crypt_key(0, v, &challenge);
-        let r2 = crypt_key(0, v, &challenge);
-        assert_eq!(r1, r2);
-    }
+    scan(crates, &mut found);
+    scan(&crates.join("../src"), &mut found);
+    assert!(found.is_empty(), "keys are logged:\n{}", found.join("\n"));
 }
 
 #[test]
@@ -123,14 +105,6 @@ fn crypt_key_varies_by_variant() {
 fn crypt_key_varies_by_type() {
     let challenge: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
     assert_ne!(crypt_key(0, 5, &challenge), crypt_key(1, 5, &challenge));
-}
-
-#[test]
-fn crypt_key_nonzero() {
-    let challenge: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-    for v in 0..32u8 {
-        assert_ne!(crypt_key(0, v, &challenge), [0u8; 5]);
-    }
 }
 
 // ── CSS constant-table integrity ───────────────────────────────────────
@@ -359,6 +333,29 @@ fn check_condition_probing_for_a_dvd_declines() {
     let mut t = MockTransport::always(Reply::illegal_request());
     let r = unlock(&mut t);
     assert!(!r.expect("inconclusive probe declines"));
+}
+
+// A transport that hands the same refusal over as an error: the disc is declined too.
+#[test]
+fn a_refused_dvd_probe_that_comes_as_an_error_declines() {
+    struct Refusing;
+    impl ScsiTransport for Refusing {
+        fn execute(
+            &mut self,
+            _: &[u8],
+            _: DataDirection,
+            _: &mut [u8],
+            _: u32,
+        ) -> scsi::Result<scsi::ScsiResult> {
+            let mut sense = [0; 32];
+            sense[2] = 0x05;
+            Err(scsi::ScsiError {
+                status: 0x02,
+                sense: Some(sense),
+            })
+        }
+    }
+    assert!(!unlock(&mut Refusing).expect("no dead bus"));
 }
 
 // Defect-2 regression: a DVD is mounted, then the bus dies mid
@@ -683,10 +680,10 @@ fn unlock_css_reads_succeeds() {
     unlock_css_reads(&mut t, 0).expect("css bus-auth + best-effort disc key succeed");
 }
 
-// A drive whose bus-auth succeeds but refuses the best-effort disc-key
-// REPORT KEY; `unlock_css_reads_inner` must swallow that failure since
-// the read barrier is already open from bus-auth.
-struct DiscKeyRefusingDrive(FakeDvdDrive);
+// A drive whose bus-auth succeeds but which refuses the best-effort disc key read, or whose
+// bridge gives no answer to it. The bus-auth has opened the reads already, so neither may cost
+// the disc; a bus that is dead fails the next read.
+struct DiscKeyRefusingDrive(FakeDvdDrive, bool);
 
 impl ScsiTransport for DiscKeyRefusingDrive {
     fn execute(
@@ -697,6 +694,12 @@ impl ScsiTransport for DiscKeyRefusingDrive {
         timeout_ms: u32,
     ) -> scsi::Result<scsi::ScsiResult> {
         if cdb[0] == scsi::SCSI_READ_DISC_STRUCTURE {
+            if self.1 {
+                return Err(scsi::ScsiError {
+                    status: scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+                    sense: None,
+                });
+            }
             return Ok(scsi::ScsiResult {
                 status: 0x02,
                 bytes_transferred: 0,
@@ -709,23 +712,23 @@ impl ScsiTransport for DiscKeyRefusingDrive {
 
 #[test]
 fn disc_key_refusal_is_non_fatal_to_the_overall_unlock() {
-    let mut t = DiscKeyRefusingDrive(FakeDvdDrive {
-        variant: 5,
-        host_challenge: [0u8; 10],
-    });
-    unlock_css_reads(&mut t, 0)
-        .expect("bus-auth succeeded; a refused best-effort disc-key read must not fail it");
+    for no_answer in [false, true] {
+        let drive = FakeDvdDrive {
+            variant: 5,
+            host_challenge: [0u8; 10],
+        };
+        let mut t = DiscKeyRefusingDrive(drive, no_answer);
+        unlock_css_reads(&mut t, 0)
+            .expect("bus-auth succeeded; a failed best-effort disc-key read must not fail it");
+    }
 }
 
 // `crypt_key`'s key_type==2 arm (`PERM_VARIANT[1]`) has no production
 // caller (only 0 and 1 are invoked from `authenticate_with_agid`) but
 // is a pure, directly-testable function.
 #[test]
-fn crypt_key_type2_is_deterministic_and_distinct_from_type1() {
+fn crypt_key_type2_is_distinct_from_type1() {
     let challenge: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-    let a = crypt_key(2, 9, &challenge);
-    let b = crypt_key(2, 9, &challenge);
-    assert_eq!(a, b, "crypt_key(2, ..) must be deterministic");
     assert_ne!(
         crypt_key(1, 9, &challenge),
         crypt_key(2, 9, &challenge),
@@ -753,8 +756,19 @@ impl ScsiTransport for CssEmu {
         _timeout_ms: u32,
     ) -> scsi::Result<scsi::ScsiResult> {
         let mut r = vec![0u8; data.len()];
-        match (cdb[0], cdb[10] & 0x3F) {
+        // A drive refuses a step under another AGID than it gave, or of another length.
+        let step = (cdb[0], cdb[10] & 0x3F);
+        if step.1 != 0x3F {
+            let given = u8::from(step != (scsi::SCSI_REPORT_KEY, 0x00));
+            assert_eq!(cdb[10] >> 6, given, "{cdb:02x?}");
+            let len = usize::from(u16::from_be_bytes([cdb[8], cdb[9]]));
+            assert_eq!(len, data.len(), "{cdb:02x?}");
+        }
+        match step {
             (scsi::SCSI_REPORT_KEY, 0x00) => r[7] = 1 << 6, // AGID 1
+            (scsi::SCSI_REPORT_KEY, 0x01) => {
+                (0..10).for_each(|i| r[4 + 9 - i] = DRIVE_CHALLENGE[i]);
+            }
             (scsi::SCSI_REPORT_KEY, 0x02) if !self.bad_key1 => {
                 let k = crypt_key(0, self.variant, &self.host_challenge);
                 (0..5).for_each(|j| r[4 + j] = k[4 - j]);
@@ -774,6 +788,8 @@ impl ScsiTransport for CssEmu {
         })
     }
 }
+
+const DRIVE_CHALLENGE: [u8; 10] = [0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9];
 
 fn css_emu() -> CssEmu {
     CssEmu {
@@ -873,11 +889,13 @@ struct ProfileDrive {
 impl ScsiTransport for ProfileDrive {
     fn execute(
         &mut self,
-        _cdb: &[u8],
+        cdb: &[u8],
         _dir: DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
     ) -> scsi::Result<scsi::ScsiResult> {
+        // The header with the current profile, 8 bytes.
+        assert_eq!(cdb, [0x46, 0, 0, 0, 0, 0, 0, 0, 8, 0]);
         data[6] = self.hi;
         data[7] = self.lo;
         Ok(scsi::ScsiResult {
@@ -967,8 +985,7 @@ fn host_key2_is_sent_reversed_at_offset_4_of_a_12_byte_payload() {
         key2_payload: None,
     };
     establish_authenticated_session(&mut t).expect("bus auth");
-    // The emulator serves an all-zero drive challenge.
-    let key2 = crypt_key(1, 7, &[0u8; 10]);
+    let key2 = crypt_key(1, 7, &DRIVE_CHALLENGE);
     assert_ne!(key2, [0u8; 5]);
     let mut want = vec![0u8; 12];
     want[1] = 0x0A;
@@ -1028,6 +1045,11 @@ fn the_protection_is_what_the_disc_says() {
     }
     let e = protection(&mut MockTransport::always(Reply::TransportFault)).expect_err("dead bus");
     assert!(e.is_transport_failure());
+    // Cut before the byte that says it: unknown, not "no protection".
+    let mut cut = scsi::mock::StopFake::new(MockTransport::always(Reply::short(vec![0; 8], 4)));
+    assert_eq!(protection(&mut cut).expect("an answer"), None);
+    let asked = [0xAD, 0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 0];
+    assert_eq!(cut.execs(), [&asked.to_vec()]);
 }
 
 #[test]

@@ -314,6 +314,70 @@ fn a_damaged_file_is_read_from_its_copy() {
     unsafe { libc::free(cci.cast()) };
 }
 
+// A cut MKB may lack the records that lead to the keys. It is used when there is no better one.
+#[test]
+fn a_cut_mkb_gives_way_to_its_copy() {
+    let whole = mkb(68, &PROCESSING, &MEDIA);
+    // An image holds a lost part as zeros, like the end.
+    let lost = [&whole[..32], &[0; 65_504][..], &[7; 4096][..]].concat();
+    for damaged in [&whole[..36], &lost] {
+        let test = Test::blu_ray();
+        let rest = format!("| PK | {}", hex(&PROCESSING));
+        let inf = "disc/AACS/Unit_Key_RO.inf";
+        test.key_file(inf, &format!("| I | {}", hex(&VOLUME_ID)), &rest);
+        test.put("disc/AACS/MKB_RO.inf", damaged);
+        let (aacs, error) = test.open();
+        assert_eq!(error, disc::NO_PK);
+        assert_eq!(unsafe { aacs_get_mkb_version(aacs.0) }, 68);
+        test.put("disc/AACS/DUPLICATE/MKB_RO.inf", &whole);
+        assert!(plays(&test.opened(), &UNITS[0], 1));
+    }
+}
+
+// The keys of 60 units fill more than a sector. One lost in an image takes only some of them.
+#[test]
+fn a_key_in_a_lost_sector_comes_from_the_copy() {
+    let test = Test::blu_ray();
+    let name = "disc/AACS/Unit_Key_RO.inf";
+    let mut sealed = vec![sealed_key(&vuk(), &UNITS[0]); 59];
+    sealed.push(sealed_key(&vuk(), &UNITS[1]));
+    let whole = unit_key_ro(AacsVersion::V10, &sealed, &[1, 60]);
+    let mut lost = whole.clone();
+    lost[2048..].fill(0);
+    let keys = format!("| I | {} | M | {}", hex(&VOLUME_ID), hex(&MEDIA));
+    // Without a copy, the keys that are left still serve.
+    test.put(name, &lost);
+    test.keys(&keys);
+    let aacs = test.opened();
+    assert!(plays(&aacs, &UNITS[0], 1));
+    unsafe { aacs_select_title(aacs.0, 0xFFFF) };
+    assert!(!plays(&aacs, &UNITS[1], 1));
+    test.put(name, &whole);
+    test.keys(&keys);
+    test.put("disc/AACS/DUPLICATE/Unit_Key_RO.inf", &whole);
+    test.put(name, &lost);
+    let aacs = test.opened();
+    assert!(plays(&aacs, &UNITS[1], 1));
+}
+
+// An image names the size of its files: one with records without end must not take all memory.
+#[test]
+fn an_mkb_is_read_up_to_a_limit() {
+    use std::io::{Seek, SeekFrom, Write};
+    let test = Test::blu_ray();
+    let path = test.path("disc/AACS/MKB_RO.inf");
+    let mut file = std::fs::File::create(path).expect("create");
+    // Five records of 16 MiB, then a good MKB.
+    for _ in 0..5 {
+        file.write_all(&[1, 0xFF, 0xFF, 0xFF]).expect("write");
+        file.seek(SeekFrom::Current(0xFF_FFFB)).expect("seek");
+    }
+    file.write_all(&mkb(68, &PROCESSING, &MEDIA))
+        .expect("write");
+    let (aacs, _) = test.open();
+    assert_eq!(unsafe { aacs_get_mkb_version(aacs.0) }, 0);
+}
+
 #[test]
 fn the_copy_control_flags_of_a_title() {
     let test = Test::blu_ray();
