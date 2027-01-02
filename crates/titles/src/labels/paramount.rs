@@ -1,9 +1,7 @@
-//! Paramount/onQ — `playlists.xml`. Richest structured format: complete
-//! language lists with forced flags and commentary indices per playlist,
-//! all in XML attributes.
+//! Paramount: `playlists.xml`, with the whole stream list of each playlist in XML attributes.
 //!
-//! NOT A SPECIFICATION: `/BDMV/JAR/` is application-defined space; every field meaning here was
-//! derived by measuring real discs.
+//! No specification covers the files of `/BDMV/JAR/`; what each field means was found by
+//! measuring real discs.
 //!
 //! ```xml
 //! <playlist name="Feature" id="00222"
@@ -13,12 +11,10 @@
 //!   aud_com1_idx="10"
 //!   sub_com1_idx="23,24,25" />
 //! ```
-//!
-//! `forced_sub` is an ENUMERATION, not a boolean — see [`ForcedSub`].
 
-use super::MIN_FEATURE_SECS;
 use super::{
-    LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, element_hint, xml,
+    LabelPurpose, LabelQualifier, MIN_FEATURE_SECS, ParseResult, StreamLabel, StreamLabelType,
+    element_hint, xml,
 };
 use std::collections::HashSet;
 use udf::{SectorRead, UdfFs};
@@ -30,143 +26,60 @@ pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
 pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let data = super::read_jar_file(reader, udf, "playlists.xml")?;
     let text = String::from_utf8_lossy(&data);
-
-    // Find the feature playlist (three tiers, see find_feature_playlist).
     let feature = find_feature_playlist(&text)?;
-
-    let labels = labels_from_feature(feature);
-
-    if labels.is_empty() {
-        return super::hint_alone(udf, element_hint(feature));
-    }
-
-    // High confidence: this format is fully structured and we extract
-    // every field whose meaning the corpus establishes. "Documented" would
-    // be the wrong word — see the module note; nothing about it is.
-    let mut result = ParseResult::high(labels);
-    result.feature_playlist = element_hint(feature);
-    Some(result)
+    super::feature_result(udf, feature, labels_from_feature(feature))
 }
 
-// One cell of the `forced_sub` CSV. Reads like a boolean but is an enumeration.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ForcedSub {
-    /// No forced-narrative content, or an unrecognised cell.
-    None,
-    /// A full dialogue track that also carries forced-narrative segments.
-    ContainsForcedSegments,
-    /// A dedicated forced-narrative track.
-    ForcedNarrative,
+// Whether a `forced_sub` cell names a track of forced narrative alone. `1` marks a full track
+// that also holds forced segments, and any other value is not known: neither is a forced track.
+fn is_forced_track(cell: &str) -> bool {
+    matches!(cell.trim(), "2" | "3")
 }
 
-// The highest CSV cell position that can ever be addressed — caps both the VALUE set size and
-// the WORK done per cell.
-const MAX_COM_INDICES: usize = u16::MAX as usize;
-
-// Parse a `*_com1_idx` attribute into the set the labelling loops query. Extracted so the bound
-// is independently testable.
-fn com_indices(attr: Option<String>) -> HashSet<usize> {
-    attr.map(|s| {
-        s.split(',')
-            .take(MAX_COM_INDICES)
-            .filter_map(|i| i.trim().parse().ok())
-            .filter(|&i| i < MAX_COM_INDICES)
-            .collect()
-    })
-    .unwrap_or_default()
-}
-
-// Parse `forced_sub` into the cell list the subtitle loop queries. Bounded by POSITION rather
-// than value (nothing to filter on a classification).
-fn forced_subs(attr: Option<String>) -> Vec<ForcedSub> {
-    attr.map(|s| {
-        s.split(',')
-            .take(MAX_COM_INDICES)
-            .map(forced_sub_cell)
-            .collect()
-    })
-    .unwrap_or_default()
-}
-
-fn forced_sub_cell(cell: &str) -> ForcedSub {
-    match cell.trim() {
-        "1" => ForcedSub::ContainsForcedSegments,
-        "2" | "3" => ForcedSub::ForcedNarrative,
-        _ => ForcedSub::None,
-    }
-}
-
-// Build the stream labels from a single `<playlist .../>` feature element.
-// Split out from `parse` so numbering/commentary/forced-index logic is
-// unit-testable without a `SectorRead`/`UdfFs`.
+// The stream labels of one `<playlist .../>` element.
 fn labels_from_feature(feature: &str) -> Vec<StreamLabel> {
+    let list = |name| xml::attr(feature, name).unwrap_or_default();
     let mut labels = Vec::new();
-    for (stream_type, list, commentary) in [
-        (StreamLabelType::Audio, "aud", "aud_com1_idx"),
-        (StreamLabelType::Subtitle, "sub", "sub_com1_idx"),
+    for (stream_type, languages, commentary, forced) in [
+        (StreamLabelType::Audio, "aud", "aud_com1_idx", None),
+        (
+            StreamLabelType::Subtitle,
+            "sub",
+            "sub_com1_idx",
+            Some("forced_sub"),
+        ),
     ] {
-        let Some(cells) = xml::attr(feature, list) else {
-            continue;
-        };
-        // HashSet not Vec: parsed from an attacker-controlled attribute and
-        // only membership-tested; a Vec would make large inputs quadratic.
-        let com_indices = com_indices(xml::attr(feature, commentary));
-        let forced = match stream_type {
-            StreamLabelType::Audio => Vec::new(),
-            StreamLabelType::Subtitle => forced_subs(xml::attr(feature, "forced_sub")),
-        };
+        // 0-based cells of the language list. A set: the disc can name very many.
+        let commentary: HashSet<u16> = list(commentary)
+            .split(',')
+            .filter_map(|i| i.trim().parse().ok())
+            .collect();
+        let forced = forced.map(list).unwrap_or_default();
+        let mut forced = forced.split(',').map(is_forced_track);
 
-        // The CSV *is* the STN list, so `stream_number` is each cell's 1-based position, which
-        // the index attributes name too; an empty cell still occupies its slot, or a marker
-        // would land on the wrong track. `u16::try_from`: stop rather than wrap onto `u16::MAX`.
-        for (i, lang) in cells.split(',').enumerate() {
-            let Ok(stream_number) = u16::try_from(i + 1) else {
-                break;
-            };
-            let lang = lang.trim();
-            if lang.is_empty() {
+        // The list is the STN list: a cell's position is its slot, also behind an empty cell.
+        for (slot, language) in (1..=u16::MAX).zip(list(languages).split(',')) {
+            let is_forced = forced.next() == Some(true);
+            let language = language.trim();
+            if language.is_empty() {
                 continue;
             }
-            let purpose = if com_indices.contains(&i) {
-                LabelPurpose::Commentary
-            } else {
-                LabelPurpose::Normal
-            };
-            // Only a DEDICATED forced-narrative slot earns the forced flag.
-            // A cell marking a full track as merely containing forced segments
-            // is dropped, not weakened into a forced label (see [`ForcedSub`]).
-            let qualifier = match forced.get(i) {
-                Some(ForcedSub::ForcedNarrative) => LabelQualifier::Forced,
-                Some(ForcedSub::ContainsForcedSegments | ForcedSub::None) | None => {
-                    LabelQualifier::None
-                }
-            };
-            labels.push(StreamLabel {
-                purpose,
-                qualifier,
-                ..StreamLabel::slot(stream_type, stream_number, lang)
-            });
+            let mut label = StreamLabel::slot(stream_type, slot, language);
+            if commentary.contains(&(slot - 1)) {
+                label.purpose = LabelPurpose::Commentary;
+            }
+            if is_forced {
+                label.qualifier = LabelQualifier::Forced;
+            }
+            labels.push(label);
         }
     }
     labels
 }
 
-/// The feature playlist hint for a whole `playlists.xml` document — selects the
-/// feature element and derives its id/filename. Exposed for the generic BD-J
-/// menu-walk (`bdj_feature`) Tier-1 sweep, which finds this manifest embedded
-/// inside a jar rather than as a loose file.
+/// The feature playlist a `playlists.xml` document names.
 pub(crate) fn feature_hint(text: &str) -> Option<super::FeaturePlaylistHint> {
     element_hint(find_feature_playlist(text)?)
-}
-
-// A `<playlist>` element's stated running time in seconds, if any. Read from the
-// first present of a set of duration-like attributes (the corpus is not a spec;
-// `durs` matches the sibling Fox manifest's seconds convention).
-fn playlist_duration_secs(element: &str) -> Option<u64> {
-    super::stated_duration_secs(
-        element,
-        &["duration", "durs", "dur", "runtime", "length", "len"],
-    )
 }
 
 // Whether a playlist name has the WORD "feature" (`_Feature`, `MainFeature`) and no
@@ -200,91 +113,43 @@ fn names_feature(name: &str) -> bool {
     feature && !extra
 }
 
-// A feature-selection candidate: the element text, its non-empty audio-slot
-// count, and its stated duration (seconds) when known.
-#[derive(Clone, Copy)]
-struct Candidate<'a> {
-    element: &'a str,
-    aud: usize,
-    dur: Option<u64>,
-}
-
-impl Candidate<'_> {
-    // A candidate whose duration is stated AND sub-minute can never be the
-    // feature — the _Start_Angle decoy guard.
-    fn is_sub_minute(&self) -> bool {
-        self.dur.is_some_and(|d| d < MIN_FEATURE_SECS)
-    }
-}
-
-/// Find the feature playlist element. Order, refined for Sony SM3 UHD:
-///   1. exact `name="Feature"` (case-insensitive): longest duration, then most audio, then
-///      first;
-///   2. else any name containing the word "feature" (`_Feature`, `Feature_A`, …)
-///      with at least one audio slot — longest-duration, else most audio;
-///   3. else the most-audio playlist overall, breaking ties by longest duration.
+/// The `<playlist>` element of the feature, by the first of these that one meets:
+///   1. named exactly `Feature`: the longest, then the one with the most audio. It may list no
+///      audio: its id is still the feature's;
+///   2. a name with the word "feature" and some audio: the longest, then the most audio;
+///   3. some audio: the most, then the longest.
 ///
-/// A playlist whose stated duration is sub-minute is never returned (the
-/// `_Start_Angle` decoy).
+/// A full tie keeps the first. One that states less than a minute is a decoy
+/// (`_Start_Angle`), never the feature.
 fn find_feature_playlist(text: &str) -> Option<&str> {
-    let (mut exact, mut feature_like, mut all) = (None, None, None);
+    // Per tier, the best element so far and its rank.
+    let mut best: [Option<((u64, u64), &str)>; 3] = [None; 3];
     for element in xml::elements(text, "playlist") {
-        // Count only non-empty audio slots so a malformed `aud=",,,,,"` can't
-        // outscore a legitimate feature.
-        let aud = xml::attr(element, "aud")
-            .map(|a| a.split(',').filter(|s| !s.trim().is_empty()).count())
-            .unwrap_or(0);
-        let dur = playlist_duration_secs(element);
-        let cand = Candidate { element, aud, dur };
-
-        match xml::attr(element, "name") {
-            // Tier 1: exact name="Feature": longest duration, then most audio, then first. A
-            // zero-audio exact feature is still valid (its id feeds the hint).
-            Some(name) if name.eq_ignore_ascii_case("Feature") => {
-                exact = better(exact, cand, Key::Duration, false);
-            }
-            // Tier 2: "feature"-word names (Sony `_Feature`, `Feature_A`, `Feature_B`) —
-            // longest duration, else most audio. Unlike the exact tier, a fuzzy name needs
-            // audio: a zero-audio `_Feature` is weaker evidence than tier 3's audio count.
-            Some(name) if names_feature(&name) => {
-                feature_like = better(feature_like, cand, Key::Duration, true);
-            }
-            _ => {}
+        let keys = ["duration", "durs", "dur", "runtime", "length", "len"];
+        // A stated duration is never 0, so 0 ranks an unstated one below each of them.
+        let secs = super::stated_duration_secs(element, &keys).unwrap_or(0);
+        if (1..MIN_FEATURE_SECS).contains(&secs) {
+            continue;
         }
-        // Tier 3: most audio across all playlists, longest duration as the tiebreak.
-        all = better(all, cand, Key::Audio, true);
+        let languages = xml::attr(element, "aud").unwrap_or_default();
+        let audio = languages.split(',').filter(|l| !l.trim().is_empty());
+        let audio = audio.count() as u64;
+        let name = xml::attr(element, "name").unwrap_or_default();
+        let tiers = [
+            (name.eq_ignore_ascii_case("Feature"), (secs, audio)),
+            (audio > 0 && names_feature(&name), (secs, audio)),
+            (audio > 0, (audio, secs)),
+        ];
+        for (best, (eligible, rank)) in best.iter_mut().zip(tiers) {
+            if eligible && best.is_none_or(|(top, _)| rank > top) {
+                *best = Some((rank, element));
+            }
+        }
     }
-
-    exact.or(feature_like).or(all).map(|c| c.element)
-}
-
-// Which signal dominates candidate ranking: duration (tiers 1-2) or audio-slot
-// count (tier 3). The other is the tiebreak.
-#[derive(Clone, Copy)]
-enum Key {
-    Duration,
-    Audio,
-}
-
-// `best`, or `c` when it ranks higher under `key` (a full tie keeps the first). A sub-minute
-// decoy never ranks; with `require_audio`, nor does a candidate without an audio slot. `None`
-// duration sorts below any stated duration.
-fn better<'a>(
-    best: Option<Candidate<'a>>,
-    c: Candidate<'a>,
-    key: Key,
-    require_audio: bool,
-) -> Option<Candidate<'a>> {
-    let rank = |c: &Candidate| match key {
-        Key::Duration => (c.dur, c.aud as u64),
-        Key::Audio => (Some(c.aud as u64), c.dur.unwrap_or(0)),
-    };
-    let eligible = !(c.is_sub_minute() || (require_audio && c.aud == 0));
-    if eligible && best.as_ref().is_none_or(|b| rank(&c) > rank(b)) {
-        Some(c)
-    } else {
-        best
-    }
+    best.into_iter()
+        .flatten()
+        .next()
+        .map(|(_, element)| element)
 }
 
 #[cfg(test)]

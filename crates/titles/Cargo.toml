@@ -26,3 +26,6 @@ tracing = "0.1"
 udf = { workspace = true }
 # A Blu-ray's menu programs are jars.
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+udf = { workspace = true, features = ["test-util"] }

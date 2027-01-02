@@ -1,25 +1,24 @@
 // Labels bound to the titles of a scan, which knows the clip of each stream.
 
+use super::apply_tests::{audio_label, named};
 use super::*;
 use crate::test_util::bluray::{StnItem, build_clpi, build_mpls_items};
 use udf::fixture::*;
 
-// The titles of a disc with these playlists (file name, play items) over three clips, in this order,
-// with `labels` bound to them.
-fn titles_labelled(playlists: &[(&str, &[StnItem<'_>])], labels: &[StreamLabel]) -> Vec<DiscTitle> {
+// The `(PID, label)` of each audio track of each title of a disc with these playlists (file name,
+// play items) over three clips, in this order, with `labels` bound to them.
+fn scan_labelled(
+    playlists: &[(&str, &[StnItem<'_>])],
+    labels: &[StreamLabel],
+) -> Vec<Vec<(u16, String)>> {
     let clips = [("00010", 5000), ("00020", 9000), ("00030", 13_000)];
     let streams = clips
         .iter()
         .zip(100..)
         .map(|((name, lba), icb)| file(&format!("{name}.m2ts"), icb, *lba, 100 * 2048, true));
     let clipinf = clips.iter().zip(110..).map(|((name, lba), icb)| {
-        file_with(
-            &format!("{name}.clpi"),
-            icb,
-            lba + 1000,
-            build_clpi(400),
-            false,
-        )
+        let clpi = build_clpi(400);
+        file_with(&format!("{name}.clpi"), icb, lba + 1000, clpi, false)
     });
     let lists = playlists.iter().zip(120..).map(|((name, items), icb)| {
         file_with(name, icb, 20_000 + 10 * icb, build_mpls_items(items), false)
@@ -42,28 +41,12 @@ fn titles_labelled(playlists: &[(&str, &[StnItem<'_>])], labels: &[StreamLabel])
         "{names:?}"
     );
     apply_labels(labels, &mut scan.titles, &scan.playlists);
-    scan.titles
-}
-
-fn audio_name(stream_id: Option<StreamId>, slot: u16, lang: &str, variant: &str) -> StreamLabel {
-    StreamLabel {
-        stream_id,
-        stream_number: slot,
-        stream_type: StreamLabelType::Audio,
-        language: lang.into(),
-        name: String::new(),
-        purpose: LabelPurpose::Normal,
-        qualifier: LabelQualifier::None,
-        codec_hint: String::new(),
-        variant: variant.into(),
-    }
-}
-
-// `(PID, label)` of each audio track.
-fn audio_labels(t: &DiscTitle) -> Vec<(u16, String)> {
-    t.audio_streams()
-        .map(|a| (a.pid, a.label.to_string()))
-        .collect()
+    let tracks = |t: &DiscTitle| {
+        t.audio_streams()
+            .map(|a| (a.pid, a.label.to_string()))
+            .collect::<Vec<_>>()
+    };
+    scan.titles.iter().map(tracks).collect()
 }
 
 /// Two playlists share the long clip and each adds a short one of its own that reuses a PID
@@ -71,91 +54,49 @@ fn audio_labels(t: &DiscTitle) -> Vec<(u16, String)> {
 #[test]
 fn an_anchor_label_does_not_reach_another_clips_stream_on_the_same_pid() {
     let vendor = [
-        audio_name(None, 1, "eng", "Main"),
-        audio_name(None, 2, "fra", "Dub"),
-        audio_name(None, 3, "eng", "Commentary"),
+        audio_label(1, "eng", "", "Main"),
+        audio_label(2, "fra", "", "Dub"),
+        audio_label(3, "eng", "", "Commentary"),
     ];
     let feature: StnItem = (
         b"00010",
         7000,
         &[(0x1100, 0x83, "eng"), (0x1101, 0x81, "fra")],
     );
-    let titles = titles_labelled(
+    let own: StnItem = (b"00020", 60, &[(0x1103, 0x81, "eng")]);
+    let other: StnItem = (b"00030", 60, &[(0x1103, 0x81, "spa")]);
+    let titles = scan_labelled(
         &[
-            (
-                "00800.mpls",
-                &[feature, (b"00020", 60, &[(0x1103, 0x81, "eng")])],
-            ),
-            (
-                "00801.mpls",
-                &[feature, (b"00030", 60, &[(0x1103, 0x81, "spa")])],
-            ),
+            ("00800.mpls", &[feature, own]),
+            ("00801.mpls", &[feature, other]),
         ],
         &vendor,
     );
-    let anchor = audio_labels(&titles[0]);
-    assert_eq!(
-        anchor,
-        [
-            (0x1100, "(Main) Dolby TrueHD".to_string()),
-            (0x1101, "(Dub) Dolby Digital 5.1".to_string()),
-            (0x1103, "(Commentary) Dolby Digital 5.1".to_string()),
-        ]
-    );
-    let other = audio_labels(&titles[1]);
-    assert_eq!(
-        other[..2],
-        anchor[..2],
-        "the shared clip's streams keep theirs"
-    );
-    assert_eq!(other[2], (0x1103, String::new()), "another clip's stream");
+    let mut want = [
+        (0x1100, "(Main) Dolby TrueHD".to_string()),
+        (0x1101, "(Dub) Dolby Digital 5.1".to_string()),
+        (0x1103, "(Commentary) Dolby Digital 5.1".to_string()),
+    ];
+    assert_eq!(titles[0], want);
+    want[2].1.clear();
+    assert_eq!(titles[1], want, "the shared clip's streams keep theirs");
 }
 
-/// The longest PlayItem may list no usable stream: its title's streams come from the item
-/// that does, and a label naming that clip binds to them.
+/// A label that names a clip binds to the streams that clip supplied: not the longest clip when
+/// that one lists no usable stream, and not a short intro in front of the feature.
 #[test]
-fn a_label_binds_by_the_clip_that_supplied_the_streams_not_the_longest_clip() {
-    let id = |clip: &str| {
-        Some(StreamId {
-            clip_id: clip.into(),
-            pid: 0x1100,
-        })
-    };
-    let labels = [
-        audio_name(id("00010"), 1, "eng", "Longest"),
-        audio_name(id("00020"), 1, "eng", "Supplier"),
-    ];
-    let items: [StnItem; 2] = [
-        (b"00010", 7000, &[]),
-        (b"00020", 600, &[(0x1100, 0x81, "eng")]),
-    ];
-    let titles = titles_labelled(&[("00800.mpls", &items)], &labels);
-    assert_eq!(
-        audio_labels(&titles[0]),
-        [(0x1100, "(Supplier) Dolby Digital 5.1".to_string())]
-    );
-}
-
-/// A short intro in front of the feature does not name the feature's streams.
-#[test]
-fn a_label_binds_by_the_feature_clip_behind_a_short_intro() {
-    let id = |clip: &str| {
-        Some(StreamId {
-            clip_id: clip.into(),
-            pid: 0x1100,
-        })
-    };
-    let labels = [
-        audio_name(id("00010"), 1, "eng", "Intro"),
-        audio_name(id("00020"), 1, "eng", "Feature"),
-    ];
-    let items: [StnItem; 2] = [
-        (b"00010", 20, &[(0x1100, 0x81, "eng")]),
-        (b"00020", 7000, &[(0x1100, 0x83, "eng")]),
-    ];
-    let titles = titles_labelled(&[("00800.mpls", &items)], &labels);
-    assert_eq!(
-        audio_labels(&titles[0]),
-        [(0x1100, "(Feature) Dolby TrueHD".to_string())]
-    );
+fn a_label_binds_by_the_clip_that_supplied_the_streams() {
+    let labels =
+        ["00010", "00020"].map(|clip| named(audio_label(1, "eng", "", clip), clip, 0x1100));
+    let ac3 = [(0x1100, 0x81, "eng")];
+    let truehd = [(0x1100, 0x83, "eng")];
+    let silent: [StnItem; 2] = [(b"00010", 7000, &[]), (b"00020", 600, &ac3)];
+    let intro: [StnItem; 2] = [(b"00010", 20, &ac3), (b"00020", 7000, &truehd)];
+    for (items, want) in [
+        (silent, "(00020) Dolby Digital 5.1"),
+        (intro, "(00020) Dolby TrueHD"),
+    ] {
+        let titles = scan_labelled(&[("00800.mpls", &items)], &labels);
+        assert_eq!(titles[0], [(0x1100, want.to_string())]);
+    }
 }

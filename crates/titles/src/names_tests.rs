@@ -1,36 +1,191 @@
 use super::*;
+use crate::cicp::{cicp_for_color_space, color_space_from_primaries};
 use crate::test_util::{audio_stream, video_stream};
-use crate::{AudioStream, ColorSpace, FrameRate, Resolution, VideoStream};
+use crate::{AudioStream, ColorSpace, FrameRate, SampleRate};
 
-fn audio(pid: u16, codec: Codec, channels: AudioChannels, language: &str) -> Stream {
-    Stream::Audio(AudioStream {
-        channels,
-        language: language.into(),
-        ..audio_stream(pid, codec)
-    })
-}
-
-fn video() -> Stream {
-    Stream::Video(VideoStream {
-        resolution: Resolution::R2160p,
-        hdr: HdrFormat::Hdr10,
-        color_space: ColorSpace::Bt2020,
-        ..video_stream(0x1011, Codec::Hevc)
-    })
-}
-
-fn title_with(streams: Vec<Stream>) -> DiscTitle {
-    DiscTitle {
-        streams,
-        ..DiscTitle::empty()
+#[test]
+fn audio_labels_name_the_codec_in_full() {
+    for (codec, secondary, want) in [
+        (Codec::TrueHd, false, "Dolby TrueHD 5.1"),
+        (Codec::Ac3, false, "Dolby Digital 5.1"),
+        (Codec::Ac3Plus, false, "Dolby Digital Plus 5.1"),
+        (Codec::DtsHdMa, false, "DTS-HD Master Audio 5.1"),
+        (Codec::DtsHdHr, false, "DTS-HD High Resolution 5.1"),
+        (Codec::DtsHdHr, true, "DTS Express 5.1"),
+        (Codec::Dts, false, "DTS 5.1"),
+        (Codec::Lpcm, false, "LPCM 5.1"),
+        (Codec::Aac, false, "AAC 5.1"),
+        (Codec::Mp2, false, "MPEG Audio 5.1"),
+        (Codec::Mp3, false, "MP3 5.1"),
+        (Codec::Flac, false, "FLAC 5.1"),
+        (Codec::Opus, false, "Opus 5.1"),
+        // No audio codec: no label.
+        (Codec::Pgs, false, ""),
+    ] {
+        let channels = AudioChannels::Surround51;
+        assert_eq!(generate_audio_label(&codec, &channels, secondary), want);
+        if !secondary {
+            assert_eq!(audio_codec_label(&codec, &channels), want);
+        }
     }
 }
 
 #[test]
 fn audio_channel_layouts_have_their_own_text() {
     for (ch, want) in [
-        (AudioChannels::Mono, "1.0"),
-        (AudioChannels::Stereo, "2.0"),
+        (AudioChannels::Mono, "Dolby Digital 1.0"),
+        (AudioChannels::Stereo, "Dolby Digital 2.0"),
+        (AudioChannels::Stereo21, "Dolby Digital 2.1"),
+        (AudioChannels::Surround30, "Dolby Digital 3.0"),
+        (AudioChannels::Surround31, "Dolby Digital 3.1"),
+        (AudioChannels::Quad, "Dolby Digital 4.0"),
+        (AudioChannels::Surround41, "Dolby Digital 4.1"),
+        (AudioChannels::Surround50, "Dolby Digital 5.0"),
+        (AudioChannels::Surround51, "Dolby Digital 5.1"),
+        (AudioChannels::Surround60, "Dolby Digital 6.0"),
+        (AudioChannels::Surround61, "Dolby Digital 6.1"),
+        (AudioChannels::Surround70, "Dolby Digital 7.0"),
+        (AudioChannels::Surround71, "Dolby Digital 7.1"),
+        (AudioChannels::Unknown, "Dolby Digital"),
+    ] {
+        assert_eq!(generate_audio_label(&Codec::Ac3, &ch, false), want);
+    }
+}
+
+#[test]
+fn atmos_marker_only_rides_a_dolby_carrier() {
+    for (codec, want) in [
+        (Codec::TrueHd, "Dolby TrueHD Atmos 7.1"),
+        (Codec::Ac3Plus, "Dolby Digital Plus Atmos 7.1"),
+        (Codec::DtsHdMa, "DTS-HD Master Audio 7.1"),
+        (Codec::Dts, "DTS 7.1"),
+        (Codec::Ac3, "Dolby Digital 7.1"),
+    ] {
+        let label = generate_audio_label_atmos(&codec, &AudioChannels::Surround71, false);
+        assert_eq!(label, want);
+    }
+}
+
+// SDR is the unmarked default, and only Dolby Vision names a secondary stream.
+#[test]
+fn video_labels_name_codec_resolution_and_hdr() {
+    use HdrFormat::{DolbyVision, Hdr10, Hdr10Plus, Hlg, Sdr};
+    for (resolution, hdr, secondary, want) in [
+        (Resolution::R4320p, Sdr, false, "HEVC 8K"),
+        (Resolution::R2160p, Sdr, false, "HEVC 4K"),
+        (Resolution::R1080p, Sdr, false, "HEVC 1080p"),
+        (Resolution::R1080i, Sdr, false, "HEVC 1080i"),
+        (Resolution::R720p, Sdr, false, "HEVC 720p"),
+        (Resolution::R576p, Sdr, false, "HEVC 576p"),
+        (Resolution::R576i, Sdr, false, "HEVC 576i"),
+        (Resolution::R480p, Sdr, false, "HEVC 480p"),
+        (Resolution::R480i, Sdr, false, "HEVC 480i"),
+        (Resolution::Unknown, Sdr, false, "HEVC"),
+        (Resolution::Unknown, Hlg, false, "HEVC HLG"),
+        (Resolution::R2160p, Hdr10, false, "HEVC 4K HDR10"),
+        (Resolution::R2160p, Hdr10Plus, false, "HEVC 4K HDR10+"),
+        (
+            Resolution::R2160p,
+            DolbyVision,
+            false,
+            "HEVC 4K Dolby Vision",
+        ),
+        (Resolution::R2160p, DolbyVision, true, "Dolby Vision EL"),
+        (Resolution::R2160p, Hdr10, true, ""),
+    ] {
+        let video = VideoStream {
+            resolution,
+            hdr,
+            secondary,
+            ..video_stream(0x1011, Codec::Hevc)
+        };
+        assert_eq!(video_label(&video), want, "{resolution} {hdr}");
+    }
+}
+
+// The same text is one shared `&'static str`, never an allocation per stream.
+#[test]
+fn generated_labels_are_shared_static_text() {
+    let audio = || generate_audio_label(&Codec::TrueHd, &AudioChannels::Surround71, false);
+    let video = || video_label(&video_stream(0x1011, Codec::Hevc));
+    for (a, b) in [(audio(), audio()), (video(), video())] {
+        assert!(matches!(a, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(a.as_ref(), b.as_ref()), "{a}");
+    }
+}
+
+#[test]
+fn fill_defaults_names_only_streams_without_a_label() {
+    let audio = |label: &'static str| {
+        Stream::Audio(AudioStream {
+            channels: AudioChannels::Surround71,
+            label: label.into(),
+            ..audio_stream(0x1100, Codec::TrueHd)
+        })
+    };
+    let video = |label: &'static str| {
+        Stream::Video(VideoStream {
+            label: label.into(),
+            ..video_stream(0x1011, Codec::Hevc)
+        })
+    };
+    let mut titles = [DiscTitle {
+        streams: vec![audio(""), audio("Pre-set"), video(""), video("Pre-set 4K")],
+        ..DiscTitle::empty()
+    }];
+    fill_defaults(&mut titles);
+    let label = |s: &Stream| match s {
+        Stream::Audio(a) => a.label.to_string(),
+        Stream::Video(v) => v.label.to_string(),
+        Stream::Subtitle(_) => unreachable!(),
+    };
+    let named: Vec<_> = titles[0].streams.iter().map(label).collect();
+    let want = ["Dolby TrueHD 7.1", "Pre-set", "HEVC 1080p", "Pre-set 4K"];
+    assert_eq!(named, want);
+}
+
+/// Each value is stored as its text and read back from it; any other text is the last value.
+fn assert_texts<T>(rows: &[(T, &str)])
+where
+    T: Copy + PartialEq + std::fmt::Debug + std::fmt::Display + std::str::FromStr<Err = ()>,
+{
+    for &(value, text) in rows {
+        assert_eq!(value.to_string(), text);
+        assert_eq!(text.parse::<T>(), Ok(value));
+    }
+    let unknown = rows.last().map(|row| row.0);
+    assert_eq!("nonsense".parse::<T>().ok(), unknown);
+}
+
+// These texts are in the files of earlier versions.
+#[test]
+fn the_stored_text_of_every_stream_property() {
+    assert_texts(&[
+        (Resolution::R480i, "480i"),
+        (Resolution::R480p, "480p"),
+        (Resolution::R576i, "576i"),
+        (Resolution::R576p, "576p"),
+        (Resolution::R720p, "720p"),
+        (Resolution::R1080i, "1080i"),
+        (Resolution::R1080p, "1080p"),
+        (Resolution::R2160p, "2160p"),
+        (Resolution::R4320p, "4320p"),
+        (Resolution::Unknown, "unknown"),
+    ]);
+    assert_texts(&[
+        (FrameRate::F23_976, "23.976"),
+        (FrameRate::F24, "24"),
+        (FrameRate::F25, "25"),
+        (FrameRate::F29_97, "29.97"),
+        (FrameRate::F30, "30"),
+        (FrameRate::F50, "50"),
+        (FrameRate::F59_94, "59.94"),
+        (FrameRate::F60, "60"),
+        (FrameRate::Unknown, "unknown"),
+    ]);
+    assert_texts(&[
+        (AudioChannels::Mono, "mono"),
+        (AudioChannels::Stereo, "stereo"),
         (AudioChannels::Stereo21, "2.1"),
         (AudioChannels::Surround30, "3.0"),
         (AudioChannels::Surround31, "3.1"),
@@ -42,319 +197,99 @@ fn audio_channel_layouts_have_their_own_text() {
         (AudioChannels::Surround61, "6.1"),
         (AudioChannels::Surround70, "7.0"),
         (AudioChannels::Surround71, "7.1"),
+        (AudioChannels::Unknown, "unknown"),
+    ]);
+    assert_texts(&[
+        (SampleRate::S44_1, "44.1kHz"),
+        (SampleRate::S48, "48kHz"),
+        (SampleRate::S88_2, "88.2kHz"),
+        (SampleRate::S96, "96kHz"),
+        (SampleRate::S176_4, "176.4kHz"),
+        (SampleRate::S192, "192kHz"),
+        (SampleRate::S48_96, "48/96kHz"),
+        (SampleRate::S48_192, "48/192kHz"),
+        (SampleRate::Unknown, "unknown"),
+    ]);
+}
+
+// Display name and stored id, each of which reads back.
+#[test]
+fn the_name_and_the_id_of_every_codec() {
+    for (codec, name, id) in [
+        (Codec::Hevc, "HEVC", "hevc"),
+        (Codec::H264, "H.264", "h264"),
+        (Codec::Vc1, "VC-1", "vc1"),
+        (Codec::Mpeg2, "MPEG-2", "mpeg2"),
+        (Codec::Mpeg1, "MPEG-1", "mpeg1"),
+        (Codec::Av1, "AV1", "av1"),
+        (Codec::TrueHd, "TrueHD", "truehd"),
+        (Codec::DtsHdMa, "DTS-HD MA", "dtshd_ma"),
+        (Codec::DtsHdHr, "DTS-HD HR", "dtshd_hr"),
+        (Codec::Dts, "DTS", "dts"),
+        (Codec::Ac3, "AC-3", "ac3"),
+        (Codec::Ac3Plus, "EAC-3", "eac3"),
+        (Codec::Lpcm, "LPCM", "lpcm"),
+        (Codec::Aac, "AAC", "aac"),
+        (Codec::Mp2, "MP2", "mp2"),
+        (Codec::Mp3, "MP3", "mp3"),
+        (Codec::Flac, "FLAC", "flac"),
+        (Codec::Opus, "Opus", "opus"),
+        (Codec::Pgs, "PGS", "pgs"),
+        (Codec::DvdSub, "DVD Subtitle", "dvdsub"),
+        (Codec::Srt, "SRT", "srt"),
+        (Codec::Ssa, "SSA", "ssa"),
+        (Codec::Unknown(0), "Unknown", "unknown"),
     ] {
-        assert_eq!(
-            generate_audio_label(&Codec::Ac3, &ch, false),
-            format!("Dolby Digital {want}")
-        );
+        assert_eq!((codec.name(), codec.id()), (name, id));
+        assert_eq!(codec.to_string(), name);
+        for text in [name, id] {
+            assert_eq!(text.parse::<Codec>(), Ok(codec), "{text}");
+        }
     }
 }
 
+// As for a codec; a colour space also has its numbers (matrix, transfer, primaries, range).
 #[test]
-fn video_resolution_token_boundaries() {
-    let tok = |w, h, i| generate_video_label(&Codec::Hevc, (w, h), i, &HdrFormat::Sdr, false);
-    let name = Codec::Hevc.name();
-    for (w, h, interlaced, want) in [
-        (7680, 4320, false, "8K"),
-        (7679, 4320, false, "4K"),
-        (3840, 2160, false, "4K"),
-        (1920, 1080, false, "1080p"),
-        (1920, 1080, true, "1080i"),
-        (1280, 720, false, "720p"),
-        (720, 576, false, "576p"),
-        (720, 576, true, "576i"),
-        (720, 480, false, "480p"),
-        (720, 480, true, "480i"),
-        (640, 479, false, ""),
+fn the_name_and_the_id_of_every_hdr_format_and_colour_space() {
+    for (hdr, name, id) in [
+        (HdrFormat::Sdr, "SDR", "sdr"),
+        (HdrFormat::Hdr10, "HDR10", "hdr10"),
+        (HdrFormat::Hdr10Plus, "HDR10+", "hdr10+"),
+        (HdrFormat::DolbyVision, "Dolby Vision", "dv"),
+        (HdrFormat::Hlg, "HLG", "hlg"),
     ] {
-        let want = if want.is_empty() {
-            name.to_string()
-        } else {
-            format!("{name} {want}")
-        };
-        assert_eq!(tok(w, h, interlaced), want, "{w}x{h} i={interlaced}");
+        assert_eq!((hdr.name(), hdr.id()), (name, id));
+        assert_eq!(hdr.to_string(), name);
+        for text in [name, id] {
+            assert_eq!(text.parse::<HdrFormat>(), Ok(hdr), "{text}");
+        }
     }
-}
-
-#[test]
-fn atmos_marker_only_rides_a_dolby_carrier() {
-    let l = |c| generate_audio_label_atmos(&c, &AudioChannels::Surround71, false);
-    assert_eq!(l(Codec::DtsHdMa), "DTS-HD Master Audio 7.1");
-    assert_eq!(l(Codec::Dts), "DTS 7.1");
-    assert_eq!(l(Codec::Ac3), "Dolby Digital 7.1");
-}
-
-#[test]
-fn the_public_audio_codec_label_names_codec_and_channels() {
-    assert_eq!(
-        audio_codec_label(&Codec::Ac3, &AudioChannels::Surround51),
-        "Dolby Digital 5.1"
-    );
-    assert_eq!(
-        audio_codec_label(&Codec::DtsHdMa, &AudioChannels::Surround71),
-        "DTS-HD Master Audio 7.1"
-    );
-}
-
-// Generated labels come from the static table: the same text is one shared &'static str,
-// never an allocation per stream, and the text is what the generators always produced.
-#[test]
-fn generated_labels_are_shared_static_text() {
-    let a = generate_audio_label(&Codec::TrueHd, &AudioChannels::Surround71, false);
-    let b = generate_audio_label(&Codec::TrueHd, &AudioChannels::Surround71, false);
-    assert_eq!(a, "Dolby TrueHD 7.1");
-    assert!(matches!(a, std::borrow::Cow::Borrowed(_)));
-    assert!(
-        std::ptr::eq(a.as_ref(), b.as_ref()),
-        "label allocated per call"
-    );
-    let v1 = generate_video_label(&Codec::Hevc, (3840, 2160), false, &HdrFormat::Hdr10, false);
-    let v2 = generate_video_label(&Codec::Hevc, (3840, 2160), false, &HdrFormat::Hdr10, false);
-    assert!(std::ptr::eq(v1.as_ref(), v2.as_ref()));
-    assert_eq!(
-        v1,
-        video_label_text(&Codec::Hevc, (3840, 2160), false, &HdrFormat::Hdr10, false)
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::Pgs, &AudioChannels::Stereo, false),
-        ""
-    );
-}
-
-#[test]
-fn fill_defaults_generates_audio_label_when_empty() {
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::TrueHd,
-        AudioChannels::Surround71,
-        "eng",
-    )])];
-    fill_defaults(&mut titles);
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "Dolby TrueHD 7.1");
-    }
-}
-
-#[test]
-fn fill_defaults_preserves_existing_audio_label() {
-    let mut titles = vec![title_with(vec![Stream::Audio(AudioStream {
-        channels: AudioChannels::Surround71,
-        label: "Pre-set Atmos".into(),
-        ..audio_stream(0x1100, Codec::TrueHd)
-    })])];
-    fill_defaults(&mut titles);
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "Pre-set Atmos");
-    }
-}
-
-// Spec: fill_defaults must not clobber a pre-set video label
-// (mirrors the audio contract above; mutate the is_empty() guard to
-// `true` to see this go red).
-#[test]
-fn fill_defaults_preserves_existing_video_label() {
-    let mut titles = vec![title_with(vec![Stream::Video(VideoStream {
-        resolution: Resolution::R2160p,
-        hdr: HdrFormat::Hdr10,
-        color_space: ColorSpace::Bt2020,
-        label: "Pre-set 4K HDR".into(),
-        ..video_stream(0x1011, Codec::Hevc)
-    })])];
-    fill_defaults(&mut titles);
-    if let Stream::Video(v) = &titles[0].streams[0] {
-        assert_eq!(v.label, "Pre-set 4K HDR");
-    } else {
-        panic!("expected video stream");
-    }
-}
-
-#[test]
-fn fill_defaults_generates_video_label_with_hdr() {
-    let mut titles = vec![title_with(vec![video()])];
-    fill_defaults(&mut titles);
-    if let Stream::Video(v) = &titles[0].streams[0] {
-        assert!(v.label.contains("4K"), "expected 4K, got {}", v.label);
-        assert!(v.label.contains("HDR10"), "expected HDR10, got {}", v.label);
-    }
-}
-
-/// Spec: an interlaced resolution (`R*i`) must surface the "i" scan type
-/// in the generated label, not a hardcoded "p". PAL DVD is 576i.
-/// Mutation: hardcode "p" → 576i video mislabeled as 576p.
-#[test]
-fn fill_defaults_video_label_honors_interlaced_scan_type() {
-    let interlaced = Stream::Video(VideoStream {
-        resolution: Resolution::R576i,
-        frame_rate: FrameRate::F25,
-        color_space: ColorSpace::Bt470bg,
-        ..video_stream(0x1011, Codec::Mpeg2)
-    });
-    let mut titles = vec![title_with(vec![interlaced])];
-    fill_defaults(&mut titles);
-    if let Stream::Video(v) = &titles[0].streams[0] {
-        assert!(v.label.contains("576i"), "expected 576i, got {}", v.label);
-        assert!(
-            !v.label.contains("576p"),
-            "must not say 576p, got {}",
-            v.label
-        );
-    }
-
-    let progressive = Stream::Video(VideoStream {
-        resolution: Resolution::R576p,
-        frame_rate: FrameRate::F25,
-        color_space: ColorSpace::Bt470bg,
-        ..video_stream(0x1011, Codec::Mpeg2)
-    });
-    let mut titles = vec![title_with(vec![progressive])];
-    fill_defaults(&mut titles);
-    if let Stream::Video(v) = &titles[0].streams[0] {
-        assert!(v.label.contains("576p"), "expected 576p, got {}", v.label);
-    }
-}
-
-/// Spec: `generate_audio_label` uses full marketing names, not abbreviations.
-/// Mutation: use "DD" instead of "Dolby Digital" → abbreviated name returned.
-#[test]
-fn generate_audio_label_all_codecs() {
-    assert_eq!(
-        generate_audio_label(&Codec::TrueHd, &AudioChannels::Surround51, false),
-        "Dolby TrueHD 5.1"
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::Ac3, &AudioChannels::Surround51, false),
-        "Dolby Digital 5.1"
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::Ac3Plus, &AudioChannels::Surround51, false),
-        "Dolby Digital Plus 5.1"
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::DtsHdMa, &AudioChannels::Surround51, false),
-        "DTS-HD Master Audio 5.1"
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::DtsHdHr, &AudioChannels::Surround51, false),
-        "DTS-HD High Resolution 5.1"
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::Dts, &AudioChannels::Surround51, false),
-        "DTS 5.1"
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::Lpcm, &AudioChannels::Surround51, false),
-        "LPCM 5.1"
-    );
-}
-
-/// Spec: Unknown codec → empty string (never "?", never panic).
-/// Mutation: return "Unknown" for unrecognized codecs → non-empty string.
-#[test]
-fn generate_audio_label_unknown_codec_empty() {
-    assert_eq!(
-        generate_audio_label(&Codec::Pgs, &AudioChannels::Surround51, false),
-        ""
-    );
-}
-
-/// Spec: Unknown channel layout → codec name only (no channel suffix).
-/// Mutation: append " Unknown" for unrecognized channels → spurious suffix.
-#[test]
-fn generate_audio_label_unknown_channels_no_suffix() {
-    assert_eq!(
-        generate_audio_label(&Codec::Ac3, &AudioChannels::Unknown, false),
-        "Dolby Digital"
-    );
-}
-
-/// Spec: all channel layouts produce the documented string suffixes.
-/// Mutation: swap any two (e.g. Mono/Stereo) → wrong descriptor rendered.
-#[test]
-fn generate_audio_label_all_channel_layouts() {
-    let f = |ch| generate_audio_label(&Codec::Ac3, ch, false);
-    assert_eq!(f(&AudioChannels::Mono), "Dolby Digital 1.0");
-    assert_eq!(f(&AudioChannels::Stereo), "Dolby Digital 2.0");
-    assert_eq!(f(&AudioChannels::Surround51), "Dolby Digital 5.1");
-    assert_eq!(f(&AudioChannels::Surround71), "Dolby Digital 7.1");
-}
-
-// ── generate_video_label hardening: secondary Dolby Vision stream gets "Dolby Vision EL",
-// every other HDR format on a secondary stream gets no label.
-#[test]
-fn generate_video_label_secondary_dolby_vision_el() {
-    assert_eq!(
-        generate_video_label(
-            &Codec::Hevc,
-            (3840, 2160),
-            false,
-            &HdrFormat::DolbyVision,
-            true
+    assert_eq!("unknown".parse::<HdrFormat>(), Err(()));
+    for (space, name, id, numbers) in [
+        (ColorSpace::Bt709, "BT.709", "bt709", (1, 1, 1, 1)),
+        (ColorSpace::Bt2020, "BT.2020", "bt2020", (9, 14, 9, 1)),
+        (ColorSpace::Bt470bg, "BT.470BG", "bt470bg", (5, 5, 5, 1)),
+        (
+            ColorSpace::Smpte170m,
+            "SMPTE 170M",
+            "smpte170m",
+            (6, 6, 6, 1),
         ),
-        "Dolby Vision EL"
-    );
-    // Every other HDR format on a secondary stream: empty, not text.
-    assert_eq!(
-        generate_video_label(&Codec::Hevc, (3840, 2160), false, &HdrFormat::Hdr10, true),
-        ""
-    );
+        (ColorSpace::Unknown, "", "unknown", (2, 2, 2, 1)),
+    ] {
+        assert_eq!((space.name(), space.id()), (name, id));
+        assert_eq!(space.to_string(), name);
+        for text in [name, id] {
+            assert_eq!(text.parse::<ColorSpace>(), Ok(space), "{text}");
+        }
+        assert_eq!(cicp_for_color_space(space), numbers, "{id}");
+        assert_eq!(color_space_from_primaries(numbers.2), space, "{id}");
+    }
 }
 
-// Spec: 480 lines is the SD floor — height exactly 480 must get the "480p"/"480i" token,
-// not the empty-resolution case.
 #[test]
-fn generate_video_label_480_boundary() {
-    let label = generate_video_label(&Codec::Mpeg2, (0, 480), false, &HdrFormat::Sdr, false);
-    assert!(
-        label.contains("480p"),
-        "h == 480 must resolve to 480p, got {label:?}"
-    );
-}
-
-// Spec: SDR is the unmarked default — must never appear as a token (only non-SDR formats
-// get an explicit tag).
-#[test]
-fn generate_video_label_sdr_produces_no_hdr_token() {
-    assert_eq!(
-        generate_video_label(&Codec::Hevc, (1920, 1080), false, &HdrFormat::Sdr, false),
-        "HEVC 1080p"
-    );
-}
-
-// Spec: the Atmos-aware variant folds "Atmos" into the codec brand for TrueHD/DD+ carriers.
-#[test]
-fn generate_audio_label_atmos_folds_brand() {
-    assert_eq!(
-        generate_audio_label_atmos(&Codec::TrueHd, &AudioChannels::Surround71, false),
-        "Dolby TrueHD Atmos 7.1"
-    );
-    assert_eq!(
-        generate_audio_label_atmos(&Codec::Ac3Plus, &AudioChannels::Surround51, false),
-        "Dolby Digital Plus Atmos 5.1"
-    );
-}
-
-// Spec: every disc-audio codec has a full marketing name, including lossy PC-container
-// codecs.
-#[test]
-fn generate_audio_label_covers_pc_container_codecs() {
-    assert_eq!(
-        generate_audio_label(&Codec::Aac, &AudioChannels::Stereo, false),
-        "AAC 2.0"
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::Mp2, &AudioChannels::Stereo, false),
-        "MPEG Audio 2.0"
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::Mp3, &AudioChannels::Stereo, false),
-        "MP3 2.0"
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::Flac, &AudioChannels::Stereo, false),
-        "FLAC 2.0"
-    );
-    assert_eq!(
-        generate_audio_label(&Codec::Opus, &AudioChannels::Stereo, false),
-        "Opus 2.0"
-    );
+fn a_chapter_is_named_by_its_number() {
+    let chapters = crate::numbered_chapters((0..42).map(f64::from));
+    assert_eq!(chapters[0].name, "1");
+    assert_eq!(chapters[41].name, "42");
 }

@@ -28,10 +28,31 @@ fn iso639_1_values_match_the_standard() {
         "yo:yor", "za:zha", "zh:zho", "zu:zul",
     ];
     assert_eq!(want.len(), 184);
+    assert_eq!(ISO_639_1_TO_2.len(), want.len());
     for pair in want {
         let (two, three) = pair.split_once(':').unwrap();
         assert_eq!(iso639_1_to_iso639_2(two), Some(three), "{two}");
+        assert_eq!(iso639_2_to_iso639_1(three), Some(two), "{three}");
     }
+}
+
+#[test]
+fn a_two_letter_code_is_found_by_the_t_code_alone() {
+    for (code, want) in [
+        (" ENG ", Some("en")),
+        ("deu", Some("de")),
+        ("ger", None),
+        ("en", None),
+        ("", None),
+    ] {
+        assert_eq!(iso639_2_to_iso639_1(code), want, "{code:?}");
+    }
+}
+
+#[test]
+fn a_track_without_a_language_is_stored_as_undetermined() {
+    assert_eq!(language_or_und(""), "und");
+    assert_eq!(language_or_und("fre"), "fre");
 }
 
 #[test]
@@ -47,94 +68,35 @@ fn iso639_1_withdrawn_dvd_codes_resolve_to_their_replacements() {
     }
 }
 
-#[test]
-fn iso639_1_accepts_jw_and_mo_dvd_aliases() {
-    assert_eq!(iso639_1_to_iso639_2("jw"), Some("jav"));
-    assert_eq!(iso639_1_to_iso639_2("mo"), Some("ron"));
-}
-
-// `ISO_639_1_TO_2` structural invariants: complete 184-code set, distinct keys, well-formed
-// values.
-#[test]
-fn iso639_1_table_is_complete_and_well_formed() {
-    assert_eq!(
-        ISO_639_1_TO_2.len(),
-        184,
-        "ISO 639-1 defines 184 two-letter codes; the table must hold all \
-             of them"
-    );
-    let mut keys: Vec<&str> = ISO_639_1_TO_2.iter().map(|(two, _)| *two).collect();
-    keys.sort_unstable();
-    let unique = keys.len();
-    keys.dedup();
-    assert_eq!(unique, keys.len(), "no ISO 639-1 code may appear twice");
-    for (two, three) in ISO_639_1_TO_2 {
-        assert!(
-            two.len() == 2 && two.bytes().all(|b| b.is_ascii_lowercase()),
-            "{two:?} is not a two-letter lowercase ISO 639-1 code"
-        );
-        assert!(
-            three.len() == 3 && three.bytes().all(|b| b.is_ascii_lowercase()),
-            "{three:?} is not a three-letter lowercase ISO 639-2 code"
-        );
-    }
-    // The withdrawn DVD-era spellings resolve, and are not themselves
-    // rows in the main table (they are aliases, not codes).
-    for (old, new) in ISO_639_1_DEPRECATED {
-        assert!(
-            !ISO_639_1_TO_2.iter().any(|(two, _)| two == old),
-            "withdrawn code {old:?} must not be a table row"
-        );
-        assert_eq!(
-            iso639_1_to_iso639_2(old),
-            iso639_1_to_iso639_2(new),
-            "withdrawn code {old:?} must resolve exactly as {new:?}"
-        );
-    }
-}
-
-/// Trimming, case-insensitivity, and the no-guess contract.
+// Trimmed and in any case; anything that is no ISO 639-1 code is `None`, never a guess.
 #[test]
 fn iso639_1_normalizes_input_and_never_guesses() {
-    assert_eq!(iso639_1_to_iso639_2("RO"), Some("ron"));
-    assert_eq!(iso639_1_to_iso639_2("  Ro  "), Some("ron"));
-    assert_eq!(iso639_1_to_iso639_2("IW"), Some("heb"));
-    assert_eq!(iso639_1_to_iso639_2("zz"), None);
-    assert_eq!(iso639_1_to_iso639_2(""), None);
-    assert_eq!(iso639_1_to_iso639_2("e"), None);
-    // A three-letter code is not ISO 639-1 input — that is menu_lang's job.
-    assert_eq!(iso639_1_to_iso639_2("eng"), None);
+    for (code, want) in [
+        ("RO", Some("ron")),
+        ("  Ro  ", Some("ron")),
+        ("IW", Some("heb")),
+        ("zz", None),
+        ("", None),
+        ("e", None),
+        ("eng", None),
+    ] {
+        assert_eq!(iso639_1_to_iso639_2(code), want, "{code:?}");
+    }
 }
 
 #[test]
 fn iso639_b_codes_map_to_their_t_codes() {
-    for (b, t) in [
-        ("alb", "sqi"),
-        ("arm", "hye"),
-        ("baq", "eus"),
-        ("bur", "mya"),
-        ("chi", "zho"),
-        ("cze", "ces"),
-        ("dut", "nld"),
-        ("fre", "fra"),
-        ("geo", "kat"),
-        ("ger", "deu"),
-        ("gre", "ell"),
-        ("ice", "isl"),
-        ("mac", "mkd"),
-        ("mao", "mri"),
-        ("may", "msa"),
-        ("per", "fas"),
-        ("rum", "ron"),
-        ("slo", "slk"),
-        ("tib", "bod"),
-        ("wel", "cym"),
+    for pair in [
+        "alb:sqi", "arm:hye", "baq:eus", "bur:mya", "chi:zho", "cze:ces", "dut:nld", "fre:fra",
+        "geo:kat", "ger:deu", "gre:ell", "ice:isl", "mac:mkd", "mao:mri", "may:msa", "per:fas",
+        "rum:ron", "slo:slk", "tib:bod", "wel:cym",
     ] {
-        assert_eq!(to_iso639_t(b), t, "{b}");
-        assert_eq!(to_iso639_t(&b.to_ascii_uppercase()), t, "{b}");
+        let (b, t) = pair.split_once(':').unwrap();
+        assert_eq!(iso639_b_to_t(b), Some(t), "{b}");
+        assert_eq!(iso639_b_to_t(&b.to_ascii_uppercase()), Some(t), "{b}");
         assert!(same_language(b, t), "{b}");
     }
-    assert_eq!(to_iso639_t("eng"), "eng");
+    assert_eq!(iso639_b_to_t("eng"), None);
 }
 
 // The withdrawn and more specific codes the default-audio choice maps match here too.
@@ -160,32 +122,44 @@ fn withdrawn_and_specific_language_codes_match_their_language() {
 // of its general code, so normalising one must leave it alone.
 #[test]
 fn the_synonym_table_names_no_specific_language() {
-    for (from, to) in ISO639_B_TO_T {
+    for row in ISO639_B_TO_T {
+        let (from, to) = row.split_once(' ').unwrap();
         assert!(!is_specific_language(from) && !is_specific_language(to));
         assert_eq!(iso639_b_to_t(to), None, "{to} is the end of its chain");
     }
-    for (code, general) in SPECIFIC_LANGUAGES {
+    for row in SPECIFIC_LANGUAGES {
+        let (code, general) = row.split_once(' ').unwrap();
         assert!(is_specific_language(code) && is_specific_language(&code.to_uppercase()));
         assert!(!is_specific_language(general));
         assert_eq!(iso639_b_to_t(code), None);
         assert!(same_language(code, general) && !same_code(code, general));
-        for (other, _) in SPECIFIC_LANGUAGES {
+        for other in SPECIFIC_LANGUAGES {
+            let (other, _) = other.split_once(' ').unwrap();
             assert_eq!(same_language(code, other), code == other, "{code}, {other}");
         }
     }
 }
 
-// The allocation-free comparison answers as the lowercasing form it replaced, across /B and /T
-// codes and case.
+// Across /B and /T codes, case and text that is no code: the codes of one number are one language.
 #[test]
-fn allocation_free_language_compare_matches_the_lowercasing_form() {
-    let lowered = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || to_iso639_t(a) == to_iso639_t(b);
+fn only_codes_of_one_language_are_the_same_language() {
     let codes = [
-        "ger", "DEU", "Ger", "fre", "fra", "eng", "ENG", "", "x", "zho", "CHI", "gér",
+        (1, "ger"),
+        (1, "DEU"),
+        (1, "Ger"),
+        (2, "fre"),
+        (2, "fra"),
+        (3, "eng"),
+        (3, "ENG"),
+        (4, "zho"),
+        (4, "CHI"),
+        (5, ""),
+        (6, "x"),
+        (7, "gér"),
     ];
-    for a in codes {
-        for b in codes {
-            assert_eq!(same_language(a, b), lowered(a, b), "{a:?} vs {b:?}");
+    for (i, a) in codes {
+        for (k, b) in codes {
+            assert_eq!(same_language(a, b), i == k, "{a:?} vs {b:?}");
         }
     }
 }

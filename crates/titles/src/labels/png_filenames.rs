@@ -4,66 +4,52 @@
 //! filename (e.g. `Feature_UHD01_Eng_Composite1.png`). The
 //! `_UHD01_{LANG}_Composite` marker is authored deliberately, so the set of
 //! `{LANG}` tokens found is the set of menu languages the disc ships.
-//!
-//! Language-only hint; runs at [`Confidence::Low`](super::Confidence::Low).
 
 use super::{ParseResult, StreamLabel, StreamLabelType, vocab};
-use udf::{SectorRead, UdfFs};
+use udf::{DirEntry, SectorRead, UdfFs};
 
 pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
-    super::jar_inventory(udf)
-        .iter()
-        .any(|f| filename_lang(f).is_some())
+    udf.find_dir("/BDMV/JAR")
+        .is_some_and(|dir| menu_images(&dir.entries).next().is_some())
 }
 
 pub fn parse(_reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
-    let names = super::jar_inventory(udf);
-    let labels = labels_from_filenames(&names);
-    if labels.is_empty() {
-        return None;
-    }
-    // Low: language-only, derived from menu-asset filenames. A real framework
-    // parser (and even the MPLS floor's per-stream data) is preferred; this is
-    // a hint of which languages the disc menus offer.
-    Some(ParseResult::low(labels))
+    let labels = labels_from_folders(&udf.find_dir("/BDMV/JAR")?.entries);
+    // Low: a language and nothing else. Any parser that reads the streams says more.
+    (!labels.is_empty()).then(|| ParseResult::low(labels))
 }
 
-/// One audio [`StreamLabel`] per distinct menu language found, in first-seen
-/// order, numbered 1-based. Split out from `parse` so it is unit-testable
-/// without a `UdfFs`.
-fn labels_from_filenames(names: &[String]) -> Vec<StreamLabel> {
-    let mut seen: Vec<&'static str> = Vec::new();
-    for name in names {
-        if let Some(code) = filename_lang(name)
-            && !seen.contains(&code)
-        {
-            seen.push(code);
+// Name and language of every menu image directly in one of the folders among `entries`.
+fn menu_images(entries: &[DirEntry]) -> impl Iterator<Item = (&str, &'static str)> {
+    let folders = entries.iter().filter(|e| e.is_dir);
+    let files = folders.flat_map(|d| &d.entries).filter(|e| !e.is_dir);
+    files.filter_map(|e| Some((e.name.as_str(), filename_lang(&e.name)?)))
+}
+
+// One audio label per menu language, numbered from 1 in the order of the file names.
+fn labels_from_folders(entries: &[DirEntry]) -> Vec<StreamLabel> {
+    let mut images: Vec<_> = menu_images(entries).collect();
+    images.sort_unstable();
+    let mut languages: Vec<&str> = Vec::new();
+    for (_, language) in images {
+        if !languages.contains(&language) {
+            languages.push(language);
         }
     }
-    seen.into_iter()
-        .enumerate()
-        .map(|(i, code)| {
-            StreamLabel::slot(StreamLabelType::Audio, (i as u16).saturating_add(1), code)
-        })
+    (1..)
+        .zip(languages)
+        .map(|(slot, language)| StreamLabel::slot(StreamLabelType::Audio, slot, language))
         .collect()
 }
 
-// Extract the ISO-639-2 lang code from a `{title}_UHD01_{LANG}_Composite` filename, or None if
-// the grammar doesn't match or `{LANG}` isn't recognized.
+// The ISO 639-2 code of a `{title}_UHD01_{LANG}_Composite` filename, in any case.
 fn filename_lang(name: &str) -> Option<&'static str> {
-    // Case-fold once; the marker/suffix are matched case-insensitively.
+    const MARKER: &str = "_uhd01_";
     let lower = name.to_ascii_lowercase();
-    let marker = "_uhd01_";
-    let m = lower.find(marker)?;
-    let after = m + marker.len();
-    // The language token runs from `after` up to the next `_`.
-    let rest = &lower[after..];
-    let end = rest.find('_')?;
-    if !rest[end..].starts_with("_composite") {
-        return None;
-    }
-    let token = &name[after..after + end];
-    vocab::menu_lang(token)
+    let start = lower.find(MARKER)? + MARKER.len();
+    let (token, rest) = lower[start..].split_once('_')?;
+    rest.starts_with("composite")
+        .then(|| vocab::menu_lang(token))?
 }
 
 #[cfg(test)]

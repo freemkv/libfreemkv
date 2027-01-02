@@ -1,118 +1,96 @@
-//! IFO parser — DVD title structure.
-//!
-//! DVD discs use IFO files to describe the title structure:
-//!   - `VIDEO_TS/VIDEO_TS.IFO` — top-level VMG with title search pointer table
-//!   - `VIDEO_TS/VTS_XX_0.IFO` — per-title-set with PGC chains, cell addresses, streams
-//!
-//! The parser reads IFO files via UDF and extracts enough information
-//! to build DiscTitle structs (parallel to MPLS for Blu-ray).
+//! The IFO files of a DVD. `VIDEO_TS.IFO` (the VMG) lists the titles; each `VTS_xx_0.IFO` has the
+//! streams of one title set and its program chains (PGC), the lists of cells that a title plays.
 
 use crate::bytes::{be16, be16_at, be32, be32_at};
 use crate::error::{Error, Result};
 use crate::{Codec, Resolution};
-#[doc(hidden)]
-pub use menus::dvd::VMG_MAGIC;
 use menus::dvd::command as vm;
 use menus::dvd::{
     MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, TT_SRPT_ENTRY_LEN, TT_SRPT_HEADER_LEN, TT_SRPT_VTS_TTN,
-    TT_SRPT_VTSN, VMG_MIN_LEN, VMG_TT_SRPT_PTR,
+    TT_SRPT_VTSN, VMG_MAGIC, VMG_MIN_LEN, VMG_TT_SRPT_PTR,
 };
-use udf::SectorRead;
-use udf::UdfFs;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry};
+use udf::{SECTOR_BYTES, SectorRead, UdfFs};
 
-// ── Public types ────────────────────────────────────────────────────────────
-
-/// Top-level DVD info parsed from VIDEO_TS.IFO + all VTS IFO files.
+/// What the IFO files of a DVD say. A title is keyed by the number of its title set and its own
+/// number in that set (TTN), both from 1.
 #[derive(Debug)]
 pub struct DvdInfo {
     pub title_sets: Vec<DvdTitleSet>,
-    /// Chapter names from the VMG text data, keyed by (vts_number, vts_title_num) and
-    /// indexed by 0-based chapter; `None` where the disc names no chapter.
-    pub chapter_names: std::collections::BTreeMap<(u8, u8), Vec<Option<String>>>,
-    /// VMGI_MAT byte 0x23, the second byte of VMG_CATEGORY (0x22): bit n set means the disc
-    /// does NOT play in region n+1 (libdvdread ifo_print.c; mpucoder "byte1=prohibited region
-    /// mask"). 0x00 is region-free.
-    pub region_mask: u8,
-    /// Each TT_SRPT title's playback type byte, keyed (vts_number, vts_title_num).
-    pub title_playback: std::collections::BTreeMap<(u8, u8), u8>,
+    /// The names of a title's chapters, from the VMG text data; `None` for a chapter without one.
+    pub(crate) chapter_names: BTreeMap<(u8, u8), Vec<Option<String>>>,
+    /// Bit n set: the disc does not play in region n + 1. 0 is region-free.
+    pub(crate) region_mask: u8,
+    /// Each title's playback type: see [`TT_MULTI_OR_RANDOM_PGC`] and [`TT_BUTTON_JUMPS`].
+    pub(crate) title_playback: BTreeMap<(u8, u8), u8>,
     /// Every title TT_SRPT declares was read: none lost to a cut table, an unusable
     /// title set or an unparseable PGC.
-    pub complete: bool,
+    pub(crate) complete: bool,
     /// VIDEO_TS.BUP's bytes when its title table replaced the IFO's.
     pub(crate) bup_vmg: Option<Vec<u8>>,
 }
 
-/// TT_SRPT title playback type bit 6, libdvdread ifo_types.h `playback_type_t`
-/// `multi_or_random_pgc_title` ("0: one sequential pgc title"), read MSB first.
+/// Playback type bit 6: the title is not one sequential PGC.
 pub(crate) const TT_MULTI_OR_RANDOM_PGC: u8 = 0x40;
-/// Bit 3, `jlc_exists_in_button_cmd`: the title's highlight buttons jump, link or call.
+/// Playback type bit 3: the title's highlight buttons jump, link or call.
 pub(crate) const TT_BUTTON_JUMPS: u8 = 0x08;
 
-/// One title set (VTS_XX_0.IFO).
+/// One title set.
 #[derive(Debug)]
 pub struct DvdTitleSet {
-    /// 1-based title set number (XX in VTS_XX_0.IFO)
+    /// From 1: the xx of `VTS_xx_0.IFO`.
     pub vts_number: u8,
-    /// First VOB sector in UDF
-    pub vob_start_sector: u32,
-    /// Video stream attributes
-    pub video: DvdVideoAttr,
-    /// Audio stream attributes (up to 8)
-    pub audio_streams: Vec<DvdAudioAttr>,
-    /// Subtitle stream attributes (up to 32)
-    pub subtitle_streams: Vec<DvdSubtitleAttr>,
-    /// Titles within this set
+    /// The disc sector that the cells' sectors count from.
+    pub(crate) vob_start_sector: u32,
+    pub(crate) video: DvdVideoAttr,
+    /// At most 8.
+    pub(crate) audio_streams: Vec<DvdAudioAttr>,
+    /// At most 32.
+    pub(crate) subtitle_streams: Vec<DvdSubtitleAttr>,
     pub titles: Vec<DvdTitle>,
 }
 
-/// A single title (from PGC + TT_SRPT chapter count).
+/// One title, as its PGC plays it.
 #[derive(Debug)]
 pub struct DvdTitle {
-    /// Number of chapters (PTTs)
-    pub chapters: u16,
-    /// Total playback duration in seconds
-    pub duration_secs: f64,
-    /// Cell sector ranges
-    pub cells: Vec<DvdCell>,
-    /// Chapter start times in seconds (derived from program map + cell times)
-    pub chapter_times: Vec<f64>,
-    /// Subtitle palette from PGC: 16 entries of [padding, Y, Cr, Cb].
-    pub palette: Option<Vec<[u8; 4]>>,
-    /// PGC_AST_CTL (PGC+0x0C): per logical audio stream, its presence bit (15) and
-    /// physical stream number (bits 10-8).
-    pub ast_ctl: [u16; 8],
-    /// PGC_SPST_CTL (PGC+0x1C): per logical subpicture stream, its presence bit
-    /// and physical sub-stream ids for 4:3 / wide / letterbox / pan-scan.
-    pub spst_ctl: [u32; 32],
-    /// This title's 1-based `vts_title_num` (TTN within its VTS). Carried so nav
-    /// resolution joins on the REAL title number rather than the position in the
-    /// titles vec, which desyncs when a sibling PGC is dropped as unparseable.
-    pub vts_title_num: u8,
+    /// How many chapters (parts of title) TT_SRPT gives it.
+    pub(crate) chapters: u16,
+    pub(crate) duration_secs: f64,
+    pub(crate) cells: Vec<DvdCell>,
+    /// Where its chapters start, in seconds.
+    pub(crate) chapter_times: Vec<f64>,
+    /// The subtitle palette: 16 entries of `[padding, Y, Cr, Cb]`.
+    pub(crate) palette: Option<Vec<[u8; 4]>>,
+    /// PGC_AST_CTL, per logical audio stream: see [`audio_stream_number`].
+    pub(crate) ast_ctl: [u16; 8],
+    /// PGC_SPST_CTL, per logical subpicture stream: see [`resolve_subpicture_ids`].
+    pub(crate) spst_ctl: [u32; 32],
+    /// Its number in the title set. Its place in `titles` is no substitute: a title whose PGC
+    /// does not parse is missing there.
+    pub(crate) vts_title_num: u8,
     /// Distinct PGCs this title's part-of-title entries point at; 0 when its part list
     /// cannot be read. Only the first is read, so a title with more is missing the rest.
-    pub pgcs: usize,
-    /// The program each chapter starts at, one per entry of `chapter_times`. `None` without a part
-    /// table; empty when a chapter lies in another PGC, the parts name no programs in order,
-    /// their count differs from the title's chapter count, or the PGC is only a guess.
-    pub ptt_programs: Option<Vec<u16>>,
-    /// The PGC plays its cells in order and stops: sequential playback mode (PGC+0xA2),
-    /// no next-PGC chain (PGC+0x9C), and commands that only pick its entry point or end
-    /// the title. Random, shuffle, chained and branching PGCs do not.
-    pub sequential: bool,
+    pub(crate) pgcs: usize,
+    /// How many parts `chapter_times` marks, one each. `None` without a part list; 0 when its parts
+    /// are not the marks: one lies in another PGC, they name no programs in order, their count is
+    /// not `chapters`, or the PGC is only a guess.
+    pub(crate) ptt_programs: Option<usize>,
+    /// The PGC plays its cells in order and stops: sequential playback mode, no next PGC, and
+    /// commands that only pick its entry point or end the title.
+    pub(crate) sequential: bool,
     /// The cell table runs past the IFO: `cells` holds only the leading cells.
-    pub truncated: bool,
+    pub(crate) truncated: bool,
     /// The title's PGC is the one VTS_PTT_SRPT names, not a 1:1 guess.
-    pub mapped: bool,
+    pub(crate) mapped: bool,
     /// The most the title can play: every PGC its parts name and their next-PGC chains,
     /// once each. `None` when that bounds nothing (loops, branches, random play, a cut table,
     /// a guessed PGC, an unreadable part list, over 1024 cells outside its own PGC).
-    pub reach: Option<DvdReach>,
+    pub(crate) reach: Option<DvdReach>,
 }
 
 /// Everything a title can play, as [`DvdTitle::reach`] bounds it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct DvdReach {
-    /// Playback time in seconds.
+pub(crate) struct DvdReach {
     pub secs: f64,
     /// Sectors read, an angle block counted once.
     pub sectors: u64,
@@ -122,94 +100,80 @@ pub struct DvdReach {
     pub beyond: Vec<(u32, u32)>,
 }
 
-/// A cell — contiguous sector range within a VOB.
+/// A run of sectors, counted from the start of the title set's video.
 #[derive(Debug, Clone)]
-pub struct DvdCell {
+pub(crate) struct DvdCell {
     pub first_sector: u32,
     pub last_sector: u32,
-    /// Raw cell-category byte at `cell_playback + 0` (DVD-Video IFO layout).
-    /// Packs block_mode (bits 7-6), block_type (bits 5-4), seamless_play
-    /// (bit 3), interleaved (bit 2), stc_discontinuity (bit 1),
-    /// seamless_angle (bit 0). Carried so the extent builder can recognise
-    /// non-feature leading cells (interleaved angle sub-blocks) and the
-    /// diagnostic dump can show why a cell was kept or dropped.
+    /// See [`CellCategory`].
     pub category: u8,
-    /// Per-cell playback duration in seconds (BCD time at `cell_playback + 4`). It gives the
-    /// title's time where its PGC gives none, and is logged for dropped leading cells and in the
-    /// diagnostic dump. The leading-cell filter reads only `category`.
     pub duration_secs: f64,
 }
 
-/// Decoded view of a cell-category byte (`cell_playback + 0`), per the
-/// DVD-Video IFO cell-playback layout. Byte-0 bitfields,
-/// MSB-first: `block_mode`(7-6), `block_type`(5-4), `seamless_play`(3),
-/// `interleaved`(2), `stc_discontinuity`(1), `seamless_angle`(0). (The real
-/// `cell_type` is a karaoke-only field in byte 1, not used here.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CellCategory {
-    /// bits 7-6: 0=not in block, 1=first cell of block, 2=in block, 3=last cell.
+impl DvdCell {
+    // A piece of an angle block that is not its first angle.
+    fn other_angle(&self) -> bool {
+        CellCategory::decode(self.category).is_secondary_block_piece()
+    }
+}
+
+/// The first byte of a cell's entry, decoded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CellCategory {
+    /// Bits 7-6: 0 not in a block, 1 first cell of one, 2 in one, 3 its last cell.
     pub block_mode: u8,
-    /// bits 5-4: 0=not part of a block, 1=angle block.
+    /// Bits 5-4: 1 is an angle block.
     pub block_type: u8,
-    /// bit 3: seamless playback linked in PCI (not a statement that the STC continues).
+    /// Bit 3: played seamlessly after the cell before (which does not say that the STC goes on).
     pub seamless_play: bool,
-    /// bit 2: interleaved (multi-angle / seamless-branch interleave).
+    /// Bit 2: its sectors are interleaved with another cell's.
     pub interleaved: bool,
-    /// bit 1: STC discontinuity at the start of this cell.
+    /// Bit 1: the STC starts anew at this cell.
     pub stc_discontinuity: bool,
-    /// bit 0: seamless angle change.
+    /// Bit 0: the angle can change seamlessly.
     pub seamless_angle: bool,
 }
 
 impl CellCategory {
-    /// Decode the raw `cell_playback + 0` byte (DVD-Video IFO cell playback).
     pub fn decode(raw: u8) -> Self {
         CellCategory {
-            block_mode: (raw >> 6) & 0x03,
+            block_mode: raw >> 6,
             block_type: (raw >> 4) & 0x03,
-            seamless_play: (raw & 0x08) != 0,
-            interleaved: (raw & 0x04) != 0,
-            stc_discontinuity: (raw & 0x02) != 0,
-            seamless_angle: (raw & 0x01) != 0,
+            seamless_play: raw & 0x08 != 0,
+            interleaved: raw & 0x04 != 0,
+            stc_discontinuity: raw & 0x02 != 0,
+            seamless_angle: raw & 0x01 != 0,
         }
     }
 
-    /// A plain feature cell: not part of any angle/interleave block. Every cell
-    /// of a normal single-angle feature decodes to this (`block_mode` and
-    /// `block_type` both 0, only the seamless/interleaved flags possibly set).
-    /// Such a cell is NEVER dropped by the leading-cell filter.
+    /// In no block, like every cell of a title with one angle.
     pub fn is_plain_feature(&self) -> bool {
         self.block_mode == 0 && self.block_type == 0
     }
 
-    /// Marks a non-first piece of an angle block: an "in-block" or "last of
-    /// block" cell (`block_mode ∈ {2,3}`) of an angle block (`block_type==1`).
-    /// Concatenating these back-to-back with the first angle duplicates content
-    /// at the head of the feature. Conservative: the FIRST cell of a block
-    /// (`block_mode==1`) is NOT flagged — it is the angle we keep.
+    /// A piece of an angle block after its first cell, which is the angle that is kept.
     pub fn is_secondary_block_piece(&self) -> bool {
         self.block_type == 1 && matches!(self.block_mode, 2 | 3)
     }
 }
 
-// Count of leading secondary angle-block cells (see `DvdTitle::feature_start_cell`).
-fn leading_secondary_cells(cells: &[DvdCell]) -> usize {
-    // Never drop everything: if every cell looks like a secondary
-    // block piece (pathological/corrupt category bytes), keep all cells.
-    let secondary = |c: &DvdCell| CellCategory::decode(c.category).is_secondary_block_piece();
-    cells.iter().position(|c| !secondary(c)).unwrap_or(0)
+/// The cells that are read: of an angle block only its first angle. All of them when each is
+/// marked as another angle's, which is damage.
+pub(crate) fn played_cells(cells: &[DvdCell]) -> impl Iterator<Item = &DvdCell> {
+    let all = cells.iter().all(DvdCell::other_angle);
+    cells.iter().filter(move |c| all || !c.other_angle())
+}
+
+/// How many sectors a cell from `first` to `last` has, saturating.
+pub(crate) fn cell_sectors(first: u32, last: u32) -> u32 {
+    last.saturating_sub(first).saturating_add(1)
 }
 
 impl DvdTitle {
-    /// Index of the first cell to include in the muxed feature.
-    ///
-    /// Some PGCs open with leading cells that are not part of the movie, identified by a
-    /// cell-category flagged as a *secondary* piece of an angle/interleave block
-    /// ([`CellCategory::is_secondary_block_piece`]). Returns the index of the first
-    /// other cell: a plain one, or the first cell of an angle block. Conservative: only ever skips
-    /// a prefix, never past the last cell or to zero cells.
-    pub fn feature_start_cell(&self) -> usize {
-        leading_secondary_cells(&self.cells)
+    /// The first of [`played_cells`].
+    pub(crate) fn feature_start_cell(&self) -> usize {
+        let first = self.cells.iter().position(|c| !c.other_angle());
+        first.unwrap_or(0)
     }
 
     // Every cell is there, and none ends before it starts: such an entry is damaged.
@@ -222,339 +186,187 @@ impl DvdTitle {
     }
 }
 
-/// DVD TV system, from VTS_V_ATR `video_format` (byte 0 bits 5-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TvSystem {
+pub(crate) enum TvSystem {
     Ntsc,
     Pal,
 }
 
-/// DVD display aspect ratio, from VTS_V_ATR `display_aspect_ratio`
-/// (byte 0 bits 3-2). The pixels are anamorphic 720x480/576 either way;
-/// this is the intended *display* shape.
+/// The shape a picture is shown in. Its 720x480 or 720x576 pixels are the same for both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DvdAspect {
+pub(crate) enum DvdAspect {
     R4x3,
     R16x9,
 }
 
-/// DVD video stream attributes.
 #[derive(Debug, Clone)]
-pub struct DvdVideoAttr {
+pub(crate) struct DvdVideoAttr {
     pub codec: Codec,
     pub resolution: Resolution,
     pub aspect: DvdAspect,
     pub standard: TvSystem,
 }
 
-/// DVD audio stream attributes.
+/// What a title set says of an audio stream.
 #[derive(Debug, Clone)]
 pub struct DvdAudioAttr {
     pub codec: Codec,
     pub channels: u8,
     pub sample_rate: u32,
+    /// ISO 639-2, `und` when the disc gives none.
     pub language: String,
-    /// Coding mode 3: mpucoder IFO "3 Mpeg-2ext"; EP0867877A2 "011b MPEG-2 with extension
-    /// bitstream" (mode 2 is "MPEG-1 or MPEG-2 without extension bit stream").
+    /// MPEG-2 audio with an extension bit stream, a second stream of its own.
     pub mpeg_ext: bool,
-    /// Code extension, byte 5 (libdvdread `audio_attr_t.code_extension`; mpucoder "5 code
-    /// extension", SPRM 17): 0 unspecified, 1 normal, 2 visually impaired, 3/4 director's
-    /// comments.
+    /// 0 unspecified, 1 normal, 2 for the visually impaired, 3 and 4 director's comments.
     pub code_extension: u8,
 }
 
-/// The on-wire VobSub sub-stream id (0x20..=0x3F) of one PGC_SPST_CTL entry, or `None` when
-/// the stream is absent from the PGC. 16:9 takes the wide id (the rip keeps the anamorphic
-/// frame); 4:3 takes the 4:3 id. Letterbox/pan-scan variants are display-side downscales.
-pub(crate) fn subpicture_stream_id(ctl: u32, aspect: DvdAspect) -> Option<u8> {
-    // libdvdnav vm_get_subp_stream: "if((vm->state).pgc->subp_control[subpN] & (1u<<31))";
-    // mpucoder PGC_SPST_CTL byte 0: "1 = stream available".
-    if ctl & 0x8000_0000 == 0 {
-        return None;
-    }
-    let shift = match aspect {
-        DvdAspect::R4x3 => 24, // vm_get_subp_stream "/* 4:3 */": "subp_control[subpN] >> 24"
-        DvdAspect::R16x9 => 16, // "mode == 0 - widescreen": "subp_control[subpN] >> 16"
-    };
-    // VLC ps.h: "( i_id&0xe0 ) == 0x20 ) /* 0x20 -> 0x3f */" is the subpicture sub-stream.
-    Some(0x20 | ((ctl >> shift) & 0x1F) as u8)
-}
-
-/// Resolve on-wire VobSub sub-stream ids (`0x20..=0x3F`) for all logical subtitle entries
-/// of one PGC. 4:3 uses the 4:3 field; 16:9 uses the `wide` field (0 is a valid id), falling
-/// back to letterbox/pan-scan/4:3 only for distinct entries that collide on wide 0, without
-/// breaking duplicate-`ctl` dedup or stealing a later stream's declared `wide` id.
-pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Option<u8>> {
-    if aspect == DvdAspect::R4x3 {
-        return ctls
-            .iter()
-            .map(|&ctl| subpicture_stream_id(ctl, aspect))
-            .collect();
-    }
-
-    let field = |ctl: u32, shift: u32| ((ctl >> shift) & 0x1F) as u8;
-    let present = |ctl: u32| ctl & 0x8000_0000 != 0;
-
-    // Case 1: every present entry says wide 0. Entries collide there only if they are distinct
-    // streams: apply the alternate field (`letterbox`, `pan_scan`, `4:3`; first on a tie) that
-    // gives the most different ids. With none to tell them apart, wide 0 stands.
-    let any_nonzero_wide = ctls.iter().any(|&ctl| present(ctl) && field(ctl, 16) != 0);
-    if !any_nonzero_wide {
-        let distinct = |shift: u32| {
-            let ids = ctls.iter().filter(|&&ctl| present(ctl));
-            ids.fold(0u32, |seen, &ctl| seen | (1 << field(ctl, shift)))
-                .count_ones()
-        };
-        let mut shift = 16;
-        for alt in [8u32, 0, 24] {
-            if distinct(alt) > distinct(shift) {
-                shift = alt;
-            }
-        }
-        return ctls
-            .iter()
-            .map(|&ctl| present(ctl).then(|| 0x20 | field(ctl, shift)))
-            .collect();
-    }
-
-    // Case 2: normal 16:9 PGC with declared `wide` ids. Reserve all declared `wide` bits
-    // so no fallback can steal a later stream's real `wide` id, and keep duplicate `ctl`s
-    // identical so `dvd.rs` still deduplicates them.
-    let mut reserved_wide: u32 = 0;
-    for &ctl in ctls {
-        if present(ctl) {
-            reserved_wide |= 1u32 << field(ctl, 16);
-        }
-    }
-    let mut claimed: u32 = 0;
-    let mut seen: Vec<(u32, u8)> = Vec::new();
-    let mut out = Vec::with_capacity(ctls.len());
-    for &ctl in ctls {
-        if !present(ctl) {
-            out.push(None);
-            continue;
-        }
-        let wide = field(ctl, 16);
-        let repeated = seen.iter().find(|s| s.0 == ctl).map(|s| s.1);
-        let chosen = match repeated {
-            Some(id) => id,
-            None if wide == 0 && (claimed & 1) != 0 => [8u32, 0, 24]
-                .into_iter()
-                .map(|sh| field(ctl, sh))
-                .find(|&n| n != 0 && ((reserved_wide | claimed) & (1u32 << n)) == 0)
-                .unwrap_or(0),
-            None => wide,
-        };
-        if repeated.is_none() {
-            seen.push((ctl, chosen));
-        }
-        claimed |= 1u32 << chosen;
-        out.push(Some(0x20 | chosen));
-    }
-    out
-}
-
-/// DVD subtitle stream attributes.
+/// What a title set says of a subpicture stream.
 #[derive(Debug, Clone)]
-pub struct DvdSubtitleAttr {
+pub(crate) struct DvdSubtitleAttr {
+    /// ISO 639-2, `und` when the disc gives none.
     pub language: String,
-    /// Code extension, byte 5 (libdvdread `subp_attr_t.code_extension`; mpucoder "5 code
-    /// extension", SPRM 19): 1 normal, 2 large, 3 children, 5-7 captions, 9 forced, 13-15
-    /// director's comments.
+    /// 1 normal, 2 large, 3 children, 5-7 captions, 9 forced, 13-15 director's comments.
     pub code_extension: u8,
 }
 
-// ── Constants ───────────────────────────────────────────────────────────────
-
-// VMG_CATEGORY is the u32 at 0x22 (libdvdread vmgi_mat_t); its second byte is the region mask.
-const VMG_REGION_MASK_OFFSET: usize = 0x23;
-#[doc(hidden)]
-pub const VTS_MAGIC: &[u8; 12] = b"DVDVIDEO-VTS";
-use udf::SECTOR_BYTES;
-
-// ── Helper: safe binary reads ───────────────────────────────────────────────
-
-/// Read a big-endian u16 from `data` at `offset`, with bounds check.
-fn be_u16(data: &[u8], offset: usize) -> Result<u16> {
-    be16_at(data, offset).ok_or(Error::Ifo)
+/// The physical stream number (0..=7) of one PGC_AST_CTL entry, or `None` when the title does
+/// not play the stream.
+pub(crate) fn audio_stream_number(ctl: u16) -> Option<u8> {
+    (ctl & 0x8000 != 0).then_some((ctl >> 8) as u8 & 0x07)
 }
 
-/// Read a big-endian u32 from `data` at `offset`, with bounds check.
-fn be_u32(data: &[u8], offset: usize) -> Result<u32> {
-    be32_at(data, offset).ok_or(Error::Ifo)
+/// Whether a PGC_SPST_CTL entry says that the title plays the stream.
+pub(crate) fn subpicture_present(ctl: u32) -> bool {
+    ctl & 0x8000_0000 != 0
 }
 
-/// Read a single byte with bounds check.
-fn byte_at(data: &[u8], offset: usize) -> Result<u8> {
-    data.get(offset).copied().ok_or(Error::Ifo)
+/// The VobSub sub-stream ids (`0x20..=0x3F`) of a title's subpicture streams, from its
+/// PGC_SPST_CTL entries; `None` for a stream it does not play. An entry has an id for 4:3, wide,
+/// letterbox and pan-scan display each. A 16:9 title takes the wide one, as the other two are made
+/// for a 4:3 screen, unless different entries all say wide 0: then another field tells them apart.
+pub(crate) fn resolve_subpicture_ids(ctls: &[u32], aspect: DvdAspect) -> Vec<Option<u8>> {
+    const R4X3: u32 = 24;
+    const WIDE: u32 = 16;
+    const LETTERBOX: u32 = 8;
+    const PAN_SCAN: u32 = 0;
+    let field = |ctl: u32, shift: u32| (ctl >> shift) as u8 & 0x1F;
+    let all_from = |shift: u32| -> Vec<Option<u8>> {
+        let id = |&ctl: &u32| subpicture_present(ctl).then(|| 0x20 | field(ctl, shift));
+        ctls.iter().map(id).collect()
+    };
+    if aspect == DvdAspect::R4x3 {
+        return all_from(R4X3);
+    }
+
+    // The set of numbers that the entries in use have in a field, as bits.
+    let numbers = |shift: u32| {
+        let used = ctls.iter().filter(|&&ctl| subpicture_present(ctl));
+        used.fold(0u32, |seen, &ctl| seen | (1u32 << field(ctl, shift)))
+    };
+    let wide = numbers(WIDE);
+    if wide & !1 == 0 {
+        // The field with the most different ids; of equal ones the last here.
+        let fields = [R4X3, PAN_SCAN, LETTERBOX, WIDE];
+        let best = fields.into_iter().max_by_key(|&f| numbers(f).count_ones());
+        return all_from(best.unwrap_or(WIDE));
+    }
+
+    // Some entry has a wide id of its own. A second, different entry at wide 0 takes the first
+    // other id that no wide field names and no entry has; equal entries get one id.
+    let mut taken = wide;
+    let mut chosen: Vec<(u32, u8)> = Vec::new();
+    let pick = |&ctl: &u32| {
+        if !subpicture_present(ctl) {
+            return None;
+        }
+        if let Some(&(_, n)) = chosen.iter().find(|c| c.0 == ctl) {
+            return Some(0x20 | n);
+        }
+        let mut n = field(ctl, WIDE);
+        if n == 0 && chosen.iter().any(|c| c.1 == 0) {
+            let others = [LETTERBOX, PAN_SCAN, R4X3].map(|f| field(ctl, f));
+            let free = others
+                .into_iter()
+                .find(|&o| o != 0 && taken & (1u32 << o) == 0);
+            n = free.unwrap_or(0);
+        }
+        taken |= 1u32 << n;
+        chosen.push((ctl, n));
+        Some(0x20 | n)
+    };
+    ctls.iter().map(pick).collect()
 }
 
 // Where the table is that the u32 at `ptr` names by its sector, counted from the start of the IFO.
 fn table_offset(ifo: &[u8], ptr: usize) -> Result<usize> {
-    let sector = be_u32(ifo, ptr)? as usize;
+    let sector = be32_at(ifo, ptr).ok_or(Error::Ifo)? as usize;
     sector.checked_mul(SECTOR_BYTES).ok_or(Error::Ifo)
 }
 
-// An attribute block's code-extension byte (offset 5 in both the 8-byte audio and 6-byte
-// subpicture blocks); 0 "unspecified" when a short test buffer stops before it.
-fn code_extension_at(data: &[u8], offset: usize) -> u8 {
-    data.get(offset + 5).copied().unwrap_or(0)
+// ── Playing times ───────────────────────────────────────────────────────────
+
+// A playing time is BCD hours, minutes and seconds, then a byte with the frame rate (bits 7-6) and
+// BCD frames. It is a timecode of 25 or 30 frames a second, and 30 NTSC frames last 1.001 seconds:
+// read as plain seconds it would drift.
+
+fn bcd(b: u8) -> Option<u64> {
+    let (high, low) = (b >> 4, b & 0x0F);
+    (high <= 9 && low <= 9).then_some(u64::from(high * 10 + low))
 }
 
-/// Get a sub-slice with bounds check.
-fn sub_slice(data: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
-    offset
-        .checked_add(len)
-        .and_then(|end| data.get(offset..end))
-        .ok_or(Error::Ifo)
+// A byte with an invalid digit counts as 0 and the others still count: some discs have such times.
+fn timecode_secs(time: u32) -> u64 {
+    let [h, m, s, _] = time.to_be_bytes().map(|b| bcd(b).unwrap_or(0));
+    h * 3600 + m * 60 + s
 }
 
-// ── BCD time parsing ────────────────────────────────────────────────────────
-
-/// The nominal (timecode) frame rate and the exact real-time frame duration
-/// implied by a DVD `dvd_time_t` rate flag.
-///
-/// This distinction is the whole point of the type: `nominal_fps` is the rate
-/// at which the BCD *seconds* field advances, while `frame_num / frame_den` is
-/// how long a frame actually lasts. For PAL the two agree (25 frames = 1.000 s).
-/// For NTSC they do not: the seconds field advances every 30 frames, but the
-/// video runs at 30000/1001 fps, so 30 frames occupy 1001/1000 real seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DvdRate {
-    /// Frames per timecode second: 25 (PAL) or 30 (NTSC — *not* 29.97).
-    pub nominal_fps: u32,
-    /// Real seconds per frame as an exact rational, `frame_num / frame_den`.
-    pub frame_num: u32,
-    /// Denominator of the exact frame duration.
-    pub frame_den: u32,
+// The frames of a playing time and their rate; `None` when it has no valid rate.
+fn timecode_frames(time: u32) -> Option<(u64, TvSystem)> {
+    let last = time as u8;
+    let (per_sec, rate) = match last >> 6 {
+        1 => (25, TvSystem::Pal),
+        3 => (30, TvSystem::Ntsc),
+        _ => return None,
+    };
+    let frames = bcd(last & 0x3F).unwrap_or(0);
+    Some((timecode_secs(time) * per_sec + frames, rate))
 }
 
-impl DvdRate {
-    /// Decode bits 7-6 of `dvd_time_t.frame_u`.
-    ///
-    /// `0b01` = 25 fps (PAL), `0b11` = 30000/1001 fps (NTSC).
-    /// `0b00` and `0b10` are unspecified/reserved and yield `None`.
-    pub fn from_flag(flag: u8) -> Option<DvdRate> {
-        match flag {
-            0x01 => Some(DvdRate {
-                nominal_fps: 25,
-                frame_num: 1,
-                frame_den: 25,
-            }),
-            0x03 => Some(DvdRate {
-                nominal_fps: 30,
-                frame_num: 1001,
-                frame_den: 30000,
-            }),
-            _ => None,
-        }
-    }
-
-    /// Exact real-time seconds for a count of timecode frames.
-    pub fn frames_to_secs(&self, frames: u64) -> f64 {
-        (frames as f64) * (self.frame_num as f64) / (self.frame_den as f64)
+fn frames_to_secs(frames: u64, rate: TvSystem) -> f64 {
+    match rate {
+        TvSystem::Pal => frames as f64 / 25.0,
+        TvSystem::Ntsc => frames as f64 * 1001.0 / 30000.0,
     }
 }
 
-/// Total non-drop-frame timecode frames in a 4-byte DVD BCD time
-/// (`[hours_bcd, minutes_bcd, seconds_bcd, rate_and_frames]`; byte 3 packs
-/// the frame-rate flag in bits 7-6 and the frame count in bits 5-0).
-///
-/// `dvd_time_t` is a timecode, not elapsed wall-clock time.
-pub fn bcd_to_frames(bcd: &[u8]) -> Option<(u64, DvdRate)> {
-    if bcd.len() < 4 {
-        return None;
-    }
-    let rate = DvdRate::from_flag((bcd[3] >> 6) & 0x03)?;
-    let hours = bcd_byte(bcd[0]) as u64;
-    let minutes = bcd_byte(bcd[1]) as u64;
-    let seconds = bcd_byte(bcd[2]) as u64;
-    let frames = bcd_byte(bcd[3] & 0x3F) as u64;
-    let tc_secs = hours * 3600 + minutes * 60 + seconds;
-    Some((tc_secs * rate.nominal_fps as u64 + frames, rate))
+// Without a valid rate the hours, minutes and seconds are taken as they are.
+fn playing_secs(time: u32) -> f64 {
+    timecode_frames(time).map_or(timecode_secs(time) as f64, |(f, rate)| {
+        frames_to_secs(f, rate)
+    })
 }
 
-/// Convert DVD BCD playback time (4 bytes) to real elapsed seconds.
-///
-/// See [`bcd_to_frames`] for the layout and for why the timecode must be
-/// converted through a frame count rather than read as literal seconds.
-///
-/// A byte with an invalid BCD digit counts as 0 and the other fields still count, since some
-/// authoring tools write malformed times; only an input under 4 bytes is 0.0 as a whole. Without
-/// a valid rate flag H:M:S is read as literal seconds and the frame field is ignored.
-pub fn bcd_to_secs(bcd: &[u8]) -> f64 {
-    match bcd_to_frames(bcd) {
-        Some((frames, rate)) => rate.frames_to_secs(frames),
-        None => {
-            if bcd.len() < 4 {
-                return 0.0;
-            }
-            (bcd_byte(bcd[0]) as f64) * 3600.0
-                + (bcd_byte(bcd[1]) as f64) * 60.0
-                + (bcd_byte(bcd[2]) as f64)
-        }
-    }
-}
+// ── VIDEO_TS.IFO ────────────────────────────────────────────────────────────
 
-// Whether hours, minutes and seconds of a playback time are BCD. The frame byte is left out: it
-// is worth less than a second.
-fn bcd_time_valid(t: &[u8]) -> bool {
-    t.iter().take(3).all(|b| b >> 4 <= 9 && b & 0x0F <= 9)
-}
-
-/// Decode one BCD byte to its decimal value.
-/// Returns 0 for invalid BCD (digit > 9).
-fn bcd_byte(b: u8) -> u32 {
-    let hi = (b >> 4) as u32;
-    let lo = (b & 0x0F) as u32;
-    if hi > 9 || lo > 9 {
-        return 0;
-    }
-    hi * 10 + lo
-}
-
-// ── Top-level entry point ───────────────────────────────────────────────────
-
-/// Read-and-parse convenience over [`parse_vmg_with`] (reads VIDEO_TS.IFO
-/// itself). Retained for the diagnostic image tests; production callers reuse
-/// already-read bytes via `parse_vmg_with`.
+/// Reads and parses VIDEO_TS.IFO and the title sets it lists.
 #[cfg(any(test, feature = "test-util"))]
 pub fn parse_vmg(reader: &mut dyn SectorRead, udf: &UdfFs) -> Result<DvdInfo> {
-    parse_vmg_with(reader, udf, None)
+    let vmg = udf.read_file(reader, "/VIDEO_TS/VIDEO_TS.IFO")?;
+    parse_vmg_with(reader, udf, &vmg)
 }
 
-// Parses VIDEO_TS.IFO + all VTS_XX_0.IFO into a DvdInfo. `vmg_bytes`, if
-// `Some`, reuses already-read VIDEO_TS.IFO bytes instead of re-reading the
-// file; the parse is byte-for-byte identical either way.
+// Parses the VMG in `vmg` and reads the title sets it lists.
 pub(crate) fn parse_vmg_with(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
-    vmg_bytes: Option<&[u8]>,
+    vmg: &[u8],
 ) -> Result<DvdInfo> {
-    let read;
-    let vmg_data: &[u8] = match vmg_bytes {
-        Some(bytes) => bytes,
-        None => {
-            read = udf.read_file(reader, "/VIDEO_TS/VIDEO_TS.IFO")?;
-            &read
-        }
-    };
-
-    // Minimum size: need at least through the TT_SRPT pointer at offset 0xC4
-    if vmg_data.len() < VMG_MIN_LEN || !vmg_data.starts_with(VMG_MAGIC) {
+    if vmg.len() < VMG_MIN_LEN || !vmg.starts_with(VMG_MAGIC) {
         return Err(Error::Ifo);
     }
-
-    // The TT_SRPT pointer is at 0xC4 per the DVD-Video VMGI spec.
-    // (An informal '62-65' / 0x3E note seen elsewhere is wrong — do not use it.)
-    let tt_srpt_offset = table_offset(vmg_data, VMG_TT_SRPT_PTR)?;
-
-    // The whole file was read, so a TT_SRPT past its end does not exist.
-    if tt_srpt_offset + TT_SRPT_HEADER_LEN > vmg_data.len() {
-        return Err(Error::Ifo);
-    }
-
-    let mut table = parse_tt_srpt(vmg_data, tt_srpt_offset)?;
+    let tt_srpt_offset = table_offset(vmg, VMG_TT_SRPT_PTR)?;
+    let mut table = parse_tt_srpt(vmg, tt_srpt_offset)?;
     // A table with no title left is the caller's: it takes the whole BUP, navigation too.
     let mut bup = None;
     if !table.complete && !table.playback.is_empty() {
@@ -569,16 +381,10 @@ pub(crate) fn parse_vmg_with(
             }
         }
     }
-    let TtSrpt {
-        titles: title_set_map,
-        playback: title_playback,
-        mut complete,
-    } = table;
 
-    // Parse each VTS IFO
+    let mut complete = table.complete;
     let mut title_sets = Vec::new();
-    let mut skipped = 0usize;
-    for (&vts_number, titles_info) in &title_set_map {
+    for (&vts_number, titles_info) in &table.titles {
         match parse_vts(reader, udf, vts_number, titles_info) {
             Ok(ts) => {
                 if ts.titles.iter().any(DvdTitle::has_inverted_cell) {
@@ -590,11 +396,8 @@ pub(crate) fn parse_vmg_with(
             // A Stop or a dead bus is no placeholder title set: omitting it here would
             // silently truncate the scan.
             Err(e) if e.ends(reader) => return Err(e),
+            // Some discs list title sets that are not there.
             Err(e) => {
-                // Some discs carry placeholder TT_SRPT entries for title sets that
-                // aren't really there, so one failure isn't fatal — but it must not
-                // be silent, since swallowing it can hide many dropped titles.
-                skipped += 1;
                 complete = false;
                 tracing::warn!(
                     target: "titles",
@@ -603,17 +406,17 @@ pub(crate) fn parse_vmg_with(
                     error = %e,
                     "title set could not be parsed; its titles are omitted"
                 );
-                continue;
             }
         }
     }
 
+    let skipped = table.titles.len() - title_sets.len();
     if skipped > 0 {
         tracing::warn!(
             target: "titles",
             skipped,
             kept = title_sets.len(),
-            declared = title_set_map.len(),
+            declared = table.titles.len(),
             "some title sets were omitted from the scan"
         );
     }
@@ -623,25 +426,26 @@ pub(crate) fn parse_vmg_with(
         .map(|(data, at)| parse_txtdt_chapter_names(data, *at))
         .unwrap_or_default();
     if chapter_names.is_empty() {
-        chapter_names = parse_txtdt_chapter_names(vmg_data, tt_srpt_offset);
+        chapter_names = parse_txtdt_chapter_names(vmg, tt_srpt_offset);
     }
     Ok(DvdInfo {
         title_sets,
         chapter_names,
-        region_mask: vmg_data[VMG_REGION_MASK_OFFSET],
-        title_playback,
+        // VMG_CATEGORY is the u32 at 0x22; its second byte is the mask.
+        region_mask: vmg[0x23],
+        title_playback: table.playback,
         complete,
         bup_vmg: bup.map(|(data, _)| data),
     })
 }
 
-/// The VMG title table, in one walk.
+/// The VMG's title table.
 pub(crate) struct TtSrpt {
     /// Per title set, each title's (chapter_count, vts_title_number).
-    pub titles: std::collections::BTreeMap<u8, Vec<(u16, u8)>>,
-    /// Each title's playback type byte, keyed (vts_number, vts_title_num); duplicate
-    /// entries' bytes are OR-ed, so no entry's warning flag is lost.
-    pub playback: std::collections::BTreeMap<(u8, u8), u8>,
+    pub titles: BTreeMap<u8, Vec<(u16, u8)>>,
+    /// See [`DvdInfo::title_playback`]. The flags of duplicate entries are OR-ed, so that no
+    /// warning is lost.
+    pub playback: BTreeMap<(u8, u8), u8>,
     /// Every declared entry was read and kept: none past the cap or the table, none
     /// naming title set or title 0. A duplicate entry loses nothing.
     pub complete: bool,
@@ -693,10 +497,18 @@ fn fuller_bup_table(
     Ok(table.map(|(t, at)| (t, data, at)))
 }
 
-// Parses the VMG TT_SRPT. Clamps the declared entry count to MAX_TT_SRPT_TITLES and drops
-// duplicate (vts_number, vts_title_num) pairs, OR-ing their playback type flags.
-pub(crate) fn parse_tt_srpt(vmg_data: &[u8], tt_srpt_offset: usize) -> Result<TtSrpt> {
-    let declared = be_u16(vmg_data, tt_srpt_offset)? as usize;
+// How many titles the TT_SRPT at `at` declares, and the entries of them that the file holds, at
+// most as many as a DVD can have.
+fn tt_srpt_entries(vmg: &[u8], at: usize) -> Option<(usize, &[[u8; TT_SRPT_ENTRY_LEN]])> {
+    let (header, rest) = vmg.get(at..)?.split_at_checked(TT_SRPT_HEADER_LEN)?;
+    let declared = usize::from(be16(header, 0));
+    let entries = rest.as_chunks::<TT_SRPT_ENTRY_LEN>().0;
+    let held = entries.len().min(declared).min(MAX_TT_SRPT_TITLES);
+    Some((declared, &entries[..held]))
+}
+
+pub(crate) fn parse_tt_srpt(vmg: &[u8], at: usize) -> Result<TtSrpt> {
+    let (declared, entries) = tt_srpt_entries(vmg, at).ok_or(Error::Ifo)?;
     if declared > MAX_TT_SRPT_TITLES {
         tracing::warn!(
             target: "titles",
@@ -705,49 +517,34 @@ pub(crate) fn parse_tt_srpt(vmg_data: &[u8], tt_srpt_offset: usize) -> Result<Tt
             "TT_SRPT title count exceeds the DVD-Video maximum, clamping"
         );
     }
-    let num_titles = declared.min(MAX_TT_SRPT_TITLES);
-
-    let entries = vmg_data.get(tt_srpt_offset + TT_SRPT_HEADER_LEN..);
-    let entries = entries.unwrap_or_default().as_chunks::<TT_SRPT_ENTRY_LEN>();
-    let mut title_set_map: std::collections::BTreeMap<u8, Vec<(u16, u8)>> =
-        std::collections::BTreeMap::new();
-    let mut playback = std::collections::BTreeMap::new();
-    // A cut table: parse what we can.
-    let mut dropped = num_titles.saturating_sub(entries.0.len());
-
-    for entry in entries.0.iter().take(num_titles) {
-        let num_chapters = be16(entry, 2);
-        let vts_number = entry[TT_SRPT_VTSN];
-        let vts_title_num = entry[TT_SRPT_VTS_TTN];
-
-        // Both numbers are 1-based; a 0 title number would alias title 1's PGC.
-        if vts_number == 0 || vts_title_num == 0 {
+    let counted = declared.min(MAX_TT_SRPT_TITLES);
+    let mut dropped = counted - entries.len();
+    let mut titles: BTreeMap<u8, Vec<(u16, u8)>> = BTreeMap::new();
+    let mut playback = BTreeMap::new();
+    for entry in entries {
+        let (vts, title) = (entry[TT_SRPT_VTSN], entry[TT_SRPT_VTS_TTN]);
+        if vts == 0 || title == 0 {
             dropped += 1;
-            continue; // invalid
-        }
-        // A duplicate entry for the same VTS title adds only its warning flags.
-        let duplicate = playback.contains_key(&(vts_number, vts_title_num));
-        *playback.entry((vts_number, vts_title_num)).or_insert(0) |= entry[0];
-        if duplicate {
             continue;
         }
-
-        title_set_map
-            .entry(vts_number)
-            .or_default()
-            .push((num_chapters, vts_title_num));
+        match playback.entry((vts, title)) {
+            Entry::Occupied(mut first) => *first.get_mut() |= entry[0],
+            Entry::Vacant(new) => {
+                new.insert(entry[0]);
+                titles.entry(vts).or_default().push((be16(entry, 2), title));
+            }
+        }
     }
     if dropped > 0 {
         tracing::warn!(
             target: "titles",
             dropped,
-            declared = num_titles,
+            declared = counted,
             "TT_SRPT entries that name no title, or lie past the IFO, are dropped"
         );
     }
-
     Ok(TtSrpt {
-        titles: title_set_map,
+        titles,
         playback,
         complete: declared <= MAX_TT_SRPT_TITLES && dropped == 0,
     })
@@ -755,8 +552,8 @@ pub(crate) fn parse_tt_srpt(vmg_data: &[u8], tt_srpt_offset: usize) -> Result<Tt
 
 // ── Text data (chapter names) ───────────────────────────────────────────────
 
-// The text data manager (TXTDT_MG) has no public spec; this layout matches libdvdread's
-// partial structs and a disc dump. VMGI 0xD4 is its sector, relative to VIDEO_TS.IFO.
+// The text data manager (TXTDT_MG) has no public spec; this is the layout that discs have. Where
+// the VMG has its sector, counted from the start of the file (0: none).
 const TXTDT_MG_PTR: usize = 0xD4;
 // 12-byte id, u16 reserved, u16 unit count, u32 last byte; then 8-byte unit pointers
 // (u16 language, u8 reserved, u8 charset, u32 start byte from the TXTDT_MG).
@@ -771,31 +568,24 @@ const TXTDT_CHARSET_ISO8859_1: u8 = 0x11;
 // Longest name accepted; a missing terminator would otherwise swallow the table.
 const TXTDT_MAX_NAME: usize = 255;
 
-// Chapter names per TT_SRPT title, mapped to (vts_number, vts_title_num). A title
-// whose name count differs from its TT_SRPT chapter count is dropped rather than
-// risk naming the wrong chapters. Never fails: absent or bad text data is no names.
+// The chapter names of each title in the TT_SRPT at `tt_srpt`. A title with another number of
+// names than chapters gets none, rather than names on the wrong chapters. An entry may lack the
+// start sector at its end.
 fn parse_txtdt_chapter_names(
     vmg: &[u8],
-    tt_srpt_offset: usize,
-) -> std::collections::BTreeMap<(u8, u8), Vec<Option<String>>> {
-    let mut out = std::collections::BTreeMap::new();
-    let Some(text_titles) = txtdt_titles(vmg) else {
+    tt_srpt: usize,
+) -> BTreeMap<(u8, u8), Vec<Option<String>>> {
+    let mut out = BTreeMap::new();
+    let (Some(named), Some(declared)) = (txtdt_titles(vmg), be16_at(vmg, tt_srpt)) else {
         return out;
     };
-    let declared = be_u16(vmg, tt_srpt_offset).map_or(0, usize::from);
-    for (i, names) in text_titles
-        .into_iter()
-        .enumerate()
-        .take(declared.min(MAX_TT_SRPT_TITLES))
-    {
-        let e = tt_srpt_offset + TT_SRPT_HEADER_LEN + i * TT_SRPT_ENTRY_LEN;
-        let (Ok(chapters), Ok(vts), Ok(ttn)) = (
-            be_u16(vmg, e + 2),
-            byte_at(vmg, e + TT_SRPT_VTSN),
-            byte_at(vmg, e + TT_SRPT_VTS_TTN),
-        ) else {
-            break;
-        };
+    let entries = vmg[tt_srpt..].get(TT_SRPT_HEADER_LEN..).unwrap_or_default();
+    let entries = entries
+        .chunks(TT_SRPT_ENTRY_LEN)
+        .filter(|e| e.len() > TT_SRPT_VTS_TTN);
+    let entries = entries.take(usize::from(declared).min(MAX_TT_SRPT_TITLES));
+    for (i, (entry, names)) in entries.zip(named).enumerate() {
+        let chapters = be16(entry, 2);
         if names.len() != usize::from(chapters) {
             tracing::debug!(
                 target: "titles",
@@ -804,10 +594,9 @@ fn parse_txtdt_chapter_names(
                 names = names.len(),
                 "dvd text data chapter names do not match the title; ignored"
             );
-            continue;
-        }
-        if names.iter().any(Option::is_some) {
-            out.entry((vts, ttn)).or_insert(names);
+        } else if names.iter().any(Option::is_some) {
+            let title = (entry[TT_SRPT_VTSN], entry[TT_SRPT_VTS_TTN]);
+            out.entry(title).or_insert(names);
         }
     }
     out
@@ -816,33 +605,27 @@ fn parse_txtdt_chapter_names(
 // The first language unit's chapter names, grouped by title in text-data order. Every
 // read is bounded by the TXTDT_MG's own last byte and the IFO length.
 fn txtdt_titles(vmg: &[u8]) -> Option<Vec<Vec<Option<String>>>> {
-    let sector = be_u32(vmg, TXTDT_MG_PTR).ok()?;
-    if sector == 0 {
-        return None;
-    }
+    let sector = be32_at(vmg, TXTDT_MG_PTR).filter(|&s| s != 0)?;
     let mg = (sector as usize).checked_mul(SECTOR_BYTES)?;
-    let last = be_u32(vmg, mg.checked_add(0x10)?).ok()? as usize;
+    let last = be32_at(vmg, mg.checked_add(0x10)?)? as usize;
     let end = mg.checked_add(last)?.saturating_add(1).min(vmg.len());
     let data = vmg.get(mg..end)?;
-    if be_u16(data, 0x0E).ok()? == 0 {
+    if be16_at(data, 0x0E)? == 0 {
         return None;
     }
-    let charset = byte_at(data, TXTDT_MG_HDR + 3).ok()?;
-    let lu = be_u32(data, TXTDT_MG_HDR + 4).ok()? as usize;
-    let base = lu.checked_add(TXTDT_LU_ITEMS)?;
-    let items = usize::from(be_u16(data, base).ok()?) / 2;
+    let charset = *data.get(TXTDT_MG_HDR + 3)?;
+    let unit = be32_at(data, TXTDT_MG_HDR + 4)? as usize;
+    let base = unit.checked_add(TXTDT_LU_ITEMS)?;
+    let count = usize::from(be16_at(data, base)?) / 2;
+    let items = data.get(base + 4..).unwrap_or_default().as_chunks::<8>().0;
 
     let mut titles: Vec<Vec<Option<String>>> = Vec::new();
-    for i in 0..items {
-        let item = base + 4 + i * 8;
-        let (Ok(kind), Ok(off)) = (byte_at(data, item), be_u16(data, item + 6)) else {
-            break;
-        };
-        match kind {
+    for item in items.iter().take(count) {
+        match item[0] {
             TXTDT_ITEM_TITLE => titles.push(Vec::new()),
             TXTDT_ITEM_CHAPTER => {
                 if let Some(t) = titles.last_mut() {
-                    t.push(txtdt_name(data, base + usize::from(off), charset));
+                    t.push(txtdt_name(data, base + usize::from(be16(item, 6)), charset));
                 }
             }
             _ => {}
@@ -857,15 +640,9 @@ fn txtdt_name(data: &[u8], at: usize, charset: u8) -> Option<String> {
     // Never look past the longest name: thousands of items can share one unterminated run.
     let raw = data.get(at..)?;
     let raw = &raw[..raw.len().min(TXTDT_MAX_NAME + 1)];
-    let raw = &raw[..raw
-        .iter()
-        .position(|&b| b == b'\t' || b == 0)
-        .unwrap_or(raw.len())];
-    if raw.len() > TXTDT_MAX_NAME {
-        return None;
-    }
+    let raw = raw.split(|&b| b == b'\t' || b == 0).next()?;
     let latin1 = matches!(charset, TXTDT_CHARSET_ISO646 | TXTDT_CHARSET_ISO8859_1);
-    if !latin1 && !raw.is_ascii() {
+    if raw.len() > TXTDT_MAX_NAME || !(latin1 || raw.is_ascii()) {
         return None;
     }
     let name: String = raw.iter().map(|&b| char::from(b)).collect();
@@ -876,41 +653,7 @@ fn txtdt_name(data: &[u8], at: usize, charset: u8) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-// Builds a one-language TXTDT_MG of `(kind, text)` items in the layout parsed above.
-#[cfg(any(test, feature = "test-util"))]
-pub fn build_txtdt_mg(charset: u8, items: &[(u8, &[u8])]) -> Vec<u8> {
-    let lu = TXTDT_MG_HDR + 8;
-    let base = lu + TXTDT_LU_ITEMS;
-    let mut d = vec![0u8; base + 4 + items.len() * 8];
-    d[0x0E..0x10].copy_from_slice(&1u16.to_be_bytes());
-    d[TXTDT_MG_HDR + 3] = charset;
-    d[TXTDT_MG_HDR + 4..TXTDT_MG_HDR + 8].copy_from_slice(&(lu as u32).to_be_bytes());
-    d[base..base + 2].copy_from_slice(&(items.len() as u16 * 2).to_be_bytes());
-    for (i, (kind, text)) in items.iter().enumerate() {
-        let item = base + 4 + i * 8;
-        let off = (d.len() - base) as u16;
-        d[item] = *kind;
-        d[item + 4] = 0x30;
-        d[item + 6..item + 8].copy_from_slice(&off.to_be_bytes());
-        d.extend_from_slice(text);
-        d.push(b'\t');
-    }
-    let last = (d.len() - 1) as u32;
-    d[0x10..0x14].copy_from_slice(&last.to_be_bytes());
-    d
-}
-
-// Appends `txtdt` to a VMG at the next sector boundary and points 0xD4 at it.
-#[cfg(any(test, feature = "test-util"))]
-pub fn with_txtdt(mut vmg: Vec<u8>, txtdt: &[u8]) -> Vec<u8> {
-    let sector = vmg.len().div_ceil(SECTOR_BYTES);
-    vmg.resize(sector * SECTOR_BYTES, 0);
-    vmg[TXTDT_MG_PTR..TXTDT_MG_PTR + 4].copy_from_slice(&(sector as u32).to_be_bytes());
-    vmg.extend_from_slice(txtdt);
-    vmg
-}
-
-// ── VTS parser ──────────────────────────────────────────────────────────────
+// ── VTS_xx_0.IFO ────────────────────────────────────────────────────────────
 
 /// Parse VTS_XX_0.IFO for one title set, falling back to its VTS_XX_0.BUP copy when the IFO
 /// fails, keeps fewer titles than `titles_info` declares, has a title with no cells or with cut or
@@ -924,43 +667,34 @@ fn parse_vts(
     vts_number: u8,
     titles_info: &[(u16, u8)],
 ) -> Result<DvdTitleSet> {
-    let path = format!("/VIDEO_TS/VTS_{vts_number:02}_0.IFO");
-    let mut partial = None;
-    let mut err = None;
     // Titles kept, then those whose PGC the part table proved, then those with all their cells (a
     // title without any may have a damaged PGC), then those whose part list reads.
     let rank = |ts: &DvdTitleSet| {
-        (
-            ts.titles.len(),
-            ts.titles.iter().filter(|t| t.mapped).count(),
-            ts.titles.iter().filter(|t| t.whole()).count(),
-            ts.titles.iter().filter(|t| t.pgcs > 0).count(),
-        )
+        let count = |has: fn(&DvdTitle) -> bool| ts.titles.iter().filter(|t| has(t)).count();
+        let (mapped, whole) = (count(|t| t.mapped), count(DvdTitle::whole));
+        (ts.titles.len(), mapped, whole, count(|t| t.pgcs > 0))
     };
     let all = titles_info.len();
-    let want = (all, all, all, all);
-    match parse_vts_file(reader, udf, &path, &path, vts_number, titles_info) {
-        Ok(ts) if rank(&ts) >= want => return Ok(ts),
-        Ok(ts) => partial = Some(ts),
+    let ifo = match parse_vts_file(reader, udf, "IFO", vts_number, titles_info) {
+        Ok(ts) if rank(&ts) >= (all, all, all, all) => return Ok(ts),
         Err(e) if e.ends(reader) => return Err(e),
-        Err(e) => err = Some(e),
-    }
-    let bup = format!("/VIDEO_TS/VTS_{vts_number:02}_0.BUP");
-    let used = match parse_vts_file(reader, udf, &bup, &path, vts_number, titles_info) {
-        Ok(ts) if partial.as_ref().is_none_or(|p| rank(&ts) > rank(p)) => {
+        ifo => ifo,
+    };
+    let used = match parse_vts_file(reader, udf, "BUP", vts_number, titles_info) {
+        Err(e) if e.ends(reader) => return Err(e),
+        Ok(bup) if ifo.as_ref().ok().is_none_or(|i| rank(&bup) > rank(i)) => {
             tracing::warn!(
                 target: "titles",
                 vts = vts_number,
-                error = err.as_ref().map(tracing::field::display),
+                error = ifo.as_ref().err().map(tracing::field::display),
                 "VTS IFO bad; using BUP"
             );
-            ts
+            bup
         }
-        Err(e) if e.ends(reader) => return Err(e),
-        other => {
+        bup => {
             // The same fault in both is said once, by the caller.
-            if let Err(e) = &other
-                && err.as_ref().is_none_or(|i| !i.is_like(e))
+            if let Err(e) = &bup
+                && ifo.as_ref().err().is_none_or(|i| !i.is_like(e))
             {
                 tracing::warn!(
                     target: "titles",
@@ -969,14 +703,10 @@ fn parse_vts(
                     "VTS IFO incomplete or damaged, and its BUP cannot be used"
                 );
             }
-            match (partial, err) {
-                (Some(ts), _) => ts,
-                (None, Some(e)) => return Err(e),
-                (None, None) => return Err(Error::Ifo),
-            }
+            ifo?
         }
     };
-    if rank(&used).1 < used.titles.len() {
+    if used.titles.iter().any(|t| !t.mapped) {
         tracing::warn!(target: "titles", vts = vts_number, "the part table in use does not place every title; the rest are matched to PGCs by position");
     } else if used.titles.iter().any(|t| t.pgcs == 0) {
         tracing::warn!(target: "titles", vts = vts_number, "a title's part list in use is unreadable; it may start early or miss later parts");
@@ -987,256 +717,137 @@ fn parse_vts(
     Ok(used)
 }
 
-// Parses the IFO bytes at `src` (IFO or BUP). Cell sectors are relative to the IFO's LBA, so
-// `ifo_path` anchors the title VOBS even when the bytes come from the BUP.
+// Parses one copy of a title set's IFO: `copy` is its extension, IFO or BUP.
 fn parse_vts_file(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
-    src: &str,
-    ifo_path: &str,
+    copy: &str,
     vts_number: u8,
     titles_info: &[(u16, u8)],
 ) -> Result<DvdTitleSet> {
-    let path = ifo_path;
-    let vts_data = udf.read_file(reader, src)?;
-
-    // Need at least 0x204 bytes for header fields
-    if vts_data.len() < 0x204 || !vts_data.starts_with(VTS_MAGIC) {
+    let path = |file: &str| format!("/VIDEO_TS/VTS_{vts_number:02}_{file}");
+    let vts = udf.read_file(reader, &path(&format!("0.{copy}")))?;
+    if vts.len() < 0x204 || !vts.starts_with(b"DVDVIDEO-VTS") {
         return Err(Error::Ifo);
     }
 
-    // VTSI_MAT (VTS_xx_0.IFO header) field offsets — fixed by the DVD-Video
-    // spec (the VTSI management table). The offsets are constant; the sector
-    // values they point to are per-disc.
-    const VTSTT_VOBS_OFFSET: usize = 0xC4; // VTS title VOBS start sector (feature)
-    const VTS_PTT_SRPT_OFFSET: usize = 0xC8; // VTS_PTT_SRPT sector pointer
-    const VTS_PGCIT_OFFSET: usize = 0xCC; // VTS_PGCIT sector pointer
-
-    // First sector of the VTS **Title** VOBS (`vtstt_vobs`), which PGC cell extents
-    // are relative to (offset 0xC0/`vtsm_vobs` is the *menu* VOBS, not the movie).
-    // It's relative to this IFO file, so rebase by the IFO's on-disc LBA (UDF FS).
-    let vtstt_vobs = be_u32(&vts_data, VTSTT_VOBS_OFFSET)?;
-    let vob_start_sector = match udf.file_start_lba(reader, path).map_err(Error::from) {
-        Ok(ifo_lba) => ifo_lba.saturating_add(vtstt_vobs),
-        Err(e) if src == ifo_path || e.ends(reader) => return Err(e),
+    // Cells count from the title VOBs, which the u32 at 0xC4 places from the IFO (0xC0 is the
+    // menu's). That is the IFO itself, also when its copy is read.
+    let title_vobs = be32(&vts, 0xC4);
+    let vob_start_sector = match udf
+        .file_start_lba(reader, &path("0.IFO"))
+        .map_err(Error::from)
+    {
+        Ok(ifo_lba) => ifo_lba.saturating_add(title_vobs),
+        Err(e) if copy == "IFO" || e.ends(reader) => return Err(e),
         // The IFO's place on the disc is lost with it: the title VOBS starts at its first VOB.
         Err(e) => {
             tracing::warn!(target: "titles", vts = vts_number, error = %e, "VTS IFO not located; using its first VOB's place");
-            udf.file_start_lba(reader, &format!("/VIDEO_TS/VTS_{vts_number:02}_1.VOB"))?
+            udf.file_start_lba(reader, &path("1.VOB"))?
         }
     };
 
-    // Video attributes at offset 0x200 (2 bytes)
-    let video = parse_video_attr(&vts_data)?;
-
-    // A u16 BE count, at most `cap`, then that many blocks of `len` bytes: where each one that the
-    // file holds whole is.
-    let blocks = |count_at: usize, cap: usize, len: usize| {
-        let n = be16_at(&vts_data, count_at).map_or(0, usize::from).min(cap);
-        let held = vts_data.len().saturating_sub(count_at + 2) / len;
-        (0..n.min(held)).map(move |i| count_at + 2 + i * len)
-    };
-    // Audio streams: count at 0x202, then 8 bytes each starting at 0x204
-    let audio_streams = blocks(0x202, 8, 8)
-        .map(|at| parse_audio_attr(&vts_data, at))
-        .collect::<Result<Vec<_>>>()?;
-    // Subtitle streams: count at 0x254, then 6 bytes each starting at 0x256
-    let subtitle_streams = blocks(0x254, 32, 6)
-        .map(|at| parse_subtitle_attr(&vts_data, at))
-        .collect::<Result<Vec<_>>>()?;
-
-    // PTT_SRPT maps each title number to its PGC; sector 0 means absent.
-    let pgcit_offset = table_offset(&vts_data, VTS_PGCIT_OFFSET)?;
-    let ptt_offset = table_offset(&vts_data, VTS_PTT_SRPT_OFFSET)?;
-    let titles = parse_pgcit(&vts_data, pgcit_offset, ptt_offset, titles_info)?;
-
+    let audio = attribute_blocks::<8>(&vts, 0x202, 8);
+    let subtitles = attribute_blocks::<6>(&vts, 0x254, 32);
+    let pgcit = table_offset(&vts, 0xCC)?;
+    let ptt_srpt = table_offset(&vts, 0xC8)?;
     Ok(DvdTitleSet {
         vts_number,
         vob_start_sector,
-        video,
-        audio_streams,
-        subtitle_streams,
-        titles,
+        video: video_attr(vts[0x200], vts[0x201]),
+        audio_streams: (audio.iter())
+            .map(|a| parse_audio_attr(a, 0))
+            .collect::<Result<_>>()?,
+        subtitle_streams: (subtitles.iter())
+            .map(|s| DvdSubtitleAttr {
+                language: language(&s[2..4]),
+                code_extension: s[5],
+            })
+            .collect(),
+        titles: parse_pgcit(&vts, pgcit, ptt_srpt, titles_info)?,
     })
 }
 
-// ── Attribute parsers ───────────────────────────────────────────────────────
-
-// VTS_V_ATR byte 0: bits 7-6 mpeg_version | 5-4 video_format | 3-2
-// display_aspect | 1-0 permitted_df (the earlier bug misread bits 1-0).
-const V_ATR_VIDEO_FORMAT_SHIFT: u8 = 4;
-const V_ATR_ASPECT_SHIFT: u8 = 2;
-const V_ATR_FIELD_MASK: u8 = 0x03;
-// video_format field values (2/3 are reserved → parsed as NTSC).
-#[doc(hidden)]
-pub const VIDEO_FORMAT_NTSC: u8 = 0;
-#[doc(hidden)]
-pub const VIDEO_FORMAT_PAL: u8 = 1;
-// display_aspect_ratio field values (1/2 are reserved → parsed as 4:3).
-#[doc(hidden)]
-pub const ASPECT_4X3: u8 = 0;
-#[doc(hidden)]
-pub const ASPECT_16X9: u8 = 3;
-
-// Composes a VTS_V_ATR byte 0 from its video_format/display_aspect fields,
-// mirroring parse_video_attr's layout. Test-only, for self-documenting fixtures.
-#[cfg(any(test, feature = "test-util"))]
-pub fn v_atr_byte(video_format: u8, display_aspect: u8) -> u8 {
-    // mpeg_version = 1: an MPEG-2 stream's.
-    0x40 | (video_format << V_ATR_VIDEO_FORMAT_SHIFT) | (display_aspect << V_ATR_ASPECT_SHIFT)
+// A u16 count at `at`, then that many blocks of `N` bytes: those the file holds, at most `cap`.
+fn attribute_blocks<const N: usize>(vts: &[u8], at: usize, cap: usize) -> &[[u8; N]] {
+    let count = be16_at(vts, at).map_or(0, usize::from);
+    let blocks = vts.get(at + 2..).unwrap_or_default().as_chunks::<N>().0;
+    &blocks[..blocks.len().min(count).min(cap)]
 }
 
-/// Parse video attributes from VTS header offset 0x200.
-fn parse_video_attr(data: &[u8]) -> Result<DvdVideoAttr> {
-    let b0 = byte_at(data, 0x200)?;
-
-    // video_format (bits 5-4): NTSC / PAL; reserved values (2/3) → NTSC.
-    let standard = match (b0 >> V_ATR_VIDEO_FORMAT_SHIFT) & V_ATR_FIELD_MASK {
-        VIDEO_FORMAT_PAL => TvSystem::Pal,
-        VIDEO_FORMAT_NTSC => TvSystem::Ntsc,
-        _ => TvSystem::Ntsc,
+// VTS_V_ATR. Its first byte has the MPEG version (bits 7-6), the TV system (5-4), the display
+// aspect (3-2) and how a 4:3 screen may show it (1-0); bits 3-2 of the second the picture size.
+fn video_attr(b0: u8, b1: u8) -> DvdVideoAttr {
+    let (standard, resolution) = match (b0 >> 4) & 0x03 {
+        1 => (TvSystem::Pal, Resolution::R576i),
+        _ => (TvSystem::Ntsc, Resolution::R480i),
     };
-
-    // display_aspect_ratio (bits 3-2): 4:3 / 16:9; reserved values (1/2) → 4:3.
-    let aspect = match (b0 >> V_ATR_ASPECT_SHIFT) & V_ATR_FIELD_MASK {
-        ASPECT_16X9 => DvdAspect::R16x9,
-        ASPECT_4X3 => DvdAspect::R4x3,
+    let aspect = match (b0 >> 2) & 0x03 {
+        3 => DvdAspect::R16x9,
         _ => DvdAspect::R4x3,
     };
-
-    let resolution = match standard {
-        TvSystem::Pal => Resolution::R576i,
-        TvSystem::Ntsc => Resolution::R480i,
-    };
-
-    // Bits 7-6: mpeg_version, 0 = MPEG-1. Two zero bytes are "unspecified" (libdvdread), and
-    // DVD video is then taken as MPEG-2.
-    let b1 = data.get(0x201).copied().unwrap_or(0);
+    // Version 0 is MPEG-1, but two zero bytes say nothing, and DVD video is then MPEG-2.
     let codec = match b0 >> 6 == 0 && (b0, b1) != (0, 0) {
         true => Codec::Mpeg1,
         false => Codec::Mpeg2,
     };
     // Sizes 1-3 are narrower or half height, and `Resolution` has no name for them.
-    let picture_size = (b1 >> 2) & V_ATR_FIELD_MASK;
+    let picture_size = (b1 >> 2) & 0x03;
     if picture_size != 0 {
         tracing::warn!(target: "titles", picture_size, "DVD video is not full size; it is listed as full size");
     }
-
-    Ok(DvdVideoAttr {
+    DvdVideoAttr {
         codec,
         resolution,
         aspect,
         standard,
-    })
+    }
 }
 
-// Parses one audio stream attribute block (8 bytes at `offset`). libfreemkv's MKV
-// tests call it too.
+/// Parses the 8 bytes at `offset` that describe an audio stream. `Err` when `data` ends in them.
 #[doc(hidden)]
 pub fn parse_audio_attr(data: &[u8], offset: usize) -> Result<DvdAudioAttr> {
-    let b0 = byte_at(data, offset)?;
-    let b1 = byte_at(data, offset + 1)?;
-
-    let coding_mode = (b0 >> 5) & 0x07;
-    // Modes 2 and 3 are both MPEG audio Layer II (3 adds the multichannel
-    // extension), so both map to Codec::Mp2.
-    let codec = match coding_mode {
-        0 => Codec::Ac3,
-        2 | 3 => Codec::Mp2,
-        4 => Codec::Lpcm,
-        6 => Codec::Dts,
-        _ => Codec::Unknown(coding_mode),
-    };
-
-    let sample_rate_flag = (b1 >> 4) & 0x03; // sample_frequency: byte 1 bits 5-4 (DVD-Video audio attributes)
-    let sample_rate = match sample_rate_flag {
-        0 => 48000,
-        1 => 96000,
-        _ => 48000,
-    };
-
-    let channels = (b1 & 0x07) + 1; // (channels - 1) in low 3 bits of byte 1
-
-    // Language code: bytes 2-3 as ISO 639-1 (the DVD-Video spec's form).
-    let lang_bytes = sub_slice(data, offset + 2, 2)?;
-    let language = dvd_lang_to_iso639_2(&parse_raw_dvd_lang_bytes(lang_bytes));
-
+    let block = data.get(offset..).and_then(|d| d.first_chunk::<8>());
+    let b = block.ok_or(Error::Ifo)?;
+    let coding_mode = b[0] >> 5;
     Ok(DvdAudioAttr {
-        codec,
-        channels,
-        sample_rate,
-        language,
+        codec: match coding_mode {
+            0 => Codec::Ac3,
+            2 | 3 => Codec::Mp2,
+            4 => Codec::Lpcm,
+            6 => Codec::Dts,
+            _ => Codec::Unknown(coding_mode),
+        },
+        channels: (b[1] & 0x07) + 1,
+        sample_rate: match (b[1] >> 4) & 0x03 {
+            1 => 96000,
+            _ => 48000,
+        },
+        language: language(&b[2..4]),
         mpeg_ext: coding_mode == 3,
-        code_extension: code_extension_at(data, offset),
+        code_extension: b[5],
     })
 }
 
-/// The on-wire `private_stream_1` sub-stream id of physical audio stream `n` (0..=7):
-/// AC-3 `0x80|n`, DTS `0x88|n`, LPCM `0xA0|n`; `None` for MPEG audio (its own PES id).
-pub(crate) fn audio_sub_stream_id(codec: Codec, n: u8) -> Option<u8> {
-    match codec {
-        Codec::Ac3 => Some(0x80 | n), // VLC ps.h: "( i_id&0xf8 ) == 0x80 || /* 0x80 -> 0x87 */"
-        Codec::Dts => Some(0x88 | n), // VLC ps.h: "( i_id&0xf8 ) == 0x88 || /* 0x88 -> 0x8f"
-        Codec::Lpcm => Some(0xA0 | n), // mpucoder LPCM: "1010 0***b *** = Audio stream number"
-        _ => None,
-    }
-}
-
-/// The routing PID of physical audio stream `n` (0..=7), shared with the demuxer's
-/// `dvd_pid()`: `0xBD00 | sub-id` on `private_stream_1`, or MPEG audio's own PES id `0xC0|n`.
-#[doc(hidden)]
-pub fn audio_pid(codec: Codec, n: u8) -> Option<u16> {
-    match codec {
-        // mpucoder PES: "0xC0 - 0xDF MPEG-1 or MPEG-2 audio stream number x xxxx".
-        Codec::Mp2 => crate::dvd_streams::dvd_mpeg_audio_pid(0xC0 | n),
-        _ => audio_sub_stream_id(codec, n).and_then(crate::dvd_streams::dvd_audio_pid),
-    }
-}
-
-/// The physical stream number (0..=7) of one PGC_AST_CTL entry, or `None` when the
-/// stream is absent from the PGC. Bits 14-11 are reserved (libdvdnav masks `& 0x07`).
-#[doc(hidden)]
-pub fn audio_stream_number(ctl: u16) -> Option<u8> {
-    // libdvdnav vm_get_audio_stream: "if((vm->state).pgc->audio_control[audioN] & (1<<15))"
-    // then "streamN = ((vm->state).pgc->audio_control[audioN] >> 8) & 0x07;".
-    (ctl & 0x8000 != 0).then_some(((ctl >> 8) & 0x07) as u8)
-}
-
-/// Parse one subtitle stream attribute block (6 bytes at `offset`).
-fn parse_subtitle_attr(data: &[u8], offset: usize) -> Result<DvdSubtitleAttr> {
-    // Language code: bytes 2-3 as ISO 639-1 (the DVD-Video spec's form).
-    let lang_bytes = sub_slice(data, offset + 2, 2)?;
-    let language = dvd_lang_to_iso639_2(&parse_raw_dvd_lang_bytes(lang_bytes));
-
-    Ok(DvdSubtitleAttr {
-        language,
-        code_extension: code_extension_at(data, offset),
-    })
-}
-
-// Decodes the raw 2-byte on-disc language code: its ASCII letters and digits, so a valid code
-// verbatim, and nothing for all-zero, which means unspecified.
-fn parse_raw_dvd_lang_bytes(lang_bytes: &[u8]) -> String {
-    let text = lang_bytes.iter().filter(|b| b.is_ascii_alphanumeric());
-    text.map(|&b| char::from(b)).collect()
-}
-
-// Converts a DVD IFO audio/subtitle language code (ISO 639-1, or empty) to ISO 639-2 for
-// Matroska/MP4 language fields; unrecognized/empty -> "und".
-fn dvd_lang_to_iso639_2(raw: &str) -> String {
-    crate::language::iso639_1_to_iso639_2(raw)
+// A stream's language, which the disc gives as ISO 639-1 or leaves at zero, as ISO 639-2.
+fn language(code: &[u8]) -> String {
+    std::str::from_utf8(code)
+        .ok()
+        .and_then(crate::language::iso639_1_to_iso639_2)
         .unwrap_or("und")
         .to_string()
 }
 
-// ── PGC parser ──────────────────────────────────────────────────────────────
+// ── Program chains ──────────────────────────────────────────────────────────
 
-// PGC fields (libdvdread pgc_t): the next PGC's number, and the playback mode (0 = in order).
+// Where a PGC has the number of the next one, its playback mode (0: in order), and the u16
+// offsets, from its own start, of its program map and its cells.
 const PGC_NEXT_PGCN: usize = 0x9C;
 const PGC_PG_PLAYBACK_MODE: usize = 0xA2;
-// Its u16 table offsets, from the PGC's start: program map, cell playback.
 const PGC_PGM_MAP_PTR: usize = 0xE6;
 const PGC_CELL_PLAYBACK_PTR: usize = 0xE8;
+// To the end of its last fixed field.
+const PGC_MIN_LEN: usize = 0xEA;
 
 // One entry of the cell playback table.
 const CELL_PLAYBACK_LEN: usize = 24;
@@ -1282,17 +893,11 @@ fn ptt_srpt_parts(data: &[u8], ptt_offset: usize, ttn: u8) -> Option<Vec<(u16, u
     Some(entries.iter().map(|e| (be16(e, 0), be16(e, 2))).collect())
 }
 
-// Distinct PGCs title `ttn`'s part-of-title entries point at, 0 when unreadable. A title
-// split across PGCs is read from its first PGC only; the caller warns on > 1.
-fn ptt_srpt_pgc_count(data: &[u8], ptt_offset: usize, ttn: u8) -> usize {
-    let mut pgcns: Vec<u16> = ptt_srpt_parts(data, ptt_offset, ttn)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(pgcn, _)| pgcn)
-        .collect();
-    pgcns.sort_unstable();
-    pgcns.dedup();
-    pgcns.len()
+// Where PGC `index` (from 0) of the VTS_PGCIT at `pgcit` is. Its entries of 8 bytes follow a
+// header of 8, and end with the PGC's offset from the table.
+fn pgc_offset(data: &[u8], pgcit: usize, index: usize) -> Option<usize> {
+    let entry = pgcit.checked_add(8 + index * 8)?;
+    pgcit.checked_add(be32_at(data, entry + 4)? as usize)
 }
 
 // PGCs a title's reach may span; past this it is unknown (bounds hostile chains).
@@ -1300,18 +905,12 @@ const MAX_REACH_PGCS: usize = 256;
 // Distinct `beyond` ranges a title's reach may hold; past this it is unknown.
 const MAX_REACH_CELLS: usize = 4 * MAX_REACH_PGCS;
 
-// A cell's sector count, `first..=last` saturating: the one rule for extents and reach.
-#[doc(hidden)]
-pub fn cell_sectors(first: u32, last: u32) -> u32 {
-    last.saturating_sub(first).saturating_add(1)
-}
-
 // `DvdTitle::reach`: the PGCs the parts name (none read: unknown) and their NextPGCN
 // chains, each in cell order (PGC mode 0), uncut, no cell inverted, commands never leaving it,
 // acyclic, and no part links between PGCs. `own` is the title's PGC (0-based).
 fn title_reach(
     data: &[u8],
-    pgcit_offset: usize,
+    pgcit: usize,
     num_pgcs: usize,
     own: usize,
     parts: Option<&[(u16, u16)]>,
@@ -1321,32 +920,31 @@ fn title_reach(
         .collect::<Option<_>>()?;
     pgcs.sort_unstable();
     pgcs.dedup();
-    let mut next = std::collections::HashMap::new();
+    let mut next = HashMap::new();
     let (mut secs, mut sectors, mut by_part) = (0.0, 0u64, false);
     let mut beyond = Vec::new();
     let mut i = 0;
-    while let Some(&pgc) = pgcs.get(i) {
+    while let Some(&index) = pgcs.get(i) {
         i += 1;
-        if pgc >= num_pgcs || pgcs.len() > MAX_REACH_PGCS {
+        if index >= num_pgcs || pgcs.len() > MAX_REACH_PGCS {
             return None;
         }
-        let entry = pgcit_offset.checked_add(8 + pgc * 8)?;
-        let offset = pgcit_offset.checked_add(be_u32(data, entry + 4).ok()? as usize)?;
+        let offset = pgc_offset(data, pgcit, index)?;
         let title = parse_pgc(data, offset, 0).ok()?;
-        by_part |= command_flow_in_order(data, offset)?;
-        if title.truncated || title.has_inverted_cell() || data[offset + PGC_PG_PLAYBACK_MODE] != 0
-        {
+        let pgc = &data[offset..];
+        by_part |= command_flow_in_order(pgc)?;
+        if title.truncated || title.has_inverted_cell() || pgc[PGC_PG_PLAYBACK_MODE] != 0 {
             return None;
         }
-        let to = usize::from(be16(data, offset + PGC_NEXT_PGCN)).checked_sub(1);
+        let to = usize::from(be16(pgc, PGC_NEXT_PGCN)).checked_sub(1);
         if let Some(to) = to
             && !pgcs.contains(&to)
         {
             pgcs.push(to);
         }
-        next.insert(pgc, to);
+        next.insert(index, to);
         secs += title.duration_secs;
-        if pgc != own {
+        if index != own {
             beyond.extend(title.cells.iter().map(|c| (c.first_sector, c.last_sector)));
             beyond.sort_unstable();
             beyond.dedup();
@@ -1354,17 +952,15 @@ fn title_reach(
                 return None;
             }
         }
-        for cell in &title.cells {
-            if !CellCategory::decode(cell.category).is_secondary_block_piece() {
-                let n = cell_sectors(cell.first_sector, cell.last_sector);
-                sectors = sectors.saturating_add(u64::from(n));
-            }
+        for cell in title.cells.iter().filter(|c| !c.other_angle()) {
+            let n = cell_sectors(cell.first_sector, cell.last_sector);
+            sectors = sectors.saturating_add(u64::from(n));
         }
     }
     // A chain that loops plays without end.
-    let mut done = std::collections::HashSet::new();
+    let mut done = HashSet::new();
     for &start in &pgcs {
-        let mut path = std::collections::HashSet::new();
+        let mut path = HashSet::new();
         let mut at = Some(start);
         while let Some(pgc) = at.filter(|p| !done.contains(p)) {
             if !path.insert(pgc) {
@@ -1381,40 +977,24 @@ fn title_reach(
     })
 }
 
-/// Parse VTS_PGCIT (Program Chain Information Table) to extract titles.
-/// `ptt_offset` is the VTS_PTT_SRPT byte offset (0 = absent).
+/// The titles of `titles_info` (chapters, TTN) from the VTS_PGCIT and VTS_PTT_SRPT (0: absent) at
+/// these offsets. One that cannot be read is left out, with a warning.
 pub(crate) fn parse_pgcit(
     data: &[u8],
-    pgcit_offset: usize,
-    ptt_offset: usize,
+    pgcit: usize,
+    ptt_srpt: usize,
     titles_info: &[(u16, u8)],
 ) -> Result<Vec<DvdTitle>> {
-    if pgcit_offset
-        .checked_add(8)
-        .is_none_or(|end| end > data.len())
-    {
-        return Err(Error::Ifo);
-    }
-
-    let num_pgcs = be_u16(data, pgcit_offset)?;
-
-    // PGC info entries start at pgcit_offset + 8, each 8 bytes
-    let entries_start = pgcit_offset + 8;
+    let header = data.get(pgcit..).and_then(|d| d.first_chunk::<8>());
+    let num_pgcs = usize::from(be16(header.ok_or(Error::Ifo)?, 0));
 
     let mut titles = Vec::new();
-    // Every `continue` below drops a title the user will never see and must not
-    // be silent: `parse_vmg_with` warns per skipped title SET, but this was the
-    // remaining place a disc could quietly report fewer titles than it has.
-    let mut skipped = 0usize;
-
     for &(chapter_count, vts_title_num) in titles_info {
         // TTN -> PGC goes through PTT_SRPT (mandatory in VTSI). When it does not name a PGC
         // in the table, the title is still listed 1:1 (TTN is 1-based), but unproven.
-        let mapped =
-            ptt_srpt_pgc_index(data, ptt_offset, vts_title_num).filter(|&i| i < num_pgcs as usize);
+        let mapped = ptt_srpt_pgc_index(data, ptt_srpt, vts_title_num).filter(|&i| i < num_pgcs);
         let pgc_index = mapped.unwrap_or(vts_title_num.saturating_sub(1) as usize);
-        if pgc_index >= num_pgcs as usize {
-            skipped += 1;
+        if pgc_index >= num_pgcs {
             tracing::warn!(
                 target: "titles",
                 pgc_index,
@@ -1423,67 +1003,43 @@ pub(crate) fn parse_pgcit(
             );
             continue;
         }
-
-        // Warned once per disc by the DVD scan, which sees every title set.
-        let pgcs = ptt_srpt_pgc_count(data, ptt_offset, vts_title_num);
-        let parts = ptt_srpt_parts(data, ptt_offset, vts_title_num);
-        let reach = mapped.and_then(|own| {
-            title_reach(data, pgcit_offset, num_pgcs.into(), own, parts.as_deref())
-        });
-        let entry_offset = entries_start + pgc_index * 8;
-        if entry_offset + 8 > data.len() {
-            skipped += 1;
+        let Some(offset) = pgc_offset(data, pgcit, pgc_index) else {
             tracing::warn!(
                 target: "titles",
                 pgc_index,
-                entry_offset,
                 len = data.len(),
                 "PGC entry table is truncated; this title is omitted"
             );
             continue;
-        }
+        };
 
-        // PGC byte offset relative to VTS_PGCIT start
-        let pgc_byte_offset = be_u32(data, entry_offset + 4)? as usize;
-        let pgc_abs = pgcit_offset
-            .checked_add(pgc_byte_offset)
-            .ok_or(Error::Ifo)?;
-
-        match parse_title_pgc(data, pgc_abs, chapter_count, pgcs == 1) {
+        let parts = ptt_srpt_parts(data, ptt_srpt, vts_title_num);
+        let pgcns: BTreeSet<u16> = parts.iter().flatten().map(|part| part.0).collect();
+        match parse_title_pgc(data, offset, chapter_count, pgcns.len() == 1) {
             Ok(mut title) => {
-                // Stamp the REAL title number so downstream nav joins survive a
-                // dropped sibling PGC (position in `titles` is not vts_title_num).
                 title.vts_title_num = vts_title_num;
-                title.pgcs = pgcs;
+                title.pgcs = pgcns.len();
                 title.mapped = mapped.is_some();
-                title.reach = reach;
-                match parts {
-                    Some(parts) if mapped.is_some() => {
-                        apply_parts(data, pgc_abs, &mut title, &parts, pgc_index + 1);
-                    }
-                    // The parts name no PGC of the table: this one is a guess, names would be too.
-                    Some(_) => title.ptt_programs = Some(Vec::new()),
-                    None => {}
+                title.reach = mapped
+                    .and_then(|own| title_reach(data, pgcit, num_pgcs, own, parts.as_deref()));
+                if let Some(parts) = parts {
+                    let marked = mapped.is_some()
+                        && apply_parts(&data[offset..], &mut title, &parts, pgc_index + 1);
+                    title.ptt_programs = Some(if marked { parts.len() } else { 0 });
                 }
                 titles.push(title);
             }
-            Err(e) => {
-                // A single unparseable PGC (truncated/corrupt entry, authoring quirk)
-                // must not lose the whole title list, but must not be silent either:
-                // a disc quietly reporting fewer titles than it has is what this warns.
-                skipped += 1;
-                tracing::warn!(
-                    target: "titles",
-                    pgc = pgc_index + 1,
-                    of = num_pgcs,
-                    error = %e,
-                    "PGC could not be parsed; its title is omitted"
-                );
-                continue;
-            }
+            Err(e) => tracing::warn!(
+                target: "titles",
+                pgc = pgc_index + 1,
+                of = num_pgcs,
+                error = %e,
+                "PGC could not be parsed; its title is omitted"
+            ),
         }
     }
 
+    let skipped = titles_info.len() - titles.len();
     if skipped > 0 {
         tracing::warn!(
             target: "titles",
@@ -1493,40 +1049,36 @@ pub(crate) fn parse_pgcit(
             "some titles were omitted from this title set"
         );
     }
-
     Ok(titles)
 }
 
-// Cuts `title` to where its first part starts and marks its chapters where its parts start.
-// `own` is the PGCN of the PGC it was read from. What the tables cannot place stays whole.
-fn apply_parts(data: &[u8], pgc: usize, title: &mut DvdTitle, parts: &[(u16, u16)], own: usize) {
-    title.ptt_programs = Some(Vec::new());
+// Cuts `title` to where its first part starts and marks its chapters where its parts start, and
+// says whether all of them could be marked. `own` is the PGCN of `pgc`, the one it was read from.
+// What the tables cannot place stays whole.
+fn apply_parts(pgc: &[u8], title: &mut DvdTitle, parts: &[(u16, u16)], own: usize) -> bool {
     let here: Vec<usize> = parts
         .iter()
         .filter(|p| usize::from(p.0) == own)
         .map(|p| usize::from(p.1))
         .collect();
-    // Program numbers that are 0, repeat or fall place nothing: the title stays whole.
+    // Program numbers that are 0, repeat or fall place nothing, and a part list short of the
+    // chapter count is damaged.
     let Some(&start) = here.first().filter(|&&p| p > 0) else {
-        return;
+        return false;
     };
-    if !here.windows(2).all(|w| w[0] < w[1]) {
-        return;
+    if !here.is_sorted_by(|a, b| a < b) || parts.len() != usize::from(title.chapters) {
+        return false;
     }
     // The program `chapter_times[0]` stands for.
     let mut first = 1;
     if start > 1
-        && parts.len() == usize::from(title.chapters)
-        && let Some(cell) = program_first_cell(data, pgc, start)
+        && let Some(cell) = program_first_cell(pgc, start)
         && (1..title.cells.len()).contains(&cell)
         && let Some(&skipped) = title.chapter_times.get(start - 1)
     {
         // `cells` no longer holds them, so the reach must.
-        let cut: Vec<(u32, u32)> = title
-            .cells
-            .drain(..cell)
-            .map(|c| (c.first_sector, c.last_sector))
-            .collect();
+        let cut = title.cells.drain(..cell);
+        let cut: Vec<(u32, u32)> = cut.map(|c| (c.first_sector, c.last_sector)).collect();
         if let Some(reach) = title.reach.as_mut() {
             reach.beyond.extend(cut);
             reach.beyond.sort_unstable();
@@ -1555,58 +1107,43 @@ fn apply_parts(data: &[u8], pgc: usize, title: &mut DvdTitle, parts: &[(u16, u16
         .iter()
         .map(|p| title.chapter_times.get(p.checked_sub(first)?).copied())
         .collect();
-    // A part list short of the chapter count is damaged: the program marks stay.
-    if let Some(marks) = marks
-        && parts.len() == usize::from(title.chapters)
-    {
-        title.chapter_times = marks;
-        if here.len() == parts.len() {
-            title.ptt_programs = Some(here.iter().map(|&p| p as u16).collect());
-        }
-    }
+    let Some(marks) = marks else {
+        return false;
+    };
+    title.chapter_times = marks;
+    here.len() == parts.len()
 }
 
-// The cells' own time, an angle block counted once: its other angles' cells add nothing
-// (unless every cell is one, which `leading_secondary_cells` also keeps whole).
+// How long the cells play.
 fn cells_secs(cells: &[DvdCell]) -> f64 {
-    let primary = |c: &&DvdCell| !CellCategory::decode(c.category).is_secondary_block_piece();
-    match cells.iter().any(|c| primary(&c)) {
-        true => cells.iter().filter(primary).map(|c| c.duration_secs).sum(),
-        false => cells.iter().map(|c| c.duration_secs).sum(),
-    }
+    played_cells(cells).map(|c| c.duration_secs).sum()
 }
 
 // The 0-based cell program `pgn` (1-based) starts at, from the PGC's program map.
-fn program_first_cell(data: &[u8], pgc: usize, pgn: usize) -> Option<usize> {
-    let map = usize::from(be_u16(data, pgc.checked_add(PGC_PGM_MAP_PTR)?).ok()?);
-    let at = pgc.checked_add(map)?.checked_add(pgn.checked_sub(1)?)?;
-    usize::from(byte_at(data, at).ok()?).checked_sub(1)
+fn program_first_cell(pgc: &[u8], pgn: usize) -> Option<usize> {
+    let map = usize::from(be16_at(pgc, PGC_PGM_MAP_PTR)?);
+    let cell = *pgc.get(map + pgn.checked_sub(1)?)?;
+    usize::from(cell).checked_sub(1)
 }
 
-/// Parse a single PGC (Program Chain) to extract duration and cells.
-#[doc(hidden)]
-pub fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result<DvdTitle> {
+pub(crate) fn parse_pgc(data: &[u8], pgc_offset: usize, chapters: u16) -> Result<DvdTitle> {
     parse_title_pgc(data, pgc_offset, chapters, false)
 }
 
-// As `parse_pgc`, but a pre-command LinkPTTN keeps `sequential` when `one_pgc_title`.
+// Parses a PGC into a title of `chapters` chapters; what only the tables around it say is left for
+// the caller. A LinkPTTN before its first cell keeps it `sequential` when `one_pgc_title`.
 fn parse_title_pgc(
     data: &[u8],
     pgc_offset: usize,
     chapters: u16,
     one_pgc_title: bool,
 ) -> Result<DvdTitle> {
-    // A PGC needs 0xEA bytes: its last fixed field is the u16 cell playback offset at 0xE8. With
-    // them, only what its table offsets point at can be missing.
-    let pgc = data.get(pgc_offset..).filter(|p| p.len() >= 0xEA);
+    // With its fixed fields, only what its table offsets point at can be missing.
+    let pgc = data.get(pgc_offset..).filter(|p| p.len() >= PGC_MIN_LEN);
     let pgc = pgc.ok_or(Error::Ifo)?;
-
-    // PGC layout: 0x00-0x01 misc flags, 0x02 nr_of_programs,
-    // 0x03 nr_of_cells, 0x04-0x07 playback_time (4 BCD bytes).
     let num_programs = usize::from(pgc[0x02]);
     let num_cells = usize::from(pgc[0x03]);
-    let time_bytes = &pgc[0x04..0x08];
-    let duration_secs = bcd_to_secs(time_bytes);
+    let time = be32(pgc, 0x04);
 
     // The tables at an offset from the PGC's start, 0 for none, as far as the IFO holds them.
     let table_at = |ptr: usize| match usize::from(be16(pgc, ptr)) {
@@ -1621,7 +1158,7 @@ fn parse_title_pgc(
             first_sector: be32(c, 8),
             last_sector: be32(c, 20),
             category: c[0],
-            duration_secs: bcd_to_secs(&c[4..8]),
+            duration_secs: playing_secs(be32(c, 4)),
         })
         .collect();
 
@@ -1635,41 +1172,39 @@ fn parse_title_pgc(
         );
     }
 
-    // Recalculate duration from cell times if PGC-level time is zero or holds an invalid digit,
-    // which reads short. Like the PGC time and the chapter marks, it counts an angle block once.
-    let duration_secs = if cells.is_empty() {
-        duration_secs
-    } else if duration_secs == 0.0 {
-        cells_secs(&cells)
-    } else if !bcd_time_valid(time_bytes) {
+    // The cells give the time where the PGC has none, or one with an invalid digit, which reads
+    // short. Its frames are worth less than a second.
+    let mut duration_secs = playing_secs(time);
+    let valid = time.to_be_bytes()[..3].iter().all(|&b| bcd(b).is_some());
+    if !cells.is_empty() && duration_secs == 0.0 {
+        duration_secs = cells_secs(&cells);
+    } else if !cells.is_empty() && !valid {
         tracing::warn!(
             target: "titles",
             "a PGC's playback time holds an invalid digit; its cells' own times are used"
         );
-        cells_secs(&cells).max(duration_secs)
-    } else {
-        duration_secs
-    };
+        duration_secs = cells_secs(&cells).max(duration_secs);
+    }
 
     // The playback time before each cell and after the last, as exact FRAME counts, converted once
     // per chapter so marks stay on frame boundaries (summing f64 seconds would drift). Cells
     // with no rate flag fall back to plain seconds, tracked separately.
-    let mut rate: Option<DvdRate> = None;
-    let (mut frames, mut extra) = (0u64, 0.0f64);
-    let mut before = Vec::with_capacity(cell_table.len() + 1);
+    let mut rate: Option<TvSystem> = None;
+    let (mut frames, mut extra) = (0u64, 0u64);
+    let mut before = Vec::with_capacity(cells.len() + 1);
     before.push((frames, extra));
-    for c in cell_table {
+    for (entry, cell) in cell_table.iter().zip(&cells) {
+        let time = be32(entry, 4);
         // An angle block plays one angle: its other angles' cells take no time.
-        if !CellCategory::decode(c[0]).is_secondary_block_piece() {
-            match bcd_to_frames(&c[4..8]) {
-                Some((f, r)) => {
-                    // First rate wins; a mixed-rate PGC is malformed, and reinterpreting earlier
-                    // cells would be worse than staying on the rate the title started in.
-                    rate.get_or_insert(r);
-                    frames += f;
-                }
-                None => extra += bcd_to_secs(&c[4..8]),
+        match timecode_frames(time) {
+            _ if cell.other_angle() => {}
+            Some((f, r)) => {
+                // First rate wins; a mixed-rate PGC is malformed, and reinterpreting earlier
+                // cells would be worse than staying on the rate the title started in.
+                rate.get_or_insert(r);
+                frames += f;
             }
+            None => extra += timecode_secs(time),
         }
         before.push((frames, extra));
     }
@@ -1684,16 +1219,13 @@ fn parse_title_pgc(
         .take(num_programs)
         .map(|&first_cell| {
             let skipped = usize::from(first_cell).saturating_sub(1);
-            let (frames, extra) = before[skipped.min(before.len() - 1)];
-            rate.map_or(0.0, |r| r.frames_to_secs(frames)) + extra
+            let (frames, extra) = before[skipped.min(cells.len())];
+            rate.map_or(0.0, |r| frames_to_secs(frames, r)) + extra as f64
         })
         .collect();
 
-    // Subtitle palette at PGC offset 0xA4: 16 colors × 4 bytes [padding, Y, Cr, Cb].
-    // Chroma order is Cr (byte 2) BEFORE Cb (byte 3) per the DVD-Video PGC CLUT format;
-    // `dvd_streams::ycbcr_to_rgb` must read it the same way.
+    // 16 colours; some discs leave them all at zero.
     let colors = pgc[0xA4..0xE4].as_chunks::<4>().0;
-    // Only include palette if it's not all zeros (some DVDs have empty palettes)
     let palette = colors.iter().any(|c| c[1..] != [0; 3]);
 
     Ok(DvdTitle {
@@ -1702,11 +1234,8 @@ fn parse_title_pgc(
         cells,
         chapter_times,
         palette: palette.then(|| colors.to_vec()),
-        // mpucoder PGC: "000C PGC_AST_CTL 8*2", "001C PGC_SPST_CTL 32*4" (libdvdread pgc_t:
-        // "uint16_t audio_control[8];", "uint32_t subp_control[32];"); inside the 0xEA bound.
         ast_ctl: std::array::from_fn(|i| be16(pgc, 0x0C + i * 2)),
         spst_ctl: std::array::from_fn(|i| be32(pgc, 0x1C + i * 4)),
-        // Set by the caller (parse_pgcit) which knows the TT_SRPT title number.
         vts_title_num: 0,
         pgcs: 0,
         ptt_programs: None,
@@ -1714,11 +1243,12 @@ fn parse_title_pgc(
         reach: None,
         sequential: pgc[PGC_PG_PLAYBACK_MODE] == 0
             && be16(pgc, PGC_NEXT_PGCN) == 0
-            && command_flow_in_order(data, pgc_offset)
-                .is_some_and(|by_part| !by_part || one_pgc_title),
+            && command_flow_in_order(pgc).is_some_and(|by_part| !by_part || one_pgc_title),
         truncated,
     })
 }
+
+// ── Program chain commands ──────────────────────────────────────────────────
 
 // Where a PGC command can send playback.
 #[derive(Clone, Copy, PartialEq)]
@@ -1735,16 +1265,6 @@ enum Flow {
     Leaves,
 }
 
-// libdvdnav link codes (byte1 low nibble; LinkSub's target in byte7 bits 4-0).
-fn link_flow(code: u8, sub: u8) -> Flow {
-    match (code, sub & 0x1F) {
-        (0, _) | (vm::LK_SUB, 0) => Flow::Stays,
-        (vm::LK_SUB, 1 | 5) | (vm::LK_PGN | vm::LK_CN, _) => Flow::EntersPgc,
-        (vm::LK_PTTN, _) => Flow::EntersPart,
-        _ => Flow::Leaves,
-    }
-}
-
 fn command_flow(raw: &[u8; 8]) -> Flow {
     #[cfg(test)]
     tests::COMMAND_INSPECTIONS.with(|count| count.set(count.get() + 1));
@@ -1757,8 +1277,14 @@ fn command_flow(raw: &[u8; 8]) -> Flow {
         },
         // SetNVTMR (set op 2): when the timer runs out, playback goes to another PGC.
         (vm::TYPE_SET_SYSTEM, _) if raw[0] & 0x0F == 2 => Flow::Leaves,
+        // A link, which the other two can have at their end. LinkSub's target is in byte 7.
         (vm::TYPE_LINK_JUMP | vm::TYPE_SET_SYSTEM | vm::TYPE_SET_GPRM, _) => {
-            link_flow(code, raw[7])
+            match (code, raw[7] & 0x1F) {
+                (0, _) | (vm::LK_SUB, 0) => Flow::Stays,
+                (vm::LK_SUB, 1 | 5) | (vm::LK_PGN | vm::LK_CN, _) => Flow::EntersPgc,
+                (vm::LK_PTTN, _) => Flow::EntersPart,
+                _ => Flow::Leaves,
+            }
         }
         _ => Flow::Leaves,
     }
@@ -1769,46 +1295,40 @@ fn command_flow(raw: &[u8; 8]) -> Flow {
 /// only pick the entry point, with some path through them starting at the first cell,
 /// post commands may only end the title, and the cell commands its cells run may not
 /// move playback. `None` otherwise or when unreadable.
-fn command_flow_in_order(data: &[u8], pgc_offset: usize) -> Option<bool> {
-    let rel = usize::from(be_u16(data, pgc_offset + PGC_CMD_TBL_PTR).ok()?);
-    if rel == 0 {
+fn command_flow_in_order(pgc: &[u8]) -> Option<bool> {
+    let table = usize::from(be16_at(pgc, PGC_CMD_TBL_PTR)?);
+    if table == 0 {
         return Some(false);
     }
-    let table = pgc_offset + rel;
-    let count = |at| be_u16(data, table + at).ok().map(usize::from);
+    let count = |at| be16_at(pgc, table + at).map(usize::from);
     let (pre, post, cell) = (count(0)?, count(2)?, count(4)?);
     let total = pre + post + cell;
     if total > 255 {
         return None;
     }
-    let cmds = data.get(table + 8..table + 8 + total * 8)?;
-    let cmds = cmds.as_chunks::<8>().0;
+    let cmds = pgc.get(table + 8..table + 8 + total * 8)?;
+    let (pre, rest) = cmds.as_chunks::<8>().0.split_at(pre);
+    let (post, cell) = rest.split_at(post);
     let mut by_part = false;
-    for raw in &cmds[..pre] {
+    for raw in pre {
         match command_flow(raw) {
             Flow::Stays | Flow::EntersPgc => {}
             Flow::EntersPart => by_part = true,
             Flow::EndsTitle | Flow::Leaves => return None,
         }
     }
-    if !may_start_at_first_cell(&cmds[..pre]) {
-        return None;
-    }
     let post_ok = |raw| matches!(command_flow(raw), Flow::Stays | Flow::EndsTitle);
-    if !cmds[pre..pre + post].iter().all(post_ok) {
+    if !may_start_at_first_cell(pre) || !post.iter().all(post_ok) {
         return None;
     }
     // Each cell names its command by number (cell playback byte 3, 0 = none).
-    let num_cells = usize::from(byte_at(data, pgc_offset + 0x03).ok()?);
-    let cell_base =
-        pgc_offset + usize::from(be_u16(data, pgc_offset + PGC_CELL_PLAYBACK_PTR).ok()?);
+    let num_cells = usize::from(*pgc.get(0x03)?);
+    let cells = usize::from(be16_at(pgc, PGC_CELL_PLAYBACK_PTR)?);
     for i in 0..num_cells {
-        let Some(&n) = data.get(cell_base + i * CELL_PLAYBACK_LEN + 3) else {
+        let Some(&n) = pgc.get(cells + i * CELL_PLAYBACK_LEN + 3) else {
             break;
         };
-        if n != 0
-            && cmds[pre + post..].get(usize::from(n) - 1).map(command_flow) != Some(Flow::Stays)
-        {
+        if n != 0 && cell.get(usize::from(n) - 1).map(command_flow) != Some(Flow::Stays) {
             return None;
         }
     }
@@ -1853,8 +1373,6 @@ fn may_start_at_first_cell(pre: &[[u8; 8]]) -> bool {
     }
     false
 }
-
-// ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "ifo_tests.rs"]

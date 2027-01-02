@@ -1,45 +1,30 @@
-//! Universal MPLS-based stream labels: the confidence-tier floor.
-//!
-//! Every Blu-ray ships MPLS playlists under `/BDMV/PLAYLIST/` with an
-//! STN table giving per-stream language codes plus coding-type /
-//! channel-layout / sample-rate bytes. Framework-specific parsers
-//! (dbp, pixelogic, ctrm, criterion, ...) extract richer editorial
-//! labels when the disc matches a recognized authoring tool; this
-//! module is the fallback, always Low confidence.
+//! Labels from the STN tables of the playlists, which every Blu-ray has: language and codec, never
+//! an editorial fact. So they are always Low, and any parser of an authoring tool wins.
 
 use super::{ParseResult, StreamLabel, StreamLabelType, vocab};
 use crate::CodecKind;
 use crate::language::iso639_b_to_t;
-use crate::mpls::{Playlists, StreamClips};
+use crate::mpls::{PlaylistStreams, Playlists, StreamEntry};
 use std::collections::HashSet;
 use udf::{SectorRead, UdfFs};
 
-// Retained-label cap: a crafted image can carry tens of thousands of playlists, each
-// naming distinct clips with a full STN table.
+// Most labels kept: a crafted disc can have tens of thousands of playlists, each naming clips
+// of its own with a full STN table.
 const MAX_MPLS_LABELS: usize = 4096;
 
-/// True iff `/BDMV/PLAYLIST/` exists and contains at least one
-/// `.mpls` file. Cheap directory walk only — no sector reads.
 pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     super::dir_files(udf, "/BDMV/PLAYLIST", ".mpls")
         .next()
         .is_some()
 }
 
-/// Walk every `*.mpls` in `/BDMV/PLAYLIST/`, parse it, and convert
-/// each StreamEntry to a [`StreamLabel`]. Streams shared across
-/// playlists (same clip and PID) are deduped.
-///
-/// Returns `None` if no labels could be produced (e.g. no .mpls files
-/// parsed successfully, or every parsed stream was a type we skip
-/// like IG / DV EL).
+/// One label for each audio and subtitle stream (clip and PID) the playlists list.
 pub fn parse(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
     playlists: &Playlists,
 ) -> Option<ParseResult> {
-    // Labels are built per playlist and each Playlist dropped, so a crafted
-    // directory of huge playlists never holds more than one in memory.
+    // One playlist at a time, so that many huge ones are never in memory together.
     let mut labels: Vec<StreamLabel> = Vec::new();
     let mut seen: HashSet<super::StreamId> = HashSet::new();
     let mut budget = super::ReadBudget::new();
@@ -47,48 +32,20 @@ pub fn parse(
         if labels.len() >= MAX_MPLS_LABELS {
             break;
         }
-        // The scan already parsed most playlists: reuse its STN tables, no second read.
+        // The scan already parsed most playlists: no second read of those.
         if let Some(p) = playlists.streams(&entry.name) {
-            add_stream_labels(p.clips.as_ref(), &p.streams, &mut labels, &mut seen);
+            add_stream_labels(p, &mut labels, &mut seen);
             continue;
         }
         let Some(data) = budget.read(reader, udf, entry) else {
             break;
         };
-        let Ok(playlist) = data.and_then(|d| crate::mpls::parse(&d)) else {
-            continue;
-        };
-        add_playlist_labels(&playlist, &mut labels, &mut seen);
+        if let Ok(playlist) = data.and_then(|d| crate::mpls::parse(&d)) {
+            add_stream_labels(&playlist.into(), &mut labels, &mut seen);
+        }
     }
 
-    if labels.is_empty() {
-        return None;
-    }
-
-    // MPLS gives language + codec but never editorial info. Low confidence
-    // means framework parsers always win when they match; MPLS is only
-    // chosen when nothing else fired — the universal-fallback role we want.
-    Some(ParseResult::low(labels).structural())
-}
-
-// Converts stream entries into StreamLabels; identity is (clip, PID).
-#[cfg(test)]
-fn build_labels(playlists: &[crate::mpls::Playlist]) -> Vec<StreamLabel> {
-    let mut labels: Vec<StreamLabel> = Vec::new();
-    let mut seen: HashSet<super::StreamId> = HashSet::new();
-    for playlist in playlists {
-        add_playlist_labels(playlist, &mut labels, &mut seen);
-    }
-    labels
-}
-
-fn add_playlist_labels(
-    playlist: &crate::mpls::Playlist,
-    labels: &mut Vec<StreamLabel>,
-    seen: &mut HashSet<super::StreamId>,
-) {
-    let clips = StreamClips::of(playlist);
-    add_stream_labels(clips.as_ref(), &playlist.streams, labels, seen);
+    (!labels.is_empty()).then(|| ParseResult::low(labels).structural())
 }
 
 /// The STN slots of playlist `{id:05}.mpls` that carry a label type, in table order, each with
@@ -107,104 +64,75 @@ pub(super) fn playlist_slots(
         .entries
         .iter()
         .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&file))?;
-    let name = &entry.name;
-    if let Some(p) = playlists.streams(name) {
-        return Some(slots_of(p.clips.as_ref(), &p.streams));
+    let slots = |p: &PlaylistStreams| {
+        label_streams(p)
+            .map(|(kind, id, entry)| (kind, id, normalize_language(&entry.language)))
+            .collect()
+    };
+    if let Some(p) = playlists.streams(&entry.name) {
+        return Some(slots(p));
     }
     let parsed = budget
         .read(reader, udf, entry)?
         .and_then(|data| crate::mpls::parse(&data));
     match parsed {
-        Ok(p) => Some(slots_of(StreamClips::of(&p).as_ref(), &p.streams)),
+        Ok(playlist) => Some(slots(&playlist.into())),
         Err(e) => {
-            tracing::warn!(file = ?name, error = %e, "playlist cannot be read");
+            tracing::warn!(file = ?entry.name, error = %e, "playlist cannot be read");
             None
         }
     }
 }
 
-fn slots_of(
-    clips: Option<&StreamClips>,
-    streams: &[crate::mpls::StreamEntry],
-) -> Vec<(StreamLabelType, super::StreamId, String)> {
-    let Some(clips) = clips else {
-        return Vec::new();
-    };
-    streams
-        .iter()
-        .filter_map(|entry| {
+// The entries of a playlist that are audio or subtitles, each with its type and the stream it
+// is. None without a clip: only a clip makes a PID an identity.
+fn label_streams(
+    playlist: &PlaylistStreams,
+) -> impl Iterator<Item = (StreamLabelType, super::StreamId, &StreamEntry)> {
+    playlist.clips.iter().flat_map(move |clips| {
+        playlist.streams.iter().filter_map(move |entry| {
+            // By the rule that gives the title its streams.
+            let kind = match crate::stream_kind(entry)? {
+                CodecKind::Audio => StreamLabelType::Audio,
+                CodecKind::Subtitle => StreamLabelType::Subtitle,
+                CodecKind::Video | CodecKind::Unknown => return None,
+            };
             let id = super::StreamId {
                 clip_id: clips.clip(entry.pid).to_string(),
                 pid: entry.pid,
             };
-            Some((
-                label_type_for(entry)?,
-                id,
-                normalize_language(&entry.language),
-            ))
+            Some((kind, id, entry))
         })
-        .collect()
+    })
 }
 
 fn add_stream_labels(
-    clips: Option<&StreamClips>,
-    streams: &[crate::mpls::StreamEntry],
+    playlist: &PlaylistStreams,
     labels: &mut Vec<StreamLabel>,
     seen: &mut HashSet<super::StreamId>,
 ) {
-    // `Playlist::streams` is a union over the play items' STN tables, so each entry is
-    // named by the clip whose table lists it: only that pairing makes a PID an identity.
-    let Some(clips) = clips else {
-        return;
-    };
-
-    // 1-based STN slot within THIS playlist's table, per type — matches how
-    // `bluray` counts the same entries. Nothing binds through it (labels
-    // bind by id); it's stated truthfully so the label list shows real slots.
+    // The streams of each type so far, so the STN slot in this playlist. It is for show: these
+    // labels bind by their stream.
     let mut slots = [0usize; 2];
-
-    for entry in streams {
-        let Some(label_type) = label_type_for(entry) else {
-            continue;
-        };
-        let slot = &mut slots[usize::from(super::type_tag(label_type))];
+    for (kind, id, entry) in label_streams(playlist) {
+        let slot = &mut slots[kind as usize];
         *slot += 1;
-        let stream_number = super::slot_number(*slot);
-
-        let stream_id = super::StreamId {
-            clip_id: clips.clip(entry.pid).to_string(),
-            pid: entry.pid,
-        };
         if labels.len() >= MAX_MPLS_LABELS {
             return;
         }
-        if !seen.insert(stream_id.clone()) {
+        if !seen.insert(id.clone()) {
             continue;
         }
-
         let language = normalize_language(&entry.language);
-        let name = language_display_name(&language);
-        let codec_hint = build_codec_hint(label_type, entry);
-
         labels.push(StreamLabel {
-            stream_id: Some(stream_id),
-            name,
-            codec_hint,
-            ..StreamLabel::slot(label_type, stream_number, language)
+            stream_id: Some(id),
+            name: language_display_name(&language),
+            codec_hint: build_codec_hint(kind, entry),
+            ..StreamLabel::slot(kind, super::slot_number(*slot), language)
         });
     }
 }
 
-// The label type of an STN entry, by the rule that gives the title its streams.
-fn label_type_for(entry: &crate::mpls::StreamEntry) -> Option<StreamLabelType> {
-    match crate::stream_kind(entry)? {
-        CodecKind::Audio => Some(StreamLabelType::Audio),
-        CodecKind::Subtitle => Some(StreamLabelType::Subtitle),
-        CodecKind::Video | CodecKind::Unknown => None,
-    }
-}
-
-// Lowercase and trim the raw 3-char ISO 639-2 code.
 pub(super) fn normalize_language(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
@@ -220,8 +148,8 @@ fn language_display_name(iso: &str) -> String {
     name
 }
 
-/// BD coding_type byte to codec name. Empty for a byte with no name here: VC-1, MVC, text
-/// subtitles, and values the spec does not define.
+// The name of a coding type; empty for one with no name here (VC-1, MVC, text subtitles) and
+// for a value that is not defined.
 fn codec_name(coding_type: u8) -> &'static str {
     use crate::coding_type as c;
     match coding_type {
@@ -233,7 +161,7 @@ fn codec_name(coding_type: u8) -> &'static str {
         c::DTS => "DTS",
         c::TRUEHD => "TrueHD",
         c::AC3_PLUS => "AC-3+",
-        c::DTS_HD_HR => "DTS-HD HR", // BD-ROM Part 3-1: 0x85 = DTS-HD High Resolution
+        c::DTS_HD_HR => "DTS-HD HR",
         c::DTS_HD_MA => "DTS-HD MA",
         c::PG => "PG",
         c::IG => "IG",
@@ -243,52 +171,30 @@ fn codec_name(coding_type: u8) -> &'static str {
     }
 }
 
-/// Build the final `codec_hint`. For audio streams, optionally
-/// append `" <channels>"` and/or `" <rate>"` suffixes. Sample rate is
-/// only spelled out for non-48k (the universal default).
-fn build_codec_hint(label_type: StreamLabelType, entry: &crate::mpls::StreamEntry) -> String {
+// The codec, and for audio what the table states of its channels and any rate but 48 kHz.
+fn build_codec_hint(kind: StreamLabelType, entry: &StreamEntry) -> String {
     use crate::coding_type as c;
-    let base = codec_name(entry.coding_type);
-    if base.is_empty() {
-        return String::new();
+    let codec = codec_name(entry.coding_type);
+    if codec.is_empty() || kind != StreamLabelType::Audio {
+        return codec.to_string();
     }
-
-    if label_type != StreamLabelType::Audio {
-        return base.to_string();
-    }
-
-    let mut out = base.to_string();
-
     let channels = match entry.audio_format {
-        1 => Some("mono"),
-        3 => Some("2.0"),
-        // 6 = multi-channel: 5.1 at most for AC-3 and DTS. The other codecs go to 7.1, so
-        // the count is not stated.
-        6 if matches!(entry.coding_type, c::AC3 | c::DTS) => Some("5.1"),
-        // 12 is the BD "combo" type (stereo core + extension), not 7.1: state no channels.
-        _ => None,
+        1 => " mono",
+        3 => " 2.0",
+        // Multi-channel: 5.1 at most for AC-3 and DTS. The other codecs go to 7.1, so the
+        // count is not stated.
+        6 if matches!(entry.coding_type, c::AC3 | c::DTS) => " 5.1",
+        // 12 is a stereo core with a multi-channel extension: the count is not known either.
+        _ => "",
     };
-    if let Some(ch) = channels {
-        out.push(' ');
-        out.push_str(ch);
-    }
-
-    // 1 = 48 kHz (universal default, omit). 12 and 14 are a 48 kHz core with a 192 / 96 kHz
-    // extension.
+    // 12 and 14 are a 48 kHz core with a 192 or 96 kHz extension.
     let rate = match entry.audio_rate {
-        4 | 14 => Some("96kHz"),
-        5 | 12 => Some("192kHz"),
-        _ => None,
+        4 | 14 => " 96kHz",
+        5 | 12 => " 192kHz",
+        _ => "",
     };
-    if let Some(r) = rate {
-        out.push(' ');
-        out.push_str(r);
-    }
-
-    out
+    format!("{codec}{channels}{rate}")
 }
-
-// ── Tests ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "mpls_universal_tests.rs"]
