@@ -75,9 +75,8 @@ pub struct DriveEmu {
     /// Answer this many initial drive-cert reads (REPORT KEY 0x01) with a
     /// GOOD-status, all-zero (type 0x00) certificate.
     pub zero_drive_cert_reads: usize,
-    /// What the disc is, as GET CONFIGURATION names it: a Blu-ray, unless a test says otherwise.
-    /// A read for the wrong kind of disc is refused.
-    pub profile: u16,
+    /// The disc is an HD DVD and no Blu-ray. A read for the other kind is refused.
+    pub hd_dvd: bool,
     /// Every CDB issued, in order (lets a test assert the AGID was released).
     pub cdbs: Vec<Vec<u8>>,
 }
@@ -131,7 +130,7 @@ impl DriveEmu {
             revoke_cert_sends: 0,
             bad_step6_sig: false,
             zero_drive_cert_reads: 0,
-            profile: 0x0040,
+            hd_dvd: false,
             cdbs: Vec::new(),
         }
     }
@@ -242,10 +241,7 @@ impl ScsiTransport for DriveEmu {
                 }
                 ok(vec![], data)
             }
-            0x46 => ok([&[0u8; 6][..], &self.profile.to_be_bytes()].concat(), data),
-            crate::login::scsi::SCSI_READ_DISC_STRUCTURE
-                if (cdb[1] == 0) != (0x50..=0x5A).contains(&self.profile) =>
-            {
+            crate::login::scsi::SCSI_READ_DISC_STRUCTURE if (cdb[1] == 0) != self.hd_dvd => {
                 // CANNOT READ MEDIUM, INCOMPATIBLE FORMAT
                 let mut sense = [0u8; 32];
                 (sense[2], sense[12], sense[13]) = (0x05, 0x30, 0x02);

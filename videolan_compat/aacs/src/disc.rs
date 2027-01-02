@@ -3,7 +3,7 @@
 use aacs::derive::{self, derive_media_key_from_dk, derive_media_key_from_pk};
 use aacs::inf::{self, ContentCert, UnitKeyFile};
 use aacs::keydb::{DiscKeys, KeyDb};
-use aacs::login::Unlocked;
+use aacs::login::{DiscKind, Unlocked};
 use aacs::mkb::{self, AacsVersion, Revoked};
 use aacs::{cci, hddvd};
 use std::ffi::{CString, c_int, c_void};
@@ -353,10 +353,17 @@ impl Disc {
         self.login.insert(login).clone()
     }
 
+    fn kind(&self) -> DiscKind {
+        match self.hd_dvd {
+            true => DiscKind::HdDvd,
+            false => DiscKind::BluRay,
+        }
+    }
+
     // The drive that has the disc, and the MKB of the disc.
     fn drive(&mut self) -> Result<(Drive, Vec<u8>), c_int> {
         self.keys().ok_or(NO_CONFIG)?;
-        let drive = Drive::of(self.path.as_deref(), self.hd_dvd)?;
+        let drive = Drive::of(self.path.as_deref(), self.kind())?;
         Ok((drive, self.mkb().unwrap_or_default()))
     }
 
@@ -368,7 +375,7 @@ impl Disc {
     /// Whether the drive can encrypt what it sends.
     pub fn bus_capable(&mut self) -> bool {
         if self.bus_capable.is_none() {
-            let drive = Drive::of(self.path.as_deref(), self.hd_dvd);
+            let drive = Drive::of(self.path.as_deref(), self.kind());
             self.bus_capable = Some(drive.is_ok_and(|mut drive| drive.encrypts_bus()));
         }
         self.bus_capable == Some(true)
