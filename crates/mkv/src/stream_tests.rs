@@ -1,2201 +1,167 @@
-// Empty-body fixed lace declares n frames, carries none: must be rejected,
-// not silently yield zero frames (0 % n == 0 passes divisibility, and
-// `chunks` on an empty slice yields nothing — the lace would vanish).
-#[test]
-fn fixed_lacing_with_an_empty_body_is_malformed_not_zero_frames() {
-    // Lacing Head only: count_minus_one = 2, i.e. three frames declared,
-    // followed by no payload at all.
-    assert_eq!(super::split_lacing(super::LACING_FIXED, &[2u8]), None);
-    // Same shape for a single declared frame.
-    assert_eq!(super::split_lacing(super::LACING_FIXED, &[0u8]), None);
-}
-
-/// The non-degenerate fixed lace still splits evenly, so the guard above did
-/// not tighten the valid case.
-#[test]
-fn fixed_lacing_splits_an_evenly_divisible_body() {
-    let laced = super::split_lacing(super::LACING_FIXED, &[2u8, 1, 2, 3, 4, 5, 6])
-        .expect("three 2-byte frames is a well-formed fixed lace");
-    assert_eq!(laced, vec![&[1u8, 2][..], &[3, 4][..], &[5, 6][..]]);
-}
+use super::block::{
+    LACING_EBML, LACING_FIXED, block_vint, lace_svint, lace_vint, parse_block, parse_block_counted,
+    split_lacing,
+};
+use super::content_encoding::Decode;
+use super::ebml_read::{
+    MAX_BLOCK_SIZE, MAX_CODEC_PRIVATE, MAX_CODEC_PRIVATE_TOTAL, MAX_STRING_LEN, MAX_UINT_LEN,
+    checked_size, read_string_bounded, read_uint_bounded,
+};
+use super::header::{MAX_CHAPTERS, MAX_CHAPTERS_BYTES, parse_chapters, read_chapters_buf};
+use super::pcm_infer::PCM_PROBE_BYTES;
+use super::track::{TrackTable, parse_track, ts_pid_for_track};
+use super::write_setup::{
+    MAX_WAITING_DEPS, MVC_PAIR_WINDOW, apply_coding_to_track, extract_mvc_params,
+};
 use super::*;
+use packetizer::codec::coding::{CodingType, Mpeg2Coding, PictureInfo};
 use packetizer::test_util::pes_frame;
-use packetizer::{FrameSink as _, FrameSource as _};
+use packetizer::{Frame, FrameSink as _, FrameSource as _, TrackTiming};
 use std::io::Cursor;
 use titles::test_util::{audio_stream, clip, subtitle_stream, video_stream};
 
-/// Length-prefix (4-byte big-endian) each NAL, as the H.264 parser emits.
-fn lp(nals: &[&[u8]]) -> Vec<u8> {
+const MS: i64 = 1_000_000;
+const SEC: i64 = 1_000 * MS;
+
+// ── Matroska files, element by element ───────────────────────
+
+pub(super) fn el(id: u32, body: &[u8]) -> Vec<u8> {
     let mut v = Vec::new();
-    for n in nals {
-        v.extend_from_slice(&(n.len() as u32).to_be_bytes());
-        v.extend_from_slice(n);
-    }
+    ebml::write_binary(&mut v, id, body).unwrap();
     v
 }
 
-fn mvc_frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> packetizer::Frame {
-    pes_frame(track, pts, keyframe, data)
+pub(super) fn uint(id: u32, value: u64) -> Vec<u8> {
+    let mut v = Vec::new();
+    ebml::write_uint(&mut v, id, value).unwrap();
+    v
 }
 
-// A subset SPS (NAL type 15), a PPS (type 8), and a coded-slice-extension
-// (type 20) — the shape of a dependent-view access unit.
-const SUBSET_SPS: [u8; 5] = [0x6F, 0x80, 0x00, 0x33, 0xAA]; // 0x6F & 0x1F = 15
-const DEP_PPS: [u8; 3] = [0x68, 0xEE, 0x3C]; // 0x68 & 0x1F = 8
-const DEP_SLICE: [u8; 3] = [0x74, 0x11, 0x22]; // 0x74 & 0x1F = 20
-
-#[test]
-fn extract_mvc_params_finds_subset_sps_and_pps() {
-    let data = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
-    let (s, p) = extract_mvc_params(&data).expect("both param sets present");
-    assert_eq!(s, SUBSET_SPS, "subset SPS (NAL 15) captured verbatim");
-    assert_eq!(p, DEP_PPS, "PPS (NAL 8) captured verbatim");
-    // Missing PPS → None (the serializer then emits no mvcC mapping).
-    assert!(extract_mvc_params(&lp(&[&SUBSET_SPS, &DEP_SLICE])).is_none());
-    // Missing subset SPS → None.
-    assert!(extract_mvc_params(&lp(&[&DEP_PPS, &DEP_SLICE])).is_none());
+fn float(id: u32, value: f64) -> Vec<u8> {
+    let mut v = Vec::new();
+    ebml::write_float(&mut v, id, value).unwrap();
+    v
 }
 
-fn empty_merge() -> MvcMerge {
-    MvcMerge {
-        base_stream_idx: 0,
-        dep_stream_idx: 2,
-        base_track_idx: 0,
-        stream_to_track: vec![Some(0), Some(1), None],
-        pending_base: std::collections::VecDeque::new(),
-        waiting: Default::default(),
-        captured_params: None,
-        orphan_deps: 0,
-        deps_seen: 0,
-        paired: 0,
-        unpaired: 0,
-        mapped: None,
-    }
+pub(super) fn string(id: u32, value: &str) -> Vec<u8> {
+    el(id, value.as_bytes())
 }
 
-#[test]
-fn mvc_merge_pairs_base_and_dependent_by_pts() {
-    let mut m = empty_merge();
-    let dep = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
-
-    // Base arrives first (SSIF order): buffered, nothing emitted yet.
-    let e = m.ingest(mvc_frame(0, 100, true, lp(&[&[0x65, 1, 2]])));
-    assert!(e.is_empty(), "base held until its dependent arrives");
-
-    // Dependent arrives → base is emitted, remapped to the base track, with
-    // the dependent AU as its BlockAdditional; params are captured.
-    let e = m.ingest(mvc_frame(2, 100, false, dep.clone()));
-    assert_eq!(e.len(), 1, "the paired base frame is emitted");
-    assert_eq!(e[0].0.track, 0, "remapped to the base muxer track");
-    assert_eq!(
-        e[0].1.as_deref(),
-        Some(dep.as_slice()),
-        "dependent attached"
-    );
-    assert!(m.captured_params.is_some(), "mvcC params captured");
-
-    assert_eq!(
-        m.passthrough_track(1),
-        Some(Some(1)),
-        "audio bypasses the merge"
-    );
-
-    // Dependent-before-base (reordered) also pairs.
-    let dep2 = lp(&[&DEP_SLICE]);
-    assert!(m.ingest(mvc_frame(2, 200, false, dep2.clone())).is_empty());
-    let e = m.ingest(mvc_frame(0, 200, false, lp(&[&[0x61, 3, 4]])));
-    assert_eq!(e.len(), 1);
-    assert_eq!(e[0].1.as_deref(), Some(dep2.as_slice()));
+// An ID and a size, without the body the size promises.
+fn head(id: u32, size: u64) -> Vec<u8> {
+    let mut v = Vec::new();
+    ebml::write_id(&mut v, id).unwrap();
+    ebml::write_size(&mut v, size).unwrap();
+    v
 }
 
-#[test]
-fn mvc_merge_flushes_unpaired_base_at_eof() {
-    let mut m = empty_merge();
-    // Base with no dependent ever → held, then flushed unpaired at EOF.
-    assert!(
-        m.ingest(mvc_frame(0, 10, true, vec![0, 0, 0, 1]))
-            .is_empty()
-    );
-    let tail = m.flush();
-    assert_eq!(tail.len(), 1, "unpaired base still emitted");
-    assert!(tail[0].1.is_none(), "no BlockAdditional when unpaired");
+pub(super) fn unsized_el(id: u32, body: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    ebml::write_id(&mut v, id).unwrap();
+    ebml::write_unknown_size(&mut v).unwrap();
+    v.extend_from_slice(body);
+    v
 }
 
-#[test]
-fn extract_mvc_params_no_panic_on_truncated_or_empty() {
-    // Empty, sub-header, zero-length NAL, and a length prefix claiming more
-    // than is present must all return None without panicking (untrusted AU).
-    assert!(extract_mvc_params(&[]).is_none());
-    assert!(extract_mvc_params(&[0, 0, 0]).is_none());
-    assert!(
-        extract_mvc_params(&[0, 0, 0, 0]).is_none(),
-        "lone zero-length NAL yields no params"
-    );
-    assert!(
-        extract_mvc_params(&[0, 0, 0, 10, 0x6F]).is_none(),
-        "length prefix past end breaks, no slice panic"
-    );
-    // A zero-length NAL is SKIPPED, not fatal: valid param sets that follow
-    // are still found (a stray length prefix must not abandon the whole AU).
-    let mut d = vec![0, 0, 0, 0];
-    d.extend_from_slice(&lp(&[&SUBSET_SPS, &DEP_PPS]));
-    let (s, p) = extract_mvc_params(&d).expect("params found past the zero-length NAL");
-    assert_eq!(s, SUBSET_SPS);
-    assert_eq!(p, DEP_PPS);
+fn segment(children: &[&[u8]]) -> Vec<u8> {
+    let body = children.concat();
+    [el(ebml::EBML, &[]), unsized_el(ebml::SEGMENT, &body)].concat()
 }
 
-#[test]
-fn mvc_merge_flushes_oldest_base_once_past_window() {
-    let mut m = empty_merge();
-    // Push more unpaired base frames than the window; the excess flush as
-    // plain (unpaired) blocks in FIFO order once len exceeds MVC_PAIR_WINDOW.
-    let n = MVC_PAIR_WINDOW + 8;
-    let mut emitted = 0usize;
-    for pts in 0..n {
-        emitted += m
-            .ingest(mvc_frame(0, pts as i64, false, vec![0, 0, 0, 1]))
-            .len();
-    }
-    assert_eq!(emitted, 8, "the {n} bases beyond the window flush unpaired");
-    assert_eq!(m.pending_base.len(), MVC_PAIR_WINDOW, "window still held");
-    assert!(m.flush().iter().all(|(_, add)| add.is_none()));
+// A TrackEntry; `extra` holds the children after the CodecID.
+pub(super) fn entry(number: u64, kind: u64, codec_id: &str, extra: &[u8]) -> Vec<u8> {
+    let body = [
+        uint(ebml::TRACK_NUMBER, number),
+        uint(ebml::TRACK_TYPE, kind),
+        string(ebml::CODEC_ID, codec_id),
+        extra.to_vec(),
+    ];
+    el(ebml::TRACK_ENTRY, &body.concat())
 }
 
-// The base parser drops a leading picture it cannot decode; the dependent access unit
-// of that PTS pairs with no base and is never written.
-#[test]
-fn mvc_merge_drops_the_dependent_of_a_dropped_base() {
-    let mut m = empty_merge();
-    assert!(
-        m.ingest(mvc_frame(2, 1, false, lp(&[&DEP_SLICE])))
-            .is_empty()
-    );
-    let dep = lp(&[&DEP_SLICE, &DEP_PPS]);
-    assert!(m.ingest(mvc_frame(2, 3, false, dep.clone())).is_empty());
-    let e = m.ingest(mvc_frame(0, 3, true, vec![0x65, 1]));
-    assert_eq!(e.len(), 1);
-    assert_eq!(e[0].1.as_deref(), Some(dep.as_slice()));
-    assert!(m.flush().is_empty());
-    assert_eq!(m.orphan_deps, 1);
+fn video_entry() -> Vec<u8> {
+    entry(1, 1, ebml::CODEC_H264, &[])
 }
 
-// The disc stores a run of right-eye pictures ahead of their left-eye ones. Runs are sized in
-// bytes, so small pictures make them long: 541 pictures at the start of one real title.
-#[test]
-fn mvc_merge_pairs_a_right_eye_view_that_runs_far_ahead() {
-    let mut m = empty_merge();
-    let mut pts = 0i64;
-    for run in [541, 1_241] {
-        for p in pts..pts + run {
-            let dep = lp(&[&DEP_SLICE, &p.to_be_bytes()]);
-            assert!(m.ingest(mvc_frame(2, p, false, dep)).is_empty());
-        }
-        for p in pts..pts + run {
-            let out = m.ingest(mvc_frame(0, p, false, vec![0x61, 1]));
-            assert_eq!(out.len(), 1, "picture {p} is written at once");
-            let dep = lp(&[&DEP_SLICE, &p.to_be_bytes()]);
-            assert_eq!(out[0].1.as_deref(), Some(dep.as_slice()), "picture {p}");
-        }
-        pts += run;
-    }
-    assert!(m.flush().is_empty());
-    assert_eq!((m.orphan_deps, m.unpaired), (0, 0));
+// An AC-3 track, number 1.
+fn audio_entry(extra: &[u8]) -> Vec<u8> {
+    entry(1, 2, ebml::CODEC_AC3, extra)
 }
 
-// At the limit the unit that waited longest goes, whatever its time: a clip can start earlier.
-#[test]
-fn mvc_merge_gives_up_only_the_oldest_waiting_right_eye_view() {
-    let third = MAX_PENDING_BYTES / 3;
-    let mut m = empty_merge();
-    for pts in [900, 10, 20, 30] {
-        assert!(
-            m.ingest(mvc_frame(2, pts, false, vec![0; third]))
-                .is_empty()
-        );
-    }
-    assert_eq!(m.orphan_deps, 1);
-    for pts in [10, 20, 30] {
-        let out = m.ingest(mvc_frame(0, pts, false, vec![0x61, 1]));
-        assert!(out[0].1.is_some(), "picture {pts}");
-    }
+// A file with an empty Info and these tracks; `rest` follows the Tracks element.
+pub(super) fn mkv(entries: &[Vec<u8>], rest: &[u8]) -> Vec<u8> {
+    let tracks = el(ebml::TRACKS, &entries.concat());
+    segment(&[&el(ebml::INFO, &[]), &tracks, rest])
 }
 
-#[test]
-fn mvc_merge_dep_overflow_drops_old_keeps_newest() {
-    let mut m = empty_merge();
-    // Fill the store to its count limit with unpaired dependents (unique PTS).
-    for pts in 0..MAX_WAITING_DEPS {
-        assert!(
-            m.ingest(mvc_frame(2, pts as i64, false, vec![0]))
-                .is_empty()
-        );
-    }
-    assert_eq!((m.waiting.len(), m.orphan_deps), (MAX_WAITING_DEPS, 0));
-    // One more costs the oldest one only, and the newest pairs with its base.
-    let dep_new = lp(&[&DEP_SLICE]);
-    m.ingest(mvc_frame(2, 999_999, false, dep_new.clone()));
-    assert_eq!((m.waiting.len(), m.orphan_deps), (MAX_WAITING_DEPS, 1));
-    assert!(m.waiting.take(0).is_none() && m.waiting.take(1).is_some());
-    let e = m.ingest(mvc_frame(0, 999_999, false, vec![0x61, 1]));
-    assert_eq!(e.len(), 1);
-    assert_eq!(e[0].1.as_deref(), Some(dep_new.as_slice()));
+fn cluster(children: &[&[u8]]) -> Vec<u8> {
+    unsized_el(ebml::CLUSTER, &children.concat())
 }
 
-#[test]
-fn create_does_not_panic_when_only_video_is_mvc_dependent() {
-    // A (malformed / hand-built) title whose single video IS the dependent
-    // must NOT panic: base_stream_idx is None, so no merge is set up and the
-    // dependent is muxed as an ordinary track.
-    use titles::{Codec, DiscTitle, FrameRate, Stream, VideoStream};
-    let dep = VideoStream {
-        frame_rate: FrameRate::F24,
-        secondary: true,
-        label: std::borrow::Cow::Borrowed(titles::MVC_DEPENDENT_LABEL),
-        ..video_stream(0x1012, Codec::H264)
-    };
-    let title = DiscTitle {
-        streams: vec![Stream::Video(dep)],
-        ..DiscTitle::empty()
-    };
-    let s = MkvStream::create(
-        Box::new(Cursor::new(Vec::new())),
-        &title,
-        &Default::default(),
+// A keyframe SimpleBlock at its cluster's time.
+fn block(track: u8, data: &[u8]) -> Vec<u8> {
+    el(
+        ebml::SIMPLE_BLOCK,
+        &[&[0x80 | track, 0, 0, 0x80][..], data].concat(),
     )
-    .expect("create must succeed, not panic");
-    assert!(
-        s.mvc.is_none(),
-        "no merge when there is no distinct base view"
-    );
-    // And with no merge to fold it into, the dependent is muxed as an
-    // ORDINARY track — it must not be skipped as though a base existed to
-    // carry it, which would leave the title with no video track at all.
-    assert_eq!(
-        pending_tracks(&s).len(),
-        1,
-        "the lone dependent view still gets its own track"
-    );
 }
 
-// Blu-ray 3D title: base (0), MVC dependent (1) and AC-3 audio (2).
-fn mvc_title() -> titles::DiscTitle {
-    use titles::{DiscTitle, FrameRate, Stream, VideoStream};
-    let view = |mvc_dependent: bool| {
-        Stream::Video(VideoStream {
-            frame_rate: FrameRate::F24,
-            secondary: mvc_dependent,
-            label: if mvc_dependent {
-                std::borrow::Cow::Borrowed(titles::MVC_DEPENDENT_LABEL)
-            } else {
-                std::borrow::Cow::Borrowed("")
-            },
-            ..video_stream(if mvc_dependent { 0x1012 } else { 0x1011 }, Codec::H264)
-        })
-    };
-    DiscTitle {
-        streams: vec![
-            view(false),
-            view(true),
-            Stream::Audio(audio_stream(0x1100, Codec::Ac3)),
-        ],
-        ..DiscTitle::empty()
+// A Cluster at `ms` with one block.
+fn block_at(track: u8, ms: u64, data: &[u8]) -> Vec<u8> {
+    cluster(&[&uint(ebml::CLUSTER_TIMESTAMP, ms), &block(track, data)])
+}
+
+// A Cluster with one BlockGroup; `block` is the whole Block payload.
+fn block_group(block: &[u8], extra: &[u8]) -> Vec<u8> {
+    let body = [&el(ebml::BLOCK, block)[..], extra].concat();
+    cluster(&[&el(ebml::BLOCK_GROUP, &body)])
+}
+
+// ── Reading and writing ──────────────────────────────────────
+
+pub(super) fn open(bytes: Vec<u8>) -> MkvStream {
+    MkvStream::open(Cursor::new(bytes)).unwrap()
+}
+
+pub(super) fn drain(stream: &mut MkvStream) -> Vec<Frame> {
+    std::iter::from_fn(|| stream.read().expect("no read error")).collect()
+}
+
+fn read_all(bytes: Vec<u8>) -> Vec<Frame> {
+    drain(&mut open(bytes))
+}
+
+fn is_invalid<T>(r: io::Result<T>) -> bool {
+    r.err().and_then(|e| crate::error::held(&e)) == Some(crate::Error::Invalid)
+}
+
+fn stream_codec(s: &Stream) -> Codec {
+    match s {
+        Stream::Video(v) => v.codec,
+        Stream::Audio(a) => a.codec,
+        Stream::Subtitle(s) => s.codec,
     }
 }
 
-// write()-level: an audio frame on a 3D title takes the pass-through fast
-// path and lands on its remapped muxer track with its payload intact.
-#[test]
-fn mvc_title_audio_passes_through_to_its_remapped_track() {
-    let out = SharedOut::new();
-    let mut s =
-        MkvStream::create(Box::new(out.clone()), &mvc_title(), &Default::default()).unwrap();
-    s.write(&av_frame(0, 0, true, vec![0x11; 16])).unwrap();
-    s.write(&av_frame(2, 10_000_000, true, vec![0xA5; 8]))
-        .unwrap();
-    s.write(&av_frame(2, 42_000_000, true, vec![0xA6; 8]))
-        .unwrap();
-    s.finish().unwrap();
-    let back = drain(&mut MkvStream::open(Cursor::new(out.bytes())).unwrap());
-    let audio: Vec<_> = back.iter().filter(|f| f.track == 1).collect();
-    assert_eq!(audio.len(), 2);
-    assert_eq!(audio[0].data, vec![0xA5; 8]);
-    assert_eq!(audio[1].pts, 42_000_000);
+// The codec of each stream `s` offers.
+fn codecs(s: &MkvStream) -> Vec<Codec> {
+    s.info().streams.iter().map(stream_codec).collect()
 }
 
-// End to end 3D: the written file declares the mvcC mapping and carries each
-// dependent AU as a BlockAdditional on its paired base frame.
-#[test]
-fn a_3d_title_writes_the_mvc_mapping_and_block_additions() {
-    let out = SharedOut::new();
-    let mut s =
-        MkvStream::create(Box::new(out.clone()), &mvc_title(), &Default::default()).unwrap();
-    let dep = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
-    for (i, pts) in [0i64, 41_708_333].into_iter().enumerate() {
-        s.write(&mvc_frame(0, pts, i == 0, vec![0x65, 0x88, i as u8]))
-            .unwrap();
-        s.write(&mvc_frame(1, pts, i == 0, dep.clone())).unwrap();
-    }
-    s.finish().unwrap();
-    let bytes = out.bytes();
-    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-    assert!(has(&[0x41, 0xE4]), "BlockAdditionMapping declared");
-    let header = tracks_region(&bytes);
-    assert!(
-        header.windows(SUBSET_SPS.len()).any(|w| w == SUBSET_SPS),
-        "mvcC carries the dependent subset SPS"
-    );
-    let mut r = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let base: Vec<_> = drain(&mut r).into_iter().filter(|f| f.track == 0).collect();
-    assert_eq!(base.len(), 2, "both base frames written once");
-    assert_eq!(r.errors(), 2, "one BlockAdditions per paired base frame");
-    assert!(r.lost_bytes() >= 2 * dep.len() as u64);
+fn payloads(frames: &[Frame]) -> Vec<&[u8]> {
+    frames.iter().map(|f| &f.data[..]).collect()
 }
 
-// `write_owned` moves frames through the MVC merge and the pre-activation buffer instead
-// of cloning them: audio buffered before the first IDR, both pairing orders, a lone
-// dependent and an unpaired base at EOF all give the same file as `write`.
-#[test]
-fn write_owned_is_byte_identical_to_write_on_a_3d_title() {
-    let dep = |i: u8| lp(&[&SUBSET_SPS, &DEP_PPS, &[0x74, 0x11, i]]);
-    let mut frames = vec![
-        mvc_frame(2, 0, true, vec![0xA0; 64]),
-        mvc_frame(2, 32_000_000, true, vec![0xA1; 64]),
-    ];
-    for i in 0..13u8 {
-        let pts = i as i64 * 41_708_333;
-        let base = mvc_frame(0, pts, i == 0, lp(&[&[0x65, 0x88, i], &[i; 300]]));
-        match i {
-            12 => frames.push(base),
-            _ if i % 2 == 0 => frames.extend([base, mvc_frame(1, pts, i == 0, dep(i))]),
-            _ => frames.extend([mvc_frame(1, pts, false, dep(i)), base]),
-        }
-        frames.push(mvc_frame(2, 64_000_000 + pts, true, vec![i; 64]));
-    }
-    frames.push(mvc_frame(1, 999_000_000_000, false, dep(99)));
-    let mux = |owned: bool| {
-        let out = SharedOut::new();
-        let mut s =
-            MkvStream::create(Box::new(out.clone()), &mvc_title(), &Default::default()).unwrap();
-        for f in &frames {
-            match owned {
-                true => s.write_owned(f.clone()).unwrap(),
-                false => s.write(f).unwrap(),
-            }
-        }
-        s.finish().unwrap();
-        out.bytes()
-    };
-    let borrowed = mux(false);
-    let mut r = MkvStream::open(Cursor::new(borrowed.clone())).unwrap();
-    assert_eq!(drain(&mut r).iter().filter(|f| f.track == 0).count(), 13);
-    assert!(r.errors() >= 12, "one BlockAdditions per paired base frame");
-    assert!(
-        mux(true) == borrowed,
-        "write_owned output differs from write"
-    );
+fn pts_of(frames: &[Frame], track: usize) -> Vec<i64> {
+    let on_track = frames.iter().filter(|f| f.track == track);
+    on_track.map(|f| f.pts).collect()
 }
 
-// set_codec_private takes a stream index: through the MVC map before the header
-// (pending track) and after it (a reserved AAC CodecPrivate filled in place).
-#[test]
-fn set_codec_private_translates_stream_indices_on_a_3d_title() {
-    let mut title = mvc_title();
-    if let titles::Stream::Audio(a) = &mut title.streams[2] {
-        a.codec = Codec::Aac;
-    }
-    let s = MkvStream::create(
-        Box::new(Cursor::new(Vec::new())),
-        &title,
-        &Default::default(),
-    )
-    .unwrap();
-    let mut s = s;
-    assert!(
-        !s.set_codec_private(1, &[9]).unwrap(),
-        "the dependent has no track"
-    );
-    assert!(s.set_codec_private(0, &[1, 2]).unwrap());
-    assert_eq!(
-        pending_tracks(&s)[0].codec_private.as_deref(),
-        Some(&[1, 2][..])
-    );
-    assert_eq!(pending_tracks(&s)[1].codec_private, None);
-
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    let dep = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
-    s.write(&mvc_frame(0, 0, true, vec![0x65, 0x88])).unwrap();
-    s.write(&mvc_frame(1, 0, true, dep)).unwrap();
-    assert!(matches!(s.mode, Mode::Write(WriteMode::Active(_))));
-    let asc = [0x11, 0x90];
-    assert!(
-        s.set_codec_private(2, &asc).unwrap(),
-        "audio stream 2 is track 1"
-    );
-    s.finish().unwrap();
-    let r = MkvStream::open(Cursor::new(out.bytes())).unwrap();
-    assert_eq!(r.codec_private(1), Some(asc.to_vec()));
-}
-
-// A 16-bit LPCM source stays 16-bit: BitDepth follows the parser's declared depth.
-#[test]
-fn lpcm_bit_depth_follows_the_parser_codec_private() {
-    let mut title = h264_title();
-    for cp in [
-        None,
-        Some(b"DVLP\x10".to_vec()),
-        Some(b"BDLP\x31\x18".to_vec()),
-    ] {
-        title.streams.push(titles::Stream::Audio(audio_stream(
-            0x1100,
-            titles::Codec::Lpcm,
-        )));
-        title.codec_privates.push(cp);
-    }
-    let s = MkvStream::create(
-        Box::new(Cursor::new(Vec::new())),
-        &title,
-        &Default::default(),
-    )
-    .unwrap();
-    let depths: Vec<u8> = pending_tracks(&s)
-        .iter()
-        .skip(1)
-        .map(|t| t.bit_depth)
-        .collect();
-    assert_eq!(depths, [24, 16, 24]);
-}
-
-#[test]
-fn set_codec_private_skips_a_left_out_stream_and_remaps_the_rest() {
-    let mut title = h264_title();
-    let mp2 = |pid, label: &str| {
-        titles::Stream::Audio(titles::AudioStream {
-            label: label.to_string().into(),
-            ..audio_stream(pid, titles::Codec::Mp2)
-        })
-    };
-    title.streams.push(mp2(0x00D0, titles::MP2_EXTENSION_LABEL));
-    title.streams.push(mp2(0x00C0, ""));
-    title.codec_privates.extend([None, None]);
-    let mut s = MkvStream::create(
-        Box::new(Cursor::new(Vec::new())),
-        &title,
-        &Default::default(),
-    )
-    .unwrap();
-    assert!(!s.set_codec_private(1, &[7]).unwrap(), "left-out stream");
-    assert!(s.set_codec_private(2, &[8]).unwrap());
-    let tracks = pending_tracks(&s);
-    assert_eq!(tracks.len(), 2);
-    assert_eq!(tracks[1].codec_private.as_deref(), Some(&[8][..]));
-}
-
-// The dependent must NOT become its own track (it folds into the base as
-// BlockAdditional): a silently-disabled merge yields two H.264 tracks, not 3D.
-#[test]
-fn a_base_and_dependent_video_pair_builds_the_mvc_merge_and_skips_the_dependent_track() {
-    let s = MkvStream::create(
-        Box::new(Cursor::new(Vec::new())),
-        &mvc_title(),
-        &Default::default(),
-    )
-    .unwrap();
-    let mvc = s
-        .mvc
-        .as_ref()
-        .expect("a base + dependent pair must build the MVC merge");
-    assert_eq!(mvc.base_stream_idx, 0);
-    assert_eq!(mvc.dep_stream_idx, 1);
-    assert_eq!(mvc.base_track_idx, 0);
-    assert_eq!(
-        mvc.stream_to_track,
-        vec![Some(0), None, Some(1)],
-        "the dependent maps to no track; the audio shifts down into its slot"
-    );
-    assert_eq!(
-        pending_tracks(&s).len(),
-        2,
-        "two tracks (base video + audio), not three — the dependent is folded in"
-    );
-}
-
-#[test]
-fn apply_coding_to_track_sets_measured_field_order_never_guesses() {
-    use packetizer::codec::coding::{CodingType, Mpeg2Coding, PictureInfo};
-    use titles::{Codec, ColorSpace, FrameRate, HdrFormat, Resolution, VideoStream};
-
-    let interlaced_track = || {
-        MkvTrack::video(&VideoStream {
-            pid: 0xE0,
-            codec: Codec::Mpeg2,
-            resolution: Resolution::R576i, // interlaced
-            frame_rate: FrameRate::F25,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt470bg,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
-        })
-    };
-    let pic = |tff: bool, pf: bool| {
-        PictureInfo::mpeg2(
-            CodingType::I,
-            Mpeg2Coding {
-                top_field_first: tff,
-                repeat_first_field: false,
-                progressive_frame: pf,
-                progressive_sequence: false,
-                frame_picture: true,
-            },
-        )
-    };
-
-    // A freshly built interlaced track has no field order — UNDETERMINED,
-    // never a scan-time guess.
-    assert_eq!(
-        interlaced_track().field_order,
-        ebml::FIELD_ORDER_UNDETERMINED
-    );
-
-    // MEASURED bottom-field-first → BFF (6). The red-flag fix.
-    let mut t = interlaced_track();
-    apply_coding_to_track(&mut t, Some(pic(false, false)), true);
-    assert_eq!(
-        t.field_order,
-        ebml::FIELD_ORDER_BFF,
-        "measured BFF → FieldOrder=6"
-    );
-
-    // MEASURED top-field-first → TFF (1).
-    let mut t = interlaced_track();
-    apply_coding_to_track(&mut t, Some(pic(true, false)), true);
-    assert_eq!(
-        t.field_order,
-        ebml::FIELD_ORDER_TFF,
-        "measured TFF → FieldOrder=1"
-    );
-
-    // Interlaced track, a video picture but NO usable field order →
-    // UNDETERMINED (logged loudly, never faked).
-    let mut t = interlaced_track();
-    apply_coding_to_track(&mut t, None, true);
-    assert_eq!(
-        t.field_order,
-        ebml::FIELD_ORDER_UNDETERMINED,
-        "no measured value → UNDETERMINED, never a guess"
-    );
-
-    // Interlaced track activated with NO video picture (empty/buffered-only
-    // title) → UNDETERMINED, logged quietly (not a parser defect).
-    let mut t = interlaced_track();
-    apply_coding_to_track(&mut t, None, false);
-    assert_eq!(
-        t.field_order,
-        ebml::FIELD_ORDER_UNDETERMINED,
-        "empty title → UNDETERMINED, never a guess"
-    );
-
-    // Progressive picture on an interlaced-flagged track → UNDETERMINED (not
-    // faked to TFF/BFF) AND the declared 480i/576i scan type is corrected.
-    let mut t = interlaced_track();
-    assert!(t.interlaced, "the resolution declared it interlaced");
-    apply_coding_to_track(&mut t, Some(pic(true, true)), true);
-    assert_eq!(t.field_order, ebml::FIELD_ORDER_UNDETERMINED);
-    assert!(
-        !t.interlaced,
-        "a MEASURED progressive picture must clear the DECLARED interlaced \
-             flag — leaving it set makes players deinterlace progressive frames"
-    );
-
-    // A PROGRESSIVE track is never touched — field order stays UNDETERMINED.
-    let mut prog = MkvTrack::video(&VideoStream {
-        pid: 0xE0,
-        codec: Codec::H264,
-        resolution: Resolution::R1080p, // progressive
-        frame_rate: FrameRate::F24,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
-    });
-    assert!(!prog.interlaced);
-    apply_coding_to_track(&mut prog, Some(pic(false, false)), true);
-    assert_eq!(prog.field_order, ebml::FIELD_ORDER_UNDETERMINED);
-}
-
-/// `apply_coding_to_track` routes MEASURED HDR10 static metadata from the
-/// first coded picture onto the track (independent of interlace), and leaves
-/// it `None` when the picture carried none — never fabricated.
-#[test]
-fn apply_coding_to_track_plumbs_measured_hdr10() {
-    use packetizer::codec::Hdr10Metadata;
-    use packetizer::codec::coding::{CodingType, PictureInfo};
-    use titles::{Codec, ColorSpace, FrameRate, HdrFormat, Resolution, VideoStream};
-
-    let make = || {
-        MkvTrack::video(&VideoStream {
-            pid: 0xE0,
-            codec: Codec::Hevc,
-            resolution: Resolution::R2160p, // progressive UHD
-            frame_rate: FrameRate::F24,
-            hdr: HdrFormat::Hdr10,
-            color_space: ColorSpace::Bt2020,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
-        })
-    };
-    let h = Hdr10Metadata {
-        display_primaries_x: [8500, 6550, 35400],
-        display_primaries_y: [39850, 2300, 14600],
-        white_point_x: 15635,
-        white_point_y: 16450,
-        max_display_mastering_luminance: 10_000_000,
-        min_display_mastering_luminance: 1,
-        max_content_light_level: Some(1000),
-        max_pic_average_light_level: Some(400),
-    };
-
-    // Picture carries HDR10 → plumbed onto the track.
-    let mut t = make();
-    assert!(t.hdr10.is_none(), "fresh track has no HDR10");
-    let pic = PictureInfo::coding_type_only(CodingType::I).with_hdr10(Some(h));
-    apply_coding_to_track(&mut t, Some(pic), true);
-    assert_eq!(t.hdr10, Some(h), "measured HDR10 must reach the track");
-
-    // Picture without HDR10 → track stays None (never fabricated).
-    let mut t = make();
-    let pic = PictureInfo::coding_type_only(CodingType::I);
-    apply_coding_to_track(&mut t, Some(pic), true);
-    assert!(t.hdr10.is_none(), "no measured HDR10 → track stays None");
-
-    // No coding at all → None.
-    let mut t = make();
-    apply_coding_to_track(&mut t, None, true);
-    assert!(t.hdr10.is_none());
-}
-
-/// Extract the error from a `MkvStream::open` result without requiring
-/// `MkvStream: Debug` (which `unwrap_err` would).
-fn open_err(r: io::Result<MkvStream>) -> io::Error {
-    match r {
-        Ok(_) => panic!("expected MkvStream::open to fail"),
-        Err(e) => e,
-    }
-}
-
-// Whether the error is `Error::Invalid`, not the historical `Error::Empty` (no muxable
-// frames, which a caller skips as a stub — wrong for a corrupt source).
-fn is_mkv_source_invalid(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::InvalidData && crate::error::held(e) == Some(crate::Error::Invalid)
-}
-
-#[test]
-fn ts_pid_for_track_maps_and_leaves_overflow_unassigned() {
-    // Track 1 → video PID; track 2 → first audio PID base.
-    assert_eq!(ts_pid_for_track(1).unwrap(), 0x1011);
-    assert_eq!(ts_pid_for_track(2).unwrap(), 0x1100);
-    assert_eq!(ts_pid_for_track(3).unwrap(), 0x1101);
-    // Highest track that still lands inside the 13-bit PID space.
-    // 0x1100 + (tnum-2) <= 0x1FFF  ⇒  tnum <= 0xF01.
-    assert_eq!(ts_pid_for_track(0xF01).unwrap(), 0x1FFF);
-    // Past the edge there is no PID of its own; it must not wrap u16.
-    assert_eq!(ts_pid_for_track(0xF02).unwrap(), 0);
-    assert_eq!(ts_pid_for_track(u16::MAX).unwrap(), 0);
-    // Track 0 is invalid (1-based) and would underflow tnum-2.
-    assert!(is_mkv_source_invalid(&ts_pid_for_track(0).unwrap_err()));
-}
-
-#[test]
-fn checked_size_rejects_over_cap() {
-    // Within cap → Ok with usize value.
-    assert_eq!(checked_size(100, 256).unwrap(), 100);
-    assert_eq!(checked_size(256, 256).unwrap(), 256);
-    // Over cap → Error::Invalid, never a giant allocation.
-    let e = checked_size(257, 256).unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-    // A hostile multi-GB block size is rejected as Error::Invalid.
-    let e = checked_size(4 * 1024 * 1024 * 1024, MAX_BLOCK_SIZE).unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn read_uint_bounded_rejects_oversized_int() {
-    // size > 8 would index out of the fixed 8-byte buffer in
-    // read_uint_val (panic / OOB). The guard turns it into a clean
-    // Error::Invalid error instead.
-    let mut data = Cursor::new(vec![0u8; 16]);
-    let e = read_uint_bounded(&mut data, 9).unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn read_uint_bounded_accepts_valid_width() {
-    // 8 bytes is the max legal EBML uint width and must still work.
-    let mut data = Cursor::new(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02]);
-    assert_eq!(read_uint_bounded(&mut data, 8).unwrap(), 0x0102);
-}
-
-#[test]
-fn read_string_bounded_rejects_huge_string() {
-    // The bytes are all there, so only the cap rejects the length.
-    let mut data = Cursor::new(vec![b'a'; MAX_STRING_LEN as usize + 1]);
-    let e = read_string_bounded(&mut data, MAX_STRING_LEN + 1).unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-}
-
-/// Build a minimal MKV (EBML header + Segment + Info + Tracks) so the
-/// reader is positioned in the cluster body, then append the given
-/// cluster bytes. Returns the full byte stream.
-fn minimal_mkv_with_cluster(cluster_body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    // EBML header (empty body).
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    // Segment (unknown size so the reader streams children).
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    // Empty Info.
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    // Empty Tracks.
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    out.extend_from_slice(cluster_body);
-    out
-}
-
-#[test]
-fn simple_block_oversized_size_is_rejected() {
-    // The whole over-cap body is there to read, so only the size cap rejects it.
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, MAX_BLOCK_SIZE + 1).unwrap();
-    assert_over_cap_block_is_rejected(&cluster);
-}
-
-#[test]
-fn block_group_oversized_block_is_rejected() {
-    let mut child = Vec::new();
-    ebml::write_id(&mut child, ebml::BLOCK).unwrap();
-    ebml::write_size(&mut child, MAX_BLOCK_SIZE + 1).unwrap();
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_id(&mut cluster, ebml::BLOCK_GROUP).unwrap();
-    ebml::write_size(&mut cluster, child.len() as u64 + MAX_BLOCK_SIZE + 1).unwrap();
-    cluster.extend(child);
-    assert_over_cap_block_is_rejected(&cluster);
-}
-
-fn assert_over_cap_block_is_rejected(cluster: &[u8]) {
-    let head = Cursor::new(minimal_mkv_with_cluster(cluster));
-    let body = io::Read::take(io::repeat(0), MAX_BLOCK_SIZE + 1);
-    let mut stream = MkvStream::open(io::Read::chain(head, body)).unwrap();
-    let e = stream.read().unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn well_formed_simple_block_round_trips() {
-    // A small, well-formed SIMPLE_BLOCK must still parse into a frame.
-    // We need at least one stream so the track index is in range, so
-    // give Tracks one video TRACK_ENTRY (track number 1).
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-
-    // Tracks → one TRACK_ENTRY (track number 1, type 1 = video).
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-    let mut track_entry = Vec::new();
-    ebml::write_id(&mut track_entry, ebml::TRACK_ENTRY).unwrap();
-    ebml::write_size(&mut track_entry, entry.len() as u64).unwrap();
-    track_entry.extend_from_slice(&entry);
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, track_entry.len() as u64).unwrap();
-    out.extend_from_slice(&track_entry);
-
-    // Cluster with a SIMPLE_BLOCK: track vint=0x81 (track 1),
-    // rel_ts=0x0000, flags=0x80 (keyframe), then 4 bytes of data.
-    ebml::write_id(&mut out, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    let block = [0x81u8, 0x00, 0x00, 0x80, 0xAA, 0xBB, 0xCC, 0xDD];
-    ebml::write_id(&mut out, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut out, block.len() as u64).unwrap();
-    out.extend_from_slice(&block);
-
-    let mut stream = MkvStream::open(Cursor::new(out)).unwrap();
-    let frame = stream.read().unwrap().expect("expected a frame");
-    assert_eq!(frame.track, 0);
-    assert!(frame.keyframe);
-    assert_eq!(frame.data, vec![0xAA, 0xBB, 0xCC, 0xDD]);
-}
-#[test]
-fn truncated_simple_block_body_errors_not_panics() {
-    // A SIMPLE_BLOCK declaring a 64-byte payload but supplying none must surface
-    // a clean typed Error::Invalid, never panic, never allocate the full size.
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, 64).unwrap();
-    // No body bytes follow → short read.
-    let bytes = minimal_mkv_with_cluster(&cluster);
-
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let e = stream.read().unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-}
-
-/// Build a minimal MKV header + Segment + Info, then a Tracks element with a
-/// single TRACK_ENTRY of the given track number/type, then the cluster bytes.
-fn mkv_with_track_and_cluster(tnum: u64, ttype: u64, cluster_body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, tnum).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, ttype).unwrap();
-    let mut track_entry = Vec::new();
-    ebml::write_id(&mut track_entry, ebml::TRACK_ENTRY).unwrap();
-    ebml::write_size(&mut track_entry, entry.len() as u64).unwrap();
-    track_entry.extend_from_slice(&entry);
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, track_entry.len() as u64).unwrap();
-    out.extend_from_slice(&track_entry);
-
-    out.extend_from_slice(cluster_body);
-    out
-}
-
-#[test]
-fn oversized_codec_private_is_rejected() {
-    // A TRACK_ENTRY whose CODEC_PRIVATE declares a payload above
-    // MAX_CODEC_PRIVATE must be rejected (Error::Invalid) before any
-    // multi-MB allocation, while parsing the header.
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-    // A whole over-cap body, so TrackEntry and Tracks are sized right.
-    let body = vec![0; MAX_CODEC_PRIVATE as usize + 1];
-    ebml::write_binary(&mut entry, ebml::CODEC_PRIVATE, &body).unwrap();
-    let mut track_entry = Vec::new();
-    ebml::write_id(&mut track_entry, ebml::TRACK_ENTRY).unwrap();
-    ebml::write_size(&mut track_entry, entry.len() as u64).unwrap();
-    track_entry.extend_from_slice(&entry);
-
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, track_entry.len() as u64).unwrap();
-    out.extend_from_slice(&track_entry);
-
-    let e = match MkvStream::open(Cursor::new(out)) {
-        Ok(_) => panic!("expected Error::Invalid, got Ok"),
-        Err(e) => e,
-    };
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn block_group_frame_round_trips_with_duration() {
-    // MkvMuxer emits AC3/PGS and every MPEG-2 frame as a BlockGroup; the reader
-    // must descend and yield it, not skip it. Inside a BlockGroup the SimpleBlock
-    // 0x80 bit is RESERVED (always 0), so keyframe-ness is ReferenceBlock's absence.
-    let block = [0x82u8, 0x00, 0x05, 0x00, 0x11, 0x22, 0x33]; // track 2, rel 5, reserved bit 0, 3 data
-    let mut bg_body = Vec::new();
-    ebml::write_id(&mut bg_body, ebml::BLOCK).unwrap();
-    ebml::write_size(&mut bg_body, block.len() as u64).unwrap();
-    bg_body.extend_from_slice(&block);
-    ebml::write_uint(&mut bg_body, ebml::BLOCK_DURATION, 40).unwrap(); // 40 ms
-
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    // CLUSTER_TIMESTAMP = 100 ms so pts = (100 + 5) ms.
-    ebml::write_uint(&mut cluster, ebml::CLUSTER_TIMESTAMP, 100).unwrap();
-    ebml::write_id(&mut cluster, ebml::BLOCK_GROUP).unwrap();
-    ebml::write_size(&mut cluster, bg_body.len() as u64).unwrap();
-    cluster.extend_from_slice(&bg_body);
-
-    // Track 2 (audio) so track_idx 1 needs two streams; give two TRACK_ENTRYs.
-    // Reuse the helper for track 1, then a manual second entry would be
-    // simpler — instead build directly with two entries.
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    let mut tracks = Vec::new();
-    for (n, t) in [(1u64, 1u64), (2u64, 2u64)] {
-        let mut entry = Vec::new();
-        ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, n).unwrap();
-        ebml::write_uint(&mut entry, ebml::TRACK_TYPE, t).unwrap();
-        ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-        ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-        tracks.extend_from_slice(&entry);
-    }
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-    out.extend_from_slice(&tracks);
-    out.extend_from_slice(&cluster);
-
-    let mut stream = MkvStream::open(Cursor::new(out)).unwrap();
-    let frame = stream
-        .read()
-        .unwrap()
-        .expect("BlockGroup frame must be read");
-    assert_eq!(frame.track, 1, "track 2 → index 1");
-    assert!(
-        frame.keyframe,
-        "a BlockGroup with no ReferenceBlock is a keyframe (the 0x80 bit is reserved here)"
-    );
-    assert_eq!(frame.data, vec![0x11, 0x22, 0x33]);
-    assert_eq!(frame.pts, 105 * 1_000_000, "pts = (cluster 100 + rel 5) ms");
-    assert_eq!(frame.duration_ns, Some(40 * 1_000_000));
-}
-
-// A BlockGroup's `BlockAdditions` subtree (MVC dependent view) can't be carried by
-// `Frame`, so read-back drops it — a LOSSY outcome that must be counted, never silent.
-#[test]
-fn block_additions_dropped_on_read_back_is_counted_not_silent() {
-    // The dependent-view payload: big enough that a byte count is unambiguous.
-    let dependent_au = vec![0x5Au8; 512];
-
-    // BlockAdditions > BlockMore > { BlockAddID = 2, BlockAdditional }.
-    let mut more = Vec::new();
-    ebml::write_uint(&mut more, ebml::BLOCK_ADD_ID, 2).unwrap();
-    ebml::write_binary(&mut more, ebml::BLOCK_ADDITIONAL, &dependent_au).unwrap();
-    let mut adds = Vec::new();
-    ebml::write_id(&mut adds, ebml::BLOCK_MORE).unwrap();
-    ebml::write_size(&mut adds, more.len() as u64).unwrap();
-    adds.extend_from_slice(&more);
-
-    // BlockGroup > { Block(base view), BlockAdditions }.
-    let block = [0x81u8, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC];
-    let mut bg_body = Vec::new();
-    ebml::write_id(&mut bg_body, ebml::BLOCK).unwrap();
-    ebml::write_size(&mut bg_body, block.len() as u64).unwrap();
-    bg_body.extend_from_slice(&block);
-    ebml::write_id(&mut bg_body, ebml::BLOCK_ADDITIONS).unwrap();
-    ebml::write_size(&mut bg_body, adds.len() as u64).unwrap();
-    bg_body.extend_from_slice(&adds);
-
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_id(&mut cluster, ebml::BLOCK_GROUP).unwrap();
-    ebml::write_size(&mut cluster, bg_body.len() as u64).unwrap();
-    cluster.extend_from_slice(&bg_body);
-
-    // One video TRACK_ENTRY (track number 1) so track index 0 is in range.
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-    ebml::write_string(&mut entry, ebml::CODEC_ID, ebml::CODEC_H264).unwrap();
-    let mut tracks = Vec::new();
-    ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-    ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-    tracks.extend_from_slice(&entry);
-
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-    out.extend_from_slice(&tracks);
-    out.extend_from_slice(&cluster);
-
-    let mut stream = MkvStream::open(Cursor::new(out)).unwrap();
-    assert_eq!(stream.errors(), 0, "no BlockAdditions seen before the read");
-    assert_eq!(stream.lost_bytes(), 0);
-
-    let frame = stream
-        .read()
-        .unwrap()
-        .expect("the base-view BlockGroup frame must still be read");
-    assert_eq!(frame.track, 0);
-    assert_eq!(
-        frame.data,
-        vec![0xAA, 0xBB, 0xCC],
-        "the frame carries the BASE view only — the dependent view is lost"
-    );
-    assert!(
-        !frame.data.contains(&0x5A),
-        "Frame has no side-payload field, so the dependent AU is NOT in the frame"
-    );
-
-    // The loss is now reported.
-    assert_eq!(
-        stream.errors(),
-        1,
-        "one dropped BlockAdditions subtree must be counted as a loss event"
-    );
-    assert!(
-        stream.lost_bytes() >= dependent_au.len() as u64,
-        "dropped bytes ({}) must cover the {}-byte dependent AU",
-        stream.lost_bytes(),
-        dependent_au.len()
-    );
-
-    // EOF, and the counters survive it (the driver samples them after the run).
-    assert!(stream.read().unwrap().is_none());
-    assert_eq!(stream.errors(), 1);
-}
-
-// A BlockGroup carrying a ReferenceBlock is NOT a keyframe (the only non-keyframe signal a
-// BlockGroup has); a past regression silently dropped MPEG-2 video.
-#[test]
-fn reference_block_marks_block_group_frame_as_non_keyframe() {
-    // Same construction as the test above, plus a ReferenceBlock child.
-    let block = [0x82u8, 0x00, 0x05, 0x00, 0x11, 0x22, 0x33];
-    let mut bg_body = Vec::new();
-    ebml::write_id(&mut bg_body, ebml::BLOCK).unwrap();
-    ebml::write_size(&mut bg_body, block.len() as u64).unwrap();
-    bg_body.extend_from_slice(&block);
-    ebml::write_uint(&mut bg_body, ebml::BLOCK_DURATION, 40).unwrap();
-    // References a keyframe 40 ms earlier ⇒ this Block is not a seek point.
-    ebml::write_int(&mut bg_body, ebml::REFERENCE_BLOCK, -40).unwrap();
-
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_uint(&mut cluster, ebml::CLUSTER_TIMESTAMP, 100).unwrap();
-    ebml::write_id(&mut cluster, ebml::BLOCK_GROUP).unwrap();
-    ebml::write_size(&mut cluster, bg_body.len() as u64).unwrap();
-    cluster.extend_from_slice(&bg_body);
-
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    let mut tracks = Vec::new();
-    for (n, t) in [(1u64, 1u64), (2u64, 2u64)] {
-        let mut entry = Vec::new();
-        ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, n).unwrap();
-        ebml::write_uint(&mut entry, ebml::TRACK_TYPE, t).unwrap();
-        ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-        ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-        tracks.extend_from_slice(&entry);
-    }
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-    out.extend_from_slice(&tracks);
-    out.extend_from_slice(&cluster);
-
-    let mut stream = MkvStream::open(Cursor::new(out)).unwrap();
-    let frame = stream
-        .read()
-        .unwrap()
-        .expect("BlockGroup frame must be read");
-    assert!(
-        !frame.keyframe,
-        "a BlockGroup WITH a ReferenceBlock must read back as a non-keyframe"
-    );
-    assert_eq!(frame.data, vec![0x11, 0x22, 0x33]);
-    assert_eq!(frame.duration_ns, Some(40 * 1_000_000));
-}
-
-#[test]
-fn track_number_zero_is_rejected() {
-    // A TRACK_ENTRY with TRACK_NUMBER 0 must be rejected (the ts_pid
-    // computation would underflow `tnum - 2`).
-    let bytes = mkv_with_track_and_cluster(0, 1, &[]);
-    let e = open_err(MkvStream::open(Cursor::new(bytes)));
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn track_number_above_u16_is_rejected() {
-    // 65536 would truncate to 0 via `as u16` and then underflow.
-    let bytes = mkv_with_track_and_cluster(65536, 1, &[]);
-    let e = open_err(MkvStream::open(Cursor::new(bytes)));
-    assert!(is_mkv_source_invalid(&e));
-    // 65537 is the case the guard really exists for: it truncates onto the
-    // PERFECTLY VALID TrackNumber 1, so a check for merely "not 65536" would
-    // route its blocks to another track's stream. Reject the whole class.
-    let bytes = mkv_with_track_and_cluster(65537, 1, &[]);
-    let e = open_err(MkvStream::open(Cursor::new(bytes)));
-    assert!(is_mkv_source_invalid(&e));
-    // 65535 fits u16 exactly and passes the width guard; it has no PID of its own
-    // (0x1100 + 65533 is outside the 13-bit TS PID space).
-    assert_eq!(ts_pid_for_track(65535).unwrap(), 0);
-    let mut widest = TrackTable::contiguous(1);
-    widest.rows[0].num = 65535;
-    assert_eq!(
-        widest.index_of(65535),
-        Some(0),
-        "65535 is a representable TrackNumber, not an over-width one"
-    );
-    assert_eq!(
-        TrackTable::contiguous(1).index_of(65536),
-        None,
-        "a TrackNumber past u16 resolves to no stream rather than aliasing onto one"
-    );
-    assert_eq!(
-        TrackTable::contiguous(1).index_of(65537),
-        None,
-        "65537 truncates onto TrackNumber 1 — it must be rejected before the cast, \
-             or a block for a track this file does not declare is routed to track 1"
-    );
-    assert_eq!(TrackTable::contiguous(1).index_of(0), None);
-}
-
-#[test]
-fn unknown_size_inner_child_in_tracks_is_rejected() {
-    // A TRACK_ENTRY child declaring EBML unknown size (cs == u64::MAX) must be
-    // rejected, not used in `hlen + cs` (overflow -> debug panic).
-    let mut entry = Vec::new();
-    ebml::write_id(&mut entry, ebml::TRACK_NUMBER).unwrap();
-    ebml::write_unknown_size(&mut entry).unwrap(); // child size = unknown
-
-    let mut tracks = Vec::new();
-    ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-    ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-    tracks.extend_from_slice(&entry);
-
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-    out.extend_from_slice(&tracks);
-
-    let e = open_err(MkvStream::open(Cursor::new(out)));
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn oversized_title_string_is_rejected() {
-    // INFO/TITLE declaring a string above MAX_STRING_LEN must be
-    // rejected during header parse, not allocated.
-    let mut info = Vec::new();
-    let title = vec![b'a'; MAX_STRING_LEN as usize + 1];
-    ebml::write_binary(&mut info, ebml::TITLE, &title).unwrap();
-
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, info.len() as u64).unwrap();
-    out.extend_from_slice(&info);
-    out.extend(one_video_tracks());
-
-    let e = match MkvStream::open(Cursor::new(out)) {
-        Ok(_) => panic!("expected Error::Invalid, got Ok"),
-        Err(e) => e,
-    };
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn read_uint_val_len_nine_errors_not_panics() {
-    // Direct helper test: an EBML uint cannot exceed 8 bytes. len=9
-    // would index past the fixed 8-byte stack buffer and panic on
-    // untrusted input; it must return Error::Invalid instead.
-    let mut data = Cursor::new(vec![0u8; 16]);
-    let e = ebml::read_uint_val(&mut data, 9).unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn read_float_val_bad_width_errors() {
-    // EBML floats are exactly 0, 4, or 8 bytes. Any other width is
-    // malformed and must error rather than over- or under-read.
-    let mut data = Cursor::new(vec![0u8; 16]);
-    let e = ebml::read_float_val(&mut data, 5).unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-    // 0/4/8 remain valid widths.
-    let mut z = Cursor::new(vec![0u8; 16]);
-    assert_eq!(ebml::read_float_val(&mut z, 0).unwrap(), 0.0);
-    let mut f4 = Cursor::new(vec![0u8; 16]);
-    assert!(ebml::read_float_val(&mut f4, 4).is_ok());
-    let mut f8 = Cursor::new(vec![0u8; 16]);
-    assert!(ebml::read_float_val(&mut f8, 8).is_ok());
-}
-
-#[test]
-fn non_utf8_string_element_is_rejected() {
-    // A string element with invalid UTF-8 bytes must surface a numeric
-    // Error::Invalid error, not an io::Error wrapping the FromUtf8Error
-    // English message (library no-English rule).
-    let mut data = Cursor::new(vec![0xFF, 0xFE, 0xFD, 0xFC]);
-    let e = ebml::read_string_val(&mut data, 4).unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn simple_block_track_zero_is_skipped() {
-    // A SimpleBlock with track vint 0 must be skipped, not attributed to
-    // track 0. Build one track, then a cluster whose only block is track 0
-    // followed by a valid track-1 block; read() must return the track-1 one.
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    // track vint 0 is not directly encodable (0x80 is track 0 → block_vint
-    // returns (0,1)); use 0x80 as the track byte.
-    let bad = [0x80u8, 0x00, 0x00, 0x80, 0xEE];
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, bad.len() as u64).unwrap();
-    cluster.extend_from_slice(&bad);
-    let good = [0x81u8, 0x00, 0x00, 0x80, 0xAB, 0xCD];
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, good.len() as u64).unwrap();
-    cluster.extend_from_slice(&good);
-
-    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let frame = stream.read().unwrap().expect("track-1 frame expected");
-    assert_eq!(frame.track, 0);
-    assert_eq!(frame.data, vec![0xAB, 0xCD]);
-}
-
-// ============================================================
-// block_vint — Block track-number VINT (§6.2); a width bug mis-attributes blocks.
-// ============================================================
-
-#[test]
-fn block_vint_width_selection_and_values() {
-    // 1-byte: 0x81 → track 1 (high bit is the marker, low 7 = value).
-    assert_eq!(block_vint(&[0x81]), (1, 1));
-    assert_eq!(block_vint(&[0xFF]), (0x7F, 1)); // max 1-byte track
-    // 2-byte: 0x40 marker, 14-bit value. 0x40 0x80 → 0x80.
-    assert_eq!(block_vint(&[0x40, 0x80]), (0x80, 2));
-    assert_eq!(block_vint(&[0x7F, 0xFF]), (0x3FFF, 2)); // max 2-byte
-    // 3-byte: 0x20 marker, 21-bit value.
-    assert_eq!(block_vint(&[0x20, 0x00, 0x01]), (1, 3));
-    assert_eq!(block_vint(&[0x3F, 0xFF, 0xFF]), (0x1F_FFFF, 3));
-    // 4-byte: 0x10 marker, 28-bit value.
-    assert_eq!(block_vint(&[0x10, 0x00, 0x00, 0x01]), (1, 4));
-    assert_eq!(block_vint(&[0x1F, 0xFF, 0xFF, 0xFF]), (0x0FFF_FFFF, 4));
-}
-
-#[test]
-fn block_vint_unsupported_and_truncated_forms() {
-    // Empty input → (0, 0).
-    assert_eq!(block_vint(&[]), (0, 0));
-    // A 2-byte marker but only 1 byte available falls through to the
-    // catch-all (0, 1) — treated as track 0 (skipped by parse_block).
-    assert_eq!(block_vint(&[0x40]), (0, 1));
-    // 5..=8-octet VINTs decode (RFC 8794); a 0-valued one is track 0 (skipped).
-    assert_eq!(block_vint(&[0x08, 0, 0, 0, 0]), (0, 5));
-    assert_eq!(block_vint(&[0x01, 0, 0, 0, 0, 0, 0, 7]), (7, 8));
-    // 0x00 first byte: wider than 8 octets → unsupported → (0, 1).
-    assert_eq!(block_vint(&[0x00, 0x11]), (0, 1));
-}
-
-// ============================================================
-// parse_block — Block payload into Frames; guards len<4, track 0, unknown track.
-// ============================================================
-
-/// `parse_block` for an UNLACED block on a file whose TrackNumbers are
-/// `1..=streams_len` (the layout this crate's own writer emits): the single
-/// frame, or `None` when the block was skipped.
-fn parse_block_one(
-    block: &[u8],
-    cluster_ts_ticks: i64,
-    ts_scale_ns: i64,
-    streams_len: usize,
-    duration_ns: Option<u64>,
-) -> Option<packetizer::Frame> {
-    let frames = parse_block(
-        block,
-        cluster_ts_ticks,
-        ts_scale_ns,
-        &TrackTable::contiguous(streams_len),
-        duration_ns,
-    )
-    .expect("unlaced block never errors");
-    assert!(
-        frames.len() <= 1,
-        "an unlaced block yields at most one frame"
-    );
-    frames.into_iter().next()
-}
-
-#[test]
-fn parse_block_too_short_is_none() {
-    // Fewer than 4 bytes can't hold vint(1)+ts(2)+flags(1); must be None.
-    assert!(parse_block_one(&[0x81, 0x00, 0x00], 0, 1_000_000, 1, None).is_none());
-    assert!(parse_block_one(&[], 0, 1_000_000, 1, None).is_none());
-}
-
-#[test]
-fn parse_block_header_longer_than_payload_is_none() {
-    // A 2-byte track VINT (0x40 0x01) needs vl(2)+3 = 5 bytes minimum, but
-    // only 4 are supplied → vl+3 > len → None (no OOB index of data slice).
-    let block = [0x40u8, 0x01, 0x00, 0x00]; // len 4, vl 2 → 2+3=5 > 4
-    assert!(parse_block_one(&block, 0, 1_000_000, 2, None).is_none());
-}
-
-#[test]
-fn parse_block_track_index_out_of_range_is_none() {
-    // track 2 → index 1, but only 1 stream exists → must skip (None),
-    // never index past the streams slice.
-    let block = [0x82u8, 0x00, 0x00, 0x80, 0xAA]; // track 2
-    assert!(parse_block_one(&block, 0, 1_000_000, 1, None).is_none());
-    // With 2 streams it resolves to index 1.
-    let f = parse_block_one(&block, 0, 1_000_000, 2, None).unwrap();
-    assert_eq!(f.track, 1);
-}
-
-#[test]
-fn parse_block_pts_honours_timestamp_scale() {
-    // PTS = (cluster_ts_ticks + rel_ts) * ts_scale_ns. With a non-1ms scale
-    // the result must scale accordingly (foreign MKVs). rel_ts = 10 here.
-    let block = [0x81u8, 0x00, 0x0A, 0x80, 0xAA]; // track 1, rel 10, kf
-    // ts_scale 1_000_000 (1ms): cluster 100 + rel 10 = 110 ticks → 110ms.
-    let f = parse_block_one(&block, 100, 1_000_000, 1, None).unwrap();
-    assert_eq!(f.pts, 110 * 1_000_000);
-    assert!(f.keyframe);
-    // ts_scale 90_000 (90kHz): (100+10) * 90_000.
-    let f = parse_block_one(&block, 100, 90_000, 1, None).unwrap();
-    assert_eq!(f.pts, 110 * 90_000);
-}
-
-#[test]
-fn parse_block_negative_rel_ts_is_signed() {
-    // rel_ts is a SIGNED 16-bit big-endian value. 0xFFFF = -1. The pts must
-    // go DOWN from the cluster timestamp, not jump to +65535.
-    let block = [0x81u8, 0xFF, 0xFF, 0x80, 0xAA]; // rel_ts = -1
-    let f = parse_block_one(&block, 100, 1_000_000, 1, None).unwrap();
-    assert_eq!(f.pts, 99 * 1_000_000, "rel_ts -1 must subtract one tick");
-}
-
-#[test]
-fn parse_block_keyframe_flag_and_duration_propagate() {
-    // flags bit 0x80 = keyframe; a clear bit = delta frame. duration_ns is
-    // passed through unchanged (BlockGroup path supplies it).
-    let kf = [0x81u8, 0x00, 0x00, 0x80, 0xAA];
-    let nkf = [0x81u8, 0x00, 0x00, 0x00, 0xAA];
-    assert!(
-        parse_block_one(&kf, 0, 1_000_000, 1, None)
-            .unwrap()
-            .keyframe
-    );
-    assert!(
-        !parse_block_one(&nkf, 0, 1_000_000, 1, None)
-            .unwrap()
-            .keyframe
-    );
-    let f = parse_block_one(&kf, 0, 1_000_000, 1, Some(40_000_000)).unwrap();
-    assert_eq!(f.duration_ns, Some(40_000_000));
-}
-
-#[test]
-fn parse_block_pts_saturates_no_overflow() {
-    // A hostile cluster timestamp near i64::MAX must not panic on the
-    // ticks→ns multiply; saturating_mul caps it. (Guards the debug-build
-    // overflow the source comment calls out.)
-    let block = [0x81u8, 0x00, 0x00, 0x80, 0xAA];
-    let f = parse_block_one(&block, i64::MAX, 1_000_000, 1, None).unwrap();
-    assert_eq!(f.pts, i64::MAX, "ticks→ns must saturate, not wrap/panic");
-}
-
-#[test]
-fn parse_block_cluster_ts_plus_rel_ts_saturates_no_overflow() {
-    // Regression: CLUSTER_TIMESTAMP near i64::MAX plus a POSITIVE rel_ts overflows
-    // `cluster_ts + rel_ts`; a plain `+` panics in debug and wraps negative in
-    // release. rel_ts = +0x7FFF = 32767 (max positive signed 16-bit).
-    let block = [0x81u8, 0x7F, 0xFF, 0x80, 0xAA];
-    let f = parse_block_one(&block, i64::MAX, 1_000_000, 1, None).unwrap();
-    // The add saturates at i64::MAX, then the mul saturates too.
-    assert_eq!(
-        f.pts,
-        i64::MAX,
-        "cluster_ts + rel_ts must saturate, not panic/wrap"
-    );
-}
-
-// ts_pid_for_track — mid-range mapping locking the 0x1100 + (tnum-2) formula.
-
-// CLUSTER_TIMESTAMP overflow guard: a value above i64::MAX would cast to a large
-// negative i64 and poison every block PTS in the cluster; the reader must reject it.
-
-#[test]
-fn cluster_timestamp_above_i64_max_is_rejected() {
-    // CLUSTER_TIMESTAMP encoded as an 8-byte uint with the top bit set
-    // (> i64::MAX). The reader must surface Error::Invalid on read().
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_id(&mut cluster, ebml::CLUSTER_TIMESTAMP).unwrap();
-    ebml::write_size(&mut cluster, 8).unwrap();
-    cluster.extend_from_slice(&0xFFFF_FFFF_FFFF_FFFFu64.to_be_bytes());
-    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let e = stream.read().unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-
-    // `i64::MAX` itself is the last representable value and must be ACCEPTED —
-    // the guard is against a u64 that goes NEGATIVE on the cast, not against a
-    // large timestamp; rejecting it too would drop a legal cluster.
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_id(&mut cluster, ebml::CLUSTER_TIMESTAMP).unwrap();
-    ebml::write_size(&mut cluster, 8).unwrap();
-    cluster.extend_from_slice(&(i64::MAX as u64).to_be_bytes());
-    let block = [0x81u8, 0x00, 0x00, 0x80, 0xAB];
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, block.len() as u64).unwrap();
-    cluster.extend_from_slice(&block);
-    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let f = stream
-        .read()
-        .expect("a cluster timestamp of exactly i64::MAX is in range")
-        .expect("one frame");
-    assert_eq!(
-        f.pts,
-        i64::MAX,
-        "the tick→ns multiply saturates, never wraps"
-    );
-}
-
-// A malformed mkv:// SOURCE must never be classified as a skippable title stub:
-// raising `Error::Empty` here made its caller treat it as an
-// empty nav/menu stub, so an all-titles rip silently passed over corrupt input.
-
-#[test]
-fn corrupt_source_is_not_classified_as_a_skippable_title_stub() {
-    // Same corrupt fixture as above, driven through the real reader and asserted
-    // against the error a caller sees. Mutation: raising `Error::Empty` instead of
-    // `Error::Invalid` at that guard turns this red.
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_id(&mut cluster, ebml::CLUSTER_TIMESTAMP).unwrap();
-    ebml::write_size(&mut cluster, 8).unwrap();
-    cluster.extend_from_slice(&0xFFFF_FFFF_FFFF_FFFFu64.to_be_bytes());
-    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let e = stream.read().unwrap_err();
-    assert!(
-        is_mkv_source_invalid(&e),
-        "a corrupt mkv:// source must be a failure, not a skippable stub: {e}"
-    );
-    // A truncated element body (the EBML read primitive) is the same verdict,
-    // proving the classification is not specific to one guard.
-    let short = ebml::read_binary_val(&mut Cursor::new(&[1u8, 2, 3, 4]), 100).unwrap_err();
-    assert!(is_mkv_source_invalid(&short));
-}
-
-// parse_mkv_header — TimestampScale threading/clamping: PTS multiplies by
-// ts_scale_ns, so a zero or absurd scale must clamp to the 1ms default.
-
-#[test]
-fn zero_timestamp_scale_clamps_to_default() {
-    // A foreign/corrupt INFO with TimestampScale 0 must clamp to 1_000_000
-    // (1ms), so a rel_ts 5 block at cluster 100 still yields 105ms — not 0.
-    let mut info = Vec::new();
-    ebml::write_uint(&mut info, ebml::TIMESTAMP_SCALE, 0).unwrap();
-
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-    let mut track_entry = Vec::new();
-    ebml::write_id(&mut track_entry, ebml::TRACK_ENTRY).unwrap();
-    ebml::write_size(&mut track_entry, entry.len() as u64).unwrap();
-    track_entry.extend_from_slice(&entry);
-
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_uint(&mut cluster, ebml::CLUSTER_TIMESTAMP, 100).unwrap();
-    let block = [0x81u8, 0x00, 0x05, 0x80, 0xAA];
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, block.len() as u64).unwrap();
-    cluster.extend_from_slice(&block);
-
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, info.len() as u64).unwrap();
-    out.extend_from_slice(&info);
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, track_entry.len() as u64).unwrap();
-    out.extend_from_slice(&track_entry);
-    out.extend_from_slice(&cluster);
-
-    let mut stream = MkvStream::open(Cursor::new(out)).unwrap();
-    let f = stream.read().unwrap().expect("frame");
-    assert_eq!(f.pts, 105 * 1_000_000, "zero scale must clamp to 1ms");
-}
-
-#[test]
-fn duration_uses_timestamp_scale_for_seconds() {
-    // DURATION is a float in TimestampScale TICKS, not ms. With scale
-    // 1_000_000 (1ms) and duration 5000 ticks → 5.0 s. The header parser
-    // must convert via ticks * scale_ns / 1e9.
-    let mut info = Vec::new();
-    ebml::write_uint(&mut info, ebml::TIMESTAMP_SCALE, 1_000_000).unwrap();
-    ebml::write_float(&mut info, ebml::DURATION, 5000.0).unwrap();
-
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-    let mut track_entry = Vec::new();
-    ebml::write_id(&mut track_entry, ebml::TRACK_ENTRY).unwrap();
-    ebml::write_size(&mut track_entry, entry.len() as u64).unwrap();
-    track_entry.extend_from_slice(&entry);
-
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, info.len() as u64).unwrap();
-    out.extend_from_slice(&info);
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, track_entry.len() as u64).unwrap();
-    out.extend_from_slice(&track_entry);
-
-    let stream = MkvStream::open(Cursor::new(out)).unwrap();
-    assert_eq!(stream.info().duration_secs, 5.0);
-}
-
-#[test]
-fn info_child_size_exceeding_remaining_is_rejected() {
-    // Crafted INFO whose sole child (TITLE) declares a 1000-byte body while the INFO
-    // parent is sized to just the child header, so header+body overruns `remaining`.
-    // Old code saturated it to 0 and read the oversized child (EOF/garbage); the guard rejects as Error::Invalid.
-    let mut info = Vec::new();
-    ebml::write_id(&mut info, ebml::TITLE).unwrap();
-    ebml::write_size(&mut info, 1000).unwrap(); // declares 1000 bytes, provides none
-
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    // Parent INFO sized to ONLY the child header — its child then overruns it.
-    ebml::write_size(&mut out, info.len() as u64).unwrap();
-    out.extend_from_slice(&info);
-    // The bytes the child claims, then a valid Tracks: only the overrun check rejects this.
-    out.extend_from_slice(&[b'a'; 1000]);
-    out.extend(one_video_tracks());
-
-    let e = open_err(MkvStream::open(Cursor::new(out)));
-    assert!(
-        is_mkv_source_invalid(&e),
-        "a child body larger than the INFO parent's remaining must be rejected"
-    );
-}
-
-#[test]
-fn missing_ebml_header_is_rejected() {
-    // A stream whose first element is not the EBML header (0x1A45DFA3) is
-    // not a Matroska file and must be rejected.
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap(); // wrong first element
-    ebml::write_size(&mut out, 0).unwrap();
-    let e = open_err(MkvStream::open(Cursor::new(out)));
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn segment_must_follow_ebml_header() {
-    // After a valid EBML header the next element must be the Segment; a
-    // different element is malformed.
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap(); // not SEGMENT
-    ebml::write_size(&mut out, 0).unwrap();
-    let e = open_err(MkvStream::open(Cursor::new(out)));
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn track_type_to_codec_and_pid_mapping_round_trips() {
-    // A video TRACK_ENTRY (type 1, codec HEVC) must map to a VideoStream
-    // with the V_MPEGH/ISO/HEVC → Codec::Hevc translation and track 1 → PID
-    // 0x1011. Confirms parse_track wiring end to end.
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-    ebml::write_string(&mut entry, ebml::CODEC_ID, ebml::CODEC_HEVC).unwrap();
-    let mut track_entry = Vec::new();
-    ebml::write_id(&mut track_entry, ebml::TRACK_ENTRY).unwrap();
-    ebml::write_size(&mut track_entry, entry.len() as u64).unwrap();
-    track_entry.extend_from_slice(&entry);
-
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, track_entry.len() as u64).unwrap();
-    out.extend_from_slice(&track_entry);
-
-    let stream = MkvStream::open(Cursor::new(out)).unwrap();
-    match &stream.info().streams[0] {
-        titles::Stream::Video(v) => {
-            assert_eq!(v.codec, Codec::Hevc);
-            assert_eq!(v.pid, 0x1011);
-        }
-        _ => panic!("expected video stream"),
-    }
-}
-
-#[test]
-fn block_group_unknown_size_is_rejected() {
-    // A BLOCK_GROUP declaring unknown size (u64::MAX) would loop draining
-    // the stream; the reader must reject it as Error::Invalid.
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_id(&mut cluster, ebml::BLOCK_GROUP).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap(); // size = unknown
-    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let e = stream.read().unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
-}
-
-#[test]
-fn read_then_eof_returns_none() {
-    // After the last block, a clean EOF on the next element header must
-    // return Ok(None) (end of stream), not an error.
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    let block = [0x81u8, 0x00, 0x00, 0x80, 0xAA];
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, block.len() as u64).unwrap();
-    cluster.extend_from_slice(&block);
-    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert!(stream.read().unwrap().is_some(), "first frame");
-    assert!(stream.read().unwrap().is_none(), "clean EOF → None");
-}
-
-// A skipped element whose declared size runs PAST EOF is a truncated element, reported as
-// `Error::Invalid`, not a clean end of stream.
-#[test]
-fn a_skip_past_eof_is_an_error_not_a_clean_end_of_stream() {
-    let mut cluster = Vec::new();
-    // Frame 1 — read normally.
-    let block = [0x81u8, 0x00, 0x00, 0x80, 0xAA];
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, block.len() as u64).unwrap();
-    cluster.extend_from_slice(&block);
-    // A VOID whose size field is corrupt: it claims 1 MiB, and the file
-    // holds only the handful of bytes below. This is the "corrupt size
-    // field mid-Clusters" case.
-    ebml::write_id(&mut cluster, ebml::VOID).unwrap();
-    ebml::write_size(&mut cluster, 1024 * 1024).unwrap();
-    // Frame 2 — the rest of the title, swallowed by the bad skip.
-    let block2 = [0x81u8, 0x00, 0x01, 0x80, 0xBB];
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, block2.len() as u64).unwrap();
-    cluster.extend_from_slice(&block2);
-
-    // The Cluster is sized: the bad VOID overruns it, so the file is not merely cut.
-    let body = cluster;
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_size(&mut cluster, body.len() as u64).unwrap();
-    cluster.extend_from_slice(&body);
-
-    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert!(stream.read().unwrap().is_some(), "first frame reads");
-    let e = match stream.read() {
-        Err(e) => e,
-        Ok(None) => panic!(
-            "a skip that hit EOF was reported as a CLEAN END OF STREAM: the \
-                 rest of the title is gone and the caller sees errors = 0, \
-                 complete = true"
-        ),
-        Ok(Some(_)) => panic!("the truncated skip must not yield a frame"),
-    };
-    assert!(is_mkv_source_invalid(&e), "{e:?}");
-}
-
-/// The honest path this fix must not break: a skipped element whose declared
-/// size is exactly satisfied by the bytes present is still skipped cleanly,
-/// and the genuine EOF that follows is still `Ok(None)`.
-#[test]
-fn a_fully_satisfied_skip_still_ends_at_a_clean_eof() {
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    // A VOID that is fully present.
-    ebml::write_id(&mut cluster, ebml::VOID).unwrap();
-    ebml::write_size(&mut cluster, 8).unwrap();
-    cluster.extend_from_slice(&[0u8; 8]);
-    let block = [0x81u8, 0x00, 0x00, 0x80, 0xAA];
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, block.len() as u64).unwrap();
-    cluster.extend_from_slice(&block);
-
-    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let f = stream.read().unwrap().expect("the frame after the VOID");
-    assert_eq!(f.data, vec![0xAA]);
-    assert!(
-        stream.read().unwrap().is_none(),
-        "a genuine EOF at a record boundary is still a clean end"
-    );
-}
-
-// Block LACING (RFC 9559 §10.3) and TrackNumber->stream routing (§5.1.4.1.1).
-
-/// One TrackEntry description for `mkv_with_tracks_and_cluster`:
-/// (TrackNumber, TrackType, DefaultDuration ns, CodecPrivate).
-struct TrackSpec {
-    tnum: u64,
-    ttype: u64,
-    default_duration_ns: Option<u64>,
-    codec_private: Option<Vec<u8>>,
-}
-
-impl TrackSpec {
-    fn new(tnum: u64, ttype: u64) -> Self {
-        Self {
-            tnum,
-            ttype,
-            default_duration_ns: None,
-            codec_private: None,
-        }
-    }
-    fn with_default_duration(mut self, ns: u64) -> Self {
-        self.default_duration_ns = Some(ns);
-        self
-    }
-    fn with_codec_private(mut self, cp: &[u8]) -> Self {
-        self.codec_private = Some(cp.to_vec());
-        self
-    }
-}
-
-/// Build an MKV header with an arbitrary set of TrackEntries — arbitrary
-/// TrackNumbers, in arbitrary order — followed by `cluster_body`.
-fn mkv_with_tracks_and_cluster(specs: &[TrackSpec], cluster_body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-
-    let mut tracks = Vec::new();
-    for s in specs {
-        let mut entry = Vec::new();
-        ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, s.tnum).unwrap();
-        ebml::write_uint(&mut entry, ebml::TRACK_TYPE, s.ttype).unwrap();
-        if let Some(ns) = s.default_duration_ns {
-            ebml::write_uint(&mut entry, ebml::DEFAULT_DURATION, ns).unwrap();
-        }
-        if let Some(cp) = &s.codec_private {
-            ebml::write_binary(&mut entry, ebml::CODEC_PRIVATE, cp).unwrap();
-        }
-        ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-        ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-        tracks.extend_from_slice(&entry);
-    }
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-    out.extend_from_slice(&tracks);
-    out.extend_from_slice(cluster_body);
-    out
-}
-
-/// Wrap one raw (Simple)Block payload in a Cluster with the given timestamp.
-fn cluster_with_simple_block(cluster_ts: u64, block: &[u8]) -> Vec<u8> {
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_uint(&mut cluster, ebml::CLUSTER_TIMESTAMP, cluster_ts).unwrap();
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, block.len() as u64).unwrap();
-    cluster.extend_from_slice(block);
-    cluster
-}
-
-/// Drain every frame a reader will yield.
-fn drain(stream: &mut MkvStream) -> Vec<packetizer::Frame> {
-    let mut out = Vec::new();
-    while let Some(f) = stream.read().expect("no read error") {
-        out.push(f);
-    }
-    out
-}
-
-// EBML lacing (RFC 9559 §10.3.3): three frames of 3/4/5 octets must come out as THREE
-// byte-exact frames, not one Block-verbatim frame with the lacing header as garbage
-// payload.
-#[test]
-fn ebml_laced_block_yields_every_frame_with_exact_payloads() {
-    // size 3 → 0x83 (VINT, value 3). size delta 4-3 = +1 → unsigned 1 + bias
-    // (2^6-1 = 63) = 64 → 0xC0 with the VINT_MARKER.
-    let mut block = vec![
-        0x81, // TrackNumber 1
-        0x00, 0x00, // rel_ts 0
-        0x86, // KEY | LACING = 11b (EBML)
-        0x02, // Lacing Head: 3 frames minus 1
-        0x83, // first frame size = 3
-        0xC0, // second frame size = previous + 1 = 4
-    ];
-    block.extend_from_slice(&[0xAA; 3]);
-    block.extend_from_slice(&[0xBB; 4]);
-    block.extend_from_slice(&[0xCC; 5]);
-
-    // DefaultDuration 24 ms/frame is what §10.3.5 leaves the reader to space
-    // the second and later frames by.
-    let specs = [TrackSpec::new(1, 2).with_default_duration(24_000_000)];
-    let bytes = mkv_with_tracks_and_cluster(&specs, &cluster_with_simple_block(100, &block));
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let frames = drain(&mut stream);
-
-    assert_eq!(frames.len(), 3, "one laced Block carries three frames");
-    assert_eq!(frames[0].data, vec![0xAA; 3], "frame 1 payload byte-exact");
-    assert_eq!(frames[1].data, vec![0xBB; 4], "frame 2 payload byte-exact");
-    assert_eq!(frames[2].data, vec![0xCC; 5], "frame 3 payload byte-exact");
-    for f in &frames {
-        assert_eq!(f.track, 0);
-        assert!(f.keyframe, "the KEY flag covers the whole lace");
-        assert_eq!(f.duration_ns, Some(24_000_000));
-    }
-    // The Block timestamp applies to the FIRST frame; the rest are spaced by
-    // DefaultDuration (§10.3.5).
-    assert_eq!(frames[0].pts, 100 * 1_000_000);
-    assert_eq!(frames[1].pts, 100 * 1_000_000 + 24_000_000);
-    assert_eq!(frames[2].pts, 100 * 1_000_000 + 48_000_000);
-}
-
-/// Xiph lacing (RFC 9559 §10.3.2): sizes are runs of 0xFF octets terminated
-/// by an octet below 255, and a size that is a multiple of 255 ends in a 0.
-#[test]
-fn xiph_laced_block_splits_on_255_coded_sizes() {
-    let mut block = vec![
-        0x81, // TrackNumber 1
-        0x00, 0x00, // rel_ts 0
-        0x82, // KEY | LACING = 01b (Xiph)
-        0x01, // Lacing Head: 2 frames minus 1
-        0xFF, 0x00, // first frame size = 255 (a multiple of 255 → trailing 0)
-    ];
-    block.extend_from_slice(&[0xAA; 255]);
-    block.extend_from_slice(&[0xBB; 2]);
-
-    let specs = [TrackSpec::new(1, 2)];
-    let bytes = mkv_with_tracks_and_cluster(&specs, &cluster_with_simple_block(0, &block));
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let frames = drain(&mut stream);
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0].data, vec![0xAA; 255]);
-    assert_eq!(
-        frames[1].data,
-        vec![0xBB; 2],
-        "the last frame's size is the Block remainder"
-    );
-}
-
-/// Fixed-size lacing (RFC 9559 §10.3.4): no sizes are stored; every frame is
-/// the Block remainder divided by the frame count.
-#[test]
-fn fixed_size_laced_block_splits_evenly() {
-    let mut block = vec![
-        0x81, // TrackNumber 1
-        0x00, 0x00, // rel_ts 0
-        0x84, // KEY | LACING = 10b (fixed-size)
-        0x02, // Lacing Head: 3 frames minus 1
-    ];
-    block.extend_from_slice(&[0x11, 0x11, 0x22, 0x22, 0x33, 0x33]);
-
-    let specs = [TrackSpec::new(1, 2)];
-    let bytes = mkv_with_tracks_and_cluster(&specs, &cluster_with_simple_block(0, &block));
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let frames = drain(&mut stream);
-    assert_eq!(frames.len(), 3);
-    assert_eq!(frames[0].data, vec![0x11, 0x11]);
-    assert_eq!(frames[1].data, vec![0x22, 0x22]);
-    assert_eq!(frames[2].data, vec![0x33, 0x33]);
-}
-
-/// A lacing header whose declared sizes do not fit in the Block leaves the
-/// frame boundaries unknowable: the block is dropped and counted, never passed
-/// on as one frame.
-#[test]
-fn a_malformed_lace_is_dropped_and_counted() {
-    // Xiph, 2 frames, first size declared as 200 but only 4 payload octets
-    // follow → the remainder for the last frame underflows.
-    let xiph: &[u8] = &[
-        0x81, 0x00, 0x00, 0x82, // KEY | Xiph lacing
-        0x01, // 2 frames
-        0xC8, // first frame size = 200
-        0xAA, 0xBB, 0xCC, 0xDD,
-    ];
-    // Fixed-size lacing whose body does not divide evenly by the frame count.
-    let fixed: &[u8] = &[
-        0x81, 0x00, 0x00, 0x84, // KEY | fixed-size lacing
-        0x02, // 3 frames
-        0xAA, 0xBB, 0xCC, 0xDD, // 4 octets — not divisible by 3
-    ];
-    let specs = [TrackSpec::new(1, 2)];
-    for bad in [xiph, fixed] {
-        let mut cluster = cluster_with_simple_block(0, bad);
-        let good = [0x81, 0x00, 0x00, 0x80, 0xEE];
-        ebml::write_binary(&mut cluster, ebml::SIMPLE_BLOCK, &good).unwrap();
-        let bytes = mkv_with_tracks_and_cluster(&specs, &cluster);
-        let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-        let frames = drain(&mut stream);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].data, vec![0xEE]);
-        assert_eq!(stream.errors(), 1);
-        assert_eq!(stream.lost_bytes(), bad.len() as u64);
-    }
-}
-
-/// A laced Block on a track with no DefaultDuration falls back to spreading
-/// the BlockGroup's BlockDuration across the lace: the Block's duration covers
-/// the WHOLE lace (RFC 9559 §5.1.3.5), not each frame.
-#[test]
-fn laced_block_duration_is_divided_across_the_lace() {
-    let mut block = vec![0x81u8, 0x00, 0x00, 0x04, 0x01]; // fixed-size, 2 frames, no KEY
-    block.extend_from_slice(&[0x11, 0x22]);
-    let mut bg_body = Vec::new();
-    ebml::write_id(&mut bg_body, ebml::BLOCK).unwrap();
-    ebml::write_size(&mut bg_body, block.len() as u64).unwrap();
-    bg_body.extend_from_slice(&block);
-    // 48 ms for the pair → 24 ms per frame.
-    ebml::write_uint(&mut bg_body, ebml::BLOCK_DURATION, 48).unwrap();
-
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_id(&mut cluster, ebml::BLOCK_GROUP).unwrap();
-    ebml::write_size(&mut cluster, bg_body.len() as u64).unwrap();
-    cluster.extend_from_slice(&bg_body);
-
-    let specs = [TrackSpec::new(1, 2)];
-    let bytes = mkv_with_tracks_and_cluster(&specs, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let frames = drain(&mut stream);
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0].data, vec![0x11]);
-    assert_eq!(frames[1].data, vec![0x22]);
-    assert_eq!(frames[0].duration_ns, Some(24_000_000));
-    assert_eq!(frames[1].pts, 24_000_000, "spaced by the derived duration");
-}
-
-// TrackNumber gaps must not divide the stream index (`TrackNumber - 1` was a past
-// regression); a sub-44100 SamplingFrequency must map to Unknown, not silently 48 kHz.
-#[test]
-fn a_sub_44100_sampling_frequency_is_unknown_not_48k() {
-    /// One TrackEntry body: an audio track with the given sampling frequency.
-    fn audio_track_body(freq: f64) -> Vec<u8> {
-        let mut audio = Vec::new();
-        audio.push(super::ebml::SAMPLING_FREQUENCY as u8);
-        audio.push(0x88); // 8-byte float payload
-        audio.extend_from_slice(&freq.to_be_bytes());
-        audio.push(super::ebml::CHANNELS as u8);
-        audio.extend_from_slice(&[0x81, 0x02]);
-
-        let mut body = Vec::new();
-        body.push(super::ebml::TRACK_NUMBER as u8);
-        body.extend_from_slice(&[0x81, 0x01]);
-        body.push(super::ebml::TRACK_TYPE as u8);
-        body.extend_from_slice(&[0x81, super::ebml::TRACK_TYPE_AUDIO as u8]);
-        body.push(super::ebml::CODEC_ID as u8);
-        let cid = b"A_AC3";
-        body.push(0x80 | cid.len() as u8);
-        body.extend_from_slice(cid);
-        body.push(super::ebml::AUDIO as u8);
-        body.push(0x80 | audio.len() as u8);
-        body.extend_from_slice(&audio);
-        body
-    }
-
-    for (freq, want) in [
-        (32000.0f64, SampleRate::Unknown),
-        (16000.0, SampleRate::Unknown),
-        (44100.0, SampleRate::S44_1),
-        (48000.0, SampleRate::S48),
-        (96000.0, SampleRate::S96),
-    ] {
-        let body = audio_track_body(freq);
-        let mut cur = std::io::Cursor::new(body.clone());
-        let parsed = super::parse_track(&mut cur, body.len() as u64, &mut {
-            super::MAX_CODEC_PRIVATE_TOTAL
-        })
-        .unwrap_or_else(|e| panic!("track with {freq} Hz must parse: {e}"));
-        let got = match parsed
-            .stream
-            .as_ref()
-            .expect("an audio track yields a stream")
-        {
-            Stream::Audio(a) => a.sample_rate,
-            other => panic!("expected an audio stream, got {other:?}"),
-        };
-        assert_eq!(got, want, "{freq} Hz must map to {want:?}, got {got:?}");
-    }
-}
-
-#[test]
-fn sparse_track_numbers_route_to_the_right_stream() {
-    let video = [0x81u8, 0x00, 0x00, 0x80, 0x11]; // TrackNumber 1
-    let audio = [0x83u8, 0x00, 0x0A, 0x80, 0x22]; // TrackNumber 3, rel_ts 10
-    let buttons = [0x82u8, 0x00, 0x00, 0x80, 0x33]; // TrackNumber 2 — dropped track
-
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    for b in [video.as_slice(), buttons.as_slice(), audio.as_slice()] {
-        ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-        ebml::write_size(&mut cluster, b.len() as u64).unwrap();
-        cluster.extend_from_slice(b);
-    }
-
-    let specs = [
-        TrackSpec::new(1, 1),  // video   → stream 0
-        TrackSpec::new(2, 18), // buttons → dropped, no stream
-        TrackSpec::new(3, 2),  // audio   → stream 1
-    ];
-    let bytes = mkv_with_tracks_and_cluster(&specs, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(
-        stream.info().streams.len(),
-        2,
-        "the buttons track is dropped"
-    );
-    let frames = drain(&mut stream);
-    assert_eq!(
-        frames.len(),
-        2,
-        "the video and audio blocks both survive; only the dropped track's do not"
-    );
-    assert_eq!(frames[0].track, 0, "TrackNumber 1 → stream 0");
-    assert_eq!(frames[0].data, vec![0x11]);
-    assert_eq!(frames[1].track, 1, "TrackNumber 3 → stream 1, not dropped");
-    assert_eq!(frames[1].data, vec![0x22]);
-}
-
-/// A descending TrackEntry order is legal too: the map is by number, not by
-/// position, and a block must never be attributed to the wrong codec parser.
-#[test]
-fn descending_track_numbers_route_by_number_not_position() {
-    let first = [0x87u8, 0x00, 0x00, 0x80, 0xAA]; // TrackNumber 7
-    let second = [0x84u8, 0x00, 0x00, 0x80, 0xBB]; // TrackNumber 4
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    for b in [first.as_slice(), second.as_slice()] {
-        ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-        ebml::write_size(&mut cluster, b.len() as u64).unwrap();
-        cluster.extend_from_slice(b);
-    }
-    let specs = [TrackSpec::new(7, 1), TrackSpec::new(4, 2)];
-    let bytes = mkv_with_tracks_and_cluster(&specs, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let frames = drain(&mut stream);
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0].track, 0, "TrackNumber 7 is the FIRST TrackEntry");
-    assert_eq!(frames[1].track, 1, "TrackNumber 4 is the second");
-}
-
-/// `codec_private(stream_idx)` is keyed by TrackNumber internally, so it must
-/// translate through the same map — not assume `stream_idx + 1`.
-#[test]
-fn codec_private_resolves_through_the_track_number_map() {
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    let specs = [
-        TrackSpec::new(1, 1).with_codec_private(&[0x01, 0x02]),
-        TrackSpec::new(2, 18).with_codec_private(&[0xDE, 0xAD]),
-        TrackSpec::new(3, 2).with_codec_private(&[0x03, 0x04]),
-    ];
-    let bytes = mkv_with_tracks_and_cluster(&specs, &cluster);
-    let stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(stream.codec_private(0), Some(vec![0x01, 0x02]));
-    assert_eq!(
-        stream.codec_private(1),
-        Some(vec![0x03, 0x04]),
-        "stream 1 is TrackNumber 3 — not TrackNumber 2 (the dropped track)"
-    );
-    assert_eq!(stream.codec_private(2), None, "no third stream");
-}
-
-/// The signed-VINT bias of RFC 9559 §10.3.3 exactly as the spec's own EBML
-/// lacing example encodes it (800 then 500 → a delta of -300).
-#[test]
-fn lace_vint_matches_the_spec_worked_example() {
-    // 800 = 0x320, encoded as a 2-octet VINT: 0x43 0x20.
-    assert_eq!(lace_vint(&[0x43, 0x20]), Some((800, 2)));
-    // -300 as a 2-octet signed VINT: 0x5E 0xD3 (value 0x1ED3 minus bias 8191).
-    assert_eq!(lace_svint(&[0x5E, 0xD3]), Some((-300, 2)));
-    // 1-octet forms: 0x81 → 1; signed 0x80 → -(2^6-1) = -63.
-    assert_eq!(lace_vint(&[0x81]), Some((1, 1)));
-    assert_eq!(lace_svint(&[0x80]), Some((-63, 1)));
-    // A first octet of 0 has no VINT_MARKER within 8 octets → unrepresentable.
-    assert!(lace_vint(&[0x00, 0x01]).is_none());
-    // Truncated: a 2-octet marker with only one octet available.
-    assert!(lace_vint(&[0x43]).is_none());
-}
-
-// ── finish(): the only thing that produces a valid file ───────────────
-
-/// A `Cursor<Vec<u8>>` the test still owns after `MkvStream` takes it, so the
-/// bytes the writer actually produced can be inspected (and re-opened).
-#[derive(Clone)]
+// An output the test still owns after `MkvStream` took it.
+#[derive(Clone, Default)]
 struct SharedOut(std::sync::Arc<std::sync::Mutex<Cursor<Vec<u8>>>>);
 
 impl SharedOut {
-    fn new() -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new(Cursor::new(
-            Vec::new(),
-        ))))
-    }
     fn bytes(&self) -> Vec<u8> {
         self.0.lock().unwrap().get_ref().clone()
     }
@@ -2206,7 +172,7 @@ impl io::Write for SharedOut {
         self.0.lock().unwrap().write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.lock().unwrap().flush()
+        Ok(())
     }
 }
 
@@ -2216,281 +182,627 @@ impl io::Seek for SharedOut {
     }
 }
 
-fn h264_title() -> titles::DiscTitle {
-    use titles::{Codec, DiscTitle, FrameRate, Stream, VideoStream};
-    let mut t = DiscTitle {
-        streams: vec![Stream::Video(VideoStream {
-            frame_rate: FrameRate::F24,
-            ..video_stream(0x1011, Codec::H264)
-        })],
+fn writer(title: &DiscTitle) -> (SharedOut, MkvStream) {
+    let out = SharedOut::default();
+    let s = MkvStream::create(Box::new(out.clone()), title, &Default::default()).unwrap();
+    (out, s)
+}
+
+fn mux(title: &DiscTitle, frames: &[Frame]) -> Vec<u8> {
+    let (out, mut s) = writer(title);
+    for f in frames {
+        s.write(f).unwrap();
+    }
+    s.finish().unwrap();
+    out.bytes()
+}
+
+// The tracks of a stream whose header is not written yet.
+fn pending_tracks(s: &MkvStream) -> &[MkvTrack] {
+    match &s.mode {
+        Mode::Write(WriteMode::Pending(p)) => &p.tracks,
+        _ => panic!("expected a pending write stream"),
+    }
+}
+
+// The bytes before the first Cluster, so that no frame data passes for a header element.
+fn tracks_region(data: &[u8]) -> &[u8] {
+    let cluster = data.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]);
+    &data[..cluster.unwrap_or(data.len())]
+}
+
+// The value of the first one-byte element `id` in the track headers.
+fn header_byte(data: &[u8], id: u32) -> Option<u8> {
+    let mut at = tracks_region(data).windows(3);
+    at.find(|w| w[..2] == [id as u8, 0x81]).map(|w| w[2])
+}
+
+fn title_of(streams: Vec<Stream>) -> DiscTitle {
+    DiscTitle {
+        codec_privates: vec![None; streams.len()],
+        streams,
         ..DiscTitle::empty()
-    };
+    }
+}
+
+const AVCC: [u8; 6] = [0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1];
+
+// An H.264 track with a minimal avcC, then `more` without codec data.
+fn h264_title(more: impl IntoIterator<Item = Stream>) -> DiscTitle {
+    let mut streams = vec![Stream::Video(video_stream(0x1011, Codec::H264))];
+    streams.extend(more);
+    let mut t = title_of(streams);
     t.playlist = "FinishTitle".into();
-    // A minimal avcC so the written TrackEntry carries a CodecPrivate.
-    t.codec_privates = vec![Some(vec![0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1])];
+    t.codec_privates[0] = Some(AVCC.to_vec());
     t
 }
 
-// Past MAX_PENDING_FRAMES with no video picture the muxer is built anyway (the audio
-// prefix precedes any keyframe cluster, so the muxer drops it); later frames must mux.
+fn ac3(pid: u16) -> Stream {
+    Stream::Audio(audio_stream(pid, Codec::Ac3))
+}
+
+fn mpeg2_pic(kind: CodingType, top_field_first: bool, progressive: bool) -> PictureInfo {
+    let coding = Mpeg2Coding {
+        top_field_first,
+        repeat_first_field: false,
+        progressive_frame: progressive,
+        progressive_sequence: false,
+        frame_picture: true,
+    };
+    PictureInfo::mpeg2(kind, coding)
+}
+
+fn warnings(events: &[crate::testlog::CapturedEvent], text: &str) -> usize {
+    let warned = events.iter().filter(|e| e.level == tracing::Level::WARN);
+    warned.filter(|e| e.message().contains(text)).count()
+}
+
+// ── Blu-ray 3D: the two views ────────────────────────────────
+
+// Length-prefixed NALs, as the H.264 parser emits them.
+fn lp(nals: &[&[u8]]) -> Vec<u8> {
+    let prefixed = |n: &&[u8]| [&(n.len() as u32).to_be_bytes()[..], *n].concat();
+    nals.iter().flat_map(prefixed).collect()
+}
+
+// A dependent-view access unit: subset SPS (NAL 15), PPS (8) and slice extension (20).
+const SUBSET_SPS: [u8; 5] = [0x6F, 0x80, 0x00, 0x33, 0xAA];
+const DEP_PPS: [u8; 3] = [0x68, 0xEE, 0x3C];
+const DEP_SLICE: [u8; 3] = [0x74, 0x11, 0x22];
+
 #[test]
-fn the_pending_frame_cap_builds_the_muxer_and_keeps_later_frames() {
-    let out = SharedOut::new();
-    let mut title = h264_title();
-    title.streams.push(titles::Stream::Audio(audio_stream(
-        0x1100,
-        titles::Codec::Ac3,
-    )));
-    title.codec_privates.push(None);
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    let frame = |track, pts: i64, keyframe, byte| pes_frame(track, pts, keyframe, vec![byte; 8]);
-    let n = MAX_PENDING_FRAMES as i64;
-    let ((), events) = crate::testlog::capture(|| {
-        for i in 0..=n {
-            s.write(&frame(1, i * 1_000_000, true, 0xA0)).unwrap();
+fn extract_mvc_params_takes_the_first_subset_sps_and_pps() {
+    const OTHER_SPS: [u8; 5] = [0x6F, 0x99, 0x11, 0x22, 0x33];
+    const OTHER_PPS: [u8; 3] = [0x68, 0x77, 0x66];
+    for data in [
+        lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]),
+        lp(&[&[], &SUBSET_SPS, &DEP_PPS]),
+        lp(&[&SUBSET_SPS, &OTHER_SPS, &DEP_PPS]),
+        lp(&[&DEP_PPS, &OTHER_PPS, &SUBSET_SPS]),
+    ] {
+        let want = Some((SUBSET_SPS.to_vec(), DEP_PPS.to_vec()));
+        assert_eq!(extract_mvc_params(&data), want, "{data:02X?}");
+    }
+    for data in [
+        lp(&[&SUBSET_SPS, &DEP_SLICE]),
+        lp(&[&DEP_PPS, &DEP_SLICE]),
+        vec![],
+        vec![0; 3],
+        vec![0; 4],
+        // A length past the end.
+        vec![0, 0, 0, 10, 0x6F],
+    ] {
+        assert_eq!(extract_mvc_params(&data), None, "{data:02X?}");
+    }
+}
+
+// Stream 0 is the base view, 1 a sound track and 2 the dependent view.
+fn empty_merge() -> MvcMerge {
+    MvcMerge {
+        dep_stream_idx: 2,
+        stream_to_track: vec![Some(0), Some(1), None],
+        ..Default::default()
+    }
+}
+
+fn base(pts: i64) -> Frame {
+    pes_frame(0, pts, false, vec![0x61, 1])
+}
+
+fn dependent(pts: i64, data: Vec<u8>) -> Frame {
+    pes_frame(2, pts, false, data)
+}
+
+// What the merge gave out: muxer track, PTS and dependent unit.
+fn seen(out: Vec<(Frame, Option<Vec<u8>>)>) -> Vec<(usize, i64, Option<Vec<u8>>)> {
+    let parts = |(f, dep): (Frame, Option<Vec<u8>>)| (f.track, f.pts, dep);
+    out.into_iter().map(parts).collect()
+}
+
+#[test]
+fn mvc_merge_pairs_base_and_dependent_by_pts() {
+    let mut m = empty_merge();
+    let dep = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
+    assert!(m.ingest(base(100)).is_empty(), "held for its dependent");
+    let out = m.ingest(dependent(100, dep.clone()));
+    assert_eq!(seen(out), [(0, 100, Some(dep))]);
+    assert!(m.captured_params.is_some());
+    assert_eq!(m.passthrough_track(1), Some(Some(1)), "sound goes past");
+
+    // The dependent unit first.
+    let dep = lp(&[&DEP_SLICE]);
+    assert!(m.ingest(dependent(200, dep.clone())).is_empty());
+    assert_eq!(seen(m.ingest(base(200))), [(0, 200, Some(dep))]);
+}
+
+#[test]
+fn a_dependent_view_pairs_only_with_the_base_frame_of_the_same_pts() {
+    let mut m = empty_merge();
+    assert!(m.ingest(base(100)).is_empty());
+    assert!(m.ingest(base(200)).is_empty());
+    let out = m.ingest(dependent(200, vec![0x74]));
+    assert!(out.is_empty(), "the frame at 100 still waits");
+    assert_eq!(m.pending_base[0].additional, None);
+    assert_eq!(m.pending_base[1].additional, Some(vec![0x74]));
+}
+
+#[test]
+fn mvc_merge_releases_the_oldest_base_past_the_window_and_the_rest_at_eof() {
+    let mut m = empty_merge();
+    let frames = MVC_PAIR_WINDOW as i64 + 8;
+    let mut out: Vec<_> = (0..frames).flat_map(|pts| m.ingest(base(pts))).collect();
+    assert_eq!(out.len(), 8);
+    assert_eq!(m.pending_base.len(), MVC_PAIR_WINDOW);
+    out.extend(m.flush());
+    let unpaired: Vec<_> = (0..frames).map(|pts| (0, pts, None)).collect();
+    assert_eq!(seen(out), unpaired);
+}
+
+// The base parser drops a leading picture it cannot decode: its dependent unit has no base.
+#[test]
+fn mvc_merge_drops_the_dependent_of_a_dropped_base() {
+    let mut m = empty_merge();
+    assert!(m.ingest(dependent(1, vec![0x74, 1])).is_empty());
+    assert!(m.ingest(dependent(3, vec![0x74, 3])).is_empty());
+    assert_eq!(seen(m.ingest(base(3))), [(0, 3, Some(vec![0x74, 3]))]);
+    assert!(m.flush().is_empty());
+    assert_eq!(m.orphan_deps, 1);
+}
+
+// A disc stores runs of dependent units ahead of their base frames. Runs are sized in bytes, so
+// small pictures make them long: 541 pictures at the start of one real title.
+#[test]
+fn mvc_merge_pairs_a_right_eye_view_that_runs_far_ahead() {
+    let mut m = empty_merge();
+    let unit = |pts: i64| pts.to_be_bytes().to_vec();
+    for run in [0..541, 541..1_782] {
+        for pts in run.clone() {
+            assert!(m.ingest(dependent(pts, unit(pts))).is_empty());
         }
-    });
-    assert!(
-        matches!(s.mode, Mode::Write(WriteMode::Active(_))),
-        "cap builds"
-    );
-    let warned = events.iter().filter(|e| {
-        e.level == tracing::Level::WARN && e.message().contains("no video frame among the first")
-    });
-    assert_eq!(warned.count(), 1);
-    for i in 0..10 {
-        let pts = (n + 1 + i) * 1_000_000;
-        s.write(&frame(0, pts, i == 0, 0xB0)).unwrap();
-        s.write(&frame(1, pts, true, 0xA1)).unwrap();
+        for pts in run {
+            assert_eq!(seen(m.ingest(base(pts))), [(0, pts, Some(unit(pts)))]);
+        }
+    }
+    assert!(m.flush().is_empty());
+    assert_eq!((m.orphan_deps, m.unpaired), (0, 0));
+}
+
+// At the byte limit the unit that waited longest goes, whatever its time: a clip can start
+// earlier than the one before it.
+#[test]
+fn mvc_merge_gives_up_only_the_oldest_waiting_dependents() {
+    for (size, times) in [
+        (MAX_PENDING_BYTES / 3, &[900, 10, 20, 30][..]),
+        (MAX_PENDING_BYTES / 2, &[900, 10, 20]),
+        (MAX_PENDING_BYTES / 2 + 1, &[1, 2]),
+    ] {
+        let mut m = empty_merge();
+        for &pts in times {
+            assert!(m.ingest(dependent(pts, vec![0; size])).is_empty());
+        }
+        assert_eq!(m.orphan_deps, 1, "{size}");
+        assert_eq!(m.waiting.len(), times.len() - 1, "{size}");
+        for &pts in &times[1..] {
+            assert!(m.ingest(base(pts))[0].1.is_some(), "{size}: {pts}");
+        }
+    }
+}
+
+#[test]
+fn mvc_merge_bounds_the_count_of_waiting_dependents() {
+    let mut m = empty_merge();
+    for pts in 0..MAX_WAITING_DEPS as i64 {
+        assert!(m.ingest(dependent(pts, vec![0])).is_empty());
+    }
+    assert_eq!((m.waiting.len(), m.orphan_deps), (MAX_WAITING_DEPS, 0));
+    assert!(m.ingest(dependent(999_999, vec![0x74])).is_empty());
+    assert_eq!((m.waiting.len(), m.orphan_deps), (MAX_WAITING_DEPS, 1));
+    assert!(m.waiting.take(0).is_none() && m.waiting.take(1).is_some());
+    assert_eq!(m.ingest(base(999_999))[0].1, Some(vec![0x74]));
+}
+
+#[test]
+fn mvc_merge_bounds_the_bytes_of_waiting_base_frames() {
+    let big = |pts, size| pes_frame(0, pts, false, vec![0; size]);
+    let mut m = empty_merge();
+    let half = MAX_PENDING_BYTES / 2 + 1;
+    assert!(m.ingest(big(1, half)).is_empty());
+    assert_eq!(seen(m.ingest(big(2, half))), [(0, 1, None)]);
+    assert_eq!((m.unpaired, m.pending_base.len()), (1, 1));
+
+    // One frame alone is kept, whatever its size.
+    let mut m = empty_merge();
+    assert!(m.ingest(big(1, MAX_PENDING_BYTES + 1)).is_empty());
+    assert_eq!(m.pending_base.len(), 1);
+    let out = m.ingest(dependent(1, vec![0x74]));
+    assert_eq!(seen(out), [(0, 1, Some(vec![0x74]))]);
+}
+
+fn dependent_view() -> Stream {
+    Stream::Video(VideoStream {
+        secondary: true,
+        label: MVC_DEPENDENT_LABEL.into(),
+        ..video_stream(0x1012, Codec::H264)
+    })
+}
+
+// Base view (0), dependent view (1) and sound (2).
+fn mvc_title() -> DiscTitle {
+    let base = Stream::Video(video_stream(0x1011, Codec::H264));
+    title_of(vec![base, dependent_view(), ac3(0x1100)])
+}
+
+#[test]
+fn a_base_and_dependent_video_pair_builds_the_mvc_merge_and_skips_the_dependent_track() {
+    let (_, s) = writer(&mvc_title());
+    let mvc = s.mvc.as_ref().unwrap();
+    let indices = (mvc.base_stream_idx, mvc.dep_stream_idx, mvc.base_track_idx);
+    assert_eq!(indices, (0, 1, 0));
+    assert_eq!(mvc.stream_to_track, [Some(0), None, Some(1)]);
+    assert_eq!(pending_tracks(&s).len(), 2);
+
+    // A dependent view without a base is an ordinary track.
+    let (_, s) = writer(&title_of(vec![dependent_view()]));
+    assert!(s.mvc.is_none());
+    assert_eq!(pending_tracks(&s).len(), 1);
+}
+
+// Two base frames and, `dep_offset` later than each, its dependent unit.
+fn mvc_frames(dep: &[u8], dep_offset: i64) -> Vec<Frame> {
+    let pair = |(i, pts): (u8, i64)| {
+        let base = pes_frame(0, pts, i == 0, vec![0x65, 0x88, i]);
+        [base, pes_frame(1, pts + dep_offset, i == 0, dep.to_vec())]
+    };
+    [(0, 0), (1, 41_708_333)]
+        .into_iter()
+        .flat_map(pair)
+        .collect()
+}
+
+#[test]
+fn a_3d_title_writes_the_mvc_mapping_the_block_additions_and_the_sound() {
+    let dep = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
+    let mut frames = mvc_frames(&dep, 0);
+    frames.insert(2, pes_frame(2, 10 * MS, true, vec![0xA5; 8]));
+    frames.push(pes_frame(2, 42 * MS, true, vec![0xA6; 8]));
+    let bytes = mux(&mvc_title(), &frames);
+
+    let header = tracks_region(&bytes);
+    let has = |needle: &[u8]| header.windows(needle.len()).any(|w| w == needle);
+    assert!(has(&[0x41, 0xE4]), "BlockAdditionMapping");
+    assert!(has(&SUBSET_SPS), "the mvcC record");
+
+    let mut r = open(bytes);
+    let back = drain(&mut r);
+    assert_eq!(pts_of(&back, 0).len(), 2);
+    assert_eq!(pts_of(&back, 1), [10 * MS, 42 * MS]);
+    let sound = back.iter().find(|f| f.track == 1).unwrap();
+    assert_eq!(sound.data, [0xA5; 8]);
+    assert_eq!(r.errors(), 2, "one BlockAdditions per base frame");
+    assert!(r.lost_bytes() >= 2 * dep.len() as u64);
+}
+
+// Sound ahead of the first IDR, both pairing orders, a lone dependent unit and an unpaired base
+// at the end.
+#[test]
+fn write_owned_is_byte_identical_to_write_on_a_3d_title() {
+    let dep = |i: u8| lp(&[&SUBSET_SPS, &DEP_PPS, &[0x74, 0x11, i]]);
+    let mut frames = vec![
+        pes_frame(2, 0, true, vec![0xA0; 64]),
+        pes_frame(2, 32 * MS, true, vec![0xA1; 64]),
+    ];
+    for i in 0..13u8 {
+        let pts = i as i64 * 41_708_333;
+        let base = pes_frame(0, pts, i == 0, lp(&[&[0x65, 0x88, i], &[i; 300]]));
+        let dep = pes_frame(1, pts, i == 0, dep(i));
+        match i {
+            12 => frames.push(base),
+            _ if i % 2 == 0 => frames.extend([base, dep]),
+            _ => frames.extend([dep, base]),
+        }
+        frames.push(pes_frame(2, 64 * MS + pts, true, vec![i; 64]));
+    }
+    frames.push(pes_frame(1, 999 * SEC, false, dep(99)));
+
+    let borrowed = mux(&mvc_title(), &frames);
+    let (out, mut s) = writer(&mvc_title());
+    for f in frames {
+        s.write_owned(f).unwrap();
     }
     s.finish().unwrap();
-    let mut r = MkvStream::open(Cursor::new(out.bytes())).unwrap();
-    let (mut video, mut late_audio) = (0, 0);
-    while let Some(f) = r.read().unwrap() {
-        match (f.track, f.data[0]) {
-            (0, 0xB0) => video += 1,
-            (1, 0xA1) => late_audio += 1,
-            (1, 0xA0) => {}
-            other => panic!("frame on the wrong track: {other:?}"),
-        }
-    }
-    assert_eq!((video, late_audio), (10, 10));
-}
+    assert!(out.bytes() == borrowed);
 
-// Writer that errors while `fail` is set (a transient disk/pipe failure).
-struct Flaky(SharedOut, std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-impl io::Write for Flaky {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(io::ErrorKind::Other.into());
-        }
-        self.0.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
-impl io::Seek for Flaky {
-    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-        self.0.seek(pos)
-    }
+    let mut r = open(borrowed);
+    assert_eq!(pts_of(&drain(&mut r), 0).len(), 13);
+    assert!(r.errors() >= 12, "one BlockAdditions per paired base frame");
 }
 
 #[test]
-fn a_failed_frame_write_fails_the_later_finish() {
-    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let w = Flaky(SharedOut::new(), fail.clone());
-    let mut s = MkvStream::create(Box::new(w), &h264_title(), &Default::default()).unwrap();
-    let frame = |pts, len| pes_frame(0, pts, true, vec![0; len]);
-    s.write(&frame(0, 16)).unwrap();
-    fail.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(s.write(&frame(40_000_000, 4 << 20)).is_err());
-    fail.store(false, std::sync::atomic::Ordering::SeqCst);
-    assert!(s.finish().is_err(), "a torn cluster must not finish as Ok");
-}
-
-/// An MPEG-2 multichannel extension track (DVD `0xD0|n`) has no Matroska mapping: it is
-/// reported as excluded once its packets arrive, its frames and timing are ignored, and the
-/// tracks after it keep their frames.
-#[test]
-fn mp2_extension_track_is_left_out_and_later_tracks_still_mux() {
-    let out = SharedOut::new();
-    let mut title = h264_title();
-    let mp2 = |pid, label: &str| {
-        titles::Stream::Audio(titles::AudioStream {
-            label: label.to_string().into(),
-            ..audio_stream(pid, titles::Codec::Mp2)
+fn a_3d_title_whose_dependent_view_is_dropped_says_so() {
+    let run = |dep: &[u8], dep_offset: i64| {
+        crate::testlog::capture(|| {
+            let (_, mut s) = writer(&mvc_title());
+            for f in mvc_frames(dep, dep_offset) {
+                s.write(&f).unwrap();
+            }
+            s.finish().unwrap();
+            s.undelivered_streams()
         })
     };
-    title.streams.push(mp2(0x00D0, titles::MP2_EXTENSION_LABEL));
-    title.streams.push(mp2(0x00C0, ""));
-    title.codec_privates.extend([None, None]);
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    // Declared only (IFO coding mode 3): nothing lost yet, nothing reported.
-    assert!(s.undelivered_streams().is_empty());
-    s.set_track_timing(1, Default::default()).unwrap();
-    let frame = |track, data: Vec<u8>, keyframe| pes_frame(track, 0, keyframe, data);
-    s.write(&frame(0, vec![0xA1; 48], true)).unwrap();
-    s.write(&frame(1, vec![0x7F, 0xF0, 0x01], true)).unwrap();
-    s.write(&frame(2, vec![0xB2; 16], true)).unwrap();
-    assert_eq!(
-        s.undelivered_streams(),
-        vec![1],
-        "reported once its packets arrived"
-    );
-    s.finish().unwrap();
-    let mut back = MkvStream::open(Cursor::new(out.bytes())).unwrap();
-    assert_eq!(back.info().streams.len(), 2, "video + MP2 base only");
-    let mut got = Vec::new();
-    while let Some(f) = back.read().unwrap() {
-        got.push((f.track, f.data));
-    }
-    assert_eq!(got, vec![(0, vec![0xA1; 48]), (1, vec![0xB2; 16])]);
+    let (undelivered, events) = run(&lp(&[&DEP_SLICE]), 0);
+    assert_eq!(undelivered, [1]);
+    assert!(warnings(&events, "base-view (2D) only") > 0);
+
+    let full = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
+    let (undelivered, events) = run(&full, MS);
+    assert_eq!(undelivered, [1]);
+    assert!(warnings(&events, "did not pair") > 0);
+
+    assert!(run(&full, 0).0.is_empty());
 }
 
-// `finish()` turns a stream of frames into a FILE (activates + finalizes the muxer); proven
-// by reading the output back through this crate's own reader.
+// Before the header the blob goes to the pending track, after it into the space an AAC track
+// reserved.
 #[test]
-fn finish_produces_a_readable_mkv_with_every_written_frame() {
-    let out = SharedOut::new();
-    let title = h264_title();
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
+fn set_codec_private_translates_stream_indices_on_a_3d_title() {
+    let mut title = mvc_title();
+    title.streams[2] = Stream::Audio(audio_stream(0x1100, Codec::Aac));
+    let (_, mut s) = writer(&title);
+    assert!(!s.set_codec_private(1, &[9]).unwrap(), "no track");
+    assert!(s.set_codec_private(0, &[1, 2]).unwrap());
+    let private = |t: &MkvTrack| t.codec_private.clone();
+    let privates: Vec<_> = pending_tracks(&s).iter().map(private).collect();
+    assert_eq!(privates, [Some(vec![1, 2]), None]);
 
-    let frames = [
-        (0i64, true, vec![0xA1u8; 48]),
-        (41_708_333i64, false, vec![0xB2u8; 24]),
-        (83_416_666i64, false, vec![0xC3u8; 96]),
+    let (out, mut s) = writer(&title);
+    let dep = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
+    s.write(&pes_frame(0, 0, true, vec![0x65, 0x88])).unwrap();
+    s.write(&pes_frame(1, 0, true, dep)).unwrap();
+    assert!(matches!(s.mode, Mode::Write(WriteMode::Active(_))));
+    assert!(s.set_codec_private(2, &[0x11, 0x90]).unwrap());
+    s.finish().unwrap();
+    assert_eq!(open(out.bytes()).codec_private(1), Some(vec![0x11, 0x90]));
+}
+
+// A dependent view in BlockAdditions is not read, so its record is not handed on either. One in
+// the Blocks themselves is.
+#[test]
+fn a_3d_track_read_back_has_a_plain_avcc() {
+    let avcc: &[u8] = &[
+        1, 0x64, 0x00, 0x29, 0xFF, 0xE1, 0, 2, 0x67, 0x64, 1, 0, 1, 0x68,
     ];
-    for (pts, keyframe, data) in &frames {
-        s.write(&pes_frame(0, *pts, *keyframe, data.clone()))
-            .unwrap();
+    let mvc = &[avcc, &[0, 0, 0, 11], b"mvcC", &[1; 7]].concat()[..];
+    let mvcc_type = uint(ebml::BLOCK_ADD_ID_TYPE, 0x6D76_6343);
+    let mapping = el(ebml::BLOCK_ADDITION_MAPPING, &mvcc_type);
+    for (private, mapping, want) in [
+        (mvc, &mapping[..], avcc),
+        (avcc, &mapping, avcc),
+        (mvc, &[], mvc),
+    ] {
+        let extra = [&el(ebml::CODEC_PRIVATE, private)[..], mapping].concat();
+        let s = open(mkv(&[entry(1, 1, ebml::CODEC_H264, &extra)], &[]));
+        assert_eq!(s.codec_private(0).as_deref(), Some(want));
     }
-    s.finish().unwrap();
-
-    let bytes = out.bytes();
-    assert!(!bytes.is_empty(), "finish must have produced a file");
-
-    let mut back = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let mut got = Vec::new();
-    while let Some(f) = back.read().unwrap() {
-        got.push(f);
-    }
-    assert_eq!(
-        got.len(),
-        frames.len(),
-        "every frame survives the round trip"
-    );
-    for (i, (pts, keyframe, data)) in frames.iter().enumerate() {
-        assert_eq!(&got[i].data, data, "frame {i} payload");
-        assert_eq!(got[i].keyframe, *keyframe, "frame {i} keyframe flag");
-        // Matroska block timestamps are milliseconds at the default
-        // TimestampScale (RFC 9559 §5.1.2.6), so the ns PTS round-trips to
-        // the nearest ms.
-        assert_eq!(
-            got[i].pts / 1_000_000,
-            pts / 1_000_000,
-            "frame {i} timestamp"
-        );
-    }
-    assert_eq!(
-        back.info().playlist,
-        "FinishTitle",
-        "the Segment Title written at finish survives"
-    );
-    assert_eq!(
-        back.codec_private(0).as_deref(),
-        Some(&[0x01u8, 0x64, 0x00, 0x1F, 0xFF, 0xE1][..]),
-        "the TrackEntry CodecPrivate written at finish survives"
-    );
 }
 
-// A title that produced NO frames must NOT finish successfully — MkvMuxer's zero-frame
-// guard raises `Error::Empty`, not a clusterless-but-"complete" MKV.
+// ── Track setup from the first picture ───────────────────────
+
 #[test]
-fn finish_refuses_a_zero_frame_title_instead_of_reporting_success() {
-    let out = SharedOut::new();
-    let title = h264_title();
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-
-    let err = s
-        .finish()
-        .expect_err("a title that muxed no frames must not finish successfully");
-    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    assert_eq!(
-        crate::error::held(&err),
-        Some(crate::Error::Empty),
-        "the error raised must be the one the title loop classifies as a stub"
-    );
+fn apply_coding_to_track_sets_measured_field_order_never_guesses() {
+    use ebml::{FIELD_ORDER_BFF as BFF, FIELD_ORDER_TFF as TFF, FIELD_ORDER_UNDETERMINED as NONE};
+    let pic = |tff, progressive| Some(mpeg2_pic(CodingType::I, tff, progressive));
+    for (resolution, coding, picture_seen, want) in [
+        (Resolution::R576i, pic(false, false), true, (BFF, true)),
+        (Resolution::R576i, pic(true, false), true, (TFF, true)),
+        (Resolution::R576i, None, true, (NONE, true)),
+        (Resolution::R576i, None, false, (NONE, true)),
+        // A measured progressive picture overrides the declared 576i.
+        (Resolution::R576i, pic(true, true), true, (NONE, false)),
+        (Resolution::R1080p, pic(false, false), true, (NONE, false)),
+    ] {
+        let mut t = MkvTrack::video(&VideoStream {
+            resolution,
+            ..video_stream(0xE0, Codec::Mpeg2)
+        });
+        let declared = resolution == Resolution::R576i;
+        assert_eq!((t.field_order, t.interlaced), (NONE, declared));
+        apply_coding_to_track(&mut t, coding, picture_seen);
+        assert_eq!((t.field_order, t.interlaced), want, "{coding:?}");
+    }
 }
 
-// `headers_ready()` is unconditionally true for Matroska (Tracks precedes the first
-// Cluster); the untrusted-size caps' magnitude, not just existence, is pinned here.
+#[test]
+fn apply_coding_to_track_takes_only_measured_hdr10() {
+    let hdr10 = packetizer::codec::Hdr10Metadata {
+        display_primaries_x: [8500, 6550, 35400],
+        display_primaries_y: [39850, 2300, 14600],
+        white_point_x: 15635,
+        white_point_y: 16450,
+        max_display_mastering_luminance: 10_000_000,
+        min_display_mastering_luminance: 1,
+        max_content_light_level: Some(1000),
+        max_pic_average_light_level: Some(400),
+    };
+    let pic = PictureInfo::coding_type_only(CodingType::I);
+    for (coding, want) in [
+        (Some(pic.with_hdr10(Some(hdr10))), Some(hdr10)),
+        (Some(pic), None),
+        (None, None),
+    ] {
+        let mut t = MkvTrack::video(&VideoStream {
+            hdr: HdrFormat::Hdr10,
+            ..video_stream(0xE0, Codec::Hevc)
+        });
+        assert_eq!(t.hdr10, None);
+        apply_coding_to_track(&mut t, coding, true);
+        assert_eq!(t.hdr10, want);
+    }
+}
+
+// ── Sizes and track numbers of an untrusted file ─────────────
+
+#[test]
+fn ts_pid_for_track_maps_and_leaves_overflow_unassigned() {
+    for (number, pid) in [
+        (1, 0x1011),
+        (2, 0x1100),
+        (3, 0x1101),
+        // The last number inside the 13-bit PID space.
+        (0xF01, 0x1FFF),
+        (0xF02, 0),
+        (u16::MAX, 0),
+    ] {
+        assert_eq!(ts_pid_for_track(number).unwrap(), pid, "{number}");
+    }
+    assert!(is_invalid(ts_pid_for_track(0)));
+}
+
+// 65537 cut to 16 bits is the valid number 1.
+#[test]
+fn a_track_number_past_u16_names_no_stream() {
+    let mut widest = TrackTable::contiguous(1);
+    widest.rows[0].num = u16::MAX;
+    assert_eq!(widest.index_of(65_535), Some(0));
+    for number in [0, 65_536, 65_537] {
+        assert_eq!(TrackTable::contiguous(1).index_of(number), None);
+    }
+}
+
 #[test]
 fn the_untrusted_size_caps_admit_real_discs_and_reject_hostile_ones() {
-    // A UHD HEVC keyframe runs to a few MB — that has to get through.
-    assert_eq!(
-        checked_size(2 * 1024 * 1024, MAX_BLOCK_SIZE).unwrap(),
-        2 * 1024 * 1024
+    for (cap, fits, too_large) in [
+        (256, &[100, 256][..], &[257][..]),
+        (MAX_BLOCK_SIZE, &[2 << 20], &[65 << 20, 4 << 30]),
+        (MAX_CODEC_PRIVATE, &[2 << 20], &[17 << 20]),
+        (MAX_STRING_LEN, &[4096], &[65 << 10]),
+        (MAX_UINT_LEN, &[8], &[9]),
+    ] {
+        for &size in fits {
+            assert_eq!(checked_size(size, cap).unwrap() as u64, size);
+        }
+        for &size in too_large {
+            assert!(is_invalid(checked_size(size, cap)), "{size} over {cap}");
+        }
+    }
+}
+
+// The bytes are all there, so only the cap rejects the size.
+#[test]
+fn bounded_reads_reject_a_value_over_its_cap() {
+    let data = [0u8, 0, 0, 0, 0, 0, 1, 2, 0];
+    assert_eq!(read_uint_bounded(&mut &data[..], 8).unwrap(), 0x0102);
+    assert!(is_invalid(read_uint_bounded(&mut &data[..], 9)));
+    let long = vec![b'a'; MAX_STRING_LEN as usize + 1];
+    let size = long.len() as u64;
+    assert!(is_invalid(read_string_bounded(&mut &long[..], size)));
+}
+
+// ── Headers ──────────────────────────────────────────────────
+
+#[test]
+fn a_malformed_header_is_an_invalid_source() {
+    let info = el(ebml::INFO, &[]);
+    let tracks = el(ebml::TRACKS, &video_entry());
+    let with_info = |info: &[u8]| segment(&[info, &tracks]);
+    let large_private = el(
+        ebml::CODEC_PRIVATE,
+        &vec![0; MAX_CODEC_PRIVATE as usize + 1],
     );
-    assert!(checked_size(65 * 1024 * 1024, MAX_BLOCK_SIZE).is_err());
-    // hvcC/avcC/setup blobs are a few KB, but the cap must leave real
-    // headroom above them.
-    assert!(checked_size(2 * 1024 * 1024, MAX_CODEC_PRIVATE).is_ok());
-    assert!(checked_size(17 * 1024 * 1024, MAX_CODEC_PRIVATE).is_err());
-    // A 4 KB Title / TrackName is unremarkable; 64 KB is the ceiling.
-    assert!(checked_size(4096, MAX_STRING_LEN).is_ok());
-    assert!(checked_size(65 * 1024, MAX_STRING_LEN).is_err());
-    // An EBML unsigned int is at most 8 octets wide (RFC 8794).
-    assert!(checked_size(8, MAX_UINT_LEN).is_ok());
-    assert!(checked_size(9, MAX_UINT_LEN).is_err());
-}
-
-/// Build a header whose Tracks carries one TrackEntry per
-/// `(TrackNumber, TrackType, CodecID)` triple.
-fn mkv_with_codec_ids(entries: &[(u64, u64, &str)]) -> Vec<u8> {
-    let mut tracks = Vec::new();
-    for (tnum, ttype, codec_id) in entries {
-        let mut entry = Vec::new();
-        ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, *tnum).unwrap();
-        ebml::write_uint(&mut entry, ebml::TRACK_TYPE, *ttype).unwrap();
-        ebml::write_string(&mut entry, ebml::CODEC_ID, codec_id).unwrap();
-        ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-        ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-        tracks.extend_from_slice(&entry);
-    }
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-    out.extend_from_slice(&tracks);
-    out
-}
-
-fn stream_codec(s: &titles::Stream) -> Codec {
-    match s {
-        titles::Stream::Video(v) => v.codec,
-        titles::Stream::Audio(a) => a.codec,
-        titles::Stream::Subtitle(s) => s.codec,
+    let long_title = el(ebml::TITLE, &vec![b'a'; MAX_STRING_LEN as usize + 1]);
+    // An Info that ends before the body its Title claims; the bytes are there.
+    let overrun = [el(ebml::INFO, &head(ebml::TITLE, 1000)), vec![b'a'; 1000]].concat();
+    let unsized_number = unsized_el(ebml::TRACK_NUMBER, &[]);
+    let mut cut = segment(&[&el(ebml::INFO, &uint(ebml::TIMESTAMP_SCALE, 1_000_000))]);
+    cut.pop();
+    for (what, bytes) in [
+        ("no Matroska", vec![0x47; 188]),
+        ("Segment first", el(ebml::SEGMENT, &[])),
+        ("no Segment", [el(ebml::EBML, &[]), info].concat()),
+        ("track 0", mkv(&[entry(0, 1, "", &[])], &[])),
+        ("track 65536", mkv(&[entry(65_536, 1, "", &[])], &[])),
+        ("track 65537", mkv(&[entry(65_537, 1, "", &[])], &[])),
+        ("CodecPrivate", mkv(&[audio_entry(&large_private)], &[])),
+        ("long Title", with_info(&el(ebml::INFO, &long_title))),
+        ("child past Info", with_info(&overrun)),
+        (
+            "unknown child size",
+            mkv(&[el(ebml::TRACK_ENTRY, &unsized_number)], &[]),
+        ),
+        ("cut in a value", cut),
+    ] {
+        assert!(is_invalid(probe_mkv(&bytes[..])), "{what}");
+        assert!(is_invalid(MkvStream::open(Cursor::new(bytes))), "{what}");
     }
 }
 
-// CodecID is the only thing in a TrackEntry that says which parser the
-// elementary stream belongs to; every branch of the codec ladder is
-// exercised so a mis-wired one can't silently ship with the wrong parser.
+#[test]
+fn total_codec_private_across_tracks_is_bounded() {
+    let private = el(ebml::CODEC_PRIVATE, &vec![0; MAX_CODEC_PRIVATE as usize]);
+    let source = |tracks: u64| {
+        let entries: Vec<_> = (1..=tracks)
+            .map(|n| entry(n, 2, ebml::CODEC_AC3, &private))
+            .collect();
+        MkvStream::open(Cursor::new(mkv(&entries, &[])))
+    };
+    assert!(source(2).is_ok());
+    assert!(is_invalid(source(3)));
+}
+
+// 0 and a value that is negative as an i64 fall back to 1 ms; the multiply to ns saturates.
+#[test]
+fn the_timestamp_scale_times_the_frames_and_the_duration() {
+    let huge_secs = 5000.0 * i64::MAX as f64 / 1e9;
+    for (scale, want, secs) in [
+        (0, 105 * MS, 5.0),
+        (1_000_000, 105 * MS, 5.0),
+        (u64::MAX, 105 * MS, 5.0),
+        (i64::MAX as u64, i64::MAX, huge_secs),
+        (100_000, 105 * 100_000, 0.5),
+    ] {
+        let children = [
+            uint(ebml::TIMESTAMP_SCALE, scale),
+            float(ebml::DURATION, 5000.0),
+        ];
+        let info = el(ebml::INFO, &children.concat());
+        let tracks = el(ebml::TRACKS, &video_entry());
+        let time = uint(ebml::CLUSTER_TIMESTAMP, 100);
+        let frame = el(ebml::SIMPLE_BLOCK, &[0x81, 0, 5, 0x80, 0xAA]);
+        let bytes = segment(&[&info, &tracks, &cluster(&[&time, &frame])]);
+        let mut s = open(bytes);
+        assert_eq!(s.info().duration_secs, secs, "{scale}");
+        assert_eq!(pts_of(&drain(&mut s), 0), [want], "{scale}");
+    }
+}
+
 #[test]
 fn every_matroska_codec_id_decodes_to_its_codec_on_read_back() {
-    let cases: &[(u64, &str, Codec)] = &[
+    let cases = [
         (1, ebml::CODEC_HEVC, Codec::Hevc),
         (1, ebml::CODEC_H264, Codec::H264),
         (1, ebml::CODEC_VC1, Codec::Vc1),
         (1, ebml::CODEC_MPEG2, Codec::Mpeg2),
+        (1, "V_MPEG1", Codec::Mpeg1),
+        (1, "V_AV1", Codec::Av1),
         (2, ebml::CODEC_AC3, Codec::Ac3),
         (2, ebml::CODEC_EAC3, Codec::Ac3Plus),
         (2, ebml::CODEC_TRUEHD, Codec::TrueHd),
@@ -2504,103 +816,35 @@ fn every_matroska_codec_id_decodes_to_its_codec_on_read_back() {
         (2, ebml::CODEC_OPUS, Codec::Opus),
         (17, ebml::CODEC_PGS, Codec::Pgs),
         (17, ebml::CODEC_VOBSUB, Codec::DvdSub),
-        // An ID this crate does not carry stays Unknown — never silently
-        // aliased onto a neighbouring codec.
         (2, "A_VORBIS", Codec::Unknown(0)),
     ];
-    let entries: Vec<(u64, u64, &str)> = cases
-        .iter()
-        .enumerate()
-        .map(|(i, (ttype, codec_id, _))| (i as u64 + 1, *ttype, *codec_id))
+    let entries: Vec<_> = (1..)
+        .zip(&cases)
+        .map(|(n, (kind, id, _))| entry(n, *kind, id, &[]))
         .collect();
-    let stream = MkvStream::open(Cursor::new(mkv_with_codec_ids(&entries))).unwrap();
-    let streams = &stream.info().streams;
-    assert_eq!(streams.len(), cases.len(), "every TrackEntry kept a stream");
-    for (i, (_, codec_id, expected)) in cases.iter().enumerate() {
-        assert_eq!(
-            stream_codec(&streams[i]),
-            *expected,
-            "CodecID {codec_id} must decode to {expected:?}"
-        );
-    }
+    let want: Vec<_> = cases.iter().map(|(_, _, codec)| *codec).collect();
+    assert_eq!(codecs(&open(mkv(&entries, &[]))), want);
 }
 
-// A TrackType this crate cannot carry (18 = buttons) is DROPPED; the three
-// it can carry each build the matching stream kind (subtitle, TrackType
-// 17, was previously untested and could silently drop every subtitle).
 #[test]
 fn track_types_map_to_stream_kinds_and_unsupported_ones_are_dropped() {
-    let bytes = mkv_with_codec_ids(&[
-        (1, 1, ebml::CODEC_H264),
-        (2, 2, ebml::CODEC_AC3),
-        (3, 17, ebml::CODEC_PGS),
-        (4, 18, "B_BUTTONS"),
-    ]);
-    let stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let streams = &stream.info().streams;
-    assert_eq!(streams.len(), 3, "the buttons track carries no stream");
-    assert!(matches!(streams[0], titles::Stream::Video(_)));
-    assert!(matches!(streams[1], titles::Stream::Audio(_)));
-    assert!(
-        matches!(streams[2], titles::Stream::Subtitle(_)),
-        "TrackType 17 must produce a SubtitleStream, not vanish"
-    );
+    let s = open(mkv(
+        &[
+            video_entry(),
+            entry(2, 2, ebml::CODEC_AC3, &[]),
+            entry(3, 17, ebml::CODEC_PGS, &[]),
+            entry(4, 18, "B_BUTTONS", &[]),
+        ],
+        &[],
+    ));
+    let [Stream::Video(video), Stream::Audio(_), Stream::Subtitle(_)] = &s.info().streams[..]
+    else {
+        panic!("{:?}", s.info().streams);
+    };
+    assert_eq!(video.pid, 0x1011);
 }
 
-// Matroska with one TrackEntry per `(number, type, CodecID, extra)`, `extra` being
-// pre-encoded children appended after the number, type and CodecID.
-fn mkv_with_tracks(entries: &[(u64, u64, &str, &[u8])]) -> Vec<u8> {
-    let mut tracks = Vec::new();
-    for (tnum, ttype, codec_id, extra) in entries {
-        let mut entry = Vec::new();
-        ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, *tnum).unwrap();
-        ebml::write_uint(&mut entry, ebml::TRACK_TYPE, *ttype).unwrap();
-        ebml::write_string(&mut entry, ebml::CODEC_ID, codec_id).unwrap();
-        entry.extend_from_slice(extra);
-        ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-        ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-        tracks.extend_from_slice(&entry);
-    }
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-    out.extend_from_slice(&tracks);
-    out
-}
-
-fn mkv_with_track_extra(ttype: u64, codec_id: &str, extra: &[u8]) -> Vec<u8> {
-    mkv_with_tracks(&[(1, ttype, codec_id, extra)])
-}
-
-// Retained CodecPrivate across all tracks is bounded, not just each blob.
-#[test]
-fn total_codec_private_across_tracks_is_bounded() {
-    let mut extra = Vec::new();
-    ebml::write_binary(
-        &mut extra,
-        ebml::CODEC_PRIVATE,
-        &vec![0u8; MAX_CODEC_PRIVATE as usize],
-    )
-    .unwrap();
-    let ok = mkv_with_tracks(&[
-        (1, 2, ebml::CODEC_AC3, &extra),
-        (2, 2, ebml::CODEC_AC3, &extra),
-    ]);
-    assert!(MkvStream::open(Cursor::new(ok)).is_ok());
-    let many: Vec<_> = (1..=3)
-        .map(|n| (n, 2, ebml::CODEC_AC3, &extra[..]))
-        .collect();
-    let err = MkvStream::open(Cursor::new(mkv_with_tracks(&many))).err();
-    assert!(err.is_some_and(|e| is_mkv_source_invalid(&e)));
-}
-
-// V_MS/VFW/FOURCC is any VFW codec: DivX / XviD must not be relabelled VC-1.
+// V_MS/VFW/FOURCC is any VFW codec: DivX and XviD are not VC-1.
 #[test]
 fn vfw_track_is_vc1_only_when_the_fourcc_says_so() {
     for (fourcc, want) in [
@@ -2609,1218 +853,801 @@ fn vfw_track_is_vc1_only_when_the_fourcc_says_so() {
         (b"DIVX", Codec::Unknown(0)),
         (b"XVID", Codec::Unknown(0)),
     ] {
-        let mut bih = vec![0u8; 40];
-        bih[16..20].copy_from_slice(fourcc);
-        let mut extra = Vec::new();
-        ebml::write_binary(&mut extra, ebml::CODEC_PRIVATE, &bih).unwrap();
-        let bytes = mkv_with_track_extra(1, ebml::CODEC_VC1, &extra);
-        let stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-        let got = stream.info().streams.first().map(stream_codec);
-        assert_eq!(got, Some(want), "fourcc {fourcc:?}");
+        let private = el(ebml::CODEC_PRIVATE, &vfw_header(fourcc));
+        let s = open(mkv(&[entry(1, 1, ebml::CODEC_VC1, &private)], &[]));
+        assert_eq!(codecs(&s), [want], "{fourcc:?}");
     }
 }
 
-// RFC 9559: an Audio master without Channels means one channel.
-#[test]
-fn audio_without_channels_element_reads_as_mono() {
-    let mut audio = Vec::new();
-    ebml::write_float(&mut audio, ebml::SAMPLING_FREQUENCY, 48000.0).unwrap();
-    let mut extra = Vec::new();
-    ebml::write_id(&mut extra, ebml::AUDIO).unwrap();
-    ebml::write_size(&mut extra, audio.len() as u64).unwrap();
-    extra.extend_from_slice(&audio);
-    let bytes = mkv_with_track_extra(2, ebml::CODEC_AC3, &extra);
-    let stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let Some(titles::Stream::Audio(a)) = stream.info().streams.first() else {
-        panic!("audio stream expected");
-    };
-    assert_eq!(a.channels, titles::AudioChannels::Mono);
+fn vfw_header(fourcc: &[u8; 4]) -> Vec<u8> {
+    let mut header = vec![0; 40];
+    header[16..20].copy_from_slice(fourcc);
+    header
 }
 
-fn three_track_title() -> titles::DiscTitle {
-    use titles::{
-        AudioStream, DiscTitle, FrameRate, Resolution, Stream, SubtitleStream, VideoStream,
-    };
-    DiscTitle {
-        streams: vec![
-            Stream::Video(VideoStream {
-                resolution: Resolution::R720p,
-                frame_rate: FrameRate::F24,
-                label: "Feature".into(),
-                ..video_stream(0x1011, Codec::H264)
-            }),
-            Stream::Audio(AudioStream {
-                channels: titles::AudioChannels::Surround51,
-                label: "English (Dolby Digital 5.1)".into(),
-                ..audio_stream(0x1100, Codec::Ac3)
-            }),
-            Stream::Subtitle(SubtitleStream {
-                language: "fra".into(),
-                forced: true,
-                ..subtitle_stream(0x1200, Codec::DvdSub)
-            }),
-        ],
-        ..DiscTitle::empty()
+#[test]
+fn a_sub_44100_sampling_frequency_is_unknown_not_48k() {
+    for (rate, want) in [
+        (16_000.0, SampleRate::Unknown),
+        (32_000.0, SampleRate::Unknown),
+        (44_100.0, SampleRate::S44_1),
+        (48_000.0, SampleRate::S48),
+        (96_000.0, SampleRate::S96),
+    ] {
+        let audio = el(ebml::AUDIO, &float(ebml::SAMPLING_FREQUENCY, rate));
+        let codec = string(ebml::CODEC_ID, ebml::CODEC_AC3);
+        let number = uint(ebml::TRACK_NUMBER, 1);
+        let body = [number, uint(ebml::TRACK_TYPE, 2), codec, audio].concat();
+        let mut inflate_left = MAX_CODEC_PRIVATE_TOTAL;
+        let track = parse_track(&mut &body[..], body.len() as u64, &mut inflate_left).unwrap();
+        let Some(Stream::Audio(a)) = track.stream else {
+            panic!("{rate}: no audio stream");
+        };
+        assert_eq!(a.sample_rate, want, "{rate}");
+        // An Audio master without Channels says 1.
+        assert_eq!(a.channels, AudioChannels::Mono);
     }
 }
 
-// Round-trip a real three-track title and check the TrackEntry metadata (language, name,
-// forced flag, resolution, channels) survived — none of it was previously asserted.
+// Each name stands after the Video master, so the walk over that must end where it ends.
 #[test]
-fn track_entry_metadata_survives_a_write_read_round_trip() {
-    let out = SharedOut::new();
-    let title = three_track_title();
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    s.write(&pes_frame(0, 0, true, vec![0xA1; 32])).unwrap();
-    s.finish().unwrap();
-
-    let back = MkvStream::open(Cursor::new(out.bytes())).unwrap();
-    let streams = &back.info().streams;
-    assert_eq!(streams.len(), 3, "all three tracks come back");
-
-    match &streams[0] {
-        titles::Stream::Video(v) => {
-            assert_eq!(v.codec, Codec::H264);
-            // PixelHeight is the only dimension the reader reconstructs from.
-            // Without the Video arm it would read 0 and report R480p.
-            assert_eq!(
-                v.resolution,
-                titles::Resolution::R720p,
-                "the resolution must come from the written PixelHeight (720)"
-            );
-            assert_eq!(v.label, "Feature", "TrackName survives as the label");
-        }
-        other => panic!("expected a video stream, got {other:?}"),
-    }
-    match &streams[1] {
-        titles::Stream::Audio(a) => {
-            assert_eq!(a.codec, Codec::Ac3);
-            assert_eq!(a.language, "eng", "the audio Language must survive");
-            assert_eq!(
-                a.channels,
-                titles::AudioChannels::Surround51,
-                "the Channels element must survive (5.1, not the Matroska default of 1)"
-            );
-            assert_eq!(a.sample_rate, titles::SampleRate::S48);
-            assert_eq!(a.label, "English (Dolby Digital 5.1)");
-        }
-        other => panic!("expected an audio stream, got {other:?}"),
-    }
-    match &streams[2] {
-        titles::Stream::Subtitle(sub) => {
-            assert_eq!(sub.codec, Codec::DvdSub);
-            assert_eq!(sub.language, "fra", "the subtitle Language must survive");
-            assert!(
-                sub.forced,
-                "FlagForced must survive — a forced-narrative subtitle that \
-                     round-trips as optional stops being shown at all"
-            );
-        }
-        other => panic!("expected a subtitle stream, got {other:?}"),
-    }
-    // A non-forced subtitle must come back non-forced (the flag is read, not
-    // assumed): rebuild with forced = false and check the other direction.
-    let mut relaxed = three_track_title();
-    if let titles::Stream::Subtitle(sub) = &mut relaxed.streams[2] {
-        sub.forced = false;
-    }
-    let out2 = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out2.clone()), &relaxed, &Default::default()).unwrap();
-    s.write(&pes_frame(0, 0, true, vec![0xA1; 32])).unwrap();
-    s.finish().unwrap();
-    let back = MkvStream::open(Cursor::new(out2.bytes())).unwrap();
-    match &back.info().streams[2] {
-        titles::Stream::Subtitle(sub) => assert!(!sub.forced),
-        other => panic!("expected a subtitle stream, got {other:?}"),
-    }
-}
-
-/// Reach into a still-pending write stream's track list.
-fn pending_tracks(s: &MkvStream) -> &[MkvTrack] {
-    match &s.mode {
-        Mode::Write(WriteMode::Pending(p)) => &p.tracks,
-        _ => panic!("expected a pending write stream"),
-    }
-}
-
-// FlagDefault: only ONE video and ONE audio track may carry it; this de-duplication (not
-// the muxer) is the only thing that enforces that.
-#[test]
-fn only_the_first_video_and_first_audio_track_are_default() {
-    use titles::{AudioStream, DiscTitle, FrameRate, Stream, VideoStream};
-    let video = |label: &str| {
-        Stream::Video(VideoStream {
-            frame_rate: FrameRate::F24,
-            label: label.to_string().into(),
-            ..video_stream(0x1011, Codec::H264)
-        })
-    };
-    let audio = |label: &str| {
-        Stream::Audio(AudioStream {
-            label: label.to_string().into(),
-            ..audio_stream(0x1100, Codec::Ac3)
-        })
-    };
-    let title = DiscTitle {
-        streams: vec![
-            video("Angle 1"),
-            video("Angle 2"),
-            audio("English"),
-            audio("French"),
-        ],
-        ..DiscTitle::empty()
-    };
-    let s = MkvStream::create(Box::new(SharedOut::new()), &title, &Default::default()).unwrap();
-    let flags: Vec<bool> = pending_tracks(&s).iter().map(|t| t.is_default).collect();
-    assert_eq!(
-        flags,
-        vec![true, false, true, false],
-        "exactly the first video and the first audio are default"
-    );
-}
-
-// Deferred activation waits for the PRIMARY VIDEO track's first frame (the
-// first track whose type is video, not track 0) — audio commonly comes
-// first in a Blu-ray PMT, so picking track 0 would drop the measured order.
-#[test]
-fn the_activation_trigger_is_the_first_video_track_not_the_first_track() {
-    use titles::{ColorSpace, DiscTitle, FrameRate, Resolution, Stream, VideoStream};
-    let title = DiscTitle {
-        streams: vec![
-            Stream::Audio(audio_stream(0x1100, Codec::Ac3)),
-            Stream::Video(VideoStream {
-                resolution: Resolution::R576i,
-                frame_rate: FrameRate::F25,
-                color_space: ColorSpace::Bt470bg,
-                ..video_stream(0x1011, Codec::Mpeg2)
-            }),
-        ],
-        ..DiscTitle::empty()
-    };
-    let s = MkvStream::create(Box::new(SharedOut::new()), &title, &Default::default()).unwrap();
-    match &s.mode {
-        Mode::Write(WriteMode::Pending(p)) => assert_eq!(
-            p.video_track,
-            Some(1),
-            "the video track is index 1, not index 0"
-        ),
-        _ => panic!("expected a pending write stream"),
-    }
-}
-
-// Bytes before the first Cluster (Tracks header lives there); bounding the
-// scans below to this region stops a coincidental byte pair in a
-// SimpleBlock payload from spoofing a match. Cluster ID = 0x1F43B675.
-fn tracks_region(data: &[u8]) -> &[u8] {
-    data.windows(4)
-        .position(|w| w == [0x1F, 0x43, 0xB6, 0x75])
-        .map_or(data, |p| &data[..p])
-}
-
-/// Locate the first TrackEntry's `FieldOrder` (0x9D) inside the Video master
-/// of a muxed file, or `None` when the element was omitted.
-fn muxed_field_order(data: &[u8]) -> Option<u8> {
-    // FieldOrder is a 1-byte uint child of Video: ID 0x9D, size 0x81, value.
-    tracks_region(data)
-        .windows(3)
-        .find(|w| w[0] == 0x9D && w[1] == 0x81)
-        .map(|w| w[2])
-}
-
-/// Locate the first TrackEntry's `FlagInterlaced` (0x9A) inside the Video
-/// master of a muxed file. Always written, so `None` means the element is
-/// missing entirely.
-fn muxed_flag_interlaced(data: &[u8]) -> Option<u64> {
-    tracks_region(data)
-        .windows(3)
-        .find(|w| w[0] == 0x9A && w[1] == 0x81)
-        .map(|w| w[2] as u64)
-}
-
-// A DVD declared 480i/576i but CODED progressive must ship `FlagInterlaced=progressive` —
-// the measured bitstream overrides the declared resolution.
-#[test]
-fn a_progressive_picture_on_a_declared_interlaced_disc_ships_as_progressive() {
-    use packetizer::codec::coding::{CodingType, Mpeg2Coding, PictureInfo};
-    use titles::{ColorSpace, DiscTitle, FrameRate, HdrFormat, Resolution, Stream, VideoStream};
-    let title = DiscTitle {
-        streams: vec![Stream::Video(VideoStream {
-            pid: 0x1011,
-            codec: Codec::Mpeg2,
-            // What the IFO declares. The bitstream below disagrees, and the
-            // bitstream is the source of truth.
-            resolution: Resolution::R576i,
-            frame_rate: FrameRate::F25,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt470bg,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
-        })],
-        ..DiscTitle::empty()
-    };
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    s.write(&packetizer::Frame {
-        discard_padding_ns: 0,
-        coding: Some(PictureInfo::mpeg2(
-            CodingType::I,
-            Mpeg2Coding {
-                top_field_first: true,
-                repeat_first_field: false,
-                // The measurement that matters — exactly what a real
-                // animation DVD carries (progressive_frame set on every
-                // picture while progressive_sequence stays 0).
-                progressive_frame: true,
-                progressive_sequence: false,
-                frame_picture: true,
-            },
-        )),
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data: vec![0xBB; 16],
-        duration_ns: None,
-    })
-    .unwrap();
-    s.finish().unwrap();
-
-    let data = out.bytes();
-    assert_eq!(
-        muxed_flag_interlaced(&data),
-        Some(ebml::INTERLACED_PROGRESSIVE),
-        "measured-progressive content must ship FlagInterlaced=progressive; \
-             shipping the IFO's declared 576i makes players deinterlace it"
-    );
-    assert_eq!(
-        muxed_field_order(&data),
-        None,
-        "progressive content has no field order — the element must be omitted, \
-             not written as TFF from the (meaningless) top_field_first bit"
-    );
-}
-
-// Whole-stream FlagInterlaced correction, PROMOTE direction: a genuinely
-// interlaced feature whose FIRST picture is a progressive leader must not
-// flip the whole track — the majority scan wins at finish().
-#[test]
-fn a_progressive_first_picture_on_a_mostly_interlaced_title_ships_interlaced() {
-    use packetizer::codec::coding::{CodingType, Mpeg2Coding, PictureInfo};
-    use titles::{ColorSpace, DiscTitle, FrameRate, Resolution, Stream, VideoStream};
-    let title = DiscTitle {
-        streams: vec![Stream::Video(VideoStream {
-            resolution: Resolution::R576i,
-            frame_rate: FrameRate::F25,
-            color_space: ColorSpace::Bt470bg,
-            ..video_stream(0x1011, Codec::Mpeg2)
-        })],
-        ..DiscTitle::empty()
-    };
-    let pic = |progressive: bool, ct: CodingType| {
-        Some(PictureInfo::mpeg2(
-            ct,
-            Mpeg2Coding {
-                top_field_first: true,
-                repeat_first_field: false,
-                progressive_frame: progressive,
-                progressive_sequence: false,
-                frame_picture: true,
-            },
-        ))
-    };
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    // First picture: a lone progressive leader.
-    s.write(&packetizer::Frame {
-        coding: pic(true, CodingType::I),
-        ..pes_frame(0, 0, true, vec![0xBB; 16])
-    })
-    .unwrap();
-    // The feature itself: genuinely interlaced pictures dominate.
-    for i in 1..6 {
-        s.write(&packetizer::Frame {
-            coding: pic(false, CodingType::P),
-            ..pes_frame(0, i * 40_000_000, false, vec![0xCC; 16])
-        })
-        .unwrap();
-    }
-    s.finish().unwrap();
-    assert_eq!(
-        muxed_flag_interlaced(&out.bytes()),
-        Some(ebml::INTERLACED_INTERLACED),
-        "a progressive FIRST picture on a mostly-interlaced title must not flip \
-             the whole track to progressive — the majority scan wins"
-    );
-    assert_eq!(
-        muxed_field_order(&out.bytes()),
-        Some(ebml::FIELD_ORDER_TFF),
-        "the promoted track carries the measured majority field order"
-    );
-}
-
-// Whole-stream FlagInterlaced correction, DEMOTE direction: progressive
-// film mis-declared 576i whose FIRST picture is interlaced-coded. Majority
-// (progressive) wins: track ships progressive, FieldOrder is Void'd.
-#[test]
-fn an_interlaced_first_picture_on_a_mostly_progressive_title_ships_progressive() {
-    use packetizer::codec::coding::{CodingType, Mpeg2Coding, PictureInfo};
-    use titles::{ColorSpace, DiscTitle, FrameRate, Resolution, Stream, VideoStream};
-    let title = DiscTitle {
-        streams: vec![Stream::Video(VideoStream {
-            resolution: Resolution::R576i,
-            frame_rate: FrameRate::F25,
-            color_space: ColorSpace::Bt470bg,
-            ..video_stream(0x1011, Codec::Mpeg2)
-        })],
-        ..DiscTitle::empty()
-    };
-    let pic = |progressive: bool, ct: CodingType| {
-        Some(PictureInfo::mpeg2(
-            ct,
-            Mpeg2Coding {
-                top_field_first: true,
-                repeat_first_field: false,
-                progressive_frame: progressive,
-                progressive_sequence: false,
-                frame_picture: true,
-            },
-        ))
-    };
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    // First picture: interlaced (TFF) → provisional interlaced + FieldOrder written.
-    s.write(&packetizer::Frame {
-        coding: pic(false, CodingType::I),
-        ..pes_frame(0, 0, true, vec![0xBB; 16])
-    })
-    .unwrap();
-    // The feature itself: progressive pictures dominate.
-    for i in 1..6 {
-        s.write(&packetizer::Frame {
-            coding: pic(true, CodingType::P),
-            ..pes_frame(0, i * 40_000_000, false, vec![0xCC; 16])
-        })
-        .unwrap();
-    }
-    s.finish().unwrap();
-    let data = out.bytes();
-    assert_eq!(
-        muxed_flag_interlaced(&data),
-        Some(ebml::INTERLACED_PROGRESSIVE),
-        "a mostly-progressive title must ship progressive even when its first \
-             picture was interlaced-coded"
-    );
-    assert_eq!(
-        muxed_field_order(&data),
-        None,
-        "a track demoted to progressive must not keep its provisional FieldOrder"
-    );
-}
-
-// FlagInterlaced TIE case: equal progressive/interlaced counts resolve to
-// PROGRESSIVE (a tie is not a majority); pins the strict-`>` tie-break.
-#[test]
-fn an_even_split_of_scan_types_ships_progressive_not_interlaced() {
-    use packetizer::codec::coding::{CodingType, Mpeg2Coding, PictureInfo};
-    use titles::{ColorSpace, DiscTitle, FrameRate, Resolution, Stream, VideoStream};
-    let title = DiscTitle {
-        streams: vec![Stream::Video(VideoStream {
-            resolution: Resolution::R576i,
-            frame_rate: FrameRate::F25,
-            color_space: ColorSpace::Bt470bg,
-            ..video_stream(0x1011, Codec::Mpeg2)
-        })],
-        ..DiscTitle::empty()
-    };
-    let pic = |progressive: bool, ct: CodingType| {
-        Some(PictureInfo::mpeg2(
-            ct,
-            Mpeg2Coding {
-                top_field_first: true,
-                repeat_first_field: false,
-                progressive_frame: progressive,
-                progressive_sequence: false,
-                frame_picture: true,
-            },
-        ))
-    };
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    // First picture progressive (provisional progressive), then an exact 2:2
-    // split → a tie.
-    let scans = [true, true, false, false];
-    for (i, prog) in scans.iter().enumerate() {
-        s.write(&packetizer::Frame {
-            coding: pic(*prog, if i == 0 { CodingType::I } else { CodingType::P }),
-            ..pes_frame(0, i as i64 * 40_000_000, i == 0, vec![0xBB; 16])
-        })
-        .unwrap();
-    }
-    s.finish().unwrap();
-    assert_eq!(
-        muxed_flag_interlaced(&out.bytes()),
-        Some(ebml::INTERLACED_PROGRESSIVE),
-        "a 2:2 tie is not a majority — the track must stay progressive"
-    );
-}
-
-// THE deferred-activation contract, end to end: the field order MEASURED from the first
-// coded picture must reach the FILE, not just `apply_coding_to_track` in isolation.
-#[test]
-fn the_measured_field_order_reaches_the_written_file() {
-    use packetizer::codec::coding::{CodingType, Mpeg2Coding, PictureInfo};
-    use titles::{ColorSpace, DiscTitle, FrameRate, HdrFormat, Resolution, Stream, VideoStream};
-    let title = DiscTitle {
-        streams: vec![
-            Stream::Audio(audio_stream(0x1100, Codec::Ac3)),
-            Stream::Video(VideoStream {
-                pid: 0x1011,
-                codec: Codec::Mpeg2,
-                resolution: Resolution::R576i, // interlaced → FieldOrder matters
-                frame_rate: FrameRate::F25,
-                hdr: HdrFormat::Sdr,
-                color_space: ColorSpace::Bt470bg,
-                display_aspect: None,
-                secondary: false,
-                label: Default::default(),
-                measured_cicp: None,
-            }),
-        ],
-        ..DiscTitle::empty()
-    };
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    // Audio arrives first and carries NO coding — it must be buffered, not
-    // used to build the header.
-    s.write(&pes_frame(0, 0, true, vec![0xAA; 16])).unwrap();
-    // The first coded picture on the VIDEO track measures top-field-first.
-    s.write(&packetizer::Frame {
-        coding: Some(PictureInfo::mpeg2(
-            CodingType::I,
-            Mpeg2Coding {
-                top_field_first: true,
-                repeat_first_field: false,
-                progressive_frame: false,
-                progressive_sequence: false,
-                frame_picture: true,
-            },
-        )),
-        ..pes_frame(1, 0, true, vec![0xBB; 16])
-    })
-    .unwrap();
-    s.finish().unwrap();
-
-    assert_eq!(
-        muxed_field_order(&out.bytes()),
-        Some(ebml::FIELD_ORDER_TFF),
-        "the MEASURED top-field-first must be written to the file; an omitted \
-             or UNDETERMINED FieldOrder means the measurement never got there"
-    );
-    // Pin the interlaced direction at the muxed-byte level too: a swap of the
-    // INTERLACED_INTERLACED/INTERLACED_PROGRESSIVE constants in the writer
-    // would otherwise pass every other test in this file.
-    assert_eq!(
-        muxed_flag_interlaced(&out.bytes()),
-        Some(ebml::INTERLACED_INTERLACED),
-        "a MEASURED-interlaced track must ship FlagInterlaced=interlaced"
-    );
-}
-
-// The dependent (right-eye) view is matched to its base frame BY PTS; any
-// other rule attaches the wrong eye to the wrong frame (view-swap 3D bug).
-#[test]
-fn a_dependent_view_pairs_only_with_the_base_frame_of_the_same_pts() {
-    let mut m = empty_merge();
-    let dep = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
-    // Two base frames buffered, oldest first.
-    assert!(m.ingest(mvc_frame(0, 100, true, vec![0x11])).is_empty());
-    assert!(m.ingest(mvc_frame(0, 200, false, vec![0x22])).is_empty());
-    // A dependent for the SECOND one arrives. It must attach to the pts=200
-    // base — not to the oldest unpaired base it happens to find first.
-    let e = m.ingest(mvc_frame(2, 200, false, dep.clone()));
-    assert!(
-        e.is_empty(),
-        "the pts=100 base is still unpaired, so nothing drains yet"
-    );
-    assert_eq!(
-        m.pending_base[0].additional, None,
-        "the pts=100 base must NOT have taken the pts=200 dependent"
-    );
-    assert_eq!(
-        m.pending_base[1].additional.as_deref(),
-        Some(dep.as_slice()),
-        "the dependent belongs to the base with the matching PTS"
-    );
-}
-
-// TimestampScale above `i64::MAX` casts to a negative scale (inverts the
-// whole timeline), so it clamps to the 1 ms default like a declared zero.
-#[test]
-fn a_timestamp_scale_above_i64_max_falls_back_to_one_millisecond() {
-    let build = |scale: u64| {
-        let mut info = Vec::new();
-        ebml::write_uint(&mut info, ebml::TIMESTAMP_SCALE, scale).unwrap();
-        let mut out = Vec::new();
-        ebml::write_id(&mut out, ebml::EBML).unwrap();
-        ebml::write_size(&mut out, 0).unwrap();
-        ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-        ebml::write_unknown_size(&mut out).unwrap();
-        ebml::write_id(&mut out, ebml::INFO).unwrap();
-        ebml::write_size(&mut out, info.len() as u64).unwrap();
-        out.extend_from_slice(&info);
-        // One track and a block at cluster tick 5 so the scale is observable
-        // in the frame PTS.
-        let block = [0x81u8, 0x00, 0x00, 0x80, 0xAB];
-        let cluster = cluster_with_simple_block(5, &block);
-        let mut tracks = Vec::new();
-        let mut entry = Vec::new();
-        ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-        ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-        ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-        ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-        tracks.extend_from_slice(&entry);
-        ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-        ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-        out.extend_from_slice(&tracks);
-        out.extend_from_slice(&cluster);
-        out
-    };
-    // A scale that does not fit in i64 is nonsense; fall back to 1 ms so the
-    // block at tick 5 lands at 5 ms, never at a huge negative PTS.
-    let mut s = MkvStream::open(Cursor::new(build(u64::MAX))).unwrap();
-    let f = s.read().unwrap().expect("one frame");
-    assert_eq!(f.pts, 5 * 1_000_000, "clamped to the 1 ms default scale");
-    // `i64::MAX` still fits a positive i64, so it's taken as the scale (the
-    // multiply saturates rather than overflows) — the clamp is against values
-    // that go NEGATIVE, not against large ones.
-    let mut s = MkvStream::open(Cursor::new(build(i64::MAX as u64))).unwrap();
-    let f = s.read().unwrap().expect("one frame");
-    assert_eq!(
-        f.pts,
-        i64::MAX,
-        "the tick→ns multiply saturates, never wraps"
-    );
-    // A legal scale is honoured verbatim.
-    let mut s = MkvStream::open(Cursor::new(build(100_000))).unwrap();
-    let f = s.read().unwrap().expect("one frame");
-    assert_eq!(f.pts, 5 * 100_000, "a legal 0.1 ms scale is honoured");
-}
-
-// An EBML lace of exactly TWO frames stores exactly ONE size (the first);
-// the second is the Block remainder — the boundary case where an off-by-one
-// in the "read n-2 more sizes" loop would eat frame payload as size table.
-#[test]
-fn an_ebml_lace_of_exactly_two_frames_stores_one_size() {
-    let mut block = vec![
-        0x81, // TrackNumber 1
-        0x00, 0x00, // rel_ts 0
-        0x86, // KEY | LACING = 11b (EBML)
-        0x01, // Lacing Head: 2 frames minus 1
-        0x83, // first frame size = 3
+fn a_dolby_vision_enhancement_layer_is_secondary_by_either_label() {
+    let children = [
+        uint(ebml::PIXEL_HEIGHT, 720),
+        uint(ebml::FLAG_INTERLACED, 1),
     ];
-    block.extend_from_slice(&[0xAA; 3]);
-    block.extend_from_slice(&[0xBB; 5]);
-    let specs = [TrackSpec::new(1, 2)];
-    let bytes = mkv_with_tracks_and_cluster(&specs, &cluster_with_simple_block(0, &block));
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    let frames = drain(&mut stream);
-    assert_eq!(frames.len(), 2, "a two-frame lace yields two frames");
-    assert_eq!(frames[0].data, vec![0xAA; 3]);
-    assert_eq!(
-        frames[1].data,
-        vec![0xBB; 5],
-        "the second frame is the whole Block remainder"
-    );
-}
-
-// Several EBML size deltas in a row, mixed signs: each is relative to the PREVIOUS size,
-// and a delta that drives a size below zero rejects the whole lace.
-#[test]
-fn an_ebml_lace_accumulates_signed_deltas_and_rejects_negative_sizes() {
-    // Sizes 3, +2, -3, +2 = 3, 5, 2, 4; the last frame is the remainder (6).
-    // 1-octet svint: 0x80 | (delta + 63).
-    let mut body = vec![0x04, 0x83, 0xC1, 0xBC, 0xC1];
-    let sizes = [3usize, 5, 2, 4, 6];
-    for (i, n) in sizes.iter().enumerate() {
-        body.extend(std::iter::repeat_n(i as u8 + 1, *n));
+    let video = el(ebml::VIDEO, &children.concat());
+    for (name, secondary) in [
+        ("Dolby Vision EL", true),
+        ("DV EL", true),
+        ("Main Feature", false),
+    ] {
+        let extra = [&video[..], &string(ebml::TRACK_NAME, name)].concat();
+        let s = open(mkv(&[entry(1, 1, ebml::CODEC_HEVC, &extra)], &[]));
+        let Stream::Video(v) = &s.info().streams[0] else {
+            panic!("{name}: no video stream");
+        };
+        assert_eq!(v.resolution, Resolution::R720p, "{name}");
+        assert_eq!((&v.label[..], v.secondary), (name, secondary));
     }
-    let frames = split_lacing(LACING_EBML, &body).expect("well-formed lace");
-    assert_eq!(frames.len(), 5);
-    for (i, (f, n)) in frames.iter().zip(sizes).enumerate() {
-        assert_eq!(*f, vec![i as u8 + 1; n].as_slice(), "frame {i}");
-    }
-    // 3 then -4 = -1: negative size.
-    assert_eq!(
-        split_lacing(LACING_EBML, &[0x02, 0x83, 0xBB, 0, 0, 0]),
-        None
-    );
-    // The delta VINT is missing.
-    assert_eq!(split_lacing(LACING_EBML, &[0x02, 0x83]), None);
 }
 
-// The shortest usable (Simple)Block is 4 bytes (track VINT + rel-ts + flags,
-// empty payload) — exactly the boundary of the short-block guards, where an
-// off-by-one drops a legal frame or indexes past the buffer end.
+// Track 2 has a type this crate does not carry.
 #[test]
-fn a_four_byte_block_is_the_shortest_legal_one_and_is_not_dropped() {
-    let tracks = TrackTable::contiguous(1);
-    let four = [0x81u8, 0x00, 0x00, 0x80];
-    let frames = parse_block(&four, 0, 1_000_000, &tracks, None).unwrap();
-    assert_eq!(
-        frames.len(),
-        1,
-        "a header-only block is short, not absent — dropping it loses a frame"
-    );
-    assert!(frames[0].data.is_empty());
-    // Three bytes cannot hold the header at all and must be skipped, not
-    // indexed into.
-    assert!(
-        parse_block(&four[..3], 0, 1_000_000, &tracks, None)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        parse_block(&[], 0, 1_000_000, &tracks, None)
-            .unwrap()
-            .is_empty()
-    );
-    // Same boundary with a WIDER track VINT: a 2-octet track number makes the
-    // shortest legal block five bytes, unlike every other test's 1-octet form.
-    let five = [0x40u8, 0x01, 0x00, 0x00, 0x80];
-    let frames = parse_block(&five, 0, 1_000_000, &tracks, None).unwrap();
-    assert_eq!(
-        frames.len(),
-        1,
-        "a 2-octet track VINT still leaves a legal, if empty, block"
-    );
-    assert_eq!(frames[0].track, 0, "0x4001 is TrackNumber 1 → stream 0");
-}
-
-// The `Video` master's child walk must consume EXACTLY its declared bytes, not over-run
-// into a following field (fine for this crate's own writer, but breaks on foreign MKVs).
-#[test]
-fn the_video_master_walk_stops_at_its_own_end_not_inside_the_next_field() {
-    let mut video = Vec::new();
-    ebml::write_uint(&mut video, ebml::PIXEL_HEIGHT, 720).unwrap();
-    // A one-byte value: header 2 bytes, body 1 byte. Any accounting that
-    // mixes up "header plus body" with anything else drifts here.
-    ebml::write_uint(&mut video, ebml::FLAG_INTERLACED, 1).unwrap();
-
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-    ebml::write_string(&mut entry, ebml::CODEC_ID, ebml::CODEC_HEVC).unwrap();
-    ebml::write_id(&mut entry, ebml::VIDEO).unwrap();
-    ebml::write_size(&mut entry, video.len() as u64).unwrap();
-    entry.extend_from_slice(&video);
-    // Deliberately AFTER the Video master.
-    ebml::write_string(&mut entry, ebml::TRACK_NAME, "After Video").unwrap();
-
-    let mut tracks = Vec::new();
-    ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-    ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-    tracks.extend_from_slice(&entry);
-
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-    out.extend_from_slice(&tracks);
-
-    let s = MkvStream::open(Cursor::new(out)).unwrap();
-    match &s.info().streams[0] {
-        titles::Stream::Video(v) => {
-            assert_eq!(v.resolution, titles::Resolution::R720p);
-            assert_eq!(
-                v.label, "After Video",
-                "a field following the Video master must still be read"
-            );
+fn track_numbers_route_to_their_streams_whatever_their_order() {
+    for (numbers, want) in [
+        (&[(1, 1), (2, 18), (3, 2)][..], &[(1, 0), (3, 1)][..]),
+        (&[(7, 1), (4, 2)], &[(7, 0), (4, 1)]),
+    ] {
+        let entries: Vec<_> = numbers
+            .iter()
+            .map(|&(n, kind)| entry(n, kind, "", &el(ebml::CODEC_PRIVATE, &[n as u8, 0xCC])))
+            .collect();
+        let blocks: Vec<_> = numbers
+            .iter()
+            .flat_map(|&(n, _)| block(n as u8, &[n as u8]))
+            .collect();
+        let mut s = open(mkv(&entries, &cluster(&[&blocks])));
+        assert_eq!(s.info().streams.len(), want.len());
+        for &(number, stream) in want {
+            assert_eq!(s.codec_private(stream), Some(vec![number, 0xCC]));
         }
-        other => panic!("expected a video stream, got {other:?}"),
+        assert_eq!(s.codec_private(want.len()), None);
+        let frames = drain(&mut s);
+        let got: Vec<_> = frames.iter().map(|f| (f.data[0], f.track)).collect();
+        assert_eq!(got, want);
     }
 }
 
-// A Dolby Vision enhancement layer is marked SECONDARY (never default video)
-// when recognised by either of two label spellings; both must hold.
+// ── Blocks ───────────────────────────────────────────────────
+
 #[test]
-fn a_dolby_vision_enhancement_layer_track_is_marked_secondary_by_either_label() {
-    let build = |name: &str| {
-        let mut entry = Vec::new();
-        ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-        ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-        ebml::write_string(&mut entry, ebml::CODEC_ID, ebml::CODEC_HEVC).unwrap();
-        ebml::write_string(&mut entry, ebml::TRACK_NAME, name).unwrap();
-        let mut tracks = Vec::new();
-        ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-        ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-        tracks.extend_from_slice(&entry);
-        let mut out = Vec::new();
-        ebml::write_id(&mut out, ebml::EBML).unwrap();
-        ebml::write_size(&mut out, 0).unwrap();
-        ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-        ebml::write_unknown_size(&mut out).unwrap();
-        ebml::write_id(&mut out, ebml::INFO).unwrap();
-        ebml::write_size(&mut out, 0).unwrap();
-        ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-        ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-        out.extend_from_slice(&tracks);
-        let s = MkvStream::open(Cursor::new(out)).unwrap();
-        match &s.info().streams[0] {
-            titles::Stream::Video(v) => v.secondary,
-            other => panic!("expected a video stream, got {other:?}"),
-        }
-    };
-    assert!(
-        build("Dolby Vision EL"),
-        "the long spelling marks secondary"
-    );
-    assert!(build("DV EL"), "the short spelling marks secondary too");
-    assert!(
-        !build("Main Feature"),
-        "an ordinary video track is not secondary"
-    );
+fn block_vint_decodes_every_width() {
+    for (bytes, want) in [
+        (&[0x81][..], (1, 1)),
+        (&[0xFF], (0x7F, 1)),
+        (&[0x40, 0x80], (0x80, 2)),
+        (&[0x7F, 0xFF], (0x3FFF, 2)),
+        (&[0x20, 0, 1], (1, 3)),
+        (&[0x3F, 0xFF, 0xFF], (0x1F_FFFF, 3)),
+        (&[0x10, 0, 0, 1], (1, 4)),
+        (&[0x1F, 0xFF, 0xFF, 0xFF], (0x0FFF_FFFF, 4)),
+        (&[0x08, 0, 0, 0, 0], (0, 5)),
+        (&[0x01, 0, 0, 0, 0, 0, 0, 7], (7, 8)),
+        // Empty, cut short, and wider than 8 octets.
+        (&[], (0, 0)),
+        (&[0x40], (0, 1)),
+        (&[0x00, 0x11], (0, 1)),
+    ] {
+        assert_eq!(block_vint(bytes), want, "{bytes:02X?}");
+    }
 }
 
-// `DefaultDuration` spaces a laced Block's later frames (RFC 9559 §10.3.5);
-// the reader treats 0 and absurd values as ABSENT (not a real duration).
+// The frame of an unlaced block in a file with tracks 1 to `tracks`.
+fn parse_one(block: &[u8], ticks: i64, scale: i64, tracks: usize) -> Option<Frame> {
+    let tracks = TrackTable::contiguous(tracks);
+    let mut frames = parse_block(block, ticks, scale, &tracks, Some(40)).unwrap();
+    assert!(frames.len() <= 1);
+    frames.pop()
+}
+
+// The shortest block holds a track number, a time of two bytes and the flags.
+#[test]
+fn a_block_without_a_whole_header_or_a_declared_track_gives_no_frame() {
+    for (block, tracks) in [
+        (&[0x81, 0, 0][..], 1),
+        (&[], 1),
+        (&[0x40, 0x01, 0, 0], 2),
+        (&[0x82, 0, 0, 0x80, 0xAA], 1),
+        (&[0x80, 0, 0, 0x80, 0xEE], 1),
+    ] {
+        assert!(parse_one(block, 0, MS, tracks).is_none(), "{block:02X?}");
+    }
+    for (block, track, data) in [
+        (&[0x82, 0, 0, 0x80, 0xAA][..], 1, &[0xAA][..]),
+        (&[0x81, 0, 0, 0x80], 0, &[]),
+        (&[0x40, 0x01, 0, 0, 0x80], 0, &[]),
+    ] {
+        let f = parse_one(block, 0, MS, 2).unwrap();
+        assert_eq!((f.track, &f.data[..]), (track, data), "{block:02X?}");
+    }
+}
+
+#[test]
+fn a_block_gives_its_time_keyframe_flag_and_duration() {
+    for (rel, ticks, scale, want) in [
+        (10, 100, MS, 110 * MS),
+        (10, 100, 90_000, 110 * 90_000),
+        (-1, 100, MS, 99 * MS),
+        // A hostile cluster time: the multiply and the add saturate.
+        (0, i64::MAX, MS, i64::MAX),
+        (i16::MAX, i64::MAX, MS, i64::MAX),
+    ] {
+        let [hi, lo] = i16::to_be_bytes(rel);
+        for (flags, keyframe) in [(0x80, true), (0, false)] {
+            let f = parse_one(&[0x81, hi, lo, flags, 0xAA], ticks, scale, 1).unwrap();
+            assert_eq!((f.pts, f.keyframe), (want, keyframe), "{rel} {ticks}");
+            assert_eq!(f.duration_ns, Some(40));
+        }
+    }
+}
+
+// In a BlockGroup the 0x80 bit is reserved: only a ReferenceBlock says "no keyframe".
+#[test]
+fn a_block_group_frame_is_a_keyframe_unless_it_references_another() {
+    let mut reference = Vec::new();
+    ebml::write_int(&mut reference, ebml::REFERENCE_BLOCK, -40).unwrap();
+    for (reference, keyframe) in [(&reference[..], false), (&[], true)] {
+        let body = [
+            &el(ebml::BLOCK, &[0x82, 0, 5, 0, 0x11, 0x22, 0x33])[..],
+            &uint(ebml::BLOCK_DURATION, 40),
+            reference,
+        ];
+        let group = el(ebml::BLOCK_GROUP, &body.concat());
+        let cluster = cluster(&[&uint(ebml::CLUSTER_TIMESTAMP, 100), &group]);
+        let entries = [video_entry(), entry(2, 2, ebml::CODEC_AC3, &[])];
+        let frames = read_all(mkv(&entries, &cluster));
+        assert_eq!(payloads(&frames), [[0x11, 0x22, 0x33]]);
+        let f = &frames[0];
+        assert_eq!((f.track, f.keyframe), (1, keyframe));
+        assert_eq!((f.pts, f.duration_ns), (105 * MS, Some(40_000_000)));
+    }
+}
+
+#[test]
+fn a_damaged_cluster_is_an_invalid_source_not_the_end() {
+    let over_cap = MAX_BLOCK_SIZE + 1;
+    let block = head(ebml::BLOCK, over_cap);
+    let group = head(ebml::BLOCK_GROUP, block.len() as u64 + over_cap);
+    for (what, children, zeros) in [
+        ("SimpleBlock", head(ebml::SIMPLE_BLOCK, over_cap), over_cap),
+        ("Block", [group, block].concat(), over_cap),
+        ("cut SimpleBlock", head(ebml::SIMPLE_BLOCK, 64), 0),
+        ("unsized group", unsized_el(ebml::BLOCK_GROUP, &[]), 0),
+        // As an i64 it is negative.
+        ("time", uint(ebml::CLUSTER_TIMESTAMP, u64::MAX), 0),
+    ] {
+        let start = Cursor::new(mkv(&[video_entry()], &cluster(&[&children])));
+        let source = start.chain(io::repeat(0).take(zeros));
+        let mut s = MkvStream::open(source).unwrap();
+        assert!(is_invalid(s.read()), "{what}");
+    }
+    let last_time = block_at(1, i64::MAX as u64, &[0xAB]);
+    let frames = read_all(mkv(&[video_entry()], &last_time));
+    assert_eq!(pts_of(&frames, 0), [i64::MAX]);
+}
+
+#[test]
+fn a_block_group_without_a_block_is_counted() {
+    let group = el(ebml::BLOCK_GROUP, &uint(ebml::BLOCK_DURATION, 40));
+    let mut s = open(mkv(&[video_entry()], &cluster(&[&group])));
+    assert!(s.read().unwrap().is_none());
+    assert_eq!(s.errors(), 1);
+    assert!(s.lost_bytes() > 0);
+}
+
+#[test]
+fn a_skipped_element_must_be_whole() {
+    let first = block(1, &[0xAA]);
+    let whole = cluster(&[&el(ebml::VOID, &[0; 8]), &first]);
+    assert_eq!(read_all(mkv(&[video_entry()], &whole)).len(), 1);
+
+    // A Void that claims 1 MiB and takes the rest of the title with it.
+    let bad = [first, head(ebml::VOID, 1 << 20), block(1, &[0xBB])].concat();
+    let mut s = open(mkv(&[video_entry()], &el(ebml::CLUSTER, &bad)));
+    assert!(s.read().unwrap().is_some());
+    assert!(is_invalid(s.read()), "it overruns a sized Cluster");
+
+    // With no sized Segment or Cluster the file is only cut.
+    let mut s = open(mkv(&[video_entry()], &cluster(&[&bad])));
+    assert!(s.read().unwrap().is_some());
+    assert!(s.read().unwrap().is_none());
+    assert_eq!((s.errors(), s.lost_bytes()), (1, 1 << 20));
+}
+
+// ── Lacing (RFC 9559 10.3) ───────────────────────────────────
+
+// 800 then 500 is the example of the RFC: a delta of -300.
+#[test]
+fn lace_vints_match_the_rfc_example() {
+    assert_eq!(lace_vint(&[0x43, 0x20]), Some((800, 2)));
+    assert_eq!(lace_svint(&[0x5E, 0xD3]), Some((-300, 2)));
+    assert_eq!(lace_vint(&[0x81]), Some((1, 1)));
+    assert_eq!(lace_svint(&[0x80]), Some((-63, 1)));
+    assert_eq!(lace_vint(&[0x00, 0x01]), None, "wider than 8 octets");
+    assert_eq!(lace_vint(&[0x43]), None, "cut short");
+}
+
+// Each body starts with the count of frames less one; a signed size is 0x80 | (delta + 63).
+#[test]
+fn a_laced_block_splits_into_its_frames() {
+    const XIPH: u8 = 0x82;
+    const FIXED: u8 = 0x84;
+    const EBML: u8 = 0x86;
+    for (flags, sizes, lens) in [
+        (EBML, &[2, 0x83, 0xC0][..], &[3, 4, 5][..]),
+        // Two frames store one size.
+        (EBML, &[1, 0x83], &[3, 5]),
+        (EBML, &[4, 0x83, 0xC1, 0xBC, 0xC1], &[3, 5, 2, 4, 6]),
+        // A multiple of 255 ends in a 0.
+        (XIPH, &[1, 0xFF, 0x00], &[255, 2]),
+        (FIXED, &[2], &[2, 2, 2]),
+    ] {
+        let want: Vec<_> = (1u8..).zip(lens).map(|(i, &n)| vec![i; n]).collect();
+        let lace = [&[0x81, 0, 0, flags][..], sizes, &want.concat()].concat();
+        let period = uint(ebml::DEFAULT_DURATION, 24_000_000);
+        let time = uint(ebml::CLUSTER_TIMESTAMP, 100);
+        let cluster = cluster(&[&time, &el(ebml::SIMPLE_BLOCK, &lace)]);
+        let frames = read_all(mkv(&[audio_entry(&period)], &cluster));
+        assert_eq!(payloads(&frames), want);
+        for (i, f) in (0..).zip(&frames) {
+            assert_eq!((f.track, f.keyframe), (0, true));
+            assert_eq!(f.pts, (100 + 24 * i) * MS);
+            assert_eq!(f.duration_ns, Some(24_000_000));
+        }
+    }
+}
+
+#[test]
+fn lace_sizes_that_do_not_fit_are_refused() {
+    for (lacing, body) in [
+        // No body: not three, nor one, empty frames.
+        (LACING_FIXED, &[2][..]),
+        (LACING_FIXED, &[0]),
+        // 3 and then 4 less.
+        (LACING_EBML, &[2, 0x83, 0xBB, 0, 0, 0]),
+        // The second size is missing.
+        (LACING_EBML, &[2, 0x83]),
+    ] {
+        assert_eq!(split_lacing(lacing, body), None, "{body:02X?}");
+    }
+}
+
+#[test]
+fn a_malformed_lace_is_dropped_and_counted() {
+    for bad in [
+        // Xiph: a first frame of 200 bytes, but 4 follow.
+        &[0x81, 0, 0, 0x82, 1, 200, 0xAA, 0xBB, 0xCC, 0xDD][..],
+        // Fixed: 4 bytes for 3 frames.
+        &[0x81, 0, 0, 0x84, 2, 0xAA, 0xBB, 0xCC, 0xDD],
+    ] {
+        let cluster = cluster(&[&el(ebml::SIMPLE_BLOCK, bad), &block(1, &[0xEE])]);
+        let mut s = open(mkv(&[audio_entry(&[])], &cluster));
+        assert_eq!(payloads(&drain(&mut s)), [[0xEE]]);
+        assert_eq!((s.errors(), s.lost_bytes()), (1, bad.len() as u64));
+    }
+}
+
+// Two one-byte frames in a fixed lace.
+const PAIR: [u8; 7] = [0x81, 0, 0, 0x04, 1, 0x11, 0x22];
+
+// The BlockDuration is that of the whole lace.
+#[test]
+fn laced_block_duration_is_divided_across_the_lace() {
+    let cluster = block_group(&PAIR, &uint(ebml::BLOCK_DURATION, 48));
+    let frames = read_all(mkv(&[audio_entry(&[])], &cluster));
+    assert_eq!(payloads(&frames), [[0x11], [0x22]]);
+    assert_eq!(pts_of(&frames, 0), [0, 24 * MS]);
+    assert_eq!(frames[0].duration_ns, Some(24_000_000));
+}
+
 #[test]
 fn a_zero_or_absurd_default_duration_is_treated_as_absent() {
-    // A two-frame EBML lace: frame 2's timestamp comes only from the track's
-    // DefaultDuration, so the filter's verdict is directly observable.
-    let laced = || {
-        let mut block = vec![0x81u8, 0x00, 0x00, 0x86, 0x01, 0x83];
-        block.extend_from_slice(&[0xAA; 3]);
-        block.extend_from_slice(&[0xBB; 3]);
-        block
-    };
-    let spacing = |ns: u64| -> (i64, Option<u64>) {
-        let specs = [TrackSpec::new(1, 2).with_default_duration(ns)];
-        let bytes = mkv_with_tracks_and_cluster(&specs, &cluster_with_simple_block(0, &laced()));
-        let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-        let frames = drain(&mut stream);
-        assert_eq!(frames.len(), 2);
-        (frames[1].pts - frames[0].pts, frames[1].duration_ns)
-    };
-    assert_eq!(
-        spacing(40_000_000),
+    for (ns, want) in [
+        (0, None),
         (40_000_000, Some(40_000_000)),
-        "a real 40 ms frame period spaces the lace"
-    );
-    assert_eq!(
-        spacing(0),
-        (0, None),
-        "DefaultDuration 0 is absent, not a zero-length frame period"
-    );
-    assert_eq!(
-        spacing(2_000_000_000),
         (2_000_000_000, Some(2_000_000_000)),
-        "a long-but-plausible 2 s period is still honoured"
-    );
-    assert_eq!(
-        spacing(61 * 1_000_000_000),
-        (0, None),
-        "a period over a minute is nonsense for a frame and is discarded"
-    );
-}
-
-/// A reader that hands back `size` bytes and then fails with a NON-EOF error
-/// — a bad sector, a dropped network mount, a drive that wedges mid-read.
-struct FailAfter {
-    data: Vec<u8>,
-    pos: usize,
-}
-
-impl Read for FailAfter {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.data.len() {
-            return Err(io::Error::other("device failure"));
-        }
-        let n = buf.len().min(self.data.len() - self.pos);
-        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
+        (61_000_000_000, None),
+    ] {
+        let entry = audio_entry(&uint(ebml::DEFAULT_DURATION, ns));
+        let frames = read_all(mkv(&[entry], &block_group(&PAIR, &[])));
+        assert_eq!(pts_of(&frames, 0), [0, want.unwrap_or(0) as i64]);
+        assert_eq!(frames[1].duration_ns, want, "{ns}");
     }
 }
 
-// Only a CLEAN end of stream ends a read; a disc-read failure partway
-// through must PROPAGATE, not be mistaken for a complete rip.
+// Padding before the sound belongs to the first frame of a lace, padding after it to the last.
 #[test]
-fn a_mid_stream_io_failure_propagates_instead_of_ending_the_stream() {
-    // Header parses cleanly, then the cluster read hits a device error.
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    let block = [0x81u8, 0x00, 0x00, 0x80, 0xAB];
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, block.len() as u64).unwrap();
-    cluster.extend_from_slice(&block);
-    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
-    let mut stream = MkvStream::open(FailAfter {
-        data: bytes,
-        pos: 0,
-    })
-    .expect("the header itself is intact");
-    assert!(stream.read().unwrap().is_some(), "the one good frame");
-    let e = stream
-        .read()
-        .expect_err("a device failure is NOT end of stream");
-    assert_eq!(e.kind(), io::ErrorKind::Other);
+fn discard_padding_lands_on_the_edge_frame_of_its_lace() {
+    for (body, want) in [
+        (&(-1_000_000i32).to_be_bytes()[..], [-1_000_000, 0]),
+        (&1_000_000i32.to_be_bytes(), [0, 1_000_000]),
+        // An empty element is the value 0.
+        (&[], [0, 0]),
+    ] {
+        let padding = el(ebml::DISCARD_PADDING, body);
+        let frames = read_all(mkv(&[audio_entry(&[])], &block_group(&PAIR, &padding)));
+        let got: Vec<_> = frames.iter().map(|f| f.discard_padding_ns).collect();
+        assert_eq!(got, want);
+    }
 }
 
-// Same distinction while parsing the HEADER: a clean-EOF Segment stops the
-// scan with whatever was found, but a device failure must surface.
+// Stripped headers are put back on every laced frame; empty frames must not multiply the file.
 #[test]
-fn a_header_io_failure_propagates_instead_of_ending_the_scan() {
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    // The stream ends here with a device error rather than cleanly, before
-    // Tracks was ever seen.
-    let e = open_err(MkvStream::open(FailAfter { data: out, pos: 0 }));
-    assert_eq!(
-        e.kind(),
-        io::ErrorKind::Other,
-        "a device failure during the header scan must not look like EOF"
-    );
+fn stripped_headers_cannot_multiply_a_file() {
+    let parse = |prefix: usize, block: Vec<u8>, refused_left: &mut usize| {
+        let mut tracks = TrackTable::contiguous(1);
+        tracks.rows[0].decode = vec![Decode::Prefix(vec![0; prefix])];
+        let (kept, lost) =
+            parse_block_counted(block, 0, MS, &tracks, None, refused_left, &mut false).unwrap();
+        (kept.len(), lost.len())
+    };
+    // Xiph lacing: 256 empty frames.
+    let empty = [&[0x81, 0, 0, 0x82, 255][..], &[0; 255]].concat();
+    let mut refused_left = 1 << 20;
+    assert_eq!(parse(65_536, empty, &mut refused_left), (16, 240));
+    assert_eq!(refused_left, 0);
+    let plain = [&[0x81, 0, 0, 0x80][..], &[0; 200]].concat();
+    assert_eq!(parse(4, plain, &mut refused_left), (1, 0));
+}
 
-    // ...whereas a clean truncation at the same point IS end of scan: the
-    // title comes back with no tracks, no error.
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    let s = MkvStream::open(Cursor::new(out)).expect("a clean EOF ends the scan");
+// All four lacing modes, the reserved pattern included.
+#[test]
+fn lacing_split_never_panics() {
+    crate::sweep::sweep("mkv_lacing", &[0x00], |b| {
+        for lacing in 0..=3 {
+            let _ = split_lacing(lacing, b);
+        }
+    });
+}
+
+// ── A failing disk ───────────────────────────────────────────
+
+struct Fault;
+
+impl Read for Fault {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("device failure"))
+    }
+}
+
+#[test]
+fn a_read_fault_propagates_instead_of_ending_the_stream() {
+    let open = |bytes: Vec<u8>| MkvStream::open(Cursor::new(bytes).chain(Fault));
+    let mut s = open(mkv(&[video_entry()], &block_at(1, 0, &[0xAB]))).unwrap();
+    assert!(s.read().unwrap().is_some());
+    assert_eq!(s.read().unwrap_err().kind(), io::ErrorKind::Other);
+
+    let header = segment(&[&el(ebml::INFO, &[])]);
+    let fault = open(header.clone()).err().unwrap();
+    assert_eq!(fault.kind(), io::ErrorKind::Other);
+    // A clean end at the same place only ends the header.
+    let s = MkvStream::open(Cursor::new(header)).unwrap();
     assert!(s.info().streams.is_empty());
 }
 
-// The first subset SPS and first PPS win; a repeated parameter set (routine
-// after a discontinuity) must not overwrite the one already captured.
+// VC-1 VfW frames wait for the next anchor: a fault must not take them along.
 #[test]
-fn extract_mvc_params_keeps_the_first_parameter_set_of_each_kind() {
-    const SECOND_SPS: [u8; 5] = [0x6F, 0x99, 0x11, 0x22, 0x33];
-    const SECOND_PPS: [u8; 3] = [0x68, 0x77, 0x66];
-    // The repeat has to appear BEFORE the other kind is found — the scan
-    // stops as soon as it holds one of each.
-    let (s, _) = extract_mvc_params(&lp(&[&SUBSET_SPS, &SECOND_SPS, &DEP_PPS]))
-        .expect("both param sets present");
-    assert_eq!(s, SUBSET_SPS, "the FIRST subset SPS is kept");
-    let (_, p) = extract_mvc_params(&lp(&[&DEP_PPS, &SECOND_PPS, &SUBSET_SPS]))
-        .expect("both param sets present");
-    assert_eq!(p, DEP_PPS, "the FIRST PPS is kept");
-}
-
-#[test]
-fn headers_are_ready_at_open_because_matroska_front_loads_them() {
-    let out = SharedOut::new();
-    let title = h264_title();
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    s.write(&pes_frame(0, 0, true, vec![0xA1; 48])).unwrap();
-    s.finish().unwrap();
-
-    let back = MkvStream::open(Cursor::new(out.bytes())).unwrap();
-    assert!(
-        back.headers_ready(),
-        "Matroska carries Tracks before the first Cluster; open() already has them"
-    );
-    assert!(
-        back.codec_private(0).is_some(),
-        "and the readiness claim is honest: the codec private IS available \
-             before any frame has been read"
-    );
-}
-#[test]
-fn container_timing_and_signed_padding_survive_roundtrip() {
-    for padding in [-10_666_667, 0, 10_666_667] {
-        let out = SharedOut::new();
-        let title = h264_title();
-        let timing = packetizer::TrackTiming {
-            codec_delay_ns: 5_333_333,
-            seek_preroll_ns: 80_000_000,
-        };
-        let mut writer =
-            MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-        writer.set_track_timing(0, timing).unwrap();
-        let mut frame = mvc_frame(0, 0, true, vec![1, 2, 3]);
-        frame.discard_padding_ns = padding;
-        writer.write(&frame).unwrap();
-        assert!(writer.set_track_timing(0, timing).is_err());
-        writer.finish().unwrap();
-        let mut reader = MkvStream::open(Cursor::new(out.bytes())).unwrap();
-        assert_eq!(reader.track_timing(0), timing);
-        let back = reader.read().unwrap().unwrap();
-        assert_eq!(back.discard_padding_ns, padding);
-        assert_eq!(back.data, frame.data);
-        assert!(reader.read().unwrap().is_none());
-    }
-}
-
-// Timing set on one track lands on that track only; the others read default.
-#[test]
-fn track_timing_is_per_track() {
-    let out = SharedOut::new();
-    let timing = packetizer::TrackTiming {
-        codec_delay_ns: 6_500_000,
-        seek_preroll_ns: 80_000_000,
+fn frames_read_ahead_of_a_fault_come_out_first() {
+    let private = el(ebml::CODEC_PRIVATE, &vfw_header(b"WVC1"));
+    let entries = [
+        entry(1, 1, ebml::CODEC_VC1, &private),
+        entry(2, 2, ebml::CODEC_AC3, &[]),
+    ];
+    let i_picture = [0, 0, 1, 0x0F, 0xC0, 0, 0, 0, 0, 0, 0, 0, 1, 0x0D, 0xC0];
+    let blocks = [
+        block_at(1, 0, &i_picture),
+        block_at(2, 0, &[0xA1]),
+        block_at(1, 40, &[0, 0, 1, 0x0D, 0x00]),
+        block_at(2, 40, &[0xA2]),
+    ];
+    let source = Cursor::new(mkv(&entries, &blocks.concat())).chain(Fault);
+    let mut s = MkvStream::open(source).unwrap();
+    let mut tracks = Vec::new();
+    let fault = loop {
+        match s.read() {
+            Ok(f) => tracks.push(f.expect("the fault must not end the stream").track),
+            Err(e) => break e,
+        }
     };
-    let mut w = MkvStream::create(
-        Box::new(out.clone()),
-        &three_track_title(),
-        &Default::default(),
-    )
-    .unwrap();
-    w.set_track_timing(1, timing).unwrap();
-    w.write(&av_frame(0, 0, true, vec![1, 2, 3])).unwrap();
-    w.finish().unwrap();
-    let r = MkvStream::open(Cursor::new(out.bytes())).unwrap();
-    assert_eq!(r.track_timing(1), timing);
-    assert_eq!(r.track_timing(0), Default::default());
-    assert_eq!(r.track_timing(2), Default::default());
+    assert_eq!(tracks, [0, 1, 0, 1]);
+    assert_eq!(fault.kind(), io::ErrorKind::Other);
 }
 
-#[test]
-fn laced_padding_applies_only_to_the_appropriate_edge_frame() {
-    for padding in [-1_000_000i64, 1_000_000] {
-        let mut cluster = Vec::new();
-        ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-        ebml::write_unknown_size(&mut cluster).unwrap();
-        ebml::write_uint(&mut cluster, ebml::CLUSTER_TIMESTAMP, 0).unwrap();
-        let mut group = Vec::new();
-        // Fixed lace: two one-byte frames.
-        ebml::write_binary(&mut group, ebml::BLOCK, &[0x81, 0, 0, 4, 1, 0xaa, 0xbb]).unwrap();
-        ebml::write_int(&mut group, ebml::DISCARD_PADDING, padding).unwrap();
-        ebml::write_binary(&mut cluster, ebml::BLOCK_GROUP, &group).unwrap();
-        let bytes = mkv_with_tracks_and_cluster(
-            &[TrackSpec::new(1, 2).with_default_duration(32_000_000)],
-            &cluster,
-        );
-        let frames = drain(&mut MkvStream::open(Cursor::new(bytes)).unwrap());
-        assert_eq!(frames.len(), 2);
-        assert_eq!(
-            frames[0].discard_padding_ns,
-            if padding < 0 { padding } else { 0 }
-        );
-        assert_eq!(
-            frames[1].discard_padding_ns,
-            if padding > 0 { padding } else { 0 }
-        );
+// An output that fails while the flag is set.
+#[derive(Clone, Default)]
+struct Flaky(SharedOut, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Flaky {
+    fn fail(&self, on: bool) {
+        self.1.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-#[test]
-fn malformed_discard_padding_size_is_rejected() {
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    let mut group = Vec::new();
-    ebml::write_binary(&mut group, ebml::BLOCK, &[0x81, 0, 0, 0, 0xaa]).unwrap();
-    ebml::write_binary(&mut group, ebml::DISCARD_PADDING, &[0; 9]).unwrap();
-    ebml::write_binary(&mut cluster, ebml::BLOCK_GROUP, &group).unwrap();
-    let bytes = mkv_with_tracks_and_cluster(&[TrackSpec::new(1, 2)], &cluster);
-    let e = MkvStream::open(Cursor::new(bytes))
-        .unwrap()
-        .read()
-        .unwrap_err();
-    assert!(is_mkv_source_invalid(&e), "{e:?}");
-}
-
-fn av_frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> packetizer::Frame {
-    pes_frame(track, pts, keyframe, data)
-}
-
-#[test]
-fn a_zero_length_discard_padding_is_value_zero_not_malformed() {
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    let mut group = Vec::new();
-    ebml::write_binary(&mut group, ebml::BLOCK, &[0x81, 0, 0, 0, 0xaa]).unwrap();
-    ebml::write_binary(&mut group, ebml::DISCARD_PADDING, &[]).unwrap();
-    ebml::write_binary(&mut cluster, ebml::BLOCK_GROUP, &group).unwrap();
-    let bytes = mkv_with_tracks_and_cluster(&[TrackSpec::new(1, 2)], &cluster);
-    let frames = drain(&mut MkvStream::open(Cursor::new(bytes)).unwrap());
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].discard_padding_ns, 0);
-}
-
-fn pts_of(frames: &[packetizer::Frame], track: usize) -> Vec<i64> {
-    frames
-        .iter()
-        .filter(|f| f.track == track)
-        .map(|f| f.pts)
-        .collect()
-}
-
-// mkvmerge-style origin: the earliest audio/video frame, not the first IDR.
-// Audio 40 ms before the IDR keeps its spacing; an earlier subtitle cue is
-// kept and sets the origin: every offset is exact against it.
-#[test]
-fn frames_before_the_first_idr_are_kept_relative_to_the_earliest() {
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(
-        Box::new(out.clone()),
-        &three_track_title(),
-        &Default::default(),
-    )
-    .unwrap();
-    s.write(&av_frame(
-        2,
-        100_000_000,
-        true,
-        vec![0, 8, 0, 4, 0xAA, 0xBB, 0, 4],
-    ))
-    .unwrap();
-    s.write(&av_frame(1, 120_000_000, true, vec![0xA0; 8]))
-        .unwrap();
-    s.write(&av_frame(0, 160_000_000, true, vec![0x11; 16]))
-        .unwrap();
-    s.write(&av_frame(1, 192_000_000, true, vec![0xB0; 8]))
-        .unwrap();
-    s.finish().unwrap();
-    let back = drain(&mut MkvStream::open(Cursor::new(out.bytes())).unwrap());
-    assert_eq!(pts_of(&back, 0), vec![60_000_000]);
-    assert_eq!(pts_of(&back, 1), vec![20_000_000, 92_000_000]);
-    assert_eq!(pts_of(&back, 2), vec![0], "the earliest sample is t=0");
-}
-
-// DVD/HD-DVD clip marks run on another clock: the origin ignores them, and no
-// kept frame lands before the origin (squashed to t=0).
-#[test]
-fn an_mpeg_ps_origin_ignores_clip_marks_and_squashes_nothing() {
-    let mut t = three_track_title();
-    t.content_format = titles::ContentFormat::MpegPs;
-    t.clips = vec![titles::Clip {
-        marks_on_pes_clock: false,
-        duration_secs: 9.2,
-        ..clip("", 36_000, 450_000)
-    }];
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out.clone()), &t, &Default::default()).unwrap();
-    for (track, pts) in [(1, 500), (1, 900), (0, 1_000), (1, 1_032)] {
-        s.write(&av_frame(track, pts * 1_000_000, true, vec![0xA0; 8]))
-            .unwrap();
-    }
-    s.finish().unwrap();
-    let back = drain(&mut MkvStream::open(Cursor::new(out.bytes())).unwrap());
-    assert_eq!(pts_of(&back, 1), vec![0, 400_000_000, 532_000_000]);
-    assert_eq!(pts_of(&back, 0), vec![500_000_000]);
-}
-
-// Blu-ray with unusable marks (no seam plan): A/V before the clip IN is
-// dropped, not squashed onto the origin.
-#[test]
-fn a_bd_frame_before_the_clip_in_is_dropped_without_a_seam_plan() {
-    let mut t = three_track_title();
-    t.content_format = titles::ContentFormat::BdTs;
-    t.clips = vec![clip("", 36_000, 0)];
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out.clone()), &t, &Default::default()).unwrap();
-    for (track, pts) in [(1, 500), (1, 900), (0, 1_000), (1, 1_032)] {
-        s.write(&av_frame(track, pts * 1_000_000, true, vec![0xA0; 8]))
-            .unwrap();
-    }
-    s.finish().unwrap();
-    let back = drain(&mut MkvStream::open(Cursor::new(out.bytes())).unwrap());
-    assert_eq!(pts_of(&back, 1), vec![0, 132_000_000]);
-    assert_eq!(pts_of(&back, 0), vec![100_000_000]);
-}
-
-// Audio further before the IDR than one block reaches is still kept at its
-// true offset, and cluster timestamps stay ascending.
-#[test]
-fn audio_far_before_the_first_idr_is_kept_at_its_true_offset() {
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(
-        Box::new(out.clone()),
-        &three_track_title(),
-        &Default::default(),
-    )
-    .unwrap();
-    s.write(&av_frame(1, 0, true, vec![0xA0; 8])).unwrap();
-    s.write(&av_frame(1, 4_000_000_000, true, vec![0xA1; 8]))
-        .unwrap();
-    s.write(&av_frame(0, 5_000_000_000, true, vec![0x11; 16]))
-        .unwrap();
-    s.finish().unwrap();
-    let bytes = out.bytes();
-    let back = drain(&mut MkvStream::open(Cursor::new(bytes.clone())).unwrap());
-    assert_eq!(pts_of(&back, 1), vec![0, 4_000_000_000]);
-    assert_eq!(pts_of(&back, 0), vec![5_000_000_000]);
-    // Cluster = ID(4) + 8-byte size, then Timestamp: E7, size byte, value.
-    let mut last = 0u64;
-    for i in (0..bytes.len() - 16).filter(|&i| bytes[i..].starts_with(&[0x1F, 0x43, 0xB6, 0x75])) {
-        assert_eq!(bytes[i + 12], 0xE7);
-        let n = (bytes[i + 13] & 0x0F) as usize;
-        let ts = bytes[i + 14..i + 14 + n]
-            .iter()
-            .fold(0u64, |a, &b| (a << 8) | b as u64);
-        assert!(ts >= last, "clusters must ascend");
-        last = ts;
-    }
-}
-
-struct FailingWriter;
-impl io::Write for FailingWriter {
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        Err(io::ErrorKind::StorageFull.into())
+impl io::Write for Flaky {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.0.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
-impl io::Seek for FailingWriter {
-    fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
-        Ok(0)
+
+impl io::Seek for Flaky {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
     }
 }
 
+// The header, a frame and a CodecPrivate written late: after any of them failed the file is torn.
 #[test]
-fn a_failed_header_write_fails_every_later_write_and_finish() {
-    let mut s =
-        MkvStream::create(Box::new(FailingWriter), &h264_title(), &Default::default()).unwrap();
-    let kf = av_frame(0, 0, true, vec![1, 2, 3]);
-    assert!(s.write(&kf).is_err(), "the header write failure surfaces");
-    let err = s.write(&kf).unwrap_err();
-    let inner = err.get_ref().and_then(|e| e.downcast_ref());
-    assert_eq!(inner, Some(&packetizer::Error::Closed), "{err}");
-    assert!(s.finish().is_err(), "a truncated MKV must not finish Ok");
+fn a_failed_write_fails_every_later_write_and_finish() {
+    type Step = fn(&mut MkvStream) -> io::Result<()>;
+    let key_frame = |pts, size| pes_frame(0, pts, true, vec![0; size]);
+    let header: Step = |s| s.write(&pes_frame(0, 0, true, vec![1, 2, 3]));
+    let frame: Step = |s| s.write(&pes_frame(0, 40 * MS, true, vec![0; 4 << 20]));
+    let private: Step = |s| s.set_codec_private(1, &[0x11, 0x90]).map(|_| ());
+    for (what, step, header_written) in [
+        ("header", header, false),
+        ("frame", frame, true),
+        ("CodecPrivate", private, true),
+    ] {
+        let title = h264_title([Stream::Audio(audio_stream(0x1100, Codec::Aac))]);
+        let out = Flaky::default();
+        let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
+        if header_written {
+            s.write(&key_frame(0, 16)).unwrap();
+        }
+        out.fail(true);
+        assert!(step(&mut s).is_err(), "{what}");
+        out.fail(false);
+        let e = s.write(&key_frame(80 * MS, 16)).unwrap_err();
+        let held = e.get_ref().and_then(|e| e.downcast_ref());
+        assert_eq!(held, Some(&packetizer::Error::Closed), "{what}");
+        assert!(s.finish().is_err(), "{what}");
+    }
 }
 
-// A buffered frame for a track the muxer does not have is dropped at activation; the
-// frames around it are still written.
+// ── What a file holds after `finish` ─────────────────────────
+
 #[test]
-fn an_out_of_range_buffered_frame_does_not_fail_activation() {
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(
-        Box::new(out.clone()),
-        &three_track_title(),
-        &Default::default(),
-    )
-    .unwrap();
-    for (track, pts) in [(1, 0), (5, 0), (1, 32_000_000), (0, 0), (0, 40_000_000)] {
-        s.write(&av_frame(track, pts, pts == 0, vec![0x65; 4]))
-            .unwrap();
+fn finish_produces_a_readable_mkv_with_every_written_frame() {
+    let frames = [
+        pes_frame(0, 0, true, vec![0xA1; 48]),
+        pes_frame(0, 41_708_333, false, vec![0xB2; 24]),
+        pes_frame(0, 83_416_666, false, vec![0xC3; 96]),
+    ];
+    let mut s = open(mux(&h264_title([]), &frames));
+    assert!(s.headers_ready());
+    assert_eq!(s.info().playlist, "FinishTitle");
+    assert_eq!(s.codec_private(0).as_deref(), Some(&AVCC[..]));
+    // Times compared in whole milliseconds.
+    let parts = |f: &Frame| (f.pts / MS, f.keyframe, f.data.clone());
+    let back: Vec<_> = drain(&mut s).iter().map(parts).collect();
+    assert_eq!(back, frames.each_ref().map(parts));
+}
+
+#[test]
+fn finish_refuses_a_zero_frame_title_instead_of_reporting_success() {
+    let (_, mut s) = writer(&h264_title([]));
+    let e = s.finish().unwrap_err();
+    assert_eq!(crate::error::held(&e), Some(crate::Error::Empty));
+}
+
+// With no video picture among the first frames the muxer is built anyway. The sound ahead of it
+// precedes any keyframe cluster and may be dropped; what follows is kept.
+#[test]
+fn the_pending_frame_cap_builds_the_muxer_and_keeps_later_frames() {
+    let (out, mut s) = writer(&h264_title([ac3(0x1100)]));
+    let frames = MAX_PENDING_FRAMES as i64 + 1;
+    let ((), events) = crate::testlog::capture(|| {
+        for i in 0..frames {
+            s.write(&pes_frame(1, i * MS, true, vec![0xA0; 8])).unwrap();
+        }
+    });
+    assert!(matches!(s.mode, Mode::Write(WriteMode::Active(_))));
+    assert_eq!(warnings(&events, "no video frame among the first"), 1);
+    for i in 0..10 {
+        let pts = (frames + i) * MS;
+        s.write(&pes_frame(0, pts, i == 0, vec![0xB0; 8])).unwrap();
+        s.write(&pes_frame(1, pts, true, vec![0xA1; 8])).unwrap();
     }
     s.finish().unwrap();
-    let back = drain(&mut MkvStream::open(Cursor::new(out.bytes())).unwrap());
-    let count = |t| back.iter().filter(|f| f.track == t).count();
-    assert_eq!((count(0), count(1)), (2, 2));
+    let back = read_all(out.bytes());
+    let count = |track, byte| {
+        let same = |f: &&Frame| (f.track, f.data[0]) == (track, byte);
+        back.iter().filter(same).count()
+    };
+    assert_eq!((count(0, 0xB0), count(1, 0xA1)), (10, 10));
+    assert_eq!(back.len(), 20 + count(1, 0xA0), "frames on the wrong track");
 }
 
-// A saturated IDR pts against a far-negative buffered pts must not overflow the lead.
+#[test]
+fn seconds_of_sound_before_the_first_picture_are_kept() {
+    let sound = |i: i64| pes_frame(1, i * MS, true, vec![0xA0; 8]);
+    let mut frames: Vec<_> = (0..5000).map(sound).collect();
+    frames.push(pes_frame(0, 5 * SEC, true, vec![0xB0; 8]));
+    let back = read_all(mux(&h264_title([ac3(0x1100)]), &frames));
+    assert_eq!(pts_of(&back, 1).len(), 5000);
+}
+
+// The extension track of an MPEG-2 multichannel DVD has no Matroska mapping: it is left out,
+// reported once its packets arrive, and the tracks after it move up.
+#[test]
+fn mp2_extension_track_is_left_out_and_later_tracks_still_mux() {
+    let mp2 = |pid, label: &'static str| {
+        Stream::Audio(AudioStream {
+            label: label.into(),
+            ..audio_stream(pid, Codec::Mp2)
+        })
+    };
+    let title = h264_title([mp2(0xD0, MP2_EXTENSION_LABEL), mp2(0xC0, "")]);
+    let (out, mut s) = writer(&title);
+    assert!(s.undelivered_streams().is_empty(), "only declared so far");
+    s.set_track_timing(1, Default::default()).unwrap();
+    assert!(!s.set_codec_private(1, &[7]).unwrap());
+    assert!(s.set_codec_private(2, &[8]).unwrap());
+    assert_eq!(pending_tracks(&s).len(), 2);
+    assert_eq!(pending_tracks(&s)[1].codec_private, Some(vec![8]));
+
+    for (track, data) in [
+        (0, vec![0xA1; 48]),
+        (1, vec![0x7F, 0xF0, 0x01]),
+        (2, vec![0xB2; 16]),
+    ] {
+        s.write(&pes_frame(track, 0, true, data)).unwrap();
+    }
+    assert_eq!(s.undelivered_streams(), [1]);
+    s.finish().unwrap();
+    let mut back = open(out.bytes());
+    assert_eq!(back.info().streams.len(), 2);
+    let frames = drain(&mut back);
+    let got: Vec<_> = frames.iter().map(|f| (f.track, &f.data[..])).collect();
+    assert_eq!(got, [(0, &[0xA1; 48][..]), (1, &[0xB2; 16])]);
+}
+
+// A buffered frame for a track the muxer does not have is dropped, the ones around it are not.
+#[test]
+fn an_out_of_range_buffered_frame_does_not_fail_activation() {
+    let frames = [(1, 0), (5, 0), (1, 32), (0, 0), (0, 40)]
+        .map(|(track, ms)| pes_frame(track, ms * MS, ms == 0, vec![0x65; 4]));
+    let back = read_all(mux(&three_track_title(true), &frames));
+    assert_eq!((pts_of(&back, 0).len(), pts_of(&back, 1).len()), (2, 2));
+}
+
+fn three_track_title(forced: bool) -> DiscTitle {
+    title_of(vec![
+        Stream::Video(VideoStream {
+            resolution: Resolution::R720p,
+            label: "Feature".into(),
+            ..video_stream(0x1011, Codec::H264)
+        }),
+        Stream::Audio(AudioStream {
+            channels: AudioChannels::Surround51,
+            label: "English (Dolby Digital 5.1)".into(),
+            ..audio_stream(0x1100, Codec::Ac3)
+        }),
+        Stream::Subtitle(SubtitleStream {
+            language: "fra".into(),
+            forced,
+            ..subtitle_stream(0x1200, Codec::DvdSub)
+        }),
+    ])
+}
+
+#[test]
+fn track_entry_metadata_survives_a_write_read_round_trip() {
+    for forced in [true, false] {
+        let frame = pes_frame(0, 0, true, vec![0xA1; 32]);
+        let s = open(mux(&three_track_title(forced), &[frame]));
+        let [Stream::Video(v), Stream::Audio(a), Stream::Subtitle(t)] = &s.info().streams[..]
+        else {
+            panic!("{:?}", s.info().streams);
+        };
+        assert_eq!((v.codec, v.resolution), (Codec::H264, Resolution::R720p));
+        assert_eq!(v.label, "Feature");
+        assert_eq!((a.codec, a.sample_rate), (Codec::Ac3, SampleRate::S48));
+        assert_eq!(a.channels, AudioChannels::Surround51);
+        assert_eq!(a.language, "eng");
+        assert_eq!(a.label, "English (Dolby Digital 5.1)");
+        assert_eq!((t.codec, t.forced), (Codec::DvdSub, forced));
+        assert_eq!(t.language, "fra");
+    }
+}
+
+#[test]
+fn container_timing_and_signed_padding_survive_on_their_own_track() {
+    for (track, codec_delay_ns, padding) in [
+        (0, 5_333_333, -10_666_667),
+        (1, 6_500_000, 0),
+        (0, 5_333_333, 10_666_667),
+    ] {
+        let timing = TrackTiming {
+            codec_delay_ns,
+            seek_preroll_ns: 80_000_000,
+        };
+        let (out, mut s) = writer(&three_track_title(true));
+        s.set_track_timing(track, timing).unwrap();
+        let mut frame = pes_frame(0, 0, true, vec![1, 2, 3]);
+        frame.discard_padding_ns = padding;
+        s.write(&frame).unwrap();
+        s.finish().unwrap();
+
+        let mut back = open(out.bytes());
+        for i in 0..3 {
+            let want = if i == track {
+                timing
+            } else {
+                Default::default()
+            };
+            assert_eq!(back.track_timing(i), want);
+        }
+        let frames = drain(&mut back);
+        assert_eq!(payloads(&frames), [[1, 2, 3]]);
+        assert_eq!(frames[0].discard_padding_ns, padding);
+    }
+}
+
+#[test]
+fn set_track_timing_rejects_bad_tracks_and_late_calls_with_codes() {
+    let (_, mut s) = writer(&h264_title([]));
+    let timing = TrackTiming {
+        codec_delay_ns: 1,
+        seek_preroll_ns: 2,
+    };
+    let e = s.set_track_timing(5, timing).unwrap_err();
+    let range = crate::Error::TrackRange {
+        track: 5,
+        tracks: 1,
+    };
+    assert_eq!(crate::error::held(&e), Some(range));
+    s.write(&pes_frame(0, 0, true, vec![1])).unwrap();
+    let e = s.set_track_timing(0, timing).unwrap_err();
+    assert_eq!(crate::error::held(&e), Some(crate::Error::HeaderWritten));
+}
+
+// ── Scan type and field order ────────────────────────────────
+
+// Sound in front of a video track the disc declares 576i; the first picture's scan goes into the
+// header and the majority of all pictures decides at the end.
+#[test]
+fn the_majority_of_the_pictures_gives_the_scan_type_and_field_order() {
+    const P: bool = true;
+    const I: bool = false;
+    let title = title_of(vec![
+        ac3(0x1100),
+        Stream::Video(VideoStream {
+            resolution: Resolution::R576i,
+            frame_rate: FrameRate::F25,
+            color_space: ColorSpace::Bt470bg,
+            ..video_stream(0x1011, Codec::Mpeg2)
+        }),
+    ]);
+    let interlaced = (Some(1), Some(ebml::FIELD_ORDER_TFF));
+    for (scans, want) in [
+        (&[P][..], (Some(2), None)),
+        (&[I], interlaced),
+        (&[P, I, I, I, I, I], interlaced),
+        (&[I, P, P, P, P, P], (Some(2), None)),
+        // A tie is no majority.
+        (&[P, P, I, I], (Some(2), None)),
+    ] {
+        let (out, mut s) = writer(&title);
+        let Mode::Write(WriteMode::Pending(p)) = &s.mode else {
+            panic!("the header waits for the video");
+        };
+        assert_eq!(p.video_track, Some(1));
+        s.write(&pes_frame(0, 0, true, vec![0xAA; 16])).unwrap();
+        for (i, &progressive) in (0..).zip(scans) {
+            let kind = if i == 0 { CodingType::I } else { CodingType::P };
+            let frame = Frame {
+                coding: Some(mpeg2_pic(kind, true, progressive)),
+                ..pes_frame(1, i * 40 * MS, i == 0, vec![0xBB; 16])
+            };
+            s.write(&frame).unwrap();
+        }
+        s.finish().unwrap();
+        let bytes = out.bytes();
+        let flag = header_byte(&bytes, ebml::FLAG_INTERLACED);
+        let order = header_byte(&bytes, ebml::FIELD_ORDER);
+        assert_eq!((flag, order), want, "{scans:?}");
+    }
+}
+
+// ── The time 0 of the file ───────────────────────────────────
+
+// The times of the Clusters, in the order of the file.
+fn cluster_times(data: &[u8]) -> Vec<u64> {
+    let starts = data.windows(4).enumerate();
+    starts
+        .filter(|(_, w)| *w == [0x1F, 0x43, 0xB6, 0x75])
+        .map(|(at, _)| {
+            // Behind the ID and a size of 8 bytes stands the Timestamp: E7, size, value.
+            let time = &data[at + 12..];
+            assert_eq!(time[0], 0xE7);
+            let value = &time[2..2 + usize::from(time[1] & 0x0F)];
+            value.iter().fold(0u64, |t, &b| (t << 8) | u64::from(b))
+        })
+        .collect()
+}
+
+// The earliest sample of any track is time 0, not the first IDR.
+#[test]
+fn frames_before_the_first_idr_are_kept_relative_to_the_earliest() {
+    let plain = || three_track_title(true);
+    // The marks of a DVD run on another clock.
+    let mut dvd = plain();
+    dvd.content_format = ContentFormat::MpegPs;
+    dvd.clips = vec![Clip {
+        marks_on_pes_clock: false,
+        duration_secs: 9.2,
+        ..clip("", 36_000, 450_000)
+    }];
+    // A Blu-ray clip that starts at 800 ms: what lies before is not part of it.
+    let mut blu_ray = plain();
+    blu_ray.content_format = ContentFormat::BdTs;
+    blu_ray.clips = vec![clip("", 36_000, 0)];
+    let early = &[(1, 500), (1, 900), (0, 1000), (1, 1032)][..];
+    for (title, times, want) in [
+        (
+            plain(),
+            &[(2, 100), (1, 120), (0, 160), (1, 192)][..],
+            [&[60][..], &[20, 92], &[0]],
+        ),
+        (dvd, early, [&[500], &[0, 400, 532], &[]]),
+        (blu_ray, early, [&[100], &[0, 132], &[]]),
+        // Further before the IDR than one block reaches.
+        (
+            plain(),
+            &[(1, 0), (1, 4000), (0, 5000)],
+            [&[5000], &[0, 4000], &[]],
+        ),
+    ] {
+        // The data is a subtitle unit of 8 bytes.
+        let data = vec![0, 8, 0, 4, 0xAA, 0xBB, 0, 4];
+        let frame = |&(track, ms): &(usize, i64)| pes_frame(track, ms * MS, true, data.clone());
+        let frames: Vec<_> = times.iter().map(frame).collect();
+        let bytes = mux(&title, &frames);
+        assert!(cluster_times(&bytes).is_sorted());
+        let back = read_all(bytes);
+        let want = want.map(|ms: &[i64]| ms.iter().map(|t| t * MS).collect::<Vec<_>>());
+        assert_eq!([0, 1, 2].map(|t| pts_of(&back, t)), want);
+    }
+}
+
 #[test]
 fn origin_lead_saturates_on_extreme_timestamps() {
     let mut p = PendingMux {
@@ -3830,7 +1657,7 @@ fn origin_lead_saturates_on_extreme_timestamps() {
         timings: Vec::new(),
         video_track: None,
         opening_capture_path: None,
-        buffered: vec![(av_frame(1, i64::MIN / 2, false, vec![1]), None)],
+        buffered: vec![(pes_frame(1, i64::MIN / 2, false, vec![1]), None)],
         buffered_bytes: 1,
         origin_lead_ns: 0,
         dropped_pre_origin: 0,
@@ -3840,705 +1667,464 @@ fn origin_lead_saturates_on_extreme_timestamps() {
     assert_eq!(p.origin_lead_ns, i64::MAX);
 }
 
+// One sound frame stamped an hour early does not become time 0. A real gap holds the other data
+// of the file, so the sound ahead of it stays.
 #[test]
-fn set_track_timing_rejects_bad_tracks_and_late_calls_with_codes() {
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out), &h264_title(), &Default::default()).unwrap();
-    let timing = packetizer::TrackTiming {
-        codec_delay_ns: 1,
-        seek_preroll_ns: 2,
-    };
-    let err = s.set_track_timing(5, timing).unwrap_err();
-    let range = crate::Error::TrackRange {
-        track: 5,
-        tracks: 1,
-    };
-    assert_eq!(crate::error::held(&err), Some(range));
-    s.write(&av_frame(0, 0, true, vec![1])).unwrap();
-    let err = s.set_track_timing(0, timing).unwrap_err();
-    assert_eq!(crate::error::held(&err), Some(crate::Error::HeaderWritten));
+fn a_stray_early_sound_frame_does_not_move_the_file() {
+    const HOUR: i64 = 3_600 * SEC;
+    for (next_byte, stray) in [(4_000, true), (100_000_000, false)] {
+        let frames = [
+            (1, 0, 0),
+            (1, 32 * MS, 2_000),
+            (1, HOUR, next_byte),
+            (0, HOUR, next_byte + 2_000),
+        ]
+        .map(|(track, pts, byte)| Frame {
+            source: Some(packetizer::SourcePos::at_byte(byte)),
+            ..pes_frame(track, pts, true, vec![0xA0; 8])
+        });
+        let back = read_all(mux(&three_track_title(true), &frames));
+        assert_eq!(pts_of(&back, 0), [if stray { 0 } else { HOUR }]);
+        let sound = pts_of(&back, 1);
+        assert_eq!((sound[0], sound.len() == 1), (0, stray));
+    }
 }
 
-// mkv -> mkv: an A_FLAC track must come back as FLAC with its STREAMINFO
-// CodecPrivate, not as an A_AC3-labelled track.
+// A sound track whose every packet lies outside the clip is left empty: it is named.
 #[test]
-fn a_flac_track_survives_an_mkv_to_mkv_remux() {
-    use titles::{DiscTitle, Stream};
-    let streaminfo = b"fLaC\x80\x00\x00\x22streaminfo".to_vec();
-    let mut title = DiscTitle {
-        streams: vec![Stream::Audio(audio_stream(0x1100, Codec::Flac))],
-        ..DiscTitle::empty()
-    };
-    title.codec_privates = vec![Some(streaminfo.clone())];
-    let mut bytes = Vec::new();
-    for _pass in 0..2 {
-        let out = SharedOut::new();
-        let mut w = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-        w.write(&av_frame(0, 0, true, vec![0xFF, 0xF8, 0x69, 0x08]))
+fn a_sound_track_emptied_by_the_marks_is_named() {
+    let subtitle = Stream::Subtitle(subtitle_stream(0x1200, Codec::Pgs));
+    let mut title = h264_title([ac3(0x1100), ac3(0x1101), subtitle]);
+    title.clips = vec![clip("", 4_500_000, 9_000_000)];
+    let undelivered = |second_sound: bool| {
+        let (_, mut s) = writer(&title);
+        for t in 100..=110 {
+            s.write(&pes_frame(0, t * SEC, true, vec![0xB0; 8]))
+                .unwrap();
+            s.write(&pes_frame(1, t * SEC, true, vec![0xA0; 8]))
+                .unwrap();
+        }
+        if second_sound {
+            s.write(&pes_frame(2, 10 * SEC, true, vec![0xA1; 8]))
+                .unwrap();
+        }
+        s.write(&pes_frame(3, 10 * SEC, true, vec![0x80, 0, 0]))
             .unwrap();
-        w.finish().unwrap();
-        bytes = out.bytes();
-        let r = MkvStream::open(Cursor::new(bytes.clone())).unwrap();
-        title = r.info().clone();
-        title.codec_privates = vec![r.codec_private(0)];
-    }
-    let r = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(stream_codec(&r.info().streams[0]), Codec::Flac);
-    assert_eq!(r.codec_private(0), Some(streaminfo));
+        s.finish().unwrap();
+        s.undelivered_streams()
+    };
+    assert_eq!(undelivered(true), [2]);
+    assert!(undelivered(false).is_empty(), "never sent is no loss");
 }
 
-// One PCM audio track (`codec_id`, optional BitDepth) with one SimpleBlock.
-fn pcm_mkv(codec_id: &str, bit_depth: Option<u64>, samples: &[u8]) -> Vec<u8> {
-    pcm_mkv_blocks(codec_id, bit_depth, &[(0, samples.to_vec())])
+// ── PCM ──────────────────────────────────────────────────────
+
+fn audio_master(rate: f64, channels: u64, depth: Option<u64>) -> Vec<u8> {
+    let mut children = uint(ebml::CHANNELS, channels);
+    children.extend(float(ebml::SAMPLING_FREQUENCY, rate));
+    if let Some(depth) = depth {
+        children.extend(uint(ebml::BIT_DEPTH, depth));
+    }
+    el(ebml::AUDIO, &children)
 }
 
-// Stereo 48 kHz PCM track with one SimpleBlock per `(timestamp_ms, samples)`.
-fn pcm_mkv_blocks(codec_id: &str, bit_depth: Option<u64>, blocks: &[(u64, Vec<u8>)]) -> Vec<u8> {
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 2).unwrap();
-    ebml::write_string(&mut entry, ebml::CODEC_ID, codec_id).unwrap();
-    let mut audio = Vec::new();
-    ebml::write_uint(&mut audio, ebml::CHANNELS, 2).unwrap();
-    ebml::write_id(&mut audio, ebml::SAMPLING_FREQUENCY).unwrap();
-    ebml::write_size(&mut audio, 8).unwrap();
-    audio.extend_from_slice(&48_000f64.to_be_bytes());
-    if let Some(d) = bit_depth {
-        ebml::write_uint(&mut audio, ebml::BIT_DEPTH, d).unwrap();
-    }
-    ebml::write_binary(&mut entry, ebml::AUDIO, &audio).unwrap();
-    let mut tracks = Vec::new();
-    ebml::write_binary(&mut tracks, ebml::TRACK_ENTRY, &entry).unwrap();
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_binary(&mut out, ebml::TRACKS, &tracks).unwrap();
-    for (ms, samples) in blocks {
-        let mut block = vec![0x81, 0, 0, 0x80];
-        block.extend_from_slice(samples);
-        out.extend(cluster_with_simple_block(*ms, &block));
-    }
-    out
+// Stereo sound at 48 kHz: one block of `samples` at each of `times` (ms).
+fn pcm(codec_id: &str, depth: Option<u64>, times: &[u64], samples: &[u8]) -> MkvStream {
+    let track = entry(1, 2, codec_id, &audio_master(48_000.0, 2, depth));
+    let blocks = times.iter().flat_map(|&ms| block_at(1, ms, samples));
+    open(mkv(&[track], &blocks.collect::<Vec<_>>()))
 }
 
-// No BitDepth: the depth is inferred from bytes per block over its duration;
-// an undecidable track is not presented as LPCM.
+// Sound is handed on as 24-bit big-endian samples.
+#[test]
+fn pcm_tracks_are_read_as_24_bit_big_endian() {
+    for (codec_id, depth, samples, want) in [
+        (
+            ebml::CODEC_PCM_BE,
+            16,
+            &[0x12, 0x34, 0xAB, 0xCD][..],
+            Some(&[0x12, 0x34, 0, 0xAB, 0xCD, 0][..]),
+        ),
+        (ebml::CODEC_PCM_BE, 24, &[1, 2, 3], Some(&[1, 2, 3])),
+        (
+            ebml::CODEC_PCM_LE,
+            16,
+            &[0x34, 0x12],
+            Some(&[0x12, 0x34, 0]),
+        ),
+        (ebml::CODEC_PCM_LE, 24, &[3, 2, 1], Some(&[1, 2, 3])),
+        (ebml::CODEC_PCM_BE, 32, &[1, 2, 3, 4], None),
+        ("A_PCM/FLOAT/IEEE", 32, &[1, 2, 3, 4], None),
+    ] {
+        let mut s = pcm(codec_id, Some(depth), &[0], samples);
+        let codec = want.map_or(Codec::Unknown(0), |_| Codec::Lpcm);
+        assert_eq!(codecs(&s), [codec], "{codec_id} {depth}");
+        if let Some(want) = want {
+            assert_eq!(payloads(&drain(&mut s)), [want], "{codec_id} {depth}");
+        }
+    }
+}
+
+// Without a BitDepth the bytes of the blocks over their time tell 16 bits from 24. A track that
+// gives no evidence is not presented as LPCM.
 #[test]
 fn pcm_without_bit_depth_infers_the_depth_from_block_sizes() {
-    // Blocks 2 ms apart: 96 stereo sample frames at 48 kHz.
-    let b24: Vec<u8> = (0..96 * 2 * 3).map(|i| i as u8).collect();
-    let blocks: Vec<_> = (0..10u64).map(|i| (i * 2, b24.clone())).collect();
-    let bytes = pcm_mkv_blocks(ebml::CODEC_PCM_BE, None, &blocks);
-    let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(stream_codec(&s.info().streams[0]), Codec::Lpcm);
-    let frames = drain(&mut s);
-    assert_eq!(frames.len(), 10);
-    assert_eq!(frames[0].data, b24, "24-bit big-endian passes through");
-
-    let b16 = [0x12u8, 0x34].repeat(96 * 2);
-    let blocks: Vec<_> = (0..10u64).map(|i| (i * 2, b16.clone())).collect();
-    let bytes = pcm_mkv_blocks(ebml::CODEC_PCM_BE, None, &blocks);
-    let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(drain(&mut s)[0].data[..3], [0x12, 0x34, 0]);
-
-    // Two blocks 2 ms apart are within timestamp error: no evidence, not LPCM.
-    let bytes = pcm_mkv_blocks(ebml::CODEC_PCM_BE, None, &[(0, b16.clone()), (2, b16)]);
-    let s = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(stream_codec(&s.info().streams[0]), Codec::Unknown(0));
-
-    let odd = vec![0u8; 250];
-    let bytes = pcm_mkv_blocks(ebml::CODEC_PCM_BE, None, &[(0, odd.clone()), (2, odd)]);
-    let s = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(stream_codec(&s.info().streams[0]), Codec::Unknown(0));
-}
-
-// Header for video track 1 (HEVC) + stereo 48 kHz PCM track 2 without BitDepth.
-fn video_then_pcm_header() -> Vec<u8> {
-    let mut video = Vec::new();
-    ebml::write_uint(&mut video, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut video, ebml::TRACK_TYPE, 1).unwrap();
-    ebml::write_string(&mut video, ebml::CODEC_ID, ebml::CODEC_HEVC).unwrap();
-    let mut pcm = Vec::new();
-    ebml::write_uint(&mut pcm, ebml::TRACK_NUMBER, 2).unwrap();
-    ebml::write_uint(&mut pcm, ebml::TRACK_TYPE, 2).unwrap();
-    ebml::write_string(&mut pcm, ebml::CODEC_ID, ebml::CODEC_PCM_BE).unwrap();
-    let mut audio = Vec::new();
-    ebml::write_uint(&mut audio, ebml::CHANNELS, 2).unwrap();
-    ebml::write_id(&mut audio, ebml::SAMPLING_FREQUENCY).unwrap();
-    ebml::write_size(&mut audio, 8).unwrap();
-    audio.extend_from_slice(&48_000f64.to_be_bytes());
-    ebml::write_binary(&mut pcm, ebml::AUDIO, &audio).unwrap();
-    let mut tracks = Vec::new();
-    ebml::write_binary(&mut tracks, ebml::TRACK_ENTRY, &video).unwrap();
-    ebml::write_binary(&mut tracks, ebml::TRACK_ENTRY, &pcm).unwrap();
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_binary(&mut out, ebml::TRACKS, &tracks).unwrap();
-    out
-}
-
-fn simple_block(track: u8, ms: u64, payload: &[u8]) -> Vec<u8> {
-    let mut block = vec![0x80 | track, 0, 0, 0x80];
-    block.extend_from_slice(payload);
-    cluster_with_simple_block(ms, &block)
-}
-
-fn pending_bytes(s: &MkvStream) -> usize {
-    match &s.mode {
-        Mode::Read(rs) => rs.pending.iter().map(|f| f.data.len()).sum(),
-        Mode::Write(_) => panic!("expected a read stream"),
+    let (be, le) = (ebml::CODEC_PCM_BE, ebml::CODEC_PCM_LE);
+    let pairs = |n| [0x12u8, 0x34].repeat(n);
+    let every_2_ms: Vec<u64> = (0..10).map(|i| i * 2).collect();
+    let samples_24: Vec<u8> = (0..96 * 2 * 3).map(|i| i as u8).collect();
+    // 72 samples take 1.5 ms: one such block alone reads as 24-bit.
+    let rounded: Vec<u64> = (0..30).map(|i| i * 3 / 2).collect();
+    // A gap is not part of the time the blocks are measured over.
+    let gap: Vec<u64> = [0]
+        .into_iter()
+        .chain((0..20).map(|i| 2000 + 10 * i))
+        .collect();
+    for (codec_id, times, samples, want) in [
+        (be, &every_2_ms[..], samples_24.clone(), Some(samples_24)),
+        (
+            be,
+            &every_2_ms,
+            pairs(192),
+            Some([0x12, 0x34, 0].repeat(192)),
+        ),
+        (be, &rounded, pairs(144), Some([0x12, 0x34, 0].repeat(144))),
+        (le, &gap, pairs(960), Some([0x34, 0x12, 0].repeat(960))),
+        // Two blocks are within the error of their times.
+        (be, &[0, 2], pairs(192), None),
+        (be, &[0, 2], vec![0; 250], None),
+    ] {
+        let mut s = pcm(codec_id, None, times, &samples);
+        let codec = want.as_ref().map_or(Codec::Unknown(0), |_| Codec::Lpcm);
+        assert_eq!(codecs(&s), [codec], "{times:?}");
+        if let Some(want) = want {
+            assert_eq!(payloads(&drain(&mut s)), vec![want; times.len()]);
+        }
     }
 }
 
-// 72-sample blocks with 1 ms timestamps: one block alone reads as 24-bit.
+// SamplingFrequency defaults to 8000 Hz (RFC 9559 5.1.4.1.29.1); only PCM depends on it.
 #[test]
-fn short_16_bit_pcm_blocks_with_quantised_timestamps_infer_16_bit() {
-    let b16 = [0x12u8, 0x34].repeat(72 * 2);
-    let blocks: Vec<_> = (0..30u64).map(|i| (i * 3 / 2, b16.clone())).collect();
-    let bytes = pcm_mkv_blocks(ebml::CODEC_PCM_BE, None, &blocks);
-    let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(stream_codec(&s.info().streams[0]), Codec::Lpcm);
-    let f = drain(&mut s);
-    assert_eq!(f[0].data.len(), 72 * 2 * 3, "widened from 16-bit");
-    assert_eq!(f[0].data[..3], [0x12, 0x34, 0]);
+fn pcm_without_a_rate_is_read_at_8000_hz() {
+    for (codec_id, codec, rate) in [
+        (ebml::CODEC_PCM_LE, Codec::Lpcm, Some(8000)),
+        (ebml::CODEC_AC3, Codec::Ac3, None),
+    ] {
+        // 100 ms of 16-bit mono in each block.
+        let blocks = (0..10).flat_map(|i| block_at(1, i * 100, &[0; 1600]));
+        let track = entry(1, 2, codec_id, &el(ebml::AUDIO, &[]));
+        let s = open(mkv(&[track], &blocks.collect::<Vec<_>>()));
+        assert_eq!(codecs(&s), [codec]);
+        let declared = &s.info().selection_evidence.declared[0];
+        assert_eq!(declared.sample_rate_hz, rate);
+    }
 }
 
-// A PCM track that starts after 600 video frames still resolves its depth.
+// A video track and a stereo PCM track without a BitDepth.
+fn video_and_pcm() -> [Vec<u8>; 2] {
+    let pcm = audio_master(48_000.0, 2, None);
+    [video_entry(), entry(2, 2, ebml::CODEC_PCM_BE, &pcm)]
+}
+
 #[test]
-fn a_late_starting_pcm_track_still_resolves_its_depth() {
-    let mut bytes = video_then_pcm_header();
-    for i in 0..600u64 {
-        bytes.extend(simple_block(1, i, &[0u8; 100]));
-    }
-    let b16 = [0x12u8, 0x34].repeat(96 * 2);
-    for i in 0..30u64 {
-        bytes.extend(simple_block(2, 600 + i * 2, &b16));
-    }
-    let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(stream_codec(&s.info().streams[1]), Codec::Lpcm);
-    let pcm: Vec<_> = drain(&mut s).into_iter().filter(|f| f.track == 1).collect();
-    assert_eq!(pcm.len(), 30);
-    assert_eq!(pcm[0].data[..3], [0x12, 0x34, 0]);
+fn a_pcm_track_after_thousands_of_small_blocks_resolves_its_depth() {
+    let mut blocks: Vec<u8> = (0..9000).flat_map(|i| block_at(1, i, &[0])).collect();
+    let samples = [0x12, 0x34].repeat(192);
+    blocks.extend((0..30).flat_map(|i| block_at(2, 9000 + i * 2, &samples)));
+    let mut s = open(mkv(&video_and_pcm(), &blocks));
+    assert_eq!(codecs(&s)[1], Codec::Lpcm);
+    let mut frames = drain(&mut s);
+    frames.retain(|f| f.track == 1);
+    assert_eq!(payloads(&frames), vec![[0x12, 0x34, 0].repeat(192); 30]);
 }
 
-// Big video blocks ahead of a PCM track: open() stops buffering at the byte cap.
+// 250 MiB of video blocks: `open` stops holding them at its byte cap.
 #[test]
 fn pcm_depth_probe_is_memory_bounded() {
-    struct Lazy {
-        head: Cursor<Vec<u8>>,
+    struct Repeated {
         block: Vec<u8>,
         left: usize,
         at: usize,
     }
-    impl Read for Lazy {
+    impl Read for Repeated {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = self.head.read(buf)?;
-            if n > 0 {
-                return Ok(n);
+            if self.at == self.block.len() && self.left > 0 {
+                (self.at, self.left) = (0, self.left - 1);
             }
-            if self.at == self.block.len() {
-                if self.left == 0 {
-                    return Ok(0);
-                }
-                self.left -= 1;
-                self.at = 0;
-            }
-            let n = buf.len().min(self.block.len() - self.at);
-            buf[..n].copy_from_slice(&self.block[self.at..self.at + n]);
+            let n = (&self.block[self.at..]).read(buf)?;
             self.at += n;
             Ok(n)
         }
     }
-    let block = simple_block(1, 0, &vec![0u8; 256 << 10]);
-    // No PCM frame, or one whose size fits 16 and 24 bit: no evidence, so
-    // the track is not presented as LPCM rather than guessed.
-    for pcm in [None, Some(vec![0u8; 96 * 2 * 3])] {
-        let mut head = video_then_pcm_header();
-        if let Some(p) = &pcm {
-            head.extend(simple_block(2, 0, p));
-        }
-        let r = Lazy {
-            head: Cursor::new(head),
-            at: block.len(),
-            block: block.clone(),
-            left: 1000,
+    const SIZE: usize = 256 << 10;
+    // No PCM frame, or one whose size fits 16 and 24 bits: no evidence.
+    for pcm in [vec![], block_at(2, 0, &[0; 96 * 2 * 3])] {
+        let video = Repeated {
+            block: block_at(1, 0, &[0; SIZE]),
+            left: 999,
+            at: 0,
         };
-        let s = MkvStream::open(r).unwrap();
-        assert!(pending_bytes(&s) <= PCM_PROBE_BYTES + (256 << 10) + (1 << 10));
-        assert_eq!(stream_codec(&s.info().streams[1]), Codec::Unknown(0));
+        let start = Cursor::new(mkv(&video_and_pcm(), &pcm));
+        let s = MkvStream::open(start.chain(video)).unwrap();
+        let Mode::Read(rs) = &s.mode else {
+            panic!("expected a read stream");
+        };
+        let held: usize = rs.pending.iter().map(|f| f.data.len()).sum();
+        assert!(held <= PCM_PROBE_BYTES + SIZE + (1 << 10), "{held}");
+        assert_eq!(codecs(&s)[1], Codec::Unknown(0));
     }
 }
 
-// LPCM frames downstream are 24-bit big-endian: 16-bit and little-endian
-// PCM sources are widened/reordered on read, unsupported layouts are not LPCM.
-// (codec id, BitDepth, input samples, expected 24-bit BE samples or None = not LPCM)
-type PcmCase<'a> = (&'a str, Option<u64>, &'a [u8], Option<&'a [u8]>);
-
+// The depth the LPCM parser states in its codec data is the source's.
 #[test]
-fn pcm_tracks_are_read_as_24_bit_big_endian() {
-    let cases: &[PcmCase] = &[
-        (
-            ebml::CODEC_PCM_BE,
-            Some(16),
-            &[0x12, 0x34, 0xAB, 0xCD],
-            Some(&[0x12, 0x34, 0, 0xAB, 0xCD, 0]),
-        ),
-        (ebml::CODEC_PCM_BE, Some(24), &[1, 2, 3], Some(&[1, 2, 3])),
-        (
-            ebml::CODEC_PCM_LE,
-            Some(16),
-            &[0x34, 0x12],
-            Some(&[0x12, 0x34, 0]),
-        ),
-        (ebml::CODEC_PCM_LE, Some(24), &[3, 2, 1], Some(&[1, 2, 3])),
-        (ebml::CODEC_PCM_BE, Some(32), &[1, 2, 3, 4], None),
-        ("A_PCM/FLOAT/IEEE", Some(32), &[1, 2, 3, 4], None),
-    ];
-    for (cid, depth, input, want) in cases {
-        let mut s = MkvStream::open(Cursor::new(pcm_mkv(cid, *depth, input))).unwrap();
-        let codec = stream_codec(&s.info().streams[0]);
-        let frames = drain(&mut s);
-        match want {
-            Some(w) => {
-                assert_eq!(codec, Codec::Lpcm, "{cid} {depth:?}");
-                assert_eq!(frames[0].data, w.to_vec(), "{cid} {depth:?}");
-            }
-            None => assert_eq!(codec, Codec::Unknown(0), "{cid} {depth:?}"),
-        }
-    }
+fn lpcm_bit_depth_follows_the_parser_codec_private() {
+    let lpcm = || Stream::Audio(audio_stream(0x1100, Codec::Lpcm));
+    let mut title = h264_title([lpcm(), lpcm(), lpcm()]);
+    title.codec_privates[2] = Some(b"DVLP\x10".to_vec());
+    title.codec_privates[3] = Some(b"BDLP\x31\x18".to_vec());
+    let (_, s) = writer(&title);
+    let depths: Vec<_> = pending_tracks(&s)[1..]
+        .iter()
+        .map(|t| t.bit_depth)
+        .collect();
+    assert_eq!(depths, [24, 16, 24]);
 }
 
-// ── probe_mkv ─────────────────────────────────────────────
+// ── The probe ────────────────────────────────────────────────
 
-fn master(id: u32, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, id).unwrap();
-    ebml::write_size(&mut out, body.len() as u64).unwrap();
-    out.extend_from_slice(body);
-    out
-}
-
-// Info + Tracks (HEVC video, French TrueHD audio) as Segment children.
+// Info and Tracks: HEVC video and French TrueHD sound.
 fn info_and_tracks(info: &[u8]) -> Vec<u8> {
-    let mut video = Vec::new();
-    ebml::write_uint(&mut video, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut video, ebml::TRACK_TYPE, 1).unwrap();
-    ebml::write_string(&mut video, ebml::CODEC_ID, ebml::CODEC_HEVC).unwrap();
-    let mut audio = Vec::new();
-    ebml::write_uint(&mut audio, ebml::TRACK_NUMBER, 2).unwrap();
-    ebml::write_uint(&mut audio, ebml::TRACK_TYPE, 2).unwrap();
-    ebml::write_string(&mut audio, ebml::CODEC_ID, ebml::CODEC_TRUEHD).unwrap();
-    ebml::write_string(&mut audio, ebml::LANGUAGE, "fre").unwrap();
-    let mut tracks = master(ebml::TRACK_ENTRY, &video);
-    tracks.extend(master(ebml::TRACK_ENTRY, &audio));
-    let mut out = master(ebml::INFO, info);
-    out.extend(master(ebml::TRACKS, &tracks));
-    out
-}
-
-fn segment(children: &[&[u8]]) -> Vec<u8> {
-    let mut out = master(ebml::EBML, &[]);
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    for c in children {
-        out.extend_from_slice(c);
-    }
-    out
-}
-
-fn probe_fixture(info: &[u8], after_tracks: &[u8]) -> Vec<u8> {
-    segment(&[&info_and_tracks(info), after_tracks])
+    let french = string(ebml::LANGUAGE, "fre");
+    let tracks = [
+        entry(1, 1, ebml::CODEC_HEVC, &[]),
+        entry(2, 2, ebml::CODEC_TRUEHD, &french),
+    ];
+    [el(ebml::INFO, info), el(ebml::TRACKS, &tracks.concat())].concat()
 }
 
 #[test]
 fn probe_reads_apps_duration_title_and_tracks() {
-    let mut info = Vec::new();
-    ebml::write_uint(&mut info, ebml::TIMESTAMP_SCALE, 100_000).unwrap();
-    ebml::write_float(&mut info, ebml::DURATION, 72_000.0).unwrap();
-    ebml::write_string(&mut info, ebml::MUXING_APP, "freemkv 1.7.7 (gc8e67f1)").unwrap();
-    ebml::write_string(&mut info, ebml::WRITING_APP, "other 2.0").unwrap();
-    ebml::write_string(&mut info, ebml::TITLE, "Feature").unwrap();
-    // A cluster whose block claims more bytes than exist: never read by the probe.
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, 4096).unwrap();
+    let info = [
+        uint(ebml::TIMESTAMP_SCALE, 100_000),
+        float(ebml::DURATION, 72_000.0),
+        string(ebml::MUXING_APP, "freemkv 1.7.7 (gc8e67f1)"),
+        string(ebml::WRITING_APP, "other 2.0"),
+        string(ebml::TITLE, "Feature"),
+    ];
+    // A block that claims more bytes than there are: the probe never reads it.
+    let cut = cluster(&[&head(ebml::SIMPLE_BLOCK, 4096)]);
+    let bytes = segment(&[&info_and_tracks(&info.concat()), &cut]);
+    let track = |number, kind, codec_id: &str, language: &str| MkvProbeTrack {
+        number,
+        kind,
+        codec_id: codec_id.into(),
+        language: language.into(),
+    };
+    let tracks = vec![
+        // An absent Language is "eng" (RFC 9559).
+        track(1, MkvTrackKind::Video, ebml::CODEC_HEVC, "eng"),
+        track(2, MkvTrackKind::Audio, ebml::CODEC_TRUEHD, "fre"),
+    ];
+    let want = MkvProbe {
+        muxing_app: Some("freemkv 1.7.7 (gc8e67f1)".into()),
+        writing_app: Some("other 2.0".into()),
+        duration_secs: Some(7.2),
+        title: Some("Feature".into()),
+        tracks: tracks.clone(),
+        timestamp_scale: 100_000,
+        last_cue_secs: None,
+    };
+    assert_eq!(probe_mkv(&bytes[..]).unwrap(), want);
 
-    let p = probe_mkv(Cursor::new(probe_fixture(&info, &cluster))).unwrap();
-    assert_eq!(p.muxing_app.as_deref(), Some("freemkv 1.7.7 (gc8e67f1)"));
-    assert_eq!(p.writing_app.as_deref(), Some("other 2.0"));
-    assert_eq!(p.title.as_deref(), Some("Feature"));
-    assert_eq!(p.timestamp_scale, 100_000);
-    assert!((p.duration_secs.unwrap() - 7.2).abs() < 1e-9);
-    assert_eq!(p.last_cue_secs, None);
-    assert_eq!(p.tracks.len(), 2);
-    assert_eq!(p.tracks[0].kind, MkvTrackKind::Video);
-    assert_eq!(p.tracks[0].codec_id, ebml::CODEC_HEVC);
-    assert_eq!(p.tracks[0].language, "eng", "RFC 9559 default");
-    assert_eq!(p.tracks[1].number, 2);
-    assert_eq!(p.tracks[1].kind, MkvTrackKind::Audio);
-    assert_eq!(p.tracks[1].codec_id, ebml::CODEC_TRUEHD);
-    assert_eq!(p.tracks[1].language, "fre");
+    let bare = MkvProbe {
+        tracks,
+        timestamp_scale: 1_000_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        probe_mkv(&segment(&[&info_and_tracks(&[])])[..]).unwrap(),
+        bare
+    );
 }
 
-#[test]
-fn probe_leaves_absent_fields_none() {
-    let p = probe_mkv(Cursor::new(probe_fixture(&[], &[]))).unwrap();
-    assert_eq!(p.muxing_app, None);
-    assert_eq!(p.writing_app, None);
-    assert_eq!(p.duration_secs, None);
-    assert_eq!(p.title, None);
-    assert_eq!(p.timestamp_scale, 1_000_000);
-    assert_eq!(p.tracks.len(), 2);
+fn cues(ticks: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    let cue = |t| el(ebml::CUE_POINT, &uint(ebml::CUE_TIME, t));
+    el(
+        ebml::CUES,
+        &ticks.into_iter().flat_map(cue).collect::<Vec<_>>(),
+    )
 }
 
-#[test]
-fn probe_rejects_non_matroska() {
-    let e = probe_mkv(Cursor::new(vec![0x47u8; 188])).unwrap_err();
-    assert!(is_mkv_source_invalid(&e));
+// A SeekHead that gives the Cues a place; its own length does not depend on that place.
+fn seek_to_cues(at: u64) -> Vec<u8> {
+    let id = el(ebml::SEEK_ID, &ebml::CUES.to_be_bytes());
+    let position = el(ebml::SEEK_POSITION, &at.to_be_bytes());
+    el(ebml::SEEK_HEAD, &el(ebml::SEEK, &[id, position].concat()))
+}
+
+fn last_cue(segment_children: &[&[u8]]) -> io::Result<Option<f64>> {
+    let source = Cursor::new(segment(segment_children));
+    probe_mkv_with_cues(source).map(|p| p.last_cue_secs)
 }
 
 #[test]
 fn probe_with_cues_follows_the_seekhead() {
-    // SeekHead → Cues placed after the (skipped) cluster; the largest CueTime wins.
-    let cue = |t: u64| {
-        let mut b = Vec::new();
-        ebml::write_uint(&mut b, ebml::CUE_TIME, t).unwrap();
-        master(ebml::CUE_POINT, &b)
-    };
-    let mut cues_body = cue(0);
-    cues_body.extend(cue(9_000));
-    cues_body.extend(cue(4_000));
-    let cues = master(ebml::CUES, &cues_body);
-    let cluster = master(ebml::CLUSTER, &[0u8; 64]);
-
-    let seekhead = |pos: u64| {
-        let mut seek = Vec::new();
-        ebml::write_binary(&mut seek, ebml::SEEK_ID, &ebml::CUES.to_be_bytes()).unwrap();
-        ebml::write_id(&mut seek, ebml::SEEK_POSITION).unwrap();
-        ebml::write_size(&mut seek, 8).unwrap();
-        seek.extend_from_slice(&pos.to_be_bytes());
-        master(ebml::SEEK_HEAD, &master(ebml::SEEK, &seek))
-    };
-    let it = info_and_tracks(&[]);
-    // Fixed-width SeekPosition: the SeekHead's length does not depend on the value.
-    let cues_rel = (seekhead(0).len() + it.len() + cluster.len()) as u64;
-    let out = segment(&[&seekhead(cues_rel), &it, &cluster, &cues]);
-
-    let p = probe_mkv_with_cues(Cursor::new(out)).unwrap();
-    assert_eq!(p.tracks.len(), 2);
-    assert!((p.last_cue_secs.unwrap() - 9.0).abs() < 1e-9);
-    // No Cues at all: still a probe, just no cue runtime.
-    let p = probe_mkv_with_cues(Cursor::new(probe_fixture(&[], &cluster))).unwrap();
-    assert_eq!(p.last_cue_secs, None);
+    let (header, cues) = (info_and_tracks(&[]), cues([0, 9_000, 4_000]));
+    let cluster = el(ebml::CLUSTER, &[0; 64]);
+    let at = (seek_to_cues(0).len() + header.len() + cluster.len()) as u64;
+    let found = last_cue(&[&seek_to_cues(at), &header, &cluster, &cues]);
+    assert_eq!(found.unwrap(), Some(9.0));
+    assert_eq!(last_cue(&[&header, &cues, &cluster]).unwrap(), Some(9.0));
+    assert_eq!(last_cue(&[&header, &cluster]).unwrap(), None);
 }
 
-// An unfinished file (SeekPosition 0) or a SeekHead pointing past EOF must be an
-// error, never "no Cues": verify then falls back to the header Duration.
+// An unfinished or a cut file is an error, not a file without Cues.
 #[test]
-fn probe_with_cues_rejects_a_bad_seekhead_target_and_takes_a_direct_hit() {
-    let seekhead = |pos: u64| {
-        let mut seek = Vec::new();
-        ebml::write_binary(&mut seek, ebml::SEEK_ID, &ebml::CUES.to_be_bytes()).unwrap();
-        ebml::write_id(&mut seek, ebml::SEEK_POSITION).unwrap();
-        ebml::write_size(&mut seek, 8).unwrap();
-        seek.extend_from_slice(&pos.to_be_bytes());
-        master(ebml::SEEK_HEAD, &master(ebml::SEEK, &seek))
-    };
-    let it = info_and_tracks(&[]);
-    let cluster = master(ebml::CLUSTER, &[0u8; 64]);
-    for pos in [0, 1 << 20, u64::MAX] {
-        let out = segment(&[&seekhead(pos), &it, &cluster]);
-        let e = probe_mkv_with_cues(Cursor::new(out)).unwrap_err();
-        assert!(is_mkv_source_invalid(&e), "SeekPosition {pos}: {e:?}");
+fn probe_with_cues_rejects_cues_that_are_not_where_they_should_be() {
+    let header = info_and_tracks(&[]);
+    let cluster = el(ebml::CLUSTER, &[0; 64]);
+    let at_cluster = (seek_to_cues(0).len() + header.len()) as u64;
+    for at in [0, 1 << 20, u64::MAX, at_cluster] {
+        let found = last_cue(&[&seek_to_cues(at), &header, &cluster]);
+        assert!(is_invalid(found), "{at}");
     }
-    // A SeekPosition naming another element is wrong too.
-    let pos = (seekhead(0).len() + it.len()) as u64;
-    let out = segment(&[&seekhead(pos), &it, &cluster]);
-    let e = probe_mkv_with_cues(Cursor::new(out)).unwrap_err();
-    assert!(is_mkv_source_invalid(&e), "{e:?}");
-    let mut cp = Vec::new();
-    ebml::write_uint(&mut cp, ebml::CUE_TIME, 3_000).unwrap();
-    let cues = master(ebml::CUES, &master(ebml::CUE_POINT, &cp));
-    let out = segment(&[&it, &cues, &cluster]);
-    let p = probe_mkv_with_cues(Cursor::new(out)).unwrap();
-    assert_eq!(p.last_cue_secs, Some(3.0));
+    let mut cut = cues([3_000]);
+    cut.pop();
+    assert!(is_invalid(last_cue(&[&header, &cut])));
+}
+
+struct CountReads {
+    data: Cursor<Vec<u8>>,
+    reads: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl Read for CountReads {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reads.set(self.reads.get() + 1);
+        self.data.read(buf)
+    }
+}
+
+impl io::Seek for CountReads {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.data.seek(pos)
+    }
+}
+
+#[test]
+fn the_cue_probe_reads_in_blocks() {
+    for (rest, last_cue, most_reads) in [
+        (cues(0..2000), Some(1.999), 200),
+        // A flood of empty Void elements.
+        ([0xEC, 0x80].repeat(20_000), None, 3_000),
+    ] {
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let source = CountReads {
+            data: Cursor::new(segment(&[&info_and_tracks(&[]), &rest])),
+            reads: reads.clone(),
+        };
+        let probe = probe_mkv_with_cues(source).unwrap();
+        assert_eq!(probe.last_cue_secs, last_cue);
+        assert!(reads.get() < most_reads, "{} reads", reads.get());
+    }
 }
 
 #[test]
 fn parse_freemkv_version_accepts_freemkv_stamps_only() {
-    assert_eq!(
-        parse_freemkv_version("freemkv 1.7.7 (gc8e67f1)"),
-        Some((1, 7, 7))
-    );
-    assert_eq!(parse_freemkv_version("freemkv 1.10.0"), Some((1, 10, 0)));
-    assert_eq!(
-        parse_freemkv_version("freemkv 1.8.0-rc.1 (gabc1234)"),
-        Some((1, 8, 0))
-    );
-    assert_eq!(parse_freemkv_version("freemkv"), None);
-    assert_eq!(parse_freemkv_version("freemkv 1.7"), None);
-    assert_eq!(parse_freemkv_version("freemkv x.7.7"), None);
-    assert_eq!(
-        parse_freemkv_version("libebml v1.4.4 + libmatroska v1.7.1"),
-        None
-    );
-    assert_eq!(parse_freemkv_version("mkvmerge v80.0 ('x') 64-bit"), None);
+    for (app, want) in [
+        ("freemkv 1.7.7 (gc8e67f1)", Some((1, 7, 7))),
+        ("freemkv 1.10.0", Some((1, 10, 0))),
+        ("freemkv 1.8.0-rc.1 (gabc1234)", Some((1, 8, 0))),
+        ("freemkv", None),
+        ("freemkv 1.7", None),
+        ("freemkv x.7.7", None),
+        ("libebml v1.4.4 + libmatroska v1.7.1", None),
+        ("mkvmerge v80.0 ('x') 64-bit", None),
+    ] {
+        assert_eq!(parse_freemkv_version(app), want, "{app}");
+    }
 }
 
-// Info + Tracks (one entry with `codec_id`) + optional Chapters + one Cluster
-// holding `cluster_body`, as raw EBML.
-fn synthetic_mkv(codec_id: &str, chapters: &[u8], cluster_body: &[u8]) -> Vec<u8> {
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-    ebml::write_string(&mut entry, ebml::CODEC_ID, codec_id).unwrap();
-    let mut tracks = Vec::new();
-    ebml::write_id(&mut tracks, ebml::TRACK_ENTRY).unwrap();
-    ebml::write_size(&mut tracks, entry.len() as u64).unwrap();
-    tracks.extend_from_slice(&entry);
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_id(&mut out, ebml::INFO).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::TRACKS).unwrap();
-    ebml::write_size(&mut out, tracks.len() as u64).unwrap();
-    out.extend_from_slice(&tracks);
-    out.extend_from_slice(chapters);
-    ebml::write_id(&mut out, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    out.extend_from_slice(cluster_body);
-    out
+// ── Chapters and Tags ────────────────────────────────────────
+
+fn atom(ns: u64, name: &str, flags: &[u8]) -> Vec<u8> {
+    let display = el(ebml::CHAPTER_DISPLAY, &string(ebml::CHAP_STRING, name));
+    let start = uint(ebml::CHAPTER_TIME_START, ns);
+    el(ebml::CHAPTER_ATOM, &[&start[..], flags, &display].concat())
+}
+
+fn chapters(editions: &[Vec<u8>]) -> MkvStream {
+    let chapters = el(ebml::CHAPTERS, &editions.concat());
+    assert!(probe_mkv(&mkv(&[video_entry()], &chapters)[..]).is_ok());
+    open(mkv(&[video_entry()], &[chapters, cluster(&[])].concat()))
+}
+
+fn marks(s: &MkvStream) -> Vec<(f64, &str)> {
+    let chapters = s.info().chapters.iter();
+    chapters.map(|c| (c.time_secs, &c.name[..])).collect()
 }
 
 #[test]
-fn read_back_keeps_chapters() {
-    let mut atoms = Vec::new();
-    for (t, name) in [(0u64, "1"), (5_000_000_000, "Two")] {
-        let mut body = Vec::new();
-        ebml::write_uint(&mut body, ebml::CHAPTER_TIME_START, t).unwrap();
-        let mut disp = Vec::new();
-        ebml::write_string(&mut disp, ebml::CHAP_STRING, name).unwrap();
-        ebml::write_id(&mut body, ebml::CHAPTER_DISPLAY).unwrap();
-        ebml::write_size(&mut body, disp.len() as u64).unwrap();
-        body.extend_from_slice(&disp);
-        ebml::write_id(&mut atoms, ebml::CHAPTER_ATOM).unwrap();
-        ebml::write_size(&mut atoms, body.len() as u64).unwrap();
-        atoms.extend_from_slice(&body);
-    }
-    let mut edition = Vec::new();
-    ebml::write_id(&mut edition, ebml::EDITION_ENTRY).unwrap();
-    ebml::write_size(&mut edition, atoms.len() as u64).unwrap();
-    edition.extend_from_slice(&atoms);
-    let mut chapters = Vec::new();
-    ebml::write_id(&mut chapters, ebml::CHAPTERS).unwrap();
-    ebml::write_size(&mut chapters, edition.len() as u64).unwrap();
-    chapters.extend_from_slice(&edition);
+fn chapters_come_from_the_default_edition_without_hidden_and_disabled_ones() {
+    let plain = [atom(0, "1", &[]), atom(5_000_000_000, "Two", &[])].concat();
+    let plain = el(ebml::EDITION_ENTRY, &plain);
+    let s = chapters(std::slice::from_ref(&plain));
+    assert_eq!(marks(&s), [(0.0, "1"), (5.0, "Two")]);
 
-    let stream = MkvStream::open(Cursor::new(synthetic_mkv("V_MPEG2", &chapters, &[]))).unwrap();
-    let got: Vec<(f64, String)> = packetizer::FrameSource::info(&stream)
-        .chapters
-        .iter()
-        .map(|c| (c.time_secs, c.name.clone()))
-        .collect();
-    assert_eq!(got, vec![(0.0, "1".to_string()), (5.0, "Two".to_string())]);
+    let default = [
+        uint(ebml::EDITION_FLAG_DEFAULT, 1),
+        atom(0, "keep", &[]),
+        atom(1, "hidden", &uint(ebml::CHAPTER_FLAG_HIDDEN, 1)),
+        atom(2, "off", &uint(ebml::CHAPTER_FLAG_ENABLED, 0)),
+        atom(3_000_000_000, "on", &uint(ebml::CHAPTER_FLAG_ENABLED, 1)),
+    ];
+    let s = chapters(&[plain, el(ebml::EDITION_ENTRY, &default.concat())]);
+    assert_eq!(marks(&s), [(0.0, "keep"), (3.0, "on")]);
 }
 
-fn el(id: u32, body: &[u8]) -> Vec<u8> {
-    let mut v = Vec::new();
-    ebml::write_id(&mut v, id).unwrap();
-    ebml::write_size(&mut v, body.len() as u64).unwrap();
-    v.extend_from_slice(body);
-    v
-}
-
-fn atom(t: u64, name: &str, flags: &[(u32, u64)]) -> Vec<u8> {
-    let mut b = Vec::new();
-    ebml::write_uint(&mut b, ebml::CHAPTER_TIME_START, t).unwrap();
-    for &(id, v) in flags {
-        ebml::write_uint(&mut b, id, v).unwrap();
-    }
-    let mut d = Vec::new();
-    ebml::write_string(&mut d, ebml::CHAP_STRING, name).unwrap();
-    b.extend(el(ebml::CHAPTER_DISPLAY, &d));
-    el(ebml::CHAPTER_ATOM, &b)
-}
-
-fn chapter_names(chapters: &[u8]) -> Vec<String> {
-    let s = MkvStream::open(Cursor::new(synthetic_mkv("V_MPEG2", chapters, &[]))).unwrap();
-    packetizer::FrameSource::info(&s)
-        .chapters
-        .iter()
-        .map(|c| c.name.clone())
-        .collect()
-}
-
-#[test]
-fn chapters_use_default_edition_and_skip_hidden_disabled() {
-    let mut e1 = atom(0, "first-ed", &[]);
-    e1.extend(atom(1, "x", &[]));
-    let mut e2 = Vec::new();
-    ebml::write_uint(&mut e2, ebml::EDITION_FLAG_DEFAULT, 1).unwrap();
-    e2.extend(atom(0, "keep", &[]));
-    e2.extend(atom(1, "hid", &[(ebml::CHAPTER_FLAG_HIDDEN, 1)]));
-    e2.extend(atom(2, "off", &[(ebml::CHAPTER_FLAG_ENABLED, 0)]));
-    e2.extend(atom(3, "keep2", &[(ebml::CHAPTER_FLAG_ENABLED, 1)]));
-    let mut body = el(ebml::EDITION_ENTRY, &e1);
-    body.extend(el(ebml::EDITION_ENTRY, &e2));
-    let ch = el(ebml::CHAPTERS, &body);
-    assert_eq!(chapter_names(&ch), vec!["keep", "keep2"]);
-}
-
+// A name that is not UTF-8 leaves the chapter its number; an oversized one drops the element.
 #[test]
 fn malformed_chapters_still_open_and_mux() {
-    let mut bad_name = Vec::new();
-    ebml::write_id(&mut bad_name, ebml::CHAP_STRING).unwrap();
-    ebml::write_size(&mut bad_name, 2).unwrap();
-    bad_name.extend_from_slice(&[0xFF, 0xFE]);
-    let mut a = Vec::new();
-    ebml::write_uint(&mut a, ebml::CHAPTER_TIME_START, 0).unwrap();
-    a.extend(el(ebml::CHAPTER_DISPLAY, &bad_name));
-    let ch = el(
-        ebml::CHAPTERS,
-        &el(ebml::EDITION_ENTRY, &el(ebml::CHAPTER_ATOM, &a)),
-    );
-    // Oversized ChapString (> 64 KiB) inside otherwise well-formed elements.
-    let mut big = Vec::new();
-    ebml::write_id(&mut big, ebml::CHAP_STRING).unwrap();
-    ebml::write_size(&mut big, MAX_STRING_LEN + 1).unwrap();
-    big.resize(big.len() + MAX_STRING_LEN as usize + 1, b'a');
-    let mut a2 = Vec::new();
-    a2.extend(el(ebml::CHAPTER_DISPLAY, &big));
-    let ch2 = el(
-        ebml::CHAPTERS,
-        &el(ebml::EDITION_ENTRY, &el(ebml::CHAPTER_ATOM, &a2)),
-    );
-    // A name that is not UTF-8 leaves the chapter its number; an oversized one drops the element.
-    for (c, names) in [(ch, vec!["1"]), (ch2, vec![])] {
-        let bytes = synthetic_mkv("V_MPEG2", &c, &[]);
-        assert_eq!(chapter_names(&c), names);
-        assert!(probe_mkv(Cursor::new(bytes.clone())).is_ok());
-        let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
-        assert!(packetizer::FrameSource::read(&mut s).unwrap().is_none());
+    let long = vec![b'a'; MAX_STRING_LEN as usize + 1];
+    for (name, want) in [(&[0xFF, 0xFE][..], &[(0.0, "1")][..]), (&long, &[])] {
+        let display = el(ebml::CHAPTER_DISPLAY, &el(ebml::CHAP_STRING, name));
+        let start = uint(ebml::CHAPTER_TIME_START, 0);
+        let atom = el(ebml::CHAPTER_ATOM, &[start, display].concat());
+        let mut s = chapters(&[el(ebml::EDITION_ENTRY, &atom)]);
+        assert_eq!(marks(&s), want);
+        assert!(s.read().unwrap().is_none());
     }
+}
+
+#[test]
+fn chapters_past_a_limit_are_reported() {
+    let (body, events) = crate::testlog::capture(|| {
+        read_chapters_buf(&mut io::repeat(0), MAX_CHAPTERS_BYTES + 1).unwrap()
+    });
+    assert!(body.is_empty());
+    assert_eq!(warnings(&events, "hapters"), 1, "a too large element");
+
+    let atoms = atom(0, "x", &[]).repeat(MAX_CHAPTERS + 1);
+    let edition = el(ebml::EDITION_ENTRY, &atoms);
+    let (chapters, events) = crate::testlog::capture(|| parse_chapters(&edition).unwrap());
+    assert_eq!(chapters.len(), MAX_CHAPTERS);
+    assert_eq!(warnings(&events, "hapters"), 1, "too many marks");
 }
 
 #[test]
 fn truncated_tags_before_cluster_still_opens() {
-    let mut tags = Vec::new();
-    ebml::write_id(&mut tags, ebml::TAGS).unwrap();
-    ebml::write_size(&mut tags, 1000).unwrap();
-    tags.extend_from_slice(&[0u8; 10]);
-    // Tags claims 1000 bytes but the file ends: no Cluster follows.
-    let mut bytes = synthetic_mkv("V_MPEG2", &[], &[]);
-    let cut = bytes.len() - 12; // drop the Cluster header (ID 4 + unknown size 8)
-    bytes.truncate(cut);
-    bytes.extend_from_slice(&tags);
-    assert!(probe_mkv(Cursor::new(bytes.clone())).is_ok());
-    let s = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(packetizer::FrameSource::info(&s).streams.len(), 1);
+    let tags = [head(ebml::TAGS, 1000), vec![0; 10]].concat();
+    let bytes = mkv(&[video_entry()], &tags);
+    assert!(probe_mkv(&bytes[..]).is_ok());
+    assert_eq!(open(bytes).info().streams.len(), 1);
 }
 
+// ── Languages and the default sound track ────────────────────
+
+// Every code names its ISO 639-2/T code: the bibliographic and the withdrawn ones discs carry,
+// two-letter codes and tags. A specific code keeps its own name; an unknown one stays itself.
 #[test]
-fn read_back_maps_mpeg1_and_av1_codec_ids() {
-    for (id, want) in [("V_MPEG1", Codec::Mpeg1), ("V_AV1", Codec::Av1)] {
-        let stream = MkvStream::open(Cursor::new(synthetic_mkv(id, &[], &[]))).unwrap();
-        match &packetizer::FrameSource::info(&stream).streams[0] {
-            titles::Stream::Video(v) => assert_eq!(v.codec, want, "{id}"),
-            _ => panic!("expected a video stream"),
-        }
-    }
-}
-
-#[test]
-fn blockless_block_group_is_counted_not_silent() {
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::BLOCK_GROUP).unwrap();
-    let mut body = Vec::new();
-    ebml::write_uint(&mut body, ebml::BLOCK_DURATION, 40).unwrap();
-    ebml::write_size(&mut cluster, body.len() as u64).unwrap();
-    cluster.extend_from_slice(&body);
-    let mut stream = MkvStream::open(Cursor::new(synthetic_mkv("V_MPEG2", &[], &cluster))).unwrap();
-    assert!(
-        packetizer::FrameSource::read(&mut stream)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(packetizer::FrameSource::errors(&stream), 1);
-    assert!(packetizer::FrameSource::lost_bytes(&stream) > 0);
-}
-
-#[test]
-fn default_audio_language_overrides_primary_normal_track_only() {
-    let audio = |pid: u16, lang: &str, secondary: bool, purpose: titles::LabelPurpose| {
-        titles::Stream::Audio(titles::AudioStream {
-            language: lang.into(),
-            secondary,
-            purpose,
-            ..audio_stream(pid, Codec::Ac3)
-        })
-    };
-    let mut title = h264_title();
-    title.streams.extend([
-        audio(0x1100, "eng", false, titles::LabelPurpose::Normal),
-        audio(0x1101, "deu", false, titles::LabelPurpose::Commentary),
-        audio(0x1102, "deu", true, titles::LabelPurpose::Normal),
-        audio(0x1103, "deu", false, titles::LabelPurpose::Normal),
-    ]);
-    title.codec_privates.extend([None, None, None, None]);
-
-    let defaults = |pref: Option<&str>| -> Vec<bool> {
-        let options = WriteOptions {
-            default_audio_language: pref,
-            ..Default::default()
-        };
-        let s = MkvStream::create(Box::new(Cursor::new(Vec::new())), &title, &options).unwrap();
-        pending_tracks(&s)
-            .iter()
-            .filter(|t| t.track_type == 2)
-            .map(|t| t.is_default)
-            .collect()
-    };
-
-    // None keeps the disc's first primary normal track (English).
-    assert_eq!(defaults(None), vec![true, false, false, false]);
-    // Matches ISO 639-1, 639-2/B, 639-2/T, and BCP-47; skips Commentary and secondary.
-    for tag in ["de", "ger", "deu", "de-DE"] {
-        assert_eq!(
-            defaults(Some(tag)),
-            vec![false, false, false, true],
-            "{tag}"
-        );
-    }
-    // Unmatched preference keeps disc default.
-    assert_eq!(defaults(Some("jpn")), vec![true, false, false, false]);
-}
-
-#[test]
-fn canonical_audio_lang_handles_bcp47_and_deprecated_codes() {
-    assert_eq!(canonical_audio_lang("de-DE"), "deu");
-    assert_eq!(canonical_audio_lang("pt_BR"), "por");
-    assert_eq!(canonical_audio_lang("scr"), "hrv");
-    assert_eq!(canonical_audio_lang("scc"), "srp");
-    assert_eq!(canonical_audio_lang("mol"), "ron");
-    assert_eq!(canonical_audio_lang("nob"), "nob");
-    assert_eq!(canonical_audio_lang("cmn"), "cmn");
-    assert_eq!(canonical_audio_lang("und"), "");
-}
-
-// Every ISO 639-2/B code and every withdrawn code discs carry names the same language as its
-// /T code. A specific code keeps its own name, and matches the general one.
-#[test]
-fn canonical_audio_lang_maps_every_bibliographic_and_withdrawn_code() {
+fn canonical_audio_lang_maps_every_code_to_one_name() {
     for (code, want) in [
         ("alb", "sqi"),
         ("arm", "hye"),
@@ -4563,6 +2149,12 @@ fn canonical_audio_lang_maps_every_bibliographic_and_withdrawn_code() {
         ("slo", "slk"),
         ("tib", "bod"),
         ("wel", "cym"),
+        ("nb", "nob"),
+        ("mo", "ron"),
+        ("de-DE", "deu"),
+        ("pt_BR", "por"),
+        ("qaa", "qaa"),
+        ("und", ""),
     ] {
         assert_eq!(canonical_audio_lang(code), want, "{code}");
         assert_eq!(canonical_audio_lang(&code.to_ascii_uppercase()), want);
@@ -4575,44 +2167,66 @@ fn canonical_audio_lang_maps_every_bibliographic_and_withdrawn_code() {
         ("nno", "nor"),
     ] {
         assert_eq!(canonical_audio_lang(code), code);
-        assert!(titles::language::same_language(code, general), "{code}");
+        assert!(language::same_language(code, general), "{code}");
     }
-    // Two-letter codes reach the same names; an unknown code stays itself.
-    assert_eq!(canonical_audio_lang("nb"), "nob");
-    assert_eq!(canonical_audio_lang("mo"), "ron");
-    assert_eq!(canonical_audio_lang("qaa"), "qaa");
 }
 
-// With no preference, or one nothing matches, a commentary, descriptive or secondary track
-// listed first gives the default flag to the first normal primary track; with none of those
-// in the title the disc's first primary track keeps it.
+fn default_flags(s: &MkvStream, kind: u64) -> Vec<bool> {
+    let of_kind = pending_tracks(s).iter().filter(|t| t.track_type == kind);
+    of_kind.map(|t| t.is_default).collect()
+}
+
+// The default flag of each sound track, given as (language, secondary, purpose).
+fn audio_defaults(audio: &[(&str, bool, LabelPurpose)], wanted: Option<&str>) -> Vec<bool> {
+    let streams = audio.iter().zip(0x1100..).map(|(track, pid)| {
+        let (language, secondary, purpose) = *track;
+        Stream::Audio(AudioStream {
+            language: language.into(),
+            secondary,
+            purpose,
+            ..audio_stream(pid, Codec::Ac3)
+        })
+    });
+    let options = WriteOptions {
+        default_audio_language: wanted,
+        ..Default::default()
+    };
+    let out = Box::new(SharedOut::default());
+    let s = MkvStream::create(out, &h264_title(streams), &options).unwrap();
+    default_flags(&s, ebml::TRACK_TYPE_AUDIO)
+}
+
+#[test]
+fn only_the_first_video_and_first_audio_track_are_default() {
+    let video = || Stream::Video(video_stream(0x1011, Codec::H264));
+    let (_, s) = writer(&title_of(vec![video(), video(), ac3(0x1100), ac3(0x1101)]));
+    for kind in [ebml::TRACK_TYPE_VIDEO, ebml::TRACK_TYPE_AUDIO] {
+        assert_eq!(default_flags(&s, kind), [true, false]);
+    }
+}
+
+#[test]
+fn the_wanted_language_takes_a_main_track_only() {
+    let audio = [
+        ("eng", false, LabelPurpose::Normal),
+        ("deu", false, LabelPurpose::Commentary),
+        ("deu", true, LabelPurpose::Normal),
+        ("deu", false, LabelPurpose::Normal),
+    ];
+    for wanted in [None, Some("jpn")] {
+        let flags = audio_defaults(&audio, wanted);
+        assert_eq!(flags, [true, false, false, false], "{wanted:?}");
+    }
+    for wanted in ["de", "ger", "deu", "de-DE"] {
+        let flags = audio_defaults(&audio, Some(wanted));
+        assert_eq!(flags, [false, false, false, true], "{wanted}");
+    }
+}
+
+// Where no wanted language decides, a track beside the main programme gives way to the first
+// normal one; a title without one keeps its first track.
 #[test]
 fn the_default_audio_flag_skips_a_leading_track_that_is_not_the_main_programme() {
-    use titles::LabelPurpose;
-    let defaults = |audio: &[(&str, bool, LabelPurpose)], pref: Option<&str>| -> Vec<bool> {
-        let mut title = h264_title();
-        for (i, &(lang, secondary, purpose)) in audio.iter().enumerate() {
-            title
-                .streams
-                .push(titles::Stream::Audio(titles::AudioStream {
-                    language: lang.into(),
-                    secondary,
-                    purpose,
-                    ..audio_stream(0x1100 + i as u16, Codec::Ac3)
-                }));
-            title.codec_privates.push(None);
-        }
-        let options = WriteOptions {
-            default_audio_language: pref,
-            ..Default::default()
-        };
-        let s = MkvStream::create(Box::new(Cursor::new(Vec::new())), &title, &options).unwrap();
-        pending_tracks(&s)
-            .iter()
-            .filter(|t| t.track_type == 2)
-            .map(|t| t.is_default)
-            .collect()
-    };
     for leading in [LabelPurpose::Commentary, LabelPurpose::Descriptive] {
         let audio = [
             ("eng", false, leading),
@@ -4620,496 +2234,71 @@ fn the_default_audio_flag_skips_a_leading_track_that_is_not_the_main_programme()
             ("eng", false, LabelPurpose::Normal),
             ("deu", false, LabelPurpose::Normal),
         ];
-        for pref in [None, Some("jpn"), Some("und")] {
-            assert_eq!(defaults(&audio, pref), [false, false, true, false]);
+        for wanted in [None, Some("jpn"), Some("und")] {
+            let flags = audio_defaults(&audio, wanted);
+            assert_eq!(flags, [false, false, true, false], "{wanted:?}");
         }
-        assert_eq!(defaults(&audio, Some("de")), [false, false, false, true]);
+        let flags = audio_defaults(&audio, Some("de"));
+        assert_eq!(flags, [false, false, false, true]);
     }
     let no_programme = [
         ("eng", false, LabelPurpose::Commentary),
         ("deu", false, LabelPurpose::Descriptive),
     ];
-    assert_eq!(defaults(&no_programme, None), [true, false]);
+    assert_eq!(audio_defaults(&no_programme, None), [true, false]);
 }
 
-// The requested code itself wins over the general language, and a different specific code of
-// that language never answers for it: Cantonese does not flag a Mandarin track.
 #[test]
 fn a_requested_default_audio_language_prefers_its_exact_code() {
-    let flagged = |langs: &[&str], pref: &str| -> usize {
-        let mut title = h264_title();
-        for (i, &lang) in langs.iter().enumerate() {
-            title
-                .streams
-                .push(titles::Stream::Audio(titles::AudioStream {
-                    language: lang.into(),
-                    ..audio_stream(0x1100 + i as u16, Codec::Ac3)
-                }));
-            title.codec_privates.push(None);
-        }
-        let options = WriteOptions {
-            default_audio_language: Some(pref),
-            ..Default::default()
-        };
-        let s = MkvStream::create(Box::new(Cursor::new(Vec::new())), &title, &options).unwrap();
-        let flags: Vec<bool> = pending_tracks(&s)
-            .iter()
-            .filter(|t| t.track_type == 2)
-            .map(|t| t.is_default)
-            .collect();
-        assert_eq!(flags.iter().filter(|&&d| d).count(), 1, "{langs:?} {pref}");
-        flags.iter().position(|&d| d).unwrap()
-    };
-    let cases: [(&[&str], &str, usize); 11] = [
+    for (languages, wanted, flags) in [
         // The exact code, wherever it is listed.
-        (&["cmn", "yue"], "yue", 1),
-        (&["zho", "yue"], "yue", 1),
-        (&["nob", "nno"], "nno", 1),
-        (&["nob", "nno"], "nn-NO", 1),
-        (&["cmn", "zho"], "chi", 1),
-        (&["cmn", "chi"], "zh", 1),
-        // Only another specific code: no match, the disc's first track stays.
-        (&["eng", "cmn"], "yue", 0),
-        (&["eng", "nob"], "nno", 0),
-        // The general language answers when the exact code is absent, both ways.
-        (&["eng", "zho"], "yue", 1),
-        (&["eng", "cmn"], "zho", 1),
-        (&["eng", "nno"], "no", 1),
-    ];
-    for (langs, pref, want) in cases {
-        assert_eq!(flagged(langs, pref), want, "{langs:?} {pref}");
+        (["cmn", "yue"], "yue", [false, true]),
+        (["zho", "yue"], "yue", [false, true]),
+        (["nob", "nno"], "nno", [false, true]),
+        (["nob", "nno"], "nn-NO", [false, true]),
+        (["cmn", "zho"], "chi", [false, true]),
+        (["cmn", "chi"], "zh", [false, true]),
+        // Another specific code is no match: Cantonese does not flag Mandarin.
+        (["eng", "cmn"], "yue", [true, false]),
+        (["eng", "nob"], "nno", [true, false]),
+        // Without the exact code the general language answers, both ways.
+        (["eng", "zho"], "yue", [false, true]),
+        (["eng", "cmn"], "zho", [false, true]),
+        (["eng", "nno"], "no", [false, true]),
+    ] {
+        let audio = languages.map(|l| (l, false, LabelPurpose::Normal));
+        let got = audio_defaults(&audio, Some(wanted));
+        assert_eq!(got, flags, "{languages:?} {wanted}");
     }
 }
 
-// A reader that counts the reads asked of it.
-struct CountReads {
-    cur: Cursor<Vec<u8>>,
-    reads: std::rc::Rc<std::cell::Cell<usize>>,
-}
+// ── Remux: what the source container declares ────────────────
 
-impl io::Read for CountReads {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.reads.set(self.reads.get() + 1);
-        io::Read::read(&mut self.cur, buf)
-    }
-}
-
-impl io::Seek for CountReads {
-    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-        io::Seek::seek(&mut self.cur, pos)
-    }
-}
-
-#[test]
-fn the_cue_probe_reads_in_blocks() {
-    let mut cues_body = Vec::new();
-    for i in 0..2000u64 {
-        let mut cp = Vec::new();
-        ebml::write_uint(&mut cp, ebml::CUE_TIME, i).unwrap();
-        cues_body.extend(master(ebml::CUE_POINT, &cp));
-    }
-    let cues = master(ebml::CUES, &cues_body);
-    let out = segment(&[&info_and_tracks(&[]), &cues]);
-    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
-    let probe = probe_mkv_with_cues(CountReads {
-        cur: Cursor::new(out),
-        reads: reads.clone(),
-    })
-    .unwrap();
-    assert!((probe.last_cue_secs.unwrap() - 1.999).abs() < 1e-9);
-    assert!(reads.get() < 200, "{} reads", reads.get());
-}
-
-// A dependent view that is not written is named in `undelivered_streams` and warned about.
-#[test]
-fn a_3d_title_whose_dependent_view_is_dropped_says_so() {
-    let run = |dep: Vec<u8>, dep_offset_ns: i64| {
-        crate::testlog::capture(|| {
-            let out = SharedOut::new();
-            let mut s =
-                MkvStream::create(Box::new(out), &mvc_title(), &Default::default()).unwrap();
-            for (i, pts) in [0i64, 41_708_333].into_iter().enumerate() {
-                s.write(&mvc_frame(0, pts, i == 0, vec![0x65, 0x88, i as u8]))
-                    .unwrap();
-                s.write(&mvc_frame(1, pts + dep_offset_ns, i == 0, dep.clone()))
-                    .unwrap();
-            }
-            s.finish().unwrap();
-            s.undelivered_streams()
-        })
-    };
-    let warned = |events: &[crate::testlog::CapturedEvent], text: &str| {
-        events
-            .iter()
-            .any(|e| e.level == tracing::Level::WARN && e.message().contains(text))
-    };
-
-    let (undelivered, events) = run(lp(&[&DEP_SLICE]), 0);
-    assert_eq!(undelivered, vec![1]);
-    assert!(warned(&events, "base-view (2D) only"));
-
-    let full = lp(&[&SUBSET_SPS, &DEP_PPS, &DEP_SLICE]);
-    let (undelivered, events) = run(full.clone(), 1_000_000);
-    assert_eq!(undelivered, vec![1]);
-    assert!(warned(&events, "did not pair"));
-
-    let (undelivered, _) = run(full, 0);
-    assert!(undelivered.is_empty());
-}
-
-// A Tracks element holding one H.264 video track.
-fn one_video_tracks() -> Vec<u8> {
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 1).unwrap();
-    ebml::write_string(&mut entry, ebml::CODEC_ID, ebml::CODEC_H264).unwrap();
-    master(ebml::TRACKS, &master(ebml::TRACK_ENTRY, &entry))
-}
-
-// The `is_default` of each audio track a remux of `source` would write.
-fn remuxed_audio_defaults(source: Vec<u8>) -> Vec<bool> {
-    let r = MkvStream::open(Cursor::new(source)).unwrap();
-    let s = MkvStream::create(Box::new(SharedOut::new()), r.info(), &Default::default()).unwrap();
-    pending_tracks(&s)
-        .iter()
-        .filter(|t| t.track_type == 2)
-        .map(|t| t.is_default)
-        .collect()
+// A writer for the title that `source` holds.
+fn remux(source: Vec<u8>) -> (SharedOut, MkvStream) {
+    writer(open(source).info())
 }
 
 #[test]
 fn a_remux_keeps_the_sources_default_audio_track() {
-    let flag = |v: u64| {
-        let mut b = Vec::new();
-        ebml::write_uint(&mut b, ebml::FLAG_DEFAULT, v).unwrap();
-        b
-    };
-    let (off, on) = (flag(0), flag(1));
-    let source = |first: &[u8], second: &[u8]| {
-        mkv_with_tracks(&[
-            (1, 1, ebml::CODEC_H264, &[]),
-            (2, 2, ebml::CODEC_AC3, first),
-            (3, 2, ebml::CODEC_AC3, second),
-        ])
-    };
-    assert_eq!(remuxed_audio_defaults(source(&off, &on)), [false, true]);
-    assert_eq!(remuxed_audio_defaults(source(&off, &off)), [true, false]);
-}
-
-// An H.264 source whose one video track has the Video children `video`.
-fn video_source(video: &[(u32, u64)]) -> Vec<u8> {
-    let mut children = Vec::new();
-    for &(id, v) in video {
-        ebml::write_uint(&mut children, id, v).unwrap();
-    }
-    mkv_with_track_extra(1, ebml::CODEC_H264, &master(ebml::VIDEO, &children))
-}
-
-#[test]
-fn a_remux_declares_the_sources_coded_size() {
-    type Size = (u64, u64);
-    type Written = (u32, u32, u32, u32);
-    let cases: [(Size, Option<Size>, Written); 5] = [
-        ((1920, 800), None, (1920, 800, 1920, 800)),
-        ((1280, 544), None, (1280, 544, 1280, 544)),
-        ((1440, 1080), Some((1920, 1080)), (1440, 1080, 1920, 1080)),
-        ((1920, 1088), None, (1920, 1088, 1920, 1088)),
-        ((720, 576), Some((1024, 576)), (720, 576, 1024, 576)),
-    ];
-    for ((w, h), display, want) in cases {
-        let mut video = vec![(ebml::PIXEL_WIDTH, w), (ebml::PIXEL_HEIGHT, h)];
-        if let Some((dw, dh)) = display {
-            video.extend([(ebml::DISPLAY_WIDTH, dw), (ebml::DISPLAY_HEIGHT, dh)]);
-        }
-        let r = MkvStream::open(Cursor::new(video_source(&video))).unwrap();
-        let s =
-            MkvStream::create(Box::new(SharedOut::new()), r.info(), &Default::default()).unwrap();
-        let t = &pending_tracks(&s)[0];
-        let got = (
-            t.pixel_width,
-            t.pixel_height,
-            t.display_width,
-            t.display_height,
-        );
-        assert_eq!(got, want, "{w}x{h}");
+    for (second, want) in [(1, [false, true]), (0, [true, false])] {
+        let (_, s) = remux(mkv(
+            &[
+                video_entry(),
+                entry(2, 2, ebml::CODEC_AC3, &uint(ebml::FLAG_DEFAULT, 0)),
+                entry(3, 2, ebml::CODEC_AC3, &uint(ebml::FLAG_DEFAULT, second)),
+            ],
+            &[],
+        ));
+        assert_eq!(default_flags(&s, ebml::TRACK_TYPE_AUDIO), want);
     }
 }
 
-// The bytes a remux of a 1080 source with these scan elements writes, one keyframe long.
-fn remux_scan_type(flag_interlaced: u64, field_order: u64) -> Vec<u8> {
-    let source = video_source(&[
-        (ebml::PIXEL_WIDTH, 1920),
-        (ebml::PIXEL_HEIGHT, 1080),
-        (ebml::FLAG_INTERLACED, flag_interlaced),
-        (ebml::FIELD_ORDER, field_order),
-    ]);
-    let r = MkvStream::open(Cursor::new(source)).unwrap();
-    let out = SharedOut::new();
-    let mut s = MkvStream::create(Box::new(out.clone()), r.info(), &Default::default()).unwrap();
-    s.write(&mvc_frame(0, 0, true, vec![0x65, 0x88])).unwrap();
-    s.finish().unwrap();
-    out.bytes()
-}
-
-#[test]
-fn a_remux_keeps_the_sources_field_order() {
-    for order in [1u64, 6] {
-        let out = remux_scan_type(1, order);
-        assert_eq!(muxed_field_order(&out), Some(order as u8));
-        assert_eq!(muxed_flag_interlaced(&out), Some(1));
-    }
-}
-
-#[test]
-fn probe_with_cues_rejects_a_file_cut_inside_its_cues() {
-    let mut cp = Vec::new();
-    ebml::write_uint(&mut cp, ebml::CUE_TIME, 3_000).unwrap();
-    let cues = master(ebml::CUES, &master(ebml::CUE_POINT, &cp));
-    let mut out = segment(&[&info_and_tracks(&[]), &cues]);
-    out.pop();
-    let e = probe_mkv_with_cues(Cursor::new(out)).unwrap_err();
-    assert!(is_mkv_source_invalid(&e), "{e:?}");
-}
-
-#[test]
-fn a_flood_of_empty_elements_does_not_cost_the_cue_probe_a_read_each() {
-    let out = segment(&[&info_and_tracks(&[]), &[0xEC, 0x80].repeat(20_000)]);
-    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
-    let probe = probe_mkv_with_cues(CountReads {
-        cur: Cursor::new(out),
-        reads: reads.clone(),
-    })
-    .unwrap();
-    assert_eq!(probe.last_cue_secs, None);
-    assert!(reads.get() < 3_000, "{} reads", reads.get());
-}
-
-#[test]
-fn mvc_merge_bounds_the_bytes_of_unpaired_dependents() {
-    let half = MAX_PENDING_BYTES / 2 + 1;
-    let mut m = empty_merge();
-    for pts in [1, 2] {
-        assert!(m.ingest(mvc_frame(2, pts, false, vec![0; half])).is_empty());
-    }
-    assert_eq!(m.waiting.len(), 1);
-    assert!(m.waiting.take(2).is_some());
-    assert_eq!(m.orphan_deps, 1);
-}
-
-#[test]
-fn mvc_merge_bounds_the_bytes_of_waiting_base_frames() {
-    let half = MAX_PENDING_BYTES / 2 + 1;
-    let mut m = empty_merge();
-    assert!(m.ingest(mvc_frame(0, 1, true, vec![0; half])).is_empty());
-    let out = m.ingest(mvc_frame(0, 2, false, vec![0; half]));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].0.pts, 1);
-    assert!(out[0].1.is_none());
-    assert_eq!(m.unpaired, 1);
-    assert_eq!(m.pending_base.len(), 1);
-}
-
-#[test]
-fn a_failed_late_codec_private_fails_the_later_finish() {
-    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let w = Flaky(SharedOut::new(), fail.clone());
-    let mut title = h264_title();
-    title.streams.push(titles::Stream::Audio(audio_stream(
-        0x1100,
-        titles::Codec::Aac,
-    )));
-    title.codec_privates.push(None);
-    let mut s = MkvStream::create(Box::new(w), &title, &Default::default()).unwrap();
-    s.write(&mvc_frame(0, 0, true, vec![0; 16])).unwrap();
-    fail.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(s.set_codec_private(1, &[0x11, 0x90]).is_err());
-    fail.store(false, std::sync::atomic::Ordering::SeqCst);
-    assert!(
-        s.write(&mvc_frame(0, 40_000_000, true, vec![0; 16]))
-            .is_err()
-    );
-    assert!(s.finish().is_err(), "a torn header must not finish as Ok");
-}
-
-#[test]
-fn chapters_past_a_limit_are_reported() {
-    let warnings = |events: &[crate::testlog::CapturedEvent]| {
-        events
-            .iter()
-            .filter(|e| e.level == tracing::Level::WARN && e.message().contains("hapters"))
-            .count()
-    };
-    let (body, events) = crate::testlog::capture(|| {
-        read_chapters_buf(&mut io::repeat(0), MAX_CHAPTERS_BYTES + 1).unwrap()
-    });
-    assert!(body.is_empty());
-    assert_eq!(warnings(&events), 1, "a too large element");
-
-    let atoms = atom(0, "x", &[]).repeat(MAX_CHAPTERS + 1);
-    let edition = el(ebml::EDITION_ENTRY, &atoms);
-    let (chapters, events) = crate::testlog::capture(|| parse_chapters(&edition).unwrap());
-    assert_eq!(chapters.len(), MAX_CHAPTERS);
-    assert_eq!(warnings(&events), 1, "too many marks");
-}
-
-#[test]
-fn a_progressive_source_gets_no_field_order() {
-    let out = remux_scan_type(2, 1);
-    assert_eq!(muxed_field_order(&out), None);
-    assert_eq!(muxed_flag_interlaced(&out), Some(2));
-}
-
-#[test]
-fn mvc_merge_keeps_one_base_frame_past_the_byte_limit() {
-    let mut m = empty_merge();
-    let big = vec![0; MAX_PENDING_BYTES + 1];
-    assert!(m.ingest(mvc_frame(0, 1, true, big)).is_empty());
-    assert_eq!(m.pending_base.len(), 1);
-    let out = m.ingest(mvc_frame(2, 1, false, vec![0x74]));
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].1.as_deref(), Some(&[0x74u8][..]));
-}
-
-// An audio-only header with no blocks.
-fn unusual_audio_mkv(codec_id: &str, bit_depth: Option<u64>, rate: f64, channels: u64) -> Vec<u8> {
-    let mut entry = Vec::new();
-    ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-    ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 2).unwrap();
-    ebml::write_string(&mut entry, ebml::CODEC_ID, codec_id).unwrap();
-    let mut audio = Vec::new();
-    ebml::write_uint(&mut audio, ebml::CHANNELS, channels).unwrap();
-    ebml::write_float(&mut audio, ebml::SAMPLING_FREQUENCY, rate).unwrap();
-    if let Some(d) = bit_depth {
-        ebml::write_uint(&mut audio, ebml::BIT_DEPTH, d).unwrap();
-    }
-    ebml::write_binary(&mut entry, ebml::AUDIO, &audio).unwrap();
-    let mut tracks = Vec::new();
-    ebml::write_binary(&mut tracks, ebml::TRACK_ENTRY, &entry).unwrap();
-    let mut out = Vec::new();
-    ebml::write_id(&mut out, ebml::EBML).unwrap();
-    ebml::write_size(&mut out, 0).unwrap();
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_binary(&mut out, ebml::TRACKS, &tracks).unwrap();
-    out
-}
-
-#[test]
-fn an_unusual_rate_and_channel_count_survive_a_remux() {
-    let rate = [&[0xB5u8, 0x88][..], &32_000f64.to_be_bytes()].concat();
-    for (source, data, want) in [
-        (
-            unusual_audio_mkv(ebml::CODEC_AC3, None, 32_000.0, 2),
-            vec![0x0B, 0x77],
-            rate,
-        ),
-        (
-            unusual_audio_mkv(ebml::CODEC_PCM_LE, Some(16), 48_000.0, 10),
-            vec![0u8; 30],
-            vec![0x9F, 0x81, 10],
-        ),
-    ] {
-        let title = MkvStream::open(Cursor::new(source)).unwrap().info().clone();
-        let out = SharedOut::new();
-        let mut sink =
-            MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-        sink.write(&av_frame(0, 0, true, data)).unwrap();
-        sink.finish().unwrap();
-        let bytes = out.bytes();
-        assert!(
-            bytes.windows(want.len()).any(|w| w == want),
-            "missing {want:02X?}"
-        );
-    }
-}
-
-// A gap in the timestamps is not part of the span the PCM depth is measured over.
-#[test]
-fn a_gap_after_the_first_pcm_block_does_not_lose_the_track() {
-    let block = [0x12u8, 0x34].repeat(960);
-    let mut blocks = vec![(0, block.clone())];
-    blocks.extend((0..20u64).map(|i| (2000 + 10 * i, block.clone())));
-    let bytes = pcm_mkv_blocks(ebml::CODEC_PCM_LE, None, &blocks);
-    let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(stream_codec(&s.info().streams[0]), Codec::Lpcm);
-    let frames = drain(&mut s);
-    assert_eq!(frames.len(), 21);
-    assert_eq!(frames[0].data.len(), 1920 / 2 * 3);
-}
-
-#[test]
-fn a_header_cut_inside_a_value_is_an_invalid_source() {
-    let mut info = Vec::new();
-    ebml::write_uint(&mut info, ebml::TIMESTAMP_SCALE, 1_000_000).unwrap();
-    let mut bytes = Vec::new();
-    ebml::write_id(&mut bytes, ebml::EBML).unwrap();
-    ebml::write_size(&mut bytes, 0).unwrap();
-    ebml::write_id(&mut bytes, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut bytes).unwrap();
-    ebml::write_binary(&mut bytes, ebml::INFO, &info).unwrap();
-    bytes.pop();
-    let e = probe_mkv(&bytes[..]).unwrap_err();
-    assert!(is_mkv_source_invalid(&e), "{e:?}");
-    let e = MkvStream::open(Cursor::new(bytes))
-        .err()
-        .expect("cut header");
-    assert!(is_mkv_source_invalid(&e), "{e:?}");
-}
-
-// With no sized Segment or Cluster, a known element running past the end is a cut.
-#[test]
-fn a_skip_past_eof_in_a_file_without_sizes_is_counted() {
-    let mut cluster = Vec::new();
-    ebml::write_id(&mut cluster, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut cluster).unwrap();
-    let block = [0x81u8, 0x00, 0x00, 0x80, 0xAA];
-    ebml::write_id(&mut cluster, ebml::SIMPLE_BLOCK).unwrap();
-    ebml::write_size(&mut cluster, block.len() as u64).unwrap();
-    cluster.extend_from_slice(&block);
-    ebml::write_id(&mut cluster, ebml::VOID).unwrap();
-    ebml::write_size(&mut cluster, 1024 * 1024).unwrap();
-    cluster.extend_from_slice(&block);
-
-    let bytes = mkv_with_track_and_cluster(1, 1, &cluster);
-    let mut stream = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert!(stream.read().unwrap().is_some(), "first frame reads");
-    assert!(stream.read().unwrap().is_none());
-    assert_eq!((stream.errors(), stream.lost_bytes()), (1, 1 << 20));
-}
-
-// SamplingFrequency defaults to 8000 Hz (RFC 9559 5.1.4.1.29.1); only PCM depends on it.
-#[test]
-fn pcm_without_a_rate_is_read_at_8000_hz() {
-    let file = |codec_id: &str| {
-        let mut entry = Vec::new();
-        ebml::write_uint(&mut entry, ebml::TRACK_NUMBER, 1).unwrap();
-        ebml::write_uint(&mut entry, ebml::TRACK_TYPE, 2).unwrap();
-        ebml::write_string(&mut entry, ebml::CODEC_ID, codec_id).unwrap();
-        ebml::write_binary(&mut entry, ebml::AUDIO, &[]).unwrap();
-        let mut tracks = Vec::new();
-        ebml::write_binary(&mut tracks, ebml::TRACK_ENTRY, &entry).unwrap();
-        let mut out = Vec::new();
-        ebml::write_id(&mut out, ebml::EBML).unwrap();
-        ebml::write_size(&mut out, 0).unwrap();
-        ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-        ebml::write_unknown_size(&mut out).unwrap();
-        ebml::write_binary(&mut out, ebml::TRACKS, &tracks).unwrap();
-        // 100 ms of 16-bit mono at 8000 Hz per block.
-        let mut block = vec![0x81, 0, 0, 0x80];
-        block.resize(4 + 1600, 0);
-        for i in 0..10u64 {
-            out.extend(cluster_with_simple_block(i * 100, &block));
-        }
-        out
-    };
-
-    let s = MkvStream::open(Cursor::new(file(ebml::CODEC_PCM_LE))).unwrap();
-    assert_eq!(stream_codec(&s.info().streams[0]), Codec::Lpcm);
-    let declared = &s.info().selection_evidence.declared[0];
-    assert_eq!(declared.sample_rate_hz, Some(8000));
-
-    let s = MkvStream::open(Cursor::new(file(ebml::CODEC_AC3))).unwrap();
-    assert_eq!(s.info().selection_evidence.declared[0].sample_rate_hz, None);
+// An H.264 source with these children in its Video master.
+fn video_source(children: &[(u32, u64)]) -> Vec<u8> {
+    let children = children.iter().flat_map(|&(id, v)| uint(id, v));
+    let video = el(ebml::VIDEO, &children.collect::<Vec<_>>());
+    mkv(&[entry(1, 1, ebml::CODEC_H264, &video)], &[])
 }
 
 // Pixel width and height, then display width and height, of the first track.
@@ -5123,20 +2312,80 @@ fn written_size(s: &MkvStream) -> (u32, u32, u32, u32) {
     )
 }
 
-fn video_title_with(
-    codec: Codec,
-    resolution: titles::Resolution,
-    aspect: Option<(u32, u32)>,
-    private: Vec<u8>,
-) -> titles::DiscTitle {
-    let mut t = h264_title();
-    if let titles::Stream::Video(v) = &mut t.streams[0] {
-        v.codec = codec;
-        v.resolution = resolution;
-        v.display_aspect = aspect;
+#[test]
+fn a_remux_declares_the_sources_coded_size() {
+    for ((width, height), display, want) in [
+        ((1920, 800), None, (1920, 800, 1920, 800)),
+        ((1280, 544), None, (1280, 544, 1280, 544)),
+        ((1440, 1080), Some((1920, 1080)), (1440, 1080, 1920, 1080)),
+        ((1920, 1088), None, (1920, 1088, 1920, 1088)),
+        ((720, 576), Some((1024, 576)), (720, 576, 1024, 576)),
+    ] {
+        let mut video = vec![(ebml::PIXEL_WIDTH, width), (ebml::PIXEL_HEIGHT, height)];
+        if let Some((width, height)) = display {
+            video.extend([(ebml::DISPLAY_WIDTH, width), (ebml::DISPLAY_HEIGHT, height)]);
+        }
+        let (_, s) = remux(video_source(&video));
+        assert_eq!(written_size(&s), want);
     }
-    t.codec_privates = vec![Some(private)];
-    t
+}
+
+#[test]
+fn a_remux_keeps_the_sources_field_order_unless_it_is_progressive() {
+    for (flag, order, want) in [(1, 1, Some(1)), (1, 6, Some(6)), (2, 1, None)] {
+        let (out, mut s) = remux(video_source(&[
+            (ebml::PIXEL_WIDTH, 1920),
+            (ebml::PIXEL_HEIGHT, 1080),
+            (ebml::FLAG_INTERLACED, flag),
+            (ebml::FIELD_ORDER, order),
+        ]));
+        s.write(&pes_frame(0, 0, true, vec![0x65, 0x88])).unwrap();
+        s.finish().unwrap();
+        let bytes = out.bytes();
+        let written = header_byte(&bytes, ebml::FLAG_INTERLACED);
+        assert_eq!(written.map(u64::from), Some(flag));
+        assert_eq!(header_byte(&bytes, ebml::FIELD_ORDER), want);
+    }
+}
+
+#[test]
+fn an_unusual_rate_and_channel_count_survive_a_remux() {
+    for (codec_id, audio, data, want) in [
+        (
+            ebml::CODEC_AC3,
+            audio_master(32_000.0, 2, None),
+            vec![0x0B, 0x77],
+            float(ebml::SAMPLING_FREQUENCY, 32_000.0),
+        ),
+        (
+            ebml::CODEC_PCM_LE,
+            audio_master(48_000.0, 10, Some(16)),
+            vec![0; 30],
+            uint(ebml::CHANNELS, 10),
+        ),
+    ] {
+        let (out, mut s) = remux(mkv(&[entry(1, 2, codec_id, &audio)], &[]));
+        s.write(&pes_frame(0, 0, true, data)).unwrap();
+        s.finish().unwrap();
+        let bytes = out.bytes();
+        assert!(bytes.windows(want.len()).any(|w| w == want), "{codec_id}");
+    }
+}
+
+// A FLAC track comes back as FLAC with its STREAMINFO.
+#[test]
+fn a_flac_track_survives_an_mkv_to_mkv_remux() {
+    let private = Some(b"fLaC\x80\x00\x00\x22streaminfo".to_vec());
+    let mut title = title_of(vec![Stream::Audio(audio_stream(0x1100, Codec::Flac))]);
+    title.codec_privates = vec![private.clone()];
+    for _pass in 0..2 {
+        let frame = pes_frame(0, 0, true, vec![0xFF, 0xF8, 0x69, 0x08]);
+        let s = open(mux(&title, &[frame]));
+        assert_eq!(codecs(&s), [Codec::Flac]);
+        assert_eq!(s.codec_private(0), private);
+        title = s.info().clone();
+        title.codec_privates = vec![s.codec_private(0)];
+    }
 }
 
 fn avcc_of_mbs(width_mbs: u32, height_map_units: u32) -> Vec<u8> {
@@ -5153,11 +2402,11 @@ fn avcc_of_mbs(width_mbs: u32, height_map_units: u32) -> Vec<u8> {
 #[test]
 fn a_track_states_the_size_its_codec_data_gives() {
     use titles::Resolution::{R576i, R1080i, R1080p, R2160p};
+    const FULL: (u32, u32, u32, u32) = (1920, 1080, 1920, 1080);
+    const ANAMORPHIC: (u32, u32, u32, u32) = (1440, 1080, 1920, 1080);
     let sps = packetizer::decode_ts::test_es::hevc_sps(0, &[(1, 0, 0)]);
-    let mut hvcc = vec![0u8; 22];
-    hvcc.extend_from_slice(&[1, 0x21, 0, 1]);
-    hvcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-    hvcc.extend_from_slice(&sps);
+    let sps_size = (sps.len() as u16).to_be_bytes();
+    let hvcc = [&[0; 22][..], &[1, 0x21, 0, 1], &sps_size, &sps].concat();
     let mpeg2_1440 = vec![
         0, 0, 1, 0xB3, 0x5A, 0x04, 0x38, 0x31, 0xFF, 0xFF, 0xE0, 0x18,
     ];
@@ -5165,307 +2414,44 @@ fn a_track_states_the_size_its_codec_data_gives() {
         0, 0, 1, 0xB3, 0x2D, 0x02, 0x40, 0x23, 0xFF, 0xFF, 0xE0, 0x18,
     ];
     let vc1_1440 = vec![0, 0, 1, 0x0F, 0xC1, 0x11, 0x2C, 0xF2, 0x1B];
-    let cases = [
+    let avc = avcc_of_mbs;
+    let wide = Some((12, 5));
+    let sd = (720, 576, 1024, 576);
+    for (row, (codec, resolution, display_aspect, private, want)) in [
         (
             Codec::H264,
             R1080p,
-            Some((12, 5)),
-            avcc_of_mbs(120, 50),
+            wide,
+            avc(120, 50),
             (1920, 800, 1920, 800),
         ),
-        (
-            Codec::H264,
-            R1080p,
-            None,
-            avcc_of_mbs(90, 68),
-            (1440, 1080, 1920, 1080),
-        ),
-        (Codec::Hevc, R2160p, None, hvcc, (1920, 1080, 1920, 1080)),
-        (
-            Codec::Mpeg2,
-            R1080i,
-            None,
-            mpeg2_1440,
-            (1440, 1080, 1920, 1080),
-        ),
-        (Codec::Vc1, R1080p, None, vc1_1440, (1440, 1080, 1920, 1080)),
-        (
-            Codec::H264,
-            R1080p,
-            None,
-            avcc_of_mbs(120, 50),
-            (1920, 1080, 1920, 1080),
-        ),
-        (
-            Codec::H264,
-            R1080p,
-            None,
-            avcc_of_mbs(120, 68),
-            (1920, 1080, 1920, 1080),
-        ),
-        (
-            Codec::H264,
-            R1080p,
-            None,
-            avcc_of_mbs(60, 68),
-            (1920, 1080, 1920, 1080),
-        ),
-        (
-            Codec::Mpeg2,
-            R576i,
-            Some((16, 9)),
-            mpeg2_sd.clone(),
-            (720, 576, 1024, 576),
-        ),
-        (
-            Codec::Mpeg2,
-            R1080i,
-            None,
-            mpeg2_sd,
-            (1920, 1080, 1920, 1080),
-        ),
-    ];
-    for (i, (codec, resolution, aspect, private, want)) in cases.into_iter().enumerate() {
-        let title = video_title_with(codec, resolution, aspect, private);
-        let s = MkvStream::create(Box::new(SharedOut::new()), &title, &Default::default()).unwrap();
-        assert_eq!(written_size(&s), want, "row {i}");
-    }
-}
-
-#[test]
-fn a_late_codec_private_sets_the_size() {
-    let mut title = h264_title();
-    title.codec_privates = vec![None];
-    let mut s = MkvStream::create(Box::new(SharedOut::new()), &title, &Default::default()).unwrap();
-    assert!(s.set_codec_private(0, &avcc_of_mbs(90, 68)).unwrap());
-    assert_eq!(written_size(&s), (1440, 1080, 1920, 1080));
-}
-
-#[test]
-fn seconds_of_sound_before_the_first_picture_are_kept() {
-    let out = SharedOut::new();
-    let mut title = h264_title();
-    title.streams.push(titles::Stream::Audio(audio_stream(
-        0x1100,
-        titles::Codec::Ac3,
-    )));
-    title.codec_privates.push(None);
-    let mut s = MkvStream::create(Box::new(out.clone()), &title, &Default::default()).unwrap();
-    for i in 0..5000i64 {
-        s.write(&av_frame(1, i * 1_000_000, true, vec![0xA0; 8]))
-            .unwrap();
-    }
-    s.write(&av_frame(0, 5_000_000_000, true, vec![0xB0; 8]))
-        .unwrap();
-    s.finish().unwrap();
-    let mut r = MkvStream::open(Cursor::new(out.bytes())).unwrap();
-    let mut sound = 0;
-    while let Some(f) = r.read().unwrap() {
-        sound += usize::from(f.track == 1);
-    }
-    assert_eq!(sound, 5000);
-}
-
-// A PCM track first heard after thousands of small blocks of another still resolves.
-#[test]
-fn a_pcm_track_after_thousands_of_small_blocks_resolves_its_depth() {
-    let mut bytes = video_then_pcm_header();
-    for i in 0..9000u64 {
-        bytes.extend(simple_block(1, i, &[0u8]));
-    }
-    let b16 = [0x12u8, 0x34].repeat(96 * 2);
-    for i in 0..30u64 {
-        bytes.extend(simple_block(2, 9000 + i * 2, &b16));
-    }
-    let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(stream_codec(&s.info().streams[1]), Codec::Lpcm);
-    let pcm = drain(&mut s).into_iter().filter(|f| f.track == 1).count();
-    assert_eq!(pcm, 30);
-}
-
-// VC-1 VfW frames wait for the next anchor: a read fault must not take them along.
-#[test]
-fn frames_read_ahead_of_a_fault_come_out_first() {
-    fn element(id: u32, body: &[u8]) -> Vec<u8> {
-        let mut v = Vec::new();
-        ebml::write_id(&mut v, id).unwrap();
-        ebml::write_size(&mut v, body.len() as u64).unwrap();
-        v.extend_from_slice(body);
-        v
-    }
-    let track = |num: u8, kind: u8, codec: &str, private: Option<&[u8]>| {
-        let mut body = Vec::new();
-        ebml::write_uint(&mut body, ebml::TRACK_NUMBER, u64::from(num)).unwrap();
-        ebml::write_uint(&mut body, ebml::TRACK_TYPE, u64::from(kind)).unwrap();
-        ebml::write_string(&mut body, ebml::CODEC_ID, codec).unwrap();
-        if let Some(p) = private {
-            ebml::write_binary(&mut body, ebml::CODEC_PRIVATE, p).unwrap();
-        }
-        element(ebml::TRACK_ENTRY, &body)
-    };
-    let block = |num: u8, ms: u8, data: &[u8]| {
-        let mut body = vec![0x80 | num, 0x00, ms, 0x80];
-        body.extend_from_slice(data);
-        element(ebml::SIMPLE_BLOCK, &body)
-    };
-    let mut bih = vec![0u8; 40];
-    bih[16..20].copy_from_slice(b"WVC1");
-
-    let mut out = element(ebml::EBML, &[]);
-    ebml::write_id(&mut out, ebml::SEGMENT).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    out.extend(element(ebml::INFO, &[]));
-    let tracks = [
-        track(1, 1, ebml::CODEC_VC1, Some(&bih)),
-        track(2, 2, ebml::CODEC_AC3, None),
+        (Codec::H264, R1080p, None, avc(90, 68), ANAMORPHIC),
+        (Codec::Hevc, R2160p, None, hvcc, FULL),
+        (Codec::Mpeg2, R1080i, None, mpeg2_1440, ANAMORPHIC),
+        (Codec::Vc1, R1080p, None, vc1_1440, ANAMORPHIC),
+        (Codec::H264, R1080p, None, avc(120, 50), FULL),
+        (Codec::H264, R1080p, None, avc(120, 68), FULL),
+        (Codec::H264, R1080p, None, avc(60, 68), FULL),
+        (Codec::Mpeg2, R576i, Some((16, 9)), mpeg2_sd.clone(), sd),
+        (Codec::Mpeg2, R1080i, None, mpeg2_sd, FULL),
     ]
-    .concat();
-    out.extend(element(ebml::TRACKS, &tracks));
-    ebml::write_id(&mut out, ebml::CLUSTER).unwrap();
-    ebml::write_unknown_size(&mut out).unwrap();
-    ebml::write_uint(&mut out, ebml::CLUSTER_TIMESTAMP, 0).unwrap();
-    let i_picture = [0, 0, 1, 0x0F, 0xC0, 0, 0, 0, 0, 0, 0, 0, 1, 0x0D, 0xC0];
-    out.extend(block(1, 0, &i_picture));
-    out.extend(block(2, 0, &[0xA1]));
-    out.extend(block(1, 40, &[0, 0, 1, 0x0D, 0x00]));
-    out.extend(block(2, 40, &[0xA2]));
+    .into_iter()
+    .enumerate()
+    {
+        let mut title = title_of(vec![Stream::Video(VideoStream {
+            resolution,
+            display_aspect,
+            ..video_stream(0x1011, codec)
+        })]);
+        title.codec_privates = vec![Some(private)];
+        assert_eq!(written_size(&writer(&title).1), want, "row {row}");
+    }
 
-    let mut stream = MkvStream::open(FailAfter { data: out, pos: 0 }).expect("opens");
-    let mut tracks_read = Vec::new();
-    let fault = loop {
-        match stream.read() {
-            Ok(Some(f)) => tracks_read.push(f.track),
-            Ok(None) => panic!("the fault must not end the stream"),
-            Err(e) => break e,
-        }
-    };
-    assert_eq!(tracks_read, [0, 1, 0, 1]);
-    assert_eq!(fault.kind(), io::ErrorKind::Other);
-}
-
-// A sound track whose every packet fell outside the clip marks is left empty: name it.
-#[test]
-fn a_sound_track_emptied_by_the_marks_is_named() {
-    use titles::{Codec, Stream};
-    let sound = |pid| Stream::Audio(audio_stream(pid, Codec::Ac3));
-    let mut title = h264_title();
-    title.streams.push(sound(0x1100));
-    title.streams.push(sound(0x1101));
-    title
-        .streams
-        .push(Stream::Subtitle(subtitle_stream(0x1200, Codec::Pgs)));
-    title.codec_privates.extend([None, None, None]);
-    title.clips = vec![clip("", 4_500_000, 9_000_000)];
-    let undelivered = |second_sound: bool| {
-        let mut s =
-            MkvStream::create(Box::new(SharedOut::new()), &title, &Default::default()).unwrap();
-        const SEC: i64 = 1_000_000_000;
-        for t in 100..=110 {
-            s.write(&av_frame(0, t * SEC, true, vec![0xB0; 8])).unwrap();
-            s.write(&av_frame(1, t * SEC, true, vec![0xA0; 8])).unwrap();
-        }
-        if second_sound {
-            s.write(&av_frame(2, 10 * SEC, true, vec![0xA1; 8]))
-                .unwrap();
-        }
-        s.write(&av_frame(3, 10 * SEC, true, vec![0x80, 0, 0]))
-            .unwrap();
-        s.finish().unwrap();
-        s.undelivered_streams()
-    };
-    assert_eq!(undelivered(true), [2]);
-    assert!(undelivered(false).is_empty(), "never sent is no loss");
-}
-
-// One sound frame stamped an hour early does not become the file's time 0.
-#[test]
-fn a_stray_early_sound_frame_does_not_move_the_file() {
-    const HOUR: i64 = 3_600_000_000_000;
-    let run = |next_byte: u64| {
-        let out = SharedOut::new();
-        let mut s = MkvStream::create(
-            Box::new(out.clone()),
-            &three_track_title(),
-            &Default::default(),
-        )
-        .unwrap();
-        for (track, pts, byte, data) in [
-            (1, 0, 0, vec![0xA0; 8]),
-            (1, 32_000_000, 2_000, vec![0xA1; 8]),
-            (1, HOUR, next_byte, vec![0xA2; 8]),
-            (0, HOUR, next_byte + 2_000, vec![0x11; 16]),
-        ] {
-            let mut f = av_frame(track, pts, true, data);
-            f.source = Some(packetizer::SourcePos::at_byte(byte));
-            s.write(&f).unwrap();
-        }
-        s.finish().unwrap();
-        drain(&mut MkvStream::open(Cursor::new(out.bytes())).unwrap())
-    };
-    let back = run(4_000);
-    assert_eq!(pts_of(&back, 0), vec![0]);
-    assert_eq!(pts_of(&back, 1), vec![0]);
-    // A real gap holds the other data of the file: the sound ahead of it stays.
-    assert_eq!(pts_of(&run(100_000_000), 0), vec![HOUR]);
-}
-
-// A dependent view in BlockAdditions is not read, so its record is not handed on either. One in
-// the Blocks themselves is.
-#[test]
-fn a_3d_track_read_back_has_a_plain_avcc() {
-    let avcc = vec![
-        1, 0x64, 0x00, 0x29, 0xFF, 0xE1, 0, 2, 0x67, 0x64, 1, 0, 1, 0x68,
-    ];
-    let read = |private: &[u8], mapped: bool| {
-        let mut extra = Vec::new();
-        ebml::write_binary(&mut extra, ebml::CODEC_PRIVATE, private).unwrap();
-        if mapped {
-            let map = ebml::start_master_buf(&mut extra, ebml::BLOCK_ADDITION_MAPPING).unwrap();
-            ebml::write_uint(&mut extra, ebml::BLOCK_ADD_ID_TYPE, 0x6D76_6343).unwrap();
-            ebml::end_master_buf(&mut extra, map).unwrap();
-        }
-        let bytes = mkv_with_track_extra(ebml::TRACK_TYPE_VIDEO, ebml::CODEC_H264, &extra);
-        MkvStream::open(Cursor::new(bytes))
-            .unwrap()
-            .codec_private(0)
-    };
-    let mut mvc = avcc.clone();
-    mvc.extend_from_slice(&[0, 0, 0, 11]);
-    mvc.extend_from_slice(b"mvcC");
-    mvc.extend_from_slice(&[1; 7]);
-    assert_eq!(read(&mvc, true), Some(avcc.clone()));
-    assert_eq!(read(&avcc, true), Some(avcc));
-    assert_eq!(read(&mvc, false), Some(mvc));
-}
-
-// Stripped headers are put back on every laced frame; empty frames must not multiply the file.
-#[test]
-fn stripped_headers_cannot_multiply_a_file() {
-    let parse = |prefix: usize, block: Vec<u8>, refused_left: &mut usize| {
-        let mut tracks = TrackTable::contiguous(1);
-        tracks.rows[0].decode = vec![Decode::Prefix(vec![0; prefix])];
-        let (kept, lost) =
-            parse_block_counted(block, 0, 1_000_000, &tracks, None, refused_left, &mut false)
-                .unwrap();
-        (kept.len(), lost.len())
-    };
-    // Xiph lacing: 256 empty frames.
-    let mut block = vec![0x81, 0, 0, 0x82, 255];
-    block.extend_from_slice(&[0; 255]);
-    let mut refused_left = 1 << 20;
-    assert_eq!(parse(65_536, block, &mut refused_left), (16, 240));
-    assert_eq!(refused_left, 0);
-    let mut plain = vec![0x81, 0, 0, 0x80];
-    plain.extend_from_slice(&[0; 200]);
-    assert_eq!(parse(4, plain, &mut refused_left), (1, 0));
-}
-
-#[test]
-fn lacing_split_never_panics() {
-    // All four lacing modes, including the reserved bit pattern.
-    crate::sweep::sweep("mkv_lacing", &[0x00], |b| {
-        for lacing in 0u8..=3 {
-            let _ = split_lacing(lacing, b);
-        }
-    });
+    // The codec data may also come after the title.
+    let (_, mut s) = writer(&title_of(vec![Stream::Video(video_stream(
+        0x1011,
+        Codec::H264,
+    ))]));
+    assert!(s.set_codec_private(0, &avcc_of_mbs(90, 68)).unwrap());
+    assert_eq!(written_size(&s), ANAMORPHIC);
 }

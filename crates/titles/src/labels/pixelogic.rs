@@ -209,10 +209,7 @@ fn parse_token(s: &str, unknown: &mut UnknownParts) -> Option<StreamLabel> {
             "SDLG" | "STRI" | "TXT" => is_subtitle = true,
             other if other.starts_with("PGSTREAM") => is_subtitle = true,
             region if REGIONS.contains(&region) => label.variant = part,
-            _ => {
-                tracing::debug!(?part, "pixelogic: unrecognized token component, skipping");
-                unknown.record(&part);
-            }
+            _ => unknown.record(&part),
         }
     }
 

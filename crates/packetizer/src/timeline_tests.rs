@@ -505,12 +505,10 @@ fn a_full_pass_over_the_real_table_is_monotonic_and_totals_correctly() {
     }
     assert!(placed > 400, "most frames must be placed, got {placed}");
     let span = last.expect("last") - first.expect("first");
-    // Within one clip's frame spacing of the declared duration.
-    let slack = declared / 40;
-    assert!(
-        (span - declared).abs() <= slack,
-        "output span {span} differs from declared {declared} by more than {slack}"
-    );
+    // Short of the declared duration by the last clip's last frame, one spacing of that clip.
+    let end = clips.last().expect("a clip");
+    let len = mpls_ticks_to_ns(end.out_time) - mpls_ticks_to_ns(end.in_time);
+    assert_eq!(span, declared - len + len * 39 / 40);
 }
 
 /// A heavily branched title — the hoard has discs with 900 PlayItems —
@@ -1224,6 +1222,98 @@ fn frames_arriving_before_their_epochs_video_ride_a_provisional_offset() {
     assert_eq!(a3 - a2, step, "the run continues across the handover");
 }
 
+// Program streams give their video late: the track has played past the frontier when its
+// clock restarts.
+#[test]
+fn an_early_frame_continues_after_its_own_track_when_the_video_lags() {
+    let mut tc = ten_minutes_in();
+    let end = 600 * S + S / 2;
+    assert_eq!(adj_other(&mut tc, end), end);
+    let first = end + DISCONTINUITY_GAP_NS;
+    assert_eq!(adj_other(&mut tc, 0), first);
+    assert_eq!(adj_other(&mut tc, 32_000_000), first + 32_000_000);
+
+    // A last output far past the video had a damaged time: nothing continues after it.
+    let mut tc = ten_minutes_in();
+    adj_other(&mut tc, 5000 * S);
+    assert_eq!(adj_other(&mut tc, 590 * S), 600 * S + DISCONTINUITY_GAP_NS);
+}
+
+// Two joins without a picture between them: the second clip's sound follows the first's.
+#[test]
+fn a_second_restart_before_any_video_continues_after_the_first() {
+    let mut tc = ten_minutes_in();
+    adj_other(&mut tc, 599 * S);
+    let clip2 = 600 * S + DISCONTINUITY_GAP_NS;
+    for s in 0..=10 {
+        assert_eq!(adj_other(&mut tc, s * S), clip2 + s * S);
+    }
+    let clip3 = clip2 + 10 * S + DISCONTINUITY_GAP_NS;
+    for s in 0..=5 {
+        assert_eq!(adj_other(&mut tc, s * S), clip3 + s * S);
+    }
+    // One damaged time far back, then one far ahead: the clock returns to its place.
+    let back = clip3 + 5 * S + DISCONTINUITY_GAP_NS;
+    for (raw, want) in [
+        (0, back),
+        (6 * S, clip3 + 6 * S),
+        (100 * S, clip3 + 100 * S),
+        (7 * S, clip3 + 7 * S),
+    ] {
+        assert_eq!(adj_other(&mut tc, raw), want, "raw {raw}");
+    }
+    assert_eq!(tc.offset_ns, 0);
+}
+
+// The last frame of a sparse track was of the clip before the last one.
+#[test]
+fn an_early_frame_does_not_wait_for_a_frame_of_an_older_clip() {
+    let mut tc = TimelineContinuity::new();
+    for i in 0..=12 {
+        adj_video(&mut tc, i * S);
+    }
+    assert_eq!(adj_other(&mut tc, 11 * S), 11 * S);
+    for i in 0..=5 {
+        adj_video(&mut tc, i * S);
+    }
+    let end = 17 * S + DISCONTINUITY_GAP_NS;
+    assert_eq!(tc.high_ns, Some(end));
+    assert_eq!(adj_other(&mut tc, S / 2), end + DISCONTINUITY_GAP_NS);
+}
+
+// The last frame of the older clip came after the next clip's first picture.
+#[test]
+fn an_early_frame_does_not_wait_for_a_straggler() {
+    let mut tc = TimelineContinuity::new();
+    for i in 0..=8 {
+        adj_video(&mut tc, i * S);
+    }
+    adj_other(&mut tc, 7 * S);
+    adj_video(&mut tc, 0);
+    let late = 7 * S + S / 2;
+    assert_eq!(adj_other(&mut tc, late), late);
+    for i in 1..=5 {
+        adj_video(&mut tc, i * S);
+    }
+    assert_eq!(adj_other(&mut tc, 0), 13 * S + 2 * DISCONTINUITY_GAP_NS);
+}
+
+// The sound of a clip without pictures also passes through the times an old clip ended at.
+#[test]
+fn a_restarted_track_is_no_straggler_of_an_old_epoch() {
+    let mut tc = TimelineContinuity::new();
+    for end in [5, 600] {
+        for i in 0..=end {
+            adj_video(&mut tc, i * S);
+        }
+    }
+    adj_other(&mut tc, 599 * S);
+    let clip3 = 605 * S + 2 * DISCONTINUITY_GAP_NS;
+    for s in 0..=8 {
+        assert_eq!(adj_other(&mut tc, s * S), clip3 + s * S);
+    }
+}
+
 /// A provisional must not outlive its epoch: once the video has retired an
 /// epoch, later frames of that track take the real offset. Otherwise a track
 /// would drift away from every other one for the rest of the title.
@@ -1311,6 +1401,23 @@ fn a_straggler_from_an_epoch_before_last_is_still_placed() {
         raw,
         "the straggler belongs to epoch 0, which one previous offset could not name"
     );
+}
+
+// A time in the tail of two epochs belongs to the newest, which ended last.
+#[test]
+fn a_straggler_goes_to_the_newest_epoch_it_fits() {
+    let mut tc = TimelineContinuity::new();
+    for end in [10, 12] {
+        for i in 0..=end {
+            adj_video(&mut tc, i * S);
+        }
+    }
+    adj_video(&mut tc, 0);
+    let raw = 9 * S + 900_000_000;
+    let second = 10 * S + DISCONTINUITY_GAP_NS;
+    assert_eq!(adj_other(&mut tc, raw), second + raw);
+    // Too early for the tail of the second.
+    assert_eq!(adj_other(&mut tc, 8 * S), 8 * S);
 }
 
 // A saturated frontier (`high_ns` at `i64::MAX`, from a hostile mkv:// timestamp) must not
@@ -1418,6 +1525,27 @@ fn a_b_picture_before_a_contiguous_join_is_kept() {
         out[1] < out[2] && out[2] < out[0] && out[0] < out[3],
         "{out:?}"
     );
+}
+
+// Marks alone: one damaged time inside the marks moves one frame, not the track.
+#[test]
+fn one_damaged_time_inside_the_marks_does_not_strand_a_track() {
+    let list: Vec<Marks> = (0..10u32)
+        .map(|i| (i * 4_500_000, (i + 1) * 4_500_000, None))
+        .collect();
+    let mut plan = SeamPlan::from_clips(&marked(&list)).expect("plan");
+    let t = 30_000_000;
+    // In a later clip, and later in the same one.
+    for (track, far) in [(1, 500 * S + S / 2), (2, 90 * S), (4, 59 * S + S / 2)] {
+        for raw in [50 * S, far, 50 * S + t, 50 * S + 2 * t, 150 * S] {
+            assert_eq!(plan.place(raw, track, false, None), Some(raw), "{track}");
+        }
+    }
+    // The track's first frame.
+    for raw in [500 * S + S / 2, t, 2 * t] {
+        assert_eq!(plan.place(raw, 3, false, None), Some(raw));
+    }
+    assert_eq!(plan.dropped_total(), 0);
 }
 
 #[test]
@@ -1576,6 +1704,28 @@ fn a_gop_stamped_far_back_does_not_shift_the_rest() {
     assert!(tc.epoch_offsets.is_empty(), "{:?}", tc.epoch_offsets);
 }
 
+// No sound comes between the damaged picture and the next: the next one is proof enough.
+#[test]
+fn one_picture_stamped_far_back_needs_no_witness() {
+    for sound in [false, true] {
+        let mut tc = TimelineContinuity::new();
+        adj_video(&mut tc, BASE);
+        if sound {
+            adj_other(&mut tc, BASE);
+        }
+        for i in 1..100 {
+            let (raw, want) = if i == 40 {
+                (0, BASE + 39 * T + DISCONTINUITY_GAP_NS)
+            } else {
+                (BASE + i * T, BASE + i * T)
+            };
+            assert_eq!(adj_video(&mut tc, raw), want, "picture {i}");
+        }
+        assert_eq!(tc.offset_ns, 0);
+        assert!(tc.epoch_offsets.is_empty(), "{:?}", tc.epoch_offsets);
+    }
+}
+
 #[test]
 fn a_gop_stamped_five_seconds_late_does_not_shift_the_rest() {
     let mut tc = TimelineContinuity::new();
@@ -1604,6 +1754,25 @@ fn an_audio_tail_past_its_video_stays_in_its_clip() {
         let raw = BASE + (40 + k) * T;
         assert_eq!(adj_other(&mut tc, raw), raw, "tail frame {k}");
     }
+}
+
+// The first track's new clip settles that the join is real; the second's tail comes after it.
+#[test]
+fn a_second_tracks_audio_tail_past_its_video_stays_in_its_clip() {
+    let mut tc = TimelineContinuity::new();
+    for i in 0..40 {
+        adj_video(&mut tc, BASE + i * T);
+        for track in [1, 2] {
+            tc.adjust(BASE + i * T, false, track);
+        }
+    }
+    adj_video(&mut tc, 0);
+    let tail = BASE + 40 * T;
+    assert_eq!(tc.adjust(tail, false, 1), tail);
+    let first = BASE + 39 * T + DISCONTINUITY_GAP_NS;
+    assert_eq!(tc.adjust(0, false, 1), first);
+    assert_eq!(tc.adjust(tail, false, 2), tail);
+    assert_eq!(tc.adjust(0, false, 2), first);
 }
 
 #[test]
@@ -1725,13 +1894,15 @@ fn a_picture_on_an_out_mark_of_any_tick_is_kept() {
 // Stills seconds apart reach the intro's end time too: that is no return from damage.
 #[test]
 fn stills_after_an_intro_are_not_damage() {
-    for audio in [false, true] {
+    // The last intro is as long as a still is shown.
+    for (audio, pictures) in [(false, 500), (true, 500), (false, 125)] {
         let mut tc = TimelineContinuity::new();
         let mut last = i64::MIN;
-        let intro = (0..500).map(|i| (i * T, 1));
+        let intro = (0..pictures).map(|i| (i * T, 1));
         let stills = (0..40).map(|k| (k * 5 * S, 10));
         for (raw, sounds) in intro.chain(stills) {
-            let video = adj_video(&mut tc, raw);
+            let video = tc.map_picture(raw, true, 0, true, None, Some(pic(true)));
+            let video = video.expect("no marks drop it");
             assert!(
                 video >= last,
                 "audio {audio}: raw {raw} stepped back to {video}"
@@ -1743,7 +1914,8 @@ fn stills_after_an_intro_are_not_damage() {
                 }
             }
         }
-        assert_eq!(tc.offset_ns, 19_961_000_000, "audio {audio}");
+        let end = (pictures - 1) * T + DISCONTINUITY_GAP_NS;
+        assert_eq!(tc.offset_ns, end, "audio {audio}");
     }
 }
 
@@ -1974,6 +2146,44 @@ fn leading_pictures_lost_to_a_damaged_leading_reference_are_counted() {
     }
     let cursors = &tc.seams.as_ref().expect("plan").cursors;
     assert_eq!(cursors.iter().map(|c| c.damaged).sum::<u64>(), 3);
+}
+
+// Damaged times inside the marks are placed as they are, but counted, and the frontier returns.
+#[test]
+fn a_damaged_time_inside_the_marks_is_counted_and_taken_back() {
+    let marks = (0, 7200 * 45_000, Some((0, 1_000_000)));
+    let at = |i: i64| 100 * S + i * T;
+    // Pictures with a damaged time and that time, whether the later ones are all 20 s ahead, and
+    // what is taken back.
+    for (bad, time, gap, want) in [
+        (1, 5000 * S, false, (1, Some(at(19)), at(39))),
+        (3, 5000 * S, false, (3, Some(at(19)), at(39))),
+        (1, 105 * S, false, (1, Some(at(19)), at(39))),
+        (1, 5 * S, false, (1, None, at(39))),
+        (0, 0, true, (0, None, at(39) + 20 * S)),
+    ] {
+        let mut tc = TimelineContinuity::with_clips(&marked(&[marks]));
+        for i in 0..40i64 {
+            let raw = if (20..20 + bad).contains(&i) {
+                time + i * T
+            } else if gap && i >= 20 {
+                at(i) + 20 * S
+            } else {
+                at(i)
+            };
+            let byte = Some(i as u64 * 100);
+            let out = tc.map_picture(raw, true, 0, true, byte, Some(pic(i == 0)));
+            assert_eq!(out, Some(raw), "picture {i}");
+        }
+        let lost = crate::LostUnits::default();
+        tc.report_damaged(None, Some(&lost));
+        let high = tc.high_ns.expect("frontier");
+        assert_eq!(
+            (lost.get(), tc.take_damaged_above(), high),
+            want,
+            "{bad} damaged at {time}"
+        );
+    }
 }
 
 // Marks that trim the file at both ends, the IN mid-GOP, count nothing as damage.

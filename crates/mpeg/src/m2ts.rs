@@ -14,7 +14,8 @@ fn lpcm_bd_header(a: &titles::AudioStream, cp: Option<&[u8]>) -> Option<[u8; 2]>
 }
 
 /// Why [`M2tsStream`] leaves stream `i` of `title` out, if it does: an AAC or LPCM track that it
-/// cannot re-frame, or VC-1 with no start codes.
+/// cannot re-frame, or VC-1 with no start codes. The sink itself also leaves out MPEG-2
+/// extension tracks and tracks for which no PID is free, see [`M2tsStream::create`].
 pub fn fit_refusal(title: &DiscTitle, i: usize) -> Option<packetizer::SkipReason> {
     let cp = title.codec_privates.get(i).and_then(|c| c.as_deref());
     match title.streams.get(i)? {
@@ -121,11 +122,13 @@ pub struct M2tsStream {
     ref_video: Option<usize>,
     /// Frames the timeline placed (the denominator for its drop count).
     frames_mapped: u64,
-    // Per input track: AAC units too long for ADTS, and whether any unit was written.
+    // Per input track: AAC units too long for ADTS, and whether any unit went to the muxer.
     too_long: Vec<u64>,
     written: Vec<bool>,
     // The mux's counters, told at finish what was left out.
     lost: Option<packetizer::LostUnits>,
+    // Whether `finish()` succeeded, once it ran; `Some(false)` from a failed write on.
+    ended: Option<bool>,
 }
 
 impl M2tsStream {
@@ -283,6 +286,7 @@ impl M2tsStream {
             too_long: vec![0; title.streams.len()],
             written: vec![false; title.streams.len()],
             lost: None,
+            ended: None,
         })
     }
 
@@ -303,7 +307,7 @@ impl packetizer::FrameSink for M2tsStream {
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        self.finish_inner()
+        packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
     }
 
     // A video config that comes late still goes in ahead of the first keyframe.
@@ -323,14 +327,18 @@ impl packetizer::FrameSink for M2tsStream {
 
     fn undelivered_streams(&self) -> Vec<usize> {
         // LPCM/AAC BD-TS can't carry and VC-1 Simple/Main (known from create), MPEG-2 extension
-        // tracks whose packets arrived, and video that never reached a keyframe.
+        // tracks whose packets arrived, video that never reached a keyframe, and tracks whose
+        // every frame fell outside the clip marks.
         let mut out: Vec<usize> = (0..self.route.len())
             .filter(|&i| {
                 let cut = match self.route[i] {
                     None => !self.excluded.contains(i),
                     Some((out, _)) => self.muxer.never_armed(out) || self.muxer.all_cut(out),
                 };
-                cut || (self.too_long[i] > 0 && !self.written[i])
+                let emptied = self.ended.is_some()
+                    && !matches!(self.disc_title.streams[i], DiscStream::Subtitle(_))
+                    && self.timeline.dropped_for(&[i]) > 0;
+                cut || (!self.written[i] && (self.too_long[i] > 0 || emptied))
             })
             .chain(self.excluded.seen())
             .collect();
@@ -341,9 +349,22 @@ impl packetizer::FrameSink for M2tsStream {
 }
 
 impl M2tsStream {
+    // `place_frame`. What a failed write cut short cannot be made whole by what follows.
+    fn write_frame(&mut self, frame: &packetizer::Frame, owned: Option<Vec<u8>>) -> io::Result<()> {
+        if self.ended.is_some() {
+            return Err(packetizer::Error::Closed.into());
+        }
+        let r = self.place_frame(frame, owned);
+        // A frame of no known track wrote nothing.
+        if r.is_err() && frame.track < self.route.len() {
+            self.ended = Some(false);
+        }
+        r
+    }
+
     // One frame; `owned` is its payload when the caller gave it up (then `frame.data` is
     // empty and unread), so a frame the muxer's start-up hold keeps is moved, not copied.
-    fn write_frame(&mut self, frame: &packetizer::Frame, owned: Option<Vec<u8>>) -> io::Result<()> {
+    fn place_frame(&mut self, frame: &packetizer::Frame, owned: Option<Vec<u8>>) -> io::Result<()> {
         let data: &[u8] = owned.as_deref().unwrap_or(&frame.data);
         if self.excluded.drop_frame(frame.track) {
             return Ok(());
@@ -377,6 +398,7 @@ impl M2tsStream {
             Some(None) => Ok(()),
             // Parser output is plain PCM (16 or 24-bit); BD-TS needs the BD LPCM framing back.
             Some(Some((track, Repack::Lpcm(header)))) => {
+                self.written[frame.track] = true;
                 for (offset_ns, payload) in packetizer::codec::lpcm::bd_payloads(data, header) {
                     self.muxer.write_frame_owned(
                         track,
@@ -397,14 +419,17 @@ impl M2tsStream {
                 self.muxer
                     .write_frame_owned(track, pts, frame.keyframe, adts)
             }
-            Some(Some((track, Repack::Verbatim))) => match owned {
-                Some(data) => self
-                    .muxer
-                    .write_frame_owned(track, pts, frame.keyframe, data),
-                None => self
-                    .muxer
-                    .write_frame(track, pts, frame.keyframe, &frame.data),
-            },
+            Some(Some((track, Repack::Verbatim))) => {
+                self.written[frame.track] = true;
+                match owned {
+                    Some(data) => self
+                        .muxer
+                        .write_frame_owned(track, pts, frame.keyframe, data),
+                    None => self
+                        .muxer
+                        .write_frame(track, pts, frame.keyframe, &frame.data),
+                }
+            }
             // Out of range: let the muxer report its usual error.
             None => self
                 .muxer

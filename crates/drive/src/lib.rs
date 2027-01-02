@@ -21,8 +21,8 @@ pub use identity::DriveId;
 
 #[cfg(test)]
 #[allow(dead_code)]
-#[path = "../../../src/spec/mod.rs"]
+#[path = "../../../tests/spec/mod.rs"]
 mod spec;
 #[cfg(test)]
-#[path = "../../../src/testlog.rs"]
+#[path = "../../../tests/testlog.rs"]
 mod testlog;

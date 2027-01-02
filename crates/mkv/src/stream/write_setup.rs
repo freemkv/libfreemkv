@@ -169,6 +169,7 @@ impl WaitingDeps {
 }
 
 /// State for folding the MVC dependent (right-eye) view into the base track.
+#[derive(Default)]
 pub(super) struct MvcMerge {
     /// `title.streams` index of the base (left-eye) video stream.
     pub(super) base_stream_idx: usize,
@@ -253,39 +254,35 @@ impl MvcMerge {
     /// Emit base frames from the FIFO front once each has its dependent attached,
     /// or flush the oldest unpaired base as a plain Block when the window is full.
     fn drain_ready(&mut self, out: &mut Vec<(packetizer::Frame, Option<Vec<u8>>)>) {
-        loop {
-            let front_ready = self
-                .pending_base
-                .front()
-                .map(|pb| pb.additional.is_some())
-                .unwrap_or(false);
-            let full = self.pending_base.len() > MVC_PAIR_WINDOW
-                || (self.pending_base.len() > 1 && self.base_bytes() > MAX_PENDING_BYTES);
-            if (front_ready || full)
-                && let Some(pb) = self.pending_base.pop_front()
-            {
-                if pb.additional.is_some() {
-                    self.paired += 1;
-                } else {
-                    self.unpaired += 1;
-                }
-                out.push((pb.frame, pb.additional));
-                continue;
-            }
-            break;
+        while self
+            .pending_base
+            .front()
+            .is_some_and(|pb| pb.additional.is_some())
+            || self.pending_base.len() > MVC_PAIR_WINDOW
+            || (self.pending_base.len() > 1 && self.base_bytes() > MAX_PENDING_BYTES)
+        {
+            self.release(out);
         }
+    }
+
+    // Emit the oldest base frame.
+    fn release(&mut self, out: &mut Vec<(packetizer::Frame, Option<Vec<u8>>)>) {
+        let Some(pb) = self.pending_base.pop_front() else {
+            return;
+        };
+        if pb.additional.is_some() {
+            self.paired += 1;
+        } else {
+            self.unpaired += 1;
+        }
+        out.push((pb.frame, pb.additional));
     }
 
     /// Flush every remaining buffered base frame (unpaired → plain Block) at EOF.
     pub(super) fn flush(&mut self) -> Vec<(packetizer::Frame, Option<Vec<u8>>)> {
         let mut out = Vec::new();
-        for pb in self.pending_base.drain(..) {
-            if pb.additional.is_some() {
-                self.paired += 1;
-            } else {
-                self.unpaired += 1;
-            }
-            out.push((pb.frame, pb.additional));
+        while !self.pending_base.is_empty() {
+            self.release(&mut out);
         }
         self.orphan_deps += std::mem::take(&mut self.waiting).len() as u64;
         out
@@ -320,33 +317,12 @@ pub(super) fn emit_to_muxer(
 // and PPS (type 8) that populate the `mvcC` record. `Some` only when both are
 // found; `None` otherwise (serializer then emits no mvcC mapping and logs it).
 pub(super) fn extract_mvc_params(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut subset_sps: Option<Vec<u8>> = None;
-    let mut pps: Option<Vec<u8>> = None;
-    let mut i = 0usize;
-    while i + 4 <= data.len() {
-        let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
-        i += 4;
-        // A zero-length NAL (a stray length prefix) is skipped, not fatal — the
-        // subset SPS / PPS may still follow. A length that runs past the buffer
-        // end IS unrecoverable (the NAL can't be read), so stop there.
-        if len == 0 {
-            continue;
-        }
-        let Some(end) = i.checked_add(len).filter(|&e| e <= data.len()) else {
-            break;
-        };
-        let nal = &data[i..end];
-        i = end;
-        match nal[0] & 0x1F {
-            15 if subset_sps.is_none() => subset_sps = Some(nal.to_vec()),
-            8 if pps.is_none() => pps = Some(nal.to_vec()),
-            _ => {}
-        }
-        if subset_sps.is_some() && pps.is_some() {
-            break;
-        }
-    }
-    Some((subset_sps?, pps?))
+    let first = |kind: u8| {
+        (packetizer::hevc::prefixed_nals(data, 4))
+            .find(|(_, nal)| nal[0] & 0x1F == kind)
+            .map(|(_, nal)| nal.to_vec())
+    };
+    Some((first(15)?, first(8)?))
 }
 
 // Set a video track's `FieldOrder` from the MEASURED coding of the first coded picture — the
@@ -356,9 +332,6 @@ pub(super) fn apply_coding_to_track(
     coding: Option<packetizer::codec::PictureInfo>,
     video_picture_seen: bool,
 ) {
-    // HDR10 static metadata measured from the bitstream (HEVC SEI), applied for any
-    // track type once the mastering-display SEI was seen. `None` (SDR/no-SEI) leaves
-    // the track's `hdr10` untouched -> omitted.
     if let Some(h) = coding.and_then(|c| c.hdr10()) {
         track.hdr10 = Some(h);
     }
@@ -369,9 +342,7 @@ pub(super) fn apply_coding_to_track(
     match coding.and_then(|c| c.field_order()) {
         Some(FieldOrder::Tff) => track.field_order = ebml::FIELD_ORDER_TFF,
         Some(FieldOrder::Bff) => track.field_order = ebml::FIELD_ORDER_BFF,
-        // Measured progressive: no field order (UNDETERMINED, not a guess), and
-        // the track is not interlaced — the DECLARED 480i/576i from the IFO is
-        // superseded by the coded picture, exactly as TFF/BFF override it above.
+        // The coded picture overrides the declared 480i/576i, as it does above.
         Some(FieldOrder::Progressive) => {
             track.field_order = ebml::FIELD_ORDER_UNDETERMINED;
             tracing::debug!(
@@ -394,9 +365,7 @@ pub(super) fn apply_coding_to_track(
             track.field_order = ebml::FIELD_ORDER_UNDETERMINED;
         }
         None => {
-            // No video picture was ever measured (empty title finalized with no
-            // frames, or a cap-triggered build before the first video frame).
-            // Coding is legitimately absent, not a parser defect — log quietly.
+            // An empty title, or a build before the first video frame: no parser defect.
             tracing::debug!(
                 target: "mkv",
                 "interlaced video track activated with no video picture \
@@ -414,27 +383,26 @@ fn set_picture(track: &mut MkvTrack, (w, h): (u32, u32), (an, ad): (u32, u32)) {
     (track.display_width, track.display_height) = (u32::try_from(dw).unwrap_or(w).max(1), h);
 }
 
-// The size and shape the codec data gives, where the source container declares no coded size.
+// What the source container declares of `s`.
+pub(super) fn declared<'a>(title: &'a DiscTitle, s: &Stream) -> Option<&'a DeclaredTrack> {
+    let mut all = title.selection_evidence.declared.iter();
+    all.find(|d| d.pid == s.pid())
+}
+
+// The size and shape a video track's codec data gives, where the source container declares no
+// coded size.
 pub(super) fn apply_coded_size(
     track: &mut MkvTrack,
     title: &DiscTitle,
     s: &Stream,
-    v: &VideoStream,
     codec_private: &[u8],
 ) {
-    let pid = s.pid();
-    let declared = &title.selection_evidence.declared;
-    if declared
-        .iter()
-        .find(|d| d.pid == pid)
-        .is_some_and(|d| d.pixels.is_some())
+    if let Stream::Video(v) = s
+        && declared(title, s).is_none_or(|d| d.pixels.is_none())
+        && let Some((size, shape)) = packetizer::picture::settled_picture(v, codec_private)
     {
-        return;
+        set_picture(track, size, shape);
     }
-    let Some((size, shape)) = packetizer::picture::settled_picture(v, codec_private) else {
-        return;
-    };
-    set_picture(track, size, shape);
 }
 
 // Carry on what the source container declares and the stream's own fields cannot hold: a

@@ -17,3 +17,5 @@ ignore:
   - "tests"
   - "examples"
   - "benches"
+  - "crates/*/tests"
+  - "crates/*/benches"

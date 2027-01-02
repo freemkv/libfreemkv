@@ -64,11 +64,8 @@ jobs:
       # re-resolved.
       - run: cargo test --workspace --locked
 
-  # NOTE: there is no crates.io publish job. libfreemkv is git-tag-only
-  # (`package.publish = false` — it git-deps the firmware crate freemkv-unlock,
-  # which never ships to crates.io). Every consumer git-tag-pins libfreemkv via
-  # a committed [patch.crates-io]; the git tag itself IS the release artifact.
-  # A `cargo publish` here fails hard on `publish = false`, so it was removed.
+  # There is no crates.io publish job: every crate has `publish = false`. Every consumer
+  # git-tag-pins them via a committed [patch.crates-io]; the git tag itself IS the release artifact.
 
   release:
     # Only needs `verify`; the GitHub Release can be cut as soon as the version

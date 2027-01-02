@@ -60,7 +60,8 @@ pub struct Frame {
     pub track: usize,
     /// Presentation timestamp in nanoseconds.
     pub pts: i64,
-    /// True if this is a keyframe (IDR for video).
+    /// Whether decoding can start here. For video that is not only an IDR picture: an open-GOP
+    /// intra picture, which may have leading pictures, counts too.
     pub keyframe: bool,
     /// Raw elementary stream data (NAL units, audio samples, etc).
     pub data: Vec<u8>,
@@ -110,7 +111,7 @@ pub struct TrackTiming {
 
 /// Where PES frames come from (pipeline design §2.2): an opened input's title (its
 /// [`DiscTitle`](titles::DiscTitle) track table) and its frames. Built by
-/// `libfreemkv::input` and `libfreemkv::open_source` for every input scheme.
+/// whoever opens the input.
 ///
 /// `Send` so a source can move to the mux's producer thread.
 pub trait FrameSource: Send {
@@ -170,8 +171,8 @@ pub trait FrameSource: Send {
     }
 }
 
-/// Where PES frames go (pipeline design §2.2): a container or wire writer, opened by
-/// `libfreemkv::output` for every output scheme with the title it writes.
+/// Where PES frames go (pipeline design §2.2): a container or wire writer, opened with the
+/// title it writes.
 ///
 /// `Send` so a sink can move to the mux's write consumer thread.
 pub trait FrameSink: Send {
@@ -216,14 +217,14 @@ pub trait FrameSink: Send {
     /// AAC or Opus it cannot frame, video that never reached a keyframe (`m2ts://`, `mpg://`),
     /// a sound or video track whose every frame was left out (`mkv://`, `mpg://`, `demux://`),
     /// and an MPEG-2 multichannel extension track whose packets arrived (every sink with no
-    /// mapping for it). Tracks the plan already left out are in `libfreemkv::fit_report`, not here.
+    /// mapping for it). Tracks the plan already left out are not here.
     fn undelivered_streams(&self) -> Vec<usize> {
         Vec::new()
     }
 }
 
-// The body of a `finish()` that must not run twice: `run` the first time, then the same outcome
-// again, a failure as `StreamClosed`. `ended` is where the sink records it.
+/// The body of a `finish()` that must not run twice: `run` the first time, then the same outcome
+/// again, a failure as [`Error::Closed`]. `ended` is where the sink records it.
 pub fn finish_once<S>(
     sink: &mut S,
     ended: fn(&mut S) -> &mut Option<bool>,

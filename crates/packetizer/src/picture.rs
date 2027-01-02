@@ -3,7 +3,7 @@
 
 use super::decode_ts::AnnexB;
 use crate::codec::{h264, hevc, vc1};
-use titles::{Codec, VideoStream};
+use titles::{Codec, Resolution, VideoStream};
 
 /// Cropped luma size from the first SPS of an avcC/hvcC record.
 pub fn coded_picture_size(codec: Codec, record: &[u8]) -> Option<(u32, u32)> {
@@ -60,6 +60,25 @@ pub fn settled_picture(v: &VideoStream, private: &[u8]) -> Option<((u32, u32), (
     let same_shape =
         u64::from(size.0) * u64::from(nominal.1) == u64::from(nominal.0) * u64::from(size.1);
     (same_shape || (size == (1440, 1080) && nominal == (1920, 1080))).then_some((size, nominal))
+}
+
+/// `w:h` in lowest terms. `None` where a side is 0 or does not fit.
+pub fn lowest_terms(w: u128, h: u128) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (mut g, mut rest) = (w, h);
+    while rest != 0 {
+        (g, rest) = (rest, g % rest);
+    }
+    Some((u32::try_from(w / g).ok()?, u32::try_from(h / g).ok()?))
+}
+
+/// The display shape `w:h` in lowest terms, where it differs from the nominal one of `res`.
+pub fn unusual_shape(w: u128, h: u128, res: Resolution) -> Option<(u32, u32)> {
+    let (bw, bh) = res.pixels()?;
+    lowest_terms(w, h)
+        .filter(|&(w, h)| u64::from(w) * u64::from(bh) != u64::from(bw) * u64::from(h))
 }
 
 // Size from an MPEG-2 sequence header, for HD only: SD keeps the writer's own rule, and so does

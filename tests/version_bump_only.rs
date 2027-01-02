@@ -27,10 +27,12 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn commit(dir: &Path, version: &str, code: &str) {
-    let package = format!("name = \"libfreemkv\"\nversion = \"{version}\"\n");
     let write = |file: &str, text: String| std::fs::write(dir.join(file), text).expect("write");
-    write("Cargo.toml", format!("[package]\n{package}"));
-    write("Cargo.lock", format!("[[package]]\n{package}"));
+    let version_line = format!("version = \"{version}\"\n");
+    write("Cargo.toml", format!("[workspace.package]\n{version_line}"));
+    let crates =
+        ["aacs", "udf"].map(|c| format!("[[package]]\nname = \"freemkv-{c}\"\n{version_line}"));
+    write("Cargo.lock", crates.join("\n"));
     write("code.rs", code.to_string());
     git(dir, &["add", "."]);
     git(dir, &["commit", "-q", "-m", version]);
@@ -54,7 +56,8 @@ fn repo(bump_parent: bool) -> tempfile::TempDir {
 // Whether the script passes `repo` when the API gives `reply` and `curl` exits `status`.
 fn passes(repo: &Path, bin: &Path, reply: &str, status: u8) -> bool {
     std::fs::write(bin.join("reply"), reply).expect("reply");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/scripts/version-bump-only.sh");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/scripts/version-bump-only.sh");
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path));
     clean("bash", repo)

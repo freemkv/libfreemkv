@@ -1,8 +1,8 @@
 [package]
 name = "freemkv-css"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "MIT"
 description = "Log in to a DVD drive, find the title keys of a DVD-Video disc and descramble CSS"
 repository = "https://github.com/freemkv/libfreemkv"

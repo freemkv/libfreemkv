@@ -871,3 +871,31 @@ fn one_push_cannot_make_unbounded_access_units() {
     assert_eq!(next.len(), 1);
     assert!(next[0].discontinuity);
 }
+
+#[test]
+fn more_than_one_access_unit_ahead_of_the_first_start_is_a_loss() {
+    const MIB: usize = 1024 * 1024;
+    for (junk, lost) in [(64, 0), (2 * MIB, 0), (2 * MIB + 1, 1)] {
+        let mut a = AuAssembler::for_codec(Codec::H264);
+        let (out, events) = crate::testlog::capture(|| {
+            let mut out = a.push(&vec![0xAB; junk], None, None, None, false);
+            out.extend(a.push(&au(0x22, 64), None, None, None, false));
+            out.extend(a.flush());
+            out
+        });
+        assert_eq!(out.len(), 1);
+        assert_eq!(a.lost_units(), lost, "{junk} bytes");
+        let warns = events
+            .iter()
+            .filter(|e| e.level == tracing::Level::WARN)
+            .count();
+        assert_eq!(warns as u64, lost, "{junk} bytes");
+    }
+    // The rest of an access unit cut at the cap was counted with it.
+    let mut a = AuAssembler::for_codec(Codec::H264);
+    a.push(&au(0x44, MAX_AU_BUFFER + 16), None, None, None, false);
+    a.push(&vec![0xAB; 3 * MIB], None, None, None, false);
+    a.push(&au(0x22, 64), None, None, None, false);
+    a.flush();
+    assert_eq!(a.lost_units(), 1);
+}

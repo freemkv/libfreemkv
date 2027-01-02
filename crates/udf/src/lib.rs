@@ -282,11 +282,11 @@ pub fn read_filesystem_inner<R: SectorRead + ?Sized>(mut reader: &mut R) -> Resu
 }
 
 #[cfg(test)]
-#[path = "../../../src/spec/mod.rs"]
+#[path = "../../../tests/spec/mod.rs"]
 #[allow(dead_code)]
 mod spec;
 #[cfg(test)]
-#[path = "../../../src/testlog.rs"]
+#[path = "../../../tests/testlog.rs"]
 mod testlog;
 
 #[cfg(test)]

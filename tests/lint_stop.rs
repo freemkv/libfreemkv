@@ -2,7 +2,7 @@
 //!
 //! "These replace v4's Sim-motivated `disallowed-methods` list": clippy's list is
 //! crate-wide, and these rules are scoped by directory and exempt tests. The walk
-//! follows `mod` declarations from `src/lib.rs` and `crates/*/src/lib.rs`, drops every
+//! follows `mod` declarations from `crates/*/src/lib.rs`, drops every
 //! item or file gated on a test-only `cfg` (`test`, `feature = "test-util"`), and masks
 //! comments and literals, so only code that ships is checked. Every allow-list entry names its site and must
 //! still match, so an entry cannot outlive its reason.
@@ -278,9 +278,9 @@ fn fn_spans(code: &[u8]) -> Vec<(usize, usize, String)> {
 
 // Every production source file, reached from each crate's `lib.rs` through non-test `mod` items.
 fn production() -> Vec<Src> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut out = Vec::new();
-    let mut todo = vec![root.join("src/lib.rs")];
+    let mut todo = Vec::new();
     for krate in std::fs::read_dir(root.join("crates")).unwrap() {
         todo.push(krate.unwrap().path().join("src/lib.rs"));
     }
@@ -366,19 +366,14 @@ fn check(rule: &str, hits: Vec<(&Src, usize)>, allow: &[Allow]) {
     assert!(bad.is_empty(), "{rule}:\n  {}", bad.join("\n  "));
 }
 
-fn in_dirs(src: &Src, dirs: &[&str]) -> bool {
-    dirs.iter().any(|d| src.path.starts_with(d))
-}
-
 fn not_halt(src: &Src) -> bool {
     src.path != "crates/drive/src/halt.rs" && !src.path.starts_with("crates/drive/src/halt/")
 }
 
-/// §5.8 "Ban `std::thread::sleep` on op paths: libfreemkv `src/{drive,disc,sector,io,mux}`
-/// … Use `Halt::wait` / `pause` instead." Also catches `use std::thread::{sleep, ..}`.
+/// §5.8 "Ban `std::thread::sleep` on op paths … Use `Halt::wait` / `pause` instead." Also
+/// catches `use std::thread::{sleep, ..}`.
 #[test]
 fn no_thread_sleep_on_op_paths() {
-    const OP_DIRS: &[&str] = &["src/disc/", "src/sector/", "src/io/", "src/mux/", "crates/"];
     const ALLOW: &[Allow] = &[
         (
             "crates/drive/src/scsi/fd_handoff.rs",
@@ -388,22 +383,12 @@ fn no_thread_sleep_on_op_paths() {
         (
             "crates/aacs/src/login/scsi.rs",
             "pause",
-            "the default for a caller that cannot cancel; libfreemkv brings its own",
-        ),
-        (
-            "src/io/tree_sink.rs",
-            "probe_case_insensitive",
-            "20 ms filesystem remove retry; no drive wait, no token in reach",
-        ),
-        (
-            "src/mux/network.rs",
-            "accept_from",
-            "halt-checked accept poll; open item: convert to Halt::wait",
+            "the default for a caller that cannot cancel; the engine brings its own",
         ),
     ];
     let srcs = production();
     let mut hits = Vec::new();
-    for s in srcs.iter().filter(|s| in_dirs(s, OP_DIRS) && not_halt(s)) {
+    for s in srcs.iter().filter(|s| not_halt(s)) {
         hits.extend(s.hits("thread::sleep").into_iter().map(|i| (s, i)));
         hits.extend(sleep_imports(&s.code).into_iter().map(|i| (s, i)));
     }
@@ -484,7 +469,7 @@ fn atomic_receiver_sees_through_wrapped_chains() {
 
 /// §5.8 "A raw-halt-load grep test. Its allow-list: the `from_arc` bridges and the patch
 /// latch." A `Halt`'s flag is read via `check` / `is_cancelled`, never as a raw atomic.
-/// The patch latch is the engine's (§4.2 `EngineHalt`); libfreemkv has none.
+/// The patch latch is the engine's (§4.2 `EngineHalt`); these crates have none.
 #[test]
 fn no_raw_halt_loads_in_production() {
     const ALLOW: &[Allow] = &[
@@ -546,46 +531,20 @@ fn no_is_finished_spins_outside_halt() {
     for s in srcs.iter().filter(|s| not_halt(s)) {
         hits.extend(s.hits("is_finished").into_iter().map(|i| (s, i)));
     }
-    const ALLOW: &[Allow] = &[(
-        "src/io/pipeline.rs",
-        "consumer_gone",
-        "one look per Halt::wait slice, by a caller that must keep the handle",
-    )];
-    check("is_finished (use halt::join_within)", hits, ALLOW);
+    check("is_finished (use halt::join_within)", hits, &[]);
 }
 
 // The `#[allow]` / `#[expect]` sites present when ST-X2 landed, per (file, attribute):
 // each is a §5.8 violation awaiting a per-site fix. The list only shrinks.
 const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
     (
-        "src/disc/extract.rs",
-        r#"allow(clippy::too_many_arguments)"#,
-        1,
-    ),
-    (
         "crates/drive/src/drive/mod.rs",
         r#"cfg_attr(not(target_os="linux"),allow(unused_variables))"#,
         1,
     ),
     (
-        "src/io/tree_sink.rs",
-        r#"allow(clippy::unnecessary_cast)"#,
-        1,
-    ),
-    (
-        "src/keys/arrival.rs",
-        r#"allow(clippy::too_many_arguments)"#,
-        1,
-    ),
-    ("src/mux/demux_sink.rs", r#"allow(dead_code)"#, 2),
-    (
         "crates/mkv/src/muxer.rs",
         r#"allow(clippy::too_many_arguments)"#,
-        2,
-    ),
-    (
-        "src/platform/fs_type/linux.rs",
-        r#"allow(clippy::unnecessary_cast)"#,
         2,
     ),
     (
@@ -700,9 +659,6 @@ fn scanner_sees_production_only() {
     for never in [
         "crates/drive/src/drive/stop_tests.rs",
         "crates/drive/src/halt/tests.rs",
-        "src/test_util_tests.rs",
-        "src/whole_disc_tests.rs",
-        "src/test_util.rs",
         "crates/css/src/test_util.rs",
     ] {
         assert!(!all.iter().any(|s| s.path == never), "walk took {never}");

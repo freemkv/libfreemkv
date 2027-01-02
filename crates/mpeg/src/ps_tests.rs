@@ -1561,3 +1561,226 @@ fn a_damaged_length_at_the_end_gives_the_packs_back() {
     assert_eq!(fills(&video), [(2025, 0x22), (2025, 0x33)]);
     assert_eq!(lost, 1);
 }
+
+// A cell of 12 sectors in an interleaved block: this program's units at 0 and 6, the other's at
+// 3 and 9, three sectors each, with a picture in the second and third sector of each.
+fn two_programs(unreadable: &[u64]) -> (Vec<u64>, u64) {
+    let mut packets = Vec::new();
+    for (sector, vob, time) in [(0, 1, 0), (3, 2, 0), (6, 1, 900), (9, 2, 900)] {
+        if !unreadable.contains(&sector) {
+            packets.extend(nav_pack_ilvu(
+                sector,
+                (vob, 1),
+                (time, time + 900),
+                2,
+                (UNIT_START, 2, 6),
+            ));
+        }
+        for k in [1, 2] {
+            packets.push(video((sector + k) * SECTOR, sector * 100 + k));
+        }
+    }
+    let mut nav = one_extent(12);
+    let kept = kept(&mut nav, packets);
+    (kept, nav.dropped_vobus)
+}
+
+// A picture's time here is its unit's sector times 100, and 1 or 2.
+#[test]
+fn a_lost_nav_pack_does_not_change_which_programs_units_are_kept() {
+    let ours = vec![1, 2, 601, 602];
+    assert_eq!(two_programs(&[]), (ours.clone(), 2));
+    assert_eq!(two_programs(&[3]), (ours.clone(), 2), "the other's pack");
+    assert_eq!(two_programs(&[6]), (ours.clone(), 2), "our own pack");
+    assert_eq!(two_programs(&[3, 6]), (ours, 2), "both");
+}
+
+// The pack of a VOBU further into our own unit is unreadable: the unit goes on to its end, and
+// what follows is the other program's until our next unit.
+#[test]
+fn a_lost_nav_pack_inside_our_unit_keeps_the_unit() {
+    let cell = (1, 1);
+    let mut nav = one_extent(12);
+    let mut packets = Vec::new();
+    packets.extend(nav_pack_ilvu(0, cell, (0, 900), 1, (UNIT_START, 3, 8)));
+    packets.extend([1, 3, 5, 7, 9].map(|s| video(s * SECTOR, s)));
+    assert_eq!(kept(&mut nav, packets), vec![1, 3, 9]);
+}
+
+// Both the cell's first navigation pack and its next unit's are unreadable: nothing tells whose
+// the pictures behind the other program's unit are.
+#[test]
+fn pictures_of_an_unknown_program_are_reported_once() {
+    let mut nav = one_extent(18);
+    let mut packets = vec![video(SECTOR, 1)];
+    packets.extend(nav_pack_ilvu(3, (2, 1), (0, 900), 2, (UNIT_START, 2, 6)));
+    packets.extend([4, 7, 8].map(|s| video(s * SECTOR, s)));
+    packets.extend(nav_pack_ilvu(
+        9,
+        (2, 1),
+        (900, 1_800),
+        2,
+        (UNIT_START, 2, 6),
+    ));
+    packets.extend([10, 13].map(|s| video(s * SECTOR, s)));
+    let (out, events) = crate::testlog::capture(|| kept(&mut nav, packets));
+    assert_eq!(out, vec![1]);
+    let reported = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN && e.message().contains("names the program"))
+        .count();
+    assert_eq!(reported, 1, "{events:?}");
+}
+
+// 300 VOBUs that each claim 13 hours from time 0.
+#[test]
+fn the_clock_shift_is_bounded() {
+    let mut nav = one_extent(400);
+    let mut packets = Vec::new();
+    for sector in 0..300 {
+        packets.extend(nav_pack(sector * SECTOR, (1, 1), 0, u32::MAX));
+    }
+    packets.push(video(300 * SECTOR, 0));
+    assert_eq!(kept(&mut nav, packets), vec![1u64 << 40]);
+}
+
+// --- Bytes between packets ---
+
+#[test]
+fn what_a_length_damaged_too_short_leaves_behind_is_one_loss() {
+    let mut data = [0x11, 0x22, 0x33].map(|f| dvd_pack(0xE0, &[], f)).concat();
+    data[18] = 0x00; // 0x07EC is now 0x00EC
+    let (out, lost) = demux_any_way(&data);
+    assert_eq!(fills(&out), [(233, 0x11), (2025, 0x22), (2025, 0x33)]);
+    assert_eq!(lost, 1);
+
+    // The bytes left behind hold start codes of the video.
+    data[1000..1008].copy_from_slice(&[0, 0, 1, 0x05, 0, 0, 1, 0xB5]);
+    let (out, lost) = demux_any_way(&data);
+    assert_eq!(fills(&out), [(233, 0x11), (2025, 0x22), (2025, 0x33)]);
+    assert_eq!(lost, 1);
+}
+
+#[test]
+fn a_packet_whose_start_code_is_damaged_is_one_loss() {
+    let mut data = [0x11, 0x22, 0x33]
+        .map(|f| dvd_pack(0xBD, &[0x80, 1, 0, 1], f))
+        .concat();
+    data[2048 + 16] = 3; // 00 00 03 BD
+    let (out, lost) = demux_any_way(&data);
+    assert_eq!(fills(&out), [(2021, 0x11), (2021, 0x33)]);
+    assert_eq!(lost, 1);
+}
+
+#[test]
+fn bytes_that_are_no_packets_loss_are_not_counted() {
+    let pack = dvd_pack(0xE0, &[], 0x11);
+    let sector = [
+        mpeg1_pack(0),
+        mpeg1_packet(0xE0, &[0x0F], &[0x11; 100]),
+        vec![0x55; 24],
+    ]
+    .concat();
+    let rows: [(&str, Vec<u8>); 5] = [
+        ("the sector headers of a Video CD", sector.repeat(3)),
+        (
+            "ahead of the first unit",
+            [&[0x47; 300][..], &pack[..]].concat(),
+        ),
+        ("zeros", [&pack[..], &[0; 300], &pack].concat()),
+        ("behind the last unit", [&pack[..], &[0x47; 300]].concat()),
+        (
+            "a packet of a kind not carried",
+            [&pack[..], &[0, 0, 1, 0xF0, 0, 4, 1, 2, 3, 4], &pack].concat(),
+        ),
+    ];
+    for (row, data) in rows {
+        let (out, lost) = demux_any_way(&data);
+        assert!(!out.is_empty(), "{row}");
+        assert_eq!(lost, 0, "{row}");
+    }
+}
+
+// The run of packs that a damaged length took in may end in padding or hold a blanked sector.
+#[test]
+fn zeros_behind_swallowed_packs_do_not_hide_them() {
+    let sub = [0x80, 1, 0, 1];
+    let mut data = [0x11, 0x22, 0x33, 0x44]
+        .map(|f| dvd_pack(0xBD, &sub, f))
+        .concat();
+    data[18] = 0xF7;
+    data.extend_from_slice(&PROGRAM_END);
+    for zeros in [0, 1, 2, 3, 2044] {
+        let padded = [&data[..], &vec![0; zeros]].concat();
+        let (out, lost) = demux_any_way(&padded);
+        assert_eq!(
+            fills(&out),
+            [(2021, 0x11), (2021, 0x22), (2021, 0x33), (2021, 0x44)],
+            "{zeros} zeros"
+        );
+        assert_eq!(lost, 1, "{zeros} zeros");
+    }
+
+    // The length now runs to the fourth pack, and the third or the second sector is blank.
+    data[18] = 0x17;
+    for (blank, left) in [(2, 0x22), (1, 0x33)] {
+        let mut data = data.clone();
+        data[blank * 2048..(blank + 1) * 2048].fill(0);
+        let (out, lost) = demux_any_way(&data);
+        let want = match blank {
+            2 => vec![(2021, 0x11), (2021, left), (2021, 0x44)],
+            // Zeros right behind a packet look like its own.
+            _ => vec![(2021 + 2048, 0x11), (2021, left), (2021, 0x44)],
+        };
+        let got: Vec<(usize, u8)> = out.iter().map(|p| (p.data.len(), p.data[0])).collect();
+        assert_eq!(got, want, "sector {blank}");
+        assert_eq!(lost, 1, "sector {blank}");
+    }
+}
+
+// --- The program stream map ---
+
+fn language_map(lang: &str) -> Vec<u8> {
+    let entry = crate::mpg::pack::PsmEntry {
+        stream_type: 0x04,
+        stream_id: 0xC0,
+        descriptors: crate::mpg::pack::iso639_descriptor(lang)
+            .expect("three letters")
+            .to_vec(),
+    };
+    crate::mpg::pack::psm(&[], &[entry]).expect("a map")
+}
+
+#[test]
+fn a_map_ends_an_unbounded_packet() {
+    let map = language_map("eng");
+    let data = [
+        &[0, 0, 1, 0xE0, 0, 0, 0x80, 0, 0, 0xAA][..],
+        &map[..],
+        &SWALLOW_PACK,
+    ]
+    .concat();
+    for step in [1, 7, data.len()] {
+        let mut d = PsDemuxer::new();
+        let out: Vec<PsPacket> = data.chunks(step).flat_map(|c| d.feed(c)).collect();
+        assert_eq!(out.len(), 1, "feeds of {step}");
+        assert_eq!(out[0].data, [0xAA], "feeds of {step}");
+        assert_eq!(d.psm(), Some(&map[..]), "feeds of {step}");
+    }
+}
+
+#[test]
+fn a_damaged_map_gives_way_to_a_good_one() {
+    let (good, other) = (language_map("eng"), language_map("fra"));
+    let mut bad = good.clone();
+    let at = bad.len() - 6; // the last byte of the language
+    bad[at] ^= 1;
+    let kept = |maps: &[&[u8]]| {
+        let mut d = PsDemuxer::new();
+        d.feed(&maps.concat());
+        d.psm().map(<[u8]>::to_vec)
+    };
+    assert_eq!(kept(&[&bad, &good, &other]), Some(good.clone()));
+    assert_eq!(kept(&[&good, &bad, &other]), Some(good));
+    assert_eq!(kept(&[&bad]), Some(bad));
+}

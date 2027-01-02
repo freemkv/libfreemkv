@@ -316,7 +316,7 @@ fn descramble_cribbed(
 }
 
 #[cfg(test)]
-#[path = "../../../src/testlog.rs"]
+#[path = "../../../tests/testlog.rs"]
 mod testlog;
 
 #[cfg(test)]

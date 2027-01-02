@@ -81,7 +81,7 @@ impl H264Parser {
             pps: ParamSet::default(),
             mvc_passthrough: false,
             oversized_warned: false,
-            pictures: PictureOut::new(false),
+            pictures: PictureOut::new(false).carrying_sets(is_param_set),
             order_sps: None,
             unpaired_field: None,
             last_keyframe: false,
@@ -93,7 +93,7 @@ impl H264Parser {
     /// No-op (leaves timestamps as parsed) for a transport-stream source.
     pub(crate) fn with_ps_reorder(mut self, enabled: bool) -> Self {
         if enabled {
-            self.pictures = PictureOut::reordering();
+            self.pictures = PictureOut::reordering().carrying_sets(is_param_set);
         }
         self
     }
@@ -109,6 +109,10 @@ impl H264Parser {
 #[cfg(test)]
 thread_local! {
     static SPS_PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn is_param_set(header: u8) -> bool {
+    matches!(header & 0x1F, NAL_SPS | NAL_PPS)
 }
 
 // Whether a parameter set can seed the avcC.

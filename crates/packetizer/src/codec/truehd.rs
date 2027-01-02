@@ -47,12 +47,31 @@ const AU_DURATION_NS_441: i64 = 907_029;
 // wait with a run of zero headers still buffered, so the residue may pass one AU.
 const MAX_TRUEHD_BUF: usize = 256 * 1024;
 
+// Units held while no valid major sync has come: twice the 128 units that two of them lie apart
+// at most. Their bytes are held to `MAX_TRUEHD_BUF`.
+const MAX_HELD_UNITS: usize = 256;
+
+/// One tick of the 90 kHz clock, rounded up: the least step between two units.
+const TICK_NS: i64 = 11_112;
+
+/// Cuts a TrueHD track into access units and takes out the AC-3 frames between them.
 pub struct TrueHdParser {
     /// Bytes assembled across PES packets, each attributable to the packet
     /// that carried it, so an access unit takes the timestamp AND the source
     /// offset of the packet covering its first byte.
     acc: super::pesbuf::PesBuf,
     next_pts_ns: i64,
+    /// Time of the PES that began at an empty buffer, and whether a gap was flagged on it. It
+    /// waits here until the buffer front proves to be a TrueHD unit or an AC-3 frame.
+    anchor: Option<(i64, bool)>,
+    /// Whether the last PES to set the clock opened with a TrueHD unit, not an AC-3 frame.
+    /// `None` at the start and behind a gap.
+    clock_by_unit: Option<bool>,
+    /// The last PES time that could set the clock lay more than one unit behind it.
+    pts_behind: bool,
+    /// Time of the last unit that went out. The next one is later, even where the clock steps
+    /// back; a gap or a clip that starts at an earlier time is free of this.
+    sent_ns: i64,
     /// Per-AU PTS increment. Defaults to the 48 kHz-family value (833_333) and
     /// is refined to the 44.1 kHz-family value once the first major sync reveals
     /// the actual rate. Stays at the default for streams whose major sync is not
@@ -72,7 +91,7 @@ pub struct TrueHdParser {
     /// until a major sync whose header CRC validates, which we then emit.
     resync_pending: bool,
     /// Framing was lost: a major sync lay inside a declared unit, so the clock ran over false
-    /// lengths.
+    /// lengths. Set until a major sync begins in a packet that has a timestamp.
     misframed: bool,
     /// The clock when the current drop-forward began: the lock is never before it.
     resync_from: i64,
@@ -80,6 +99,13 @@ pub struct TrueHdParser {
     gap_run: bool,
     /// Bytes of zero headers drained since the last unit.
     zero_run: usize,
+    /// Bytes of zero headers drained before that, since a PES last set the clock.
+    zeros_between: usize,
+    /// Units before the first valid major sync: dropped when it comes, sent on when it does not.
+    held: Vec<AccessUnit>,
+    held_bytes: usize,
+    /// Any data came at all.
+    fed: bool,
     /// Test-only: how many `PesBuf::drain` calls the zero-length-AU-header path
     /// made. Pins a WORK bound (one drain per contiguous zero-word run, not one
     /// per 4-byte word), which no frame-level assertion can observe.
@@ -94,10 +120,15 @@ impl Default for TrueHdParser {
 }
 
 impl TrueHdParser {
+    /// A parser at the start of a track.
     pub fn new() -> Self {
         Self {
             acc: super::pesbuf::PesBuf::with_capacity(32768),
             next_pts_ns: 0,
+            anchor: None,
+            clock_by_unit: None,
+            pts_behind: false,
+            sent_ns: i64::MIN,
             au_duration_ns: AU_DURATION_NS,
             tally: DropTally::new("truehd"),
             num_substreams: None,
@@ -106,6 +137,10 @@ impl TrueHdParser {
             resync_from: 0,
             gap_run: false,
             zero_run: 0,
+            zeros_between: 0,
+            held: Vec::new(),
+            held_bytes: 0,
+            fed: false,
             #[cfg(test)]
             zero_run_drains: 0,
         }
@@ -224,6 +259,95 @@ impl TrueHdParser {
         }
     }
 
+    // Set the clock from the PES that began at an empty buffer, now that its front is known to be
+    // a TrueHD unit (`by_unit`) or an AC-3 frame.
+    fn set_clock(&mut self, by_unit: bool) {
+        let Some((new, gap)) = self.anchor.take() else {
+            return;
+        };
+        // The time of an interleaved AC-3 frame is its own: only a stand-in until units run.
+        if !by_unit && self.clock_by_unit == Some(true) && self.num_substreams.is_some() {
+            return;
+        }
+        let stand_in = by_unit && self.clock_by_unit == Some(false);
+        self.clock_by_unit = Some(by_unit);
+
+        let before = self.next_pts_ns;
+        let behind = before - new;
+        let far_behind = behind > self.au_duration_ns;
+        if gap || stand_in || behind > DISCONTINUITY_BACKSTEP_NS || (far_behind && self.pts_behind)
+        {
+            // A flagged gap or join, a clip-boundary reset, or a second time in a row that says
+            // the clock is ahead: take the raw PTS. Behind a second time or a stand-in the units go
+            // out a tick apart until the clock is past the last one sent.
+            self.next_pts_ns = new;
+            self.pts_behind = false;
+            if gap || behind > DISCONTINUITY_BACKSTEP_NS {
+                self.sent_ns = i64::MIN;
+            }
+            self.resync_from = if gap { new } else { self.resync_from.min(new) };
+        } else {
+            // Within-clip jitter (or forward progression): stay monotonic.
+            self.next_pts_ns = before.max(new);
+            self.pts_behind = far_behind;
+        }
+
+        // Time passed over zeroed bytes that could hold the missing units: they were units.
+        let zeros = std::mem::take(&mut self.zero_run);
+        let all_zeros = zeros + std::mem::take(&mut self.zeros_between);
+        let missed = self.next_pts_ns - before;
+        if self.tally.is_poisoned() || missed < self.au_duration_ns / 2 {
+            return;
+        }
+        let units = missed / self.au_duration_ns;
+        let could_hold = |bytes: usize| bytes > 0 && units <= (bytes / 4) as i64;
+        if could_hold(zeros) {
+            self.cut_run(zeros, DropReason::Zeros);
+        } else if could_hold(all_zeros) {
+            // Good units came since, and went out: count the loss only.
+            self.tally.record_collateral_drop(
+                before,
+                missed,
+                all_zeros,
+                DropReason::Zeros.as_str(),
+            );
+        }
+    }
+
+    // Hold a unit that no valid major sync precedes; at the bound the held ones go out.
+    fn hold(&mut self, unit: AccessUnit, frames: &mut Vec<AccessUnit>) {
+        if self.held.len() >= MAX_HELD_UNITS || self.held_bytes + unit.data.len() > MAX_TRUEHD_BUF {
+            self.release_held(frames);
+        }
+        self.held_bytes += unit.data.len();
+        self.held.push(unit);
+    }
+
+    // No valid major sync came for the held units: nothing proves them bad, so they are kept.
+    fn release_held(&mut self, frames: &mut Vec<AccessUnit>) {
+        for _ in &self.held {
+            self.tally.record_kept();
+        }
+        frames.append(&mut self.held);
+        self.held_bytes = 0;
+    }
+
+    // The first valid major sync came: no decoder can start at the units before it.
+    fn drop_held(&mut self) {
+        let (units, bytes) = (self.held.len(), self.held_bytes);
+        tracing::debug!(target: "packetizer", units, bytes, "truehd: dropped the access units before the first major sync");
+        for unit in std::mem::take(&mut self.held) {
+            self.tally.record_edge_drop(
+                unit.pts_ns,
+                self.au_duration_ns,
+                unit.data.len(),
+                DropReason::Resync.as_str(),
+            );
+        }
+        self.sent_ns = i64::MIN;
+        self.held_bytes = 0;
+    }
+
     // Emit or drop every unit at the buffer front. `eos`: no more data is coming for it.
     fn take_units(&mut self, eos: bool, frames: &mut Vec<AccessUnit>) {
         let most = frames.len() + MAX_UNITS_PER_CALL;
@@ -269,8 +393,17 @@ impl TrueHdParser {
                         }
                         // A frame with a bad CRC stays AC-3 if a real unit follows it.
                         let next_ok = ac3_next || unit_next != Some(false);
-                        if ac3_boundary_corroborated(buf, skip) && (next_ok || !damaged_or_unit()) {
+                        let is_ac3 = if ac3_boundary_corroborated(buf, skip) {
+                            next_ok || !damaged_or_unit()
+                        } else {
+                            // Zeros follow: its CRC decides. That of an all-zero body always
+                            // holds and proves nothing.
+                            buf[6..skip].iter().any(|&b| b != 0)
+                                && super::ac3::frame_crc_ok(&buf[..skip])
+                        };
+                        if is_ac3 {
                             self.acc.drain(skip);
+                            self.set_clock(false);
                             continue;
                         }
                         // Not corroborated — fall through and interpret the
@@ -286,7 +419,10 @@ impl TrueHdParser {
                 // is O(run_len^2) (PesBuf::drain shifts the tail each call), so
                 // scan the whole zero-header run first and drain it in one call.
                 let headers = self.acc.as_slice().as_chunks::<4>().0.iter();
-                let skip = 4 * headers.take_while(|h| au_words(*h) == 0).count();
+                let mut skip = 4 * headers.take_while(|h| au_words(*h) == 0).count();
+                // Padding ahead of an AC-3 frame: the packet's time is that frame's.
+                let ac3_next = self.acc.as_slice()[skip..].starts_with(&AC3_SYNC);
+                self.set_clock(!ac3_next);
                 // Framing is not proven here, so the run may end inside a major sync: stop at it.
                 if (self.resync_pending || self.num_substreams.is_none())
                     && !self.tally.is_poisoned()
@@ -304,6 +440,13 @@ impl TrueHdParser {
                         SyncInside::Wait | SyncInside::No => {}
                     }
                 }
+                // A run of 2 mod 4 bytes takes the length word of the unit behind it: give it back.
+                if self.acc.as_slice()[skip - 2..skip] != [0, 0]
+                    && self.truehd_at(skip - 2) == Some(true)
+                    && self.truehd_at(skip) != Some(true)
+                {
+                    skip -= 2;
+                }
                 if self.num_substreams.is_some() && !self.resync_pending {
                     self.zero_run += skip;
                 }
@@ -314,6 +457,7 @@ impl TrueHdParser {
                 }
                 continue;
             }
+            self.set_clock(true);
             // One word cannot hold the unit's own 4-byte header: noise before the first major
             // sync. With a baseline it is corruption, which `au_check` finds.
             if unit_words == 1 && self.num_substreams.is_none() {
@@ -405,15 +549,24 @@ impl TrueHdParser {
                         if let Some(fi) = format_info {
                             self.au_duration_ns = truehd_au_duration_ns(fi);
                         }
+                        if !self.held.is_empty() {
+                            self.drop_held();
+                        }
                         // A validated major sync is the ONLY clean resync point.
-                        self.resync_pending = false;
-                        // Re-seed from the packet this unit starts in: early by the units
-                        // before it there, never before the drop-forward began.
-                        if std::mem::take(&mut self.misframed)
+                        let relock = std::mem::take(&mut self.resync_pending);
+                        // Re-seed from the packet this unit starts in: early by the units before
+                        // it there, never before the drop-forward began, nor before units that
+                        // went out since a lock in a packet without a time.
+                        if self.misframed
                             && let Some(p) = self.acc.front().pts_ns
                         {
-                            let reset = p < self.resync_from - DISCONTINUITY_BACKSTEP_NS;
-                            pts = if reset { p } else { p.max(self.resync_from) };
+                            self.misframed = false;
+                            let floor = if relock { self.resync_from } else { pts };
+                            let reset = p < floor - DISCONTINUITY_BACKSTEP_NS;
+                            pts = if reset { p } else { p.max(floor) };
+                            if reset {
+                                self.sent_ns = i64::MIN;
+                            }
                             self.next_pts_ns = pts;
                         }
                         Ok(true)
@@ -440,7 +593,7 @@ impl TrueHdParser {
                     // other unit of a drop-forward run is undecodable, parity-OK or not.
                     check if self.resync_pending => {
                         // A major sync that is here and fails is damage, not the gap's cut.
-                        if matches!(check, AuCheck::Corrupt(DropReason::MajorSyncCrc)) {
+                        if is_major_sync && matches!(check, AuCheck::Corrupt(_)) {
                             self.gap_run = false;
                         }
                         Err(DropReason::Resync)
@@ -453,14 +606,20 @@ impl TrueHdParser {
             let (dur, bytes) = (self.au_duration_ns, au.len());
             match verdict {
                 Ok(keyframe) => {
-                    self.tally.record_kept();
-                    frames.push(AccessUnit {
+                    self.sent_ns = pts.max(self.sent_ns.saturating_add(TICK_NS));
+                    let unit = AccessUnit {
                         source: au_src,
-                        pts_ns: pts,
+                        pts_ns: self.sent_ns,
                         keyframe,
                         data: au,
                         ..AccessUnit::default()
-                    });
+                    };
+                    if self.num_substreams.is_some() {
+                        self.tally.record_kept();
+                        frames.push(unit);
+                    } else {
+                        self.hold(unit, frames);
+                    }
                 }
                 Err(DropReason::Resync) => self.record_resync_drop(pts, bytes),
                 Err(reason @ DropReason::TrackPoisoned) => {
@@ -471,14 +630,17 @@ impl TrueHdParser {
                 Err(reason) => self.tally.record_drop(pts, dur, bytes, reason.as_str()),
             }
             self.acc.drain(step);
-            self.zero_run = 0;
+            self.zeros_between += std::mem::take(&mut self.zero_run);
             self.next_pts_ns += self.au_duration_ns;
         }
 
         // Bound memory on malformed input: a stream that never yields a
         // complete frame must not grow the buffer without limit.
-        if self.acc.len() > MAX_TRUEHD_BUF {
+        let bytes = self.acc.len();
+        if bytes > MAX_TRUEHD_BUF {
+            tracing::warn!(target: "packetizer", bytes, "truehd: no access unit in a full buffer; its bytes are discarded");
             self.acc.clear();
+            self.cut_run(bytes, DropReason::BufferLimit);
         }
     }
 }
@@ -514,6 +676,7 @@ enum DropReason {
     BufferLimit,
     Truncated,
     Zeros,
+    NoFrame,
 }
 
 impl DropReason {
@@ -530,6 +693,7 @@ impl DropReason {
             DropReason::BufferLimit => "buffer-limit",
             DropReason::Truncated => "truncated",
             DropReason::Zeros => "zeros",
+            DropReason::NoFrame => "no-frame",
         }
     }
 }
@@ -545,7 +709,7 @@ enum AuCheck {
     ValidMajorSync { format_info: Option<u32> },
     /// A parity-OK non-major-sync access unit, or one that cannot be judged: any unit before the
     /// first valid major sync (one too short to check or with a failed CRC included). Never
-    /// dropped on its own, and no resync point.
+    /// dropped on its own (`held` until that sync comes), and no resync point.
     Ok,
 }
 
@@ -612,15 +776,18 @@ impl CodecParser for TrueHdParser {
         super::parse_cloned(self, pes)
     }
 
-    fn parse_into(&mut self, pes: Packet, frames: &mut Vec<AccessUnit>) {
+    fn parse_into(&mut self, mut pes: Packet, frames: &mut Vec<AccessUnit>) {
         // A concealed/lost gap means the buffered TrueHD AU is TRUNCATED.
         // Splicing post-gap bytes onto it corrupts framing; drop the partial so
         // PTS re-seeds from the post-gap PES. Handled before the empty-data guard (defensive).
         if pes.discontinuity {
             self.take_units(true, frames);
             self.acc.clear();
+            self.anchor = None;
+            self.clock_by_unit = None;
             self.misframed = false;
             self.zero_run = 0;
+            self.zeros_between = 0;
             // Unlike AC-3/DTS, MLP/TrueHD carries state across AUs, so resuming
             // stale state after a gap desyncs a decoder. Arm drop-forward to the
             // next CRC-valid major sync, only once a baseline exists (see au_check).
@@ -633,41 +800,27 @@ impl CodecParser for TrueHdParser {
             return;
         }
 
+        self.fed = true;
+
         // Capture the PTS base only at an AU boundary (buf empty): a PES that
         // merely continues an AU in progress carries a later PTS that must not
         // override the running timestamp, or it breaks the monotonic +AU_DURATION_NS cadence.
         if self.acc.is_empty()
             && let Some(pts) = pes.pts
         {
-            // Resync to the authoritative PES PTS (sample-accurate vs the source
-            // muxer's rounding jitter). Small backward jitter clamps to stay
-            // monotonic; a large backward step (clip boundary) is adopted raw.
-            let new = pts_to_ns(pts);
-            let before = self.next_pts_ns;
-            if pes.discontinuity || new < self.next_pts_ns - DISCONTINUITY_BACKSTEP_NS {
-                // A flagged gap or join, or a clip-boundary reset: take the raw PTS, restart
-                // the cadence.
-                self.next_pts_ns = new;
-            } else {
-                // Within-clip jitter (or forward progression): stay monotonic.
-                self.next_pts_ns = self.next_pts_ns.max(new);
-            }
-            // Time passed over zeroed bytes that could hold the missing units: they were units.
-            let zeros = std::mem::take(&mut self.zero_run);
-            let missed = self.next_pts_ns - before;
-            if zeros > 0
-                && !self.tally.is_poisoned()
-                && missed >= self.au_duration_ns / 2
-                && missed / self.au_duration_ns <= (zeros / 4) as i64
-            {
-                self.cut_run(zeros, DropReason::Zeros);
-            }
+            self.anchor = Some((pts_to_ns(pts), pes.discontinuity));
         }
 
         if pes.discontinuity {
             self.resync_from = self.next_pts_ns;
         }
 
+        // The time of a packet that opens with an AC-3 frame is no unit's.
+        let headers = pes.data.as_chunks::<4>().0.iter();
+        let padding = 4 * headers.take_while(|h| **h == [0; 4]).count();
+        if self.clock_by_unit == Some(true) && pes.data[padding..].starts_with(&AC3_SYNC) {
+            (pes.pts, pes.dts) = (None, None);
+        }
         let evicted = self.acc.push(&pes);
         if evicted > 0 {
             tracing::warn!(target: "packetizer", bytes = evicted, "truehd: the buffer limit was reached; the oldest bytes were discarded");
@@ -680,6 +833,7 @@ impl CodecParser for TrueHdParser {
     fn flush(&mut self) -> Vec<AccessUnit> {
         let mut frames = Vec::new();
         self.take_units(true, &mut frames);
+        self.release_held(&mut frames);
         // A unit that never completed: cut short, or with a false length over others.
         if self.acc.len() >= 4 && !self.acc.as_slice().starts_with(&AC3_SYNC) {
             self.tally.record_edge_drop(
@@ -689,7 +843,14 @@ impl CodecParser for TrueHdParser {
                 DropReason::Truncated.as_str(),
             );
         }
+        // Data came, and never a unit or a fault: say so rather than end silently.
+        if self.fed && self.tally.is_untouched() {
+            let reason = DropReason::NoFrame.as_str();
+            self.tally
+                .record_collateral_drop(self.next_pts_ns, 0, 0, reason);
+        }
         self.acc.clear();
+        self.anchor = None;
         self.tally.log_summary();
         frames
     }

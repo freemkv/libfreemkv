@@ -93,7 +93,9 @@ pub(crate) fn numbered_chapters(times: impl Iterator<Item = f64>) -> Vec<Chapter
 /// A contiguous range of sectors on disc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Extent {
+    /// The first sector.
     pub start_lba: u32,
+    /// How many sectors.
     pub sector_count: u32,
 }
 

@@ -2,7 +2,7 @@
 //!
 //! That is the highest-numbered `ADV_OBJ/VPLST<n>.XPL`, an XML file with one `<Title>` per title. It
 //! names each clip by its `.MAP` sidecar; the `.EVO` of the same stem is read, and no `.MAP` file.
-//! When no playlist parses, the clip table in `HVA*.VTI` and the clips' names decide.
+//! When it gives no title, the clip table in the first `.vti` and the clips' names decide.
 
 use crate::bluray::usable_extents;
 use crate::bytes::be32;
@@ -243,24 +243,24 @@ fn arf_resource(bytes: &[u8]) -> Option<&[u8]> {
     matches!(bytes[4], 0x02 | 0x12 | 0x21).then(|| &bytes[ARF_HEADER_LEN..end])
 }
 
-// The titles of a playlist. Elements match by local name, in any namespace. None when it is no
-// XML or over the caps of `xpl_within_limits`.
-fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
+// The titles of a playlist. Elements match by local name, in any namespace. None, with a
+// warning, when it is encrypted, no XML or over the caps of `xpl_within_limits`.
+fn parse_xpl(xpl: &[u8]) -> Option<Vec<XplTitle>> {
     let Some(xpl) = arf_resource(xpl) else {
         tracing::warn!(target: "titles", "playlist is an encrypted AACS ARF: not parsed");
-        return Vec::new();
+        return None;
     };
     let text = xml_text(xpl);
     if !xpl_within_limits(&text) {
         tracing::warn!(target: "titles", "playlist exceeds the nesting, attribute or namespace cap: not parsed");
-        return Vec::new();
+        return None;
     }
     let doc = match roxmltree::Document::parse(&text) {
         Ok(doc) => doc,
         Err(e) => {
             tracing::warn!(target: "titles", error = %e,
                 "playlist is not valid XML: not parsed");
-            return Vec::new();
+            return None;
         }
     };
     let local = |n: &roxmltree::Node, name: &str| n.tag_name().name() == name;
@@ -335,7 +335,7 @@ fn parse_xpl_titles(xpl: &[u8]) -> Vec<XplTitle> {
             complete,
         });
     }
-    titles
+    Some(titles)
 }
 
 /// The name of the Advanced-Content playlist the titles are composed from: the
@@ -489,6 +489,12 @@ fn compose_xpl_titles(xpl_titles: &[XplTitle], evos: &EvoClips) -> Vec<DiscTitle
             continue;
         };
         room = left;
+        let mut duration_secs = t.duration_secs;
+        if duration_secs <= 0.0 {
+            duration_secs = t.clips.iter().map(|c| c.end_secs).fold(0.0, f64::max);
+            tracing::warn!(target: "titles", title = t.number, duration_secs,
+                "playlist title has no readable duration; the end of its last clip is taken");
+        }
         let clips: Vec<Clip> = t
             .clips
             .iter()
@@ -519,7 +525,7 @@ fn compose_xpl_titles(xpl_titles: &[XplTitle], evos: &EvoClips) -> Vec<DiscTitle
                 t.name.clone()
             },
             playlist_id: t.number,
-            duration_secs: t.duration_secs,
+            duration_secs,
             clips,
             chapters: numbered_chapters(t.chapters.iter().copied()),
             ..joined_title(&distinct)
@@ -610,17 +616,21 @@ pub(crate) fn scan_hddvd_titles(reader: &mut dyn SectorRead, fs: &UdfFs) -> Resu
         );
     }
 
-    let order = match vti_name {
-        Some(name) => read_vti_order(reader, fs, name)?,
-        None => Vec::new(),
-    };
     let evos = resolve_clips(reader, fs, &clips)?;
     if let Some(xpl) = read_adv_obj_xpl(reader, fs)? {
-        let composed = compose_xpl_titles(&parse_xpl_titles(&xpl), &evos);
+        let titles = parse_xpl(&xpl);
+        if titles.as_ref().is_some_and(Vec::is_empty) {
+            tracing::warn!(target: "titles", "playlist names no title with a clip");
+        }
+        let composed = compose_xpl_titles(&titles.unwrap_or_default(), &evos);
         if !composed.is_empty() {
             return Ok(composed);
         }
     }
+    let order = match vti_name {
+        Some(name) => read_vti_order(reader, fs, name)?,
+        None => Vec::new(),
+    };
 
     // The authored parts of the feature, each once. With one missing or unreadable there is no
     // feature: it would be short by that part.
