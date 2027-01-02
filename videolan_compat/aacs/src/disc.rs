@@ -1,11 +1,11 @@
 //! An open disc: its AACS files, and the way from the keys of the user to those of its content.
 
+use aacs::cci;
 use aacs::derive::{self, derive_media_key_from_dk, derive_media_key_from_pk};
 use aacs::inf::{self, ContentCert, UnitKeyFile};
 use aacs::keydb::{DiscKeys, KeyDb};
 use aacs::login::{DiscKind, Unlocked};
 use aacs::mkb::{self, AacsVersion, Revoked};
-use aacs::{cci, hddvd};
 use std::ffi::{CString, c_int, c_void};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{MAIN_SEPARATOR_STR, PathBuf};
@@ -456,55 +456,6 @@ impl Disc {
         entry
             .map(|disc| disc.title_keys.clone())
             .unwrap_or_default()
-    }
-}
-
-/// The packs of an HD DVD need the title keys of their playlist, and what the last navigation
-/// pack said.
-#[derive(Default)]
-pub struct Playlist {
-    titles: Vec<(u32, hddvd::PackCipher)>,
-    cpi: Option<hddvd::Cpi>,
-}
-
-impl Playlist {
-    pub fn new(keys: &[(u32, [u8; 16])]) -> Self {
-        let titles = keys
-            .iter()
-            .map(|(n, key)| (*n, hddvd::PackCipher::new(key)));
-        Playlist {
-            titles: titles.collect(),
-            cpi: None,
-        }
-    }
-
-    fn title(&self, number: u32) -> Option<&hddvd::PackCipher> {
-        let title = self.titles.iter().find(|title| title.0 == number);
-        title.map(|title| &title.1)
-    }
-
-    /// Decrypts one pack of the stream, when it is encrypted. `false` without a key for it.
-    pub fn decrypt(&mut self, pack: &mut [u8]) -> bool {
-        if hddvd::is_hole(pack) {
-            return false;
-        }
-        let kind = hddvd::classify(pack);
-        if let hddvd::PackKind::Nav(Some(cpi)) = kind {
-            self.cpi = Some(cpi);
-        }
-        if !hddvd::needs_key(kind, self.cpi.as_ref()) {
-            return true;
-        }
-        let cpi = self.cpi.filter(|cpi| cpi.key_vf() == 0b10);
-        let key = cpi.and_then(|cpi| Some((self.title(cpi.title_key_ptr())?, cpi)));
-        key.map(|(key, cpi)| key.decrypt(pack, &cpi)).is_some()
-    }
-
-    /// Decrypts a file of the menus. `false` when it is none, or without a key for it.
-    pub fn decrypt_file(&self, file: &mut [u8]) -> bool {
-        let header = hddvd::file_header(file);
-        let key = header.and_then(|header| self.title(header.title_key_ptr));
-        key.is_some_and(|key| key.decrypt_file(file))
     }
 }
 

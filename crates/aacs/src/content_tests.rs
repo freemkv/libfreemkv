@@ -411,3 +411,28 @@ fn ts_unit_key_opens_agrees_on_an_all_padding_unit() {
         assert_eq!(ts_key_opens(&enc, &key), is_clean(&full), "key {n}");
     }
 }
+
+#[test]
+fn the_key_that_opens_a_unit_is_found_among_others() {
+    let [wrong, right] = [[1; 16], [2; 16]].map(|key| UnitCipher::new(&key));
+    let mut sealed = clear_unit();
+    aacs_encrypt_unit(&mut sealed, &[2; 16]);
+    let mut unit = sealed.clone();
+    let keys = [None, Some(&wrong), Some(&right)];
+    assert_eq!(open_with_any(&mut unit, keys), Some(2));
+    assert!(unit == clear_unit());
+    let mut unit = sealed.clone();
+    assert_eq!(open_with_any(&mut unit, [Some(&wrong), None]), None);
+    assert!(unit == sealed);
+}
+
+#[test]
+fn a_damaged_unit_keeps_its_flags_and_its_whole_packets() {
+    let mut unit = clear_unit();
+    aacs_encrypt_unit(&mut unit, &[2; 16]);
+    unit[3 * BD_SOURCE_PACKET_BYTES] ^= 1;
+    assert!(!UnitCipher::new(&[2; 16]).open(&mut unit));
+    assert!(seed_encrypted(&unit));
+    let before = 16..3 * BD_SOURCE_PACKET_BYTES;
+    assert!(unit[before.clone()] == clear_unit()[before]);
+}

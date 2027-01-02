@@ -245,6 +245,35 @@ impl UnitCipher {
             }
         }
     }
+
+    /// [`decrypt`](Self::decrypt), and whether every packet has its sync byte afterwards, which
+    /// is stricter than [`is_clean`]. Only then are the flags of the unit cleared. `false` leaves
+    /// what the key made of it: of a damaged unit the packets that are whole.
+    pub fn open(&self, unit: &mut [u8]) -> bool {
+        self.decrypt(unit);
+        let whole = ts_sync_count(unit) == ALIGNED_UNIT_LEN / BD_SOURCE_PACKET_BYTES;
+        if whole {
+            mark_clear(unit);
+        }
+        whole
+    }
+}
+
+/// [Opens](UnitCipher::open) one encrypted unit in place with the first of `keys` that does, and
+/// returns its place; a key that is not known is passed over. Without one the unit is unchanged.
+pub fn open_with_any<'a>(
+    unit: &mut [u8],
+    keys: impl IntoIterator<Item = Option<&'a UnitCipher>>,
+) -> Option<usize> {
+    let sealed = unit.to_vec();
+    let found = keys.into_iter().position(|key| {
+        unit.copy_from_slice(&sealed);
+        key.is_some_and(|key| key.open(unit))
+    });
+    if found.is_none() {
+        unit.copy_from_slice(&sealed);
+    }
+    found
 }
 
 /// Encrypts one 6144-byte unit in place, the exact inverse of [`UnitCipher::decrypt`]. Set the

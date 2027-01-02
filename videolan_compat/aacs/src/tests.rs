@@ -193,6 +193,23 @@ fn a_selected_title_uses_the_key_of_its_unit() {
     assert!(plays(&aacs, &UNITS[1], 5));
 }
 
+// A program such as libbluray goes on with what it gets, whatever the answer is.
+#[test]
+fn a_damaged_unit_is_decrypted_as_far_as_it_is_whole() {
+    let test = Test::blu_ray();
+    test.keys(&format!("| V | {}", hex(&vuk())));
+    let aacs = test.opened();
+    unsafe { aacs_select_title(aacs.0, 1) };
+    let (mut buf, plain) = unit(&UNITS[0], 5);
+    // The sync byte of packet 3 is in this block.
+    buf[3 * 192] ^= 1;
+    assert_eq!(unsafe { aacs_decrypt_unit(aacs.0, buf.as_mut_ptr()) }, 0);
+    // Their flags still say encrypted, as for any unit that fails.
+    content::mark_clear(&mut buf);
+    assert!(buf[..3 * 192] == plain[..3 * 192] && buf[4 * 192..] == plain[4 * 192..]);
+    assert!(buf != plain);
+}
+
 #[test]
 fn a_search_leaves_a_title_that_was_selected_meanwhile() {
     let test = Test::blu_ray();

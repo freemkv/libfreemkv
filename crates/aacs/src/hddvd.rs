@@ -221,6 +221,55 @@ impl PackCipher {
     }
 }
 
+/// The Title Keys of a playlist, for the packs of its streams in their order and the files of its
+/// menus. It keeps the CPI of the last NV_PCK, which holds for the packs that follow.
+#[derive(Clone, Default)]
+pub struct Playlist {
+    titles: Vec<(u32, PackCipher)>,
+    cpi: Option<Cpi>,
+}
+
+impl Playlist {
+    /// Makes Title Keys ready, each with the number that `TITLE_KEY_PTR` has for it.
+    pub fn new(keys: &[(u32, [u8; 16])]) -> Self {
+        let titles = keys.iter().map(|(n, key)| (*n, PackCipher::new(key)));
+        Playlist {
+            titles: titles.collect(),
+            cpi: None,
+        }
+    }
+
+    fn title(&self, number: u32) -> Option<&PackCipher> {
+        let title = self.titles.iter().find(|title| title.0 == number);
+        title.map(|title| &title.1)
+    }
+
+    /// Decrypts the next pack in place, when it is encrypted. `false` without a key for it, and
+    /// for a sector that is no pack; it is unchanged then.
+    pub fn decrypt(&mut self, pack: &mut [u8]) -> bool {
+        if is_hole(pack) {
+            return false;
+        }
+        let kind = classify(pack);
+        if let PackKind::Nav(Some(cpi)) = kind {
+            self.cpi = Some(cpi);
+        }
+        if !needs_key(kind, self.cpi.as_ref()) {
+            return true;
+        }
+        let cpi = self.cpi.filter(|cpi| cpi.key_vf() == 0b10);
+        let key = cpi.and_then(|cpi| Some((self.title(cpi.title_key_ptr())?, cpi)));
+        key.map(|(key, cpi)| key.decrypt(pack, &cpi)).is_some()
+    }
+
+    /// Decrypts a whole AACS container in place, see [`PackCipher::decrypt_file`]. `false` when it
+    /// is none, or without a key for it.
+    pub fn decrypt_file(&self, file: &mut [u8]) -> bool {
+        let key = file_header(file).and_then(|header| self.title(header.title_key_ptr));
+        key.is_some_and(|key| key.decrypt_file(file))
+    }
+}
+
 // `[HD]` §4.3.2: "Otherwise, the PES_scrambling_control shall be 00₂": true of the plaintext.
 fn clear_scrambling(pack: &mut [u8]) {
     if let Some(o) = first_packet(pack)

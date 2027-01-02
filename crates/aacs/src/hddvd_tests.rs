@@ -269,3 +269,37 @@ fn what_is_no_encrypted_container_is_left_alone() {
         assert!(same == file);
     }
 }
+
+#[test]
+fn a_playlist_decrypts_each_pack_with_the_key_of_its_evobu() {
+    let keys = [(1, [0x11; 16]), (2, [0x22; 16])];
+    let mut playlist = Playlist::new(&keys);
+    for (n, key) in keys {
+        let lead = cpi(n as u16, 7);
+        let mut nav = nav_pack(&lead);
+        let same = nav.clone();
+        assert!(playlist.decrypt(&mut nav) && nav == same);
+        for plain in [video_pack(3), audio_pack(5), hl_pack()] {
+            let mut pack = plain.clone();
+            encrypt_pack(&mut pack, &key, &lead);
+            assert!(playlist.decrypt(&mut pack) && pack == plain);
+        }
+    }
+}
+
+#[test]
+fn a_playlist_leaves_alone_what_it_has_no_key_for() {
+    let mut playlist = Playlist::new(&[(1, [0x11; 16])]);
+    let mut sealed = video_pack(3);
+    encrypt_pack(&mut sealed, &[0x33; 16], &cpi(3, 7));
+    let mut file = crate::test_util::container(0x11, 3, &[7; 64]);
+    encrypt_file(&mut file, &[0x33; 16]);
+    let same = (sealed.clone(), file.clone());
+    // No NV_PCK yet, then one that names a key that is not there.
+    assert!(!playlist.decrypt(&mut sealed));
+    assert!(playlist.decrypt(&mut nav_pack(&cpi(3, 7))));
+    assert!(!playlist.decrypt(&mut sealed));
+    assert!(!playlist.decrypt_file(&mut file));
+    assert!((sealed, file) == same);
+    assert!(!playlist.decrypt(&mut [0; PACK_LEN]));
+}

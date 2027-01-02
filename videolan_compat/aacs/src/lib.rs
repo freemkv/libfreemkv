@@ -15,9 +15,9 @@ mod store;
 mod tests;
 
 use aacs::content::{self, ALIGNED_UNIT_LEN, BusCipher, UnitCipher};
-use aacs::hddvd::PACK_LEN;
+use aacs::hddvd::{PACK_LEN, Playlist};
 use aacs::mkb::Revoked;
-use disc::{Content, Disc, Files, Playlist};
+use disc::{Content, Disc, Files};
 use file::{FileOpen, FileOpen2};
 use shared::{guard, path_of};
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -171,7 +171,7 @@ impl Aacs {
         }
     }
 
-    // Decrypts an aligned unit with the key in use, or looks for the one that fits.
+    // Decrypts an aligned unit with the key in use, or with the one that fits and is kept to then.
     fn decrypt(&self, keys: &[Option<UnitCipher>], unit: &mut [u8]) -> bool {
         let known = match keys {
             [_] => 0,
@@ -179,34 +179,20 @@ impl Aacs {
         };
         if known != NOT_KNOWN {
             let key = keys.get(known).and_then(Option::as_ref);
-            return key.is_some_and(|key| opens(key, unit));
+            return key.is_some_and(|key| key.open(unit));
         }
         self.search(keys, unit)
     }
 
-    // Decrypts an aligned unit with the key that fits, and keeps to that key.
     fn search(&self, keys: &[Option<UnitCipher>], unit: &mut [u8]) -> bool {
-        keys.iter().enumerate().any(|(at, key)| {
-            let mut copy = unit.to_vec();
-            let fits = key.as_ref().is_some_and(|key| opens(key, &mut copy));
-            if fits {
-                unit.copy_from_slice(&copy);
-                // A title that was selected meanwhile stays.
-                let order = Ordering::Relaxed;
-                let _ = self.unit.compare_exchange(NOT_KNOWN, at, order, order);
-            }
-            fits
-        })
+        let found = content::open_with_any(unit, keys.iter().map(Option::as_ref));
+        if let Some(at) = found {
+            // A title that was selected meanwhile stays.
+            let order = Ordering::Relaxed;
+            let _ = self.unit.compare_exchange(NOT_KNOWN, at, order, order);
+        }
+        found.is_some()
     }
-}
-
-fn opens(key: &UnitCipher, unit: &mut [u8]) -> bool {
-    key.decrypt(unit);
-    let whole = content::ts_sync_count(unit) == ALIGNED_UNIT_LEN / 192;
-    if whole {
-        content::mark_clear(unit);
-    }
-    whole
 }
 
 // The place of the key of a title; title 0 is the Top Menu.
