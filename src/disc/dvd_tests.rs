@@ -1457,7 +1457,7 @@ fn scan_dvd_titles_nav_promotes_first_play_target() {
     assert_eq!(titles.len(), 2);
     // Sanity: the resolver reached the branch with the VTS-2 target.
     assert_eq!(
-        crate::dvdnav::resolve_main_title(&mut disc, &udf, None),
+        crate::dvdnav::resolve_main_title(&mut (&mut disc as &mut dyn SectorSource), &udf, None),
         Some(crate::dvdnav::nav::ResolvedTitle {
             title: 2,
             vtsn: 2,
