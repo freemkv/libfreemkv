@@ -1,4 +1,6 @@
-use crate::fixture::{MemDisc, PART_START, dir, file_ads, file_with, mount, volume};
+use crate::fixture::{
+    MemDisc, PART_START, dir, file_ads, file_with, mount, partition_descriptor, volume,
+};
 use crate::{
     Error, Partition, VolumeDescriptor, read_filesystem, read_partition, volume_descriptors,
 };
@@ -13,20 +15,12 @@ fn disc() -> MemDisc {
     volume(&root)
 }
 
-fn partition(number: u16, start: u32) -> [u8; 2048] {
-    let mut pd = [0u8; 2048];
-    pd[0..2].copy_from_slice(&5u16.to_le_bytes());
-    pd[22..24].copy_from_slice(&number.to_le_bytes());
-    pd[188..192].copy_from_slice(&start.to_le_bytes());
-    pd
-}
-
 // Partition 3 is described last and holds the files, partition 0 holds none.
 #[test]
 fn a_partition_is_chosen_by_number_or_place() {
     let mut disc = disc();
-    disc.put_bytes(32, &partition(0, 9000));
-    disc.put_bytes(34, &partition(3, PART_START));
+    disc.put_bytes(32, &partition_descriptor(0, 0, 9000));
+    disc.put_bytes(34, &partition_descriptor(3, 0, PART_START));
     disc.put_bytes(35, &[8, 0]);
     for choice in [Partition::Last, Partition::Number(3)] {
         let fs = read_partition(&mut disc, choice).expect("mount");

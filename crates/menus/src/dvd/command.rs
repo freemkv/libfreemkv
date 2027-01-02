@@ -1,86 +1,48 @@
-//! DVD-Video VM command decoder.
+//! The navigation commands of a DVD, eight bytes each, as the command tables of its program chains
+//! hold them.
 //!
-//! An 8-byte navigation command as found in PGC command tables (pre/post/cell).
-//! Decoded per the DVD-Video VM instruction set.
-//!
-//! Bit model: the 8 bytes are a big-endian 64-bit word. `byte0` bits 7-5 are the
-//! command **type**; for type 1, `byte0` bit 4 selects Link (0) vs Jump (1), and
-//! `byte1` bits 3-0 are the sub-command. Compare predicates live in `byte1` bits 6-4; the
-//! operands are in bytes 2-5, or partly or wholly in bytes 6-7, by command type (`if_v1`,
-//! `if_v2`, `if_v3`).
-
-// Pure decode: no I/O, numeric semantics only. The registers and the executor are in
-// `super::nav`.
+//! Byte 0, bits 7-5: the type of the command. For type 1, bit 4: link (0) or jump (1). Byte 1, bits
+//! 3-0: which command of its type; bits 6-4: how to compare, which decides whether it runs.
 
 use crate::bytes::be16;
 
-/// A decoded navigation instruction, as far as the main-title resolver ([`super::nav`]) and its
-/// tests need it. Command types 4-7 are [`Instr::Other`]; unknown special, link and jump
-/// sub-commands are [`Instr::Nop`].
+/// What a command does. Types 4 to 7, which set and link in one, are not taken apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instr {
+    /// Nothing; also a special, link or jump command that is not known.
     Nop,
     /// Stop executing the current command list (resume cell playback).
     Break,
     /// Goto command line within the same list (1-based).
-    Goto {
-        line: u8,
-    },
+    Goto { line: u8 },
     /// Leave the current domain.
     Exit,
     /// Jump to a VMG title (1-based TT_SRPT index).
-    JumpTt {
-        ttn: u8,
-    },
+    JumpTt { ttn: u8 },
     /// Jump to a title within the current VTS (1-based VTS title index).
-    JumpVtsTt {
-        ttn: u8,
-    },
+    JumpVtsTt { ttn: u8 },
     /// Jump to a part-of-title (chapter) within a VTS title.
-    JumpVtsPtt {
-        ttn: u8,
-        pttn: u16,
-    },
+    JumpVtsPtt { ttn: u8, pttn: u16 },
     /// Jump to the First-Play PGC.
     JumpSsFp,
     /// Jump to a Video-Manager menu (`menu` = menu id).
-    JumpSsVmgm {
-        menu: u8,
-    },
+    JumpSsVmgm { menu: u8 },
     /// Jump to a Video-Title-Set menu.
-    JumpSsVtsm {
-        vts: u8,
-        ttn: u8,
-        menu: u8,
-    },
+    JumpSsVtsm { vts: u8, ttn: u8, menu: u8 },
     /// Jump to a specific VMGM menu PGC.
-    JumpSsVmgmPgc {
-        pgcn: u16,
-    },
+    JumpSsVmgmPgc { pgcn: u16 },
     /// Call a sub-domain: a menu or the First-Play PGC. The First-Play executor stops at it.
-    CallSs {
-        sub: u8,
-    },
+    CallSs { sub: u8 },
     /// Link to a PGC number within the current domain.
-    LinkPgcn {
-        pgcn: u16,
-    },
+    LinkPgcn { pgcn: u16 },
     /// Link to a part-of-title within the current PGC's title.
-    LinkPttn {
-        pttn: u16,
-    },
+    LinkPttn { pttn: u16 },
     /// Link to a program number within the current PGC (1-based).
-    LinkPgn {
-        pgn: u8,
-    },
+    LinkPgn { pgn: u8 },
     /// Link to a cell number within the current PGC (1-based).
-    LinkCn {
-        cn: u8,
-    },
+    LinkCn { cn: u8 },
     /// A link "subset" op (LinkTopCell/NextPG/RSM/…); `sub` is the raw code.
-    LinkSub {
-        sub: u8,
-    },
+    LinkSub { sub: u8 },
     /// Set a GPRM. `op` is the set-op code (1=mov, 3=add, …); value is immediate
     /// (`imm`) when `immediate`, else the contents of register `src`.
     SetGprm {
@@ -123,8 +85,7 @@ pub struct Compare {
 pub struct Command {
     pub compare: Option<Compare>,
     pub instr: Instr,
-    /// Type 2/3 only: a trailing link sub-instruction transfers control
-    /// after the set (libdvdnav eval_link_instruction; reverse-engineered).
+    /// Types 2 and 3 only: the command also links, after it has set.
     pub link: bool,
 }
 
@@ -158,8 +119,8 @@ pub const LK_CN: u8 = 7;
 
 // SetSystem (type 2) op code — `byte0` bits 3-0.
 const SS_SET_GPRMMD: u8 = 3;
-// Link sub-instruction codes (byte7 bits 4-0); above 0x10 unknown (no link). Even
-// LinkNoLink (0) ends the command list in libdvdnav (eval_link_subins returns cond).
+// Link sub-instruction codes (byte7 bits 4-0); above 0x10 unknown (no link). Even LinkNoLink (0)
+// ends the command list in players.
 const LINKSUB_MAX: u8 = 0x10;
 
 // JumpSS sub-domain selector — `byte5` bits 7-6.
@@ -319,4 +280,4 @@ pub fn decode(b: &[u8; 8]) -> Command {
 
 #[cfg(test)]
 #[path = "command_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -4,7 +4,7 @@
 //! crate's primary boundary is that the disc is untrusted: a malformed,
 //! damaged or hostile image must never crash the library. These tests assert
 //! exactly that: **the parser returns `Ok` or `Err`, and never panics.**
-//! The parsers of `crates/titles` have theirs there.
+//! The parsers of `crates/titles` and `crates/mkv` have theirs there.
 
 use crate::sweep::{sweep, sweep_n};
 
@@ -50,16 +50,6 @@ fn ps_demuxer_feed_never_panics() {
         let mut fresh = crate::mux::ps::PsDemuxer::new();
         let _ = fresh.feed(b);
         let _ = shared.feed(b);
-    });
-}
-
-#[test]
-fn mkv_lacing_split_never_panics() {
-    // All four lacing modes, including the reserved bit pattern.
-    sweep("mkv_lacing", &[0x00], |b| {
-        for lacing in 0u8..=3 {
-            let _ = crate::mux::mkvstream::split_lacing(lacing, b);
-        }
     });
 }
 

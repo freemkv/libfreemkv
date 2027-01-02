@@ -10,17 +10,17 @@
 //!   `data_alignment_indicator` a payload starting at or past 0x80 opens with one.
 //! - **Crib** ([`keyless::attack_crib`]): a match passes; a mismatch is no verdict.
 //!
-//! A wrong key passes one check with at most ~1e-4 (video start code), and a pass needs
-//! [`MIN_PASSES`] checks and no failure (`verify_most`: few): ~1e-16 for four packs. A sample of
+//! A wrong key passes one check with at most ~1e-4 (video start code), and a pass needs four
+//! checks and no failure (for a borrowed key few): ~1e-16 for four packs. A sample of
 //! n packs with start codes alone gives up to about C(n, 4) times that (3e-7 for 500), and an
 //! aligned start code past 0x80 counts twice. A next-packet or audio check fails a wrong key.
 
 use super::keyless::ENCRYPTED_START;
 use super::{keyless, lfsr, scrambled_at, with_flags_at_0x14};
 
-/// Passing checks a key needs (with no failing one) to verify.
-pub const MIN_PASSES: usize = 4;
-/// Where a pack's crib lies: the first ten encrypted bytes.
+// Passing checks a key needs (with no failing one) to verify.
+pub(crate) const MIN_PASSES: usize = 4;
+// Where a pack's crib lies: the first ten encrypted bytes.
 pub(crate) const CRIB_WINDOW: std::ops::Range<usize> = ENCRYPTED_START..ENCRYPTED_START + 10;
 // `verify_most` takes a key that fails on under one in this many of the packs it is shown on.
 const FAILED_SHARE: usize = 4;
@@ -28,9 +28,9 @@ const FAILED_SHARE: usize = 4;
 /// A key's verdict over a sample of scrambled packs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// At least [`MIN_PASSES`] checks passed and none failed (`verify_most`: few did).
+    /// Enough checks passed and none, or for a borrowed key few, failed.
     Pass,
-    /// A check failed (`verify_most`: too many did): the key does not open these packs.
+    /// A check failed, or for a borrowed key too many did: the key does not open these packs.
     Fail,
     /// Too little to judge; the key is not used.
     Inconclusive,
@@ -133,8 +133,8 @@ impl Marks {
         self.plain >= MIN_PASSES && self.verdict() == Verdict::Pass
     }
 
-    /// Proof of scrambling: at least [`MIN_PASSES`] packs fail a structure check and as good as
-    /// none reads as plain.
+    /// Proof of scrambling: four packs or more fail a structure check and as good as none reads
+    /// as plain.
     pub fn proven_cipher(&self) -> bool {
         self.cipher >= MIN_PASSES && self.mostly_cipher()
     }
@@ -144,8 +144,8 @@ impl Marks {
         self.cipher > 0 && self.plain.saturating_mul(1000) <= self.cipher + self.unjudged
     }
 
-    /// Evidence of scrambling: a pack is ciphertext, or [`MIN_PASSES`] are marked that nothing
-    /// judges. Ciphertext reads as plain about once in 10,000 packs, so a rare one clears nothing.
+    /// Evidence of scrambling: a pack is ciphertext, or four are marked that nothing judges.
+    /// Ciphertext reads as plain about once in 10,000 packs, so a rare one clears nothing.
     pub fn scrambled(&self) -> bool {
         self.cipher > 0
             || (self.unjudged >= MIN_PASSES && self.plain.saturating_mul(1000) <= self.unjudged)
@@ -159,13 +159,13 @@ fn not_plain(sectors: &[u8]) -> impl Iterator<Item = &[u8]> {
     sectors.filter(|s| raw_verdict([*s]) != Verdict::Pass)
 }
 
-/// Whether `key` may open the packs marked scrambled among `sectors`: no check speaks against it.
-pub fn fits(key: &[u8; 5], sectors: &[u8]) -> bool {
+// Whether `key` may open the packs marked scrambled among `sectors`: no check speaks against it.
+pub(crate) fn fits(key: &[u8; 5], sectors: &[u8]) -> bool {
     verify_key(key, not_plain(sectors)) != Verdict::Fail
 }
 
 /// Whether `key` opens the packs marked scrambled among `sectors`, but for damaged ones: no check
-/// speaks against it, or [`MIN_PASSES`] pass and it fails on fewer packs than it is shown on.
+/// speaks against it, or four pass and it fails on fewer packs than it is shown on.
 pub fn opens_most(key: &[u8; 5], sectors: &[u8]) -> bool {
     let (passes, shown, failed) = tally(key, not_plain(sectors));
     failed == 0 || (passes >= MIN_PASSES && failed < shown)
@@ -187,10 +187,10 @@ fn tally<'a>(key: &[u8; 5], sectors: impl IntoIterator<Item = &'a [u8]>) -> (usi
     (passes, shown, failed)
 }
 
-/// Whether `key`, taken from another file, opens the packs marked scrambled among `sectors` but
-/// for a few damaged ones: [`MIN_PASSES`] checks pass and it fails on under a quarter as many
-/// packs as it is shown on. Packs that read as plain count: the key would garble them.
-pub fn verify_most(key: &[u8; 5], sectors: &[u8]) -> Verdict {
+// Whether `key`, taken from another file, opens the packs marked scrambled among `sectors` but
+// for a few damaged ones: `MIN_PASSES` checks pass and it fails on under a quarter as many
+// packs as it is shown on. Packs that read as plain count: the key would garble them.
+pub(crate) fn verify_most(key: &[u8; 5], sectors: &[u8]) -> Verdict {
     let (passes, shown, failed) = tally(key, sectors.chunks(2048));
     if passes >= MIN_PASSES && failed * FAILED_SHARE < shown {
         Verdict::Pass
@@ -201,9 +201,12 @@ pub fn verify_most(key: &[u8; 5], sectors: &[u8]) -> Verdict {
     }
 }
 
-/// Verify `key` on the scrambled packs among `sectors` (2048-byte chunks; clear ones are
-/// skipped). Stops at the first failing check.
-pub fn verify_key<'a>(key: &[u8; 5], sectors: impl IntoIterator<Item = &'a [u8]>) -> Verdict {
+// Verify `key` on the scrambled packs among `sectors` (2048-byte chunks; clear ones are
+// skipped). Stops at the first failing check.
+pub(crate) fn verify_key<'a>(
+    key: &[u8; 5],
+    sectors: impl IntoIterator<Item = &'a [u8]>,
+) -> Verdict {
     let mut passes = 0;
     for sector in sectors {
         match passed(key, sector) {
@@ -218,9 +221,9 @@ pub fn verify_key<'a>(key: &[u8; 5], sectors: impl IntoIterator<Item = &'a [u8]>
     }
 }
 
-/// The checks `key` passes on the scrambled pack `sector`, and whether its crib shows
-/// (`(0, false)`: none applies, or it is clear); `None` when one fails.
-pub fn passed(key: &[u8; 5], sector: &[u8]) -> Option<(usize, bool)> {
+// The checks `key` passes on the scrambled pack `sector`, and whether its crib shows
+// (`(0, false)`: none applies, or it is clear); `None` when one fails.
+pub(crate) fn passed(key: &[u8; 5], sector: &[u8]) -> Option<(usize, bool)> {
     let Some(at) = (sector.len() >= 2048)
         .then(|| scrambled_at(sector))
         .flatten()

@@ -608,7 +608,11 @@ const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
         1,
     ),
     ("src/mux/demux_sink.rs", r#"allow(dead_code)"#, 2),
-    ("src/mux/mkv.rs", r#"allow(clippy::too_many_arguments)"#, 2),
+    (
+        "crates/mkv/src/muxer.rs",
+        r#"allow(clippy::too_many_arguments)"#,
+        2,
+    ),
     (
         "src/platform/fs_type/linux.rs",
         r#"allow(clippy::unnecessary_cast)"#,

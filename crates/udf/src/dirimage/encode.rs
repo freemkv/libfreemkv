@@ -24,9 +24,6 @@ use crate::error::{Error, Result};
 use crate::image::{descriptor_crc16 as crc16, tag_checksum};
 use std::collections::BTreeMap;
 
-// Logical block / sector size; aliases crate::SECTOR_BYTES so the
-// two can't drift apart. Short name kept because it appears in ~25
-// extent/offset expressions across dirimage.
 pub(super) use crate::SECTOR_BYTES as SECTOR;
 
 /// Descriptor version recorded in every tag. 2 = ECMA-167 2nd edition, which
@@ -35,21 +32,6 @@ const DESC_VERSION: u16 = 2;
 
 /// UDF revision recorded in the domain EntityID suffix (1.02, BCD-ish u16).
 const UDF_REVISION: u16 = 0x0102;
-
-/// A fixed recording timestamp, so an image synthesized from the same folder
-/// twice is byte-identical. Real mtimes would make every test golden-file
-/// comparison and every `dir:// -> iso://` re-run differ for no benefit.
-const FIXED_TIME: Timestamp = Timestamp {
-    year: 2000,
-    month: 1,
-    day: 1,
-};
-
-struct Timestamp {
-    year: i16,
-    month: u8,
-    day: u8,
-}
 
 /// The synthesized metadata: absolute LBA → sector contents. Data sectors are
 /// NOT here; they are served from the backing files.
@@ -61,8 +43,6 @@ pub(super) type MetaSectors = BTreeMap<u32, Box<[u8; SECTOR]>>;
 fn finish_tag(buf: &mut [u8], tag_id: u16, tag_loc: u32, desc_len: usize) {
     buf[0..2].copy_from_slice(&tag_id.to_le_bytes());
     buf[2..4].copy_from_slice(&DESC_VERSION.to_le_bytes());
-    buf[5] = 0; // reserved
-    buf[6..8].copy_from_slice(&0u16.to_le_bytes()); // tag serial number
     let crc_len = desc_len - 16;
     let crc = crc16(&buf[16..desc_len]);
     buf[8..10].copy_from_slice(&crc.to_le_bytes());
@@ -73,18 +53,14 @@ fn finish_tag(buf: &mut [u8], tag_id: u16, tag_loc: u32, desc_len: usize) {
 
 /// ECMA-167 1/7.2.1 charspec: type 0 (CS0) + "OSTA Compressed Unicode".
 fn put_charspec(buf: &mut [u8]) {
-    buf[0] = 0;
     let id = b"OSTA Compressed Unicode";
     buf[1..1 + id.len()].copy_from_slice(id);
 }
 
 /// ECMA-167 1/7.4 EntityID: flags byte, 23 identifier bytes, 8 suffix bytes.
 fn put_entity_id(buf: &mut [u8], id: &[u8], suffix: &[u8]) {
-    buf[0] = 0;
-    let n = id.len().min(23);
-    buf[1..1 + n].copy_from_slice(&id[..n]);
-    let m = suffix.len().min(8);
-    buf[24..24 + m].copy_from_slice(&suffix[..m]);
+    buf[1..1 + id.len()].copy_from_slice(id);
+    buf[24..24 + suffix.len()].copy_from_slice(suffix);
 }
 
 /// The `*OSTA UDF Compliant` domain EntityID suffix: UDF revision, domain
@@ -95,14 +71,9 @@ fn domain_suffix() -> [u8; 8] {
     s
 }
 
-/// This crate's implementation EntityID suffix: OS class / OS identifier
-/// (0 = undefined, deliberately — the image is not OS-specific) + 6 free bytes.
-fn impl_suffix() -> [u8; 8] {
-    [0u8; 8]
-}
-
+// No suffix: the image is made for no operating system (0 = undefined).
 fn put_impl_id(buf: &mut [u8]) {
-    put_entity_id(buf, b"*freemkv", &impl_suffix());
+    put_entity_id(buf, b"*freemkv", &[]);
 }
 
 fn put_domain_id(buf: &mut [u8]) {
@@ -141,33 +112,19 @@ pub(super) fn encode_cs0(s: &str) -> Vec<u8> {
     }
 }
 
-/// ECMA-167 1/7.3 timestamp, 12 bytes. Type 1 (local time) with a zero
-/// offset, i.e. UTC.
+/// ECMA-167 1/7.3 timestamp, 12 bytes: type 1, UTC. Always 1 January 2000, so that one folder
+/// always gives the same image.
 fn put_timestamp(buf: &mut [u8]) {
     buf[0..2].copy_from_slice(&0x1000u16.to_le_bytes());
-    buf[2..4].copy_from_slice(&FIXED_TIME.year.to_le_bytes());
-    buf[4] = FIXED_TIME.month;
-    buf[5] = FIXED_TIME.day;
+    buf[2..4].copy_from_slice(&2000i16.to_le_bytes());
+    buf[4] = 1;
+    buf[5] = 1;
 }
 
-/// ECMA-167 3/7.1 extent_ad: length in BYTES, then location.
-fn put_extent_ad(buf: &mut [u8], len_bytes: u32, lba: u32) {
-    buf[0..4].copy_from_slice(&len_bytes.to_le_bytes());
-    buf[4..8].copy_from_slice(&lba.to_le_bytes());
-}
-
-/// ECMA-167 4/14.14.2 long_ad: length+type, then lb_addr (block, partition
-/// reference), then 6 implementation-use bytes.
-fn put_long_ad(buf: &mut [u8], len_bytes: u32, lba: u32) {
-    buf[0..4].copy_from_slice(&len_bytes.to_le_bytes());
-    buf[4..8].copy_from_slice(&lba.to_le_bytes());
-    buf[8..10].copy_from_slice(&0u16.to_le_bytes()); // partition reference 0
-}
-
-// ECMA-167 4/14.14.1 short_ad. Top two bits of length word = extent TYPE
-// (0 = recorded/allocated); udf.rs masks with 0x3FFF_FFFF reading it back —
-// field boundary, not a truncation bug.
-fn put_short_ad(buf: &mut [u8], len_bytes: u32, lba: u32) {
+/// An extent: its length in bytes, then its block. An extent_ad (ECMA-167 3/7.1), a short_ad
+/// (4/14.14.1) and a long_ad (4/14.14.2) in partition 0 all start so. The top two bits of an AD's
+/// length are its type, 0 for recorded data.
+fn put_ad(buf: &mut [u8], len_bytes: u32, lba: u32) {
     debug_assert!(len_bytes <= 0x3FFF_FFFF, "AD length must fit 30 bits");
     buf[0..4].copy_from_slice(&len_bytes.to_le_bytes());
     buf[4..8].copy_from_slice(&lba.to_le_bytes());
@@ -183,7 +140,6 @@ fn blank() -> Box<[u8; SECTOR]> {
 /// sequence an OS looks for before it will even consider the volume UDF.
 fn volume_recognition(id: &[u8; 5]) -> Box<[u8; SECTOR]> {
     let mut s = blank();
-    s[0] = 0; // structure type
     s[1..6].copy_from_slice(id);
     s[6] = 1; // structure version
     s
@@ -193,7 +149,6 @@ fn volume_recognition(id: &[u8; 5]) -> Box<[u8; SECTOR]> {
 fn primary_volume(volume_id: &str, lba: u32, seq: u32) -> Box<[u8; SECTOR]> {
     let mut s = blank();
     s[16..20].copy_from_slice(&seq.to_le_bytes());
-    s[20..24].copy_from_slice(&0u32.to_le_bytes()); // PVD number
     put_dstring(&mut s[24..56], volume_id);
     s[56..58].copy_from_slice(&1u16.to_le_bytes()); // volume sequence number
     s[58..60].copy_from_slice(&1u16.to_le_bytes()); // max volume sequence number
@@ -202,9 +157,8 @@ fn primary_volume(volume_id: &str, lba: u32, seq: u32) -> Box<[u8; SECTOR]> {
     s[62..64].copy_from_slice(&3u16.to_le_bytes()); // max interchange level
     s[64..68].copy_from_slice(&1u32.to_le_bytes()); // character set list
     s[68..72].copy_from_slice(&1u32.to_le_bytes()); // max character set list
-    // UDF 2.2.2.5: the first 8 characters of the volume set identifier must be
-    // unique. A fixed hex prefix plus the volume id is sufficient here — the
-    // image is single-volume and never joins a real volume set.
+    // UDF 2.2.2.5: the identifier starts with 8 characters that are unique. A fixed prefix will do
+    // for a volume that never joins a set.
     put_dstring(&mut s[72..200], &format!("46524D4B{volume_id}"));
     put_charspec(&mut s[200..264]); // descriptor character set
     put_charspec(&mut s[264..328]); // explanatory character set
@@ -215,7 +169,7 @@ fn primary_volume(volume_id: &str, lba: u32, seq: u32) -> Box<[u8; SECTOR]> {
 }
 
 /// ECMA-167 3/10.4 + UDF 2.2.7 Implementation Use Volume Descriptor
-/// (`*UDF LV Info`). Not read by `udf.rs`, required by the spec.
+/// (`*UDF LV Info`), which the specification requires.
 fn impl_use_volume(volume_id: &str, lba: u32, seq: u32) -> Box<[u8; SECTOR]> {
     let mut s = blank();
     s[16..20].copy_from_slice(&seq.to_le_bytes());
@@ -227,13 +181,11 @@ fn impl_use_volume(volume_id: &str, lba: u32, seq: u32) -> Box<[u8; SECTOR]> {
     s
 }
 
-/// ECMA-167 3/10.5 Partition Descriptor — the descriptor `read_filesystem`
-/// takes `partition_start` from (offset 188).
+/// ECMA-167 3/10.5 Partition Descriptor.
 fn partition(part_start: u32, part_sectors: u32, lba: u32, seq: u32) -> Box<[u8; SECTOR]> {
     let mut s = blank();
     s[16..20].copy_from_slice(&seq.to_le_bytes());
     s[20..22].copy_from_slice(&1u16.to_le_bytes()); // partition flags: allocated
-    s[22..24].copy_from_slice(&0u16.to_le_bytes()); // partition number
     put_entity_id(&mut s[24..56], b"+NSR02", &[]);
     // s[56..184] partition contents use = Partition Header Descriptor. All
     // zero: a read-only partition records no unallocated/freed space tables.
@@ -245,9 +197,7 @@ fn partition(part_start: u32, part_sectors: u32, lba: u32, seq: u32) -> Box<[u8;
     s
 }
 
-/// ECMA-167 3/10.6 Logical Volume Descriptor. Carries the FSD long_ad and the
-/// partition map table; `read_filesystem` reads `num_partition_maps` at 268
-/// and takes the single-partition path when it is 1.
+/// ECMA-167 3/10.6 Logical Volume Descriptor: where the File Set Descriptor is, and one partition.
 fn logical_volume(
     volume_id: &str,
     fsd_lba: u32,
@@ -264,11 +214,11 @@ fn logical_volume(
     put_domain_id(&mut s[216..248]);
     // Logical volume contents use = long_ad of the File Set Descriptor,
     // partition-relative. One sector.
-    put_long_ad(&mut s[248..264], SECTOR as u32, fsd_lba);
+    put_ad(&mut s[248..264], SECTOR as u32, fsd_lba);
     s[264..268].copy_from_slice(&6u32.to_le_bytes()); // map table length
     s[268..272].copy_from_slice(&1u32.to_le_bytes()); // number of partition maps
     put_impl_id(&mut s[272..304]);
-    put_extent_ad(
+    put_ad(
         &mut s[432..440],
         integrity_sectors * SECTOR as u32,
         integrity_lba,
@@ -277,7 +227,6 @@ fn logical_volume(
     s[440] = 1; // map type
     s[441] = 6; // map length
     s[442..444].copy_from_slice(&1u16.to_le_bytes()); // volume sequence number
-    s[444..446].copy_from_slice(&0u16.to_le_bytes()); // partition number
     finish_tag(&mut s[..], 6, lba, 446);
     s
 }
@@ -287,7 +236,6 @@ fn logical_volume(
 fn unallocated_space(lba: u32, seq: u32) -> Box<[u8; SECTOR]> {
     let mut s = blank();
     s[16..20].copy_from_slice(&seq.to_le_bytes());
-    s[20..24].copy_from_slice(&0u32.to_le_bytes());
     finish_tag(&mut s[..], 7, lba, 24);
     s
 }
@@ -314,7 +262,7 @@ fn integrity(
     s[40..48].copy_from_slice(&next_uid.to_le_bytes()); // logical volume contents use: next unique id
     s[72..76].copy_from_slice(&1u32.to_le_bytes()); // number of partitions
     s[76..80].copy_from_slice(&46u32.to_le_bytes()); // length of implementation use
-    s[80..84].copy_from_slice(&0u32.to_le_bytes()); // free space: none (read-only)
+    // s[80..84] free space: none.
     s[84..88].copy_from_slice(&part_sectors.to_le_bytes()); // size table
     put_impl_id(&mut s[88..120]);
     s[120..124].copy_from_slice(&files.to_le_bytes());
@@ -326,19 +274,16 @@ fn integrity(
     s
 }
 
-/// ECMA-167 3/10.2 Anchor Volume Descriptor Pointer. `read_filesystem` reads
-/// the main VDS extent from offsets 16..24 and sweeps it.
+/// ECMA-167 3/10.2 Anchor Volume Descriptor Pointer.
 fn anchor(main_lba: u32, reserve_lba: u32, vds_sectors: u32, lba: u32) -> Box<[u8; SECTOR]> {
     let mut s = blank();
-    put_extent_ad(&mut s[16..24], vds_sectors * SECTOR as u32, main_lba);
-    put_extent_ad(&mut s[24..32], vds_sectors * SECTOR as u32, reserve_lba);
+    put_ad(&mut s[16..24], vds_sectors * SECTOR as u32, main_lba);
+    put_ad(&mut s[24..32], vds_sectors * SECTOR as u32, reserve_lba);
     finish_tag(&mut s[..], 2, lba, 512);
     s
 }
 
-/// ECMA-167 4/14.1 File Set Descriptor. `read_filesystem` requires tag 256 at
-/// the first block of the (metadata =) partition and reads the root ICB block
-/// from offset 404.
+/// ECMA-167 4/14.1 File Set Descriptor: where the root folder is.
 fn file_set(volume_id: &str, root_icb: u32, lba: u32) -> Box<[u8; SECTOR]> {
     let mut s = blank();
     put_timestamp(&mut s[16..28]);
@@ -346,13 +291,11 @@ fn file_set(volume_id: &str, root_icb: u32, lba: u32) -> Box<[u8; SECTOR]> {
     s[30..32].copy_from_slice(&3u16.to_le_bytes()); // max interchange level
     s[32..36].copy_from_slice(&1u32.to_le_bytes()); // character set list
     s[36..40].copy_from_slice(&1u32.to_le_bytes()); // max character set list
-    s[40..44].copy_from_slice(&0u32.to_le_bytes()); // file set number
-    s[44..48].copy_from_slice(&0u32.to_le_bytes()); // file set descriptor number
     put_charspec(&mut s[48..112]);
     put_dstring(&mut s[112..240], volume_id);
     put_charspec(&mut s[240..304]);
     put_dstring(&mut s[304..336], volume_id);
-    put_long_ad(&mut s[400..416], SECTOR as u32, root_icb);
+    put_ad(&mut s[400..416], SECTOR as u32, root_icb);
     put_domain_id(&mut s[416..448]);
     finish_tag(&mut s[..], 256, lba, 512);
     s
@@ -376,17 +319,11 @@ fn file_entry(
 ) -> Result<Box<[u8; SECTOR]>> {
     let mut s = blank();
     // ICB tag (ECMA-167 4/14.6) at offset 16.
-    s[16..20].copy_from_slice(&0u32.to_le_bytes()); // prior recorded direct entries
     s[20..22].copy_from_slice(&4u16.to_le_bytes()); // strategy type 4
     s[24..26].copy_from_slice(&1u16.to_le_bytes()); // max number of entries
     s[27] = if is_dir { 4 } else { 5 }; // file type: directory / byte sequence
     // s[28..34] parent ICB location: not recorded (permitted).
-    // s[34..36] ICB flags: 0 => short allocation descriptors. `udf::read_filesystem`
-    // reads exactly this word to pick its AD stride.
-    s[34..36].copy_from_slice(&0u16.to_le_bytes());
-    // UDF's sentinel for "not specified" is 0xFFFFFFFF, not 0 — 0 is a real
-    // uid/gid (root). A synthesized image has no meaningful owner, and a driver
-    // that maps these through would otherwise report every file as root-owned.
+    // s[34..36] ICB flags: 0, short allocation descriptors.
     s[36..40].copy_from_slice(&u32::MAX.to_le_bytes()); // uid: not specified
     s[40..44].copy_from_slice(&u32::MAX.to_le_bytes()); // gid: not specified
     s[44..48].copy_from_slice(&PERM_R_X.to_le_bytes());
@@ -403,7 +340,6 @@ fn file_entry(
     s[108..112].copy_from_slice(&1u32.to_le_bytes()); // checkpoint
     put_impl_id(&mut s[128..160]);
     s[160..168].copy_from_slice(&unique_id.to_le_bytes());
-    s[168..172].copy_from_slice(&0u32.to_le_bytes()); // length of EAs
     let l_ad = extents.len() * 8;
     // A short AD is 8 bytes, leaving room for 234 extents (~200 GiB) before an
     // Allocation Extent Descriptor chain would be needed; refuse rather than
@@ -414,7 +350,7 @@ fn file_entry(
     s[172..176].copy_from_slice(&(l_ad as u32).to_le_bytes());
     for (i, (elba, len)) in extents.iter().enumerate() {
         let off = 176 + i * 8;
-        put_short_ad(&mut s[off..off + 8], *len, *elba);
+        put_ad(&mut s[off..off + 8], *len, *elba);
     }
     finish_tag(&mut s[..], 261, lba, 176 + l_ad);
     Ok(s)
@@ -439,16 +375,13 @@ fn push_fid(buf: &mut Vec<u8>, dir: &DirNode, name: &str, icb_lba: u32, chars: u
     let fid = &mut buf[start..];
     fid[16..18].copy_from_slice(&1u16.to_le_bytes()); // file version number
     fid[18] = chars;
-    // Planner enforces `layout::MAX_CS0_NAME_BYTES` so this can't wrap in
-    // practice; the assert states that invariant where it's relied on
-    // instead of trusting a check three files away.
+    // The planner refuses a longer name.
     debug_assert!(
         l_fi <= u8::MAX as usize,
         "FID name length must fit one byte"
     );
     fid[19] = l_fi as u8;
-    put_long_ad(&mut fid[20..36], SECTOR as u32, icb_lba);
-    fid[36..38].copy_from_slice(&0u16.to_le_bytes()); // length of implementation use
+    put_ad(&mut fid[20..36], SECTOR as u32, icb_lba);
     fid[38..38 + l_fi].copy_from_slice(&name_field);
     // The padding is a field of the descriptor (ECMA-167 4/14.4.9), so the checksum covers it.
     // ECMA-167 3/7.2.2 makes the tag location the block of the descriptor, and a FID that
@@ -513,9 +446,7 @@ fn write_dir(out: &mut MetaSectors, layout: &Layout, dir: &DirNode) -> Result<()
     let fids = dir_fids(dir);
     debug_assert_eq!(fids.len(), dir.data_bytes as usize);
 
-    // Link count is 1 (own FID in parent) plus one per child dir's parent FID.
-    // `layout::MAX_SUBDIRS` bounds fan-out so this can't overflow; saturating
-    // guards against a future change to that cap silently miscounting.
+    // Its own entry in the parent, and the parent entry of each subfolder (`layout::MAX_SUBDIRS`).
     let link_count = (dir.dirs.len() as u16).saturating_add(1);
     let fe = file_entry(
         true,
@@ -575,9 +506,7 @@ pub(super) fn encode(layout: &Layout) -> Result<MetaSectors> {
         );
     }
 
-    // Partition block 0 must hold the File Set Descriptor: `read_filesystem`
-    // reads exactly `metadata_start` (== partition start on a single-partition
-    // volume) and rejects the volume outright if the tag there is not 256.
+    // The Logical Volume Descriptor puts the File Set Descriptor in block 0 of the partition.
     out.insert(
         layout.part_start,
         file_set(&layout.volume_id, layout.root.icb_lba, 0),

@@ -10,6 +10,13 @@ fn bdnav_index_parse_never_panics() {
 }
 
 #[test]
+fn bdnav_bdjo_parse_never_panics() {
+    sweep("bdnav_bdjo", b"BDJO", |b| {
+        let _ = crate::bluray::bdjo::parse(b);
+    });
+}
+
+#[test]
 fn bdnav_mobj_parse_never_panics() {
     sweep("bdnav_mobj", b"MOBJ", |b| {
         let _ = crate::bluray::mobj::parse(b);

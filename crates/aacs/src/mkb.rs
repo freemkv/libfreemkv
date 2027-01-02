@@ -1,13 +1,7 @@
-//! AACS Media Key Block — `[C]` Chapter 3.
-//!
-//! The MKB record format (framing walker, the `MkbRecord` view, record-body
-//! finders), the MKBType / AACS-generation classification, and MKB-file
-//! utilities (content length, trimming, version). The one
-//! place that understands MKB bytes.
+//! The Media Key Block (`[C]` Chapter 3): its records, what type of disc it is for, whom it
+//! revokes, and where it ends in a padded file.
 
 // ── MKB record types ([C] Chapter 3) ──────────────────────────────────────
-// The ONE canonical set; every record-type comparison in `aacs` references these
-// so a type byte is never a bare literal scattered across files.
 
 /// Type-and-Version — carries the 32-bit MKBType / AACS generation.
 pub(crate) const REC_TYPE_AND_VERSION: u8 = 0x10;
@@ -51,12 +45,8 @@ pub struct MkbRecord {
 /// The most records [`walk_mkb`] returns; an MKB has one record of each type it carries.
 const MAX_MKB_RECORDS: usize = 65_536;
 
-/// Walk an MKB into a flat list of records.
-///
-/// MKB record framing per AACS: 1 byte type, 3 bytes BE length
-/// INCLUDING the 4-byte header, followed by payload. The walker stops
-/// at the first `(type=0, len=0)` end marker or at end of buffer.
-/// At most 65,536 records are returned.
+/// The records of an MKB, at most 65,536. Each has a type byte, a 3-byte length that counts these
+/// four bytes too, and its body. It ends at a header of zeros, or where no record fits.
 pub fn walk_mkb(mkb: &[u8]) -> Vec<MkbRecord> {
     let mut records = mkb_records(mkb);
     let out: Vec<MkbRecord> = records
@@ -75,9 +65,8 @@ pub fn walk_mkb(mkb: &[u8]) -> Vec<MkbRecord> {
     out
 }
 
-// THE single MKB record-framing walker: 4-byte header (type + BE24 length) then body, stopping
-// at the `00 000000` end marker. Every walk of a whole MKB is built on this; `mkb_prefix_end`
-// repeats the framing and end rules, for it must tell a cut record from the end: change both.
+// The records of an MKB as `(offset, type, length)`. `mkb_prefix_end` repeats these rules, for it
+// must tell a cut record from the end: change both.
 pub(crate) fn mkb_records(mkb: &[u8]) -> impl Iterator<Item = (usize, u8, usize)> + '_ {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
@@ -124,12 +113,10 @@ pub enum AacsVersion {
     V21,
 }
 
-/// AACS major version as the small integer threaded through the scan / key paths
-/// (`AacsState.version`, `DiscInputs.version`): 1 = AACS 1.0 (BD), 2 = AACS 2.x (UHD).
-/// Compare with these names or [`AacsVersion::from_major`], not with a literal.
+/// The major version of AACS 1.0, which a Blu-ray and an HD DVD have: see [`AacsVersion::major`].
 pub const AACS_MAJOR_BD: u8 = 1;
 
-/// AACS major version 2 (UHD-BD, 2.0 / 2.1): see [`AACS_MAJOR_BD`].
+/// The major version of AACS 2.0 and 2.1, which a UHD Blu-ray has.
 pub const AACS_MAJOR_UHD: u8 = 2;
 
 impl AacsVersion {
@@ -193,8 +180,6 @@ pub(crate) fn is_mk_dv_record(rec_type: u8, body_len: usize) -> bool {
 /// Find Verify Media Key Record (type 0x81 for AACS 1.0, 0x86 for AACS 2.0/2.1) in MKB.
 /// 0x81: `[C]` §3.2.5.1.4. 0x86 (AACS 2.x): `[RE]` — not in the public spec (from real 2.x MKBs).
 pub(crate) fn mkb_find_mk_dv(mkb: &[u8]) -> Option<[u8; 16]> {
-    // Verify-Media-Key record (0x81 for AACS 1.0, 0x86 for AACS 2.x): mk_dv is
-    // the 16 bytes at record offset 4 (body offset 0). Needs rec_len >= 20.
     let found = mkb_records(mkb).find(|&(_, rt, len)| is_mk_dv_record(rt, len - 4));
     match found {
         Some((o, rec_type, rec_len)) => {
@@ -224,37 +209,41 @@ pub(crate) fn mkb_find_mk_dv(mkb: &[u8]) -> Option<[u8; 16]> {
 // The body (header stripped) of the first record of `rec_type_wanted`; `None` when it is absent or
 // empty.
 pub(crate) fn find_record_slice(mkb: &[u8], rec_type_wanted: u8) -> Option<&[u8]> {
-    mkb_records(mkb)
-        .find(|&(_, rt, len)| rt == rec_type_wanted && len > 4)
-        .map(|(o, _, len)| &mkb[o + 4..o + len])
+    find_record(mkb, rec_type_wanted).map(|record| &record[4..])
+}
+
+// As `find_record_slice`, with the header.
+fn find_record(mkb: &[u8], rec_type_wanted: u8) -> Option<&[u8]> {
+    let mut records = mkb_records(mkb);
+    let (at, _, len) = records.find(|&(_, rt, len)| rt == rec_type_wanted && len > 4)?;
+    Some(&mkb[at..at + len])
 }
 
 // The entries of a revocation list, one signature block after the other. `[C]` §3.2.5.1.2: a
 // total count, then blocks of a count, that many 8-byte entries (range, first id) and a
 // 40-byte signature, which is not checked. Ends at a block whose entries are cut.
-fn revocation_blocks(list: &[u8]) -> impl Iterator<Item = &[[u8; 8]]> {
+fn revocation_entries(list: &[u8]) -> impl Iterator<Item = RevokedIds> {
     const SIGNATURE: usize = 40;
     let mut blocks = list.get(4..).unwrap_or_default();
-    std::iter::from_fn(move || {
+    let blocks = std::iter::from_fn(move || {
         let (count, rest) = blocks.split_first_chunk::<4>()?;
         let len = (u32::from_be_bytes(*count) as usize).checked_mul(8)?;
         let (entries, rest) = rest.split_at_checked(len)?;
         blocks = rest.get(SIGNATURE..).unwrap_or_default();
-        Some(entries.as_chunks().0)
+        Some(entries.as_chunks::<8>().0)
+    });
+    blocks.flatten().map(|&[high, low, first @ ..]| RevokedIds {
+        range: u16::from_be_bytes([high, low]),
+        first,
     })
 }
 
-/// Whether the MKB's Host Revocation List (record 0x21) names `host_id`. No list, or one that
-/// does not hold what its counts claim, names nobody. Its signature is not checked: the answer
-/// only orders certificates.
+/// Whether the MKB's Host Revocation List (record 0x21) names `host_id`. Without a list nobody is
+/// named; of a damaged one the whole signature blocks before the damage count. The signatures are
+/// not checked: the answer only orders certificates.
 pub fn host_is_revoked(mkb: &[u8], host_id: &[u8; 6]) -> bool {
-    let number = |id: &[u8]| id.iter().fold(0u64, |n, b| (n << 8) | u64::from(*b));
-    let host = number(host_id);
     let list = find_record_slice(mkb, REC_HOST_REVOCATION_LIST).unwrap_or_default();
-    revocation_blocks(list).flatten().any(|entry| {
-        let (range, first) = (number(&entry[..2]), number(&entry[2..]));
-        (first..=first + range).contains(&host)
-    })
+    revocation_entries(list).any(|ids| ids.contains(host_id))
 }
 
 /// What a revocation list of the MKB says of itself.
@@ -269,13 +258,13 @@ pub struct RevocationList {
 /// The MKB's list of revoked hosts (record 0x21, `[C]` §3.2.5.1.2); `None` when it has none, or
 /// one that does not hold the entries it claims.
 pub fn host_revocation_list(mkb: &[u8]) -> Option<RevocationList> {
-    revocation_list(mkb, REC_HOST_REVOCATION_LIST)
+    revocation_list(mkb, Revoked::Hosts)
 }
 
 /// The MKB's list of revoked drives (record 0x20, `[C]` §3.2.5.1.3), as
 /// [`host_revocation_list`].
 pub fn drive_revocation_list(mkb: &[u8]) -> Option<RevocationList> {
-    revocation_list(mkb, REC_DRIVE_REVOCATION_LIST)
+    revocation_list(mkb, Revoked::Drives)
 }
 
 /// Whom a revocation list is about.
@@ -297,58 +286,48 @@ impl Revoked {
 /// An entry of a revocation list: the id `first` and the `range` that follow it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RevokedIds {
+    /// How many ids after the first are revoked too.
     pub range: u16,
+    /// The first revoked id.
     pub first: [u8; 6],
+}
+
+impl RevokedIds {
+    fn contains(&self, id: &[u8; 6]) -> bool {
+        let number = |id: &[u8; 6]| id.iter().fold(0u64, |n, b| (n << 8) | u64::from(*b));
+        let first = number(&self.first);
+        (first..=first + u64::from(self.range)).contains(&number(id))
+    }
 }
 
 /// The entries of the MKB's list of revoked hosts or drives; `None` as for
 /// [`host_revocation_list`].
 pub fn revoked_ids(mkb: &[u8], who: Revoked) -> Option<Vec<RevokedIds>> {
-    revocation_list(mkb, who.record())?;
-    let entries = revocation_blocks(find_record_slice(mkb, who.record())?).flatten();
-    let entries = entries.map(|&[high, low, first @ ..]| RevokedIds {
-        range: u16::from_be_bytes([high, low]),
-        first,
-    });
-    Some(entries.collect())
+    revocation_list(mkb, who)?;
+    Some(revocation_entries(find_record_slice(mkb, who.record())?).collect())
 }
 
 /// The part of an MKB that says who is revoked, itself an MKB: its version record and the list.
 /// `None` as for [`host_revocation_list`].
 pub fn revocation_excerpt(mkb: &[u8], who: Revoked) -> Option<Vec<u8>> {
-    revocation_list(mkb, who.record())?;
-    let record = |kind| {
-        let (at, _, len) = mkb_records(mkb).find(|&(_, rt, len)| rt == kind && len > 4)?;
-        Some(&mkb[at..at + len])
-    };
-    Some([record(REC_TYPE_AND_VERSION)?, record(who.record())?].concat())
+    revocation_list(mkb, who)?;
+    let version = find_record(mkb, REC_TYPE_AND_VERSION)?;
+    Some([version, find_record(mkb, who.record())?].concat())
 }
 
-fn revocation_list(mkb: &[u8], record: u8) -> Option<RevocationList> {
-    let list = find_record_slice(mkb, record)?;
+fn revocation_list(mkb: &[u8], who: Revoked) -> Option<RevocationList> {
+    let list = find_record_slice(mkb, who.record())?;
     let entries = u32::from_be_bytes(*list.first_chunk()?);
-    let held: usize = revocation_blocks(list).map(<[_]>::len).sum();
-    (held == entries as usize).then_some(RevocationList {
+    (revocation_entries(list).count() == entries as usize).then_some(RevocationList {
         version: mkb_version(mkb)?,
         entries,
     })
 }
 
-/// Real content length of an MKB: the byte offset where the record stream
-/// ends. MKB files (especially `MKB_RW.inf`, but `MKB_RO.inf` too on some
-/// discs) are allocated to a fixed size — often ~128 MiB — with the records at
-/// the front and the rest zero padding. Walking records (type+len) and stopping
-/// at the first padding byte (`type == 0` / zero-length / overrun) gives the
-/// actual size so callers can trim off megabytes of zeros before sending or
-/// archiving. Returns `mkb.len()` only if the whole buffer parsed as records.
+/// Where the records of an MKB end; 0 when it has none. An MKB file is often padded with zeros to
+/// a fixed size, up to 128 MiB: this is how much of it counts.
 pub fn mkb_content_len(mkb: &[u8]) -> usize {
-    // End of the last framed record = where the fixed-region zero padding begins.
-    // (The `00 000000` terminator / overrun stops the walk; real MKBs pad with
-    // zeros, so this matches the prior "stop at the first padding byte".)
-    mkb_records(mkb)
-        .last()
-        .map(|(o, _, len)| o + len)
-        .unwrap_or(0)
+    mkb_records(mkb).last().map_or(0, |(o, _, len)| o + len)
 }
 
 /// How far a prefix `buf` of an MKB file shows its record stream, walking the record
@@ -373,31 +352,27 @@ pub fn mkb_prefix_end(buf: &[u8]) -> std::result::Result<usize, usize> {
     }
 }
 
-/// Trim an MKB's trailing fixed-region padding to its real content length —
-/// but ONLY when [`mkb_content_len`] actually found one. It returns 0 for an
-/// MKB whose first record cannot be parsed; truncating to 0 in that case would
-/// hand downstream consumers (and the online key service) an EMPTY MKB that can
-/// never resolve. So a 0 (or a length that isn't strictly inside the buffer)
-/// leaves the MKB untouched.
+/// `mkb` without the padding behind its records ([`mkb_content_len`]). One in which no record is
+/// found stays as it is.
 pub fn trim_mkb(mut mkb: Vec<u8>) -> Vec<u8> {
     let n = mkb_content_len(&mkb);
-    if n > 0 && n < mkb.len() {
+    if n > 0 {
         mkb.truncate(n);
     }
     mkb
 }
 
-/// Get MKB version from Type and Version Record (type 0x10).
-/// Layout: 4-byte record header at `pos` (type + BE24 length), then the
-/// record body starts at `pos + 4`. The body holds the BE u32 Type field at
-/// body offset 0 (`pos + 4`), then the BE u32 version at body offset 4
-/// (`pos + 8`).
+// The number at `at` in the body of the Type-and-Version record (`[C]` §3.2.5.1.1).
+fn type_and_version(mkb: &[u8], at: usize) -> Option<u32> {
+    let end = at + 4;
+    let mut records = mkb_records(mkb);
+    let found = records.find(|&(_, rt, len)| rt == REC_TYPE_AND_VERSION && len >= 4 + end)?;
+    Some(u32::from_be_bytes(*mkb[found.0 + end..].first_chunk()?))
+}
+
+/// The version of an MKB, which grows with each revocation. `None` without a record that says it.
 pub fn mkb_version(mkb: &[u8]) -> Option<u32> {
-    // Type-and-Version record (0x10): version is the BE u32 at body offset 4
-    // (record offset 8). Needs rec_len >= 12 (4 header + 4 type + 4 version).
-    mkb_records(mkb)
-        .find(|&(_, rt, len)| rt == REC_TYPE_AND_VERSION && len >= 12)
-        .map(|(o, _, _)| u32::from_be_bytes([mkb[o + 8], mkb[o + 9], mkb[o + 10], mkb[o + 11]]))
+    type_and_version(mkb, 4)
 }
 
 /// `0x00031003` — recordable media MKB (Class I & II compute Km directly).
@@ -459,17 +434,12 @@ impl MkbType {
     }
 }
 
-/// The raw 32-bit MKBType field from the Type-and-Version record (0x10), bytes
-/// 4-7. `None` if no 0x10 record is present. `[C]` §3.2.5.1.1 Table 3-2.
+/// The type of an MKB as the number it has in the file (`[C]` Table 3-2).
 pub fn mkb_type_raw(mkb: &[u8]) -> Option<u32> {
-    // Type-and-Version record (0x10): the 32-bit MKBType is bytes 4-7 (body
-    // offset 0). Needs rec_len >= 8 (4 header + 4 type).
-    mkb_records(mkb)
-        .find(|&(_, rt, len)| rt == REC_TYPE_AND_VERSION && len >= 8)
-        .map(|(o, _, _)| u32::from_be_bytes([mkb[o + 4], mkb[o + 5], mkb[o + 6], mkb[o + 7]]))
+    type_and_version(mkb, 0)
 }
 
-/// Decode an MKB's Type field. `None` if no Type-and-Version record is present.
+/// The type of an MKB. `None` without a record that says it.
 pub fn mkb_type(mkb: &[u8]) -> Option<MkbType> {
     mkb_type_raw(mkb).map(MkbType::from_raw)
 }

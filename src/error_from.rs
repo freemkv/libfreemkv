@@ -140,6 +140,25 @@ impl From<mp4::Error> for Error {
 }
 
 #[cfg(feature = "rip")]
+impl From<mkv::Error> for Error {
+    fn from(e: mkv::Error) -> Self {
+        use mkv::Error as M;
+        match e {
+            M::Invalid => Error::MkvSourceInvalid,
+            M::Lacing => Error::MkvLacingInvalid,
+            M::Unencodable => Error::MkvUnencodable,
+            M::Empty => Error::MkvInvalid,
+            M::TrackRange { track, tracks } => Error::MuxTrackRange { track, tracks },
+            M::HeaderWritten => Error::StreamHeaderWritten,
+            M::ReadOnly => Error::StreamReadOnly,
+            M::WriteOnly => Error::StreamWriteOnly,
+            // `mkv::Error` can grow.
+            _ => Error::IoError { source: e.into() },
+        }
+    }
+}
+
+#[cfg(feature = "rip")]
 impl From<mpeg::Error> for Error {
     fn from(e: mpeg::Error) -> Self {
         use mpeg::Error as M;
@@ -167,6 +186,7 @@ pub(crate) fn of_format(e: io::Error) -> io::Error {
     ours::<packetizer::Error>(e)
         .or_else(ours::<mp4::Error>)
         .or_else(ours::<mpeg::Error>)
+        .or_else(ours::<mkv::Error>)
         .unwrap_or_else(|e| e)
 }
 

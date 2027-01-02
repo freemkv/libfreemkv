@@ -878,13 +878,11 @@ fn opus_track_timing_and_padding_survive_network_to_mkv() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("out.mkv");
     let file = std::fs::File::create(&path).unwrap();
-    let mut mkv =
-        crate::mux::mkvstream::MkvStream::create(Box::new(file), &rx_title, None).unwrap();
+    let mut mkv = crate::mux::MkvStream::create(Box::new(file), &rx_title, None).unwrap();
     mkv.set_track_timing(0, rx_timing).unwrap();
     mkv.write(&rx_frame).unwrap();
     mkv.finish().unwrap();
-    let mut back =
-        crate::mux::mkvstream::MkvStream::open(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut back = crate::mux::MkvStream::open(std::fs::File::open(&path).unwrap()).unwrap();
     assert_eq!(back.track_timing(0), timing);
     assert_eq!(back.read().unwrap().unwrap().discard_padding_ns, -2_500_000);
 }

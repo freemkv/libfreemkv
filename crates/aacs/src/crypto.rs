@@ -1,10 +1,5 @@
-//! AACS common cryptographic primitives — `[C]` Chapter 2 / §3.2.2.
-//!
-//! Source: `[C]` = AACS Introduction and Common Cryptographic Elements Book,
-//! Rev 0.953. The shared low-level building blocks — AES-128 ECB E/D, AES-G,
-//! the AES-G3 Triple Generator, AES-CBC decrypt — and their fixed constants
-//! (`iv0`, `s0`). Used by every AACS generation. They live here once, for the
-//! content, derive and variant modules.
+//! The ciphers every AACS generation uses: `[C]` = AACS Introduction and Common Cryptographic
+//! Elements Book, Rev 0.953, Chapter 2 and §3.2.2.
 
 use aes::cipher::consts::U16;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
@@ -15,9 +10,7 @@ pub(crate) const AACS_IV: [u8; 16] = [
     0x0B, 0xA0, 0xF8, 0xDD, 0xFE, 0xA6, 0x1F, 0xB3, 0xD8, 0xDF, 0x9F, 0x56, 0x6A, 0x05, 0x0F, 0x78,
 ];
 
-// Per-thread count of key schedules built through `new_cipher_for` and `new_decrypt_cipher`.
-// Test-only: lets tests assert the CBC decrypt hot path builds one schedule
-// per loop-invariant key. Thread-local, not atomic, since `cargo test` runs concurrently.
+// Key schedules this thread built through `new_cipher_for` and `new_decrypt_cipher`.
 #[cfg(any(test, feature = "test-util"))]
 thread_local! {
     pub static KEY_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -65,9 +58,7 @@ pub(crate) fn aes_ecb_encrypt(key: &[u8; 16], data: &[u8; 16]) -> [u8; 16] {
     let cipher = Aes128::new(&(*key).into());
     let mut block: Array<u8, _> = (*data).into();
     cipher.encrypt_block(&mut block);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&block);
-    out
+    block.into()
 }
 
 /// AES-CMAC of `data` (NIST SP 800-38B, RFC 4493).
@@ -103,15 +94,11 @@ pub(crate) fn aes_ecb_decrypt(key: &[u8; 16], data: &[u8; 16]) -> [u8; 16] {
     aes_ecb_decrypt_with_cipher(&cipher, data)
 }
 
-/// AES-128-ECB decrypt a single block under an already-expanded key schedule. Split out of
-/// [`aes_ecb_decrypt`] for a candidate-scan loop that reuses one Processing Key's schedule
-/// across many `(uv, cvalue)` pairs instead of rebuilding it per candidate.
+/// [`aes_ecb_decrypt`] under an already-expanded key schedule.
 pub(crate) fn aes_ecb_decrypt_with_cipher(cipher: &Aes128, data: &[u8; 16]) -> [u8; 16] {
     let mut block: Array<u8, _> = (*data).into();
     cipher.decrypt_block(&mut block);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&block);
-    out
+    block.into()
 }
 
 // AES-128-CBC encrypt in place under AACS_IV. Forward direction / exact inverse of
@@ -122,19 +109,13 @@ pub(crate) fn aes_cbc_encrypt(key: &[u8; 16], data: &mut [u8]) {
         "aes_cbc_encrypt requires a block-aligned slice"
     );
     let cipher = new_cipher_for(key);
-    let num_blocks = data.len() / 16;
     let mut prev = AACS_IV;
-    // Forward order: each block is XORed with the PRECEDING ciphertext block.
-    for i in 0..num_blocks {
-        let offset = i * 16;
-        let mut block = [0u8; 16];
-        for j in 0..16 {
-            block[j] = data[offset + j] ^ prev[j];
-        }
-        let mut ga: Array<u8, _> = block.into();
-        cipher.encrypt_block(&mut ga);
-        data[offset..offset + 16].copy_from_slice(&ga);
-        prev.copy_from_slice(&ga);
+    for block in data.as_chunks_mut::<16>().0 {
+        prev = std::array::from_fn(|i| block[i] ^ prev[i]);
+        let mut next: Array<u8, _> = prev.into();
+        cipher.encrypt_block(&mut next);
+        prev = next.into();
+        *block = prev;
     }
 }
 
@@ -188,16 +169,13 @@ pub(crate) fn cbc_decrypt_blocks<C: BlockCipherDecrypt<BlockSize = U16>>(
     }
 }
 
-// Per-thread count of `aes_g` calls. Test-only: the variant chain hoists the slot-independent
-// `aes_g(kp, nonce)` out of the AACS 2.1 variant per-slot loop (~46k slots/disc), so a test
-// can assert it now runs once per variant MKB, not once per slot.
+// `aes_g` calls of this thread: the variant chain must make one per MKB, not one per slot.
 #[cfg(any(test, feature = "test-util"))]
 thread_local! {
     pub static AES_G_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// AES-G(x1, x2) = AES-128D(x1, x2) XOR x2 (`[C]` §2.1.3, uses AES-128D). Used by the Media Key
-// Variant chain to derive Kvn and Kvu.
+// AES-G(x1, x2) = AES-128D(x1, x2) XOR x2 (`[C]` §2.1.3).
 pub(crate) fn aes_g(x1: &[u8; 16], x2: &[u8; 16]) -> [u8; 16] {
     #[cfg(any(test, feature = "test-util"))]
     AES_G_CALLS.with(|c| c.set(c.get() + 1));
@@ -213,8 +191,7 @@ pub(crate) const AESG3_SEED: [u8; 16] = [
     0x7B, 0x10, 0x3C, 0x5D, 0xCB, 0x08, 0xC4, 0xE5, 0x1A, 0x27, 0xB0, 0x17, 0x99, 0x05, 0x3B, 0xD9,
 ];
 
-// AACS-G3: derive a subkey from a parent key (`[C]` §3.2.2, Triple AES Generator). Shared with
-// super::variant so both SD-tree walks stay byte-identical.
+// AACS-G3: derive a subkey from a parent key (`[C]` §3.2.2, Triple AES Generator).
 pub(crate) fn aesg3(key: &[u8; 16], inc: u8) -> [u8; 16] {
     let mut seed = AESG3_SEED;
     seed[15] = seed[15].wrapping_add(inc);
