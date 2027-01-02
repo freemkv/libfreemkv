@@ -66,9 +66,9 @@ fn rip(name: &str, image: &Path, title: &DiscTitle, dest: &str) {
     let (peak, (allocs, bytes, ())) = alloc::peak(|| {
         alloc::measure(|| {
             (wall, cpu) = common::measure(|| {
-                // 1.8.15 refuses an image without a batch size, and both versions must read alike.
+                // Each version reads as it does in the app.
                 let opts = MuxOptions {
-                    batch_sectors: 510,
+                    batch_sectors: libfreemkv::mux::resolve::ISO_MUX_BATCH_SECTORS,
                     ..MuxOptions::default()
                 };
                 done = Some(mux_with_keys(source, None, dest, &opts, &Ctx::default()));
@@ -207,7 +207,7 @@ fn bluray(path: &Path, len: u64) -> DiscTitle {
         out.write_all(&pkt).expect("write");
         packets += 1;
     }
-    out.flush().expect("flush");
+    common::on_disk(out);
     title(
         ContentFormat::BdTs,
         packets * 192 / SECTOR as u64,
@@ -311,7 +311,7 @@ fn dvd(path: &Path, len: u64) -> DiscTitle {
             sound += 1;
         }
     }
-    out.flush().expect("flush");
+    common::on_disk(out);
     title(ContentFormat::DvdPs, packs, (0xE0, Codec::Mpeg2), &[0x80])
 }
 
