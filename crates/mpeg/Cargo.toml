@@ -26,7 +26,7 @@ tracing = "0.1"
 # Micro-benches; no plotting.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # The app's allocator, so that the benches measure what it does. Never a dependency of a crate.
-mimalloc = "0.1"
+mimalloc = "3.7"
 css = { workspace = true }
 packetizer = { workspace = true, features = ["test-util"] }
 sha2 = "0.11"
