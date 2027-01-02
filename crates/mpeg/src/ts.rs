@@ -6,7 +6,7 @@
 //!
 //! This demuxer extracts PES packets from selected PIDs, with PTS/DTS timestamps.
 
-use crate::consts::{BD_SOURCE_PACKET_BYTES, TS_PACKET_BYTES};
+use crate::consts::{BD_SOURCE_PACKET_BYTES, TS_PACKET_BYTES, TS_PAYLOAD_BYTES};
 use packetizer::{Packet, SourcePos};
 use std::sync::{
     Arc,
@@ -104,6 +104,18 @@ const MAX_PES_BUFFER: usize = 64 * 1024 * 1024; // 64 MiB
 // so a crafted MPLS declaring many streams can't multiply MAX_PES_BUFFER by the stream count.
 const MAX_PES_BUFFER_TOTAL: usize = 512 * 1024 * 1024; // 512 MiB
 
+/// Append packet payload. A full one goes in two parts, which the compiler copies in place: the
+/// `memcpy` of musl is slow to start, and there is one for every packet.
+#[inline]
+pub(crate) fn append_payload(to: &mut Vec<u8>, data: &[u8]) {
+    if let Ok(full) = <&[u8; TS_PAYLOAD_BYTES]>::try_from(data) {
+        to.extend_from_slice(&full[..96]);
+        to.extend_from_slice(&full[96..]);
+    } else {
+        to.extend_from_slice(data);
+    }
+}
+
 impl PesAssembler {
     /// `cap` is this PID's SHARE of [`MAX_PES_BUFFER_TOTAL`], resolved by
     /// `TsDemuxer::new` from the tracked-PID count.
@@ -182,7 +194,7 @@ impl PesAssembler {
                 let target = need.max(self.buffer.capacity() * 2).min(self.cap);
                 self.buffer.reserve_exact(target - self.buffer.len());
             }
-            self.buffer.extend_from_slice(data);
+            append_payload(&mut self.buffer, data);
         }
     }
 

@@ -6,6 +6,7 @@
 
 use super::mpg::pack::{push_times, ts_bytes};
 use super::ps::EXTENDED_STREAM_ID;
+use super::ts::append_payload;
 use packetizer::codec::ns_to_ticks;
 use packetizer::decode_ts::{DtsCounters, DtsDeriver};
 use packetizer::hevc::{
@@ -36,6 +37,9 @@ pub(super) const STREAM_TYPE_AAC_ADTS: u8 = 0x0F;
 // `0xBD` stream after the 8 PES-header bytes. Frames larger than this split
 // into multiple PES (unbounded `0` length is video-only).
 const MAX_BD_PES_PAYLOAD: usize = u16::MAX as usize - 8;
+
+// Packets go to the writer in groups of ten: few calls, and a copy that stays in the L1 cache.
+const OUT_BYTES: usize = 10 * BD_SOURCE_PACKET_BYTES;
 
 pub(crate) fn is_video_pid(pid: u16) -> bool {
     VIDEO_PID_RANGE.contains(&pid)
@@ -160,6 +164,8 @@ impl Track {
 /// slice.
 pub struct TsMuxer<W: Write> {
     writer: W,
+    // Packets on their way to the writer; empty between two frames.
+    out: Vec<u8>,
     tracks: Vec<Track>,
     /// PTS origin in 90 kHz ticks, `ORIGIN_HEADROOM_TICKS` before the FIRST frame of any kind,
     /// so every track is rebased alike; only a frame earlier than that saturates to 0.
@@ -201,6 +207,7 @@ impl<W: Write> TsMuxer<W> {
     pub fn new(writer: W, pids: &[u16]) -> Self {
         Self {
             writer,
+            out: Vec::with_capacity(OUT_BYTES + 2 * BD_SOURCE_PACKET_BYTES),
             tracks: pids.iter().copied().map(Track::new).collect(),
             origin_ticks: None,
             frame_count: 0,
@@ -293,12 +300,18 @@ impl<W: Write> TsMuxer<W> {
             self.psi_cc[slot] = (cc + 1) & 0x0F;
             let pusi = if i == 0 { 0x40 } else { 0 };
             let mut pkt = [0xFFu8; BD_SOURCE_PACKET_BYTES];
-            pkt[..4].copy_from_slice(&self.arrival()?);
+            pkt[..4].copy_from_slice(&self.arrival());
             pkt[4..8].copy_from_slice(&[SYNC_BYTE, pusi | (pid >> 8) as u8, pid as u8, 0x10 | cc]);
             pkt[8..8 + chunk.len()].copy_from_slice(chunk);
-            self.writer.write_all(&pkt)?;
+            self.out.extend_from_slice(&pkt);
         }
-        Ok(())
+        self.write_out()
+    }
+
+    fn write_out(&mut self) -> io::Result<()> {
+        let written = self.writer.write_all(&self.out);
+        self.out.clear();
+        written
     }
 
     // Set the system clock for a frame decoded at `dts` (90 kHz): STC_LEAD before it, never
@@ -325,9 +338,9 @@ impl<W: Write> TsMuxer<W> {
 
     // TP_extra_header of the next packet: its arrival_time_stamp (low 30 bits of the system
     // clock), after any PCR packet due by then. All zero without a declared program.
-    fn arrival(&mut self) -> io::Result<[u8; 4]> {
+    fn arrival(&mut self) -> [u8; 4] {
         let Some(mut t) = self.stc else {
-            return Ok([0; 4]);
+            return [0; 4];
         };
         loop {
             let at = match self.last_pcr {
@@ -335,18 +348,18 @@ impl<W: Write> TsMuxer<W> {
                 Some(p) => t.min(p + PCR_INTERVAL),
                 None => t,
             };
-            self.write_pcr(at)?;
+            self.push_pcr(at);
             if at == t {
                 t += PACKET_STC;
             }
         }
         self.stc = Some(t + PACKET_STC);
-        Ok(((t & 0x3FFF_FFFF) as u32).to_be_bytes())
+        ((t & 0x3FFF_FFFF) as u32).to_be_bytes()
     }
 
     // An adaptation-field-only packet on PCR_PID carrying PCR `at` (13818-1 §2.4.3.4); its
     // continuity_counter does not advance (no payload).
-    fn write_pcr(&mut self, at: u64) -> io::Result<()> {
+    fn push_pcr(&mut self, at: u64) {
         let base = (at / 300) & 0x1_FFFF_FFFF;
         let ext = at % 300;
         let flags = 0x10 | if self.pcr_discontinuity { 0x80 } else { 0 };
@@ -366,10 +379,9 @@ impl<W: Write> TsMuxer<W> {
         ]);
         pkt[14] = ((base & 1) as u8) << 7 | 0x7E | (ext >> 8) as u8;
         pkt[15] = ext as u8;
-        self.writer.write_all(&pkt)?;
+        self.out.extend_from_slice(&pkt);
         self.last_pcr = Some(at);
         self.pcr_discontinuity = false;
-        Ok(())
     }
 
     /// Mark `track` as the MVC dependent view of `base` (design §2.3). Its own deriver
@@ -735,7 +747,7 @@ impl<W: Write> TsMuxer<W> {
                 (TS_PAYLOAD_BYTES - remaining, remaining)
             };
 
-            let tp_extra = self.arrival()?;
+            let tp_extra = self.arrival();
 
             // TS header (4 bytes)
             let t = &mut self.tracks[track];
@@ -755,40 +767,40 @@ impl<W: Write> TsMuxer<W> {
                 0x10 | cc // payload only
             };
 
-            // The whole packet is built on the stack and written with one call.
-            let mut pkt = [0xFFu8; BD_SOURCE_PACKET_BYTES];
-            pkt[..4].copy_from_slice(&tp_extra);
-            pkt[4..8].copy_from_slice(&ts_header);
+            self.out.extend_from_slice(&tp_extra);
+            self.out.extend_from_slice(&ts_header);
+            let payload_at = self.out.len() + af_bytes;
+            let end = payload_at + payload_len;
             if af_bytes > 0 {
                 // RAI AF: length byte, flags 0x40, (af_bytes - 2) bytes of 0xFF stuffing.
                 // Stuffing-only AF: af_bytes == 1 is a lone length 0; else flags 0 + 0xFF.
-                pkt[8] = (af_bytes - 1) as u8;
+                self.out.push((af_bytes - 1) as u8);
                 if af_bytes >= 2 {
-                    pkt[9] = if want_rai { 0x40 } else { 0x00 };
+                    self.out.push(if want_rai { 0x40 } else { 0x00 });
                 }
+                self.out.resize(payload_at, 0xFF);
             }
-            let mut at = 8 + af_bytes;
-
-            while at < pkt.len() {
+            while self.out.len() < end {
                 if part.is_empty() {
                     // `pes_len` counts every part, so there is a next one.
                     let Some(next) = parts.next() else { break };
                     part = next;
                     continue;
                 }
-                let (now, later) = part.split_at(part.len().min(pkt.len() - at));
-                pkt[at..at + now.len()].copy_from_slice(now);
-                at += now.len();
+                let (now, later) = part.split_at(part.len().min(end - self.out.len()));
+                append_payload(&mut self.out, now);
                 part = later;
             }
-            debug_assert_eq!(at, pkt.len());
-            self.writer.write_all(&pkt)?;
+            debug_assert_eq!(self.out.len(), end);
+            if self.out.len() >= OUT_BYTES {
+                self.write_out()?;
+            }
 
             offset += payload_len;
             first = false;
         }
 
-        Ok(())
+        self.write_out()
     }
 
     // Whether the parameter sets of `track` are still to be written.
