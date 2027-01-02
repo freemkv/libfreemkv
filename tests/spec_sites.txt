@@ -14,7 +14,7 @@ src/decrypt.rs	blank_damaged_units	KS-4
 src/decrypt.rs	blank_damaged_units	KS-22
 src/disc/accessors.rs	declared_cps_units	KS-14
 src/disc/accessors.rs	declared_cps_units	KS-27
-src/sector/bus_removal.rs	debus_read	KS-18
+crates/aacs/src/bus_removal.rs	debus_read	KS-18
 src/scsi/mod.rs	parse_sense_progress	SS-1
 src/scsi/mod.rs	parse_sense_progress	SS-2
 src/drive/mod.rs	wait_ready_with	SS-1

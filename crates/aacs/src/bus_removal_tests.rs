@@ -1,38 +1,77 @@
 use super::*;
-use crate::aacs::content::encrypt_bus;
+use crate::content::encrypt_bus;
 
-use super::test_support::{BusRemovalSectorSource, Reports, m2ts1, unmapped_paths};
+type Result<T> = std::result::Result<T, ()>;
 
-// A wrapper that drops the list would reopen the image path to bus-encrypted bytes.
-#[test]
-fn unmapped_stream_files_forward_through_every_wrapper() {
-    let want = ["/BDMV/STREAM/00001.m2ts"];
-    let boxed: Box<dyn SectorSource> = Box::new(Reports(vec![m2ts1()]));
-    assert_eq!(unmapped_paths(&boxed), want, "Box<dyn>");
-    let mut r = Reports(vec![m2ts1()]);
-    let dyn_ref: &mut dyn SectorSource = &mut r;
-    assert_eq!(unmapped_paths(&dyn_ref), want, "&mut dyn");
-    let mut r = Reports(vec![m2ts1()]);
-    let buffered = crate::udf::BufferedSectorReader::new(&mut r, 1);
-    assert_eq!(unmapped_paths(&buffered), want, "BufferedSectorReader");
+/// What the drive reads sectors with, as far as these tests need it.
+trait SectorSource {
+    fn capacity_sectors(&self) -> u32;
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> Result<usize>;
 }
 
-/// Per spec; do not change without a spec citation proving otherwise. AACS BD Pre-recorded
-/// 0.953 §3.7 Note: "PC Host shall decrypt bus-encrypted Clip AV stream file" — every
-/// unlocated file is named, and none means the image may proceed.
-#[test]
-fn ensure_image_debussable_names_every_unmapped_file() {
-    assert!(ensure_image_debussable(&Reports(Vec::new())).is_ok());
-    let ssif = UnmappedStreamFile::new(
-        "/BDMV/STREAM/SSIF/00003.ssif".into(),
-        42,
-        &Error::UdfAdChainTooLong,
-    );
-    let err = ensure_image_debussable(&Reports(vec![m2ts1(), ssif])).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "E6021: /BDMV/STREAM/00001.m2ts (E6016), /BDMV/STREAM/SSIF/00003.ssif (E6016)"
-    );
+/// Reads `inner`, then de-busses the landed bytes through `debus_read` exactly as the drive does.
+struct BusRemovalSectorSource<S: SectorSource> {
+    inner: S,
+    stage: BusStage,
+    gate: Option<BusGate>,
+}
+
+impl<S: SectorSource> BusRemovalSectorSource<S> {
+    fn new(inner: S, stage: BusStage) -> Self {
+        Self {
+            inner,
+            stage,
+            gate: None,
+        }
+    }
+
+    fn with_bus_map(mut self, map: Arc<BusMap>) -> Self {
+        self.gate = Some(BusGate::new(map));
+        self
+    }
+
+    fn with_content_ranges(self, ranges: Arc<[(u32, u32)]>) -> Self {
+        self.with_bus_map(Arc::new(BusMap::from_ranges(&ranges)))
+    }
+
+    fn inner(&self) -> &S {
+        &self.inner
+    }
+}
+
+impl<S: SectorSource> SectorSource for BusRemovalSectorSource<S> {
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity_sectors()
+    }
+
+    fn read_sectors(
+        &mut self,
+        lba: u32,
+        count: u16,
+        buf: &mut [u8],
+        recovery: bool,
+    ) -> Result<usize> {
+        let n = self.inner.read_sectors(lba, count, buf, recovery)?;
+        if let BusStage::AacsHostKey(rdk) = self.stage.clone() {
+            let mut gate = self.gate.take();
+            let inner = &mut self.inner;
+            debus_read(gate.as_mut(), &mut buf[..n], &rdk, lba, &mut |h| {
+                let mut s = [0u8; SECTOR_BYTES];
+                match inner.read_sectors(h, 1, &mut s, false) {
+                    Ok(got) if got >= SECTOR_BYTES => Some(s[0]),
+                    _ => None,
+                }
+            });
+            self.gate = gate;
+        }
+        Ok(n)
+    }
 }
 
 // The Debug output wraps a Read Data Key: it must never print the bytes.
@@ -403,11 +442,7 @@ fn host_key_failed_head_fetch_guesses_encrypted_without_caching() {
         ) -> Result<usize> {
             self.reads.push((lba, recovery));
             if lba == 300 {
-                return Err(crate::error::Error::DiscRead {
-                    sector: 300,
-                    status: None,
-                    sense: None,
-                });
+                return Err(());
             }
             let n = count as usize * SECTOR_BYTES;
             buf[..n].copy_from_slice(&self.bytes[..n]);
@@ -699,7 +734,7 @@ fn unknown_ranges_fill_only_the_gaps() {
 // One key schedule per buffer, not one per 2048-byte sector: the key is the same for all.
 #[test]
 fn a_read_expands_the_read_data_key_once() {
-    use ::aacs::test_util::KEY_EXPANSIONS;
+    use crate::test_util::KEY_EXPANSIONS;
     let mut unit = vec![0x47u8; 3 * SECTOR_BYTES];
     KEY_EXPANSIONS.with(|c| c.set(0));
     debus_read(None, &mut unit, &[0x4E; 16], 0, &mut |_| None);

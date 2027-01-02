@@ -88,8 +88,6 @@ pub mod event;
 #[cfg(all(test, feature = "rip"))]
 mod harness;
 #[cfg(feature = "rip")]
-pub mod hex;
-#[cfg(feature = "rip")]
 pub(crate) mod identity;
 #[cfg(feature = "rip")]
 pub mod io;
@@ -122,6 +120,8 @@ pub(crate) mod unlock_bridge;
 #[cfg(feature = "rip")]
 pub mod whole_disc;
 
+#[cfg(feature = "rip")]
+pub use ::aacs::hex;
 #[cfg(feature = "rip")]
 pub(crate) use titles::clpi;
 #[cfg(all(test, feature = "rip"))]

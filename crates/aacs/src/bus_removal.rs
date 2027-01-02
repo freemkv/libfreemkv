@@ -1,25 +1,21 @@
-//! AACS bus-encryption removal for sector streams.
+//! AACS bus-encryption removal for sectors read from a drive.
 //!
-//! The live `Drive` is the single de-bus point (`Drive::set_bus_stage`).
 //! [`BusStage::Passthrough`] leaves sectors untouched; [`BusStage::AacsHostKey`]
 //! applies the host key obtained through the AACS handshake.
 //!
 //! A [`BusMap`] limits de-bussing to AACS stream files and, within them, to
-//! aligned units whose copy-permission bits are set (libaacs `aacs_decrypt_bus`).
+//! aligned units whose copy-permission bits are set.
 //! Without a map, the caller must supply content-only sectors.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::aacs::content::BusCipher;
-use crate::consts::SECTOR_BYTES;
-use crate::error::{Error, Result};
-
-use super::SectorSource;
+use crate::SECTOR_BYTES;
+use crate::content::BusCipher;
 
 // AACS aligned unit = 3 sectors; only its first sector's bus-clear bytes carry
 // the TP_extra_header copy-permission indicator.
-const UNIT_SECTORS: u64 = crate::aacs::content::ALIGNED_UNIT_SECTORS as u64;
+const UNIT_SECTORS: u64 = (crate::content::ALIGNED_UNIT_LEN / SECTOR_BYTES) as u64;
 const CPI_MASK: u8 = 0xC0;
 // Bound on remembered per-unit decisions (cleared when full). Only heads read outside a
 // buffer are remembered, which unit-aligned reads almost never need.
@@ -49,52 +45,21 @@ pub struct UnmappedStreamFile {
     /// Disc path, e.g. `/BDMV/STREAM/00002.m2ts`. Past the first 1000 lost files of a disc the
     /// rest are not named: theirs is the pattern `/BDMV/STREAM/*`.
     pub path: String,
-    /// Why the File Entry could not be read, as `E{code}: {detail}`.
+    /// Why the File Entry could not be read, as the error given to [`Self::new`] prints.
     pub cause: String,
     /// The file's ICB (File Entry) LBA in the metadata partition.
-    pub(crate) icb: u32,
+    pub icb: u32,
 }
 
 impl UnmappedStreamFile {
     /// `path` (a disc path), its File Entry `icb` and the read failure that lost it.
-    pub fn new(path: String, icb: u32, cause: &Error) -> Self {
+    pub fn new(path: String, icb: u32, cause: &dyn std::fmt::Display) -> Self {
         Self {
             path,
             cause: cause.to_string(),
             icb,
         }
     }
-}
-
-/// Refuse a whole-disc image (`iso://`, sweep, patch) read through `reader`
-/// when its bus map could not locate a bus-encrypted stream file: those sectors
-/// would be written still bus-encrypted as if plaintext. Names those files.
-///
-/// AACS BD Pre-recorded Book 0.953 §3.7 Note: "PC Host shall decrypt bus-encrypted
-/// Clip AV stream file and hand it over to the application." An unlocated file cannot be.
-/// Per spec; do not change without a spec citation proving otherwise.
-pub fn ensure_image_debussable(reader: &dyn SectorSource) -> Result<()> {
-    unmapped_error(reader.unmapped_stream_files())
-}
-
-// Unmapped stream files named and logged one by one; no disc has so many. The rest are kept too,
-// under one shared name.
-pub(crate) const MAX_NAMED_UNMAPPED: usize = 1000;
-
-/// `Err(`[`Error::BusStreamUnmapped`]`)` naming the files in `unmapped` as `path (cause)`,
-/// or `Ok` when empty.
-pub(crate) fn unmapped_error(unmapped: &[UnmappedStreamFile]) -> Result<()> {
-    if unmapped.is_empty() {
-        return Ok(());
-    }
-    let files: Vec<String> = unmapped
-        .iter()
-        .take(MAX_NAMED_UNMAPPED + 1) // past the named ones all share one name
-        .map(|u| format!("{} ({})", u.path, u.cause))
-        .collect();
-    Err(Error::BusStreamUnmapped {
-        files: files.join(", "),
-    })
 }
 
 /// Whole-disc host-key de-bus map: each AACS stream file's extents in file
@@ -112,8 +77,8 @@ pub struct BusMap {
 impl BusMap {
     /// Build from per-file extent lists in file order. Where files overlap
     /// (SSIF re-lists m2ts extents), the earlier span keeps the sectors.
-    #[cfg(test)]
-    pub(crate) fn from_files(files: Vec<Vec<(u32, u32)>>) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn from_files(files: Vec<Vec<(u32, u32)>>) -> Self {
         let files = files
             .into_iter()
             .map(|f| f.into_iter().map(|(l, c)| (Some(l), c)).collect())
@@ -175,7 +140,7 @@ impl BusMap {
     }
 
     /// Record the stream files this map could not locate.
-    pub(crate) fn with_unmapped(mut self, unmapped: Vec<UnmappedStreamFile>) -> Self {
+    pub fn with_unmapped(mut self, unmapped: Vec<UnmappedStreamFile>) -> Self {
         self.unmapped = unmapped;
         self
     }
@@ -186,16 +151,24 @@ impl BusMap {
     }
 
     /// Each range as its own unit-aligned file.
-    #[cfg(test)]
-    pub(crate) fn from_ranges(ranges: &[(u32, u32)]) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn from_ranges(ranges: &[(u32, u32)]) -> Self {
         Self::from_files(ranges.iter().map(|&r| vec![r]).collect())
     }
 
     /// Merged `(start_lba, sector_count)` coverage.
-    #[cfg(test)]
-    pub(crate) fn covered_ranges(&self) -> Vec<(u32, u32)> {
-        let r: Vec<(u32, u32)> = self.spans.iter().map(|s| (s.lba, s.count)).collect();
-        crate::udf::merge_ranges(&r)
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn covered_ranges(&self) -> Vec<(u32, u32)> {
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for s in &self.spans {
+            match merged.last_mut() {
+                Some((lba, count)) if *lba as u64 + *count as u64 == s.lba as u64 => {
+                    *count += s.count
+                }
+                _ => merged.push((s.lba, s.count)),
+            }
+        }
+        merged
     }
 
     fn span_at(&self, lba: u32) -> Option<&Span> {
@@ -266,7 +239,7 @@ impl BusMap {
 
 /// A reader's [`BusMap`] plus its cache of per-unit copy-permission decisions.
 #[derive(Debug, Clone)]
-pub(crate) struct BusGate {
+pub struct BusGate {
     map: Arc<BusMap>,
     cpi: HashMap<(u32, u64), bool>,
     /// Last decided unit, kept across reads (survives cache clears).
@@ -274,7 +247,7 @@ pub(crate) struct BusGate {
 }
 
 impl BusGate {
-    pub(crate) fn new(map: Arc<BusMap>) -> Self {
+    pub fn new(map: Arc<BusMap>) -> Self {
         Self {
             map,
             cpi: HashMap::new(),
@@ -282,7 +255,7 @@ impl BusGate {
         }
     }
 
-    pub(crate) fn map(&self) -> &BusMap {
+    pub fn map(&self) -> &BusMap {
         &self.map
     }
 
@@ -290,7 +263,7 @@ impl BusGate {
     /// mapped content AND whose aligned unit has copy-permission bits set. A
     /// unit whose first sector is outside `buf` and uncached is decided by
     /// `head_byte0` (a raw one-sector read); unknown or unreadable = encrypted.
-    pub(crate) fn debus(
+    pub fn debus(
         &mut self,
         buf: &mut [u8],
         read_data_key: &[u8; 16],
@@ -372,9 +345,9 @@ impl BusGate {
     }
 }
 
-// Host-key de-bus of `buf` read at `lba`: through `gate` when mapped, else every
-// whole sector (content-only caller).
-pub(crate) fn debus_read(
+/// Host-key de-bus of `buf` read at `lba`: through `gate` when mapped, else every
+/// whole sector (content-only caller).
+pub fn debus_read(
     gate: Option<&mut BusGate>,
     buf: &mut [u8],
     read_data_key: &[u8; 16],
@@ -414,7 +387,7 @@ impl BusStage {
     /// ([`BusStage::AacsHostKey`]); its absence (`None`) means bus encryption was
     /// removed at the drive by a firmware/vendor unlock, or the disc never had it
     /// ([`BusStage::Passthrough`]). This is the SINGLE decision point that wires
-    /// [`crate::disc::Disc::scan`]'s handshake to the drive's de-bus.
+    /// the handshake to the drive's de-bus.
     pub fn from_read_data_key(read_data_key: Option<[u8; 16]>) -> Self {
         match read_data_key {
             Some(rdk) => BusStage::AacsHostKey(rdk),
@@ -432,11 +405,6 @@ impl std::fmt::Debug for BusStage {
         }
     }
 }
-
-// Shared across every module's "wrappers forward `unmapped_stream_files`" test.
-#[cfg(test)]
-#[path = "bus_removal_test_support_tests.rs"]
-pub(crate) mod test_support;
 
 #[cfg(test)]
 #[path = "bus_removal_tests.rs"]

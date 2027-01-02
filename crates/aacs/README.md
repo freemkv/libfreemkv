@@ -52,7 +52,7 @@ fn log_in(
 ) -> Result<[u8; 16], CertRouteFailure> {
     let unlocked = Login::new().unlock(drive, certificates)?;
     if unlocked.bus_key.is_some() {
-        println!("the drive encrypts what it sends: see `content` for how to undo it");
+        println!("the drive encrypts what it sends: see `bus_removal` for how to undo it");
     }
     unlocked.vid.ok_or(CertRouteFailure::VidUnavailable)
 }
