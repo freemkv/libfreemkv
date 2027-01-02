@@ -1,11 +1,6 @@
-//! The HDMV navigation VM — a bounded re-implementation of the subset of HDMV
-//! navigation semantics needed to follow First-Play to the feature
-//! `PlayPlayList`. Never panics; hard step/switch caps.
-//!
-//! It resolves generically — there is no per-disc special-casing. When
-//! First-Play is a BD-J title (the feature is chosen by a Java Xlet), or the
-//! program does not reach a `PlayPL` on a caller-approved feature candidate, it
-//! abstains (`None`) and selection falls back to the structural/heuristic order.
+//! The HDMV navigation machine, as far as the way from First Play to the film needs it. It gives
+//! no answer (`None`) for a disc that starts a Java program, or whose programs play no film within
+//! its limits.
 
 use super::index::{Index, PlaybackObj};
 use super::mobj::MovieObject;
@@ -20,9 +15,9 @@ const MAX_SWITCHES: usize = 1024;
 // Language codes, and country codes, from the disc's own commands that the pick is re-run under.
 const MAX_CODES: usize = 32;
 
-// BD player power-on register defaults (indices 0..=61); unlisted = 0.
-// Load-bearing: PSR4/5 = 0xffff (no title/chapter), PSR6/7/8 = 0: these steer dispatcher
-// compares. PSR4 then follows each title jump, PSR6 each playlist, and PSR36-44 each call.
+// The player registers at power-on; unlisted = 0. Programs compare PSR4/5 = 0xffff (no title or
+// chapter yet) and PSR6/7/8 = 0. PSR4 then follows each title jump, PSR6 each playlist, and
+// PSR36-44 each call.
 fn psr_init() -> [u32; 128] {
     let mut p = [0u32; 128];
     let vals: &[(usize, u32)] = &[
@@ -102,8 +97,8 @@ impl<'a> Vm<'a> {
             self.gpr[(val & 0xfff) as usize] = x;
         }
     }
-    // A call saves PSR4-8 in PSR36-40 and PSR10-12 in PSR42-44 (libbluray register.c
-    // bd_psr_save_state), where the called object may read them.
+    // A call saves PSR4-8 in PSR36-40 and PSR10-12 in PSR42-44, where the called object may read
+    // them.
     fn save_psrs(&mut self) {
         self.psr.copy_within(4..9, 36);
         self.psr.copy_within(10..13, 42);
@@ -121,19 +116,13 @@ impl<'a> Vm<'a> {
     fn fetch(&self, imm: bool, raw: u32) -> u32 {
         if imm { raw } else { self.rd(raw) }
     }
-    /// Resolve a JumpTitle target: title 0 = Top Menu, `1..=N` = `titles[i-1]`,
-    /// `0xFFFF` = First Play (BD-ROM title numbering). Any other value is an
-    /// invalid title reference and abstains (`None`).
+    /// What title number `title` is: 0 is the Top Menu and 0xFFFF First Play. `None` for a title
+    /// the disc does not have.
     fn title_obj(&self, title: u32) -> Option<PlaybackObj> {
-        let n = self.index.titles.len() as u32;
-        if title == 0 {
-            Some(self.index.top_menu)
-        } else if title <= n {
-            self.index.titles.get((title - 1) as usize).copied()
-        } else if title == 0xFFFF {
-            Some(self.index.first_play)
-        } else {
-            None
+        match title {
+            0 => Some(self.index.top_menu),
+            0xFFFF => Some(self.index.first_play),
+            n => self.index.titles.get(n as usize - 1).copied(),
         }
     }
 }
@@ -146,9 +135,7 @@ pub(crate) fn resolve(
     mobjs: &[MovieObject],
     is_feature: &dyn Fn(u16) -> bool,
 ) -> Option<u16> {
-    // Enter at First-Play when it is an HDMV object that exists; otherwise abstain
-    // (BD-J boundary, or `0xffff` "no object"). We don't chase Top-Menu's "Play
-    // Movie" target here — it lives in menu .m2ts IG button commands (future work).
+    // First Play may be a Java program, or 0xffff for none.
     let start = match index.first_play {
         PlaybackObj::Hdmv { id_ref } if (id_ref as usize) < mobjs.len() => id_ref as usize,
         _ => return None,
@@ -181,7 +168,7 @@ pub(crate) fn resolve(
             }
         }
     }
-    // PSR20 region A and C (libbluray: A = 1, B = 2, C = 4), PSR13 parental level 0.
+    // PSR20 is the region (A = 1, B = 2, C = 4), PSR13 the parental level.
     let settings = [(20, 1), (20, 4), (13, 0)];
     if settings.iter().any(|&s| differs(&[s]))
         || langs.iter().any(|&l| differs(&[(16, l), (17, l), (18, l)]))
@@ -198,8 +185,7 @@ fn is_language(v: u32) -> bool {
     v <= 0xff_ffff && v.to_be_bytes()[1..].iter().all(u8::is_ascii_lowercase)
 }
 
-// Two upper-case letters, as PSR19 holds an ISO 3166-1 code (libbluray
-// BLURAY_PLAYER_SETTING_COUNTRY_CODE).
+// Two upper-case letters, as PSR19 holds an ISO 3166-1 code.
 fn is_country(v: u32) -> bool {
     v <= 0xffff && v.to_be_bytes()[2..].iter().all(u8::is_ascii_uppercase)
 }
@@ -310,8 +296,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                         if is_feature(id) {
                             return Some(id);
                         }
-                        // Played and over: a player keeps its id in PSR6 (libbluray
-                        // _update_playlist_psrs).
+                        // Played and over: a player keeps its id in PSR6.
                         vm.psr[6] = u32::from(id);
                     }
                 }
@@ -320,7 +305,7 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
             // CMP — skip the next command when the compare is false.
             1 => {
                 let truth = match c.cmp_opt {
-                    0x01 => (src & !dst) == 0, // BC: every src bit is set in dst (hdmv_vm.c INSN_BC)
+                    0x01 => (src & !dst) == 0, // BC: every src bit is set in dst
                     0x02 => dst == src,
                     0x03 => dst != src,
                     0x04 => dst >= src,
@@ -352,16 +337,16 @@ fn run(vm: &mut Vm, mut obj_id: usize, is_feature: &dyn Fn(u16) -> bool) -> Opti
                         }
                         None
                     }
-                    0x03 => Some(dst.saturating_add(src)), // libbluray ADD_u32 saturates
+                    0x03 => Some(dst.saturating_add(src)),
                     0x04 => Some(dst.saturating_sub(src)),
-                    0x05 => Some(dst.saturating_mul(src)), // libbluray MUL_u32 saturates
+                    0x05 => Some(dst.saturating_mul(src)),
                     0x06 => Some(dst.checked_div(src).unwrap_or(0xffff_ffff)),
                     0x07 => Some(dst.checked_rem(src).unwrap_or(0xffff_ffff)),
                     0x08 => Some(dst), // RND: value unknown, tainted below
                     0x09 => Some(dst & src),
                     0x0a => Some(dst | src),
                     0x0b => Some(dst ^ src),
-                    // libbluray: bit numbers / shift counts >= 32 are not masked.
+                    // A bit number or shift count past 31 is not cut to five bits.
                     0x0c => Some(1u32.checked_shl(src).map_or(dst, |b| dst | b)),
                     0x0d => Some(1u32.checked_shl(src).map_or(dst, |b| dst & !b)),
                     0x0e => Some(dst.checked_shl(src).unwrap_or(0)),

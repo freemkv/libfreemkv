@@ -15,15 +15,16 @@ impl UdfFs {
         mut reader: &mut R,
         path: &str,
     ) -> Result<u32> {
-        let entry = self.entry_at(path)?;
-        let data_lba = self.read_icb_extent(&mut reader, entry.meta_lba)?.lba;
-        self.partition_start
-            .checked_add(data_lba)
-            .ok_or(Error::unread(self.partition_start))
+        let meta_lba = self.entry_at(path)?.meta_lba;
+        let extents = self.read_icb_extents(&mut reader, meta_lba, &mut Vec::new())?;
+        match extents.iter().find(|x| x.recorded) {
+            Some(x) => Ok(self.in_partition(x)?.lba),
+            // Diagnostic sector only: 0 where a crafted `meta_lba` overflows.
+            None => Err(Error::unread(self.meta_to_abs(meta_lba).unwrap_or(0))),
+        }
     }
 
-    /// Read a file by path, returning its raw bytes.
-    /// Reads all data extents sector by sector from disc — no buffering.
+    /// The bytes of a file, which may have up to [`MAX_FILE_BYTES`].
     pub fn read_file<R: SectorRead + ?Sized>(&self, reader: &mut R, path: &str) -> Result<Vec<u8>> {
         self.read_entry(reader, self.entry_at(path)?)
     }
@@ -64,12 +65,7 @@ impl UdfFs {
     }
 
     /// The first `max_bytes` bytes of a file, or all of it when shorter, without reading the
-    /// rest.
-    ///
-    /// Used to read only the real, record-length portion of the AACS
-    /// `MKB_RO.inf` — allocated to a fixed ~128 MiB and zero-padded — instead
-    /// of reading 100+ MiB of padding (and tripping `MAX_FILE_BYTES`). The
-    /// caller trims the returned prefix to the MKB record length.
+    /// rest. The file may be larger than [`MAX_FILE_BYTES`].
     pub fn read_file_prefix<R: SectorRead + ?Sized>(
         &self,
         reader: &mut R,
@@ -79,8 +75,7 @@ impl UdfFs {
         self.read_entry_limited(reader, self.entry_at(path)?, Some(max_bytes))
     }
 
-    /// [`Self::read_file`] of an entry the caller already holds (e.g. from a directory
-    /// listing), with no path lookup.
+    /// [`Self::read_file`] of an entry the caller already holds.
     pub fn read_entry<R: SectorRead + ?Sized>(
         &self,
         reader: &mut R,
@@ -109,27 +104,21 @@ impl UdfFs {
         }
     }
 
-    // Tiny files (notably AACS `*.inf` key files) may store data embedded inline in
-    // the ICB (AD type 3), with no out-of-line extents. Honor that before the extent
-    // path, which would otherwise misparse embedded bytes as ADs and hard-error.
     fn layout(&self, reader: &mut dyn SectorRead, entry: &DirEntry) -> Result<Layout> {
-        if let Some(inline) = self.read_inline_data(reader, entry.meta_lba)? {
-            return Ok(Layout::Inline(inline));
+        let fe = FileEntry::read(reader, self.meta_to_abs(entry.meta_lba)?)?;
+        if let Some(inline) = fe.embedded()? {
+            return Ok(Layout::Inline(inline.to_vec()));
         }
-        // Multi-extent files (fragmented or split across dual layers) would otherwise be
-        // silently truncated to the first extent.
-        let extents = self.read_icb_extents(reader, entry.meta_lba)?;
+        let extents = fe.extents(reader, &self.meta, &mut Vec::new())?;
         Ok(Layout::Extents(extents))
     }
 
-    // File DATA lives in the physical partition (partition_start + lba), NOT the metadata
-    // partition where ICBs live. `None` for ECMA-167 4/14.14.1.1 type 1: allocated-not-recorded.
+    // The first sector of a recorded extent, `None` for another.
     fn data_start(&self, ext: &IcbExtent) -> Result<Option<u32>> {
-        if !ext.recorded {
-            return Ok(None);
+        match ext.recorded {
+            true => self.in_partition(ext).map(|x| Some(x.lba)),
+            false => Ok(None),
         }
-        let first = self.partition_start.checked_add(ext.lba);
-        first.ok_or(Error::unread(self.partition_start)).map(Some)
     }
 
     // How many bytes of a file the disc holds, and where each part of it is.

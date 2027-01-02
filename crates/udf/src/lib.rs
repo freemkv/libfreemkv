@@ -36,21 +36,22 @@ use extents::MetaMap;
 use mount::{MetadataMirror, mount};
 use names::parse_dstring;
 use read::read_sector;
+use std::collections::HashMap;
 
 /// For programs that write or patch images.
 pub mod image {
-    pub use crate::directory::{MAX_DIR_DEPTH, MAX_TOTAL_DIR_ENTRIES, MAX_TOTAL_DIR_SECTORS};
+    pub use crate::directory::MAX_TOTAL_DIR_SECTORS;
+    pub(crate) use crate::directory::{MAX_DIR_DEPTH, MAX_TOTAL_DIR_ENTRIES};
     pub use crate::rename::{
         NamePlan, NameRule, SectorBytePatch, descriptor_crc16, read_name_patches, tag_checksum,
     };
 
-    /// Cap on a file read whole ([`UdfFs::read_file`](crate::UdfFs::read_file)); bounds the
-    /// allocation a crafted ICB info_length/extent length can force.
+    /// The most bytes [`UdfFs::read_file`](crate::UdfFs::read_file) reads: it holds the file in
+    /// memory, and a disc may state any size.
     pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-    /// Cap on a single directory's on-disc data, well above any legitimate BD-ROM
-    /// directory, so a corrupt 30-bit allocation length can't force a huge alloc.
-    pub const MAX_DIR_BYTES: u32 = 1024 * 1024;
+    // The most bytes one folder's list may have, far above any real one's.
+    pub(crate) const MAX_DIR_BYTES: u32 = 1024 * 1024;
 }
 
 /// The size of a sector, and of a block of the file system.
@@ -61,13 +62,12 @@ const SECTOR_BYTES_U64: u64 = SECTOR_BYTES as u64;
 // volume structures and metadata partitions are a few MiB, and both ends are disc-controlled.
 const MAX_STRUCT_SECTORS: u32 = 32_768;
 
-/// Cap on range tuples collected by one tree walk; real discs need a few thousand. Bounds the
-/// memory a crafted extent chain shared by many entries can force.
+/// The most ranges one walk over the tree collects. Real discs need a few thousand.
 #[doc(hidden)]
 pub const MAX_WALK_RANGES: usize = 65_536;
 
-/// Extents a walk keeps over all stream files together. Many File Entries can share one long
-/// allocation-descriptor chain, so a per-file bound does not bound the walk.
+/// The most extents one walk keeps over all stream files together, as many files can share one
+/// long list of them.
 #[doc(hidden)]
 pub const MAX_STREAM_EXTENTS: usize = 4 * MAX_WALK_RANGES;
 
@@ -78,35 +78,28 @@ const MAX_CACHED_FILE_BYTES: u64 = 50_000_000;
 #[doc(hidden)]
 pub const WHOLE_FILE: u64 = u64::MAX;
 
-// Smallest Main VDS extent ECMA-167 3/10.2.1 permits an AVDP to record (16
-// sectors). A smaller extent is unusable, so it's ignored in favour of
-// VDS_FALLBACK_START.
+// The smallest Main VDS extent an anchor may record (ECMA-167 3/10.2.1). One below it is not used.
 const VDS_MIN_SECTORS: u32 = 16;
 
-/// Sectors of the Volume Descriptor Sequence actually swept. The sequence is
-/// a short run of descriptors terminated by a Terminating Descriptor (tag 8),
-/// so this only bounds the work an oversized/corrupt ExtentLength can force.
+// The most sectors of a Volume Descriptor Sequence that are read. A real one is short, and ends
+// with a Terminating Descriptor.
 const VDS_MAX_SECTORS: u32 = 32;
 
-/// Where the Main VDS is swept from when the anchor's own extent is unusable.
-/// The customary location on optical media, and what this reader assumed
-/// unconditionally before it followed the anchor's pointer.
+// Where the Main VDS usually is: read when the anchor's own extent is no use.
 const VDS_FALLBACK_START: u32 = 32;
 
-/// A UDF filesystem parsed from disc.
+/// A mounted UDF file system: its tree, and where its files are.
 #[derive(Debug)]
 pub struct UdfFs {
-    /// Root directory with full tree
+    /// The root folder, with everything below it.
     pub root: DirEntry,
-    /// UDF Volume Identifier from Primary Volume Descriptor
+    /// The name of the volume (the Volume Identifier).
     pub volume_id: String,
     volume_set_id: [u8; 128],
-    /// Physical partition start (absolute sector)
     partition_start: u32,
-    /// Metadata partition block → absolute sector map.
-    /// For UDF 2.50 discs, all file/directory references use metadata-relative LBAs
+    /// Where the blocks of the metadata partition are: File Entries and folders count from its
+    /// start. Without one (before UDF 2.50) it is the physical partition.
     meta: MetaMap,
-    /// Sectors in the metadata partition's first extent
     metadata_sectors: u32,
     /// Absolute sector of the Metadata File's own File Entry (UDF 2.50 2.2.10), when
     /// it was read. A scan reads it first, so a staged image must hold it.
@@ -120,29 +113,38 @@ pub struct UdfFs {
     incomplete: Vec<u32>,
 }
 
-/// A directory or file entry.
+/// A file or a folder of the tree.
 #[derive(Debug, Clone)]
 pub struct DirEntry {
+    /// Its name; the root has none.
     pub name: String,
+    /// Whether it is a folder.
     pub is_dir: bool,
-    /// Block within the metadata partition. Not `metadata_start() + meta_lba` when the
-    /// Metadata File is fragmented: later extents live elsewhere on disc.
+    /// The block of its File Entry in the metadata partition, which may be in several pieces:
+    /// not always [`UdfFs::metadata_start`] and so many sectors on.
     pub meta_lba: u32,
-    /// File: its size in bytes (ICB information length). Folder: likewise; one whose entries were
-    /// read and that states none, or more than it holds, has the length of its list.
+    /// The size in bytes that its File Entry states; 0 for a file whose File Entry is damaged. A
+    /// folder that was read and states none, or more than it holds, has the length of its list.
     pub size: u64,
-    /// Child entries (if directory)
+    /// What is in the folder; empty for a file.
     pub entries: Vec<DirEntry>,
+}
+
+impl DirEntry {
+    fn child(&self, name: &str, is_dir: bool) -> Option<&DirEntry> {
+        let wanted = |e: &&DirEntry| e.is_dir == is_dir && e.name.eq_ignore_ascii_case(name);
+        self.entries.iter().find(wanted)
+    }
 }
 
 /// A directory's files by ASCII-case-folded name, built once so repeated lookups are not
 /// linear scans. The first entry of a name wins, as the path lookup finds it.
-pub struct FileIndex<'a>(std::collections::HashMap<String, &'a DirEntry>);
+pub struct FileIndex<'a>(HashMap<String, &'a DirEntry>);
 
 impl<'a> FileIndex<'a> {
     /// The files (not subdirectories) of `dir`; empty when there is no such directory.
     pub fn of(dir: Option<&'a DirEntry>) -> Self {
-        let mut map = std::collections::HashMap::new();
+        let mut map = HashMap::new();
         for e in dir.into_iter().flat_map(|d| &d.entries) {
             if !e.is_dir {
                 map.entry(e.name.to_ascii_uppercase()).or_insert(e);
@@ -193,12 +195,12 @@ impl UdfFs {
             .then(|| self.meta_to_abs(dir.meta_lba).unwrap_or(0))
     }
 
-    /// Physical partition start sector.
+    /// The sector the physical partition starts at, which file data counts from.
     pub fn partition_start(&self) -> u32 {
         self.partition_start
     }
 
-    /// Metadata partition start sector.
+    /// The sector the metadata partition starts at: File Entries and folders are in it.
     pub fn metadata_start(&self) -> u32 {
         self.meta.start()
     }
@@ -210,22 +212,15 @@ impl UdfFs {
         self.metadata_sectors
     }
 
-    /// Find a directory by path (e.g. "/BDMV/PLAYLIST"); `/` is the root.
-    /// Path matching is case-insensitive.
+    /// The folder at `path`, such as `/BDMV/PLAYLIST`, in any case. `/` is the root.
     pub fn find_dir(&self, path: &str) -> Option<&DirEntry> {
-        let mut current = &self.root;
-        for part in path.split('/').filter(|p| !p.is_empty()) {
-            current = current
-                .entries
-                .iter()
-                .find(|e| e.is_dir && e.name.eq_ignore_ascii_case(part))?;
-        }
-        Some(current)
+        let mut parts = path.split('/').filter(|p| !p.is_empty());
+        parts.try_fold(&self.root, |dir, part| dir.child(part, true))
     }
 
-    /// Resolve `path` to its directory entry. Shared by both extent
-    /// resolvers so they cannot drift apart on lookup semantics.
+    // The file at `path`. The error names the folder that is missing, or the whole path.
     fn entry_at(&self, path: &str) -> Result<&DirEntry> {
+        let missing = |path: &str| Error::NotFound { path: path.into() };
         let trimmed = path.trim_matches('/');
         let (dirs, filename) = match trimmed.rsplit_once('/') {
             Some((dirs, name)) => (Some(dirs), name),
@@ -233,26 +228,12 @@ impl UdfFs {
         };
         let mut current = &self.root;
         for part in dirs.into_iter().flat_map(|d| d.split('/')) {
-            current = current
-                .entries
-                .iter()
-                .find(|e| e.is_dir && e.name.eq_ignore_ascii_case(part))
-                .ok_or_else(|| Error::NotFound {
-                    path: part.to_string(),
-                })?;
+            current = current.child(part, true).ok_or_else(|| missing(part))?;
         }
-        current
-            .entries
-            .iter()
-            .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(filename))
-            .ok_or_else(|| Error::NotFound {
-                path: path.to_string(),
-            })
+        current.child(filename, false).ok_or_else(|| missing(path))
     }
 
-    /// Convert a metadata-partition-relative LBA to an absolute sector number.
-    /// `meta_lba` is disc-controlled, so the sum is checked to avoid a
-    /// wrap-to-wrong-sector on a crafted ICB.
+    /// The sector of a block of the metadata partition. `Err` for one past the end of the disc.
     #[doc(hidden)]
     pub fn meta_to_abs(&self, meta_lba: u32) -> Result<u32> {
         self.meta.to_abs(meta_lba)

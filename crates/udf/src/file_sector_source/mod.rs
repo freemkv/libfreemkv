@@ -10,22 +10,16 @@
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) mod other;
-#[cfg(target_os = "windows")]
-pub(crate) mod windows;
 
-// The page-cache hints are shared with any other file-backed sector source:
-// `dirimage` reads host files the same way and needs the same eviction, or a
-// large rip pins every byte it has read (see this module's DONTNEED note).
+// The page-cache hints, which `dirimage` gives for its host files too.
 #[cfg(target_os = "linux")]
 pub(crate) use linux as platform;
 #[cfg(target_os = "macos")]
 pub(crate) use macos as platform;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) use other as platform;
-#[cfg(target_os = "windows")]
-pub(crate) use windows as platform;
 
 use std::fs::File;
 #[cfg(not(any(unix, windows)))]
@@ -37,12 +31,11 @@ use crate::error::{Error, Result};
 use crate::read::host_fault;
 use crate::{Fault, SECTOR_BYTES, SECTOR_BYTES_U64, SectorRead};
 
-// Bytes-read threshold per `posix_fadvise(DONTNEED)` drop; mirrors WRITEBACK_CHUNK_BYTES_DEFAULT.
-// 32 MiB is empirically tuned (7200rpm HDD/SATA).
+// How many bytes are read before they are dropped from the page cache. 32 MiB was measured best on
+// a 7200 rpm SATA disk.
 const READ_DROP_CHUNK_BYTES_DEFAULT: u64 = 32 * 1024 * 1024;
 
-// Max MiB from FREEMKV_READ_DROP_CHUNK_MIB: 64 GiB, and small enough n*1024*1024 can't overflow
-// u64 (mirrors WRITEBACK_CHUNK_MIB_MAX).
+// The most FREEMKV_READ_DROP_CHUNK_MIB may say: 64 GiB.
 const READ_DROP_CHUNK_MIB_MAX: u64 = 64 * 1024;
 
 fn read_drop_chunk_bytes() -> u64 {
@@ -53,26 +46,20 @@ fn read_drop_chunk_bytes() -> u64 {
     )
 }
 
-/// The pure part of [`read_drop_chunk_bytes`], split out so the bound is
-/// testable without mutating process environment.
 fn resolve_read_drop_chunk(mib: Option<u64>) -> u64 {
     mib.filter(|&n| n > 0 && n <= READ_DROP_CHUNK_MIB_MAX)
         .map(|n| n * 1024 * 1024)
         .unwrap_or(READ_DROP_CHUNK_BYTES_DEFAULT)
 }
 
-/// Reads sectors from a file (ISO image). Every `read_sectors` call is one positioned
-/// read (`pread`) against the underlying file: kernel readahead handles prefetch. After each
-/// 32 MiB of consumed data (or `FREEMKV_READ_DROP_CHUNK_MIB`) the platform's `DONTNEED` hook
-/// drops the consumed window from the page cache to bound memory pressure.
+/// An image file, or a device node, as a source of sectors. Each read is one positioned read of
+/// the file. What was read leaves the page cache again every 32 MiB, or as many MiB as the
+/// environment variable `FREEMKV_READ_DROP_CHUNK_MIB` says.
 pub struct FileSectorSource {
     file: File,
-    /// Total file size in sectors. Constant after construction;
-    /// surfaced via [`SectorRead::capacity_sectors`].
     capacity: u32,
     /// `(start, end)` file range read contiguously and not yet dropped.
     drop_window: (u64, u64),
-    /// Cached drop chunk size (resolved from env once at open).
     drop_chunk_bytes: u64,
     /// `Some(file length)` for [`open_padded`](Self::open_padded): a partial tail sector is
     /// read, zero-filled to 2048 bytes.
@@ -92,59 +79,49 @@ fn source_len(stated: u64, file: &mut impl Seek) -> u64 {
 }
 
 impl FileSectorSource {
-    /// Open an existing ISO file for reading. Capacity is derived
-    /// from its length / 2048 (a device node's is found by a seek). Returns
-    /// [`Error::IsoTooLarge`] if the file would exceed the 32-bit
-    /// LBA address space (~8 TB).
-    ///
-    /// Issues the platform's "sequential access expected" hint on the
-    /// fd (Linux `posix_fadvise(SEQUENTIAL)`, other platforms no-op).
-    /// macOS read advice is deferred until a stream has been observed.
+    /// Opens the image at `path`. Bytes past its last whole sector are not part of it.
+    /// [`Error::IsoTooLarge`] for more sectors than a 32-bit number counts (8 TiB).
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_as(path, false)
+    }
+
+    /// [`open`](Self::open) of a file that need not end with a whole sector: the last one is
+    /// filled up with zeros.
+    #[doc(hidden)]
+    pub fn open_padded(path: &Path) -> Result<Self> {
+        Self::open_as(path, true)
+    }
+
+    fn open_as(path: &Path, padded: bool) -> Result<Self> {
         let file = File::open(path).map_err(Error::Read)?;
         let stated = file.metadata().map_err(Error::Read)?.len();
         let len = source_len(stated, &mut &file);
-        let sectors = len / SECTOR_BYTES_U64;
-        if sectors > u32::MAX as u64 {
-            return Err(Error::IsoTooLarge {
-                path: path.to_string_lossy().into_owned(),
-            });
-        }
-        let capacity = sectors as u32;
-
-        // Best-effort sequential hint. Ignored on platforms without
-        // an equivalent primitive (or where the API exists but the
-        // FS doesn't honour it).
+        let sectors = match padded {
+            true => len.div_ceil(SECTOR_BYTES_U64),
+            false => len / SECTOR_BYTES_U64,
+        };
+        let capacity = u32::try_from(sectors).map_err(|_| Error::IsoTooLarge {
+            path: path.to_string_lossy().into_owned(),
+        })?;
         platform::hint_sequential(&file);
+        Ok(Self::new(
+            file,
+            capacity,
+            read_drop_chunk_bytes(),
+            padded.then_some(len),
+        ))
+    }
 
-        Ok(Self {
+    fn new(file: File, capacity: u32, drop_chunk_bytes: u64, padded_len: Option<u64>) -> Self {
+        Self {
             file,
             capacity,
             drop_window: (0, 0),
-            drop_chunk_bytes: read_drop_chunk_bytes(),
-            padded_len: None,
+            drop_chunk_bytes,
+            padded_len,
             #[cfg(target_os = "macos")]
             prefetch_window: macos::PrefetchWindow::default(),
-        })
-    }
-
-    /// Like [`open`](Self::open), but a file whose size is not a multiple of 2048 keeps its
-    /// tail: the last sector is zero-padded, synthetic and not counted as loss (an `mpg://`
-    /// source, mpg-output-design v5 §4 step 2, J13).
-    #[doc(hidden)]
-    pub fn open_padded(path: &Path) -> Result<Self> {
-        let mut s = Self::open(path)?;
-        let stated = s.file.metadata().map_err(Error::Read)?.len();
-        let len = source_len(stated, &mut s.file);
-        let sectors = len.div_ceil(SECTOR_BYTES_U64);
-        if sectors > u32::MAX as u64 {
-            return Err(Error::IsoTooLarge {
-                path: path.to_string_lossy().into_owned(),
-            });
         }
-        s.capacity = sectors as u32;
-        s.padded_len = Some(len);
-        Ok(s)
     }
 
     /// A second reader of the same file. Reads are positioned, so the two do not disturb each
@@ -153,15 +130,13 @@ impl FileSectorSource {
         if !self.file.metadata().is_ok_and(|m| m.is_file()) {
             return None;
         }
-        Some(Self {
-            file: self.file.try_clone().ok()?,
-            capacity: self.capacity,
-            drop_window: (0, 0),
-            drop_chunk_bytes: self.drop_chunk_bytes,
-            padded_len: self.padded_len,
-            #[cfg(target_os = "macos")]
-            prefetch_window: macos::PrefetchWindow::default(),
-        })
+        let file = self.file.try_clone().ok()?;
+        Some(Self::new(
+            file,
+            self.capacity,
+            self.drop_chunk_bytes,
+            self.padded_len,
+        ))
     }
 }
 
@@ -208,9 +183,7 @@ impl SectorRead for FileSectorSource {
             platform::prefetch(&self.file, offset + bytes as u64, bytes as u64);
         }
 
-        // Periodic page-cache eviction on the read side: an 85 GB streaming ISO
-        // read would otherwise pin the whole file in cache, starving concurrent
-        // writes. Mirrors WritebackPipeline's DONTNEED policy on the write side.
+        // Or an 85 GB image read to its end would fill the page cache and slow every writer.
         let file = &self.file;
         take_drop_window(
             &mut self.drop_window,

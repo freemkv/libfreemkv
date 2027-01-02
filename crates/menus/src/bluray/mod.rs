@@ -19,26 +19,16 @@ pub fn first_play(
     fs: &UdfFs,
     is_feature: impl Fn(u16) -> bool,
 ) -> Option<u16> {
-    // Belt-and-suspenders: the parsers and VM are written panic-free and bounded,
-    // but a navigation resolver must NEVER take down a scan — swallow any
-    // unexpected panic and abstain.
+    // No part of it should panic; if one does, the disc is still worth reading.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        resolve_inner(reader, fs, &is_feature)
+        let index = nav_file(reader, fs, "/BDMV/index.bdmv", index::parse)?;
+        let mobjs = nav_file(reader, fs, "/BDMV/MovieObject.bdmv", mobj::parse)?;
+        vm::resolve(&index, &mobjs, &is_feature)
     }))
     .unwrap_or_else(|_| {
         tracing::warn!(target: "menus", "bdnav: the navigation resolver panicked; the main title is ranked without it");
         None
     })
-}
-
-fn resolve_inner(
-    reader: &mut dyn SectorRead,
-    udf: &UdfFs,
-    is_feature_candidate: &dyn Fn(u16) -> bool,
-) -> Option<u16> {
-    let index = nav_file(reader, udf, "/BDMV/index.bdmv", index::parse)?;
-    let mobjs = nav_file(reader, udf, "/BDMV/MovieObject.bdmv", mobj::parse)?;
-    vm::resolve(&index, &mobjs, is_feature_candidate)
 }
 
 // Reads and parses one navigation file. `None` is logged, except for a file that is not there

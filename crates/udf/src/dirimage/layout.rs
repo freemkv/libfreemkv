@@ -8,13 +8,14 @@
 //! 2. **Assign** blocks. Metadata first, then file data — see
 //!    [`place_video_ts`] for the DVD placement constraint.
 
-use super::encode::{ANCHOR_LBA, MIN_PART_START, SECTOR};
+use super::encode::{ANCHOR_LBA, MIN_PART_START, SECTOR, encode_cs0, put_dstring};
 use crate::bytes::be32_at;
 use crate::error::{Error, Result};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-// First block any FILE DATA may occupy, absolute. Far from zero: bluray.rs drops any clip
-// extent whose LBA is 0.
+// First block file data may be in, counted from the start of the image. Readers take an extent at
+// sector 0 for none.
 const DATA_FLOOR: u32 = 4096;
 
 // Largest byte length a single AD may record: 30-bit length field, rounded down to a whole
@@ -49,8 +50,8 @@ const _: () = assert!(MAX_SUBDIRS + 1 == u16::MAX as usize);
 // ceiling the image grows to wherever it points.
 const MAX_IMAGE_SECTORS: u32 = (128u64 * 1024 * 1024 * 1024 / SECTOR as u64) as u32;
 
-// Ceiling on the in-memory metadata region (64 MiB): the entry cap alone permits ~205 MB, and
-// the mux holds two of these at once while probing.
+// Most metadata held in memory (64 MiB): the entry cap alone permits ~205 MB, and a program may
+// have the folder open twice.
 const MAX_META_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The fan-out cap must bite before the global entry cap, or it never fires.
@@ -73,14 +74,8 @@ pub(super) struct FileNode {
     pub(super) disc_path: String,
     pub(super) host: PathBuf,
     pub(super) size: u64,
-    /// Host mtime at PLAN time, when the platform reports one.
-    ///
-    /// Size alone is content-blind, and the plan depends on CONTENT: a DVD's
-    /// VOB placement is derived from bytes 0xC0/0xC4 of its IFO (`read_head`).
-    /// A re-authoring tool rewriting an IFO in place keeps the length — IFOs
-    /// are a whole number of sectors — so a size check passes while the
-    /// placement the image was built around is stale, and every cell of the
-    /// title then resolves to the wrong sectors at exit 0.
+    /// The host's mtime when planned, where it has one. An IFO rewritten in place keeps its size,
+    /// and the places of the VOBs come from its bytes: they would no longer be right.
     pub(super) mtime: Option<std::time::SystemTime>,
     pub(super) icb_lba: u32,
     pub(super) unique_id: u64,
@@ -117,11 +112,7 @@ pub(super) struct Layout {
 /// Shared with the encoder so the planner's directory size and the encoder's output cannot
 /// drift apart.
 pub(super) fn fid_len(name: &str, is_parent: bool) -> usize {
-    let l_fi = if is_parent {
-        0
-    } else {
-        crate::dirimage::encode::encode_cs0(name).len()
-    };
+    let l_fi = if is_parent { 0 } else { encode_cs0(name).len() };
     (38 + l_fi).div_ceil(4) * 4
 }
 
@@ -219,16 +210,13 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         // A FID records the encoded name length in one byte; a longer name would wrap it and
         // desynchronise the directory. 255 ASCII bytes (legal on ext4, APFS and NTFS) are one too
         // many: CS0 adds a byte.
-        if crate::dirimage::encode::encode_cs0(&name).len() > MAX_CS0_NAME_BYTES {
+        let encoded = encode_cs0(&name);
+        if encoded.len() > MAX_CS0_NAME_BYTES {
             return Err(Error::DirNameTooLong { path: child_path });
         }
-        // Key uniqueness on the name AS THE READER WILL SEE IT (round-trip through
-        // the same encoder/parser it uses): `parse_udf_name` trims/drops chars, so
-        // distinct hosts (" A.M2TS" vs "A.M2TS") can collapse and `find` mismatches.
-        let as_read = crate::parse_udf_name(&crate::dirimage::encode::encode_cs0(&name));
-        // Nothing left after the reader drops it (e.g. a name of a single emoji):
-        // it would exist in the image but be addressable by nothing. SKIP rather
-        // than fail the plan (1.6.0 handled such extras fine); not pushed to `names`.
+        // The name as it reads back, without control characters: two names may become one.
+        let as_read = crate::parse_udf_name(&encoded);
+        // Nothing is left of it, so no path would find it.
         if as_read.is_empty() {
             tracing::warn!(
                 target: "udf",
@@ -239,9 +227,6 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         }
         let key = as_read.to_ascii_uppercase();
         if ft.is_dir() {
-            // Link count (child dirs + 1) is stored in 16 bits; the global entry
-            // cap alone permits a single directory holding more than that, which
-            // would wrap the count.
             if dirs.len() >= MAX_SUBDIRS {
                 return Err(fanout());
             }
@@ -250,9 +235,7 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         } else {
             let meta = match std::fs::metadata(entry.path()) {
                 Ok(m) => m,
-                // A broken symlink or a file gone between readdir and stat: skip it
-                // rather than plan an unreadable extent. Anything else (e.g. perm
-                // denied) is NOT a missing file, so skipping it would drop it silently.
+                // A broken symlink, or a file gone since. Another error is of a file that is there.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     tracing::warn!(
                         target: "udf",
@@ -264,9 +247,6 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
                 Err(e) => return Err(io_at(&entry.path())(e)),
             };
             if !meta.is_file() {
-                // Not a plain file after following the link: commonly a SYMLINK TO A
-                // DIRECTORY, silently vanishing before (clips → no extents, near-empty
-                // MKV at exit 0). Still skipped, not followed, but now SAID.
                 tracing::warn!(
                     target: "udf",
                     path = %child_path.escape_debug(),
@@ -294,9 +274,7 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         // The UDF reader rejects a larger directory; refuse it here, naming it.
         return Err(fanout());
     }
-    // `find_dir`/`read_file` match path components case-insensitively, so two
-    // entries differing only in case are indistinguishable to every consumer —
-    // the second would silently shadow the first. Only on a case-sensitive host.
+    // Paths are matched without regard to case: of two such names only the first would be found.
     names.sort();
     for pair in names.windows(2) {
         if pair[0].0 == pair[1].0 {
@@ -361,8 +339,7 @@ fn place_file(f: &mut FileNode, lba: u32) -> Result<u32> {
     if f.size == 0 {
         return Ok(lba);
     }
-    let mut remaining = f.size;
-    let mut cur = lba;
+    let (mut remaining, mut cur) = (f.size, lba);
     while remaining > 0 {
         let chunk = remaining.min(MAX_AD_BYTES);
         f.extents.push(Extent {
@@ -382,9 +359,6 @@ fn place_file(f: &mut FileNode, lba: u32) -> Result<u32> {
 fn read_head(path: &Path, disc_path: &str, n: usize) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut buf = vec![0u8; n];
-    // `read_exact`, not `read`: a single `read` may legally return fewer bytes on
-    // a network/FUSE mount (a NAS-hosted backup is normal here). A short buffer
-    // records NO constraint, so the rip reads the wrong sectors at exit 0.
     let mut f = std::fs::File::open(path).map_err(io_at(path))?;
     f.read_exact(&mut buf).map_err(|e| match e.kind() {
         // A short IFO cannot resolve placement; other errors stay errors of the read.
@@ -498,19 +472,11 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
     let mut order: Vec<usize> = (0..vts.files.len()).collect();
     // Canonical on-disc order. Files the naming scheme does not cover (stray
     // extras) sort last and are placed unconstrained.
-    order.sort_by_key(|&i| {
-        let r = classes[i];
-        (
-            r.is_none(),
-            r.map(|c| (c.group, c.order))
-                .unwrap_or((u32::MAX, u32::MAX)),
-            i,
-        )
-    });
+    order.sort_by_key(|&i| (classes[i].is_none(), classes[i].map(|c| (c.group, c.order))));
 
     // Sectors of each continuation part and the ones after it in its set, and each set's BUP.
     let mut later = vec![0u64; vts.files.len()];
-    let mut sums: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut sums: HashMap<u32, u64> = HashMap::new();
     for &i in order.iter().rev() {
         if let Some(c) = classes[i].filter(|c| c.role == Role::Continuation) {
             let sum = sums.entry(c.group).or_default();
@@ -518,7 +484,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
             later[i] = *sum;
         }
     }
-    let mut backups: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    let mut backups: HashMap<u32, usize> = HashMap::new();
     for (i, c) in classes.iter().enumerate() {
         if let Some(c) = c.filter(|c| c.role == Role::Backup) {
             backups.entry(c.group).or_insert(i);
@@ -526,12 +492,10 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
     }
 
     // Required start blocks, resolved as each IFO is placed.
-    let mut menu_req: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut title_req: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    // Groups whose IFO has already been placed, kept separately from the
-    // constraint maps: an IFO declaring no offsets inserts into neither, so
-    // keying the duplicate check on those maps would miss the collision.
-    let mut seen_ifo: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut menu_req: HashMap<u32, u32> = HashMap::new();
+    let mut title_req: HashMap<u32, u32> = HashMap::new();
+    // The groups whose IFO is placed: one without offsets is in neither map.
+    let mut seen_ifo: HashSet<u32> = HashSet::new();
 
     let mut cursor = start;
     // The last title VOB part placed, as `(group, order)`.
@@ -633,9 +597,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
             _ => None,
         };
         let lba = match required {
-            // No placement satisfies this: the VOB must begin below the end of
-            // the file that precedes it. Naming the file is the whole point —
-            // the alternative is an image freemkv reads at the wrong offset.
+            // The VOB would have to begin inside the file before it.
             Some(req) if req < cursor => {
                 return Err(Error::DirImagePlacement {
                     path: vts.files[i].disc_path.clone(),
@@ -653,9 +615,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
         {
             let bup = backups.get(&c.group).map(|&b| &vts.files[b]);
             let head = placement_head(&vts.files[i], bup, c.group)?;
-            // One group per title set: `VTS_01_0.IFO` and `VTS_1_0.IFO` parse to
-            // the same group, and a second insert would overwrite the first's
-            // constraint, placing a VOB where the reader's IFO doesn't point.
+            // `VTS_01_0.IFO` and `VTS_1_0.IFO` are one title set, with two places for its VOBs.
             if !seen_ifo.insert(c.group) {
                 return Err(Error::NameCollision {
                     path: vts.files[i].disc_path.clone(),
@@ -666,9 +626,8 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                 if menu != 0 {
                     menu_req.insert(c.group, lba.saturating_add(menu));
                 }
-                // Only a VTS IFO carries a title VOBS pointer at 0xC4; in the VMG that
-                // offset is TT_SRPT (a sector offset INSIDE the IFO, not a file
-                // pointer). `ifo.rs::parse_vmg` reads the same field; must not drift.
+                // At 0xC4 a title set's IFO has the place of its title VOBs, the VMG that of a
+                // table in the IFO itself (TT_SRPT).
                 if c.group > 0 {
                     let title = be32_at(&head, 0xC4).unwrap_or(0);
                     if title != 0 {
@@ -762,17 +721,12 @@ fn classify(name: &str) -> Option<Class> {
         ("VOB", 0) => (1, Role::MenuVob),
         ("VOB", 1) => (2, Role::TitleVob),
         ("VOB", n @ 2..=9) => (n + 1, Role::Continuation),
-        // Checked: `n` is parsed verbatim out of a filename, so a folder may
-        // legitimately contain `VTS_01_4294967295.VOB`. Wrapping would sort a
-        // stray VOB ahead of its own title set's IFO.
+        // Checked, here and below: any number may be in a file name.
         ("VOB", n) => (n.checked_add(1)?, Role::Sequential),
         ("BUP", 0) => (100, Role::Backup),
         _ => return None,
     };
     Some(Class {
-        // Checked for the same reason: a wrap here lands on group 0, which is
-        // the Video Manager's, so a stray file would contend for the VMG's
-        // placement slot.
         group: set.checked_add(1)?,
         order,
         role,
@@ -790,13 +744,6 @@ fn place_generic(dir: &mut DirNode, cursor: &mut u32) -> Result<()> {
     Ok(())
 }
 
-fn count_nodes(dir: &DirNode, dirs: &mut u32, files: &mut u32) {
-    for d in every_dir(dir) {
-        *dirs += 1;
-        *files += d.files.len() as u32;
-    }
-}
-
 // Reject a Blu-ray 3D tree: a real 3D disc's `.ssif` ALIASES the same sectors as its
 // base/dependent `.m2ts`, which this planner cannot express (it would allocate disjoint
 // copies).
@@ -811,8 +758,7 @@ fn reject_ssif(root: &DirNode) -> Result<()> {
 // Plan an image over `root`. `total_sectors` feeds the oversize gate that decides what `-t 1`
 // selects; it is the image's OWN size, never padded to a media tier.
 pub(super) fn plan(root: &Path) -> Result<Layout> {
-    let mut entries = 0usize;
-    let mut tree = walk(root, "", 0, &mut entries)?;
+    let mut tree = walk(root, "", 0, &mut 0)?;
     tree.name = String::new();
 
     if child_dir(&tree, "BDMV").is_none() && child_dir(&tree, "VIDEO_TS").is_none() {
@@ -843,9 +789,7 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
         .position(|d| d.name.eq_ignore_ascii_case("VIDEO_TS"));
     if let Some(idx) = video_ts {
         cursor = place_video_ts(&mut tree.dirs[idx], cursor)?;
-        // `place_video_ts` places only the FILES directly inside VIDEO_TS (the ones
-        // with IFO-relative constraints); subdirectories still need placing, or
-        // their File Entry has real size but no extents and reads as nothing.
+        // That placed the files of VIDEO_TS itself.
         for sub in tree.dirs[idx].dirs.iter_mut() {
             place_generic(sub, &mut cursor)?;
         }
@@ -859,9 +803,7 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
         }
     }
 
-    let mut dir_count = 0;
-    let mut file_count = 0;
-    count_nodes(&tree, &mut dir_count, &mut file_count);
+    let (dir_count, file_count) = (every_dir(&tree).len() as u32, files(&tree).len() as u32);
 
     let part_sectors = cursor;
     let total = part_start as u64 + part_sectors as u64 + 1; // + trailing anchor
@@ -880,23 +822,16 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
             Some(real.file_name()?.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "FREEMKV".to_string());
-    // A 32-byte d-string holds 30 ASCII chars, or 15 UTF-16 units once non-ASCII
-    // forces CS0 ID 16. Round-trip through the encoder and the reader so `volume_id`
-    // is exactly what the reader decodes (it drops surrogates and trims).
-    let mut units = 0;
-    let cut: String = volume_id
-        .chars()
-        .take_while(|c| {
-            units += if volume_id.is_ascii() {
-                1
-            } else {
-                c.len_utf16()
-            };
-            units <= if volume_id.is_ascii() { 30 } else { 15 }
-        })
-        .collect();
+    // A 32-byte d-string holds 30 ASCII characters or 15 UTF-16 units. Written and read back: it
+    // is the name a reader of the image sees.
+    let (mut units, room) = (0, if volume_id.is_ascii() { 30 } else { 15 });
+    let fits = |c: &char| {
+        units += c.len_utf16();
+        units <= room
+    };
+    let cut: String = volume_id.chars().take_while(fits).collect();
     let mut field = [0u8; 32];
-    super::encode::put_dstring(&mut field, &cut);
+    put_dstring(&mut field, &cut);
     let volume_id = crate::parse_dstring(&field);
 
     Ok(Layout {
@@ -911,10 +846,10 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
     })
 }
 
-/// Every file in the tree, depth-first, paired with its extents. The read path
-/// turns this into a sorted LBA → (file, offset) map.
-pub(super) fn flatten<'a>(dir: &'a DirNode, out: &mut Vec<&'a FileNode>) {
-    out.extend(every_dir(dir).into_iter().flat_map(|d| &d.files));
+/// Every file in the tree, in the order of [`every_dir`].
+pub(super) fn files(root: &DirNode) -> Vec<&FileNode> {
+    let dirs = every_dir(root).into_iter();
+    dirs.flat_map(|d| &d.files).collect()
 }
 
 /// Metadata footprint in blocks, which `plan` bounds against `MAX_META_BYTES`: the FSD and its
