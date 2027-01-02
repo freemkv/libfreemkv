@@ -261,9 +261,9 @@ impl Disc {
             return Ok(key);
         }
         let key = self.media_key_from_mkb().or_else(|e| {
-            let given = self.entry().and_then(|disc| disc.media_key).ok_or(e)?;
-            self.from_entry = true;
-            Ok(given)
+            let given = self.entry().and_then(|disc| disc.media_key);
+            self.from_entry |= given.is_some();
+            given.ok_or(e)
         })?;
         Ok(*self.media_key.insert(key))
     }
