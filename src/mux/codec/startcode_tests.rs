@@ -227,3 +227,23 @@ fn read_ue_thirty_two_leading_zeros_is_rejected() {
     let data = [0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00];
     assert_eq!(BitReader::new(&data).read_ue(), None);
 }
+
+// A field read at once is the same bits read one by one, at every offset and width, and the
+// field that would run past the end is refused.
+#[test]
+fn a_bit_field_equals_its_single_bits() {
+    let data = [0xA5, 0x3C, 0xFF, 0x00, 0x81, 0x7E, 0xC3];
+    for from in 0..24 {
+        for n in 0..=32 {
+            let (mut whole, mut single) = (BitReader::new(&data), BitReader::new(&data));
+            whole.skip_bits(from).unwrap();
+            single.skip_bits(from).unwrap();
+            let bits = (0..n).fold(0, |v, _| (v << 1) | single.read_bit().unwrap());
+            assert_eq!(whole.read_bits(n), Some(bits), "{n} bits at {from}");
+            assert_eq!(whole.read_bit(), single.read_bit(), "behind {n} at {from}");
+        }
+    }
+    let mut r = BitReader::new(&data[..4]);
+    r.skip_bits(1).unwrap();
+    assert_eq!(r.read_bits(32), None);
+}
