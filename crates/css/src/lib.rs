@@ -10,6 +10,7 @@ mod scan;
 mod tables;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
+mod title;
 pub mod verify;
 
 pub use disc::{CRACK_BATCH_SECTORS, DiscKeys};
@@ -17,6 +18,7 @@ pub use error::{Error, Result};
 #[doc(hidden)]
 pub use scan::spans_from;
 pub use scan::{CrackOutcome, CssState, MAX_TRIES, Scan, Search, crack_key_scan, crack_rest};
+pub use title::{TitleKey, title_key_at};
 
 /// The length of a DVD sector, which holds one pack.
 pub const SECTOR_LEN: usize = 2048;
