@@ -1,0 +1,29 @@
+[package]
+name = "freemkv-mkv"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Write and read Matroska files of disc titles, Blu-ray 3D, HDR and Dolby Vision included"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "mkv"
+
+[features]
+# Shorter calls of the muxer for tests, never in a release.
+test-util = []
+
+[dependencies]
+# zlib for Matroska ContentCompression (mkvmerge compresses S_VOBSUB by default); the
+# backend `zip` in `titles` pulls in too.
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+memchr = "2"
+packetizer = { workspace = true }
+titles = { workspace = true }
+tracing = "0.1"
+
+[dev-dependencies]
+packetizer = { workspace = true, features = ["test-util"] }
+titles = { workspace = true, features = ["test-util"] }

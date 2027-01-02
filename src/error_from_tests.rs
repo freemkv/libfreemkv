@@ -133,7 +133,7 @@ fn an_error_of_css_keeps_the_code_it_always_had() {
 }
 
 #[test]
-fn an_error_of_packetizer_keeps_the_code_it_always_had() {
+fn an_error_of_a_format_keeps_the_code_it_always_had() {
     use packetizer::Error as P;
     for (error, code) in [
         (P::Closed, E_STREAM_CLOSED),
@@ -146,10 +146,55 @@ fn an_error_of_packetizer_keeps_the_code_it_always_had() {
             E_SEAM_PLAN_DROPPED_MOST,
         ),
     ] {
-        let io = crate::error_from::of_output(error.into());
+        let io = crate::error_from::of_format(error.into());
         assert_eq!(error_code(&io), Some(code));
         assert_eq!(Error::from(io).code(), code);
     }
-    let other = crate::error_from::of_output(std::io::ErrorKind::StorageFull.into());
+    use mp4::Error as M;
+    for (error, code) in [
+        (M::Invalid, E_MP4_INVALID),
+        (M::NoVideoTrack, E_MP4_NO_VIDEO_TRACK),
+        (M::MissingCodecPrivate, E_MP4_MISSING_CODEC_PRIVATE),
+        (M::UnknownResolution, E_MP4_UNKNOWN_RESOLUTION),
+        (M::Empty, E_MUX_EMPTY),
+    ] {
+        let io = crate::error_from::of_format(error.into());
+        assert_eq!(error_code(&io), Some(code));
+    }
+    use mpeg::Error as S;
+    let range = S::TrackRange {
+        track: 5,
+        tracks: 1,
+    };
+    for (error, code) in [
+        (range, E_MUX_TRACK_RANGE),
+        (S::Empty, E_MUX_EMPTY),
+        (S::NoVideoTrack, E_MPG_NO_VIDEO_TRACK),
+        (S::Unpacketized, E_MPG_UNPACKETIZED),
+    ] {
+        let io = crate::error_from::of_format(error.into());
+        assert_eq!(error_code(&io), Some(code));
+    }
+    use mkv::Error as K;
+    let range = K::TrackRange {
+        track: 5,
+        tracks: 1,
+    };
+    for (error, code) in [
+        (K::Invalid, E_MKV_SOURCE_INVALID),
+        (K::Lacing, E_MKV_LACING_INVALID),
+        (K::Unencodable, E_MKV_UNENCODABLE),
+        (K::Empty, E_MKV_INVALID),
+        (range, E_MUX_TRACK_RANGE),
+        (K::HeaderWritten, E_STREAM_HEADER_WRITTEN),
+        (K::ReadOnly, E_STREAM_READ_ONLY),
+        (K::WriteOnly, E_STREAM_WRITE_ONLY),
+    ] {
+        let io = crate::error_from::of_format(error.into());
+        assert_eq!(error_code(&io), Some(code));
+        // Only a title without a frame is a stub that an all-titles rip skips.
+        assert_eq!(is_skippable_title_stub(&io), error == K::Empty);
+    }
+    let other = crate::error_from::of_format(std::io::ErrorKind::StorageFull.into());
     assert_eq!(other.kind(), std::io::ErrorKind::StorageFull);
 }

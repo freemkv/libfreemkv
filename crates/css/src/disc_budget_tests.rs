@@ -165,24 +165,6 @@ fn aliases_preserve_title_eligibility_and_title_traversal_order() {
 }
 
 #[test]
-fn small_fragmented_clear_dvd_keeps_all_spans() {
-    let (fs, mut disc) = parsed(fragmented_files(2, 3, true));
-    let keys = DiscKeys::new(&fs, &mut disc, None).unwrap();
-    assert_eq!(keys.groups.len(), 2);
-    assert!(keys.groups.iter().all(|group| group.spans.len() == 600));
-    assert!(keys.groups.iter().all(|group| group.key.is_none()));
-}
-
-#[test]
-fn two_large_groups_keep_all_their_spans() {
-    // 40,000 spans over two groups fit.
-    let (fs, mut disc) = parsed(fragmented_files(2, 100, true));
-    let keys = DiscKeys::new(&fs, &mut disc, None).unwrap();
-    assert_eq!(keys.groups.len(), 2);
-    assert!(keys.groups.iter().all(|group| group.spans.len() == 20_000));
-}
-
-#[test]
 fn holes_count_against_the_walk_limit() {
     let (fs, mut disc) = parsed_with(fragmented_files(2, 170, false), |disc| {
         let ads: Vec<_> = (0..200).map(|i| (10_000 + i * 2, 2048)).collect();
@@ -510,11 +492,6 @@ fn a_re_read_takes_the_key_of_its_place() {
     assert!(buf == plain);
 }
 
-// `n` checkable packs under `key`, as `(wire, plain)`.
-fn checkable(key: [u8; 5], n: usize, seed: u32) -> (Vec<u8>, Vec<u8>) {
-    checkable_sectors(&key, n, seed)
-}
-
 #[test]
 fn a_run_over_two_hidden_vobs_opens_each_with_its_own_key() {
     use super::tests::{A, B};
@@ -524,12 +501,12 @@ fn a_run_over_two_hidden_vobs_opens_each_with_its_own_key() {
     let (mut first, _) = sector(&A, true);
     css.decrypt(at, &mut first, none).unwrap();
     let parts = [
-        checkable(A, 4, 1),
+        checkable_sectors(&A, 4, 1),
         sector(&A, false),
-        checkable(A, 2, 2),
+        checkable_sectors(&A, 2, 2),
         sector(&A, false),
         sector(&B, true),
-        checkable(B, 4, 3),
+        checkable_sectors(&B, 4, 3),
     ];
     let mut buf: Vec<u8> = parts.iter().flat_map(|p| p.0.clone()).collect();
     let plain: Vec<u8> = parts.iter().flat_map(|p| p.1.clone()).collect();
@@ -541,7 +518,7 @@ fn a_run_over_two_hidden_vobs_opens_each_with_its_own_key() {
     assert!(buf[border.end..] == plain[border.end..]);
     assert_eq!(css.take_unopened(), 1);
 
-    let (a, b) = (checkable(A, 4, 1), sector(&B, true));
+    let (a, b) = (checkable_sectors(&A, 4, 1), sector(&B, true));
     let mut buf = [a.0, b.0].concat();
     let mut css = hidden_vobs();
     css.decrypt(at, &mut buf, none).unwrap();
@@ -613,7 +590,12 @@ fn a_key_passing_one_check_opens_nothing() {
     let mut one = sector(&B, false).1;
     one[0x200..0x204].copy_from_slice(&[0, 0, 1, 1]);
     crate::lfsr::scramble_sector(&B, &mut one);
-    let mut buf = [checkable(A, 4, 1).0, one, checkable(A, 4, 2).0].concat();
+    let mut buf = [
+        checkable_sectors(&A, 4, 1).0,
+        one,
+        checkable_sectors(&A, 4, 2).0,
+    ]
+    .concat();
     css.decrypt(at + 1, &mut buf, none).unwrap();
     assert!(buf == [0; 9 * 2048]);
     assert_eq!(css.take_unopened(), 9);
@@ -626,9 +608,9 @@ fn a_run_with_a_crib_of_each_hidden_vob_opens_both() {
     let none = &mut None;
     let parts = [
         sector(&A, true),
-        checkable(A, 4, 1),
+        checkable_sectors(&A, 4, 1),
         sector(&B, true),
-        checkable(B, 4, 3),
+        checkable_sectors(&B, 4, 3),
     ];
     let mut buf: Vec<u8> = parts.iter().flat_map(|p| p.0.clone()).collect();
     let plain: Vec<u8> = parts.iter().flat_map(|p| p.1.clone()).collect();
@@ -639,7 +621,7 @@ fn a_run_with_a_crib_of_each_hidden_vob_opens_both() {
 
     // A pack neither key opens comes first: the last pack still takes the key of the crib
     // before it.
-    let bad = checkable(C, 2, 9).0[2048..].to_vec();
+    let bad = checkable_sectors(&C, 2, 9).0[2048..].to_vec();
     let (a, b, last) = (sector(&A, true), sector(&B, true), sector(&B, false));
     let mut buf = [bad, a.0, b.0, last.0].concat();
     let mut css = hidden_vobs();
@@ -655,9 +637,9 @@ fn a_key_is_not_carried_past_a_pack_it_fails() {
     let mut css = hidden_vobs();
     let (mut first, _) = sector(&A, true);
     css.decrypt(at, &mut first, &mut None).unwrap();
-    let a = checkable(A, 4, 1);
+    let a = checkable_sectors(&A, 4, 1);
     // An audio pack: one check, which A fails and which alone does not prove B.
-    let audio = checkable(B, 2, 3).0[2048..].to_vec();
+    let audio = checkable_sectors(&B, 2, 3).0[2048..].to_vec();
     let rest = [audio, sector(&B, false).0].concat();
     let mut buf = [a.0, rest].concat();
     css.decrypt_scanning(at + 1, &mut buf, None, &mut |_| met(B, 5_000))

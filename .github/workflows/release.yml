@@ -84,3 +84,29 @@ jobs:
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           generate_release_notes: true
+
+  # The release does not wait for these, and is there without them when they fail.
+  c-libraries:
+    needs: verify
+    uses: ./.github/workflows/videolan-download.yml
+
+  c-libraries-upload:
+    needs: [release, c-libraries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: disc-libraries-*
+          path: disc-libraries
+          merge-multiple: true
+      - run: |
+          cd disc-libraries
+          files=(./*.sha256)
+          [ ${#files[@]} = 4 ]
+          sha256sum -c "${files[@]}"
+          gh release upload "$GITHUB_REF_NAME" ./* --clobber -R "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}

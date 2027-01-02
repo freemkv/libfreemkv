@@ -8,7 +8,7 @@
 
 use crate::disc::{Chapter, Codec, DiscTitle, Stream as DiscStream};
 use crate::io::WritebackFile;
-use crate::mux::mpg::pack::{
+use mpeg::mpg::pack::{
     MIN_PADDING_PES, PACK_BYTES, PACK_HEADER_BYTES, PRIVATE_STREAM_1, PesFields, pack_header,
     padding_pes, pes_header, stuff_pes_header,
 };
@@ -1596,7 +1596,7 @@ impl FrameSink for DemuxSink {
     fn finish(&mut self) -> io::Result<()> {
         // Not re-run on retry: DELAY files would be renamed twice.
         packetizer::finish_once(self, |s| &mut s.ended, Self::finish_inner)
-            .map_err(crate::error_from::of_output)
+            .map_err(crate::error_from::of_format)
     }
 }
 

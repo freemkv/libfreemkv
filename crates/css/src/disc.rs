@@ -980,47 +980,21 @@ fn survivable<T>(read: Result<T>, reader: &dyn SectorRead) -> Result<Option<T>> 
     }
 }
 
-// A VOB's key group, ordered titles, then menus, then `VIDEO_TS.VOB`; `None` for any
-// other file.
+// A VOB's key group: 0 and the set's name for a title VOB (`VTS_xx_1.VOB` to `_9`), 1 and that
+// name for a menu (`VTS_xx_0.VOB`), 2 for `VIDEO_TS.VOB`; `None` for any other file.
 fn vob_group_of(name: &str) -> Option<(u8, String)> {
     let up = name.to_ascii_uppercase();
-    if !up.ends_with(".VOB") {
-        return None;
-    }
-    if up == "VIDEO_TS.VOB" {
+    let stem = up.strip_suffix(".VOB")?;
+    if stem == "VIDEO_TS" {
         return Some((2, up));
     }
-    let vts = vts_group_of(&up)?;
-    Some((u8::from(!is_title_vob(&up)), vts))
-}
-
-/// DVD VTS group key for a `VTS_xx_*` file name, else `None`. e.g.
-/// `VTS_01_1.VOB` → `Some("VTS_01")`. Case-insensitive on the prefix.
-fn vts_group_of(name: &str) -> Option<String> {
-    let up = name.to_ascii_uppercase();
-    let rest = up.strip_prefix("VTS_")?;
-    // rest like "01_1.VOB" — take the 2-digit group number.
-    let group = rest.split('_').next()?;
-    if group.len() == 2 && group.bytes().all(|b| b.is_ascii_digit()) {
-        Some(format!("VTS_{group}"))
-    } else {
-        None
+    let (set, rest) = stem.strip_prefix("VTS_")?.split_once('_')?;
+    if set.len() != 2 || !set.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-}
-
-/// True for a title VOB (`VTS_xx_1.VOB`..`_9.VOB`): a title set's VOBs share one CSS key. A menu
-/// VOB (`VTS_xx_0.VOB`) and `VIDEO_TS.VOB` are keyed apart from them (see [`DiscKeys::new`]).
-fn is_title_vob(name: &str) -> bool {
-    let up = name.to_ascii_uppercase();
-    if !up.ends_with(".VOB") {
-        return false;
-    }
-    // VTS_xx_y.VOB → y is the part number; 0 = menu, 1..9 = title.
-    let stem = up.trim_end_matches(".VOB");
-    match stem.rsplit_once('_') {
-        Some((_, part)) => part.len() == 1 && matches!(part.as_bytes()[0], b'1'..=b'9'),
-        None => false,
-    }
+    let part = rest.rsplit('_').next()?;
+    let title = matches!(part.as_bytes(), [b'1'..=b'9']);
+    Some((u8::from(!title), format!("VTS_{set}")))
 }
 
 #[cfg(test)]

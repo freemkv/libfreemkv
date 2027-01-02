@@ -1,66 +1,51 @@
 use super::*;
+use crate::inf::UnitKeyFile;
+use crate::mkb::AacsVersion;
 
-// Sentinel byte 0xD5 = decimal 213: a derived `Debug` prints `[u8;N]` as
-// decimal, so a leak surfaces "213" (no non-secret field is 213). Each type
-// must also carry a "redacted" marker so re-adding `#[derive(Debug)]` fails.
+// 0xD5 is 213 in decimal, as a derived `Debug` would print it.
 const S: u8 = 0xD5;
 
-fn assert_redacted(what: &str, dbg: &str) {
-    assert!(
-        !dbg.contains("213"),
-        "{what}: Debug leaked key bytes (found decimal 213): {dbg}"
-    );
-    assert!(
-        dbg.contains("redacted"),
-        "{what}: Debug missing redaction marker: {dbg}"
-    );
-}
-
 #[test]
-fn device_key_debug_is_redacted() {
-    let d = DeviceKey {
+fn no_debug_output_shows_a_key() {
+    let device_key = DeviceKey {
         key: [S; 16],
         node: 1,
         uv: 2,
         u_mask_shift: 3,
     };
-    assert_redacted("DeviceKey", &format!("{d:?}"));
-}
-
-#[test]
-fn newtype_keys_debug_is_redacted() {
-    assert_redacted("Vid", &format!("{:?}", Vid([S; 16])));
-    assert_redacted("MediaSerial", &format!("{:?}", MediaSerial([S; 16])));
-    assert_redacted("MediaKey", &format!("{:?}", MediaKey([S; 16])));
-    assert_redacted("Vuk", &format!("{:?}", Vuk([S; 16])));
-    assert_redacted("ProcessingKey", &format!("{:?}", ProcessingKey([S; 16])));
-}
-
-#[test]
-fn unit_key_debug_is_redacted() {
-    assert_redacted("UnitKey", &format!("{:?}", UnitKey::new(0, [S; 16])));
-}
-
-// `Debug` must print neither the host private keys nor the certificates. A derived one
-// renders the byte arrays (0xBE → 190, 0xEF → 239).
-#[test]
-fn host_cert_debug_redacts_keys_and_certificates() {
-    let c = HostCert {
-        private_key: [S; 20],
-        certificate: vec![0xBE; 92],
-        private_key_v2: Some([S; 32]),
-        certificate_v2: Some(vec![0xEF; 132]),
+    let key_file = UnitKeyFile {
+        disc_hash: [S; 20],
+        app_type: 1,
+        num_bdmv_dir: 1,
+        use_skb_mkb: false,
+        version: AacsVersion::V20,
+        encrypted_keys: vec![(0, [S; 16]), (1, [S; 16])],
+        title_cps_unit: vec![0, 1],
     };
-    let s = format!("{c:?}");
-    assert_redacted("HostCert", &s);
-    assert!(
-        !s.contains("190") && !s.contains("239"),
-        "certificate bytes must not appear: {s}"
-    );
-    assert!(s.contains("92") && s.contains("132"), "lengths stay: {s}");
-    // Presence of the v2 key stays observable.
-    assert!(
-        s.contains("Some"),
-        "must still show the v2 key WAS present: {s}"
-    );
+    let host_cert = HostCert {
+        private_key: [S; 20],
+        certificate: vec![S; 92],
+        private_key_v2: Some([S; 32]),
+        certificate_v2: Some(vec![S; 132]),
+    };
+    let key_file = format!("{key_file:?}");
+    let host_cert = format!("{host_cert:?}");
+    assert!(key_file.contains("encrypted_keys_len: 2"), "{key_file}");
+    for shown in ["92", "132", "Some"] {
+        assert!(host_cert.contains(shown), "{host_cert}");
+    }
+    for text in [
+        key_file,
+        host_cert,
+        format!("{device_key:?}"),
+        format!("{:?}", Vid([S; 16])),
+        format!("{:?}", MediaSerial([S; 16])),
+        format!("{:?}", MediaKey([S; 16])),
+        format!("{:?}", Vuk([S; 16])),
+        format!("{:?}", ProcessingKey([S; 16])),
+        format!("{:?}", UnitKey::new(0, [S; 16])),
+    ] {
+        assert!(!text.contains("213"), "{text}");
+        assert!(text.contains("redacted"), "{text}");
+    }
 }

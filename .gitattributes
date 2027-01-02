@@ -1,2 +1,4 @@
 # Source-text tests search .rs files for LF-delimited markers.
 *.rs text eol=lf
+# Run by bash on Windows too.
+*.sh text eol=lf

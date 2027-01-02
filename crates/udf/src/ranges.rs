@@ -43,8 +43,8 @@ impl UdfFs {
         Ok(sort_and_merge(ranges))
     }
 
-    // The volume structures the mount read, and the Metadata File's File Entry (#75: without it a
-    // staged image's re-scan finds no metadata partition).
+    // The volume structures the mount read, and the Metadata File's File Entry: an image staged
+    // without it has no metadata partition.
     fn structures(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         let meta_file = self.meta_file_lba.map(|lba| (lba, 1));
         self.mount_ranges.iter().copied().chain(meta_file)
@@ -88,8 +88,7 @@ impl UdfFs {
 
     /// [`Self::metadata_sector_ranges`] over the files `wanted` accepts, by absolute path
     /// (e.g. `/BDMV/PLAYLIST/00000.mpls`): `wanted` returns how many bytes of the file to
-    /// prefetch ([`WHOLE_FILE`] for all of it), or `None` to leave it out, File Entry
-    /// unread. The live scan's prefetch plan.
+    /// prefetch ([`WHOLE_FILE`] for all of it), or `None` to leave it out, File Entry unread.
     #[doc(hidden)]
     pub fn metadata_sector_ranges_for<R: SectorRead + ?Sized>(
         &self,
@@ -134,8 +133,7 @@ impl UdfFs {
             ranges,
             ..Default::default()
         };
-        let mut path = String::new();
-        self.collect_file_ranges(reader, &self.root, &mut path, wanted, &mut walk)?;
+        self.collect_file_ranges(reader, &self.root, &mut String::new(), wanted, &mut walk)?;
 
         Ok(sort_and_merge(walk.ranges))
     }
@@ -235,15 +233,9 @@ impl UdfFs {
         if !e.is_dir {
             return self.extents_abs_noting(reader, e.meta_lba, aeds);
         }
-        self.read_icb_extents_noting(reader, e.meta_lba, aeds)?
-            .into_iter()
-            .map(|x| {
-                Ok(AbsExtent {
-                    lba: self.meta_to_abs(x.lba)?,
-                    len: x.len,
-                    recorded: x.recorded,
-                })
-            })
+        self.read_icb_extents(reader, e.meta_lba, aeds)?
+            .iter()
+            .map(|x| Ok(x.at(self.meta_to_abs(x.lba)?)))
             .collect()
     }
 
@@ -276,7 +268,6 @@ impl UdfFs {
         walk: &mut RangeWalk,
     ) -> Result<()> {
         if child.is_dir {
-            // Only skip STREAM — those are the multi-GB video files
             if child.name.eq_ignore_ascii_case("STREAM") {
                 return Ok(());
             }
@@ -286,19 +277,16 @@ impl UdfFs {
         let Some(limit) = wanted(path) else {
             return Ok(());
         };
-        // Include the ICB sector itself (in metadata partition)
         walk.ranges.push((self.meta_to_abs(child.meta_lba)?, 1));
-        // Include file data — skip only truly huge files (MKB_RO.inf = 134MB)
         if child.size.min(limit) > MAX_CACHED_FILE_BYTES {
             return Ok(());
         }
-        // Push every extent (a fragmented AACS cert / MPLS / CLPI spans several);
-        // entries can share one ICB, so read its extents once.
+        // Entries can share one File Entry: read its extents once.
         if !walk.seen.insert(child.meta_lba) {
             return Ok(());
         }
         let mut aeds = Vec::new();
-        let read = self.read_icb_extents_noting(reader, child.meta_lba, &mut aeds);
+        let read = self.read_icb_extents(reader, child.meta_lba, &mut aeds);
         // A Stop or a gone source is no damage to one file.
         if let Err(e) = read.as_ref()
             && e.ends(reader)
@@ -395,23 +383,13 @@ fn sort_and_merge(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 pub fn merge_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut result: Vec<(u32, u32)> = Vec::new();
     for &(start, count) in ranges {
-        let Some(last) = result.last_mut() else {
-            result.push((start, count));
-            continue;
-        };
-        // Saturating arithmetic: ranges derive from disc-controlled ICB
-        // LBAs/lengths, so a corrupt disc could otherwise overflow u32
-        // (panic in debug, wrap in release).
-        let last_end = last.0.saturating_add(last.1);
-        // Half-open ranges touch exactly when `start == last_end`; accepting
-        // `last_end + 1` too merged across a genuine one-sector hole, falsely
-        // reporting coverage a caller treats as real content.
-        if start <= last_end {
-            // Overlapping or adjacent — extend
-            let new_end = start.saturating_add(count).max(last_end);
-            last.1 = new_end - last.0;
-        } else {
-            result.push((start, count));
+        // Saturating: both numbers are the disc's.
+        let end = |r: (u32, u32)| r.0.saturating_add(r.1);
+        match result.last_mut() {
+            Some(last) if start <= end(*last) => {
+                last.1 = end((start, count)).max(end(*last)) - last.0;
+            }
+            _ => result.push((start, count)),
         }
     }
     result

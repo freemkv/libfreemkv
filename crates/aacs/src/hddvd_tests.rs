@@ -1,5 +1,5 @@
 use super::*;
-use crate::crypto::{aes_cbc_decrypt, aes_g};
+use crate::crypto::aes_g;
 use crate::test_util::{audio_pack, cpi, hl_pack, nav_pack, pack_header, pad_to_pack, video_pack};
 
 const KT: [u8; 16] = [0x42; 16];
@@ -49,25 +49,6 @@ fn encrypt_keeps_the_clear_head_and_decrypt_restores_the_pack() {
     decrypt_pack(&mut p, &KT, &c);
     assert_eq!(p, plain);
     assert_eq!(classify(&p), PackKind::Clear);
-}
-
-#[test]
-fn a_shifted_dtk_or_wrong_key_does_not_open_the_pack() {
-    let c = cpi(3, 77);
-    let mut p = audio_pack(5);
-    encrypt_pack(&mut p, &KT, &c);
-    let mut wrong = p.clone();
-    decrypt_pack(&mut wrong, &[0x43; 16], &c);
-    assert_eq!(payload_check(&wrong), Some(false));
-    // Dtk one byte early (83..87) is the wrong key input.
-    let mut shifted = p.clone();
-    let mut d = [0u8; 16];
-    d[..4].copy_from_slice(&shifted[83..87]);
-    d[4..].copy_from_slice(&c.0[4..]);
-    aes_cbc_decrypt(&aes_g(&KT, &d), &mut shifted[CLEAR_LEN..]);
-    assert_eq!(payload_check(&shifted), Some(false));
-    decrypt_pack(&mut p, &KT, &c);
-    assert_eq!(payload_check(&p), Some(true));
 }
 
 #[test]

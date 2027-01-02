@@ -1,12 +1,11 @@
-//! AACS on-disc key-input files: `Unit_Key_RO.inf` parsing, the disc-hash
-//! keydb lookup key, and the Content Certificate.
-//! These turn raw disc files into the structures the key paths consume.
+//! The files of a disc that hold its encrypted keys (`Unit_Key_RO.inf`, `VTKF%%%.AACS`), the disc
+//! hash made from them, and its Content Certificate.
 
 use super::mkb::*;
 
-/// Parsed Unit_Key_RO.inf file.
+/// A parsed `Unit_Key_RO.inf`, or the key file of an HD DVD.
 pub struct UnitKeyFile {
-    /// Disc hash (SHA1 of the entire file) — used as KEYDB lookup key
+    /// The [`disc_hash`] of the file.
     pub disc_hash: [u8; 20],
     /// Application type (1 = BD-ROM)
     pub app_type: u8,
@@ -24,11 +23,10 @@ pub struct UnitKeyFile {
     pub title_cps_unit: Vec<u16>,
 }
 
-// Hand-written Debug that redacts the ENCRYPTED CPS unit keys a derive would print verbatim.
+// Prints no key, not even encrypted.
 impl std::fmt::Debug for UnitKeyFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UnitKeyFile")
-            // Disc hash is the public keydb lookup key, printed as hex.
             .field("disc_hash", &disc_hash_hex(&self.disc_hash))
             .field("app_type", &self.app_type)
             .field("num_bdmv_dir", &self.num_bdmv_dir)
@@ -41,16 +39,13 @@ impl std::fmt::Debug for UnitKeyFile {
     }
 }
 
-/// Compute disc hash (SHA1 of Unit_Key_RO.inf content).
+/// The SHA-1 of a disc's whole key file, by which key databases know the disc.
 pub fn disc_hash(data: &[u8]) -> [u8; 20] {
     use sha1::{Digest, Sha1};
-    let hash = Sha1::digest(data);
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&hash);
-    out
+    Sha1::digest(data).into()
 }
 
-/// Format disc hash as hex string with 0x prefix (for KEYDB lookup).
+/// A disc hash as key databases write it: `0x` and capital hexadecimal digits.
 pub fn disc_hash_hex(hash: &[u8; 20]) -> String {
     let mut s = String::with_capacity(42);
     s.push_str("0x");
@@ -60,7 +55,7 @@ pub fn disc_hash_hex(hash: &[u8; 20]) -> String {
     s
 }
 
-/// Parse Unit_Key_RO.inf from raw bytes.
+/// Parses a `Unit_Key_RO.inf`. `None` when it is cut short of a key or a title it declares.
 ///
 /// Format (from AACS spec):
 /// ```text
@@ -84,99 +79,34 @@ pub fn parse_unit_key_ro(data: &[u8], version: AacsVersion) -> Option<UnitKeyFil
         return None;
     }
 
-    let hash = disc_hash(data);
+    let be16 = |at: usize| Some(u16::from_be_bytes(*data.get(at..)?.first_chunk()?));
+    let uk_pos = u32::from_be_bytes(*data.first_chunk()?) as usize;
+    let num_uk = be16(uk_pos)?;
+    let keys = (0..num_uk).map(|i| {
+        let at = uk_pos.checked_add(48 + usize::from(i) * version.unit_key_stride())?;
+        Some((u32::from(i) + 1, *data.get(at..)?.first_chunk()?))
+    });
+    let encrypted_keys = keys.collect::<Option<Vec<_>>>()?;
 
-    // Header
-    let app_type = data[16];
-    let num_bdmv_dir = data[17];
-    let use_skb_mkb = (data[18] >> 7) & 1 == 1;
-
-    // Key storage offset
-    let uk_pos = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    if uk_pos.checked_add(2)? > data.len() {
-        return None;
-    }
-
-    // Number of unit keys
-    let num_uk = u16::from_be_bytes([data[uk_pos], data[uk_pos + 1]]) as usize;
-    if num_uk == 0 {
-        return Some(UnitKeyFile {
-            disc_hash: hash,
-            app_type,
-            num_bdmv_dir,
-            use_skb_mkb,
-            version,
-            encrypted_keys: Vec::new(),
-            title_cps_unit: Vec::new(),
-        });
-    }
-
-    // Stride between keys
-    let stride = version.unit_key_stride();
-
-    // Validate size
-    let keys_start = uk_pos.checked_add(48)?; // first key at uk_pos + 48
-    if keys_start.checked_add(16)? > data.len() {
-        return None;
-    }
-
-    // Extract encrypted keys (capacity clamped: num_uk is untrusted)
-    let mut encrypted_keys = Vec::with_capacity(num_uk.min(data.len() / stride.max(1)));
-    let mut pos = keys_start;
-    for i in 0..num_uk {
-        if pos + 16 > data.len() {
-            break;
-        }
-        let mut key = [0u8; 16];
-        key.copy_from_slice(&data[pos..pos + 16]);
-        encrypted_keys.push(((i + 1) as u32, key));
-        pos += stride;
-    }
-
-    // The loop `break`s if the buffer runs out mid-key; a short list means the .inf
-    // is malformed/truncated — reject rather than silently mapping title CPS units
-    // to fewer keys than the header declared.
-    if encrypted_keys.len() != num_uk {
-        return None;
-    }
-
-    // Title → CPS unit mapping (AACS Unit_Key_RO format): validates the on-disc
-    // CPS value is in `1..=num_uk` (else zeroes it) and converts it from 1-based
-    // to a safe, ready-to-use 0-based key index.
-    let to_key_idx = |cps: u16| -> u16 {
-        if cps >= 1 && cps as usize <= num_uk {
-            cps - 1
-        } else {
-            0
-        }
-    };
+    // First Playback, Top Menu, a count, then the titles. A number that no key has is taken as 1.
     let mut title_cps_unit = Vec::new();
-    if data.len() >= 26 {
-        let first_play = u16::from_be_bytes([data[20], data[21]]);
-        let top_menu = u16::from_be_bytes([data[22], data[23]]);
-        let num_titles = u16::from_be_bytes([data[24], data[25]]) as usize;
-
-        title_cps_unit.push(to_key_idx(first_play));
-        title_cps_unit.push(to_key_idx(top_menu));
-
-        for i in 0..num_titles {
-            let off = 26 + i * 4 + 2; // 2 bytes padding + 2 bytes CPS unit
-            // A declared title whose entry runs past the buffer means the .inf
-            // is truncated — reject rather than silently returning a short
-            // title→CPS map (mirrors the key-list truncation check above).
-            if off + 2 > data.len() {
-                return None;
-            }
-            let cps = u16::from_be_bytes([data[off], data[off + 1]]);
-            title_cps_unit.push(to_key_idx(cps));
+    if num_uk > 0 && data.len() >= 26 {
+        let titles = (0..usize::from(be16(24)?)).map(|i| 28 + i * 4);
+        for at in [20, 22].into_iter().chain(titles) {
+            let unit = be16(at)?;
+            title_cps_unit.push(if unit <= num_uk {
+                unit.saturating_sub(1)
+            } else {
+                0
+            });
         }
     }
 
     Some(UnitKeyFile {
-        disc_hash: hash,
-        app_type,
-        num_bdmv_dir,
-        use_skb_mkb,
+        disc_hash: disc_hash(data),
+        app_type: data[16],
+        num_bdmv_dir: data[17],
+        use_skb_mkb: data[18] & 0x80 != 0,
         version,
         encrypted_keys,
         title_cps_unit,
@@ -201,9 +131,14 @@ const VTKF_LEN: usize = 2480;
 /// `BIFO` bit 7 (`AV_FLG`): set = this slot carries an available title key.
 const VTKF_AV_FLG: u8 = 0x80;
 
-/// Parse an HD DVD `VTKF%%%.AACS` into the SAME [`UnitKeyFile`] a BD/UHD
-/// `Unit_Key_RO.inf` yields — so the shared AACS crypto (`derive_unit_keys` →
-/// `decrypt_unit_key(vuk, …)`) unwraps HD DVD title keys with no change.
+// The slots of a Title Key File, each with its number from 1.
+fn vtkf_entries(file: &[u8]) -> impl Iterator<Item = (u32, &[u8; VTKF_ENTRY_LEN])> {
+    let (entries, _) = file[VTKF_HEADER_LEN..].as_chunks::<VTKF_ENTRY_LEN>();
+    (1..).zip(entries).take(VTKF_MAX_ENTRIES)
+}
+
+/// Parses an HD DVD `VTKF%%%.AACS` into what [`parse_unit_key_ro`] gives for a Blu-ray. Its MACs
+/// are not checked: [`vtkf_title_keys`] does that.
 ///
 /// Layout — AACS "HD DVD and DVD Pre-recorded Book" Table 3-8, a fixed
 /// 2480-byte file:
@@ -222,37 +157,24 @@ const VTKF_AV_FLG: u8 = 0x80;
 /// the CPS unit number, so `title_cps_unit` is left empty (playlist-owned).
 pub fn parse_vtkf(data: &[u8]) -> Option<UnitKeyFile> {
     // A file cut inside the entry table would silently lose its later slots' keys.
-    if data.len() < VTKF_HEADER_LEN + VTKF_MAX_ENTRIES * VTKF_ENTRY_LEN || &data[..12] != VTKF_MAGIC
+    if data.len() < VTKF_HEADER_LEN + VTKF_MAX_ENTRIES * VTKF_ENTRY_LEN
+        || !data.starts_with(VTKF_MAGIC)
     {
         return None;
     }
-    // SHA1 of the WHOLE file — the KEYDB lookup key. BackupHDDVD-family key
-    // databases index an HD DVD disc by SHA1(VTKF000.AACS), the same role the
-    // BD disc_hash plays for `Unit_Key_RO.inf`.
-    let hash = disc_hash(data);
-
-    let mut encrypted_keys = Vec::new();
-    for n in 0..VTKF_MAX_ENTRIES {
-        let pos = VTKF_HEADER_LEN + n * VTKF_ENTRY_LEN;
-        // AV_FLG clear = empty slot: skip it, but keep the slot index as the CPS
-        // number (do NOT break — a gap must not renumber the keys that follow).
-        if data[pos] & VTKF_AV_FLG == 0 {
-            continue;
-        }
-        let mut key = [0u8; 16];
-        key.copy_from_slice(&data[pos + VTKF_KEY_OFF..pos + VTKF_KEY_OFF + 16]);
-        encrypted_keys.push((n as u32 + 1, key));
-    }
+    let there = vtkf_entries(data).filter(|(_, entry)| entry[0] & VTKF_AV_FLG != 0);
+    let keys = there.map(|(number, entry)| Some((number, *entry[VTKF_KEY_OFF..].first_chunk()?)));
+    let encrypted_keys = keys.collect::<Option<Vec<_>>>()?;
     if encrypted_keys.is_empty() {
         return None;
     }
 
     Some(UnitKeyFile {
-        disc_hash: hash,
-        app_type: 0,     // HD DVD VTKF carries no BD-ROM app_type
-        num_bdmv_dir: 0, // BD-only concept
+        disc_hash: disc_hash(data),
+        app_type: 0,
+        num_bdmv_dir: 0,
         use_skb_mkb: false,
-        version: AacsVersion::V10, // HD DVD is always AACS 1.0
+        version: AacsVersion::V10,
         encrypted_keys,
         title_cps_unit: Vec::new(),
     })
@@ -275,10 +197,8 @@ pub fn vtkf_title_keys(
     {
         return None;
     }
-    let (entries, _) = file[VTKF_HEADER_LEN..].as_chunks::<VTKF_ENTRY_LEN>();
-    let entries = (1..).zip(entries).take(VTKF_MAX_ENTRIES);
     // BIFO: AV_FLG, then three bits that say what the key is bound to.
-    let there = entries.filter(|(_, entry)| entry[0] & 0xF0 == VTKF_AV_FLG);
+    let there = vtkf_entries(file).filter(|(_, entry)| entry[0] & 0xF0 == VTKF_AV_FLG);
     there
         .map(|(number, entry)| {
             let key = entry[VTKF_KEY_OFF..].first_chunk()?;
@@ -287,14 +207,10 @@ pub fn vtkf_title_keys(
         .collect()
 }
 
-/// Parse a disc's title-key file, dispatching on the self-describing magic:
-/// an HD DVD `VTKF000.AACS` (`DVD_HD_V_TKF`) → [`parse_vtkf`]; anything else is a
-/// BD/UHD `Unit_Key_RO.inf` → [`parse_unit_key_ro`]. Both return the same
-/// [`UnitKeyFile`], so every downstream AACS derivation stays container-agnostic
-/// — the single seam where BD-vs-HD-DVD key layout is resolved (mirrors the key
-/// service, which classifies HD DVD by the very same magic).
+/// Parses the key file of any disc: with [`parse_vtkf`] when it starts with [`VTKF_MAGIC`], else
+/// with [`parse_unit_key_ro`].
 pub fn parse_title_keys(data: &[u8], version: AacsVersion) -> Option<UnitKeyFile> {
-    if data.len() >= 12 && &data[..12] == VTKF_MAGIC {
+    if data.starts_with(VTKF_MAGIC) {
         parse_vtkf(data)
     } else {
         parse_unit_key_ro(data, version)
@@ -342,13 +258,8 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
         0x10 => AacsVersion::V20,
         _ => return None,
     };
-    // The flag is bit 7 of byte 1, NOT bit 0. Reading bit 0 (the prior bug) made
-    // a bus-encrypted cert (byte1=0x80) read as `false`, defeating the
-    // AacsBusKeyUnavailable fail-loud gate in disc/encrypt.rs.
-    let bus_encryption = (data[1] >> 7) & 1 == 1;
-
     Some(ContentCert {
-        bus_encryption,
+        bus_encryption: data[1] & 0x80 != 0,
         version,
         id: data[14..20].try_into().ok()?,
         bdj_root_hash: bdj_root_hash(data).filter(|_| version == AacsVersion::V10),

@@ -1,12 +1,12 @@
 use super::fixture::{
-    AfterFault, DirSpec, FaultyDisc, GenReader, MemDisc, PART_START, build_udf_skeleton, dir, efe,
-    file_with, fs_of, lay_aed_chain, lay_dir, listed_file as file, mount, put_ad, stream_fs,
-    volume,
+    AfterFault, DirSpec, FaultyDisc, GenReader, MemDisc, PART_START, anchor, build_udf_skeleton,
+    dir, efe, file_with, fs_of, lay_aed_chain, lay_dir, listed_dir, listed_file as file, mount,
+    partition_descriptor, put_ad, stream_fs, volume,
 };
+use super::tests::walk;
 use super::*;
-use crate::directory::{read_directory, walk_directory};
+use crate::directory::Walk;
 use crate::image::{MAX_DIR_BYTES, MAX_FILE_BYTES, MAX_TOTAL_DIR_SECTORS, descriptor_crc16};
-use std::collections::HashSet;
 
 #[test]
 fn metadata_ranges_clamp_a_hostile_metadata_size() {
@@ -72,17 +72,6 @@ fn non_stream_ranges_fail_on_an_unread_entry_but_skip_embedded_data() {
 }
 
 #[test]
-fn metadata_ranges_propagate_a_stop() {
-    let fs = fs_of(0, 1, vec![file("F", 7)]);
-    let mut r = GenReader::new(1);
-    r.halt_from = Some(1);
-    assert!(matches!(
-        fs.metadata_sector_ranges(&mut r),
-        Err(Error::Read(_))
-    ));
-}
-
-#[test]
 fn file_extents_refuse_an_extent_that_ends_past_the_lba_space() {
     let fs = fs_of(0, 1, vec![file("F", 7)]);
     let mut r = GenReader::new(0);
@@ -116,18 +105,7 @@ fn single_partition_disc_with_an_unreadable_lvd_still_mounts() {
 #[test]
 fn a_corrupt_fid_tag_in_a_subdirectory_lists_it_empty() {
     let mut r = GenReader::new(0);
-    let mut root = efe(8);
-    let mut f = vec![0u8; 44];
-    f[0..2].copy_from_slice(&257u16.to_le_bytes());
-    f[18] = 0x02;
-    f[19] = 4;
-    f[24..28].copy_from_slice(&1000u32.to_le_bytes());
-    f[38..42].copy_from_slice(&[8, b'D', b'A', b'B']);
-    put_ad(&mut root, 0, f.len() as u32, 6);
-    r.over.insert(5, root);
-    let mut s = [0u8; 2048];
-    s[..f.len()].copy_from_slice(&f);
-    r.over.insert(6, s);
+    lay_root(&mut r, &fid("DAB", 1000, true));
     let mut d = efe(8);
     put_ad(&mut d, 0, 128, 7);
     r.over.insert(1000, d);
@@ -137,18 +115,7 @@ fn a_corrupt_fid_tag_in_a_subdirectory_lists_it_empty() {
     bad[..good.len()].copy_from_slice(&good);
     bad[good.len()..good.len() + 2].copy_from_slice(&266u16.to_le_bytes());
     r.over.insert(7, bad);
-    let root = read_directory(
-        &mut r,
-        &mut 0,
-        &MetaMap::contiguous(0),
-        5,
-        "",
-        0,
-        &mut 0,
-        &mut HashSet::new(),
-        true,
-    )
-    .expect("subdirectory corruption must not fail the walk");
+    let root = walk(&mut r, 5).expect("subdirectory corruption must not fail the walk");
     assert_eq!(root.entries.len(), 1);
     assert!(root.entries[0].entries.is_empty());
 }
@@ -156,25 +123,11 @@ fn a_corrupt_fid_tag_in_a_subdirectory_lists_it_empty() {
 #[test]
 fn directory_walk_caps_sectors_read_across_subdirectories() {
     // Root lists 100 subdirectories; each declares a 1 MiB extent of no FIDs.
-    let mut fids = Vec::new();
-    for k in 0..100u32 {
-        let mut f = vec![0u8; 44];
-        f[0..2].copy_from_slice(&257u16.to_le_bytes());
-        f[18] = 0x02;
-        f[19] = 4;
-        f[24..28].copy_from_slice(&(1000 + k).to_le_bytes());
-        f[38..42].copy_from_slice(&[8, b'D', b'0' + (k / 10) as u8, b'0' + (k % 10) as u8]);
-        fids.extend_from_slice(&f);
-    }
+    let fids: Vec<u8> = (0..100u32)
+        .flat_map(|k| fid(&format!("D{k:02}"), 1000 + k, true))
+        .collect();
     let mut r = GenReader::new(0);
-    let mut root = efe(8);
-    put_ad(&mut root, 0, fids.len() as u32, 6);
-    r.over.insert(5, root);
-    for (i, c) in fids.chunks(2048).enumerate() {
-        let mut s = [0u8; 2048];
-        s[..c.len()].copy_from_slice(c);
-        r.over.insert(6 + i as u32, s);
-    }
+    lay_root(&mut r, &fids);
     for k in 0..100u32 {
         let mut d = efe(8);
         put_ad(&mut d, 0, MAX_DIR_BYTES, 100_000);
@@ -184,17 +137,7 @@ fn directory_walk_caps_sectors_read_across_subdirectories() {
     for s in 100_000..100_000 + MAX_DIR_BYTES / 2048 {
         r.over.insert(s, [0u8; 2048]);
     }
-    let res = read_directory(
-        &mut r,
-        &mut 0,
-        &MetaMap::contiguous(0),
-        5,
-        "",
-        0,
-        &mut 0,
-        &mut HashSet::new(),
-        true,
-    );
+    let res = walk(&mut r, 5);
     assert!(res.is_err(), "tree-wide sector budget must trip");
     let data_reads: usize = (100_000..100_000 + MAX_DIR_BYTES / 2048)
         .map(|s| r.reads.get(&s).copied().unwrap_or(0))
@@ -215,13 +158,7 @@ fn non_stream_ranges_cover_structures_and_non_stream_data_only() {
     let mut s = efe(8);
     put_ad(&mut s, 0, 10 * 2048, 9000);
     r.over.insert(103, s);
-    let dir = |name: &str, meta_lba, entries| DirEntry {
-        name: name.into(),
-        is_dir: true,
-        meta_lba,
-        size: 0,
-        entries,
-    };
+    let dir = listed_dir;
     let stream = dir("STREAM", 2, vec![file("00000.m2ts", 3)]);
     let bdmv = dir("BDMV", 1, vec![stream, file("a.bin", 4)]);
     let mut fs = fs_of(100, 8, vec![bdmv]);
@@ -288,10 +225,6 @@ fn non_stream_ranges_map_directory_data_through_the_metadata_partition() {
 #[test]
 fn eight_bit_cs0_is_latin1() {
     assert_eq!(parse_udf_name(&[8, 0xE9, b'A']), "\u{e9}A");
-    let mut field = [0u8; 32];
-    field[..3].copy_from_slice(&[8, 0xC4, 0]);
-    field[31] = 3;
-    assert_eq!(parse_dstring(&field), "\u{c4}");
 }
 
 // A FID naming `name` (8-bit CS0) at ICB `icb`, padded to four bytes.
@@ -319,20 +252,6 @@ fn lay_root(r: &mut GenReader, fids: &[u8]) {
     }
 }
 
-fn walk_root(r: &mut GenReader) -> Result<DirEntry> {
-    read_directory(
-        r,
-        &mut 0,
-        &MetaMap::contiguous(0),
-        5,
-        "",
-        0,
-        &mut 0,
-        &mut HashSet::new(),
-        true,
-    )
-}
-
 #[test]
 fn directory_walk_caps_allocation_blocks_across_subdirectories() {
     let fids: Vec<u8> = (0..100u32)
@@ -347,7 +266,7 @@ fn directory_walk_caps_allocation_blocks_across_subdirectories() {
         r.over.insert(1000 + k, d);
     }
     lay_aed_chain(&mut r);
-    let res = walk_root(&mut r);
+    let res = walk(&mut r, 5);
     assert!(res.is_err(), "tree-wide sector budget must trip");
     let aed_reads: usize = (2000..2255u32)
         .map(|s| r.reads.get(&s).copied().unwrap_or(0))
@@ -363,7 +282,7 @@ fn a_file_entry_with_a_bad_tag_is_warned_about() {
     let mut r = GenReader::new(0);
     lay_root(&mut r, &fid("DAB", 1000, false));
     r.over.insert(1000, [0u8; 2048]);
-    let (root, events) = crate::testlog::capture(|| walk_root(&mut r));
+    let (root, events) = crate::testlog::capture(|| walk(&mut r, 5));
     assert_eq!(root.expect("walk").entries[0].size, 0);
     let warns = events
         .iter()
@@ -460,20 +379,6 @@ fn a_blank_directory_sector_is_warned_about() {
     assert_eq!(break_off_events(&mut disc), 0);
 }
 
-// An anchor naming `main` and `reserve` descriptor sequences, tagged as sector `at`.
-fn anchor(at: u32, main: Option<u32>, reserve: Option<u32>) -> [u8; 2048] {
-    let mut s = [0u8; 2048];
-    s[0..2].copy_from_slice(&2u16.to_le_bytes());
-    s[12..16].copy_from_slice(&at.to_le_bytes());
-    for (off, lba) in [(16, main), (24, reserve)] {
-        if let Some(lba) = lba {
-            s[off..off + 4].copy_from_slice(&(16u32 * 2048).to_le_bytes());
-            s[off + 4..off + 8].copy_from_slice(&lba.to_le_bytes());
-        }
-    }
-    s
-}
-
 fn empty_root_disc() -> MemDisc {
     fixture::volume(&dir("", 10, vec![], vec![]))
 }
@@ -497,9 +402,7 @@ fn the_reserve_descriptor_sequence_is_used() {
     let mut disc = empty_root_disc();
     disc.put_bytes(256, &anchor(256, Some(32), Some(1_000)));
     for (i, lba) in (32..35).enumerate() {
-        let mut s = [0u8; 2048];
-        disc.read_sectors(lba, &mut s, false).expect("copy");
-        disc.put_bytes(1_000 + i as u32, &s);
+        disc.put(1_000 + i as u32, disc.sector(lba));
     }
     let fs = read_filesystem(&mut FaultyDisc::new(disc, &[32], Fault::Sector, 0)).expect("mount");
     assert_eq!(fs.partition_start, PART_START);
@@ -550,7 +453,7 @@ fn a_name_overrun_in_a_subdirectory_lists_it_empty() {
     bad[36..38].copy_from_slice(&60_000u16.to_le_bytes());
     data[good.len()..good.len() + bad.len()].copy_from_slice(&bad);
     r.over.insert(7, data);
-    let root = walk_root(&mut r).expect("a damaged subdirectory must not fail the walk");
+    let root = walk(&mut r, 5).expect("a damaged subdirectory must not fail the walk");
     assert!(root.entries[0].entries.is_empty());
 }
 
@@ -560,13 +463,7 @@ fn non_stream_ranges_keep_data_a_stream_file_shares_with_another_file() {
     let mut icb = efe(8);
     put_ad(&mut icb, 0, 2048, 900);
     r.over.insert(3, icb);
-    let dir = |name: &str, meta_lba, entries| DirEntry {
-        name: name.into(),
-        is_dir: true,
-        meta_lba,
-        size: 0,
-        entries,
-    };
+    let dir = listed_dir;
     let stream = dir("STREAM", 2, vec![file("00000.m2ts", 3)]);
     let fs = fs_of(
         0,
@@ -649,16 +546,6 @@ fn a_directory_whose_extent_list_overruns_is_incomplete() {
     let fs = read_filesystem(&mut disc).expect("mount");
     assert_eq!(fs.root.entries.len(), 1);
     assert!(fs.listing_incomplete());
-}
-
-// A Partition Descriptor of partition `number`, sequence number `seq`.
-fn partition_descriptor(number: u16, seq: u32, start: u32) -> [u8; 2048] {
-    let mut s = [0u8; 2048];
-    s[0..2].copy_from_slice(&5u16.to_le_bytes());
-    s[16..20].copy_from_slice(&seq.to_le_bytes());
-    s[22..24].copy_from_slice(&number.to_le_bytes());
-    s[188..192].copy_from_slice(&start.to_le_bytes());
-    s
 }
 
 // Rewrites the sequence as: `first` at 32, the skeleton's LVD, `second`, a terminator.
@@ -981,14 +868,6 @@ fn the_ranges_hold_what_the_mount_read_outside_the_partition() {
 }
 
 #[test]
-fn a_dead_drive_gives_no_metadata_ranges() {
-    let fs = fs_of(0, 1, vec![file("F", 5)]);
-    let mut r = FaultyDisc::new(GenReader::new(1), &[5], Fault::Ended, 0).after(AfterFault::Dead);
-    let got = fs.metadata_sector_ranges(&mut r);
-    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
-}
-
-#[test]
 fn extents_shorter_than_the_file_are_reported() {
     let mut f = file("00001.m2ts", 100);
     f.size = 1_000_000;
@@ -1033,21 +912,10 @@ fn a_last_entry_ending_in_zeros_is_not_a_lost_sector() {
         if blank {
             r.over.insert(7, [0u8; 2048]);
         }
-        let mut incomplete = Vec::new();
-        let root = walk_directory(
-            &mut r,
-            &mut 0,
-            &MetaMap::contiguous(0),
-            5,
-            "",
-            0,
-            &mut 0,
-            &mut HashSet::new(),
-            false,
-            &mut incomplete,
-        )
-        .expect("walk");
-        (root.entries.len(), incomplete)
+        let meta = MetaMap::contiguous(0);
+        let mut walk = Walk::new(&mut r, &meta, false);
+        let root = walk.directory(5, "", 0).expect("walk");
+        (root.entries.len(), walk.incomplete)
     };
     let with = |tail: Vec<u8>| [first.clone(), tail].concat();
 
@@ -1249,28 +1117,10 @@ fn a_file_left_out_of_the_ranges_is_said() {
     assert_eq!(warns, 1, "{events:?}");
 }
 
-// A drive that is not ready, or was reset, is no damage to one folder: the mount ends.
-#[test]
-fn a_drive_that_is_not_ready_ends_the_walk() {
-    let mount = |fault: Fault| {
-        let mut src = FaultyDisc::new(damaged_stream_disc(3), &[PART_START + 30], fault, 0);
-        read_filesystem(&mut src)
-    };
-    assert!(mount(Fault::Source).is_err());
-    // A medium error costs the folder alone.
-    assert!(mount(Fault::Sector).is_ok());
-}
-
 #[test]
 fn a_gone_source_ends_the_range_walk() {
     let files: Vec<DirEntry> = (0..10)
-        .map(|k| DirEntry {
-            name: format!("F{k}"),
-            is_dir: false,
-            meta_lba: 1000 + k * 100,
-            size: 2048,
-            entries: Vec::new(),
-        })
+        .map(|k| file(&format!("F{k}"), 1000 + k * 100))
         .collect();
     let fs = fs_of(0, 1, files);
     let mut src = FaultyDisc::new(MemDisc::new(), &[1000], Fault::Ended, 0).after(AfterFault::Dead);

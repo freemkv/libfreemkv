@@ -48,20 +48,16 @@ pub fn parse_individual_segments(tbl: &[u8]) -> Option<Vec<Segment>> {
     if 8usize.checked_add(count.checked_mul(record_size)?)? > tbl.len() {
         return None;
     }
-    let mut segments = Vec::with_capacity(count);
-    for i in 0..count {
-        let o = 8 + i * record_size;
-        // o+4..o+8 = index (u16, 1..32) + flag (u16); o+8..o+16 = start/end SPN.
-        let index = u16::from_be_bytes([tbl[o + 4], tbl[o + 5]]);
-        let start_spn = u32::from_be_bytes([tbl[o + 8], tbl[o + 9], tbl[o + 10], tbl[o + 11]]);
-        let end_spn = u32::from_be_bytes([tbl[o + 12], tbl[o + 13], tbl[o + 14], tbl[o + 15]]);
-        segments.push(Segment {
-            index,
-            start_spn,
-            end_spn,
-        });
-    }
-    Some(segments)
+    let records = tbl[8..].as_chunks::<SEGMENT_RECORD_LEN>().0;
+    let be32 = |r: &[u8; SEGMENT_RECORD_LEN], at: usize| {
+        u32::from_be_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]])
+    };
+    let segments = records[..count].iter().map(|r| Segment {
+        index: u16::from_be_bytes([r[4], r[5]]),
+        start_spn: be32(r, 8),
+        end_spn: be32(r, 12),
+    });
+    Some(segments.collect())
 }
 
 #[cfg(test)]

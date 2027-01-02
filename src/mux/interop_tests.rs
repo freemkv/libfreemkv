@@ -386,8 +386,8 @@ fn ffmpeg_eac3_parser_preserves_audio_packet_boundaries() {
 }
 
 fn validate_audio_parser(encoder: &str, format: &str, codec: crate::disc::Codec) {
-    use super::mkv::{MkvMuxer, MkvTrack};
     use crate::disc::{AudioChannels, AudioStream};
+    use mkv::{MkvMuxer, MkvTrack};
     use packetizer::codec::{
         CodecParser, ac3::Ac3Parser, adts::AdtsParser, mpegaudio::MpegAudioParser,
     };

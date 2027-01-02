@@ -74,7 +74,6 @@ use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 use crate::udf;
 
-pub(crate) use titles::DeclaredTrack;
 pub use titles::{
     AudioChannels, AudioStream, BdRegion, Chapter, Clip, ClipId, Codec, CodecKind, ColorSpace,
     ContentFormat, ContentSegment, DiscRegion, DiscTitle, EpisodeEvidence, Extent, FrameRate,

@@ -21,14 +21,8 @@ use super::types::DeviceKey;
 
 // ── MKB record walking ────────────────────────────────────────────────────
 
-/// True iff `records` contains at least one Media Key Variant record.
-///
-/// The real AACS 2.1 Variant markers — confirmed against a live variant MKB —
-/// are `0x2d` (the `VARIANTS` table and the Nonce; the C blocks are in `0x0c`) and `0x2f`
-/// (Variant Key Data table, 65,535×16). Both are absent from non-variant 1.0/2.0 MKBs (which
-/// carry only the classical `0x05` Media Key Data and no `0x0c`/`0x2d`/`0x2f`).
-/// The earlier `0x82`/`0x83` guess was speculative and never appeared in any
-/// real MKB.
+/// Whether `records` has a Media Key Variant record: `0x2d` (the `VARIANTS` table and the Nonce)
+/// or `0x2f` (the Variant Key Data table). An MKB of AACS 1.0 or 2.0 has neither.
 pub fn is_variant_mkb(records: &[MkbRecord]) -> bool {
     records
         .iter()
@@ -47,19 +41,10 @@ pub(crate) fn variant_data_record(records: &[MkbRecord]) -> Option<&[u8]> {
 /// 16-byte Nonce for `Kvn = AES-G(Kp, Nonce)` — the trailing 16 bytes of the
 /// `0x2d` record (`variant_data_record`).
 ///
-/// The Nonce-at-tail placement is consistent across both reference MKBs (the
-/// leading `body-16` bytes form the `VARIANTS` table exactly), but head-vs-tail
-/// is only truly pinned by running the full chain against the `0x86` verify with
-/// a covering key. Until then a wrong nonce can only fail that final gate, never
-/// emit a bad key.
+/// That it stands last follows from the size of the table before it in known MKBs. A wrong one
+/// could not give a wrong key: the Media Key is verified.
 pub fn variant_nonce(records: &[MkbRecord]) -> Option<[u8; 16]> {
-    let body = variant_data_record(records)?;
-    if body.len() < 16 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&body[body.len() - 16..]);
-    Some(out)
+    variant_data_record(records)?.last_chunk().copied()
 }
 
 /// The Variant Key Data (VKD) table — record type `0x2f`. Disc-public data.
@@ -90,9 +75,7 @@ pub struct ProcessingKeyMatch {
     pub cvalue_index: usize,
 }
 
-// Redacting `Debug`: `kp` (a Processing Key) and `cvalue` are secret, never
-// printed. `uv` / `cvalue_index` are non-secret coordinates. Guarded by
-// `processing_key_match_debug_is_redacted`.
+// Prints no key.
 impl std::fmt::Debug for ProcessingKeyMatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProcessingKeyMatch")
@@ -105,12 +88,9 @@ impl std::fmt::Debug for ProcessingKeyMatch {
 }
 
 fn records_find_mk_dv(records: &[MkbRecord]) -> Option<[u8; 16]> {
-    let r = records
-        .iter()
-        .find(|r| is_mk_dv_record(r.rec_type, r.body.len()))?;
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&r.body[..16]);
-    Some(out)
+    let mut records = records.iter();
+    let found = records.find(|r| is_mk_dv_record(r.rec_type, r.body.len()))?;
+    found.body.first_chunk().copied()
 }
 
 /// Walk an MKB and return the first `(Kp, uv, cvalue)` that
@@ -140,7 +120,7 @@ pub fn walk_processing_key(
             // On classical MKBs the key must verify. On variant MKBs it won't: what it opens is
             // really Kmp, so the check is moot; the chain enforces semantics downstream.
             let covers = variant_present
-                || validate_processing_key(&kp, &cvalue, &uv.to_be_bytes(), &mk_dv).is_some();
+                || validate_processing_key(&new_cipher_for(&kp), &cvalue, uv, &mk_dv).is_some();
             covers.then_some(ProcessingKeyMatch {
                 kp,
                 uv,
@@ -257,21 +237,10 @@ fn variant_km_for_slot(
     uv: u32,
     slot_index: usize,
 ) -> Result<[u8; 16], MediaKeyVariantError> {
-    // C for THIS subset-difference: the slot's 16-byte block in the `0x0c`
-    // Encrypted-Media-Key-Variant-Data table (same index that selected the
-    // cvalue in `walk_processing_key`). `0x2d` is VARIANTS + Nonce, not C.
-    let cv_off = slot_index
-        .checked_mul(16)
-        .ok_or(MediaKeyVariantError::MkbIncomplete)?;
-    let c_slice = m
-        .cvalues
-        .get(cv_off..cv_off + 16)
-        .ok_or(MediaKeyVariantError::MkbIncomplete)?;
-    let mut c_block = [0u8; 16];
-    c_block.copy_from_slice(c_slice);
-
+    let c_block = m.cvalues.as_chunks().0.get(slot_index);
+    let c_block = c_block.ok_or(MediaKeyVariantError::MkbIncomplete)?;
     let variants_uv = variants_for_uv(m.variants, slot_index);
-    km_from_slot_inputs(m, kp, &c_block, uv, variants_uv)
+    km_from_slot_inputs(m, kp, c_block, uv, variants_uv)
 }
 
 /// Shared Kp -> Km chain (Kmp, correction bits, Kpnew, VKD, Km, Verify-Media-Key gate) for one
@@ -295,23 +264,18 @@ fn km_from_slot_inputs(
         return Err(MediaKeyVariantError::OnlineChallengeRequired);
     }
 
-    // Kpnew = Kmp XOR KCD.
-    let mut kpnew = [0u8; 16];
-    for i in 0..16 {
-        kpnew[i] = kmp[i] ^ m.correction[i];
-    }
+    let kpnew: [u8; 16] = std::array::from_fn(|i| kmp[i] ^ m.correction[i]);
 
-    // VKD_idx = Kvn XOR VARIANTS[uv]; Kvn is loop-invariant for a Kp, hoisted by the caller.
     let variants_uv = variants_uv.ok_or(MediaKeyVariantError::VariantsTableUnavailable)?;
-    let off = ((m.kvn ^ variants_uv) as usize) * 16;
-    if off + 16 > m.vkd_table.len() {
-        return Err(MediaKeyVariantError::VkdIndexOutOfRange);
-    }
-    let mut vkd = [0u8; 16];
-    vkd.copy_from_slice(&m.vkd_table[off..off + 16]);
+    let vkd = m
+        .vkd_table
+        .as_chunks()
+        .0
+        .get(usize::from(m.kvn ^ variants_uv));
+    let vkd = vkd.ok_or(MediaKeyVariantError::VkdIndexOutOfRange)?;
 
     // Km = AES-128D(Kpnew, VKD) XOR uv.
-    let mut km = aes_ecb_decrypt(&kpnew, &vkd);
+    let mut km = aes_ecb_decrypt(&kpnew, vkd);
     for (k, u) in km[12..].iter_mut().zip(uv.to_be_bytes()) {
         *k ^= u;
     }
@@ -340,17 +304,11 @@ pub fn derive_media_key_variant(
     }
     let nonce = variant_nonce(mkb_records).ok_or(MediaKeyVariantError::MkbIncomplete)?;
     let vkd_table = variant_key_data(mkb_records).ok_or(MediaKeyVariantError::MkbIncomplete)?;
-    // C for Kmp is the per-slot `0x0c` table, same source/index as
-    // `walk_processing_key` uses; `0x2d` holds VARIANTS + Nonce, not C. Fall
-    // back to `0x05` (never the `0x07` SD index).
     let cvalues = mkb_find_body(mkb_records, REC_MEDIA_KEY_VARIANT_DATA)
         .or_else(|| mkb_find_body(mkb_records, REC_MEDIA_KEY_DATA))
         .ok_or(MediaKeyVariantError::MkbIncomplete)?;
     let mk_dv = records_find_mk_dv(mkb_records).ok_or(MediaKeyVariantError::MkbIncomplete)?;
     let slots = variant_uv_slots(mkb_records).ok_or(MediaKeyVariantError::MkbIncomplete)?;
-    // Kvn = AES-G(Kp, Nonce) & 0xFFFF depends only on `pk` and the MKB's Nonce — neither
-    // varies per slot — so compute it ONCE here rather than once per slot in
-    // `variant_km_for_slot` (tens of ms per disc across ~46k slots).
     let kvn_block = aes_g(pk, &nonce);
     let kvn = u16::from_be_bytes([kvn_block[14], kvn_block[15]]);
     let m = VariantMkb {

@@ -5,8 +5,7 @@ use crate::{crack_pack_at, scrambled_at, verify};
 use std::io;
 use udf::{Fault, SectorRead};
 
-// Consecutive CSS-locked reads before the crack scan early-bails, instead of grinding the full
-// 50_000-sector budget. Resets to 0 on any readable batch.
+// Consecutive reads refused as CSS-locked after which the drive's gate is taken as shut.
 const CSS_LOCKED_BAIL: u32 = 64;
 
 /// Most sectors one key search reads.
@@ -37,6 +36,7 @@ impl std::fmt::Debug for CssState {
 /// content, or judge each scrambled sector when it is read.
 #[derive(Debug)]
 pub enum CrackOutcome {
+    /// A key was found.
     Cracked(CssState),
     /// Nothing among the sectors read (at most [`MAX_TRIES`]) shows scrambling. A few marked packs
     /// that read as plain or cannot be judged are stray bits. No proof: keep watching.
@@ -50,8 +50,7 @@ pub enum CrackOutcome {
 }
 
 impl CrackOutcome {
-    /// True when scrambled sectors were seen but no key was recovered — the
-    /// case callers must surface as a hard error instead of "unencrypted".
+    /// Whether the sectors are scrambled and gave no key: an error, never "unencrypted".
     pub fn is_scrambled_uncracked(&self) -> bool {
         matches!(self, CrackOutcome::ScrambledUncracked)
     }
@@ -171,8 +170,8 @@ impl Scan {
         }
     }
 
-    /// Whether what it saw may be damage or stray bits, no reason to refuse a disc: under
-    /// [`verify::MIN_PASSES`] packs.
+    /// Whether what it saw may be damage or stray bits, no reason to refuse a disc: under four
+    /// packs.
     pub fn few(&self) -> bool {
         self.marks.scrambled() && self.marks.sealed() < verify::MIN_PASSES as u64 && !self.locked
     }
@@ -195,11 +194,7 @@ pub fn crack_key_scan(
 ) -> Scan {
     #[cfg(any(test, feature = "test-util"))]
     crate::test_util::CRACK_SCANS.with(|n| n.set(n.get() + 1));
-    // Batch the reads: a live drive at 1 sector/read is glacial. `batch_sectors`
-    // MUST be sized to the source — a drive rejects a READ(10) larger than its
-    // per-command max.
-    let batch = (batch_sectors.max(1)) as u32;
-    // Record the LBA span the key is cracked from. Half-open [min,max).
+    let batch = u32::from(batch_sectors.max(1));
     let crack_span = spans
         .iter()
         .filter(|&&(_, count)| count > 0)
@@ -207,13 +202,9 @@ pub fn crack_key_scan(
         .reduce(|(amin, amax), (bmin, bmax)| (amin.min(bmin), amax.max(bmax)));
     let mut tried = 0u32;
     let mut buf = vec![0u8; batch as usize * 2048];
-    // What the marked packs that yield no key are: scramble evidence with the budget
-    // exhausted is a HARD failure, not "unencrypted". See `CrackOutcome::ScrambledUncracked`.
     let mut marks = verify::Marks::default();
     let mut packs = Vec::new();
-    // Sense `05/6F/03` is positive proof of CSS encryption. Consecutive locked
-    // reads mean the (global) bus-auth gate is shut, so the scan early-bails;
-    // this resets on any readable batch, so an open-gate title never trips it.
+    // A refusal as CSS-locked proves encryption; only a run of them ends the scan.
     let mut saw_locked = false;
     let mut consecutive_locked = 0u32;
     // Sectors actually inspected: zero means no verdict (never Unencrypted).
@@ -225,8 +216,6 @@ pub fn crack_key_scan(
     'outer: for &(start, count) in spans {
         let mut i = 0u32;
         while i < count && tried < budget {
-            // Cooperative cancellation — poll once per batch, the same cadence
-            // sweep/patch use, so a Stop / watchdog can interrupt the scan.
             if stopped(stop) {
                 return Scan::ended(CrackOutcome::Halted);
             }
@@ -234,33 +223,21 @@ pub fn crack_key_scan(
             let lba = start.saturating_add(i);
             let n = (count - i).min(batch);
             let want = n as usize * 2048;
-            // Set from bytes actually READ on the Ok path so a short read is
-            // RETRIED from where it stopped, not skipped — else those sectors
-            // go unexamined on exactly the damaged media a key needs most.
             let mut advance = n;
             match reader.read_sectors(lba, &mut buf[..want], true) {
                 Ok(got) => {
-                    // A readable batch: the gate is open — reset the locked run.
                     consecutive_locked = 0;
-                    // Inspect only what was READ: `buf` is reused across
-                    // batches, so its tail may hold the PREVIOUS batch's
-                    // sectors, risking a key crack for the wrong extent/VTS.
+                    // A short read is gone on with from where it stopped. An empty one costs a
+                    // sector, or the scan would never end.
                     let usable = (got / 2048).min(n as usize);
-                    // At least one, so a source returning Ok(0) cannot spin here.
                     advance = (usable as u32).max(1);
                     if usable == 0 {
-                        // Nothing inspected, but the cursor still moves one
-                        // sector — charge it here or `tried` stays frozen
-                        // (mirrors the `Err` arm's `tried += n`).
                         tried += 1;
                     }
                     for s in 0..usable {
                         tried += 1;
                         inspected += 1;
                         let sect = &buf[s * 2048..(s + 1) * 2048];
-                        // HARDENED pack-gated check: a clear stub sector with
-                        // stray bits at 0x14 must NOT count as scramble evidence,
-                        // or an unencrypted title is refused.
                         if let Some(at) = scrambled_at(sect) {
                             if let Some(key) = crack_pack_at(sect, at) {
                                 let found = CrackOutcome::Cracked(CssState {
@@ -287,12 +264,7 @@ pub fn crack_key_scan(
                     }
                 }
                 Err(e) => match reader.fault(&e) {
-                    // A Stop, a dead bus or a gone source: stop scanning immediately instead of
-                    // grinding through thousands of sectors on an unplugged drive.
                     Fault::Ended => return Scan::ended(CrackOutcome::Unreadable(e)),
-                    // A failed batch still counts toward the budget so a damaged region can't
-                    // loop forever. A locked one proves encryption; a long enough run means the
-                    // gate is shut.
                     Fault::Locked => {
                         tried += n;
                         saw_locked = true;
@@ -313,9 +285,8 @@ pub fn crack_key_scan(
         }
     }
 
-    // ENCRYPTED-but-uncracked if a scrambled sector was seen or reads were CSS-locked. Nothing
-    // inspected, or more unreadable than inspected, is no verdict: fail closed with the read
-    // error (else as uncracked).
+    // Nothing inspected, or more unreadable than inspected, is no verdict: the read error, or
+    // without one the same as uncracked.
     let lost = tried > 0 && (inspected == 0 || failed > inspected);
     let outcome = if marks.scrambled() || saw_locked {
         CrackOutcome::ScrambledUncracked

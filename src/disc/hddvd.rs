@@ -4,10 +4,11 @@
 use super::*;
 use crate::consts::pes_stream_id::PRIVATE_STREAM_1;
 use crate::keys::evidence::{fatal_read_of, survivable};
-use crate::mux::ps::{EXTENDED_STREAM_ID, PsDemuxer, dvd_audio_pid, hddvd_extended_pid};
 use crate::sector::SectorSource;
 use crate::udf;
+use mpeg::ps::{EXTENDED_STREAM_ID, PsDemuxer, hddvd_extended_pid};
 use std::collections::BTreeMap;
+use titles::dvd_streams::dvd_audio_pid;
 use titles::{HDDVD_CLIP_EXT, MAX_HDDVD_CLIPS, MAX_HDDVD_EXTENTS};
 
 /// Sectors of an `.evo` clip head to demux when probing its elementary streams

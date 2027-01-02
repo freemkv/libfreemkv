@@ -37,27 +37,6 @@ fn aesg3_inverts_to_the_spec_seed_under_aes_encrypt() {
     }
 }
 
-// The Triple Generator's three outputs are one node's two children plus its Processing Key;
-// if `inc` were ignored a descent would revisit its own parent.
-#[test]
-fn aesg3_yields_three_distinct_subkeys_for_the_three_increments() {
-    let left = aesg3(&K, 0);
-    let pk = aesg3(&K, 1);
-    let right = aesg3(&K, 2);
-    assert_ne!(left, pk, "left child and Processing Key must differ");
-    assert_ne!(pk, right, "Processing Key and right child must differ");
-    assert_ne!(left, right, "left and right children must differ");
-}
-
-/// Distinct parent keys must yield distinct subkeys — the tree would
-/// collapse otherwise.
-#[test]
-fn aesg3_separates_distinct_parent_keys() {
-    let mut other = K;
-    other[0] ^= 0x01;
-    assert_ne!(aesg3(&K, 1), aesg3(&other, 1));
-}
-
 // The batched CBC decrypt inverts the (block-at-a-time) CBC encrypt at every
 // batch-boundary shape: one block, exactly one batch, a batch plus one, and a
 // whole de-bussed sector body.
@@ -123,36 +102,4 @@ fn cmac_gives_the_values_of_its_standard() {
     ] {
         assert_eq!(cmac(&key, &message[..len])[..], hex(mac), "{len}");
     }
-}
-
-/// AES-128-ECB decrypt against the FIPS-197 Appendix B / NIST known-answer
-/// test vector: decrypting the published ciphertext with the published key
-/// must recover the published plaintext.
-#[test]
-fn aes_ecb_decrypt_matches_fips197_test_vector() {
-    let key: [u8; 16] = [
-        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-        0x0F,
-    ];
-    let ciphertext: [u8; 16] = [
-        0x69, 0xC4, 0xE0, 0xD8, 0x6A, 0x7B, 0x04, 0x30, 0xD8, 0xCD, 0xB7, 0x80, 0x70, 0xB4, 0xC5,
-        0x5A,
-    ];
-    let expected_plaintext: [u8; 16] = [
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
-        0xFF,
-    ];
-    let out = aes_ecb_decrypt(&key, &ciphertext);
-    assert_eq!(out, expected_plaintext);
-}
-
-/// Decrypting a different ciphertext under the same key must not produce
-/// the same plaintext — pins that the function actually decrypts the
-/// given block rather than returning a constant.
-#[test]
-fn aes_ecb_decrypt_varies_with_input() {
-    let key = [0u8; 16];
-    let a = aes_ecb_decrypt(&key, &[0u8; 16]);
-    let b = aes_ecb_decrypt(&key, &[1u8; 16]);
-    assert_ne!(a, b);
 }

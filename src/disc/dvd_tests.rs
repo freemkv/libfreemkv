@@ -17,7 +17,7 @@ fn dvd(files: &[(&str, u32, &[u8])]) -> MemDisc {
 // Scans a one-title disc whose IFO declares one MP2 stream (b0, b1), muxes `frame` as its
 // first audio frame, and returns the MKV Tracks/Audio/Channels value.
 fn scanned_mp2_mkv_channels(b0: u8, b1: u8, frame: &[u8]) -> u8 {
-    use crate::mux::mkv::{MkvMuxer, MkvTrack};
+    use mkv::{MkvMuxer, MkvTrack};
     let vts = build_vts(0, 0x00, &[(b0, b1, *b"en")], &[], &[(0, 9)], false);
     let vmg = build_vmg(&[(1, 1, 1)]);
     let mut disc = dvd(&[("VIDEO_TS.IFO", 5000, &vmg), ("VTS_01_0.IFO", 6000, &vts)]);

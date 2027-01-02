@@ -17,62 +17,39 @@ fn build_tbl(recs: &[(u16, u32, u32)]) -> Vec<u8> {
     v
 }
 
+// Numbers from a retail disc: the index goes from 1 to 32 and begins again.
 #[test]
-fn parses_real_disc_layout() {
-    // First three records observed on retail 2.1: the variant
-    // field counts 1,2,3,… (it wraps at 32 further into the table — see
-    // `index_field_cycles_one_to_thirty_two`), segments are 2560 packets.
-    let tbl = build_tbl(&[
-        (1, 343680, 346239),
-        (2, 695616, 698175),
-        (3, 1051840, 1054399),
-    ]);
-    let segs = parse_individual_segments(&tbl).expect("parse");
-    assert_eq!(segs.len(), 3);
-    assert_eq!(segs[0].index, 1);
-    assert_eq!(segs[1].index, 2);
-    assert_eq!(segs[2].index, 3);
-    assert_eq!(segs[0].start_spn, 343680);
-    assert_eq!(segs[0].end_spn, 346239);
+fn a_table_is_read_record_by_record() {
+    let records: Vec<_> = (0..64u32)
+        .map(|i| {
+            (
+                i as u16 % 32 + 1,
+                343_680 + i * 50_000,
+                346_239 + i * 50_000,
+            )
+        })
+        .collect();
+    let read = parse_individual_segments(&build_tbl(&records)).expect("parse");
+    let read: Vec<_> = read
+        .iter()
+        .map(|s| (s.index, s.start_spn, s.end_spn))
+        .collect();
+    assert_eq!(read, records);
 }
 
 #[test]
-fn rejects_wrong_record_size() {
-    let mut tbl = build_tbl(&[(1, 0, 10)]);
-    tbl[6..8].copy_from_slice(&20u16.to_be_bytes()); // record_size != 16
-    assert!(parse_individual_segments(&tbl).is_none());
-}
-
-#[test]
-fn rejects_truncated_and_overrun() {
-    assert!(parse_individual_segments(&[0u8; 4]).is_none()); // < header
-    let mut tbl = build_tbl(&[(1, 0, 10)]);
-    tbl[4..6].copy_from_slice(&99u16.to_be_bytes()); // claims 99 recs, has 1
-    assert!(parse_individual_segments(&tbl).is_none());
+fn another_record_size_or_a_cut_table_is_refused() {
+    let table = build_tbl(&[(1, 0, 10)]);
+    assert!(parse_individual_segments(&table[..4]).is_none());
+    for (at, value) in [(6, 20u16), (4, 99)] {
+        let mut bad = table.clone();
+        bad[at..at + 2].copy_from_slice(&value.to_be_bytes());
+        assert!(parse_individual_segments(&bad).is_none(), "{at}");
+    }
 }
 
 #[test]
 fn empty_table_is_empty_not_none() {
     let tbl = build_tbl(&[]);
     assert_eq!(parse_individual_segments(&tbl), Some(Vec::new()));
-}
-
-#[test]
-fn index_field_cycles_one_to_thirty_two() {
-    // Reality on a retail 2.1 disc: field@4 is the index, cycling 1..=32 in file
-    // order (NOT a sequential segment id). Reproduce one-and-a-bit cycles.
-    let mut recs = Vec::new();
-    let mut spn = 1000u32;
-    for row in 0..2 {
-        for v in 1..=32u16 {
-            recs.push((v, spn, spn + 2559));
-            spn += 50_000; // ~one segment every ~67 MB
-        }
-        let _ = row;
-    }
-    let segs = parse_individual_segments(&build_tbl(&recs)).unwrap();
-    assert_eq!(segs.len(), 64);
-    assert_eq!(segs[31].index, 32); // end of first cycle
-    assert_eq!(segs[32].index, 1); // wraps, does not become 33
-    assert!(segs.iter().all(|s| (1..=32).contains(&s.index)));
 }

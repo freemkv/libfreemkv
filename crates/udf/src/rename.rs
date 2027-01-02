@@ -9,34 +9,39 @@ use crate::image::MAX_DIR_BYTES;
 use crate::mount::decode_metadata_file_extents;
 use crate::{Fault, MetaMap};
 
-/// One path policy: rename the entry `from` (a file or a directory FID) in directory `dir`
-/// (`/` is the root) to `to`. FID name lengths must match so ISO sectors and their layout
-/// stay fixed.
+/// Gives the file or folder `from` in the folder `dir` the name `to`, which must be as long.
 #[derive(Clone, Copy)]
 pub struct NameRule {
+    /// The path of the folder; `/` is the root.
     pub dir: &'static str,
+    /// The present name, in any case.
     pub from: &'static str,
+    /// The new name.
     pub to: &'static str,
 }
 
-/// `value` for the byte at `offset` of sector `lba`.
+/// One byte to write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SectorBytePatch {
+    /// The sector.
     pub lba: u32,
+    /// Where in the sector.
     pub offset: usize,
+    /// The byte.
     pub value: u8,
 }
 
-/// A rename's byte patches, plus mirror sectors rebuilt whole from main.
+/// What a rename writes: first `fills`, then `patches`.
 #[derive(Debug, Default)]
 pub struct NamePlan {
+    /// The bytes that change, in the order of the disc.
     pub patches: Vec<SectorBytePatch>,
-    /// `(mirror lba, main's bytes)` for an unreadable, short or blank mirror sector;
-    /// `patches` apply on top.
+    /// Sectors of the metadata mirror that are lost, and the bytes of the main copy for them.
     pub fills: Vec<(u32, Box<[u8; SECTOR_BYTES]>)>,
 }
 
 impl NamePlan {
+    /// Whether there is nothing to write.
     pub fn is_empty(&self) -> bool {
         self.patches.is_empty() && self.fills.is_empty()
     }
@@ -66,17 +71,6 @@ struct InlineOwner {
 // The directory's whole bytes, where they lie, its File Entry sector, that entry when it embeds
 // them, and how many of the bytes are the list.
 type DirectoryBytes = (Vec<u8>, Vec<Span>, u32, Option<InlineOwner>, usize);
-
-fn read_complete_sector(
-    reader: &mut dyn SectorRead,
-    lba: u32,
-    bytes: &mut [u8; SECTOR_BYTES],
-) -> Result<()> {
-    if reader.read_sectors(lba, bytes, true).map_err(Error::Read)? != SECTOR_BYTES {
-        return Err(Error::unread(lba));
-    }
-    Ok(())
-}
 
 fn encoded_like(old: &[u8], replacement: &str, lba: u32) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(old.len());
@@ -108,7 +102,7 @@ pub fn tag_checksum(tag: &[u8]) -> u8 {
         .fold(0u8, |sum, (_, byte)| sum.wrapping_add(*byte))
 }
 
-/// ECMA-167 descriptor CRC, shared by UDF authoring and same-length name edits.
+/// The CRC of a descriptor (ECMA-167 3/7.2.6): CRC-16 with polynomial 0x1021 and no seed.
 pub fn descriptor_crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0;
     for &byte in data {
@@ -149,9 +143,8 @@ fn location(spans: &[Span], byte: usize, lba: u32) -> Result<(u32, usize, u32)> 
     Ok((span.lba, span.offset + byte - span.logical, span.meta_lba))
 }
 
-/// Discover name edits without reading leaf File Entries for unused sizes.
-/// Keep the incomplete-size tree private to UDF name planning. `None` means
-/// mounting found no UDF filesystem; patch-planning errors always propagate.
+/// What to write where, so that every entry that one of `rules` names has its new name. `None` when
+/// there is no UDF file system. Names, and the checksums over them, are all that changes.
 pub fn read_name_patches<R: SectorRead + ?Sized>(
     reader: &mut R,
     rules: &[NameRule],
@@ -165,8 +158,7 @@ pub fn read_name_patches<R: SectorRead + ?Sized>(
 }
 
 impl UdfFs {
-    /// Patch FID names and descriptor checksums; payload bytes and allocation never move.
-    /// The same prepared reader feeds both ISO writing and folder extraction.
+    /// [`read_name_patches`] of a file system already mounted.
     #[doc(hidden)]
     pub fn name_plan<R: SectorRead + ?Sized>(
         &self,
@@ -309,7 +301,7 @@ impl UdfFs {
                 .checked_add(mirror.location)
                 .ok_or_else(|| Error::unread(self.partition_start))?;
             let mut fe = [0u8; SECTOR_BYTES];
-            read_complete_sector(reader, fe_lba, &mut fe)?;
+            read_sector(reader, fe_lba, &mut fe)?;
             let (extents, _) =
                 decode_metadata_file_extents(&fe, self.partition_start, fe_lba, true)?;
             let map = MetaMap(extents);
@@ -323,10 +315,10 @@ impl UdfFs {
                     let main_lba = self.meta_to_abs(p.meta_lba)?;
                     let mut main = [0u8; SECTOR_BYTES];
                     let mut copy = [0u8; SECTOR_BYTES];
-                    read_complete_sector(reader, main_lba, &mut main)?;
+                    read_sector(reader, main_lba, &mut main)?;
                     // An unreadable, short or blanked mirror sector is rebuilt from main; what is
                     // not the sector's fault and two readable copies that disagree are not.
-                    let lost = match read_complete_sector(reader, mirror_lba, &mut copy) {
+                    let lost = match read_sector(reader, mirror_lba, &mut copy) {
                         Err(e) => match e.fault(reader) {
                             Some(Fault::Sector | Fault::NoAnswer | Fault::Locked) => true,
                             _ => return Err(e),
@@ -393,7 +385,7 @@ impl UdfFs {
 
         let mut data = Vec::new();
         let mut spans = Vec::new();
-        for extent in self.read_icb_extents(reader, meta_lba)? {
+        for extent in entry.extents(reader, &self.meta, &mut Vec::new())? {
             if !extent.recorded {
                 return Err(Error::unread(icb_lba));
             }
