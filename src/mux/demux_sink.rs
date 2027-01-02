@@ -1610,10 +1610,6 @@ impl PesSink for DemuxSink {
         // Not re-run on retry: DELAY files would be renamed twice.
         crate::pes::finish_once(self, |s| &mut s.ended, Self::finish_inner)
     }
-
-    fn info(&self) -> &DiscTitle {
-        &self.title
-    }
 }
 
 #[cfg(test)]

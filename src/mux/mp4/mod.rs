@@ -235,7 +235,6 @@ fn pack_language(lang: &str) -> [u8; 2] {
 /// backpatch seek, which `WritebackFile` handles as it does MKV cluster backpatching.
 pub struct Mp4Sink<W: Write + Seek> {
     writer: W,
-    title: DiscTitle,
     tracks: Vec<Track>,
     /// `title.streams` index → position in `tracks`, or `None` if excluded.
     route: Vec<Option<usize>>,
@@ -393,7 +392,6 @@ impl<W: Write + Seek> Mp4Sink<W> {
         let key_loss = vec![KeyLoss::default(); tracks.len()];
         Ok(Self {
             writer,
-            title: title.clone(),
             tracks,
             route,
             mdat_start,
@@ -644,10 +642,6 @@ impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
     fn finish(&mut self) -> io::Result<()> {
         // Not re-run on retry: the drops would be recorded twice.
         crate::pes::finish_once(self, |s| &mut s.ended, Self::finish_inner)
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.title
     }
 
     // The streams finish() had to drop — see final_report() for reasons. Folded into

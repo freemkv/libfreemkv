@@ -211,25 +211,6 @@ pub(super) fn bus_map(
 }
 
 impl Disc {
-    /// The AACS stream files' sectors (every file under `/BDMV/STREAM`: m2ts,
-    /// SSIF, fmts) as sorted, merged `(start_lba, sector_count)` ranges — the
-    /// whole-disc encrypted-content map, unlike the title-only
-    /// [`Self::encrypted_content_ranges`]. Reads the UDF tree from `reader`.
-    ///
-    /// Fails closed with [`Error::BusStreamUnmapped`], naming them, when any stream file's
-    /// extents cannot be read or the folder's own list is cut short: a map that silently
-    /// omits a file is not this map.
-    pub fn stream_content_ranges(reader: &mut dyn SectorSource) -> Result<Vec<(u32, u32)>> {
-        let mut buffered = udf::BufferedSectorReader::new(reader, DEFAULT_BATCH_SECTORS_OPTICAL);
-        let udf_fs = udf::read_filesystem_buffered(&mut buffered, 0)?;
-        let mut reads = ScanReads::buffered(&mut buffered);
-        let scan = Self::stream_file_extents(&mut reads, &udf_fs, FeRereads::new(None));
-        let mut scan = reads.verdict(scan)?;
-        note_hidden_streams(&udf_fs, &mut scan);
-        crate::sector::bus_removal::unmapped_error(&scan.unmapped)?;
-        Ok(crate::sector::bus_removal::BusMap::new(scan.files, &[]).covered_ranges())
-    }
-
     /// The sectors a staged image for an MKV rip of `titles` (indices into
     /// [`Self::titles`]) needs: everything outside `/BDMV/STREAM` (UDF structures,
     /// nav, AACS files) plus those titles' extents, sorted and merged. Reads the UDF

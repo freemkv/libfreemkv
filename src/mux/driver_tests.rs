@@ -44,10 +44,6 @@ impl crate::pes::PesSink for EndSpy {
         self.log.lock().unwrap().push("finish_incomplete");
         Ok(())
     }
-
-    fn info(&self) -> &DiscTitle {
-        &self.info
-    }
 }
 
 // Run `stream` into an `EndSpy`; returns the result and the sink's end log.
@@ -296,10 +292,6 @@ impl crate::pes::PesSink for FakeStream {
 
     fn finish(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.info
     }
 }
 
@@ -1350,10 +1342,6 @@ impl crate::pes::PesSink for LateAacStream {
     fn finish(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-
-    fn info(&self) -> &DiscTitle {
-        &self.info
-    }
 }
 
 // A seekable MKV must end up with the late AAC track's CodecPrivate.
@@ -1519,10 +1507,6 @@ impl crate::pes::PesSink for UndeliveringSink {
         Ok(())
     }
 
-    fn info(&self) -> &DiscTitle {
-        &self.info
-    }
-
     fn undelivered_streams(&self) -> Vec<usize> {
         vec![1]
     }
@@ -1594,10 +1578,6 @@ impl crate::pes::PesSink for LpcmSource {
 
     fn finish(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.info
     }
 }
 
@@ -1751,10 +1731,6 @@ impl crate::pes::PesSink for GatedLpcm {
 
     fn finish(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.info
     }
 }
 
@@ -2972,10 +2948,6 @@ fn a_wedged_sink_at_stop_forces_an_incomplete_outcome() {
         fn finish(&mut self) -> std::io::Result<()> {
             Ok(())
         }
-
-        fn info(&self) -> &DiscTitle {
-            &self.info
-        }
     }
     let fs = FakeStream::new(1).with_frames(5);
     let halt = Halt::new();
@@ -3136,7 +3108,7 @@ fn default_options_read_an_image_and_a_live_reader() {
 // The last `BytesWritten` is the final count, however far the consumer lags the pump.
 #[test]
 fn the_last_bytes_written_is_the_final_count() {
-    struct SlowSink(DiscTitle);
+    struct SlowSink;
     impl crate::pes::PesSink for SlowSink {
         fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_millis(20));
@@ -3145,12 +3117,9 @@ fn the_last_bytes_written_is_the_final_count() {
         fn finish(&mut self) -> std::io::Result<()> {
             Ok(())
         }
-        fn info(&self) -> &DiscTitle {
-            &self.0
-        }
     }
     let fs = FakeStream::new(1).with_frames(10);
-    let sink = SlowSink(fs.info.clone());
+    let sink = SlowSink;
     TEST_SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
     let last = Arc::new(AtomicU64::new(0));
     let seen = last.clone();
@@ -3575,20 +3544,16 @@ impl crate::pes::PesSource for Bursts {
 }
 
 // The timestamps written, in order.
-struct PtsLog(DiscTitle, Arc<std::sync::Mutex<Vec<i64>>>);
+struct PtsLog(Arc<std::sync::Mutex<Vec<i64>>>);
 
 impl crate::pes::PesSink for PtsLog {
     fn write(&mut self, frame: &PesFrame) -> std::io::Result<()> {
-        self.1.lock().unwrap().push(frame.pts);
+        self.0.lock().unwrap().push(frame.pts);
         Ok(())
     }
 
     fn finish(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.0
     }
 }
 
@@ -3598,7 +3563,7 @@ fn grouped_frames_all_arrive_in_order() {
     for frames in [1, 8, 11, 100] {
         let stream = FakeStream::new(1).with_frames(frames);
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = PtsLog(stream.info.clone(), log.clone());
+        let sink = PtsLog(log.clone());
         TEST_SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
         let out = mux_to(Bursts(stream), "null://");
         TEST_SINK.with(|s| s.borrow_mut().take());
@@ -3795,7 +3760,6 @@ impl crate::io::FlushOps for StuckChunkOps {
 
 // A sink whose `finish` writes its index.
 struct IndexSink {
-    info: DiscTitle,
     w: crate::io::WritebackFile,
 }
 
@@ -3806,10 +3770,6 @@ impl crate::pes::PesSink for IndexSink {
 
     fn finish(&mut self) -> std::io::Result<()> {
         std::io::Write::write_all(&mut self.w, &[1; 64])
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.info
     }
 }
 
@@ -3831,10 +3791,7 @@ fn a_stop_that_refuses_the_last_writes_is_reported() {
     halt.cancel();
 
     let sink = WriteSink {
-        output: CountingStream::new(Box::new(IndexSink {
-            info: DiscTitle::empty(),
-            w,
-        })),
+        output: CountingStream::new(Box::new(IndexSink { w })),
         bytes: Arc::default(),
         late_configs: Arc::default(),
         complete: Arc::default(),
@@ -3861,7 +3818,6 @@ fn a_late_lpcm_mismatch_is_no_loss_where_lpcm_is_not_carried() {
 
 // A sink whose first write waits for the test.
 struct GatedSink {
-    info: DiscTitle,
     gate: Option<std::sync::mpsc::Receiver<()>>,
 }
 
@@ -3875,10 +3831,6 @@ impl crate::pes::PesSink for GatedSink {
 
     fn finish(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.info
     }
 }
 
@@ -3904,10 +3856,7 @@ fn the_write_queue_is_bounded_in_bytes() {
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     fs.read_observer = Some(reads.clone());
     let (go, gate) = std::sync::mpsc::channel();
-    let sink = GatedSink {
-        info: fs.info.clone(),
-        gate: Some(gate),
-    };
+    let sink = GatedSink { gate: Some(gate) };
     // How far the pump gets while the sink takes nothing.
     let watcher = std::thread::spawn(move || {
         let (mut last, mut since) = (0, std::time::Instant::now());
@@ -4022,7 +3971,6 @@ impl crate::pes::PesSource for DelayedStream {
 type SeenTimes = Arc<std::sync::Mutex<Vec<(usize, i64)>>>;
 
 struct Recorder {
-    info: DiscTitle,
     seen: SeenTimes,
 }
 
@@ -4034,10 +3982,6 @@ impl crate::pes::PesSink for Recorder {
 
     fn finish(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.info
     }
 }
 
@@ -4051,10 +3995,7 @@ fn a_codec_delay_comes_off_the_times_of_outputs_without_a_field_for_it() {
             delay_ns,
         };
         let seen = SeenTimes::default();
-        let sink = Recorder {
-            info: src.inner.info.clone(),
-            seen: seen.clone(),
-        };
+        let sink = Recorder { seen: seen.clone() };
         TEST_SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
         mux_to(src, &url);
         let seen = seen.lock().unwrap();

@@ -123,7 +123,7 @@ fn every_drive_cdb_goes_through_exec() {
     assert!(d.read_buffer(2, 0xF1, 16).is_none());
     assert!(d.report_key_rpc_state().is_none());
     assert!(matches!(d.disc_is_dvd(), Err(Error::Halted)));
-    assert!(!d.enable_recovered_error_reporting());
+    assert!(d.select_recovered_error_reporting().is_none());
     assert!(matches!(d.eject(), Err(Error::Halted)));
     assert!(matches!(
         d.scsi_execute(&TUR, DataDirection::None, &mut [], 5_000),

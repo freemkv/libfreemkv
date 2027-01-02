@@ -420,12 +420,6 @@ impl Drive {
         self.bus_gate = Some(BusGate::new(map));
     }
 
-    /// [`set_bus_map`](Self::set_bus_map) over plain ranges, each treated as
-    /// one unit-aligned stream file.
-    pub fn set_bus_content_ranges(&mut self, ranges: Arc<[(u32, u32)]>) {
-        self.set_bus_map(Arc::new(BusMap::from_ranges(&ranges)));
-    }
-
     /// The SOLE application of AACS bus decryption in the read path: under a
     /// host-key stage, de-bus the `data` that a raw read landed at `lba`, gated
     /// by the bus map. `Passthrough` is a no-op, so the raw
@@ -971,12 +965,6 @@ impl Drive {
     /// [`claimed_by`](Self::claimed_by)`.is_some()`.
     pub fn has_profile(&self) -> bool {
         self.claimed_by().is_some()
-    }
-
-    /// The unlocker that unlocked this drive at `init()`.
-    #[deprecated(note = "use unlocked_by")]
-    pub fn unlocker_name(&self) -> Option<&str> {
-        self.unlocked_by
     }
 
     // The OEM Volume ID a matching unlocker returned at Drive::init, if any.
@@ -1569,13 +1557,8 @@ impl Drive {
     /// count and other bits.
     ///
     /// Best-effort: a drive that doesn't support the page, or rejects the
-    /// SELECT, simply keeps its default behaviour. Returns whether the page
-    /// was successfully written.
-    pub fn enable_recovered_error_reporting(&mut self) -> bool {
-        self.select_recovered_error_reporting().is_some()
-    }
-
-    // `Some(whether PER was on before)` once the drive accepted the page.
+    /// SELECT, simply keeps its default behaviour. `Some(whether PER was on before)`
+    /// once the drive accepted the page.
     fn select_recovered_error_reporting(&mut self) -> Option<bool> {
         let Some(sense) = self.mode_sense_page(MODE_PAGE_ERROR_RECOVERY) else {
             tracing::debug!(target: "freemkv::drive", "MODE SENSE error-recovery page unavailable; leaving drive defaults");
@@ -1618,12 +1601,6 @@ impl Drive {
     pub fn read_buffer(&mut self, mode: u8, buffer_id: u8, length: u16) -> Option<Vec<u8>> {
         let cdb = crate::scsi::build_read_buffer(mode, buffer_id, 0, length as u32);
         self.data_in(&cdb, vec![0u8; length as usize])
-    }
-
-    /// Whether an unlocker claims this drive by identity.
-    #[deprecated(note = "use claimed_by().is_some()")]
-    pub fn is_unlocked(&self) -> bool {
-        self.claimed_by().is_some()
     }
 
     /// Read sectors from the disc. Single-shot — no inline retries, no

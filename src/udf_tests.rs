@@ -5104,8 +5104,8 @@ fn the_metadata_partition_is_read_once() {
         disc,
         reads: Default::default(),
     };
-    // Only the reads matter: the volume holds no stream folder.
-    let _ = crate::disc::Disc::stream_content_ranges(&mut src);
+    let mut buffered = BufferedSectorReader::new(&mut src, 32);
+    read_filesystem_buffered(&mut buffered, 0).expect("mount");
     let partition = meta_start..meta_start + 8192;
     let mut seen = 0;
     for (at, n) in src.reads.iter().filter(|(at, _)| partition.contains(*at)) {

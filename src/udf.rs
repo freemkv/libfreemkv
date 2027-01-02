@@ -30,7 +30,7 @@ pub(crate) use extents::AbsExtent;
 #[cfg(test)]
 use extents::IcbExtent;
 use extents::MetaMap;
-pub(crate) use mount::{ANCHOR_LBA, has_anchor_tag};
+pub(crate) use mount::ANCHOR_LBA;
 use mount::{MetadataMirror, decode_metadata_file_extents, mount, open_volume};
 #[cfg(test)]
 use mount::{metadata_file_location, metadata_partition_map};

@@ -289,11 +289,6 @@ pub struct AacsState {
 }
 
 impl AacsState {
-    /// The raw `Unit_Key_RO.inf` bytes (empty when not captured).
-    pub fn uk_ro_bytes(&self) -> &[u8] {
-        &self.uk_ro
-    }
-
     /// The raw MKB bytes (empty when not captured).
     pub fn mkb_bytes(&self) -> &[u8] {
         &self.mkb

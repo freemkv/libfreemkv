@@ -34,7 +34,7 @@ fn title_with_codec_privates() -> DiscTitle {
 // not silently discard frames.
 #[test]
 fn write_on_input_stream_is_read_only_error() {
-    let mut s = StdioStream::input();
+    let mut s = StdioStream::from_reader(Box::new(io::empty()));
     let frame = crate::pes::PesFrame {
         discard_padding_ns: 0,
         coding: None,
@@ -75,7 +75,7 @@ fn output_headers_ready_immediately() {
 // writer of codec init data.
 #[test]
 fn input_not_header_ready_before_any_read() {
-    let s = StdioStream::input();
+    let s = StdioStream::from_reader(Box::new(io::empty()));
     assert!(
         !s.headers_ready(),
         "read side not ready until header parsed"
@@ -100,7 +100,7 @@ fn output_codec_private_comes_from_title() {
 /// parsed — info() must not invent stream metadata.
 #[test]
 fn input_default_title_is_empty() {
-    let s = StdioStream::input();
+    let s = StdioStream::from_reader(Box::new(io::empty()));
     assert!(s.info().streams.is_empty());
     assert_eq!(s.codec_private(0), None);
 }

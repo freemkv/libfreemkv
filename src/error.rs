@@ -437,8 +437,8 @@ pub enum Error {
     /// sentinel for "no SCSI status delivered" (transport wedge). `sense` is the
     /// drive's SPC-4 sense triple, `None` for transport-layer failures.
     ///
-    /// Prefer [`Error::is_scsi_transport_failure`], [`Error::is_marginal_read`],
-    /// and [`Error::scsi_sense`] over pattern-matching these fields directly.
+    /// Prefer [`Error::is_scsi_transport_failure`] and [`Error::scsi_sense`] over
+    /// pattern-matching these fields directly.
     ScsiError {
         opcode: u8,
         status: u8,
@@ -1721,18 +1721,6 @@ impl Error {
                 SCSI_STATUS_GOOD | SCSI_STATUS_CHECK_CONDITION | SCSI_STATUS_TRANSPORT_FAILURE
             )
         )
-    }
-
-    /// True if the underlying SCSI failure is a *marginal read* — the drive
-    /// returned an error category where smaller-granularity retries can
-    /// sometimes recover the data: MEDIUM ERROR (3), ABORTED COMMAND (B),
-    /// NOT READY (2), RECOVERED ERROR (1), or NO SENSE (0).
-    ///
-    /// `false` for transport failures, HARDWARE ERROR, DATA PROTECT, UNIT ATTENTION, ILLEGAL
-    /// REQUEST, BLANK CHECK, `IoError`, and non-SCSI variants.
-    pub fn is_marginal_read(&self) -> bool {
-        self.scsi_sense()
-            .is_some_and(crate::scsi::ScsiSense::is_marginal)
     }
 }
 

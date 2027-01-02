@@ -156,20 +156,6 @@ impl DriveId {
     pub(crate) fn is_optical(&self) -> bool {
         crate::scsi::is_optical_peripheral(&self.raw_inquiry)
     }
-
-    /// Profile match key: "VENDOR|PRODUCT|REVISION|VENDOR_SPECIFIC"
-    ///
-    /// Used to look up this drive in the profile database.
-    /// All fields trimmed for consistent matching.
-    pub fn match_key(&self) -> String {
-        format!(
-            "{}|{}|{}|{}",
-            trimmed(&self.vendor_id),
-            trimmed(&self.product_id),
-            trimmed(&self.product_revision),
-            trimmed(&self.vendor_specific)
-        )
-    }
 }
 
 impl std::fmt::Display for DriveId {

@@ -217,43 +217,6 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// The opened drive session, for `disc://` and [`Self::from_session`].
-    pub fn session_mut(&mut self) -> Option<&mut DiscSession> {
-        match &mut self.origin {
-            Origin::Session(s) => Some(s),
-            Origin::Drive(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// The drive session `open_source("disc://…")` opened, so the caller can finish it
-    /// (unlock, eject) while no mux has taken its drive. `None` for every other input.
-    pub fn into_session(self) -> Option<DiscSession> {
-        match self.origin {
-            Origin::Drive(s) => Some(*s),
-            _ => None,
-        }
-    }
-
-    /// The probe's layout and raw reader, for a caller that keys or copies the image itself
-    /// (`iso://`, `dir://`). `None` for every other input.
-    pub fn into_image(self) -> Option<(Disc, Box<dyn SectorSource>)> {
-        match self.origin {
-            Origin::Image { reader, disc, .. } => Some((disc, reader)),
-            _ => None,
-        }
-    }
-
-    /// The raw reader the layout was probed through, for key acquisition before a mux.
-    pub fn reader_mut(&mut self) -> Option<&mut dyn SectorSource> {
-        match &mut self.origin {
-            Origin::Session(s) => s.source_mut(),
-            Origin::Drive(s) => s.source_mut(),
-            Origin::Image { reader: r, .. } | Origin::Live { reader: r, .. } => Some(r.as_mut()),
-            _ => None,
-        }
-    }
-
     // The provenance of title `title` read from this source (one place, SO15).
     pub(crate) fn provenance(&self, title: usize) -> SourceInfo {
         let (medium, path) = match &self.origin {

@@ -336,11 +336,6 @@ fn m2ts_stream_write_read() {
             "payload {i} missing"
         );
     }
-
-    // Verify the info is correct
-    let info = PesSink::info(&stream);
-    assert_eq!(info.streams.len(), 4);
-    assert_eq!(info.duration_secs, 7200.0);
 }
 
 // ── M2tsStream PES frame roundtrip ───────────────────────────
@@ -371,19 +366,6 @@ fn m2ts_pes_frame_roundtrip() {
     assert_eq!(restored.pts, frame.pts);
     assert_eq!(restored.keyframe, frame.keyframe);
     assert_eq!(restored.data, frame.data);
-}
-
-// ── PES Stream trait ─────────────────────────────────────────
-
-#[test]
-fn m2ts_implements_pes_stream() {
-    let dt = sample_disc_title();
-    let output = Cursor::new(Vec::new());
-    let stream = M2tsStream::create(output, &dt).unwrap();
-
-    let boxed: Box<dyn PesSink> = Box::new(stream);
-    let meta = boxed.info();
-    assert_eq!(meta.streams.len(), 4);
 }
 
 // ── DiscTitle::empty ──────────────────────────────────────────
@@ -649,18 +631,6 @@ fn mkvstream_write_finish() {
     PesSink::finish(&mut stream).unwrap();
 }
 
-#[test]
-fn mkvstream_meta_sets_title() {
-    let dt = sample_disc_title();
-    let writer: Box<dyn libfreemkv::mux::WriteSeek + Send> = Box::new(Cursor::new(Vec::new()));
-    let stream = MkvStream::create(writer, &dt, None).unwrap();
-
-    let info = PesSink::info(&stream);
-    assert_eq!(info.playlist, "Test Movie");
-    assert_eq!(info.duration_secs, 7200.0);
-    assert_eq!(info.streams.len(), 4);
-}
-
 // ── MkvStream additional tests ──────────────────────────────
 
 #[test]
@@ -711,110 +681,6 @@ fn mkvstream_roundtrip_bdts() {
     }
 
     PesSink::finish(&mut stream).unwrap();
-
-    // Verify the info is correct
-    let info = PesSink::info(&stream);
-    assert_eq!(info.streams.len(), 1);
-    assert_eq!(info.playlist, "Audio Only");
-}
-
-#[test]
-fn mkvstream_meta_preserves_all_streams() {
-    let dt = DiscTitle {
-        selection_evidence: Default::default(),
-        playlist: "Stream Test".into(),
-        playlist_id: 0,
-        duration_secs: 3600.0,
-        size_bytes: 0,
-        clips: Vec::new(),
-        streams: vec![
-            Stream::Video(VideoStream {
-                pid: 0x1011,
-                codec: Codec::H264,
-                resolution: Resolution::R1080p,
-                frame_rate: FrameRate::F23_976,
-                hdr: HdrFormat::Sdr,
-                color_space: ColorSpace::Bt709,
-                display_aspect: None,
-                secondary: false,
-                label: "Main Video".into(),
-                measured_cicp: None,
-            }),
-            Stream::Audio(AudioStream {
-                pid: 0x1100,
-                codec: Codec::Ac3,
-                channels: AudioChannels::Surround51,
-                language: "eng".into(),
-                sample_rate: SampleRate::S48,
-                secondary: false,
-                purpose: libfreemkv::LabelPurpose::Normal,
-                label: "English".into(),
-            }),
-            Stream::Audio(AudioStream {
-                pid: 0x1101,
-                codec: Codec::DtsHdMa,
-                channels: AudioChannels::Surround71,
-                language: "fra".into(),
-                sample_rate: SampleRate::S48,
-                secondary: false,
-                purpose: libfreemkv::LabelPurpose::Normal,
-                label: "French".into(),
-            }),
-            Stream::Subtitle(SubtitleStream {
-                pid: 0x1200,
-                codec: Codec::Pgs,
-                language: "eng".into(),
-                forced: false,
-                qualifier: libfreemkv::LabelQualifier::None,
-                codec_data: None,
-            }),
-            Stream::Subtitle(SubtitleStream {
-                pid: 0x1201,
-                codec: Codec::Pgs,
-                language: "fra".into(),
-                forced: true,
-                qualifier: libfreemkv::LabelQualifier::None,
-                codec_data: None,
-            }),
-        ],
-        chapters: Vec::new(),
-        extents: Vec::new(),
-        content_format: ContentFormat::BdTs,
-        codec_privates: Vec::new(),
-    };
-
-    let writer: Box<dyn libfreemkv::mux::WriteSeek + Send> = Box::new(Cursor::new(Vec::new()));
-    let stream = MkvStream::create(writer, &dt, None).unwrap();
-
-    let info = PesSink::info(&stream);
-    assert_eq!(info.streams.len(), 5, "all 5 streams should be preserved");
-    assert_eq!(info.playlist, "Stream Test");
-    assert_eq!(info.duration_secs, 3600.0);
-
-    // Verify stream types preserved in order
-    assert!(matches!(&info.streams[0], Stream::Video(_)));
-    assert!(matches!(&info.streams[1], Stream::Audio(_)));
-    assert!(matches!(&info.streams[2], Stream::Audio(_)));
-    assert!(matches!(&info.streams[3], Stream::Subtitle(_)));
-    assert!(matches!(&info.streams[4], Stream::Subtitle(_)));
-
-    // Check specific attributes
-    if let Stream::Video(v) = &info.streams[0] {
-        assert_eq!(v.codec, Codec::H264);
-    }
-    if let Stream::Audio(a) = &info.streams[1] {
-        assert_eq!(a.language, "eng");
-    }
-    if let Stream::Audio(a) = &info.streams[2] {
-        assert_eq!(a.codec, Codec::DtsHdMa);
-        assert_eq!(a.language, "fra");
-    }
-    if let Stream::Subtitle(s) = &info.streams[3] {
-        assert!(!s.forced);
-    }
-    if let Stream::Subtitle(s) = &info.streams[4] {
-        assert!(s.forced);
-    }
 }
 
 // ── H2: End-to-end MKV mux test ─────────────────────────────

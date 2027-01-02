@@ -105,7 +105,6 @@ fn write_fvi_record(w: &mut dyn Write, r: &PictureRecord) -> io::Result<()> {
 /// `fvi://` sink: streams the title's primary-video per-picture index to a
 /// `.fvi` (or `.jsonl` / `.json`) file as JSON Lines.
 pub struct FviSink {
-    title: DiscTitle,
     /// Index of the title's primary video track — only frames on this track are
     /// indexed; audio / subtitle / secondary-video frames are ignored.
     video_track: Option<usize>,
@@ -141,7 +140,6 @@ impl FviSink {
         let header = MapHeader::from_title(title, source);
 
         Self {
-            title: title.clone(),
             video_track,
             w: BufWriter::new(w),
             header,
@@ -194,10 +192,6 @@ impl PesSink for FviSink {
         self.w.flush()?;
         self.finished = true;
         Ok(())
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.title
     }
 }
 

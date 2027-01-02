@@ -1,7 +1,5 @@
 //! Classification of [`ScsiSense`] predicate methods against SPC-4
-//! §4.5.6 Table 28 sense keys. These drive `freemkv_engine::recovery::copy` hysteresis
-//! and `freemkv_engine::recovery::patch` routing; a misclassification here silently
-//! changes which sectors get retried vs. marked unreadable.
+//! §4.5.6 Table 28 sense keys.
 use super::*;
 
 fn s(key: u8) -> ScsiSense {
@@ -13,41 +11,16 @@ fn s(key: u8) -> ScsiSense {
 }
 
 #[test]
-fn is_marginal_matches_exactly_the_recoverable_keys() {
-    // Doc contract: marginal == {NO SENSE(0), RECOVERED(1),
-    // NOT READY(2), MEDIUM ERROR(3), ABORTED COMMAND(B)}.
-    // Everything else is non-marginal. Walk every 4-bit key value.
-    let marginal: [u8; 5] = [
-        SENSE_KEY_NO_SENSE,
-        SENSE_KEY_RECOVERED_ERROR,
-        SENSE_KEY_NOT_READY,
-        SENSE_KEY_MEDIUM_ERROR,
-        SENSE_KEY_ABORTED_COMMAND,
-    ];
-    for key in 0u8..=0x0F {
-        let expect = marginal.contains(&key);
-        assert_eq!(
-            s(key).is_marginal(),
-            expect,
-            "key {key:#x} marginal classification"
-        );
-    }
-}
-
-#[test]
 fn each_specific_predicate_is_exclusive() {
     // Each is_* predicate matches exactly its one key and no other.
     // Catches a copy-paste bug where e.g. is_not_ready compared the
     // wrong constant.
     type SenseCase = (u8, fn(&ScsiSense) -> bool);
     let cases: &[SenseCase] = &[
-        (SENSE_KEY_MEDIUM_ERROR, ScsiSense::is_medium_error),
         (SENSE_KEY_HARDWARE_ERROR, ScsiSense::is_hardware_error),
         (SENSE_KEY_NOT_READY, ScsiSense::is_not_ready),
         (SENSE_KEY_UNIT_ATTENTION, ScsiSense::is_unit_attention),
-        (SENSE_KEY_DATA_PROTECT, ScsiSense::is_data_protect),
         (SENSE_KEY_ILLEGAL_REQUEST, ScsiSense::is_illegal_request),
-        (SENSE_KEY_ABORTED_COMMAND, ScsiSense::is_aborted_command),
     ];
     for &(key, pred) in cases {
         for other in 0u8..=0x0F {
@@ -64,11 +37,9 @@ fn each_specific_predicate_is_exclusive() {
 #[test]
 fn none_constant_and_default_agree_and_are_no_sense() {
     // SPC-4 §4.5.3: empty sense reply is NO SENSE (key 0). Both the
-    // NONE constant and Default must be the all-zero triple and be
-    // classified marginal (NO SENSE is in the marginal set).
+    // NONE constant and Default must be the all-zero triple.
     assert_eq!(ScsiSense::NONE, ScsiSense::default());
     assert_eq!(ScsiSense::NONE.sense_key, SENSE_KEY_NO_SENSE);
-    assert!(ScsiSense::NONE.is_marginal());
 }
 
 // is_css_locked must require the exact 05/6F/03 triple (all three

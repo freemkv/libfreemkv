@@ -168,22 +168,12 @@ impl std::fmt::Debug for KeyEvidence {
 }
 
 impl KeyEvidence {
-    /// The scope this evidence was gathered for.
-    pub fn scope(&self) -> &KeyScope {
-        &self.scope
-    }
-
     // The disc's forensic segments, in scope or not.
     pub(crate) fn segment_ranges(&self) -> Vec<(u32, u32)> {
         let layout = self.fmts.as_ref();
         layout
             .map(super::fmts::Layout::segment_ranges)
             .unwrap_or_default()
-    }
-
-    /// The medium's identity.
-    pub fn media(&self) -> &MediaId {
-        &self.media
     }
 
     /// The pieces in scope, sorted by first sector.

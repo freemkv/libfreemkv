@@ -270,7 +270,7 @@ impl<'u> PesOutput<'u> {
                 Ok((Box::new(stream), None))
             }
             PesOutput::Stdio => Ok((Box::new(StdioStream::output(title)), None)),
-            PesOutput::Null => Ok((Box::new(NullStream::new(title)), None)),
+            PesOutput::Null => Ok((Box::new(NullStream), None)),
             // The CLI's full `--demux/--naming/--delay/--container/--chapters` flags are not
             // here: this is the default option set, its base seeded from the playlist name.
             PesOutput::Demux(dir) => {

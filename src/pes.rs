@@ -304,9 +304,6 @@ pub trait PesSink: Send {
         self.finish()
     }
 
-    /// The title this sink was opened with.
-    fn info(&self) -> &crate::disc::DiscTitle;
-
     /// Set timing before the first frame is written. Carried by `mkv://` and the
     /// FMKV `network://` / `stdio://` wire. The other outputs have no field for it: the mux
     /// takes the codec delay off their timestamps, and they keep the no-op default.
@@ -393,10 +390,6 @@ impl crate::pes::PesSink for CountingStream {
 
     fn finish_incomplete(&mut self) -> std::io::Result<()> {
         self.inner.finish_incomplete()
-    }
-
-    fn info(&self) -> &crate::disc::DiscTitle {
-        self.inner.info()
     }
 
     fn set_track_timing(&mut self, track: usize, timing: TrackTiming) -> std::io::Result<()> {

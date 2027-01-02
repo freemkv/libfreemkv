@@ -93,13 +93,6 @@ pub use mkvstream::{
 };
 pub use source::{ScannedTitle, Source, open_source};
 pub use videomap::{Medium, SourceInfo};
-/// Why a stream was excluded from an `mp4://` mux: the container-neutral [`SkipReason`].
-#[deprecated(note = "use SkipReason")]
-pub type Mp4SkipReason = fit::SkipReason;
-/// The plan for an `mp4://` mux: the container-neutral [`FitReport`]. A pre-mux plan is a
-/// prediction; [`Mp4Sink::final_report`] says what the file holds after `finish()`.
-#[deprecated(note = "use FitReport")]
-pub type Mp4FitReport = fit::FitReport;
 // `Mp4Sink` is public so a caller driving the sink can ask `final_report()` what
 // the finished file contains — the pre-mux `mp4_fit_report` is only a prediction,
 // and two of its inclusions can still be dropped at `finish()`.

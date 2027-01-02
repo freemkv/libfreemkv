@@ -576,16 +576,6 @@ where
 }
 
 impl<R> DriveHolder<R> {
-    /// The role it was spawned with.
-    pub fn role(&self) -> &'static str {
-        self.role
-    }
-
-    /// Whether the thread has finished.
-    pub fn is_finished(&self) -> bool {
-        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
-    }
-
     /// Join the thread: its result, or its panic payload.
     pub fn join(mut self) -> thread::Result<R> {
         let Some(h) = self.handle.take() else {

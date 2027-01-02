@@ -7,14 +7,13 @@
 //! `Error::ScsiError { status: SCSI_STATUS_TRANSPORT_FAILURE, sense: None }`
 //! ([`Error::is_scsi_transport_failure`] true); SCSI-level failure (CHECK
 //! CONDITION) → `Error::ScsiError` with parsed key/ASC/ASCQ, checked via
-//! [`Error::is_marginal_read`] / [`ScsiSense::is_*`].
+//! [`ScsiSense::is_*`].
 
 use libfreemkv::error::Error;
 use libfreemkv::scsi::{
     DataDirection, SCSI_STATUS_CHECK_CONDITION, SCSI_STATUS_TRANSPORT_FAILURE,
-    SENSE_KEY_ABORTED_COMMAND, SENSE_KEY_DATA_PROTECT, SENSE_KEY_HARDWARE_ERROR,
-    SENSE_KEY_ILLEGAL_REQUEST, SENSE_KEY_MEDIUM_ERROR, SENSE_KEY_NOT_READY,
-    SENSE_KEY_RECOVERED_ERROR, SENSE_KEY_UNIT_ATTENTION, ScsiResult, ScsiSense, ScsiTransport,
+    SENSE_KEY_HARDWARE_ERROR, SENSE_KEY_ILLEGAL_REQUEST, SENSE_KEY_MEDIUM_ERROR,
+    SENSE_KEY_NOT_READY, SENSE_KEY_UNIT_ATTENTION, ScsiResult, ScsiSense, ScsiTransport,
 };
 
 // A scripted ScsiTransport. Each `execute()` consumes the next entry from `script` and returns
@@ -99,7 +98,7 @@ fn check_cond(sense_key: u8) -> MockOutcome {
     }
 }
 
-// ── 1. Healthy read ───────────────────────────────────────────────────────
+// ── Healthy read ───────────────────────────────────────────────────────
 
 #[test]
 fn test_healthy_inquiry_returns_ok_with_full_transfer() {
@@ -121,7 +120,7 @@ fn test_healthy_inquiry_returns_ok_with_full_transfer() {
     assert_eq!(r.firmware, "1.00");
 }
 
-// ── 2. Transport-level failure: no SCSI status, no sense data ─────────────
+// ── Transport-level failure: no SCSI status, no sense data ─────────────
 
 #[test]
 fn test_transport_failure_surfaces_with_sense_none() {
@@ -136,10 +135,6 @@ fn test_transport_failure_surfaces_with_sense_none() {
         err.scsi_sense().is_none(),
         "transport failure has no sense data"
     );
-    assert!(
-        !err.is_marginal_read(),
-        "transport failure must not be classified as marginal-read"
-    );
     match err {
         Error::ScsiError { status, sense, .. } => {
             assert_eq!(status, SCSI_STATUS_TRANSPORT_FAILURE);
@@ -149,7 +144,7 @@ fn test_transport_failure_surfaces_with_sense_none() {
     }
 }
 
-// ── 3. CHECK CONDITION + ILLEGAL REQUEST ──────────────────────────────────
+// ── CHECK CONDITION + ILLEGAL REQUEST ──────────────────────────────────
 
 #[test]
 fn test_check_cond_illegal_request_carries_sense() {
@@ -159,11 +154,10 @@ fn test_check_cond_illegal_request_carries_sense() {
     let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
     assert_eq!(sense.sense_key, SENSE_KEY_ILLEGAL_REQUEST);
     assert!(sense.is_illegal_request());
-    assert!(!err.is_marginal_read(), "ILLEGAL REQUEST is not marginal");
     assert!(!err.is_scsi_transport_failure());
 }
 
-// ── 4. CHECK CONDITION + NOT READY (drive_has_disc relies on this) ────────
+// ── CHECK CONDITION + NOT READY (drive_has_disc relies on this) ────────
 
 #[test]
 fn test_check_cond_not_ready_predicate() {
@@ -172,98 +166,31 @@ fn test_check_cond_not_ready_predicate() {
 
     let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
     assert!(sense.is_not_ready(), "sense_key 2 ⇒ is_not_ready");
-    assert!(
-        err.is_marginal_read(),
-        "NOT READY is marginal (BU40N returns this for bad sectors)"
-    );
 }
 
-// ── 5. CHECK CONDITION + MEDIUM ERROR (canonical marginal-read) ───────────
+// ── CHECK CONDITION + HARDWARE ERROR ───────────────────────────────────────────────
 
 #[test]
-fn test_check_cond_medium_error_is_marginal() {
-    let mut transport = MockTransport::new(vec![check_cond(SENSE_KEY_MEDIUM_ERROR)]);
-    let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
-
-    let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
-    assert!(sense.is_medium_error());
-    assert!(sense.is_marginal());
-    assert!(
-        err.is_marginal_read(),
-        "MEDIUM ERROR is the canonical marginal-read signal"
-    );
-}
-
-// ── 6. CHECK CONDITION + ABORTED COMMAND (also marginal) ──────────────────
-
-#[test]
-fn test_check_cond_aborted_command_is_marginal() {
-    let mut transport = MockTransport::new(vec![check_cond(SENSE_KEY_ABORTED_COMMAND)]);
-    let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
-
-    let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
-    assert!(sense.is_aborted_command());
-    assert!(err.is_marginal_read(), "ABORTED COMMAND is marginal");
-}
-
-// ── 7. CHECK CONDITION + RECOVERED ERROR (drive recovered; marginal) ──────
-
-#[test]
-fn test_check_cond_recovered_error_is_marginal() {
-    let mut transport = MockTransport::new(vec![check_cond(SENSE_KEY_RECOVERED_ERROR)]);
-    let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
-    assert!(
-        err.is_marginal_read(),
-        "RECOVERED ERROR is treated as marginal (drive recovered, retry-friendly class)"
-    );
-}
-
-// ── 8. CHECK CONDITION + HARDWARE ERROR (NOT marginal — bail) ─────────────
-
-#[test]
-fn test_check_cond_hardware_error_not_marginal() {
+fn test_check_cond_hardware_error_predicate() {
     let mut transport = MockTransport::new(vec![check_cond(SENSE_KEY_HARDWARE_ERROR)]);
     let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
 
     let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
     assert!(sense.is_hardware_error());
-    assert!(
-        !err.is_marginal_read(),
-        "HARDWARE ERROR must not be marginal — drive failing, retry can't help"
-    );
 }
 
-// ── 9. CHECK CONDITION + DATA PROTECT (NOT marginal — bail) ───────────────
+// ── CHECK CONDITION + UNIT ATTENTION ───────────────────────────────────
 
 #[test]
-fn test_check_cond_data_protect_not_marginal() {
-    let mut transport = MockTransport::new(vec![check_cond(SENSE_KEY_DATA_PROTECT)]);
-    let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
-
-    let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
-    assert!(sense.is_data_protect());
-    assert!(
-        !err.is_marginal_read(),
-        "DATA PROTECT (AACS / region) must not be marginal — retry can't help"
-    );
-}
-
-// ── 10. CHECK CONDITION + UNIT ATTENTION (NOT marginal — caller rescans) ──
-
-#[test]
-fn test_check_cond_unit_attention_not_marginal() {
+fn test_check_cond_unit_attention_predicate() {
     let mut transport = MockTransport::new(vec![check_cond(SENSE_KEY_UNIT_ATTENTION)]);
     let err = libfreemkv::scsi::inquiry(&mut transport).unwrap_err();
 
     let sense = err.scsi_sense().expect("CHECK CONDITION must carry sense");
     assert!(sense.is_unit_attention());
-    assert!(
-        !err.is_marginal_read(),
-        "UNIT ATTENTION must not be marginal — caller should rescan, not retry"
-    );
 }
 
-// ── 11. ASC/ASCQ propagate from sense buffer to ScsiError.sense ───────────
+// ── ASC/ASCQ propagate from sense buffer to ScsiError.sense ───────────
 
 #[test]
 fn test_asc_ascq_round_trip_through_error() {
@@ -284,7 +211,7 @@ fn test_asc_ascq_round_trip_through_error() {
     assert_eq!(sense.ascq, 0x05);
 }
 
-// ── 13. Error::Display does not leak English in the SCSI variant ──────────
+// ── Error::Display does not leak English in the SCSI variant ──────────
 // Library rule: no English in error display, only "E{code}" + structured data.
 // Guards the SCSI variant since it's the most-emitted error in the rip path.
 
@@ -317,7 +244,7 @@ fn test_scsi_error_display_format_is_codes_only() {
     }
 }
 
-// ── 14. Transport-failure Display omits sense fields ──────────────────────
+// ── Transport-failure Display omits sense fields ──────────────────────
 
 #[test]
 fn test_scsi_transport_failure_display_short_form() {

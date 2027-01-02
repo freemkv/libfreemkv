@@ -939,7 +939,7 @@ impl ScsiTransport for SgIoTransport {
 
         // SCSI-level failure: non-zero status (typically CHECK CONDITION).
         // Parse the full SPC-4 sense triple so callers can route on
-        // `ScsiSense::is_medium_error()` etc.
+        // `ScsiSense::is_not_ready()` etc.
         if hdr.status != 0 {
             let parsed = super::sense_for_status(hdr.status, &sense, hdr.sb_len_wr);
             self.last_progress =

@@ -1,14 +1,12 @@
-//! Reads a disc's AACS key-input files from an image, a folder or a drive.
+//! Reads a disc's AACS key-input files from an image.
 
 use super::{Disc, ScanReads, encrypt};
-use crate::consts::SECTOR_BYTES;
-use crate::drive::Drive;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::sector::SectorSource;
 use crate::udf;
 
 impl Disc {
-    // Reads a disc's AACS key-input files from an image or a folder.
+    // Reads a disc's AACS key-input files from an image.
     pub(crate) fn read_aacs_inputs_from_reader(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -18,7 +16,7 @@ impl Disc {
         reads.verdict(inputs)
     }
 
-    // (Unit_Key_RO.inf, MKB) raw bytes and the AACS major version, for images and drives alike.
+    // (Unit_Key_RO.inf, MKB) raw bytes and the AACS major version.
     fn read_key_files(
         reader: &mut dyn SectorSource,
         udf_fs: &udf::UdfFs,
@@ -102,53 +100,5 @@ impl Disc {
         let mut reader = crate::io::file_sector_source::FileSectorSource::open(iso_path)?;
         let udf_fs = udf::read_filesystem(&mut reader)?;
         Self::read_aacs_inputs_from_reader(&mut reader, &udf_fs)
-    }
-
-    /// Same as [`Disc::read_aacs_inputs`] but over an extracted disc FOLDER.
-    ///
-    /// `dirimage` builds a UDF volume over the folder, so the files are read exactly as from an ISO.
-    pub fn read_aacs_inputs_from_dir(dir: &std::path::Path) -> Result<(Vec<u8>, Vec<u8>, u8)> {
-        let mut reader = crate::dirimage::DirImage::open(dir)?;
-        let udf_fs = udf::read_filesystem(&mut reader)?;
-        Self::read_aacs_inputs_from_reader(&mut reader, &udf_fs)
-    }
-
-    /// Same as [`Disc::read_aacs_inputs`] but reads from a live drive. The
-    /// out-of-band Unit Key path fetches the disc's key files from the drive,
-    /// resolves a key from them however it likes, through
-    /// [`KeyRing`](crate::keys::KeyRing). These files are plaintext UDF metadata — no
-    /// AACS handshake or keys are required to read them.
-    pub fn read_aacs_inputs_from_drive(drive: &mut Drive) -> Result<(Vec<u8>, Vec<u8>, u8)> {
-        // The wired key may be another disc's, and key files are never bus-encrypted.
-        let wired = drive.take_bus_stage();
-        let inputs = Self::key_inputs_live(drive);
-        drive.restore_bus_stage(wired);
-        inputs
-    }
-
-    fn key_inputs_live(drive: &mut Drive) -> Result<(Vec<u8>, Vec<u8>, u8)> {
-        let capacity = Self::anchor_capacity(drive)?;
-        let (mut reader, udf_fs) = Self::open_udf(drive, capacity)?;
-        let mut reads = ScanReads::buffered(&mut reader);
-        let inputs = Self::read_key_files(&mut reads, &udf_fs);
-        reads.verdict(inputs)
-    }
-
-    // The size a mount needs to find a backup anchor; 0, with no READ CAPACITY, when sector 256
-    // holds the anchor. `Err` for a Stop, or a drive that is dead at sector 256. Asked once: a
-    // drive that does not tell its size is mounted without it, and the mount reports a dead one.
-    fn anchor_capacity(drive: &mut Drive) -> Result<u32> {
-        let mut sector = [0u8; SECTOR_BYTES];
-        let mut reads = ScanReads::new(drive);
-        let got = reads.read_sectors(crate::udf::ANCHOR_LBA, 1, &mut sector, true);
-        match reads.verdict(got) {
-            Err(e) if crate::whole_disc::fatal(&e) => return Err(e),
-            Ok(n) if n >= sector.len() && crate::udf::has_anchor_tag(&sector) => return Ok(0),
-            _ => {}
-        }
-        match Self::read_capacity(drive) {
-            Err(Error::Halted) => Err(Error::Halted),
-            got => Ok(got.unwrap_or(0)),
-        }
     }
 }

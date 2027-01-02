@@ -391,7 +391,7 @@ fn sha256(tag: &[u8], bytes: &[u8]) -> [u8; 32] {
 }
 
 impl KeyRing {
-    /// Acquire the keys `ev.scope()` needs, once, before any output (KU §2.3): the only code
+    /// Acquire the keys the scope of `ev` needs, once, before any output (KU §2.3): the only code
     /// that asks a [`crate::KeySource`]; every source `sources` builds is dropped before this
     /// returns (LK7). `sampler` reads the pieces from the same raw source. Content the
     /// format's own detector reads in the clear asks no source, whatever key files it declares.

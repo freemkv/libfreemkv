@@ -20,7 +20,7 @@ pub(super) struct MetadataMirror {
 pub(crate) const ANCHOR_LBA: u32 = 256;
 
 /// Whether `sector` starts with the anchor's descriptor tag (2).
-pub(crate) fn has_anchor_tag(sector: &[u8]) -> bool {
+fn has_anchor_tag(sector: &[u8]) -> bool {
     sector.starts_with(&[2, 0])
 }
 

@@ -134,14 +134,6 @@ pub struct StdioStream {
 }
 
 impl StdioStream {
-    /// Create a stdio stream for reading (stdin).
-    pub fn input() -> Self {
-        Self::from_reader(Box::new(crate::sector::stage::Stage::lazy(
-            io::stdin(),
-            false,
-        )))
-    }
-
     // The `stdio://` input of a run: ciphertext passes when `raw`.
     pub(crate) fn input_staged(raw: bool, halt: Halt) -> io::Result<Self> {
         #[cfg(test)]
@@ -248,11 +240,6 @@ impl StdioStream {
 }
 
 impl StdioStream {
-    /// The title being read or written (both directions open this type).
-    pub fn info(&self) -> &crate::disc::DiscTitle {
-        &self.disc_title
-    }
-
     // Read the FMKV header now, so `info()` is the stream's title before the first frame.
     pub(crate) fn prime(&mut self) -> io::Result<()> {
         self.ensure_header_read()
@@ -329,10 +316,6 @@ impl crate::pes::PesSink for StdioStream {
             w.flush()?;
         }
         Ok(())
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.disc_title
     }
 
     fn set_track_timing(

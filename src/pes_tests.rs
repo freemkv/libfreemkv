@@ -51,10 +51,6 @@ impl crate::pes::PesSink for MockStream {
     fn finish(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-
-    fn info(&self) -> &DiscTitle {
-        &self.title
-    }
 }
 
 // A sink implementing only the required methods must get neutral defaults.
@@ -82,7 +78,6 @@ fn counting_stream_sums_writes() {
     }
     assert_eq!(cs.bytes_written(), 6);
     cs.finish().unwrap();
-    let _ = PesSink::info(&cs);
 }
 
 // The 256 MiB frame ceiling applies on write and on read (before any allocation).
@@ -172,10 +167,6 @@ impl crate::pes::PesSink for FailingWriteStream {
 
     fn finish(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-
-    fn info(&self) -> &DiscTitle {
-        &self.title
     }
 }
 

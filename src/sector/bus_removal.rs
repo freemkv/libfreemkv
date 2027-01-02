@@ -111,7 +111,8 @@ pub struct BusMap {
 impl BusMap {
     /// Build from per-file extent lists in file order. Where files overlap
     /// (SSIF re-lists m2ts extents), the earlier span keeps the sectors.
-    pub fn from_files(files: Vec<Vec<(u32, u32)>>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_files(files: Vec<Vec<(u32, u32)>>) -> Self {
         let files = files
             .into_iter()
             .map(|f| f.into_iter().map(|(l, c)| (Some(l), c)).collect())
@@ -184,12 +185,14 @@ impl BusMap {
     }
 
     /// Each range as its own unit-aligned file.
-    pub fn from_ranges(ranges: &[(u32, u32)]) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_ranges(ranges: &[(u32, u32)]) -> Self {
         Self::from_files(ranges.iter().map(|&r| vec![r]).collect())
     }
 
     /// Merged `(start_lba, sector_count)` coverage.
-    pub fn covered_ranges(&self) -> Vec<(u32, u32)> {
+    #[cfg(test)]
+    pub(crate) fn covered_ranges(&self) -> Vec<(u32, u32)> {
         let r: Vec<(u32, u32)> = self.spans.iter().map(|s| (s.lba, s.count)).collect();
         crate::udf::merge_ranges(&r)
     }

@@ -262,8 +262,8 @@ mod sense_family_tests;
 /// Decoded SPC-4 sense triple — the precise reason a SCSI command failed.
 ///
 /// Returned by `parse_sense` and embedded inside [`Error::ScsiError`]
-/// (`sense: Option<ScsiSense>`). Predicate methods (`is_medium_error`,
-/// `is_unit_attention`, `is_marginal`, …) read more fluently than raw
+/// (`sense: Option<ScsiSense>`). Predicate methods (`is_not_ready`,
+/// `is_unit_attention`, …) read more fluently than raw
 /// `sense_key` comparisons at call sites.
 ///
 /// `Default::default()` and [`ScsiSense::NONE`] both produce the all-zero
@@ -290,28 +290,6 @@ impl ScsiSense {
         ascq: 0,
     };
 
-    /// `true` when the sense key indicates a *marginal-read* failure — one where a retry or
-    /// smaller-granularity read sometimes succeeds: MEDIUM ERROR, NOT READY (dominant on
-    /// BU40N), ABORTED COMMAND, RECOVERED ERROR, or NO SENSE. `false` for HARDWARE ERROR, DATA
-    /// PROTECT, UNIT ATTENTION, ILLEGAL REQUEST, BLANK CHECK, and unknown keys. Used by
-    /// [`Error::is_marginal_read`] / the recovery-copy hysteresis dispatch.
-    pub fn is_marginal(&self) -> bool {
-        matches!(
-            self.sense_key,
-            SENSE_KEY_NO_SENSE
-                | SENSE_KEY_RECOVERED_ERROR
-                | SENSE_KEY_NOT_READY
-                | SENSE_KEY_MEDIUM_ERROR
-                | SENSE_KEY_ABORTED_COMMAND
-        )
-    }
-
-    /// `true` if `sense_key == MEDIUM ERROR (3)` — canonical "bad sector"
-    /// signal from the drive.
-    pub fn is_medium_error(&self) -> bool {
-        self.sense_key == SENSE_KEY_MEDIUM_ERROR
-    }
-
     /// `true` if `sense_key == HARDWARE ERROR (4)` — drive itself is
     /// failing. Not recoverable by retry.
     pub fn is_hardware_error(&self) -> bool {
@@ -332,12 +310,6 @@ impl ScsiSense {
         self.sense_key == SENSE_KEY_UNIT_ATTENTION
     }
 
-    /// `true` if `sense_key == DATA PROTECT (7)` — read blocked by
-    /// AACS / region / write-protect. Retry won't help.
-    pub fn is_data_protect(&self) -> bool {
-        self.sense_key == SENSE_KEY_DATA_PROTECT
-    }
-
     /// `true` if `sense_key == ILLEGAL REQUEST (5)` — typically a bug
     /// in the CDB we sent (LBA out of range, reserved bit, etc.). Don't
     /// retry.
@@ -353,12 +325,6 @@ impl ScsiSense {
     /// never collapse it to "unencrypted".
     pub fn is_css_locked(&self) -> bool {
         self.sense_key == SENSE_KEY_ILLEGAL_REQUEST && self.asc == 0x6F && self.ascq == 0x03
-    }
-
-    /// `true` if `sense_key == ABORTED COMMAND (B)` — transient; one
-    /// retry is usually safe.
-    pub fn is_aborted_command(&self) -> bool {
-        self.sense_key == SENSE_KEY_ABORTED_COMMAND
     }
 }
 
