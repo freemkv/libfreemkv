@@ -3104,7 +3104,7 @@ fn a_clear_vob_set_with_an_unreadable_key_sample_copies_with_holes() {
     assert!(!res.complete);
     assert!(
         ev.iter().any(|e| e.level == tracing::Level::WARN
-            && e.target == "freemkv::css"
+            && e.target == "css"
             && e.field("file") == Some("VTS_01_1.VOB")),
         "{ev:?}"
     );

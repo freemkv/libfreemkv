@@ -17,6 +17,9 @@ use std::sync::Arc;
 use super::SectorSource;
 use super::deferred::{Blanked, UNIT_SECTORS};
 
+// Runs of sectors, each a first sector and a count.
+type Spans = Vec<(u32, u32)>;
+
 /// Decorator: read from `inner`, then run the configured
 /// AACS / CSS decrypt over the bytes that landed in `buf`.
 ///
@@ -66,7 +69,7 @@ pub struct DecryptingSectorSource<S: SectorSource> {
     /// loose file no key is searched for: clear packs with stray bits pass, else it is refused.
     watch_css: bool,
     /// The title's extents, for a scan from a scrambled pack its clear sample did not reach.
-    css_rest: Option<(Vec<(u32, u32)>, u16, crate::Halt)>,
+    css_rest: Option<(Spans, u16, crate::Halt)>,
     /// The rest of the title is scanned for packs nothing could judge while no more of its
     /// sectors than this are left: past those the last scan may have tried.
     css_scan_below: u64,

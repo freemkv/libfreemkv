@@ -99,7 +99,7 @@ fn a_disc_derived_playlist_name_is_escaped_in_the_log_not_written_verbatim() {
     });
     let playlist: Vec<&str> = events
         .iter()
-        .filter(|e| e.target.starts_with("libfreemkv::labels"))
+        .filter(|e| e.target.starts_with("titles::labels"))
         .filter_map(|e| e.field("playlist"))
         .filter(|v| v.contains(LOG_INJECTION_SENTINEL))
         .collect();

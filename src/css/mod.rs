@@ -25,7 +25,6 @@ use crate::halt::Halt;
 use crate::progress::Heartbeat;
 use crate::sector::{SectorSource, for_crates};
 use std::io;
-use std::sync::atomic::AtomicBool;
 
 // The reader of a key search. A long one over a damaged disc stays visible in the log: it beats
 // `freemkv::heartbeat` ("css_crack").
@@ -71,10 +70,6 @@ impl ::udf::SectorRead for Searching<'_> {
     }
 }
 
-fn flag(halt: Option<&Halt>) -> Option<&AtomicBool> {
-    halt.map(|h| &**h.as_arc())
-}
-
 /// `extents` as the crate takes them: first sector and count.
 pub(crate) fn spans(extents: &[Extent]) -> Vec<(u32, u32)> {
     let span = |e: &Extent| (e.start_lba, e.sector_count);
@@ -91,7 +86,8 @@ pub(crate) fn crack_key_scan(
 ) -> Scan {
     let mut reader = Searching::new(reader, budget);
     let spans = spans(extents);
-    let mut scan = ::css::crack_key_scan(&mut reader, &spans, batch_sectors, flag(halt), budget);
+    let stop = || halt.is_some_and(Halt::is_cancelled);
+    let mut scan = ::css::crack_key_scan(&mut reader, &spans, batch_sectors, Some(&stop), budget);
     if matches!(&scan.outcome, CrackOutcome::Unreadable(e) if is_halt(e)) {
         scan.outcome = CrackOutcome::Halted;
     }
@@ -106,7 +102,8 @@ pub(crate) fn crack_rest(
     halt: Option<&Halt>,
 ) -> ::css::Result<Search> {
     let mut reader = Searching::new(reader, MAX_TRIES);
-    ::css::crack_rest(&mut reader, spans, batch_sectors, flag(halt))
+    let stop = || halt.is_some_and(Halt::is_cancelled);
+    ::css::crack_rest(&mut reader, spans, batch_sectors, Some(&stop))
 }
 
 /// The title keys of a whole DVD, from its own sectors.
@@ -117,7 +114,8 @@ pub(crate) fn disc_keys(
 ) -> crate::error::Result<DiscKeys> {
     // How much it reads in all is not known: 0.
     let mut reader = Searching::new(reader, 0);
-    Ok(DiscKeys::new(fs, &mut reader, flag(halt))?)
+    let stop = || halt.is_some_and(Halt::is_cancelled);
+    Ok(DiscKeys::new(fs, &mut reader, Some(&stop))?)
 }
 
 // A DVD title's key when the caller supplied none: [`crack_title_key`] over its extents. A

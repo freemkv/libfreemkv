@@ -326,7 +326,7 @@ fn sample_read_errors_locked_reads_and_halt() {
     let r = sample_scrambled(&mut src, &[(0, 2000)], None);
     assert!(r.as_ref().is_err_and(|e| is_read(e, Fault::Ended)), "{r:?}");
 
-    let stop = AtomicBool::new(true);
+    let stop = || true;
     let mut src = SampleSource::new(2000, never);
     let r = sample_scrambled(&mut src, &[(0, 2000)], Some(&stop));
     assert!(matches!(r, Err(Error::Stopped)), "{r:?}");

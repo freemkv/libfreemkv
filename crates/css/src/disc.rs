@@ -10,7 +10,6 @@ use crate::verify::{
 };
 use crate::{crack_buffer, crack_pack_at, descramble_checked, descramble_region, scrambled_at};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicBool;
 use udf::{DirEntry, Fault, MAX_WALK_RANGES, SectorRead, UdfFs};
 
 // Looks for the title key of a file, in the sectors it is given.
@@ -95,7 +94,12 @@ impl DiscKeys {
     /// 3. any other key recovered on the disc, before or after it, that verifies, nearest VTS first.
     ///
     /// A file left without one is settled as read: keyed, counted, passed or [`Error::NoKey`].
-    pub fn new(fs: &UdfFs, reader: &mut dyn SectorRead, stop: Option<&AtomicBool>) -> Result<Self> {
+    /// `stop` is asked before each read.
+    pub fn new(
+        fs: &UdfFs,
+        reader: &mut dyn SectorRead,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Result<Self> {
         fn collect<'a>(dir: &'a DirEntry, out: &mut BTreeMap<(u8, String), Vec<&'a DirEntry>>) {
             for entry in &dir.entries {
                 if entry.is_dir {
@@ -773,7 +777,7 @@ fn key_group(
     groups: &[Group],
     group: &Group,
     reader: &mut dyn SectorRead,
-    stop: Option<&AtomicBool>,
+    stop: Option<&dyn Fn() -> bool>,
     left: &mut u32,
 ) -> Result<Keyed> {
     let obvious = group.relative.and_then(|r| groups[r].key);
@@ -905,7 +909,7 @@ fn refuse(group: &Group) -> Error {
 fn sample_scrambled(
     reader: &mut dyn SectorRead,
     spans: &[(u32, u32)],
-    stop: Option<&AtomicBool>,
+    stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<u8>> {
     let batch = u32::from(CRACK_BATCH_SECTORS);
     let total: u64 = spans.iter().map(|&(_, count)| u64::from(count)).sum();

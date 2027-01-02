@@ -3,7 +3,6 @@
 use crate::error::{Error, Result};
 use crate::{crack_pack_at, scrambled_at, verify};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use udf::{Fault, SectorRead};
 
 // Consecutive CSS-locked reads before the crack scan early-bails, instead of grinding the full
@@ -46,7 +45,7 @@ pub enum CrackOutcome {
     ScrambledUncracked,
     /// Reading is over ([`Fault::Ended`]), or more failed than was read and none was scrambled.
     Unreadable(io::Error),
-    /// The caller's stop flag was set.
+    /// The caller's `stop` said so.
     Halted,
 }
 
@@ -112,12 +111,12 @@ pub struct Search {
 }
 
 /// The key of packs met past a clear sample, searched for in `spans`, from there on. `Err` when
-/// reading is over or `stop` was set.
+/// reading is over or `stop` says so.
 pub fn crack_rest(
     reader: &mut dyn SectorRead,
     spans: &[(u32, u32)],
     batch_sectors: u16,
-    stop: Option<&AtomicBool>,
+    stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Search> {
     let scan = crack_key_scan(reader, spans, batch_sectors, stop, MAX_TRIES);
     let key = match scan.outcome {
@@ -186,12 +185,12 @@ const SCAN_PACKS: usize = 64;
 /// and a count, and ends at the first pack whose key the known-plaintext attack gives.
 /// `batch_sectors` is what the source takes in one read.
 ///
-/// "Encrypted, but no key" must become an error, never plaintext. `stop` is polled before each read.
+/// "Encrypted, but no key" must become an error, never plaintext. `stop` is asked before each read.
 pub fn crack_key_scan(
     reader: &mut dyn SectorRead,
     spans: &[(u32, u32)],
     batch_sectors: u16,
-    stop: Option<&AtomicBool>,
+    stop: Option<&dyn Fn() -> bool>,
     budget: u32,
 ) -> Scan {
     #[cfg(any(test, feature = "test-util"))]
@@ -339,8 +338,8 @@ pub fn crack_key_scan(
     }
 }
 
-pub(crate) fn stopped(stop: Option<&AtomicBool>) -> bool {
-    stop.is_some_and(|s| s.load(Ordering::Acquire))
+pub(crate) fn stopped(stop: Option<&dyn Fn() -> bool>) -> bool {
+    stop.is_some_and(|stop| stop())
 }
 
 #[cfg(test)]

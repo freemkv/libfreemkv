@@ -37,9 +37,6 @@ impl Scratch {
         let mut f = std::fs::File::create(&p).unwrap();
         f.write_all(bytes).unwrap();
     }
-    fn dir(&self, rel: &str) {
-        std::fs::create_dir_all(self.0.join(rel)).unwrap();
-    }
 }
 
 impl Drop for Scratch {

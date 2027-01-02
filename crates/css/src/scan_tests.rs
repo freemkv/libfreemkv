@@ -1,9 +1,10 @@
 use super::*;
 use crate::test_util::{crackable_sector, dvd_pack_header};
 use crate::{descramble_sector, lfsr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use udf::fixture::{FaultyDisc, MemDisc, failed, meant};
 
-// The key a scan with no stop flag gives, if any.
+// The key a scan that nothing stops gives, if any.
 fn crack_key(
     reader: &mut dyn SectorRead,
     extents: &[(u32, u32)],
@@ -20,7 +21,7 @@ fn crack_key_outcome(
     reader: &mut dyn SectorRead,
     extents: &[(u32, u32)],
     batch_sectors: u16,
-    stop: Option<&AtomicBool>,
+    stop: Option<&dyn Fn() -> bool>,
 ) -> CrackOutcome {
     crack_key_scan(reader, extents, batch_sectors, stop, MAX_TRIES).outcome
 }
@@ -556,7 +557,12 @@ fn a_halted_scan_is_not_unencrypted() {
     }
     let stop = AtomicBool::new(false);
     let ext = [(100, 64)];
-    let out = crack_key_outcome(&mut ClearThenStop(&stop), &ext, 16, Some(&stop));
+    let out = crack_key_outcome(
+        &mut ClearThenStop(&stop),
+        &ext,
+        16,
+        Some(&|| stop.load(Ordering::Acquire)),
+    );
     assert!(matches!(out, CrackOutcome::Halted), "got {out:?}");
 }
 
