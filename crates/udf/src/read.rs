@@ -42,6 +42,8 @@ pub enum Fault {
     Sector,
     /// Only this sector, but the drive gave no answer, which may have cost a long timeout.
     NoAnswer,
+    /// The drive refuses this sector: the disc's copy protection has not been opened.
+    Locked,
     /// Not the sector's fault (drive not ready, failed call on a file); ends a folder walk.
     Source,
     /// Reading is over: stopped, or the source is gone.

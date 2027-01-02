@@ -123,3 +123,19 @@ fn a_bad_sector_costs_itself() {
     assert_eq!(cost(|| disc_read(Some(2), Some(3)), 0), Cost::Sector);
     assert_eq!(cost(|| disc_read(None, Some(3)), 0), Cost::Sector);
 }
+
+// The key search of a DVD tells a shut gate from damage by this.
+#[test]
+fn a_sector_the_drive_locks_costs_itself() {
+    let locked = || Error::DiscRead {
+        sector: 0,
+        status: Some(2),
+        sense: Some(ScsiSense {
+            sense_key: 5,
+            asc: 0x6F,
+            ascq: 3,
+        }),
+    };
+    assert_eq!(cost(locked, 0), Cost::Sector);
+    assert_eq!(super::fault(&disc(), &locked().into()), udf::Fault::Locked);
+}

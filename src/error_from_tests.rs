@@ -69,3 +69,19 @@ fn an_error_of_titles_keeps_the_code_it_always_had() {
         assert_eq!(Error::from(error).code(), code, "{text}");
     }
 }
+
+#[test]
+fn an_error_of_css_keeps_the_code_it_always_had() {
+    use ::css::Error as C;
+    let read = |e: Error| C::Udf(udf::Error::Read(e.into()));
+    for (error, code) in [
+        (C::NoKey, E_WHOLE_DISC_KEY_MISSING),
+        (C::Stopped, E_HALTED),
+        (C::Udf(udf::Error::Damaged { lba: 7 }), E_DISC_READ),
+        (read(Error::Halted), E_HALTED),
+        (read(Error::SourceTerminated), E_SOURCE_TERMINATED),
+    ] {
+        let text = format!("{error:?}");
+        assert_eq!(Error::from(error).code(), code, "{text}");
+    }
+}

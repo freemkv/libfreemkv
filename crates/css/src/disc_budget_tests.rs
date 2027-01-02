@@ -1,5 +1,7 @@
 use super::*;
-use crate::udf::fixture::{
+use crate::test_util::{checkable_sectors, sector};
+use std::io;
+use udf::fixture::{
     MemDisc, PART_START, build_file_icb_ads, build_udf_skeleton, dir_at, file, lay_dir,
 };
 
@@ -8,25 +10,23 @@ struct CountingDisc {
     reads: Vec<u32>,
 }
 
-impl SectorSource for CountingDisc {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        self.reads.extend(lba..lba + u32::from(count));
-        self.inner.read_sectors(lba, count, buf, recovery)
+impl SectorRead for CountingDisc {
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> io::Result<usize> {
+        self.reads.extend(lba..lba + (buf.len() / 2048) as u32);
+        self.inner.read_sectors(lba, buf, retry)
     }
 }
 
-fn parsed(files: Vec<crate::udf::fixture::FileSpec>) -> (UdfFs, CountingDisc) {
+fn parsed(files: Vec<udf::fixture::FileSpec>) -> (UdfFs, CountingDisc) {
     parsed_with(files, |_| {})
 }
 
 fn parsed_with(
-    files: Vec<crate::udf::fixture::FileSpec>,
+    files: Vec<udf::fixture::FileSpec>,
     prepare: impl FnOnce(&mut CountingDisc),
 ) -> (UdfFs, CountingDisc) {
     let mut inner = MemDisc::new();
@@ -37,7 +37,7 @@ fn parsed_with(
         reads: vec![],
     };
     prepare(&mut disc);
-    let fs = crate::udf::read_filesystem(&mut disc).expect("parse UDF tree");
+    let fs = udf::read_filesystem(&mut disc).expect("parse UDF tree");
     disc.reads.clear();
     (fs, disc)
 }
@@ -96,18 +96,14 @@ fn many_aliases_expand_a_terminating_icb_once() {
     );
 }
 
-fn fragmented_files(
-    groups: u32,
-    files_per_group: u32,
-    title: bool,
-) -> Vec<crate::udf::fixture::FileSpec> {
+fn fragmented_files(groups: u32, files_per_group: u32, title: bool) -> Vec<udf::fixture::FileSpec> {
     let ads: Vec<_> = (0..200).map(|i| (10_000 + i * 2, 2048)).collect();
     (1..=groups)
         .flat_map(|group| {
             let ads = &ads;
             (0..files_per_group).map(move |i| {
                 let name = format!("VTS_{group:02}_alias{i:04}_{}.VOB", u8::from(title));
-                crate::udf::fixture::file_ads(&name, 1000 + group * 500 + i, ads, false)
+                udf::fixture::file_ads(&name, 1000 + group * 500 + i, ads, false)
             })
         })
         .collect()
@@ -116,8 +112,11 @@ fn fragmented_files(
 fn assert_budget_error(fs: &UdfFs, disc: &mut CountingDisc) {
     let result = DiscKeys::new(fs, disc, None);
     assert!(
-        matches!(result, Err(Error::DiscRead { sector, status: None, sense: None }) if sector == u64::from(PART_START)),
-        "aggregate extent budget must fail with a metadata DiscRead error"
+        matches!(
+            result,
+            Err(Error::Udf(udf::Error::Damaged { lba: PART_START }))
+        ),
+        "aggregate extent budget must fail with a metadata read error"
     );
 }
 
@@ -161,7 +160,7 @@ fn aliases_preserve_title_eligibility_and_title_traversal_order() {
             .collect();
         assert_eq!(data_reads, [PART_START + 10_000, PART_START + 9000]);
         assert_eq!(keys.groups[0].spans.len(), 2);
-        assert!(matches!(keys.groups[0].keys, DecryptKeys::None));
+        assert!(keys.groups[0].key.is_none());
     }
 }
 
@@ -171,11 +170,7 @@ fn small_fragmented_clear_dvd_keeps_all_spans() {
     let keys = DiscKeys::new(&fs, &mut disc, None).unwrap();
     assert_eq!(keys.groups.len(), 2);
     assert!(keys.groups.iter().all(|group| group.spans.len() == 600));
-    assert!(
-        keys.groups
-            .iter()
-            .all(|group| matches!(group.keys, DecryptKeys::None))
-    );
+    assert!(keys.groups.iter().all(|group| group.key.is_none()));
 }
 
 #[test]
@@ -255,15 +250,13 @@ struct AllScrambled {
     pack: Vec<u8>,
 }
 
-impl SectorSource for AllScrambled {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        let n = self.disc.read_sectors(lba, count, buf, recovery)?;
+impl SectorRead for AllScrambled {
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> io::Result<usize> {
+        let n = self.disc.read_sectors(lba, buf, retry)?;
         for (at, sect) in (lba..).zip(buf[..n].chunks_mut(2048)) {
             if at >= PART_START + 100_000 {
                 sect.copy_from_slice(&self.pack);
@@ -276,10 +269,10 @@ impl SectorSource for AllScrambled {
 #[test]
 fn uncracked_groups_share_one_scan_budget() {
     let (fs, disc) = three_large_sets();
-    let pack = crate::css::checkable_sectors(&super::tests::B, 1, 1).0;
+    let pack = checkable_sectors(&super::tests::B, 1, 1).0;
     let mut source = AllScrambled { disc, pack };
     let r = DiscKeys::new(&fs, &mut source, None);
-    assert!(matches!(r.err(), Some(Error::WholeDiscKeyMissing)));
+    assert!(matches!(r.err(), Some(Error::NoKey)));
     let read = data_reads(&source.disc);
     assert!(read <= 53_000 + 3 * 2 * 512, "{read} sectors read");
 }
@@ -306,41 +299,37 @@ fn hidden_vobs() -> DiscKeys {
 
 #[test]
 fn packs_of_a_vob_the_list_hides_are_keyed_or_blanked() {
-    use super::tests::{B, C, sector};
+    use super::tests::{B, C};
     let at = PART_START + 50_000;
 
     let (mut buf, plain) = sector(&B, true);
-    hidden_vobs()
-        .decrypt(at, &mut buf, &mut DecryptKeys::None)
-        .unwrap();
+    hidden_vobs().decrypt(at, &mut buf, &mut None).unwrap();
     assert!(buf == plain, "a pack that cracks is descrambled");
 
     let mut css = hidden_vobs();
     let (mut buf, _) = sector(&C, false);
-    let mut other = DecryptKeys::Css {
-        title_key: super::tests::A,
-    };
+    let mut other = Some(super::tests::A);
     let (r, events) = crate::testlog::capture(|| css.decrypt(at, &mut buf, &mut other));
     r.unwrap();
     assert!(buf == [0; 2048], "no key may garble it");
     assert_eq!(css.take_unopened(), 1);
     let warns = events
         .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::css")
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "css")
         .count();
     assert_eq!(warns, 1, "{events:?}");
 }
 
 #[test]
 fn a_scan_for_a_hidden_vob_ends_with_the_disc() {
-    let (wire, _) = super::tests::sector(&super::tests::C, false);
+    let (wire, _) = sector(&super::tests::C, false);
     let at = PART_START + 50_000;
     let mut css = hidden_vobs();
     css.end_at(at + 10);
     let mut scanned = Vec::new();
     let mut buf = wire;
-    css.decrypt_scanning(at, &mut buf, &mut DecryptKeys::None, &mut |gap| {
-        scanned.extend(gap.iter().map(|e| (e.start_lba, e.sector_count)));
+    css.decrypt_scanning(at, &mut buf, None, &mut |gap| {
+        scanned.extend(gap);
         super::tests::found(None)
     })
     .unwrap();
@@ -354,11 +343,9 @@ fn a_second_hidden_vob_gets_a_scan_of_its_own() {
     let at = PART_START + 50_000;
     let mut css = hidden_vobs();
     for (lba, key) in [(at, A), (at + 100, B)] {
-        let (mut buf, plain) = crate::css::checkable_sectors(&key, 8, 1);
-        css.decrypt_scanning(lba, &mut buf, &mut DecryptKeys::None, &mut |_| {
-            super::tests::found(Some(key))
-        })
-        .unwrap();
+        let (mut buf, plain) = checkable_sectors(&key, 8, 1);
+        css.decrypt_scanning(lba, &mut buf, None, &mut |_| super::tests::found(Some(key)))
+            .unwrap();
         assert!(buf == plain, "the VOB at {lba} stays scrambled");
     }
     assert_eq!(css.take_unopened(), 0);
@@ -367,17 +354,15 @@ fn a_second_hidden_vob_gets_a_scan_of_its_own() {
 // Packs of a read that fails are not counted: the read is repeated.
 #[test]
 fn packs_of_a_failed_read_are_counted_once() {
-    use super::tests::{C, found, sector};
+    use super::tests::{C, found};
     // The last sector of the gap before the first listed VOB, then that VOB's own.
     let at = PART_START + 10_010 - 1;
     let wire = [sector(&C, false).0, sector(&C, false).0].concat();
     let mut css = hidden_vobs();
-    let mut other = DecryptKeys::Css {
-        title_key: super::tests::A,
-    };
+    let mut other = Some(super::tests::A);
     for _ in 0..2 {
         // The scan meets enough ciphertext to prove it, and no key.
-        let r = css.decrypt_scanning(at, &mut wire.clone(), &mut other, &mut |_| {
+        let r = css.decrypt_scanning(at, &mut wire.clone(), other.as_mut(), &mut |_| {
             found(None).map(|mut s| {
                 for _ in 0..4 {
                     s.marks.add(Verdict::Fail);
@@ -385,7 +370,7 @@ fn packs_of_a_failed_read_are_counted_once() {
                 s
             })
         });
-        assert!(matches!(r, Err(Error::WholeDiscKeyMissing)), "{r:?}");
+        assert!(matches!(r, Err(Error::NoKey)), "{r:?}");
     }
     css.decrypt(at, &mut wire[..2048].to_vec(), &mut other)
         .unwrap();
@@ -396,14 +381,14 @@ fn packs_of_a_failed_read_are_counted_once() {
 // where its own run shows nothing.
 #[test]
 fn packs_of_a_hidden_vob_before_proven_ciphertext_are_counted() {
-    use super::tests::{B, found, sector};
+    use super::tests::{B, found};
     let mut css = hidden_vobs();
     let (wire, _) = sector(&B, false);
-    let mut other = DecryptKeys::None;
+    let mut other = None;
     let mut scans = 0;
     for at in [PART_START + 50_000, PART_START + 50_010] {
         let mut buf = wire.clone();
-        css.decrypt_scanning(at, &mut buf, &mut other, &mut |_| {
+        css.decrypt_scanning(at, &mut buf, other.as_mut(), &mut |_| {
             scans += 1;
             found(None).map(|mut s| {
                 for _ in 0..4 {
@@ -422,9 +407,9 @@ fn packs_of_a_hidden_vob_before_proven_ciphertext_are_counted() {
 // A key is carried within the gap it opened, never back into an earlier one.
 #[test]
 fn a_hidden_key_does_not_open_an_earlier_gap() {
-    use super::tests::{A, B, C, sector};
+    use super::tests::{A, B, C};
     let mut css = hidden_vobs();
-    let mut other = DecryptKeys::Css { title_key: A };
+    let mut other = Some(A);
     let (mut first, _) = sector(&B, true);
     css.decrypt(PART_START + 50_000, &mut first, &mut other)
         .unwrap();
@@ -437,15 +422,15 @@ fn a_hidden_key_does_not_open_an_earlier_gap() {
 
 #[test]
 fn a_scan_rules_out_only_the_sectors_it_read() {
-    use super::tests::{C, sector};
+    use super::tests::C;
     let (wire, _) = sector(&C, false);
     let (hi, lo) = (PART_START + 50_000, PART_START + 10_012);
     let mut css = hidden_vobs();
     let mut scanned = Vec::new();
     for at in [hi, hi - 3, lo] {
         let mut buf = wire.clone();
-        css.decrypt_scanning(at, &mut buf, &mut DecryptKeys::None, &mut |gap| {
-            scanned.extend(gap.iter().map(|e| (e.start_lba, e.sector_count)));
+        css.decrypt_scanning(at, &mut buf, None, &mut |gap| {
+            scanned.extend(gap);
             super::tests::found(None)
         })
         .unwrap();
@@ -454,8 +439,8 @@ fn a_scan_rules_out_only_the_sectors_it_read() {
 }
 
 // A scan's answer: `key`, met at the `tried`th sector.
-fn met(key: [u8; 5], tried: u32) -> Result<crate::css::Search> {
-    Ok(crate::css::Search {
+fn met(key: [u8; 5], tried: u32) -> Result<Search> {
+    Ok(Search {
         key: Some(key),
         looked: true,
         missed: false,
@@ -471,8 +456,8 @@ fn a_key_a_scan_finds_further_on_is_kept() {
     let mut css = hidden_vobs();
     let mut scans = 0;
     let mut read = |lba: u32, key: [u8; 5], seed: u32| {
-        let (mut buf, plain) = crate::css::checkable_sectors(&key, 8, seed);
-        css.decrypt_scanning(lba, &mut buf, &mut DecryptKeys::None, &mut |_| {
+        let (mut buf, plain) = checkable_sectors(&key, 8, seed);
+        css.decrypt_scanning(lba, &mut buf, None, &mut |_| {
             scans += 1;
             if scans == 1 { met(B, 150) } else { met(C, 8) }
         })
@@ -496,9 +481,9 @@ fn a_key_ahead_is_looked_for_once() {
     let mut scans = 0;
     for i in 0..20u32 {
         let key = if i % 2 == 0 { C } else { B };
-        let (mut buf, plain) = crate::css::checkable_sectors(&key, 8, i + 1);
+        let (mut buf, plain) = checkable_sectors(&key, 8, i + 1);
         let at = PART_START + 50_000 + i * 100;
-        css.decrypt_scanning(at, &mut buf, &mut DecryptKeys::None, &mut |_| {
+        css.decrypt_scanning(at, &mut buf, None, &mut |_| {
             scans += 1;
             met(B, 5_000)
         })
@@ -513,29 +498,28 @@ fn a_key_ahead_is_looked_for_once() {
 
 #[test]
 fn a_re_read_takes_the_key_of_its_place() {
-    use super::tests::{A, B, sector};
+    use super::tests::{A, B};
     let at = PART_START + 50_000;
     let mut css = hidden_vobs();
     for (lba, key) in [(at, A), (at + 100, B)] {
         let (mut buf, _) = sector(&key, true);
-        css.decrypt(lba, &mut buf, &mut DecryptKeys::None).unwrap();
+        css.decrypt(lba, &mut buf, &mut None).unwrap();
     }
     let (mut buf, plain) = sector(&A, false);
-    css.decrypt(at + 1, &mut buf, &mut DecryptKeys::None)
-        .unwrap();
+    css.decrypt(at + 1, &mut buf, &mut None).unwrap();
     assert!(buf == plain);
 }
 
 // `n` checkable packs under `key`, as `(wire, plain)`.
 fn checkable(key: [u8; 5], n: usize, seed: u32) -> (Vec<u8>, Vec<u8>) {
-    crate::css::checkable_sectors(&key, n, seed)
+    checkable_sectors(&key, n, seed)
 }
 
 #[test]
 fn a_run_over_two_hidden_vobs_opens_each_with_its_own_key() {
-    use super::tests::{A, B, sector};
+    use super::tests::{A, B};
     let at = PART_START + 50_000;
-    let none = &mut DecryptKeys::None;
+    let none = &mut None;
     let mut css = hidden_vobs();
     let (mut first, _) = sector(&A, true);
     css.decrypt(at, &mut first, none).unwrap();
@@ -576,15 +560,13 @@ struct OnePack {
     pack: Vec<u8>,
 }
 
-impl SectorSource for OnePack {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        let n = self.disc.read_sectors(lba, count, buf, recovery)?;
+impl SectorRead for OnePack {
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> io::Result<usize> {
+        let n = self.disc.read_sectors(lba, buf, retry)?;
         for (at, sect) in (lba..).zip(buf[..n].chunks_mut(2048)) {
             if at == self.at {
                 sect.copy_from_slice(&self.pack);
@@ -612,7 +594,7 @@ fn sets_keyed_late_share_the_scan_budget() {
     let mut source = OnePack {
         disc,
         at: PART_START + 149_000,
-        pack: super::tests::sector(&super::tests::A, true).0,
+        pack: sector(&super::tests::A, true).0,
     };
     DiscKeys::new(&fs, &mut source, None).unwrap();
     let read = data_reads(&source.disc);
@@ -622,15 +604,15 @@ fn sets_keyed_late_share_the_scan_budget() {
 // One passing check comes by chance: on its own it proves no key.
 #[test]
 fn a_key_passing_one_check_opens_nothing() {
-    use super::tests::{A, B, sector};
+    use super::tests::{A, B};
     let at = PART_START + 50_000;
     let mut css = hidden_vobs();
-    let none = &mut DecryptKeys::None;
+    let none = &mut None;
     let (mut first, _) = sector(&B, true);
     css.decrypt(at, &mut first, none).unwrap();
     let mut one = sector(&B, false).1;
     one[0x200..0x204].copy_from_slice(&[0, 0, 1, 1]);
-    crate::css::lfsr::scramble_sector(&B, &mut one);
+    crate::lfsr::scramble_sector(&B, &mut one);
     let mut buf = [checkable(A, 4, 1).0, one, checkable(A, 4, 2).0].concat();
     css.decrypt(at + 1, &mut buf, none).unwrap();
     assert!(buf == [0; 9 * 2048]);
@@ -639,9 +621,9 @@ fn a_key_passing_one_check_opens_nothing() {
 
 #[test]
 fn a_run_with_a_crib_of_each_hidden_vob_opens_both() {
-    use super::tests::{A, B, C, sector};
+    use super::tests::{A, B, C};
     let at = PART_START + 50_000;
-    let none = &mut DecryptKeys::None;
+    let none = &mut None;
     let parts = [
         sector(&A, true),
         checkable(A, 4, 1),
@@ -668,37 +650,35 @@ fn a_run_with_a_crib_of_each_hidden_vob_opens_both() {
 
 #[test]
 fn a_key_is_not_carried_past_a_pack_it_fails() {
-    use super::tests::{A, B, sector};
+    use super::tests::{A, B};
     let at = PART_START + 50_000;
     let mut css = hidden_vobs();
     let (mut first, _) = sector(&A, true);
-    css.decrypt(at, &mut first, &mut DecryptKeys::None).unwrap();
+    css.decrypt(at, &mut first, &mut None).unwrap();
     let a = checkable(A, 4, 1);
     // An audio pack: one check, which A fails and which alone does not prove B.
     let audio = checkable(B, 2, 3).0[2048..].to_vec();
     let rest = [audio, sector(&B, false).0].concat();
     let mut buf = [a.0, rest].concat();
-    css.decrypt_scanning(at + 1, &mut buf, &mut DecryptKeys::None, &mut |_| {
-        met(B, 5_000)
-    })
-    .unwrap();
+    css.decrypt_scanning(at + 1, &mut buf, None, &mut |_| met(B, 5_000))
+        .unwrap();
     assert!(buf == [a.1, vec![0; 2 * 2048]].concat());
     assert_eq!(css.take_unopened(), 2);
 }
 
 #[test]
 fn a_run_read_backwards_keeps_the_key_behind_it() {
-    use super::tests::{A, B, sector};
+    use super::tests::{A, B};
     let at = PART_START + 50_000;
     let mut css = hidden_vobs();
     for (lba, key) in [(at + 1, B), (at, A)] {
         let (mut buf, plain) = sector(&key, true);
-        css.decrypt(lba, &mut buf, &mut DecryptKeys::None).unwrap();
+        css.decrypt(lba, &mut buf, &mut None).unwrap();
         assert!(buf == plain);
     }
     for (lba, key) in [(at + 2, B), (at, A)] {
         let (mut buf, plain) = sector(&key, false);
-        css.decrypt(lba, &mut buf, &mut DecryptKeys::None).unwrap();
+        css.decrypt(lba, &mut buf, &mut None).unwrap();
         assert!(buf == plain, "sector {lba}");
     }
 }
@@ -743,19 +723,19 @@ fn shared_descriptor_chains_count_against_a_limit() {
 
 #[test]
 fn a_scan_for_a_hidden_vob_says_if_it_missed_sectors() {
-    let (wire, _) = super::tests::sector(&super::tests::C, false);
+    let (wire, _) = sector(&super::tests::C, false);
     let at = PART_START + 50_000;
     let mut css = hidden_vobs();
     let mut buf = wire;
     let (r, events) = crate::testlog::capture(|| {
-        css.decrypt_scanning(at, &mut buf, &mut DecryptKeys::None, &mut |_| {
+        css.decrypt_scanning(at, &mut buf, None, &mut |_| {
             super::tests::found(None).map(|s| Search { missed: true, ..s })
         })
     });
     r.unwrap();
     let warns: Vec<_> = events
         .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "freemkv::css")
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "css")
         .collect();
     assert_eq!(warns.len(), 1, "{events:?}");
     assert_eq!(warns[0].field("missed"), Some("true"), "{events:?}");
@@ -764,20 +744,15 @@ fn a_scan_for_a_hidden_vob_says_if_it_missed_sectors() {
 // A key from a pack's own crib proves CSS as a scanned one does: later packs left are counted.
 #[test]
 fn a_cribbed_key_proves_css_for_hidden_packs() {
-    use super::tests::{B, C, found, sector};
+    use super::tests::{B, C, found};
     let mut css = hidden_vobs();
     let (mut first, plain) = sector(&B, true);
-    css.decrypt(PART_START + 50_000, &mut first, &mut DecryptKeys::None)
+    css.decrypt(PART_START + 50_000, &mut first, &mut None)
         .unwrap();
     assert!(first == plain);
     let (mut buf, _) = sector(&C, false);
-    css.decrypt_scanning(
-        PART_START + 10_012,
-        &mut buf,
-        &mut DecryptKeys::None,
-        &mut |_| found(None),
-    )
-    .unwrap();
+    css.decrypt_scanning(PART_START + 10_012, &mut buf, None, &mut |_| found(None))
+        .unwrap();
     assert!(buf == [0; 2048], "no key may garble it");
     assert_eq!(css.take_unopened(), 1);
 }

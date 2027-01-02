@@ -45,6 +45,19 @@ impl From<titles::Error> for Error {
     }
 }
 
+impl From<::css::Error> for Error {
+    fn from(e: ::css::Error) -> Self {
+        use ::css::Error as C;
+        match e {
+            C::NoKey => Error::WholeDiscKeyMissing,
+            C::Stopped => Error::Halted,
+            C::Udf(e) => Error::from(e),
+            // `css::Error` can grow.
+            _ => Error::unread(0u32),
+        }
+    }
+}
+
 /// The error of a failed read of an image file or folder, which has one of `udf` in it.
 pub(crate) fn of_image(e: std::io::Error) -> Error {
     match e.downcast::<udf::Error>() {

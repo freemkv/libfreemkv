@@ -1,27 +1,29 @@
-//! DVD title-key selection for the shared sector decryption stage.
+//! The title keys of a whole DVD, one for each of its files.
 
-use super::Search;
-use super::verify::{
+use crate::error::{Error, Result};
+use crate::scan::{
+    CrackOutcome, MAX_TRIES, Search, crack_key_scan, spans_before, spans_from, stopped,
+};
+use crate::verify::{
     MIN_PASSES, Marks, Verdict, blank_sealed, fits, opens_most, passed, raw_verdict, verify_key,
     verify_most,
 };
-use crate::decrypt::DecryptKeys;
-use crate::disc::Extent;
-use crate::error::{Error, Result};
-use crate::halt::Halt;
-use crate::keys::evidence::{fatal_read_of, survivable};
-use crate::sector::SectorSource;
-use crate::udf::{DirEntry, MAX_WALK_RANGES, UdfFs};
+use crate::{crack_buffer, crack_pack_at, descramble_checked, descramble_region, scrambled_at};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
+use udf::{DirEntry, Fault, MAX_WALK_RANGES, SectorRead, UdfFs};
 
-// Looks for the title key of a file, from the extents it is given.
-type KeyScan<'a> = dyn FnMut(&[Extent]) -> Result<Search> + 'a;
+// Looks for the title key of a file, in the sectors it is given.
+type KeyScan<'a> = dyn FnMut(&[(u32, u32)]) -> Result<Search> + 'a;
 
-pub(crate) const CRACK_BATCH_SECTORS: u16 = 64;
+/// Sectors in one read of a key search on a drive.
+#[doc(hidden)]
+pub const CRACK_BATCH_SECTORS: u16 = 64;
 
 struct Group {
-    spans: Vec<Extent>,
-    keys: DecryptKeys,
+    // First sector and count.
+    spans: Vec<(u32, u32)>,
+    key: Option<[u8; 5]>,
     // The group's first file, as logged when its key is borrowed or refused.
     name: String,
     // VTS number (0 for `VIDEO_TS.VOB`): candidate keys are tried nearest VTS first.
@@ -42,7 +44,9 @@ struct Group {
     read_below: u64,
 }
 
-pub(crate) struct DiscKeys {
+/// The title keys of a DVD, by file: most discs have several. Made by [`DiscKeys::new`];
+/// [`DiscKeys::decrypt_scanning`] finds the rest as the disc is read.
+pub struct DiscKeys {
     groups: Vec<Group>,
     // Set when the disc's file list is incomplete: sectors no file owns may be a hidden VOB's.
     hidden: Option<Hidden>,
@@ -90,12 +94,8 @@ impl DiscKeys {
     /// 2. its own cracked key;
     /// 3. any other key recovered on the disc, before or after it, that verifies, nearest VTS first.
     ///
-    /// A file left without one is settled as read: keyed, counted, passed or `WholeDiscKeyMissing`.
-    pub(crate) fn new(
-        fs: &UdfFs,
-        reader: &mut dyn SectorSource,
-        halt: Option<&Halt>,
-    ) -> Result<Self> {
+    /// A file left without one is settled as read: keyed, counted, passed or [`Error::NoKey`].
+    pub fn new(fs: &UdfFs, reader: &mut dyn SectorRead, stop: Option<&AtomicBool>) -> Result<Self> {
         fn collect<'a>(dir: &'a DirEntry, out: &mut BTreeMap<(u8, String), Vec<&'a DirEntry>>) {
             for entry in &dir.entries {
                 if entry.is_dir {
@@ -116,14 +116,14 @@ impl DiscKeys {
         let mut unlisted = fs.listing_incomplete();
         // The crack scans of all groups share this: `MAX_TRIES` sectors that find no key, or
         // `FRUITLESS_COST` times as many that do.
-        let mut left = super::MAX_TRIES * FRUITLESS_COST;
+        let mut left = MAX_TRIES * FRUITLESS_COST;
         // ICBs already owned: an alias (any name, any group) adds no second owner.
         let mut seen = BTreeSet::new();
         for ((kind, set), mut files) in files {
             files.sort_by_key(|f| f.name.to_ascii_uppercase());
             let mut group = Group {
                 spans: Vec::new(),
-                keys: DecryptKeys::None,
+                key: None,
                 name: files
                     .first()
                     .map_or_else(String::new, |f| f.name.to_ascii_uppercase()),
@@ -146,23 +146,20 @@ impl DiscKeys {
                 if !seen.insert(entry.meta_lba) {
                     continue;
                 }
-                if halt.is_some_and(|h| h.is_cancelled()) {
-                    return Err(Error::Halted);
+                if stopped(stop) {
+                    return Err(Error::Stopped);
                 }
                 let mut aeds = Vec::new();
-                let extents = match fs
-                    .extents_abs_noting(reader, entry.meta_lba, &mut aeds)
-                    .map_err(Error::from)
-                {
+                let extents = match fs.extents_abs_noting(reader, entry.meta_lba, &mut aeds) {
                     Ok(extents) => extents,
-                    Err(e) if fatal_read_of(reader, &e) => return Err(e),
+                    Err(e) if e.ends(reader) => return Err(e.into()),
                     // Its bytes sit in the File Entry itself: no sector to key.
-                    Err(Error::UdfEmbeddedData) => continue,
+                    Err(udf::Error::EmbeddedData) => continue,
                     Err(e) => {
                         tracing::warn!(
-                            target: "freemkv::css",
+                            target: "css",
                             file = %entry.name,
-                            code = e.code(),
+                            error = %e,
                             "css: VOB cannot be located; its sectors are keyed only if a key verifies"
                         );
                         unlisted = true;
@@ -176,20 +173,18 @@ impl DiscKeys {
                 // Holes count too: a crafted disc can list nothing else.
                 listed += extents.len();
                 if listed > MAX_WALK_RANGES {
-                    return Err(Error::unread(fs.metadata_start()));
+                    let lba = fs.metadata_start();
+                    return Err(udf::Error::Damaged { lba }.into());
                 }
-                group
-                    .spans
-                    .extend(extents.iter().filter(|e| e.recorded).map(|e| Extent {
-                        start_lba: e.lba,
-                        sector_count: u64::from(e.len).div_ceil(2048) as u32,
-                    }));
+                let recorded = extents.iter().filter(|e| e.recorded);
+                let span = recorded.map(|e| (e.lba, u64::from(e.len).div_ceil(2048) as u32));
+                group.spans.extend(span);
             }
             if group.spans.is_empty() {
                 continue;
             }
-            match key_group(&groups, &group, reader, halt, &mut left)? {
-                Keyed::Key(title_key) => group.keys = DecryptKeys::Css { title_key },
+            match key_group(&groups, &group, reader, stop, &mut left)? {
+                Keyed::Key(key) => group.key = Some(key),
                 Keyed::Open { suspect } => group.suspect = suspect,
                 Keyed::Locked {
                     packs,
@@ -213,28 +208,28 @@ impl DiscKeys {
             let group = &groups[i];
             let sample = match sample {
                 Some(s) => s,
-                None => match sample_scrambled(reader, &group.spans, halt) {
+                None => match sample_scrambled(reader, &group.spans, stop) {
                     Err(e) if !cut && packs.is_empty() => return Err(e),
                     read => survivable(read, reader)?.unwrap_or_default(),
                 },
             };
-            let Some(title_key) = first_opening(&groups, group, |k| opens(k, &sample, &packs))
-            else {
+            let key = first_opening(&groups, group, |k| opens(k, &sample, &packs));
+            if key.is_none() {
                 // No proof that a key is missing: its packs are keyed, counted or refused when read.
                 if cut {
                     continue;
                 }
                 return Err(refuse(group));
-            };
+            }
             tracing::info!(
-                target: "freemkv::css",
+                target: "css",
                 file = %group.name,
                 "css: no key cracked; keyed with a later file's key, verified on its own sectors"
             );
-            groups[i].keys = DecryptKeys::Css { title_key };
+            groups[i].key = key;
         }
         if fs.listing_incomplete() {
-            tracing::warn!(target: "freemkv::css", "css: the file list is incomplete; packs of a VOB it hides are keyed only if a key verifies");
+            tracing::warn!(target: "css", "css: the file list is incomplete; packs of a VOB it hides are keyed only if a key verifies");
         }
         Ok(Self {
             groups,
@@ -243,8 +238,8 @@ impl DiscKeys {
         })
     }
 
-    // No key scan reads past the disc's last sector; 0 is an unknown capacity.
-    pub(crate) fn end_at(&mut self, sectors: u32) {
+    /// Tells the size of the disc, so that no key search reads past its end; 0 is unknown.
+    pub fn end_at(&mut self, sectors: u32) {
         if sectors != 0
             && let Some(hidden) = self.hidden.as_mut()
         {
@@ -252,32 +247,30 @@ impl DiscKeys {
         }
     }
 
-    // Marked packs no key opened, blanked since the last call.
-    pub(crate) fn take_unopened(&mut self) -> u64 {
+    /// Marked packs no key opened, blanked since the last call.
+    pub fn take_unopened(&mut self) -> u64 {
         std::mem::take(&mut self.unopened)
     }
 
     /// Every VOB file's sectors as sorted, merged `(start_lba, sector_count)` ranges:
-    /// the DVD whole-disc content map (menus included, unlike the title-only
-    /// [`Disc::encrypted_content_ranges`](crate::Disc::encrypted_content_ranges)).
-    pub(crate) fn content_ranges(&self) -> Vec<(u32, u32)> {
+    /// what of the disc may be scrambled, menus included.
+    pub fn content_ranges(&self) -> Vec<(u32, u32)> {
         let mut ranges: Vec<_> = self
             .groups
             .iter()
             .flat_map(|g| &g.spans)
-            .filter(|e| e.sector_count > 0)
-            .map(|e| (e.start_lba, e.sector_count))
+            .copied()
+            .filter(|span| span.1 > 0)
             .collect();
         ranges.sort_by_key(|r| r.0);
-        crate::udf::merge_ranges(&ranges)
+        udf::merge_ranges(&ranges)
     }
 
     // Preserve first-match ownership when damaged metadata has overlapping spans.
     fn group_at(&self, at: u64) -> Option<usize> {
         self.groups.iter().position(|g| {
-            g.spans.iter().any(|e| {
-                at >= u64::from(e.start_lba)
-                    && at < u64::from(e.start_lba) + u64::from(e.sector_count)
+            g.spans.iter().any(|&(start, count)| {
+                at >= u64::from(start) && at < u64::from(start) + u64::from(count)
             })
         })
     }
@@ -291,8 +284,8 @@ impl DiscKeys {
             if owner.is_some_and(|o| i > o) {
                 break;
             }
-            for e in &g.spans {
-                let (s, n) = (u64::from(e.start_lba), u64::from(e.sector_count));
+            for &(start, count) in &g.spans {
+                let (s, n) = (u64::from(start), u64::from(count));
                 if s > at {
                     limit = limit.min(s);
                 } else if owner == Some(i) && at < s + n {
@@ -332,9 +325,9 @@ impl DiscKeys {
         &mut self,
         lba: u32,
         buf: &mut [u8],
-        fallback: &mut DecryptKeys,
+        fallback: &mut Option<[u8; 5]>,
     ) -> Result<()> {
-        self.decrypt_scanning(lba, buf, fallback, &mut |_| {
+        self.decrypt_scanning(lba, buf, fallback.as_mut(), &mut |_| {
             Ok(Search {
                 key: None,
                 looked: true,
@@ -345,13 +338,14 @@ impl DiscKeys {
         })
     }
 
-    // Decrypts `buf`, read at `lba`, each run under its file's key. `scan` looks for the key
-    // of a file whose sample was clear, from the extents it is given.
-    pub(crate) fn decrypt_scanning(
+    /// Decrypts `buf`, read at `lba`, each file's sectors under its own key. `scan` looks for the
+    /// key of a file whose sample was clear, in the sectors it is given: [`crate::crack_rest`]
+    /// over the disc. `fallback` is the key for sectors of no file; it follows a change of the key.
+    pub fn decrypt_scanning(
         &mut self,
         lba: u32,
         buf: &mut [u8],
-        fallback: &mut DecryptKeys,
+        mut fallback: Option<&mut [u8; 5]>,
         scan: &mut KeyScan<'_>,
     ) -> Result<()> {
         // What a failed read left is not counted: it is repeated.
@@ -363,22 +357,24 @@ impl DiscKeys {
             let run = &mut buf[start * 2048..end * 2048];
             match owner {
                 Some(i) => {
-                    if matches!(self.groups[i].keys, DecryptKeys::None) {
-                        self.key_from_run(i, at, run, fallback, scan)?;
+                    if self.groups[i].key.is_none() {
+                        self.key_from_run(i, at, run, fallback.as_deref().copied(), scan)?;
                     }
-                    if let DecryptKeys::Css { title_key } = &mut self.groups[i].keys {
-                        let sealed = super::descramble_checked(run, title_key);
+                    if let Some(key) = &mut self.groups[i].key {
+                        let sealed = descramble_checked(run, key);
                         if sealed > 0 {
-                            tracing::warn!(target: "freemkv::css", file = %self.groups[i].name, lba = at, packs = sealed, "css: the file's key does not open these packs; they are blanked and counted as lost");
+                            tracing::warn!(target: "css", file = %self.groups[i].name, lba = at, packs = sealed, "css: the file's key does not open these packs; they are blanked and counted as lost");
                             self.unopened += sealed;
                         }
                     }
                 }
                 None if self.hidden.is_some() => {
-                    self.decrypt_hidden(at, run, fallback, scan)?;
+                    self.decrypt_hidden(at, run, fallback.as_deref().copied(), scan)?;
                 }
                 None => {
-                    crate::decrypt::decrypt_sectors(run, fallback)?;
+                    if let Some(key) = fallback.as_deref_mut() {
+                        descramble_region(run, key);
+                    }
                 }
             }
         }
@@ -393,7 +389,7 @@ impl DiscKeys {
         i: usize,
         at: u32,
         run: &mut [u8],
-        fallback: &DecryptKeys,
+        fallback: Option<[u8; 5]>,
         scan: &mut KeyScan<'_>,
     ) -> Result<()> {
         let marks = Marks::of(run);
@@ -401,14 +397,14 @@ impl DiscKeys {
             return Ok(());
         }
         let group = &self.groups[i];
-        let mut key = super::crack_buffer(run).flatten();
+        let mut key = crack_buffer(run).flatten();
         if key.is_none() {
             key = first_opening(&self.groups, group, |k| {
                 verify_most(k, run) == Verdict::Pass
             });
             if key.is_some() {
                 tracing::info!(
-                    target: "freemkv::css",
+                    target: "css",
                     file = %group.name,
                     "css: scrambled packs keyed with a verified key from another file"
                 );
@@ -427,11 +423,11 @@ impl DiscKeys {
             // here, else one shortly before it.
             let first = run
                 .chunks(2048)
-                .position(|s| super::scrambled_at(s).is_some())
+                .position(|s| scrambled_at(s).is_some())
                 .unwrap_or(0);
             let from = at.saturating_add(first as u32);
-            let rest = super::extents_from(&group.spans, from);
-            let left: u64 = rest.iter().map(|e| u64::from(e.sector_count)).sum();
+            let rest = spans_from(&group.spans, from);
+            let left: u64 = rest.iter().map(|&(_, count)| u64::from(count)).sum();
             let limit = if sealed {
                 group.sealed_below
             } else {
@@ -443,7 +439,7 @@ impl DiscKeys {
                 }
                 return Ok(());
             }
-            let below = left.saturating_sub(u64::from(super::MAX_TRIES));
+            let below = left.saturating_sub(u64::from(MAX_TRIES));
             let usable = |k: &[u8; 5]| opens_most(k, run);
             let got = scan(&rest)?;
             let (mut looked, mut proven) = (got.looked, got.marks.proven_cipher());
@@ -455,10 +451,8 @@ impl DiscKeys {
                 let max = group
                     .read_below
                     .checked_sub(left)
-                    .map_or(super::MAX_TRIES, |n| {
-                        n.min(u64::from(super::MAX_TRIES)) as u32
-                    });
-                let got = scan(&super::extents_before(&group.spans, from, max))?;
+                    .map_or(MAX_TRIES, |n| n.min(u64::from(MAX_TRIES)) as u32);
+                let got = scan(&spans_before(&group.spans, from, max))?;
                 looked &= got.looked;
                 proven |= got.marks.proven_cipher();
                 key = got.key.filter(usable);
@@ -474,10 +468,10 @@ impl DiscKeys {
                 let sealed = sealed || seen;
                 if sealed {
                     let packs = blank_sealed(run, true);
-                    tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, packs, looked, "css: no key found opens these scrambled packs; they are blanked and counted as lost");
+                    tracing::warn!(target: "css", file = %group.name, lba = from, packs, looked, "css: no key found opens these scrambled packs; they are blanked and counted as lost");
                     self.unopened += packs;
                 } else {
-                    tracing::warn!(target: "freemkv::css", file = %group.name, lba = from, looked, "css: a pack is marked scrambled, but no key was found for it and nothing shows it is; passed as it is");
+                    tracing::warn!(target: "css", file = %group.name, lba = from, looked, "css: a pack is marked scrambled, but no key was found for it and nothing shows it is; passed as it is");
                 }
                 // The next scan waits until the copy is past the sectors this one tried.
                 let group = &mut self.groups[i];
@@ -494,9 +488,7 @@ impl DiscKeys {
                 return Ok(());
             }
         }
-        if let Some(title_key) = key {
-            self.groups[i].keys = DecryptKeys::Css { title_key };
-        }
+        self.groups[i].key = key;
         Ok(())
     }
 
@@ -507,7 +499,7 @@ impl DiscKeys {
         &mut self,
         at: u32,
         run: &mut [u8],
-        fallback: &DecryptKeys,
+        fallback: Option<[u8; 5]>,
         scan: &mut KeyScan<'_>,
     ) -> Result<()> {
         let marks = Marks::of(run);
@@ -538,7 +530,7 @@ impl DiscKeys {
         };
         let mut found = match carried {
             Some(_) => None,
-            None => super::crack_buffer(run).flatten(),
+            None => crack_buffer(run).flatten(),
         };
         let cribbed = found.is_some();
         let mut key = carried.or(found.filter(|k| fits(k, run)));
@@ -552,7 +544,7 @@ impl DiscKeys {
                 Some((_, k)) => k,
                 None if hidden.scans.len() >= MAX_PLACES => None,
                 None => {
-                    let reach = end.min(from + u64::from(super::MAX_TRIES));
+                    let reach = end.min(from + u64::from(MAX_TRIES));
                     // An earlier scan that starts within reach answers for the rest.
                     let next = hidden
                         .scans
@@ -560,10 +552,7 @@ impl DiscKeys {
                         .next()
                         .map(|(&a, s)| (a, s.1));
                     let to = next.map_or(reach, |n| n.0);
-                    let got = scan(&[Extent {
-                        start_lba: at,
-                        sector_count: (to - from) as u32,
-                    }])?;
+                    let got = scan(&[(at, (to - from) as u32)])?;
                     hidden.proven |= got.marks.proven_cipher() || got.key.is_some();
                     let until = got.key.map_or(to, |_| from + u64::from(got.tried.max(1)));
                     let k = got.key.or(next.and_then(|n| n.1));
@@ -580,7 +569,7 @@ impl DiscKeys {
                 // A pack that was plain under stray bits is put back; one the key does not open
                 // is blanked and counted.
                 let mut last = title_key;
-                let left = super::descramble_checked(run, &mut last);
+                let left = descramble_checked(run, &mut last);
                 let mut starts = vec![(0, title_key)];
                 // A key changed inside the run holds for certain only on its last pack.
                 if last != title_key {
@@ -593,7 +582,7 @@ impl DiscKeys {
                 if cribbed {
                     add_crib_keys(run, &mut keys);
                 }
-                open_packs(run, &keys)?
+                open_packs(run, &keys)
             }
         };
         let Some((starts, left)) = opened else {
@@ -603,9 +592,9 @@ impl DiscKeys {
                 || held_keys(&self.groups, fallback).next().is_some();
             let packs = if lost { blank_sealed(run, true) } else { 0 };
             if scanned && lost {
-                tracing::warn!(target: "freemkv::css", lba = at, packs, missed, "css: packs of a VOB missing from the file list yield no key; they are blanked and counted as lost");
+                tracing::warn!(target: "css", lba = at, packs, missed, "css: packs of a VOB missing from the file list yield no key; they are blanked and counted as lost");
             } else if scanned {
-                tracing::warn!(target: "freemkv::css", lba = at, missed, "css: packs of a VOB missing from the file list yield no key, and nothing shows they are scrambled; passed as they are");
+                tracing::warn!(target: "css", lba = at, missed, "css: packs of a VOB missing from the file list yield no key, and nothing shows they are scrambled; passed as they are");
             }
             self.unopened += packs;
             return Ok(());
@@ -637,11 +626,11 @@ fn add_crib_keys(run: &[u8], keys: &mut Vec<[u8; 5]>) {
         if keys.len() >= RUN_KEYS {
             break;
         }
-        let Some(at) = super::scrambled_at(s) else {
+        let Some(at) = scrambled_at(s) else {
             continue;
         };
         if !keys.iter().any(|k| passed(k, s).is_some_and(|p| p.1)) {
-            keys.extend(super::crack_pack_at(s, at));
+            keys.extend(crack_pack_at(s, at));
         }
     }
 }
@@ -649,7 +638,7 @@ fn add_crib_keys(run: &[u8], keys: &mut Vec<[u8; 5]>) {
 // Opens the marked packs of `run` that one of `keys` is proven on, and those between such packs
 // or beside one with no pack in between that the key fails on. Where each key begins and the
 // packs no key opens, blanked; `None` when no key is proven on any.
-fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>> {
+fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Option<(Starts, u64)> {
     // One check passes by chance in about 1 pack in 10,000. A key is proven where its crib shows,
     // or by MIN_PASSES checks in a stretch it never fails.
     let judge = |k: &[u8; 5]| {
@@ -681,7 +670,7 @@ fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>>
         })
         .collect();
     if judged.iter().all(|j| j.0.is_none()) {
-        return Ok(None);
+        return None;
     }
     // The nearest proven key on one side of each pack, and the keys that fail from there to it.
     let side = |order: &mut dyn Iterator<Item = usize>| {
@@ -701,7 +690,7 @@ fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>>
     let mut starts = Starts::new();
     let mut left = 0;
     for (i, s) in run.chunks_mut(2048).enumerate() {
-        if super::scrambled_at(s).is_none() || raw_verdict([&*s]) == Verdict::Pass {
+        if scrambled_at(s).is_none() || raw_verdict([&*s]) == Verdict::Pass {
             continue;
         }
         let key = match (before[i], after[i]) {
@@ -711,7 +700,8 @@ fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>>
         match key.map(|k| keys[k]) {
             // One pack at a time: a key found in one must not carry to the next.
             Some(title_key) => {
-                crate::decrypt::decrypt_sectors(s, &mut DecryptKeys::Css { title_key })?;
+                let mut own = title_key;
+                descramble_region(s, &mut own);
                 if starts.last().map(|s| s.1) != Some(title_key) {
                     starts.push((i, title_key));
                 }
@@ -722,7 +712,7 @@ fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>>
             }
         }
     }
-    Ok(Some((starts, left)))
+    Some((starts, left))
 }
 
 // Sample batches spread across a group's spans when verifying a borrowed key.
@@ -782,20 +772,20 @@ enum Keyed {
 fn key_group(
     groups: &[Group],
     group: &Group,
-    reader: &mut dyn SectorSource,
-    halt: Option<&Halt>,
+    reader: &mut dyn SectorRead,
+    stop: Option<&AtomicBool>,
     left: &mut u32,
 ) -> Result<Keyed> {
-    let obvious = group.relative.and_then(|r| css_key(&groups[r].keys));
+    let obvious = group.relative.and_then(|r| groups[r].key);
     let mut sample = None;
     if let Some(key) = obvious {
         // An unreadable sample proves no key: the crack below decides.
-        let read = sample_scrambled(reader, &group.spans, halt);
+        let read = sample_scrambled(reader, &group.spans, stop);
         sample = survivable(read, reader)?;
         let verifies = |s: &Vec<u8>| verify_key(&key, s.chunks(2048)) == Verdict::Pass;
         if sample.as_ref().is_some_and(verifies) {
             tracing::info!(
-                target: "freemkv::css",
+                target: "css",
                 file = %group.name,
                 from = %groups[group.relative.unwrap_or_default()].name,
                 "css: keyed with its title set's key, verified on its own sectors"
@@ -805,27 +795,29 @@ fn key_group(
     }
     // Not divided by `FRUITLESS_COST`: a group given less than `MAX_TRIES` counts as cut short. So
     // a disc's fruitless scans may read almost twice `MAX_TRIES`, and `MIN_SCAN` more per group.
-    let budget = (*left).clamp(MIN_SCAN, super::MAX_TRIES);
-    let scan = super::crack_key_scan(reader, &group.spans, CRACK_BATCH_SECTORS, halt, budget);
+    let budget = (*left).clamp(MIN_SCAN, MAX_TRIES);
+    let scan = crack_key_scan(reader, &group.spans, CRACK_BATCH_SECTORS, stop, budget);
     let few = scan.few();
     let cost = match scan.outcome {
-        super::CrackOutcome::Cracked(_) => scan.tried,
+        CrackOutcome::Cracked(_) => scan.tried,
         _ => scan.tried.saturating_mul(FRUITLESS_COST),
     };
     *left = left.saturating_sub(cost);
     // It stopped at less than a lone group's budget: what it did not find proves nothing.
-    let cut = budget < super::MAX_TRIES && scan.tried >= budget;
+    let cut = budget < MAX_TRIES && scan.tried >= budget;
     let proven = match scan.outcome {
-        super::CrackOutcome::Cracked(state) => return Ok(Keyed::Key(state.title_key)),
-        super::CrackOutcome::Halted => return Err(Error::Halted),
-        super::CrackOutcome::Unreadable(e) if fatal_read_of(reader, &e) => return Err(e),
+        CrackOutcome::Cracked(state) => return Ok(Keyed::Key(state.title_key)),
+        CrackOutcome::Halted => return Err(Error::Stopped),
+        CrackOutcome::Unreadable(e) if reader.fault(&e) == Fault::Ended => {
+            return Err(Error::read(e));
+        }
         // Too little read to prove a key: damage stays a counted hole, and
         // `decrypt_scanning` still keys, counts or refuses any scrambled pack it reads.
-        super::CrackOutcome::Unreadable(e) => {
+        CrackOutcome::Unreadable(e) => {
             tracing::warn!(
-                target: "freemkv::css",
+                target: "css",
                 file = %group.name,
-                code = e.code(),
+                error = %e,
                 "css: key sample unreadable; scrambled packs are keyed, counted or refused when read"
             );
             if !cut {
@@ -834,15 +826,15 @@ fn key_group(
             true
         }
         // Clear so far: a scrambled sector read later is keyed then (see `decrypt_scanning`).
-        super::CrackOutcome::Unencrypted if !cut => return Ok(Keyed::Open { suspect: false }),
-        super::CrackOutcome::Unencrypted => false,
-        super::CrackOutcome::ScrambledUncracked => true,
+        CrackOutcome::Unencrypted if !cut => return Ok(Keyed::Open { suspect: false }),
+        CrackOutcome::Unencrypted => false,
+        CrackOutcome::ScrambledUncracked => true,
     };
     // A scan that lost most of its sectors proves no key missing. One refused as CSS-locked does.
     let cut = cut || few || (scan.lost && !scan.locked);
     let sample = match sample {
         Some(s) => Some(s),
-        None => match sample_scrambled(reader, &group.spans, halt) {
+        None => match sample_scrambled(reader, &group.spans, stop) {
             // Nothing to judge another file's key on.
             Err(e) if !cut && scan.packs.is_empty() => return Err(e),
             // When it cannot be read, the packs the crack scan kept judge it.
@@ -855,7 +847,7 @@ fn key_group(
     }
     if let Some(key) = first_opening(groups, group, |k| opens(k, judged, &scan.packs)) {
         tracing::info!(
-            target: "freemkv::css",
+            target: "css",
             file = %group.name,
             "css: no key cracked; keyed with another file's key, verified on its own sectors"
         );
@@ -869,17 +861,11 @@ fn key_group(
     })
 }
 
-fn css_key(keys: &DecryptKeys) -> Option<[u8; 5]> {
-    match keys {
-        DecryptKeys::Css { title_key } => Some(*title_key),
-        _ => None,
-    }
-}
-
 // Every key the disc has given so far: `fallback`, then each group's.
-fn held_keys(groups: &[Group], fallback: &DecryptKeys) -> impl Iterator<Item = [u8; 5]> {
-    let own = groups.iter().filter_map(|g| css_key(&g.keys));
-    css_key(fallback).into_iter().chain(own)
+fn held_keys(groups: &[Group], fallback: Option<[u8; 5]>) -> impl Iterator<Item = [u8; 5]> {
+    fallback
+        .into_iter()
+        .chain(groups.iter().filter_map(|g| g.key))
 }
 
 // Keys to test on `group`'s packs: its relative's, then every other group's nearest VTS
@@ -895,7 +881,7 @@ fn candidates(groups: &[Group], group: &Group) -> Vec<[u8; 5]> {
         )
     });
     let mut out: Vec<[u8; 5]> = Vec::new();
-    for key in order.into_iter().filter_map(|i| css_key(&groups[i].keys)) {
+    for key in order.into_iter().filter_map(|i| groups[i].key) {
         if !out.contains(&key) {
             out.push(key);
         }
@@ -906,30 +892,30 @@ fn candidates(groups: &[Group], group: &Group) -> Vec<[u8; 5]> {
 // The refusal for a file's scrambled sectors no recovered key opens.
 fn refuse(group: &Group) -> Error {
     tracing::warn!(
-        target: "freemkv::css",
+        target: "css",
         file = %group.name,
         "css: scrambled sectors yield no key and no recovered key verifies on them"
     );
-    Error::WholeDiscKeyMissing
+    Error::NoKey
 }
 
 // Scrambled packs from every sector of a small group, span by span, else from
 // `SAMPLE_BATCHES` batches spread evenly across `spans`. A Stop halts; a read error is
 // propagated only when no batch could be read, as the crack does; a CSS-locked one is none.
 fn sample_scrambled(
-    reader: &mut dyn SectorSource,
-    spans: &[Extent],
-    halt: Option<&Halt>,
+    reader: &mut dyn SectorRead,
+    spans: &[(u32, u32)],
+    stop: Option<&AtomicBool>,
 ) -> Result<Vec<u8>> {
     let batch = u32::from(CRACK_BATCH_SECTORS);
-    let total: u64 = spans.iter().map(|e| u64::from(e.sector_count)).sum();
+    let total: u64 = spans.iter().map(|&(_, count)| u64::from(count)).sum();
     // `(lba, sectors)` reads, none crossing out of its span.
     let mut reads = Vec::new();
     if total <= u64::from(batch * SAMPLE_BATCHES) {
-        for span in spans {
-            for off in (0..span.sector_count).step_by(batch as usize) {
-                let n = (span.sector_count - off).min(batch);
-                reads.push((span.start_lba.saturating_add(off), n));
+        for &(start, count) in spans {
+            for off in (0..count).step_by(batch as usize) {
+                let n = (count - off).min(batch);
+                reads.push((start.saturating_add(off), n));
             }
         }
     } else {
@@ -937,47 +923,56 @@ fn sample_scrambled(
         for k in 0..u64::from(SAMPLE_BATCHES) {
             // The span holding offset `off`, and how far into it.
             let mut off = k * room / u64::from(SAMPLE_BATCHES - 1);
-            let Some(span) = spans.iter().find(|e| {
-                let hit = off < u64::from(e.sector_count);
+            let Some(&(start, count)) = spans.iter().find(|&&(_, count)| {
+                let hit = off < u64::from(count);
                 if !hit {
-                    off -= u64::from(e.sector_count);
+                    off -= u64::from(count);
                 }
                 hit
             }) else {
                 continue;
             };
-            let n = (u64::from(span.sector_count) - off).min(u64::from(batch)) as u32;
-            reads.push((span.start_lba.saturating_add(off as u32), n));
+            let n = (u64::from(count) - off).min(u64::from(batch)) as u32;
+            reads.push((start.saturating_add(off as u32), n));
         }
     }
     let mut out = Vec::new();
     let mut buf = vec![0u8; batch as usize * 2048];
     let (mut read, mut first_err) = (false, None);
     for (lba, n) in reads {
-        if halt.is_some_and(|h| h.is_cancelled()) {
-            return Err(Error::Halted);
+        if stopped(stop) {
+            return Err(Error::Stopped);
         }
-        match reader.read_sectors(lba, n as u16, &mut buf[..n as usize * 2048], true) {
+        match reader.read_sectors(lba, &mut buf[..n as usize * 2048], true) {
             Ok(got) => {
                 read = true;
                 let usable = (got / 2048).min(n as usize);
                 for s in buf[..usable * 2048].chunks(2048) {
-                    if super::scrambled_at(s).is_some() {
+                    if scrambled_at(s).is_some() {
                         out.extend_from_slice(s);
                     }
                 }
             }
-            Err(Error::Halted) => return Err(Error::Halted),
-            Err(e) if fatal_read_of(reader, &e) => return Err(e),
-            Err(e) if e.scsi_sense().is_some_and(|s| s.is_css_locked()) => {}
-            Err(e) => {
-                first_err.get_or_insert(e);
-            }
+            Err(e) => match reader.fault(&e) {
+                Fault::Ended => return Err(Error::read(e)),
+                Fault::Locked => {}
+                _ => {
+                    first_err.get_or_insert(e);
+                }
+            },
         }
     }
     match first_err {
-        Some(e) if !read => Err(e),
+        Some(e) if !read => Err(Error::read(e)),
         _ => Ok(out),
+    }
+}
+
+// What `read` gave, `None` where it failed for its own sectors only.
+fn survivable<T>(read: Result<T>, reader: &dyn SectorRead) -> Result<Option<T>> {
+    match read {
+        Err(e) if e.ends(reader) => Err(e),
+        read => Ok(read.ok()),
     }
 }
 
@@ -997,7 +992,7 @@ fn vob_group_of(name: &str) -> Option<(u8, String)> {
 
 /// DVD VTS group key for a `VTS_xx_*` file name, else `None`. e.g.
 /// `VTS_01_1.VOB` → `Some("VTS_01")`. Case-insensitive on the prefix.
-pub(crate) fn vts_group_of(name: &str) -> Option<String> {
+fn vts_group_of(name: &str) -> Option<String> {
     let up = name.to_ascii_uppercase();
     let rest = up.strip_prefix("VTS_")?;
     // rest like "01_1.VOB" — take the 2-digit group number.
@@ -1011,7 +1006,7 @@ pub(crate) fn vts_group_of(name: &str) -> Option<String> {
 
 /// True for a title VOB (`VTS_xx_1.VOB`..`_9.VOB`): a title set's VOBs share one CSS key. A menu
 /// VOB (`VTS_xx_0.VOB`) and `VIDEO_TS.VOB` are keyed apart from them (see [`DiscKeys::new`]).
-pub(crate) fn is_title_vob(name: &str) -> bool {
+fn is_title_vob(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     if !up.ends_with(".VOB") {
         return false;
@@ -1029,5 +1024,5 @@ pub(crate) fn is_title_vob(name: &str) -> bool {
 mod tests;
 
 #[cfg(test)]
-#[path = "disc/budget_tests.rs"]
+#[path = "disc_budget_tests.rs"]
 mod budget_tests;

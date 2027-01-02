@@ -1,13 +1,22 @@
 #![doc = include_str!("../README.md")]
 
+mod disc;
+mod error;
 #[doc(hidden)]
 pub mod keyless;
 #[doc(hidden)]
 pub mod lfsr;
+mod scan;
 mod tables;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod verify;
+
+pub use disc::{CRACK_BATCH_SECTORS, DiscKeys};
+pub use error::{Error, Result};
+#[doc(hidden)]
+pub use scan::spans_from;
+pub use scan::{CrackOutcome, CssState, MAX_TRIES, Scan, Search, crack_key_scan, crack_rest};
 
 /// The length of a DVD sector, which holds one pack.
 pub const SECTOR_LEN: usize = 2048;
@@ -325,6 +334,10 @@ fn descramble_cribbed(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../src/testlog.rs"]
+mod testlog;
 
 #[cfg(test)]
 #[path = "lib_tests.rs"]

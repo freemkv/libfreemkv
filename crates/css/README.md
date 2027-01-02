@@ -1,10 +1,38 @@
 # css
 
-Recognises, cracks and descrambles CSS, the encryption of DVD-Video, in memory. The title key is
-found from the scrambled packs themselves, so no player key is needed, and none is included.
+Recognises, cracks and descrambles CSS, the encryption of DVD-Video. The title keys are found from
+the scrambled packs themselves, so no player key is needed, and none is included.
 
-The crate does not read discs or log in to a drive: a DVD drive returns scrambled sectors only after
-a login, which is up to the caller.
+`DiscKeys` finds the keys of a whole disc, in an image or anything else that
+[`udf`](https://github.com/freemkv/libfreemkv/tree/main/crates/udf) can read sectors from:
+
+```rust,no_run
+use udf::SectorRead;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut image = udf::Image::new(std::fs::File::open("DVD.iso")?)?;
+    let fs = udf::read_filesystem(&mut image)?;
+    let mut keys = css::DiscKeys::new(&fs, &mut image, None)?;
+    let mut sectors = vec![0; 64 * css::SECTOR_LEN];
+    for (start, count) in keys.content_ranges() {
+        for lba in (start..start + count).step_by(64) {
+            let n = image.read_sectors(lba, &mut sectors, true)?;
+            // Some files show only now that they are scrambled: their key is searched for then.
+            keys.decrypt_scanning(lba, &mut sectors[..n], None, &mut |spans| {
+                css::crack_rest(&mut image, spans, 64, None)
+            })?;
+            // `sectors` is plain now: write it out.
+        }
+    }
+    println!("{} packs could not be opened", keys.take_unopened());
+    Ok(())
+}
+```
+
+The crate does not log in to a drive: a DVD drive returns scrambled sectors only after a login,
+which is up to the caller.
+
+A file you already have needs no disc:
 
 ```rust,no_run
 fn main() -> Result<(), Box<dyn std::error::Error>> {

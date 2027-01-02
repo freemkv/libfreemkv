@@ -1,5 +1,4 @@
 use super::*;
-use crate::css::disc::{is_title_vob, vts_group_of};
 use crate::css::lfsr;
 use crate::decrypt::DecryptKeys;
 #[cfg(unix)]
@@ -976,21 +975,6 @@ fn non_empty_target_requires_force() {
         .expect("force proceeds");
     assert_eq!(read_out(out.path(), "a.bin"), Some(b"hello".to_vec()));
     assert!(res.complete);
-}
-
-/// VTS grouping + title-VOB classification used for per-VTS CSS keys.
-#[test]
-fn vts_grouping_and_title_vob_classification() {
-    assert_eq!(vts_group_of("VTS_01_1.VOB").as_deref(), Some("VTS_01"));
-    assert_eq!(vts_group_of("VTS_12_0.VOB").as_deref(), Some("VTS_12"));
-    assert_eq!(vts_group_of("VIDEO_TS.IFO"), None);
-    assert!(is_title_vob("VTS_01_1.VOB"));
-    assert!(is_title_vob("VTS_01_9.VOB"));
-    assert!(
-        !is_title_vob("VTS_01_0.VOB"),
-        "menu VOB is clear, not title"
-    );
-    assert!(!is_title_vob("VTS_01_1.IFO"));
 }
 
 // Regression (rc.6 audit, finding #449): a MULTI-EXTENT AACS file must re-anchor the
@@ -1991,28 +1975,6 @@ fn sanitize_rejects_control_bytes() {
     // 0x20 (space) is NOT a control byte -- allowed mid-name (only
     // trimmed if trailing).
     assert_eq!(sanitize_component("a b"), "a b");
-}
-
-/// The VTS group number must be EXACTLY 2 ASCII digits -- neither a
-/// non-numeric group nor a wrong-length one is a valid `VTS_xx` group.
-#[test]
-fn vts_group_of_requires_exactly_two_digits() {
-    assert_eq!(
-        vts_group_of("VTS_AB_1.VOB"),
-        None,
-        "letters are not a group number"
-    );
-    assert_eq!(
-        vts_group_of("VTS_123_1.VOB"),
-        None,
-        "a 3-digit group is not a valid 2-digit VTS number"
-    );
-    assert_eq!(
-        vts_group_of("VTS_1_1.VOB"),
-        None,
-        "a 1-digit group is not valid"
-    );
-    assert_eq!(vts_group_of("VTS_01_1.VOB").as_deref(), Some("VTS_01"));
 }
 
 /// The case-probe filename token must be UNIQUE across calls: a fixed

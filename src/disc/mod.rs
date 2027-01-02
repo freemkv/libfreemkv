@@ -551,7 +551,7 @@ impl Disc {
                         tracing::warn!(target: "freemkv::scan", "image css: a few packs are marked scrambled and yield no key; taken as damage");
                         // Most of the sample did not read: no verdict, as when none of it does.
                         if scan.lost {
-                            disc.css_error = scan.read_err;
+                            disc.css_error = scan.read_err.map(Error::from);
                         }
                     }
                     crate::css::CrackOutcome::ScrambledUncracked
@@ -559,7 +559,7 @@ impl Disc {
                     {
                         tracing::warn!(target: "freemkv::scan", "image css: scrambled sectors seen, but most of the sample could not be read; each title's own crack decides");
                         disc.encrypted = true;
-                        disc.css_error = scan.read_err;
+                        disc.css_error = scan.read_err.map(Error::from);
                     }
                     crate::css::CrackOutcome::ScrambledUncracked => {
                         // Scrambled image data with no recoverable key — a hard
@@ -574,6 +574,7 @@ impl Disc {
                     // No verdict either way: record the read fault and refuse nothing. The
                     // per-title crack (the mux always re-cracks) reports it for that title.
                     crate::css::CrackOutcome::Unreadable(e) => {
+                        let e = Error::from(e);
                         tracing::warn!(target: "freemkv::scan", code = e.code(), "image css: crack extent unreadable");
                         disc.css_error = Some(e);
                     }

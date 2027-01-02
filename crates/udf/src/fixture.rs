@@ -494,7 +494,7 @@ impl<S: SectorRead> SectorRead for FaultyDisc<S> {
         if fails {
             self.failed_at.get_or_insert(self.reads.len());
             self.failures += 1;
-            return Err(std::io::Error::other(Meant(self.fault)));
+            return Err(failed(self.fault));
         }
         self.inner.read_sectors(lba, buf, retry)
     }
@@ -505,9 +505,19 @@ impl<S: SectorRead> SectorRead for FaultyDisc<S> {
 
     // The error says what it means, so a disc inside another one is heard too.
     fn fault(&self, error: &std::io::Error) -> Fault {
-        let meant = error.get_ref().and_then(|e| e.downcast_ref::<Meant>());
-        meant.map_or(Fault::Sector, |m| m.0)
+        meant(error)
     }
+}
+
+/// The error of a failed read that means `fault`.
+pub fn failed(fault: Fault) -> std::io::Error {
+    std::io::Error::other(Meant(fault))
+}
+
+/// What an error of [`failed`] means.
+pub fn meant(error: &std::io::Error) -> Fault {
+    let meant = error.get_ref().and_then(|e| e.downcast_ref::<Meant>());
+    meant.map_or(Fault::Sector, |m| m.0)
 }
 
 #[derive(Debug)]

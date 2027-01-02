@@ -261,7 +261,7 @@ impl Descrambler {
                     crate::css::CrackOutcome::Unreadable(e) => {
                         tracing::warn!(
                             target: "freemkv::scan",
-                            code = e.code(),
+                            code = crate::error::Error::from(e).code(),
                             "title key not found: the title does not read; forced subtitles not probed"
                         );
                         let tries = searches.failed.entry(head).or_default();
