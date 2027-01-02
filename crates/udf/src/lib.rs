@@ -21,7 +21,7 @@ pub use dirimage::DirImage;
 pub use dirimage::is_nav_pack;
 pub use error::{Error, Result};
 pub use extents::AbsExtent;
-pub use file::File;
+pub use file::{File, FileMap};
 pub use file_sector_source::FileSectorSource;
 #[doc(hidden)]
 pub use mount::{ANCHOR_LBA, open_volume};
@@ -99,6 +99,7 @@ pub struct UdfFs {
     pub root: DirEntry,
     /// UDF Volume Identifier from Primary Volume Descriptor
     pub volume_id: String,
+    volume_set_id: [u8; 128],
     /// Physical partition start (absolute sector)
     partition_start: u32,
     /// Metadata partition block → absolute sector map.
@@ -155,7 +156,24 @@ impl<'a> FileIndex<'a> {
     }
 }
 
+/// Which partition of a volume to mount. A disc has one; UDF allows two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Partition {
+    /// The one that the volume says its files are in.
+    #[default]
+    Named,
+    /// The one described last.
+    Last,
+    /// The one with this number.
+    Number(u16),
+}
+
 impl UdfFs {
+    /// The Volume Set Identifier of the Primary Volume Descriptor, as recorded.
+    pub fn volume_set_id(&self) -> &[u8; 128] {
+        &self.volume_set_id
+    }
+
     /// Test hook: relocate the physical partition (ICBs stay put via the metadata map).
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_partition_start(&mut self, start: u32) {
@@ -260,13 +278,22 @@ pub fn read_filesystem_sized<R: SectorRead + ?Sized>(
         0 => capacity,
         stated => stated,
     };
-    mount(&mut reader, true, capacity)
+    mount(&mut reader, true, capacity, Partition::Named)
+}
+
+/// [`read_filesystem`] of one partition.
+pub fn read_partition<R: SectorRead + ?Sized>(
+    mut reader: &mut R,
+    partition: Partition,
+) -> Result<UdfFs> {
+    let capacity = reader.capacity_sectors();
+    mount(&mut reader, true, capacity, partition)
 }
 
 /// The mount of [`read_name_patches`](image::read_name_patches): no leaf sizes, no recorded backups.
 #[doc(hidden)]
 pub fn read_filesystem_inner<R: SectorRead + ?Sized>(mut reader: &mut R) -> Result<UdfFs> {
-    mount(&mut reader, false, 0)
+    mount(&mut reader, false, 0, Partition::Named)
 }
 
 #[cfg(test)]
@@ -286,3 +313,6 @@ mod audit_tests;
 
 #[cfg(test)]
 mod file_tests;
+
+#[cfg(test)]
+mod select_tests;

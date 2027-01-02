@@ -4,7 +4,9 @@
 use super::directory::Walk;
 use super::extents::MetaMap;
 use super::names::parse_dstring;
-use super::{DirEntry, UdfFs, VDS_FALLBACK_START, VDS_MAX_SECTORS, VDS_MIN_SECTORS, read_sector};
+use super::{
+    DirEntry, Partition, UdfFs, VDS_FALLBACK_START, VDS_MAX_SECTORS, VDS_MIN_SECTORS, read_sector,
+};
 use crate::bytes::{le16, le32, le64};
 use crate::error::{Error, Result};
 use crate::{SECTOR_BYTES, SECTOR_BYTES_U64, SectorRead};
@@ -54,8 +56,13 @@ fn read_anchor(reader: &mut dyn SectorRead, capacity: u32) -> Result<(u32, [u8; 
 
 // Mounts the volume. A `scan` reads leaf file sizes and takes the recorded backups; a mount for
 // renaming does neither. A backup anchor needs the source's size, so `capacity` 0 tries none.
-pub(super) fn mount(reader: &mut dyn SectorRead, scan: bool, capacity: u32) -> Result<UdfFs> {
-    let mut fs = open_volume(reader, scan, capacity)?;
+pub(super) fn mount(
+    reader: &mut dyn SectorRead,
+    scan: bool,
+    capacity: u32,
+    partition: Partition,
+) -> Result<UdfFs> {
+    let mut fs = volume(reader, scan, capacity, partition)?;
     fs.read_tree(reader, scan)?;
     Ok(fs)
 }
@@ -84,10 +91,15 @@ pub fn open_volume<R: SectorRead + ?Sized>(
     scan: bool,
     capacity: u32,
 ) -> Result<UdfFs> {
-    volume(&mut reader, scan, capacity)
+    volume(&mut reader, scan, capacity, Partition::Named)
 }
 
-fn volume(reader: &mut dyn SectorRead, scan: bool, capacity: u32) -> Result<UdfFs> {
+fn volume(
+    reader: &mut dyn SectorRead,
+    scan: bool,
+    capacity: u32,
+    partition: Partition,
+) -> Result<UdfFs> {
     // Step 1: Anchor Volume Descriptor Pointer
     let (anchor, avdp) = read_anchor(reader, capacity)?;
     let mut mount_ranges = vec![(anchor, 1)];
@@ -125,6 +137,7 @@ fn volume(reader: &mut dyn SectorRead, scan: bool, capacity: u32) -> Result<UdfF
     let mut fsd_block: Option<u32> = None;
     let mut lvd_partition: Option<u16> = None;
     let mut volume_id = String::new();
+    let mut volume_set_id = [0u8; 128];
     let mut metadata_size_bytes: u32 = 0;
     // A read fault inside a sweep must not abort before the next candidate is
     // tried, but it must not vanish either: if no candidate yields a partition,
@@ -171,6 +184,7 @@ fn volume(reader: &mut dyn SectorRead, scan: bool, capacity: u32) -> Result<UdfF
             if desc_tag == 1 {
                 // Primary Volume Descriptor — volume identifier at offset 24, 32-byte d-string
                 volume_id = parse_dstring(&desc[24..56]);
+                volume_set_id.copy_from_slice(&desc[72..200]);
             } else {
                 // Logical Volume Descriptor — contains FSD location and partition maps
                 num_partition_maps = le32(&desc, 268);
@@ -182,9 +196,14 @@ fn volume(reader: &mut dyn SectorRead, scan: bool, capacity: u32) -> Result<UdfF
         }
         // The partition the Logical Volume Descriptor's map names (ECMA-167 3/10.7.2), else the
         // last one.
-        let named = parts.iter().find(|p| Some(p.0) == lvd_partition);
+        let numbered = |n: Option<u16>| parts.iter().find(|p| Some(p.0) == n);
+        let chosen = match partition {
+            Partition::Named => numbered(lvd_partition).or(parts.last()),
+            Partition::Last => parts.last(),
+            Partition::Number(n) => numbered(Some(n)),
+        };
         // Without a Logical Volume Descriptor the first partition found is a last resort.
-        if let Some(&(_, _, start)) = named.or(parts.last())
+        if let Some(&(_, _, start)) = chosen
             && (partition_start == 0 || lvd_sector.is_some())
         {
             partition_start = start;
@@ -344,6 +363,7 @@ fn volume(reader: &mut dyn SectorRead, scan: bool, capacity: u32) -> Result<UdfF
     Ok(UdfFs {
         root,
         volume_id,
+        volume_set_id,
         partition_start,
         meta,
         metadata_sectors,
