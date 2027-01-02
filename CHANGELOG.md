@@ -22,7 +22,7 @@
 
 ### Changed
 
-- `DiscInputs::volume_label` is removed, as no key source is given the title of a disc any more. `ResolveCtx::title` has a default and goes next.
+- `DiscInputs::volume_label` and `ResolveCtx::title` are removed: no key source asks for the title of a disc.
 - `PesFrame::serialize` and `PesFrame::deserialize` are the functions `pes::serialize` and `pes::deserialize`. The bytes are the same.
 
 ### Fixed
