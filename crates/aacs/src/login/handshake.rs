@@ -710,7 +710,7 @@ fn verify_cert(cert: &[u8]) -> bool {
 /// `verify_cert` with the LA trust anchor as a parameter, so a drive-side test
 /// emulator can present a certificate signed by a self-generated test LA key
 /// (the production anchor's private half doesn't exist). Production threads
-/// `AACS_LA_PUB_X/Y` via [`verify_cert`].
+/// `AACS_LA_PUB_X/Y` via `verify_cert`.
 fn verify_cert_with_anchor(cert: &[u8], la_x: &[u8; 20], la_y: &[u8; 20]) -> bool {
     if cert.len() < 92 {
         return false;
@@ -1063,7 +1063,7 @@ impl V1Fail {
     }
 }
 
-/// [`aacs_authenticate_with_anchor`] keeping the [`V1Fail`] distinction. On
+/// `aacs_authenticate_with_anchor` keeping the [`V1Fail`] distinction. On
 /// success the AGID comes back still held in its [`AgidGuard`], which the caller
 /// hands to [`read_vid`]; on any failure the guard has already released it.
 fn aacs1_ake<'a>(
@@ -1095,7 +1095,7 @@ fn aacs1_ake<'a>(
     Ok((auth, guard))
 }
 
-/// Steps 3-9 of [`aacs_authenticate`], with the AGID already allocated and held
+/// Steps 3-9 of `aacs_authenticate`, with the AGID already allocated and held
 /// by the caller's [`AgidGuard`], which releases it on any of the early returns.
 fn aacs_authenticate_with_agid(
     session: &mut dyn ScsiTransport,
