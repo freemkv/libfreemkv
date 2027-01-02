@@ -260,6 +260,6 @@ pub use scsi::{
     disc_presence_probe, drive_has_disc, drive_info, list_drives,
 };
 #[cfg(feature = "rip")]
-pub use sector::{DecryptingSectorSource, FileSectorSource, PrefetchedSectorSource, SectorSource};
+pub use sector::{DecryptingSectorSource, FileSectorSource, SectorSource};
 #[cfg(feature = "rip")]
 pub use udf::{UdfFs, read_filesystem};

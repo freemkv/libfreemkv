@@ -807,7 +807,7 @@ pub(crate) fn probe_and_set_forced<S: SectorSource + ?Sized>(
                     }
                 };
                 // Advance by what was actually READ, not requested: a short-but-
-                // nonzero read (e.g. `PrefetchedSectorSource`) used to advance by
+                // nonzero read must not advance by
                 // the full `count`, silently skipping the unread tail as `Exhausted`.
                 let served = (n.min(want) / SECTOR_BYTES) as u32;
                 // Advancing by raw sector count would break unit-alignment (every

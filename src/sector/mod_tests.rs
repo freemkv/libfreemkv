@@ -203,12 +203,7 @@ fn every_production_sector_source_forwards_unmapped_stream_files() {
         missing.is_empty(),
         "do not forward unmapped_stream_files: {missing:?}"
     );
-    for must in [
-        "Drive",
-        "DecryptingSectorSource",
-        "UnitAligned",
-        "PrefetchedSectorSource",
-    ] {
+    for must in ["Drive", "DecryptingSectorSource", "UnitAligned"] {
         assert!(
             seen.iter().any(|n| n == must),
             "scanner lost {must}: {seen:?}"

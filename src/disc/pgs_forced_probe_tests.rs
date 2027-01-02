@@ -678,8 +678,7 @@ fn probe_reads_stay_on_aacs_unit_boundaries() {
 }
 
 /// A source that never serves more than `batch` sectors per call, never
-/// erroring — what `PrefetchedSectorSource` does (it returns its producer's
-/// batch, not `count * 2048`). Records what it actually served, per call.
+/// erroring. Records what it actually served, per call.
 struct ShortReader {
     batch: u32,
     served: Vec<(u32, u32)>,

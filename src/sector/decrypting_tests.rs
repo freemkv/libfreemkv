@@ -356,20 +356,19 @@ fn read_sectors_fua_forwards_fua_to_the_inner_source() {
     assert_eq!(d.inner().fua, [true, false]);
 }
 
-// The decorator reports its inner's answer, not a constant: over a prefetcher it is false.
+// The decorator reports its inner's answer, not a constant.
 #[test]
 fn random_access_follows_the_inner_source() {
-    let _serial = crate::sector::prefetched::holder_test_lock();
-    let ext = vec![crate::disc::Extent {
-        start_lba: 0,
-        sector_count: 6,
-    }];
-    let inner = ArgRecorder {
-        calls: Arc::new(Mutex::new(Vec::new())),
-    };
-    let pf = crate::sector::PrefetchedSectorSource::new(inner, ext, 3, &crate::ctx::Ctx::default())
-        .unwrap();
-    let d = DecryptingSectorSource::new(pf, DecryptKeys::None);
+    struct Sequential;
+    impl SectorSource for Sequential {
+        fn read_sectors(&mut self, _: u32, _: u16, _: &mut [u8], _: bool) -> Result<usize> {
+            Ok(0)
+        }
+        fn random_access(&self) -> bool {
+            false
+        }
+    }
+    let d = DecryptingSectorSource::new(Sequential, DecryptKeys::None);
     assert!(!d.random_access());
     let d = DecryptingSectorSource::new(FuaProbe { fua: vec![] }, DecryptKeys::None);
     assert!(d.random_access());

@@ -1150,6 +1150,50 @@ fn walk_over(sectors: u32, policy: ReadPolicy, unit_align: u16, ctx: &Ctx) -> Ex
     ExtentWalk::new(extents, policy, unit_align, ctx).unwrap()
 }
 
+// A zero alignment would never advance: it is refused up front.
+#[test]
+fn a_zero_unit_alignment_is_refused() {
+    let policy = ReadPolicy::Image { batch: 4096 };
+    let walk = ExtentWalk::new(synthetic_title(4).extents, policy, 0, &Ctx::default());
+    let Err(Error::IoError { source }) = walk else {
+        panic!("zero unit_align must be rejected with InvalidInput");
+    };
+    assert_eq!(source.kind(), io::ErrorKind::InvalidInput);
+}
+
+// The first batch is the smaller of the extent and the batch size, whatever the extent's
+// length: one cast to u16 first is 0 at every multiple of 65536.
+#[test]
+fn the_first_batch_fills_whatever_the_extents_length() {
+    struct Zeros;
+    impl SectorSource for Zeros {
+        fn read_sectors(&mut self, _: u32, count: u16, _: &mut [u8], _: bool) -> Result<usize> {
+            Ok(count as usize * SECTOR_BYTES)
+        }
+    }
+    let first_batch = |sectors: u32, batch: u16| {
+        let mut walk = walk_over(sectors, ReadPolicy::Image { batch }, 3, &Ctx::default());
+        let mut buf = Vec::new();
+        assert!(walk.next(&mut Zeros, &mut buf).unwrap());
+        buf.len() / SECTOR_BYTES
+    };
+    // Around the 16-bit wrap, multiples of it, and a DVD-5, BD-25, BD-50, BD-66 and BD-100.
+    for sectors in [
+        1000, 65535, 65536, 65537, 131072, 47513600, 2295104, 12219392, 24438784, 33554432,
+        47533152,
+    ] {
+        assert_eq!(first_batch(sectors, 60), 60, "{sectors} sectors");
+    }
+    // Every batch size a drive can be given.
+    for batch in [3u16, 6, 9, 30, 60, 120, 240, 510] {
+        assert_eq!(first_batch(65536 * 100, batch), batch as usize);
+        assert_eq!(first_batch(3, batch), 3, "batch {batch}: short tail");
+    }
+    for (sectors, want) in [(60, 60), (51, 51), (30, 30), (3, 3)] {
+        assert_eq!(first_batch(sectors, 60), want);
+    }
+}
+
 // A batch that is not a whole number of units would put the next read off the unit grid.
 #[test]
 fn a_recover_batch_off_the_unit_grid_is_rounded_down() {

@@ -57,8 +57,7 @@ struct FileRef {
 /// A synthesized UDF disc image over a host directory.
 ///
 /// Owns everything it reads through (`PathBuf`s and its own file handles), so
-/// it is `Send + 'static` and can be moved into `build_iso_pipeline`, which
-/// hands it to `PrefetchedSectorSource`'s producer thread.
+/// it is `Send + 'static` and can be moved into the mux's read thread.
 pub struct DirImage {
     meta: MetaSectors,
     /// Sorted by `start_lba`, non-overlapping.
