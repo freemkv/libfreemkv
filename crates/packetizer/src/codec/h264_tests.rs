@@ -1026,9 +1026,9 @@ fn dts_fallback_when_pts_absent() {
 
 #[test]
 fn no_pts_no_dts_defaults_zero() {
-    let mut parser = primed();
-    let pes = pes_packet(0x1011, None, vec![0x00, 0x00, 0x01, 0x41, 0x10]);
-    let f = parser.parse(&pes);
+    // No picture before it: a time would be repeated.
+    let pes = pes_packet(0x1011, None, vec![0x00, 0x00, 0x01, 0x65, 0x88]);
+    let f = H264Parser::new().parse(&pes);
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].pts_ns, 0);
 }
@@ -1949,4 +1949,92 @@ fn an_mvc_anchor_is_read_from_the_first_nal_type_20() {
     assert!(mvc_anchor(&au(&[&[0x18], &[0x14, 0x40, 0x00, 0x04]])));
     assert!(!mvc_anchor(&au(&[&[0x65, 0x00, 0x00, 0x04]])));
     assert!(!mvc_anchor(&[0, 0, 0, 9, 0x14]));
+}
+
+// The NAL types and PPS bodies of the picture `last` (its PPS and slice) behind an open GOP's
+// I picture and two leading Bs, which are dropped, each with the PPS of `dropped`.
+fn behind_dropped_pictures(
+    mut p: H264Parser,
+    dropped: [&[&[u8]]; 2],
+    last: (&[&[u8]], u8, u8),
+) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let au = |pps: &[&[u8]], hdr: u8, slice: u8, frame: i64| {
+        let mut data: Vec<u8> = pps.iter().flat_map(|b| h264_nal(0x68, b)).collect();
+        data.extend(h264_nal(hdr, &[slice, 0x11]));
+        make_pes(data, Some(frame * 3750))
+    };
+    let mut first = h264_nal(0x67, &[0x42, 0x00, 0x1E, 0xAB]);
+    first.extend(au(&[&[0xA1]], 0x61, 0x88, 3).data);
+    let pes = [
+        make_pes(first, Some(3 * 3750)),
+        au(dropped[0], 0x01, 0x9C, 1),
+        au(dropped[1], 0x01, 0x9C, 2),
+        au(last.0, last.1, last.2, 6),
+    ];
+    let mut f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    f.extend(p.flush());
+    assert_eq!(f.len(), 2, "both leading Bs are dropped");
+    let bodies = h264_pps_bodies(&f[1].data);
+    let bodies = bodies.into_iter().map(<[u8]>::to_vec).collect();
+    (frame_nal_types(&f[1].data), bodies)
+}
+
+#[test]
+fn a_pps_that_came_with_a_dropped_picture_goes_to_the_next_kept_one() {
+    let b: &[u8] = &[0xB1, 0xB2];
+    for reorder in [false, true] {
+        let p = H264Parser::new().with_ps_reorder(reorder);
+        let (types, pps) = behind_dropped_pictures(p, [&[b], &[b]], (&[b], 0x41, 0x98));
+        assert_eq!(types, [8, 1], "reorder {reorder}");
+        assert_eq!(pps, [b], "reorder {reorder}");
+    }
+}
+
+#[test]
+fn carried_parameter_sets_come_once_each_and_the_newest_last() {
+    let (x, y, z): (&[u8], &[u8], &[u8]) = (&[0xB1], &[0xB2], &[0xB3]);
+    let run = |dropped: [&[&[u8]]; 2], last: (&[&[u8]], u8, u8)| {
+        behind_dropped_pictures(H264Parser::new(), dropped, last)
+    };
+    // The second B goes back to the first one's PPS.
+    let dropped: [&[&[u8]]; 2] = [&[x], &[y, x]];
+    assert_eq!(run(dropped, (&[], 0x41, 0x98)).1, [y, x]);
+    assert_eq!(run(dropped, (&[z], 0x41, 0x98)).1, [y, x, z]);
+    // A keyframe repeats the active one itself.
+    let (types, pps) = run(dropped, (&[], 0x65, 0x88));
+    assert_eq!(types, [8, 7, 8, 5]);
+    assert_eq!(pps, [y, x]);
+    // Together over the 4 KiB that may be repeated: the newest stays.
+    let (big, bigger) = ([0x11; 3000], [0x22; 3000]);
+    let dropped: [&[&[u8]]; 2] = [&[&big], &[&bigger]];
+    assert_eq!(run(dropped, (&[], 0x41, 0x98)).1, [bigger]);
+    // No more than 320 of them.
+    let many: Vec<[u8; 2]> = (0..330u16)
+        .map(|i| [0x80 | (i / 100) as u8, 1 + (i % 100) as u8])
+        .collect();
+    let bodies: Vec<&[u8]> = many.iter().map(|b| &b[..]).collect();
+    let dropped: [&[&[u8]]; 2] = [&bodies, &[]];
+    assert_eq!(run(dropped, (&[], 0x41, 0x98)).1, bodies[10..]);
+}
+
+#[test]
+fn a_track_without_any_kept_picture_is_all_lost() {
+    let mut p = H264Parser::new();
+    // A PES without a picture is none that was kept.
+    let sets = [h264_nal(0x68, &[0xA1]), h264_nal(0x68, &[0xA2])].concat();
+    p.parse(&make_pes(sets, Some(0)));
+    for n in 0..3 {
+        assert!(p.parse(&pic_au(0x41, 0x98, n)).is_empty());
+    }
+    assert_eq!(p.lost_units(), 3);
+    let (_, events) = crate::testlog::capture(|| p.flush());
+    let lost: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN)
+        .map(|e| e.field("lost"))
+        .collect();
+    assert_eq!(lost, [Some("3")]);
+    // Ahead of a kept picture they are a stream start.
+    assert_eq!(p.parse(&pic_au(0x61, 0x88, 3)).len(), 1);
+    assert_eq!(p.lost_units(), 0);
 }

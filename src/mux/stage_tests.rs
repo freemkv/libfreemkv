@@ -189,6 +189,7 @@ fn a_clear_m2ts_with_stale_cpi_needs_no_key() {
 // mistaken for ciphertext: the clip opens with or without keys.
 #[test]
 fn a_damaged_unit_in_a_stale_cpi_clip_is_not_a_key_refusal() {
+    // The damage is one loss: the PES it cut.
     let mut clip = flagged(&clear_clip(), None);
     let unit = &mut clip[3 * ALIGNED_UNIT_LEN..4 * ALIGNED_UNIT_LEN];
     for p in unit.chunks_mut(PKT).skip(1).take(10) {
@@ -197,7 +198,7 @@ fn a_damaged_unit_in_a_stale_cpi_clip_is_not_a_key_refusal() {
     for opts in [Default::default(), keyed()] {
         let (frames, blanked) = read("m2ts", &clip, &opts).expect("opens");
         assert!(
-            frames.len() > 100 && blanked == 0,
+            frames.len() > 100 && blanked == 1,
             "{} {blanked}",
             frames.len()
         );

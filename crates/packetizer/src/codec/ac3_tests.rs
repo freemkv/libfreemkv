@@ -58,6 +58,9 @@ fn discontinuity_drops_truncated_partial() {
         frames[0].data, fresh,
         "emitted frame is the fresh post-gap frame, not a spliced partial"
     );
+    assert_eq!(frames[0].pts_ns, pts_to_ns(99_000));
+    assert_eq!(parser.tally.dropped_frames(), 0, "cut by the gap, no fault");
+    assert_eq!(parser.lost_units(), 0);
 }
 
 #[test]
@@ -89,6 +92,9 @@ fn empty_discontinuity_pes_still_drops_partial() {
         frames[0].data, fresh,
         "no splice — partial did not leak past the empty gap PES"
     );
+    assert_eq!(frames[0].pts_ns, pts_to_ns(99_000));
+    assert_eq!(parser.tally.dropped_frames(), 0, "cut by the gap, no fault");
+    assert_eq!(parser.lost_units(), 0);
 }
 
 #[test]
@@ -1595,4 +1601,25 @@ fn one_packet_cannot_make_unbounded_frames() {
     let mut next = parser.parse(&ac3_pes(two, Some(900_000)));
     next.extend(parser.flush());
     assert_eq!(next.len(), 2);
+}
+
+// Behind a gap, packets without a syncword still say what the time is now.
+#[test]
+fn a_damaged_packet_behind_a_gap_sets_the_clock() {
+    let good = make_ac3_frame(0, 30);
+    let bad = vec![0x55u8; good.len()];
+    for lost in [1, 2] {
+        let mut packets = vec![ac3_pes(good.clone(), Some(900_000))];
+        for i in 0..lost {
+            packets.push(Packet {
+                discontinuity: i == 0,
+                ..ac3_pes(bad.clone(), Some(1_800_000 + i * 2_880))
+            });
+        }
+        packets.push(ac3_pes(good.repeat(2), None));
+        let (_, f) = parse_all(packets);
+        let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+        let first = 20_000_000_000 + lost * FRAME_NS;
+        assert_eq!(pts, [10_000_000_000, first, first + FRAME_NS], "{lost}");
+    }
 }
