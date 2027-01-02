@@ -1206,14 +1206,12 @@ fn compose_xpl_titles(
             Some(evo_part(part.clip_id.clone(), begin, end, 0.0))
         });
         let own_range: Option<Vec<Clip>> = if t.complete { own.collect() } else { None };
+        let mut selection_evidence = TitleSelectionEvidence::default();
+        if let Some(own) = &own_range {
+            selection_evidence.segments = ContentSegment::from_clips(own);
+        }
         titles.push(DiscTitle {
-            selection_evidence: TitleSelectionEvidence {
-                segments: own_range
-                    .as_deref()
-                    .map(ContentSegment::from_clips)
-                    .unwrap_or_default(),
-                ..Default::default()
-            },
+            selection_evidence,
             // Language-neutral identifier (no user-facing English in the library):
             // matches the UDF `TITLE_*` volume-label style. Apps localize display.
             playlist: if t.name.is_empty() {

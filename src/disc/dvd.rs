@@ -454,24 +454,22 @@ impl Disc {
                     },
                     _ => Reach::Unknown,
                 });
+                let mut selection_evidence = TitleSelectionEvidence::default();
+                selection_evidence.unlisted = unlisted;
+                // Random, shuffle, chained, multi-PGC, branching, button-jumping,
+                // cut and guessed titles do not play just these cells in this order.
+                if dvd_title.sequential
+                    && dvd_title.mapped
+                    && dvd_title.pgcs == 1
+                    && one_sequential_pgc
+                    && !buttons_jump
+                    && !cut
+                    && exact
+                {
+                    selection_evidence.segments = ContentSegment::from_cell_extents(&extents);
+                }
                 titles.push(DiscTitle {
-                    selection_evidence: TitleSelectionEvidence {
-                        // Random, shuffle, chained, multi-PGC, branching, button-jumping,
-                        // cut and guessed titles do not play just these cells in this order.
-                        segments: match dvd_title.sequential
-                            && dvd_title.mapped
-                            && dvd_title.pgcs == 1
-                            && one_sequential_pgc
-                            && !buttons_jump
-                            && !cut
-                            && exact
-                        {
-                            true => ContentSegment::from_cell_extents(&extents),
-                            false => Vec::new(),
-                        },
-                        unlisted,
-                        ..Default::default()
-                    },
+                    selection_evidence,
                     playlist: format!("VTS_{:02}_{}.VOB", ts.vts_number, title_number),
                     playlist_id: title_number,
                     // The dropped head is angle pieces, which the title time already leaves out.

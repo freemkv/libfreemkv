@@ -656,15 +656,13 @@ impl Disc {
         let playlist_num = stem(filename, ".mpls").unwrap_or(filename);
         let playlist_id = playlist_num.parse::<u16>().unwrap_or(0);
 
+        let mut selection_evidence = TitleSelectionEvidence::default();
+        // Random, shuffle and cut playlists do not play exactly these items in order.
+        if parsed.plays_in_order() {
+            selection_evidence.segments = ContentSegment::from_clips(&clips);
+        }
         Ok(Some(DiscTitle {
-            selection_evidence: TitleSelectionEvidence {
-                // Random, shuffle and cut playlists do not play exactly these items in order.
-                segments: match parsed.plays_in_order() {
-                    true => ContentSegment::from_clips(&clips),
-                    false => Vec::new(),
-                },
-                ..Default::default()
-            },
+            selection_evidence,
             playlist: filename.to_string(),
             playlist_id,
             duration_secs,
