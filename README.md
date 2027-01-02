@@ -14,7 +14,7 @@ Rust library for 4K UHD / Blu-ray / DVD optical drives. Drive access, disc scann
 
 DVDs (CSS) decrypt out of the box. Blu-ray and UHD (AACS) require disc-specific volume unique keys, supplied by the consumer (e.g. via [freemkv-keysources](https://github.com/freemkv/freemkv-keysources), which owns `keydb.cfg` lookup and download). libfreemkv itself never reads `keydb.cfg` or downloads keys, and no AACS key material is compiled in.
 
-Drive prep (`init()`) handles unlocking internally via the `freemkv-unlock` crate, and clients never see it. When no drive unlock applies, the library rips via the host-certificate AACS handshake.
+Drive prep (`init()`) handles unlocking internally via the `freemkv-unlock` crate, and clients never see it. When no drive unlock applies, the library rips via the host-certificate AACS handshake, which is in the crate `aacs`.
 
 The library outputs structured data and numeric error codes, never English text, so any UI or localization can be built on top.
 
@@ -118,8 +118,8 @@ Blu-rays and UHD (AACS) require Unit Keys passed in via `ScanOptions`/`KeySpec`.
 ```text
 Drive                  - open, identify, init, single-shot read
   ├── ScsiTransport    - SG_IO (Linux), IOKit (macOS), SPTI (Windows), CAM (FreeBSD)
-  └── unlock_bridge    - private seam to the freemkv-unlock crate
-                         (firmware / AACS cert / CSS bus-auth unlockers)
+  └── unlock_bridge    - private seam to the freemkv-unlock crate (firmware)
+                         and the drive logins of the crates aacs and css
 
 Disc                   - scan titles, streams, AACS/CSS state
   ├── UDF reader       - Blu-ray UDF 2.50 with metadata partitions
@@ -149,8 +149,8 @@ re-exports what it used to offer itself:
 
 | Crate | Purpose |
 |---|---|
-| [`aacs`](crates/aacs) | Parse AACS files, derive keys and decrypt Blu-ray, UHD and HD DVD content in memory |
-| [`css`](crates/css) | Find the title keys of a DVD and descramble it |
+| [`aacs`](crates/aacs) | Parse AACS files, log in to the drive, derive keys and decrypt Blu-ray, UHD and HD DVD content in memory |
+| [`css`](crates/css) | Log in to a DVD drive, find the title keys of a DVD and descramble it |
 | [`menus`](crates/menus) | Find out what a disc plays first, from its own navigation |
 | [`packetizer`](crates/packetizer) | Cut video, audio and subtitles into frames and read what each says of itself |
 | [`titles`](crates/titles) | Finds a disc's titles and its main film: the title model, and the parsers of IFO, MPLS, CLPI and XPL |

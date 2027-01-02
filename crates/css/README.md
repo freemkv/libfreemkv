@@ -29,8 +29,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The crate does not log in to a drive: a DVD drive returns scrambled sectors only after a login,
-which is up to the caller.
+A DVD drive returns scrambled sectors only after a login. It needs no certificate and gives no key.
+You bring an implementation of `ScsiTransport` that sends one command to the drive:
+
+```rust,no_run
+use css::login::{Error, ScsiTransport};
+
+fn log_in(drive: &mut dyn ScsiTransport) -> Result<(), Error> {
+    if !css::login::unlock(drive)? {
+        println!("no DVD, or the drive refused: scrambled sectors may not be readable");
+    }
+    Ok(())
+}
+```
+
+The tables in `login`, and the five bytes beside them, are no secrets. They are the published
+constants of the calculation with which drive and host greet each other, the same for every drive.
+No player key and no disc key is among them.
 
 A file you already have needs no disc:
 

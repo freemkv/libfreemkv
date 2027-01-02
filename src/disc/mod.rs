@@ -464,22 +464,18 @@ impl Disc {
     // CSS bus-auth for a live DVD. A dead bus aborts like `Drive::init`; a Stop is `Halted`.
     fn css_bus_step(session: &mut Drive) -> Result<()> {
         tracing::info!(target: "freemkv::scan", "phase: CSS — bus-auth unlock (pre-scan)");
-        let drive_id = session.drive_id.clone();
-        let (_, res) = encrypt::bus_step_guard(session, |s| {
-            crate::unlock_bridge::run_bus(s, &drive_id, freemkv_unlock::DiscKind::Css)
-        })?;
-        match res {
-            Ok(Some(_)) => session.set_css_unlocked(true),
-            Ok(None) => tracing::warn!(
+        match encrypt::bus_step_guard(session, crate::unlock_bridge::run_css_login)? {
+            Ok(true) => session.set_css_unlocked(true),
+            Ok(false) => tracing::warn!(
                 target: "freemkv::scan",
                 "CSS bus-auth unlock declined; scrambled sectors may be unavailable"
             ),
-            Err(freemkv_unlock::UnlockError::Transport) => {
+            Err(e) if e.is_transport_failure() => {
                 return Err(crate::unlock_bridge::unlock_transport_error());
             }
-            Err(e) => tracing::warn!(
+            Err(_) => tracing::warn!(
                 target: "freemkv::scan",
-                outcome = ?e,
+                outcome = %"NotApplicable",
                 "CSS bus-auth unlock did not apply; scrambled sectors may be unavailable"
             ),
         }

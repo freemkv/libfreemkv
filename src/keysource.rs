@@ -139,10 +139,6 @@ pub struct DiscFile {
 pub trait ResolveCtx {
     /// SHA-1 of `Unit_Key_RO.inf`, `0x`-prefixed hex — the per-disc lookup key.
     fn disc_hash(&self) -> &str;
-    /// No longer used: no source asks for the disc's title.
-    fn title(&self) -> Option<&str> {
-        None
-    }
     /// Volume ID, or `None` when no authenticated handshake ran (the all-zero
     /// sentinel) — VID-dependent derivation (`MK → VUK`) is then impossible.
     fn vid(&self) -> Option<Vid>;

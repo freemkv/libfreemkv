@@ -77,6 +77,22 @@ impl UnitKey {
     }
 }
 
+/// Host certificate + private key for the login of an AACS drive ([`login`](crate::login)).
+/// The private keys are wiped on drop; the certificates are public, the drive gets them in clear.
+#[derive(Clone, zeroize::ZeroizeOnDrop)]
+pub struct HostCert {
+    /// AACS 1.0 host private key, 20 bytes (AACS 2.0 uses `private_key_v2`).
+    pub private_key: [u8; 20],
+    /// AACS 1.0 host certificate, 92 bytes (AACS 2.0 uses `certificate_v2`).
+    #[zeroize(skip)]
+    pub certificate: Vec<u8>,
+    /// AACS 2.0 host private key (P-256, 32 bytes). None for AACS 1.0 only.
+    pub private_key_v2: Option<[u8; 32]>,
+    /// AACS 2.0 host certificate (type 0x11). None for AACS 1.0 only.
+    #[zeroize(skip)]
+    pub certificate_v2: Option<Vec<u8>>,
+}
+
 // ── Redacting `Debug` impls: types above carry AACS secrets; derived `Debug`
 // would leak key bytes via `debug!`/panics. These print only non-secret shape,
 // kept (not omitted) since used in `assert_eq!`. See `redaction_tests`.
@@ -88,6 +104,21 @@ impl std::fmt::Debug for DeviceKey {
             .field("node", &self.node)
             .field("uv", &self.uv)
             .field("u_mask_shift", &self.u_mask_shift)
+            .finish()
+    }
+}
+
+// The service that gives certificates out forbids to log them: their lengths only.
+impl std::fmt::Debug for HostCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostCert")
+            .field("private_key", &"<redacted>")
+            .field("certificate_len", &self.certificate.len())
+            .field("private_key_v2", &self.private_key_v2.map(|_| "<redacted>"))
+            .field(
+                "certificate_v2_len",
+                &self.certificate_v2.as_ref().map(|c| c.len()),
+            )
             .finish()
     }
 }

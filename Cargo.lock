@@ -337,8 +337,14 @@ name = "freemkv-aacs"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "num-bigint",
+ "num-traits",
+ "rand",
+ "serde_json",
  "sha1",
+ "sha2",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -382,6 +388,7 @@ name = "freemkv-css"
 version = "0.1.0"
 dependencies = [
  "freemkv-udf",
+ "rand",
  "tempfile",
  "tracing",
 ]

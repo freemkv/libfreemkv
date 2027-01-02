@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::keys::evidence::{fatal_read_of, survivable};
 use crate::sector::SectorSource;
 use crate::udf;
-use freemkv_unlock::{CertRouteFailure, SupplyStopped};
+use ::aacs::login::{CertRouteFailure, HostCertSupply, SupplyStopped};
 
 /// Result of SCSI AACS handshake (ECDH authentication).
 /// Only available when scanning from a real drive, not ISO images.
@@ -440,13 +440,13 @@ impl<'a> ScanCertSupply<'a> {
     }
 }
 
-impl freemkv_unlock::HostCertSupply for ScanCertSupply<'_> {
+impl HostCertSupply for ScanCertSupply<'_> {
     fn next_source(
         &mut self,
-    ) -> std::result::Result<Option<Vec<freemkv_unlock::HostCert>>, SupplyStopped> {
+    ) -> std::result::Result<Option<Vec<crate::aacs::HostCert>>, SupplyStopped> {
         self.check_stop()?;
         if let Some(c) = self.credentials.take() {
-            return Ok(Some(crate::unlock_bridge::map_host_certs(&c.host_certs)));
+            return Ok(Some(c.host_certs.clone()));
         }
         let Some(source) = self.sources.next() else {
             return Ok(None);
@@ -474,7 +474,7 @@ impl freemkv_unlock::HostCertSupply for ScanCertSupply<'_> {
             certs = certs.len(),
             "asked a key source for host certificates"
         );
-        Ok(Some(crate::unlock_bridge::map_host_certs(&certs)))
+        Ok(Some(certs))
     }
 
     fn is_revoked(&self, host_id: &[u8; 6]) -> bool {
@@ -499,7 +499,7 @@ fn authenticate(
     Ok(HandshakeResult {
         volume_id: unlocked.vid.ok_or(CertRouteFailure::VidUnavailable)?,
         read_data_key: unlocked.bus_key,
-        // The generic `Unlocked` contract carries no bus-key error code.
+        // `Unlocked` carries no bus-key error code.
         read_data_key_err: None,
         // The cert route never unlocks the drive; a firmware unlock arrives via the OEM VID.
         drive_unlocked: false,

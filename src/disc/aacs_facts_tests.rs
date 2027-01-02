@@ -158,15 +158,10 @@ fn serial(disc: &Disc, setup: impl FnOnce(&mut Drive)) -> (Option<MediaSerial>, 
     let mut drive = Drive::from_transport(Box::new(ZeroDrive(std::sync::Arc::clone(&log))));
     setup(&mut drive);
     log.lock().unwrap().clear();
-    let c = freemkv_unlock::test_util::host_cert([0, 0, 0, 0, 0, 9], true);
+    let cert = ::aacs::login::test_util::host_cert([0, 0, 0, 0, 0, 9], true);
     let opts = ScanOptions {
         credentials: Some(crate::DriveCredentials {
-            host_certs: vec![crate::aacs::HostCert {
-                private_key: c.private_key,
-                certificate: c.certificate.clone(),
-                private_key_v2: None,
-                certificate_v2: None,
-            }],
+            host_certs: vec![cert],
         }),
         ..Default::default()
     };

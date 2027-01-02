@@ -16,7 +16,7 @@ fn test_hc() -> crate::aacs::types::HostCert {
     cert[4..10].copy_from_slice(&[0xF7, 0xEE, 0x00, 0x00, 0x00, 0x01]);
     cert[12..32].copy_from_slice(&hex20("603c6514caab3f999bdd5790624434741fb875cf"));
     cert[32..52].copy_from_slice(&hex20("1cc0b11e2c894c62ba253f7e268eac2ca9a1f30b"));
-    freemkv_unlock::test_util::sign(&mut cert);
+    ::aacs::login::test_util::sign(&mut cert);
     crate::aacs::types::HostCert {
         private_key: *b"freemkv-test-hc-key!",
         certificate: cert,
@@ -347,7 +347,7 @@ const KEY_FILE_CODE: u16 = crate::error::E_AACS_KEY_FILE_UNREADABLE;
 #[test]
 fn test_hc_is_a_valid_aacs1_pairing() {
     let hc = test_hc();
-    assert!(freemkv_unlock::aacs1_keypair_matches(
+    assert!(::aacs::login::aacs1_keypair_matches(
         &hc.private_key,
         &hc.certificate
     ));

@@ -31,7 +31,7 @@ pub(crate) struct Ledger {
 /// Where a clean-up CDB is issued from; each widens the list by one §2.4 row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CleanupCtx {
-    /// `Drop`, `unlock_tray`, an unlocker's `execute_cleanup`: ALLOW and the ledger rows only.
+    /// `Drop`, `unlock_tray`, a login's `execute_cleanup`: ALLOW and the ledger rows only.
     Plain,
     /// Inside `DiscSession::finish(Finish::Eject)`: also START STOP UNIT with LoEj=1.
     FinishEject,

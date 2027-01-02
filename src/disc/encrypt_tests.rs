@@ -509,7 +509,7 @@ fn disc_with_cert(cert_type: u8, bus_encryption: bool) -> (MemDisc, udf::UdfFs) 
 /// a handshake-class failure so the verdict records it for a bus-encrypted disc.
 #[test]
 fn incompatible_drive_refusal_maps_to_its_own_error() {
-    let e = super::cert_route_error(freemkv_unlock::CertRouteFailure::DriveIncompatible);
+    let e = super::cert_route_error(super::CertRouteFailure::DriveIncompatible);
     assert!(matches!(e, Error::AacsDriveIncompatible), "got {e:?}");
     assert_eq!(e.code(), crate::error::E_AACS_DRIVE_INCOMPATIBLE);
     // bare, language-neutral Display
@@ -556,7 +556,7 @@ fn vid_only_bus_encrypted_live_drive_with_rdk_ok() {
 }
 
 /// Finding: `is_drive_unlocker(matched)` on the cert route was provably always
-/// false — `run_bus` dispatches ONLY the disc-keyed AACS/DVD unlockers, never a
+/// false — the cert route is a login of the disc, never a
 /// firmware/drive unlocker — so a cert handshake's `drive_unlocked` is always
 /// false and bus removal there is credited solely via `read_data_key`. The
 /// GENUINE drive-unlock case (drive_unlocked:true, NO read_data_key) is the
@@ -564,8 +564,8 @@ fn vid_only_bus_encrypted_live_drive_with_rdk_ok() {
 /// hard-error `AacsBusKeyUnavailable`.
 #[test]
 fn drive_unlock_without_read_data_key_removes_bus_encryption() {
-    // The cert route can never observe a firmware/drive unlocker: the only names
-    // `run_bus` can return ("AACS"/"DVD"/"") classify as NOT a drive unlock, so
+    // The cert route can never observe a firmware/drive unlocker: the names of the
+    // logins ("AACS"/"DVD", or none) classify as NOT a drive unlock, so
     // the replaced `is_drive_unlocker(matched)` was always false.
     for name in ["AACS", "DVD", ""] {
         assert!(
@@ -1411,13 +1411,7 @@ fn no_verdict_error(udf: &udf::UdfFs, reader: &mut dyn SectorSource, bus: &BusOu
 
 /// A valid synthetic certificate for host `id`.
 fn valid_cert(id: [u8; 6]) -> aacs::types::HostCert {
-    let c = freemkv_unlock::test_util::host_cert(id, true);
-    aacs::types::HostCert {
-        private_key: c.private_key,
-        certificate: c.certificate.clone(),
-        private_key_v2: None,
-        certificate_v2: None,
-    }
+    ::aacs::login::test_util::host_cert(id, true)
 }
 
 type Asked = std::sync::Arc<std::sync::atomic::AtomicUsize>;
@@ -1468,7 +1462,6 @@ fn a_firmware_unlocked_drive_asks_no_source() {
 /// A source that fails is logged by its label and counts as empty.
 #[test]
 fn the_supply_asks_one_source_per_call() {
-    use freemkv_unlock::HostCertSupply as _;
     use std::sync::atomic::Ordering::SeqCst;
     let (broken, good) = (Asked::default(), Asked::default());
     let opts = ScanOptions {

@@ -40,3 +40,27 @@ fn newtype_keys_debug_is_redacted() {
 fn unit_key_debug_is_redacted() {
     assert_redacted("UnitKey", &format!("{:?}", UnitKey::new(0, [S; 16])));
 }
+
+// `Debug` must print neither the host private keys nor the certificates. A derived one
+// renders the byte arrays (0xBE → 190, 0xEF → 239).
+#[test]
+fn host_cert_debug_redacts_keys_and_certificates() {
+    let c = HostCert {
+        private_key: [S; 20],
+        certificate: vec![0xBE; 92],
+        private_key_v2: Some([S; 32]),
+        certificate_v2: Some(vec![0xEF; 132]),
+    };
+    let s = format!("{c:?}");
+    assert_redacted("HostCert", &s);
+    assert!(
+        !s.contains("190") && !s.contains("239"),
+        "certificate bytes must not appear: {s}"
+    );
+    assert!(s.contains("92") && s.contains("132"), "lengths stay: {s}");
+    // Presence of the v2 key stays observable.
+    assert!(
+        s.contains("Some"),
+        "must still show the v2 key WAS present: {s}"
+    );
+}

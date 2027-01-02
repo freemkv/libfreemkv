@@ -6,8 +6,8 @@
 
 - **FreeBSD: optical drives work through CAM (freemkv#144).** Drives are listed, opened by `/dev/cdN` or `/dev/passN`, and found again after they left the bus, and the library builds and passes its tests on FreeBSD 15. New, and not yet tried on a real drive. A normal user needs a devfs rule for `/dev/pass*`; `/dev/xpt0` is not used.
 - **Parts of the library are libraries of their own.** This repository is a Cargo workspace now. Each crate in `crates/` needs no drive and nothing else of freemkv but the crates named here, and its README has an example. What libfreemkv offered from them stays where it was.
-  - `aacs` parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. It holds no key and does not look for one. `libfreemkv::aacs` still gives no way to decrypt around the key check.
-  - `css` recognises, cracks and descrambles CSS. It finds the title keys of a whole DVD image (`css::DiscKeys`), which it reads through `udf`.
+  - `aacs` parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. `aacs::login` logs in to a Blu-ray or UHD drive with a host certificate you have; you send the commands. It holds no key and does not look for one. `libfreemkv::aacs` still gives no way to decrypt around the key check.
+  - `css` recognises, cracks and descrambles CSS. `css::login` opens a DVD drive for scrambled sectors. It finds the title keys of a whole DVD image (`css::DiscKeys`), which it reads through `udf`.
   - `menus` tells what a DVD, Blu-ray or UHD disc plays first, from its own navigation. It reads through `udf`.
   - `packetizer` cuts H.264, HEVC, VC-1, MPEG video, Dolby, DTS, MPEG audio, AAC, FLAC, LPCM, PGS and DVD subtitles into frames, and reads their times, picture types and channels. It decodes nothing. It uses the track types of `titles`.
   - `titles` finds the titles of a DVD, HD DVD, Blu-ray or UHD disc and its main film. It holds `DiscTitle` with its streams, chapters and extents, and the parsers of DVD IFO files, Blu-ray playlists and clip information. It names the disc and its streams, and `titles::labels` adds the names that publishers put in their Blu-ray menus. It reads through `udf` and uses `menus`.
@@ -16,12 +16,14 @@
 - The crates got what these need: `aacs::keydb` reads a `KEYDB.cfg`, `aacs::hddvd` decrypts the menu files of an HD DVD, `css::title_key_at` finds the key of the title at a sector, and `udf` can mount another partition and gives the volume set identifier, both copies of the volume descriptors (`udf::volume_descriptors`) and where a file lies (`UdfFs::file_map`).
 - **A key source can ask for the BD+ files of a disc.** `ResolveCtx::bdplus_files` gives every `*.svm` file of `BDSVM`, unchanged, and not those of `BDSVM/BACKUP`. They are read only when a source calls it: from a drive at once, from an image or a folder one by one while they are used (`SectorSource::reopen`). A file that cannot be read whole is an error, never a part of it. An `OnlineSource` of freemkv-keysources sends them to the key service the user entered, when that service asks for them.
 - `aacs::variant_error_code` and `aacs::mkb_class_error_code` give the error codes (E7100–E7109) of a failed media key derivation.
+- `aacs::aacs1_host_cert_fault` names the first check of the AACS login that a host certificate fails.
+- `claimed_by` names the firmware unlocker for a drive from its `DriveId`.
 - `init_drive` sets up a drive, and `scsi::Error` and `scsi::Result` name what its commands return. Use these names in a transport of your own.
 - **Facts about an AACS disc, for a report:** `Disc::aacs_facts` gives the copy control flags of each CPS unit of a Blu-ray, the ID of the content certificate, the hash of the BD-J root certificate, and the size and version of the lists of revoked hosts and drives. `Disc::read_media_serial` asks the drive for the serial number of a pressed disc, which few discs have; it is redacted in debug output. A scan or a rip calls neither. What no published specification covers (most of it for UHD) is unknown, not guessed, except the ID of a UHD's certificate, which is read where players look for it.
 
 ### Changed
 
-- `DiscInputs::volume_label` is removed, as no key source is given the title of a disc any more. `ResolveCtx::title` has a default and goes next.
+- `DiscInputs::volume_label` and `ResolveCtx::title` are removed: no key source asks for the title of a disc.
 - `PesFrame::serialize` and `PesFrame::deserialize` are the functions `pes::serialize` and `pes::deserialize`. The bytes are the same.
 
 ### Fixed
@@ -159,6 +161,7 @@
 - A stream with a huge header can no longer make the output thousands of times larger than the input.
 - PGS subtitles: a set cut off by a gap is never written, and a set over the size limit is logged and no longer closed over the missing part.
 - Video index (`fvi://`): each picture of a program stream or MPEG-2 file names the right source position.
+- **AACS over a host certificate: a disc that needs bus encryption can be read.** The bus key is asked for in a login of its own, as a drive ends the login once it has returned the Volume ID (MMC-6). It refused the bus key before. The log also shows the drive's own answer (sense) when it refuses a step of the login.
 - **A second disc scanned in the same drive session is no longer read with the first disc's bus key**, nor given its Volume ID.
 - **An unlocked drive that reports a power-on is checked before reading goes on**, so bus-encrypted sectors are not taken for good ones. Drives that report recovered errors by default are watched the same way.
 - **With two identical drives in one USB enclosure, a rip can no longer go on with the other drive's disc after a second fault.**
@@ -878,6 +881,7 @@
 - The methods of `UdfFs` return `udf::Error`. `libfreemkv::Error` is made from it with `?` or `Error::from`, with the code it always had. They take any `udf::SectorRead`: `dyn SectorSource`, `Drive`, `FileSectorSource` and `DirImage` are ones.
 - `aacs::variant::{derive_media_key_variant, media_key_variant_from_kp}` take the key correction data as a last argument (`&[0; 16]` is what they used), as the library holds none.
 - `MediaKeyVariantError` and `MkbClassError` have no `code()`: use `aacs::variant_error_code` and `aacs::mkb_class_error_code`. Their text is a sentence, not the code.
+- `HostCert` wipes its private keys when it is dropped. So its fields can no longer be moved out of it: clone them, or borrow.
 
 ### Removed
 

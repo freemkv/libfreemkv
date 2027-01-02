@@ -6,6 +6,7 @@ mod error;
 pub mod keyless;
 #[doc(hidden)]
 pub mod lfsr;
+pub mod login;
 mod scan;
 mod tables;
 #[cfg(any(test, feature = "test-util"))]
