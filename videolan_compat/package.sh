@@ -3,6 +3,7 @@
 #   videolan_compat/package.sh FOLDER
 # On a Mac for both processors.
 set -euo pipefail
+sum=sha256sum
 mkdir -p "${1:?a folder for the archive}"
 out=$(cd "$1" && pwd)
 cd "$(dirname "$0")/.."
@@ -16,7 +17,7 @@ case $(uname -s) in
   Darwin)
     archive=freemkv-disc-libraries-macos.tar.gz
     targets=(aarch64-apple-darwin x86_64-apple-darwin) prefix=lib ending=.dylib
-    compilers=("cc -arch arm64" "cc -arch x86_64")
+    compilers=("cc -arch arm64" "cc -arch x86_64") sum="shasum -a 256"
     names=(libdvdcss.2.dylib libudfread.3.dylib libaacs.dylib) ;;
   MINGW* | MSYS*)
     archive=freemkv-disc-libraries-$arch-windows.zip
@@ -99,6 +100,6 @@ else
   tar -C "$work" -czf "$out/$archive" "${dir##*/}"
 fi
 cd "$out"
-shasum -a 256 "$archive" | tee "$archive.sha256"
+$sum "$archive" | tee "$archive.sha256"
 cd "$work"
 find "${dir##*/}" -type f | sort
