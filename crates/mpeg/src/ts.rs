@@ -333,7 +333,11 @@ impl PesAssembler {
     fn flush(&mut self, short: bool) -> Option<Packet> {
         self.head.clear();
         if short {
-            tracing::warn!(target: "mpeg", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, kept = !self.video, "bd-ts: the last PES lost its tail");
+            // One cut in its header was reported as that.
+            if self.header_remaining == 0 {
+                let kept = !self.video && !self.buffer.is_empty();
+                tracing::warn!(target: "mpeg", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, kept, "bd-ts: the last PES lost its tail");
+            }
             if self.video {
                 self.drop_partial();
                 return None;
@@ -650,8 +654,12 @@ impl TsDemuxer {
             let asm = &mut self.assemblers[idx as usize];
             let ended = asm.ended;
             let whole = asm.take_whole(ended);
-            // Behind a whole PES a damaged start is the only loss.
-            if asm.active && !(pusi && whole.is_some()) {
+            // Behind a whole PES, one that went on with its last packet too, a damaged start is
+            // the only loss.
+            let lost_head = !asm.head.is_empty() || asm.header_remaining > 0;
+            let empty = asm.buffer.is_empty() && asm.declared_len == 0;
+            let gone_on = asm.by_length && empty && !lost_head;
+            if asm.active && !(pusi && (whole.is_some() || gone_on)) {
                 asm.note_lost(asm.hole, "transport_error_indicator");
             }
             completed.extend(whole);
