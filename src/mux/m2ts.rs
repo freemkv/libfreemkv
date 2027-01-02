@@ -147,7 +147,21 @@ impl M2tsStream {
     /// Dropped from the output and listed by `undelivered_streams`: LPCM that BD LPCM can't carry
     /// (e.g. 44.1 kHz DVD), AAC whose config ADTS can't express, MPEG-2 extension tracks,
     /// VC-1 Simple/Main (WMV3) video, and tracks with no free PID.
-    pub fn create(mut writer: impl Write + Send + 'static, title: &DiscTitle) -> io::Result<Self> {
+    pub fn create(writer: impl Write + Send + 'static, title: &DiscTitle) -> io::Result<Self> {
+        Self::create_after(writer, title, |written| {
+            let mut header = Vec::new();
+            meta::write_header(&mut header, &meta::M2tsMeta::from_title(written))?;
+            Ok(header)
+        })
+    }
+
+    // `create` with the bytes `header` gives in front of the stream. It is told the title as
+    // written: the streams that are carried, each with its final PID.
+    fn create_after(
+        mut writer: impl Write + Send + 'static,
+        title: &DiscTitle,
+        header: impl FnOnce(&DiscTitle) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Self> {
         let mut out = title.clone();
         // The output is BD-TS (LPCM repacked) whatever the source; the header says so.
         out.content_format = crate::disc::ContentFormat::BdTs;
@@ -238,11 +252,9 @@ impl M2tsStream {
             out.streams.push(s);
             out.codec_privates.push(cp);
         }
-        // Write FMKV header unconditionally: skipping it for a zero-stream title
-        // would make the output indistinguishable from a non-FMKV file on
-        // read-back (read_header → Ok(None) → PMT fallback). Empty array is valid.
-        let m = meta::M2tsMeta::from_title(&out);
-        meta::write_header(&mut writer, &m)?;
+        // Unconditional: without a header a zero-stream title would read back as a
+        // non-FMKV file (read_header → Ok(None) → PMT fallback). Empty array is valid.
+        writer.write_all(&header(&out)?)?;
         let pids: Vec<u16> = out.streams.iter().map(DiscStream::pid).collect();
         let boxed: Box<dyn Write + Send> = Box::new(writer);
         let mut muxer = super::tsmux::TsMuxer::new(boxed, &pids);
