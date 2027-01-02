@@ -52,7 +52,8 @@ impl Handle {
 
     /// `file` is NULL, or a file that is this one's to close.
     pub fn new(file: *mut FileH) -> Option<Self> {
-        (!file.is_null()).then_some(Handle(file))
+        // Not `then_some`: that makes a handle of NULL too, and drops it.
+        (!file.is_null()).then(|| Handle(file))
     }
 
     /// The size of the file, which stands at its start.

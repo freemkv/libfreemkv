@@ -641,7 +641,7 @@ fn keys_that_were_worked_out_are_kept_and_used() {
     // With both there, as after a drive was read, the disc opens without a key file.
     test.put(
         &format!("home/cache/aacs/vid/{id}"),
-        hex(&VOLUME_ID)[2..].as_bytes(),
+        &hex(&VOLUME_ID).as_bytes()[2..],
     );
     test.remove("home/config/aacs/KEYDB.cfg");
     assert!(plays(&test.opened(), &UNITS[0], 1));
