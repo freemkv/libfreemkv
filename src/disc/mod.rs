@@ -278,7 +278,7 @@ pub struct AacsState {
     /// Volume ID (16 bytes) -- from SCSI handshake
     pub volume_id: [u8; 16],
     /// Raw `Unit_Key_RO.inf` bytes (encrypted unit keys + CPS map). Stashed at
-    /// scan so an external resolver (key-resolver) can derive the unit keys
+    /// scan so an external resolver can derive the unit keys
     /// from a VUK without re-reading the disc. Empty when not captured. Shared:
     /// [`Disc::inputs`] and key acquisition take a refcount, never a copy.
     pub uk_ro: std::sync::Arc<[u8]>,
