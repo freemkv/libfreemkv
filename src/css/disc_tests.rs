@@ -1112,22 +1112,32 @@ fn whole_disc_copy_of_a_large_clear_file_with_stray_bits_off_the_sample() {
     whole_disc_copy(&[("VTS_01_1.VOB", vob.clone(), vob)]).unwrap();
 }
 
+// What the crack scan finds over all of `image`.
+fn scan_outcome(image: Vec<u8>) -> crate::css::CrackOutcome {
+    let n = (image.len() / 2048) as u32;
+    let mut src = SampleSource::new(0, never);
+    src.image = image;
+    let whole = spans(&[(0, n)]);
+    crate::css::crack_key_scan(
+        &mut src,
+        &whole,
+        CRACK_BATCH_SECTORS,
+        None,
+        crate::css::MAX_TRIES,
+    )
+    .outcome
+}
+
 #[test]
 fn stray_bits_are_no_scramble_evidence() {
-    let outcome = |image: Vec<u8>| {
-        let n = (image.len() / 2048) as u32;
-        let mut src = SampleSource::new(0, never);
-        src.image = image;
-        crate::css::crack_key_outcome(&mut src, &spans(&[(0, n)]), CRACK_BATCH_SECTORS, None)
-    };
-    let got = outcome(stray_packs());
+    let got = scan_outcome(stray_packs());
     assert!(
         matches!(got, crate::css::CrackOutcome::Unencrypted),
         "{got:?}"
     );
     // Ciphertext beside them still counts.
     let cipher = crate::css::checkable_sectors(&B, 1, 9).0;
-    let got = outcome([stray_packs(), cipher].concat());
+    let got = scan_outcome([stray_packs(), cipher].concat());
     assert!(got.is_scrambled_uncracked(), "{got:?}");
 }
 
@@ -1168,24 +1178,18 @@ fn a_stray_pack_does_not_hide_a_titles_ciphertext() {
 
 #[test]
 fn a_few_unjudged_packs_are_no_scramble_evidence() {
-    let outcome = |image: Vec<u8>| {
-        let n = (image.len() / 2048) as u32;
-        let mut src = SampleSource::new(0, never);
-        src.image = image;
-        crate::css::crack_key_outcome(&mut src, &spans(&[(0, n)]), CRACK_BATCH_SECTORS, None)
-    };
     let (pack, _) = sector(&B, false);
     assert_eq!(
         crate::css::verify::raw_verdict([pack.as_slice()]),
         Verdict::Inconclusive
     );
     let clear = vec![0u8; 8 * 2048];
-    let got = outcome([clear.clone(), pack.clone(), clear].concat());
+    let got = scan_outcome([clear.clone(), pack.clone(), clear].concat());
     assert!(
         matches!(got, crate::css::CrackOutcome::Unencrypted),
         "{got:?}"
     );
-    let got = outcome(pack.repeat(4));
+    let got = scan_outcome(pack.repeat(4));
     assert!(got.is_scrambled_uncracked(), "{got:?}");
 }
 
