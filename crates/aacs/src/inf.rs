@@ -83,7 +83,7 @@ pub fn parse_unit_key_ro(data: &[u8], version: AacsVersion) -> Option<UnitKeyFil
 
     let be16 = |at: usize| Some(u16::from_be_bytes(*data.get(at..)?.first_chunk()?));
     let uk_pos = u32::from_be_bytes(*data.first_chunk()?) as usize;
-    if crate::starts_blank(data.get(uk_pos - uk_pos % crate::SECTOR_BYTES..)?) {
+    if crate::files::starts_blank(data.get(uk_pos - uk_pos % crate::SECTOR_BYTES..)?) {
         return None;
     }
     let num_uk = be16(uk_pos)?;
@@ -136,12 +136,6 @@ const VTKF_LEN: usize = 2480;
 /// `BIFO` bit 7 (`AV_FLG`): set = this slot carries an available title key.
 const VTKF_AV_FLG: u8 = 0x80;
 
-// The slots of a Title Key File, each with its number from 1.
-fn vtkf_entries(file: &[u8]) -> impl Iterator<Item = (u32, &[u8; VTKF_ENTRY_LEN])> {
-    let (entries, _) = file[VTKF_HEADER_LEN..].as_chunks::<VTKF_ENTRY_LEN>();
-    (1..).zip(entries).take(VTKF_MAX_ENTRIES)
-}
-
 /// Parses an HD DVD `VTKF%%%.AACS` into what [`parse_unit_key_ro`] gives for a Blu-ray. Its MACs
 /// are not checked: [`vtkf_title_keys`] does that.
 ///
@@ -167,7 +161,9 @@ pub fn parse_vtkf(data: &[u8]) -> Option<UnitKeyFile> {
     {
         return None;
     }
-    let there = vtkf_entries(data).filter(|(_, entry)| entry[0] & VTKF_AV_FLG != 0);
+    let (entries, _) = data[VTKF_HEADER_LEN..].as_chunks::<VTKF_ENTRY_LEN>();
+    let there = (1..).zip(entries).take(VTKF_MAX_ENTRIES);
+    let there = there.filter(|(_, entry)| entry[0] & VTKF_AV_FLG != 0);
     let keys = there.map(|(number, entry)| Some((number, *entry[VTKF_KEY_OFF..].first_chunk()?)));
     let encrypted_keys = keys.collect::<Option<Vec<_>>>()?;
     if encrypted_keys.is_empty() {
@@ -186,8 +182,8 @@ pub fn parse_vtkf(data: &[u8]) -> Option<UnitKeyFile> {
 }
 
 /// The Title Keys of an HD DVD playlist (`VPLST000.XPL`) from its Title Key File and the Volume
-/// Unique Key, each with its number from 1. `None` when the file is damaged, belongs to another
-/// playlist, or has a MAC that is not made with this key, which tells a wrong key.
+/// Unique Key, each with its number from 1. `None` when the file is damaged, has no key, belongs to
+/// another playlist, or has a MAC that is not made with this key, which tells a wrong key.
 /// A key that is bound to more than the volume, which a pressed disc has not, is left out.
 pub fn vtkf_title_keys(
     file: &[u8],
@@ -195,21 +191,21 @@ pub fn vtkf_title_keys(
     vuk: &[u8; 16],
 ) -> Option<Vec<(u32, [u8; 16])>> {
     let (file, mac) = file.get(..VTKF_LEN)?.split_last_chunk::<16>()?;
-    if !file.starts_with(VTKF_MAGIC)
-        || file[0x0C..0x10] != (VTKF_LEN as u32).to_be_bytes()
+    if file[0x0C..0x10] != (VTKF_LEN as u32).to_be_bytes()
         || file[0x10..0x1C] != *playlist.as_bytes()
         || crate::crypto::cmac(vuk, file) != *mac
     {
         return None;
     }
     // BIFO: AV_FLG, then three bits that say what the key is bound to.
-    let there = vtkf_entries(file).filter(|(_, entry)| entry[0] & 0xF0 == VTKF_AV_FLG);
-    there
-        .map(|(number, entry)| {
-            let key = entry[VTKF_KEY_OFF..].first_chunk()?;
-            Some((number, crate::derive::decrypt_unit_key(vuk, key)))
-        })
-        .collect()
+    let bound = |number: u32| {
+        let at = VTKF_HEADER_LEN + (number as usize - 1) * VTKF_ENTRY_LEN;
+        file[at] & 0x70 != 0
+    };
+    let keys = parse_vtkf(file)?.encrypted_keys.into_iter();
+    let keys = keys.filter(|key| !bound(key.0));
+    let open = |(number, key)| (number, crate::derive::decrypt_unit_key(vuk, &key));
+    Some(keys.map(open).collect())
 }
 
 /// Parses the key file of any disc: with [`parse_vtkf`] when it starts with [`VTKF_MAGIC`], else
@@ -251,7 +247,7 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
     }
 
     // An image holds a lost sector as zeros, and type 0x00 is a valid one: that is no certificate.
-    if super::starts_blank(data) {
+    if super::files::starts_blank(data) {
         return None;
     }
 

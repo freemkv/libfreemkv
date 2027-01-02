@@ -2,6 +2,7 @@
 
 use aacs::cci;
 use aacs::derive::{self, derive_media_key_from_dk, derive_media_key_from_pk};
+use aacs::files::{self, Unread};
 use aacs::inf::{self, ContentCert, UnitKeyFile};
 use aacs::keydb::{DiscKeys, KeyDb};
 use aacs::login::{DiscKind, Unlocked, bus_encryption_capable};
@@ -78,48 +79,19 @@ impl Files {
         read(&mut file, size)
     }
 
-    /// All of the file `name`.
-    pub fn read(&mut self, name: &str) -> Option<Vec<u8>> {
-        self.with(name, |file, size| {
+    /// The file `name`, as much of it as `most` bytes.
+    pub fn read(&mut self, name: &str, most: usize) -> Result<Vec<u8>, Unread<&'static str>> {
+        let read = self.with(name, |file, size| {
+            let size = size.min(most as u64);
             let mut data = Vec::new();
             file.take(size).read_to_end(&mut data).ok()?;
             (!data.is_empty() && data.len() as u64 == size).then_some(data)
-        })
-    }
-
-    // The records of the MKB file `name`, without the zeros after them, which can be 100 MB, and
-    // whether none is lost, as far as can be seen.
-    fn read_mkb(&mut self, name: &str) -> Option<(Vec<u8>, bool)> {
-        self.with(name, |file, size| {
-            let size = size.min(MAX_MKB);
-            let mut data = Vec::new();
-            // Where the first record starts that was not seen whole.
-            let mut next = 0;
-            while let Err(need) = mkb::mkb_prefix_end(&data[next..]) {
-                let need = next + need;
-                let more = size.min(need as u64).saturating_sub(data.len() as u64);
-                Read::take(&mut *file, more).read_to_end(&mut data).ok()?;
-                if data.len() < need {
-                    break;
-                }
-                next = need - 4;
-            }
-            let end = mkb::mkb_content_len(&data);
-            // A lost block is zeros in an image, like the end: what follows tells them apart.
-            let more = size.min((end + LOST_BLOCK) as u64);
-            let more = more.saturating_sub(data.len() as u64);
-            let read = Read::take(&mut *file, more).read_to_end(&mut data);
-            let whole = read.is_ok() && data[end..].iter().all(|&b| b == 0);
-            data.truncate(end);
-            (!data.is_empty()).then_some((data, whole))
-        })
+        });
+        read.ok_or(Unread::Missing)
     }
 }
 
-// The most that is read of an MKB. A real one has a few megabytes of records.
-const MAX_MKB: u64 = 64 << 20;
-// Past the 32 sectors that a Blu-ray or an HD DVD loses together.
-const LOST_BLOCK: usize = 33 * udf::SECTOR_BYTES;
+const ALL: usize = usize::MAX;
 
 /// How the content is decrypted.
 pub enum Content {
@@ -172,7 +144,7 @@ impl Disc {
 
     /// Reads the AACS files and works out the keys of the content.
     pub fn open(&mut self) -> Result<Content, c_int> {
-        if let Some(titles) = self.hd_dvd_file("VTKF000.AACS") {
+        if let Some(titles) = self.first(&hd_dvd("VTKF000.AACS"), |_| true) {
             self.hd_dvd = true;
             self.id = Some(inf::disc_hash(&titles));
             return match self.volume_key() {
@@ -180,20 +152,17 @@ impl Disc {
                 _ => Ok(Content::HdDvd),
             };
         }
-        let cert = ["AACS/Content000.cer", "AACS/Content001.cer"];
-        if let Some(file) = cert.iter().find_map(|name| self.files.read(name)) {
+        let cert = ["AACS/Content000.cer", "AACS/Content001.cer"].map(String::from);
+        if let Some(file) = self.first(&cert, |_| true) {
             let cert = inf::parse_content_cert(&file);
             // The files have the form that it says, signed or not.
             self.version = cert.as_ref().map(|cert| cert.version);
             self.cert = cert.filter(|_| disc_authority().signed_content_cert(&file));
         }
         let version = self.version();
-        // A key of zeros lay in a sector that an image lost: the copy may have it.
         let parse = |data: &[u8]| inf::parse_unit_key_ro(data, version);
-        let whole = |units: &UnitKeyFile| units.encrypted_keys.iter().all(|key| key.1 != [0; 16]);
-        let name = "Unit_Key_RO.inf";
-        let units = self.either(name, |data| parse(data).filter(whole));
-        let Some(units) = units.or_else(|| self.either(name, parse)) else {
+        let file = self.first(&blu_ray("Unit_Key_RO.inf"), |data| parse(data).is_some());
+        let Some(units) = file.and_then(|data| parse(&data)) else {
             log::error(format_args!("cannot read AACS/Unit_Key_RO.inf"));
             return Err(CORRUPTED_DISC);
         };
@@ -237,39 +206,28 @@ impl Disc {
         if clear { Ok(Vec::new()) } else { Err(missing) }
     }
 
-    // What `parse` makes of the file `name`, or of its copy.
-    fn either<T>(&mut self, name: &str, parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
-        let paths = [format!("AACS/{name}"), format!("AACS/DUPLICATE/{name}")];
-        let mut files = paths.iter().filter_map(|path| self.files.read(path));
-        files.find_map(|data| parse(&data))
-    }
-
-    fn hd_dvd_file(&mut self, name: &str) -> Option<Vec<u8>> {
-        let paths = [format!("AACS/{name}"), format!("AACS_BAK/{name}")];
-        paths.iter().find_map(|path| self.files.read(path))
+    // The best of `paths` that `fits`.
+    fn first(&mut self, paths: &[String], fits: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+        let read = files::read_first(paths, |path| {
+            let data = self.files.read(path, ALL)?;
+            fits(&data).then_some(data).ok_or(Unread::Missing)
+        });
+        read.ok()
     }
 
     /// The usage file of a CPS unit, from 1: what may be done with its titles.
     pub fn usage_file(&mut self, unit: usize) -> Option<Vec<u8>> {
-        self.either(&format!("CPSUnit{unit:05}.cci"), |data| {
-            (data.len() >= udf::SECTOR_BYTES).then(|| data.to_vec())
-        })
+        let paths = blu_ray(&format!("CPSUnit{unit:05}.cci"));
+        self.first(&paths, |data| data.len() >= udf::SECTOR_BYTES)
     }
 
     fn mkb(&mut self) -> Option<Vec<u8>> {
-        let names = match self.hd_dvd {
-            true => ["AACS/MKBROM.AACS", "AACS_BAK/MKBROM.AACS"],
-            false => ["AACS/MKB_RO.inf", "AACS/DUPLICATE/MKB_RO.inf"],
+        let paths = match self.hd_dvd {
+            true => hd_dvd("MKBROM.AACS"),
+            false => blu_ray("MKB_RO.inf"),
         };
-        let mut cut = None;
-        for name in names {
-            match self.files.read_mkb(name) {
-                Some((mkb, true)) => return Some(mkb),
-                Some((mkb, false)) => cut = cut.or(Some(mkb)),
-                None => {}
-            }
-        }
-        cut
+        let mkb = files::read_mkb(&paths, |path, most| self.files.read(path, most)).ok()?;
+        mkb::mkb_version(&mkb).map(|_| mkb)
     }
 
     pub fn mkb_version(&mut self) -> u32 {
@@ -471,7 +429,7 @@ impl Disc {
     /// The title keys of an HD DVD playlist, each with its number.
     pub fn title_keys(&mut self, playlist: u32) -> Vec<(u32, [u8; 16])> {
         if let Some(key) = self.volume_key {
-            let file = self.hd_dvd_file(&format!("VTKF{playlist:03}.AACS"));
+            let file = self.first(&hd_dvd(&format!("VTKF{playlist:03}.AACS")), |_| true);
             let name = format!("VPLST{playlist:03}.XPL");
             let keys = file.and_then(|file| inf::vtkf_title_keys(&file, &name, &key));
             return keys.unwrap_or_default();
@@ -482,6 +440,15 @@ impl Disc {
             .map(|disc| disc.title_keys.clone())
             .unwrap_or_default()
     }
+}
+
+// The places of a file of a Blu-ray and of an HD DVD.
+fn blu_ray(name: &str) -> [String; 2] {
+    ["AACS", "AACS/DUPLICATE"].map(|folder| format!("{folder}/{name}"))
+}
+
+fn hd_dvd(name: &str) -> [String; 2] {
+    ["AACS", "AACS_BAK"].map(|folder| format!("{folder}/{name}"))
 }
 
 const LISTS: [(&str, Revoked); 2] = [("hrl", Revoked::Hosts), ("drl", Revoked::Drives)];

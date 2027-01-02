@@ -5,6 +5,7 @@ pub mod cci;
 pub mod content;
 mod crypto;
 pub mod derive;
+pub mod files;
 pub mod hddvd;
 pub mod hex;
 pub mod inf;
@@ -30,9 +31,3 @@ const SECTOR_BYTES: usize = 2048;
 
 /// A source packet of a BDAV stream: a 4-byte header, then the 188-byte TS packet.
 const BD_SOURCE_PACKET_BYTES: usize = 192;
-
-// Whether the first sector of `file` is all zeros, as an image holds a lost one. No AACS file starts
-// with 2048 of them.
-fn starts_blank(file: &[u8]) -> bool {
-    file.iter().take(SECTOR_BYTES).all(|&b| b == 0)
-}

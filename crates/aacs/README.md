@@ -75,6 +75,7 @@ host certificate and no private key is among them.
 | `keydb` | A key file that you have (`KEYDB.cfg`), with its host certificates |
 | `inf` | The key file (`Unit_Key_RO.inf`, HD DVD `VTKF`) and the content certificate |
 | `cci` | The copy control flags of a Blu-ray (`CPSUnitNNNNN.cci`) |
+| `files` | Which copy of an AACS file is read when the first one is damaged or missing |
 | `mkb` | The Media Key Block: records, type, version, revoked hosts and drives |
 | `signature` | Whether the AACS authority signed a content certificate or a revocation list |
 | `derive` | From a device, processing, media or volume key down to the unit keys |
