@@ -4,9 +4,9 @@
 //! transport streams) do not align PES to AU boundaries.
 //!
 //! [`AuAssembler`] is shared by every program-stream video parser instead of
-//! each hand-rolling the buffer: h264/hevc/vc1 ([`Mode::StartCode`] /
-//! [`Mode::Vc1`]) and MPEG-2 ([`Mode::Mpeg2`], via [`AuAssembler::mpeg2`]).
-//! Self-framing codecs use [`Mode::Passthrough`] for a uniform code path.
+//! each hand-rolling the buffer: h264/hevc/vc1 (`Mode::StartCode` /
+//! `Mode::Vc1`) and MPEG-2 (`Mode::Mpeg2`, via [`AuAssembler::mpeg2`]).
+//! Self-framing codecs use `Mode::Passthrough` for a uniform code path.
 
 use crate::SourcePos;
 use crate::codec::startcode;
@@ -121,7 +121,7 @@ enum Mode {
     /// start code that follows a frame already seen in the current AU.
     Vc1,
     /// MPEG-2 access unit: `[sequence header?][GOP header?][picture][slices…]`.
-    /// Structurally identical to [`Mode::Vc1`] — the sequence (`0xB3`) and GOP
+    /// Structurally identical to `Mode::Vc1` — the sequence (`0xB3`) and GOP
     /// (`0xB8`) headers precede the picture (`0x00`) they introduce, so the
     /// boundary is the next picture / sequence / GOP start code that follows a
     /// picture already seen. Slice (`0x01..=0xAF`), extension (`0xB5`),

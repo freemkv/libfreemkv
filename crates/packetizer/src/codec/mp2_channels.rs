@@ -707,13 +707,13 @@ pub(crate) fn main_programme_channels(nch: u8, mc: &McHeader) -> u8 {
 /// `nch` is committed. 13818-3 2nd ed. §2.5.3.1: "If the mandatory CRC-check yields a valid
 /// result, then multichannel decoding will be started." A 16-bit CRC over plain MPEG-1
 /// ancillary data still matches 1 time in 2^16, so (freemkv policy) three matches in a row:
-/// ~2^-48 per run start, ~2^-43 over the [`MAX_FRAMES`] look. A count equal to `nch`
+/// ~2^-48 per run start, ~2^-43 over the `MAX_FRAMES` look. A count equal to `nch`
 /// over-claims nothing and commits on one frame.
 pub const RUN_FRAMES: u32 = 3;
 
 /// Settles a track's channel count from its stored frames: a verified count above `nch`
 /// after [`RUN_FRAMES`] matching frames in a row, one equal to `nch` at once; failing that,
-/// the base count once [`MAX_FRAMES`] frames (and any run under way) or the track end.
+/// the base count once `MAX_FRAMES` frames (and any run under way) or the track end.
 #[derive(Debug, Default)]
 pub struct ChannelTracker {
     frames: u32,
@@ -727,7 +727,7 @@ pub struct ChannelTracker {
 
 impl ChannelTracker {
     /// Feeds one stored frame; `Some(channels)` the one time a count is settled. After
-    /// [`MAX_FRAMES`] frames it stops looking once no run is under way, settling on the base
+    /// `MAX_FRAMES` frames it stops looking once no run is under way, settling on the base
     /// count if any frame had one.
     pub fn observe(&mut self, frame: &[u8]) -> Option<u8> {
         if self.settled {
@@ -780,7 +780,7 @@ impl ChannelTracker {
         None
     }
 
-    /// Settles on the base count when the track ended before [`MAX_FRAMES`] frames.
+    /// Settles on the base count when the track ended before `MAX_FRAMES` frames.
     pub fn finish(&mut self) -> Option<u8> {
         if self.settled {
             return None;

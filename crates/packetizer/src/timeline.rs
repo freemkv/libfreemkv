@@ -6,6 +6,8 @@
 //! otherwise, and [`TimelineContinuity::map_picture`] picks between them so every muxer/sink shares one
 //! correction path.
 
+use crate::Error;
+
 // A backward PTS step larger than this is a clip-boundary discontinuity (source PES PTS reset),
 // NOT B-frame reorder (HEVC/H.264 tops out ~16 frames, <1s @24fps).
 pub const DISCONTINUITY_BACKSTEP_NS: i64 = 3_000_000_000;

@@ -18,9 +18,6 @@ use crate::codec::startcode::{find_start_code, skip_start_code};
 use std::collections::VecDeque;
 use titles::Codec;
 
-// Kept at this path for the MKV writer.
-pub(crate) use crate::picture::settled_picture;
-
 /// Largest reorder depth honoured: H.264 MaxDpbFrames is at most 16. A larger parsed
 /// value (corrupt SPS) clamps here.
 pub(crate) const MAX_REORDER: usize = 16;
