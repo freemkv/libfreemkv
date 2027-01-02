@@ -4,57 +4,10 @@
 //!
 //! A read decrypts on the thread that asks for it: one core opens over 3 GB/s, far more than a
 //! disc or an image gives, and handing units to other cores costs more CPU than it saves. Only
-//! the search for a device key's place in an MKB uses more threads ([`decrypt_threads`]).
+//! the search for a device key's place in an MKB uses more threads.
 
 use crate::aacs;
 use std::cell::OnceCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-/// Default thread count cap of the key search.
-const DEFAULT_MAX_THREADS: usize = 8;
-
-/// Hard upper bound on the configurable thread count. Anything larger is
-/// almost certainly a misconfiguration.
-pub const MAX_THREADS: usize = 64;
-
-/// Process-wide decrypt thread count override. `0` means "use env
-/// var, else default" — see [`decrypt_threads`] for the resolution
-/// order.
-static DECRYPT_THREADS: AtomicUsize = AtomicUsize::new(0);
-
-/// Configure how many threads the search for a device key's place in an MKB uses. A value
-/// of `0` resets to the env / default resolution. `1` forces serial, and more than
-/// [`MAX_THREADS`] means [`MAX_THREADS`]. Reads always decrypt on their own thread.
-pub fn set_decrypt_threads(n: usize) {
-    DECRYPT_THREADS.store(n.min(MAX_THREADS), Ordering::Relaxed);
-}
-
-/// Current effective decrypt thread count. Resolution order:
-/// 1. Most recent [`set_decrypt_threads`] value (if > 0)
-/// 2. `FREEMKV_THREADS` env var (if set and > 0)
-/// 3. Default: all available cores, capped at 8 (explicit settings go up to [`MAX_THREADS`]).
-pub fn decrypt_threads() -> usize {
-    let explicit = DECRYPT_THREADS.load(Ordering::Relaxed);
-    if explicit > 0 {
-        return explicit;
-    }
-    let env = std::env::var("FREEMKV_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2);
-    default_threads(env, cores)
-}
-
-// The unset-setting thread count: `FREEMKV_THREADS` when positive (up to `MAX_THREADS`), else
-// the cores, at most `DEFAULT_MAX_THREADS`.
-fn default_threads(env: Option<usize>, cores: usize) -> usize {
-    match env {
-        Some(n) if n > 0 => n.min(MAX_THREADS),
-        _ => cores.clamp(1, DEFAULT_MAX_THREADS),
-    }
-}
 
 /// Resolved decryption state. [`decrypt_sectors`] takes it for clear and CSS content alike. AACS
 /// content is read through a [`KeyRing`](crate::keys::KeyRing)'s reader: `decrypt_sectors`

@@ -28,7 +28,7 @@
 
 ### Fixed
 
-- **Much less CPU to decrypt.** DVD packs are descrambled eight bytes at a time, and every disc is decrypted on one thread, as sharing the work between cores cost more than it saved. The decrypt thread setting now only speeds up the search for a device key.
+- **Much less CPU to decrypt.** DVD packs are descrambled eight bytes at a time, and every disc is decrypted on one thread, as sharing the work between cores cost more than it saved.
 - **Less CPU from disc to file.** Reading and decrypting share one thread, and small frames go to the writer in groups.
 - **Less memory during a rip.** Converting an image to MKV holds about 20 MB, where it held about 33 MB: the steps of a rip wait on fewer and smaller blocks, and a whole-disc copy is written without a buffer of its own.
 - Checking Dolby Digital frames takes less CPU.
@@ -428,7 +428,7 @@
 - A damaged clip information file is reported by the clip audit, not treated as having no streams.
 - A damaged playlist logs each kind of defect once, not once per play item.
 - AACS: an image with a blank `Unit_Key_RO.inf` or MKB now uses the intact copy in `/AACS/DUPLICATE`.
-- AACS: recovering a device key's position uses the configured number of threads and no longer fails when threads cannot be started.
+- AACS: recovering a device key's position uses all cores, at most eight, and no longer fails when threads cannot be started.
 - AACS 2.1: trying a processing key against an MKB is faster.
 - **DVD: a title or copy of an unencrypted disc is no longer refused because of a few stray scramble bits.** They are passed as they are and logged.
 - DVD whole-disc copy: a menu or title set whose scrambled sectors are few is keyed with the right key of the disc, not refused.
@@ -891,6 +891,7 @@
 - `PrefetchedSectorSource`, which nothing used since the mux demuxes on its read thread, and `ExtentWalk::total_sectors`.
 - Public items no program uses: `PesSink::info` and the title argument of `NullStream` (now a unit struct), `NetworkStream::{listen, listen_with_halt, accept_from, accept_from_with_halt}` and `StdioStream::input` (use `input()`), `Source::{session_mut, into_session, into_image, reader_mut}`, the deprecated `Mp4SkipReason` and `Mp4FitReport`, `Disc::{read_aacs_inputs_from_dir, read_aacs_inputs_from_drive, stream_content_ranges}`, `AacsState::uk_ro_bytes` (use `uk_ro`), `Drive::{set_bus_content_ranges, unlocker_name, is_unlocked, enable_recovered_error_reporting}`, `BusMap::{from_files, from_ranges, covered_ranges}`, `Error::is_marginal_read`, `ScsiSense::{is_marginal, is_medium_error, is_data_protect, is_aborted_command}` (compare `sense_key`), `DriveHolder::{role, is_finished}`, `DriveId::match_key`, `KeyEvidence::{scope, media}`, `DirImage::data_bytes`, `decrypt_sectors` and `css::descramble_region` (the crate `css` has it, without a result).
 - `labels::clpi_audit`, a check of clip information against the playlists that no program uses, and `labels::analyze` in normal builds: it needs the feature `test-util` now.
+- The setting for the number of decrypt threads: `set_decrypt_threads`, `decrypt_threads`, `decrypt::MAX_THREADS` and the environment variable `FREEMKV_THREADS`. Every disc is decrypted on one thread, as more threads cost CPU and did not make a rip faster, so the setting did nothing for a rip. The search for a device key uses all cores, at most eight, as it did without a setting. Remove the calls; the variable is ignored.
 - `labels::DiscMetadata`, with the field of `labels::analyze` that held it, and `diag::fps_str` (`FrameRate` has the same text, and `unknown`).
 
 ## [1.8.15] — 2026-12-30

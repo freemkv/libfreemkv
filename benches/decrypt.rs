@@ -2,7 +2,7 @@
 //! the batch sizes the read paths use, and the CSS descramble.
 //!
 //! `cargo bench --bench decrypt` (`FREEMKV_BENCH_MIB` sets the bytes per case).
-//! Each line reports MiB/s and CPU seconds per GiB, so pool spin shows up as CPU.
+//! Each line reports MiB/s and CPU seconds per GiB.
 //! Rerun under `RUSTFLAGS='--cfg aes_backend="avx256"'` to compare VAES on x86_64.
 
 mod common;
@@ -23,22 +23,14 @@ const SECTOR: usize = 2048;
 fn main() {
     let mib = bench_mib(512);
     let total = (mib * 1024 * 1024 * repeat()) as u64;
-    println!(
-        "decrypt bench: {mib} MiB per case, {} decrypt threads by default",
-        libfreemkv::decrypt_threads()
-    );
+    println!("decrypt bench: {mib} MiB per case");
     unit_decrypt(total);
-    for threads in [1, 0] {
-        for batch in [60u16, 510, 1536, 8190] {
-            aacs_reader(total, batch, threads);
-        }
+    for batch in [60u16, 510, 1536, 8190] {
+        aacs_reader(total, batch);
     }
-    for threads in [1, 0] {
-        for batch in [60u16, 512, 8192] {
-            css_reader(total, batch, threads);
-        }
+    for batch in [60u16, 512, 8192] {
+        css_reader(total, batch);
     }
-    libfreemkv::set_decrypt_threads(0);
 }
 
 // `decrypt_unit` over one buffer again and again: the per-unit cipher cost alone.
@@ -61,9 +53,8 @@ fn unit_decrypt(total: u64) {
 }
 
 // The keyed whole-disc reader over an in-memory image, read in `batch`-sector reads.
-fn aacs_reader(total: u64, batch: u16, threads: usize) {
-    libfreemkv::set_decrypt_threads(threads);
-    let name = format!("aacs reader batch {batch} threads {}", label(threads));
+fn aacs_reader(total: u64, batch: u16) {
+    let name = format!("aacs reader batch {batch}");
     if !wanted(&format!("decrypt/{name}")) {
         return;
     }
@@ -91,9 +82,8 @@ fn aacs_reader(total: u64, batch: u16, threads: usize) {
 }
 
 // The CSS descramble behind a decrypting reader (the source copy restores the ciphertext).
-fn css_reader(total: u64, batch: u16, threads: usize) {
-    libfreemkv::set_decrypt_threads(threads);
-    let name = format!("css reader batch {batch} threads {}", label(threads));
+fn css_reader(total: u64, batch: u16) {
+    let name = format!("css reader batch {batch}");
     if !wanted(&format!("decrypt/{name}")) {
         return;
     }
@@ -119,13 +109,6 @@ fn css_reader(total: u64, batch: u16, threads: usize) {
     });
     std::hint::black_box(&buf);
     report(&name, done, wall, cpu);
-}
-
-fn label(threads: usize) -> String {
-    match threads {
-        0 => format!("default({})", libfreemkv::decrypt_threads()),
-        n => n.to_string(),
-    }
 }
 
 // MPEG-2 PS video packs flagged scrambled, with a crib-less noisy header.

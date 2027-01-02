@@ -183,10 +183,6 @@ pub use identity::DriveId;
 
 // ─── Unlock seam: `unlock_bridge` opens a drive by its firmware (`freemkv-unlock`) or by the login of its disc (`aacs`, `css`), and exposes only `init_drive`. ───
 
-// ─── Decryption (AACS/CSS): AACS keys come only from `keys::KeyRing` (KU §2.2). ───
-#[cfg(feature = "rip")]
-pub use decrypt::{decrypt_threads, set_decrypt_threads};
-
 // ─── Disc structure ─────────────────────────────────────────────────────────
 // `Disc::scan()` fully populates `Disc`; `Disc::identify()` is a UDF-only fast path
 // for name/format display. Codec enums are canonical; never compare display strings.

@@ -1382,20 +1382,6 @@ fn mapped_all_phase_decrypts_every_unit() {
     }
 }
 
-// ── decrypt_threads resolution (read-only; no global mutation) ─────────
-
-// Default thread count is always usable: >=1, never above MAX_THREADS. Reads only; safe
-// alongside other tests.
-#[test]
-fn decrypt_threads_within_valid_pool_range() {
-    let n = decrypt_threads();
-    assert!(n >= 1, "decrypt thread count must be at least 1, got {n}");
-    assert!(
-        n <= MAX_THREADS,
-        "decrypt thread count must not exceed MAX_THREADS ({MAX_THREADS}), got {n}"
-    );
-}
-
 // The FMTS phase gate picks which half of an interleaved forensic segment we decrypt;
 // getting its index arithmetic wrong silently decrypts the alternate variant into garbage.
 #[test]
@@ -1541,18 +1527,6 @@ fn key_map_later_starting_range_wins_an_overlap_and_keeps_its_anchor() {
     // Parity is measured from each range's own original start.
     assert_eq!(m.entry_for(80), Some((0, Phase::Even, 0)));
     assert_eq!(m.entry_for(50), Some((1, Phase::Odd, 40)));
-}
-
-// Unset, the key search takes at most eight threads, whatever the cores; FREEMKV_THREADS still asks
-// for more, up to MAX_THREADS; a zero or missing setting means unset.
-#[test]
-fn default_thread_count_is_capped_at_eight() {
-    assert_eq!(default_threads(None, 64), DEFAULT_MAX_THREADS);
-    assert_eq!(default_threads(None, 4), 4);
-    assert_eq!(default_threads(None, 0), 1);
-    assert_eq!(default_threads(Some(0), 3), 3);
-    assert_eq!(default_threads(Some(16), 4), 16);
-    assert_eq!(default_threads(Some(1000), 4), MAX_THREADS);
 }
 
 // A whole buffer decrypts byte for byte as its units one at a time do.

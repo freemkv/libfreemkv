@@ -26,10 +26,10 @@ pub mod derive {
         derive_vuk, probe, resolve_candidate,
     };
 
-    /// [`recover_dk_position`](::aacs::derive::recover_dk_position) on
-    /// [`decrypt_threads`](crate::decrypt::decrypt_threads) threads.
+    /// [`recover_dk_position`](::aacs::derive::recover_dk_position) on all cores, at most eight.
     pub fn recover_dk_position(mkb: &[u8], key: &[u8; 16]) -> Option<super::DeviceKey> {
-        ::aacs::derive::recover_dk_position(mkb, key, crate::decrypt::decrypt_threads())
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+        ::aacs::derive::recover_dk_position(mkb, key, threads)
     }
 }
 
