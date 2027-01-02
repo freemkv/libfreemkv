@@ -53,6 +53,27 @@ exported dvdcss "$include/dvdcss/dvdcss.h"
 exported udfread "$include"/udfread/{udfread,blockinput,udfread-version}.h
 exported aacs "$include"/libaacs/{aacs,filesystem}.h
 
+# ---- The headers offer the same, and their programs build with ours ----
+
+"$here/headers.sh" "$theirs" "$work/headers" || failed=1
+
+mkdir -p "$work/own"
+touch "$work/own/config.h"
+own() { # LIBRARY PROGRAM SOURCES...
+    local library=$1 program=$2
+    shift 2
+    cc -std=gnu11 -O1 -DHAVE_CONFIG_H=0 -I"$here/../$library/include" \
+        -I"$here/../$library/include/udfread" -I"$work/own" -I"$theirs/src" \
+        "${@/#/$theirs/src/}" -o "$work/own/$program" -L"$work/lib" -l"$library" ||
+        fail "$program does not build with our headers"
+}
+own dvdcss csstest csstest.c
+own udfread udfls udfls.c
+own udfread udfcat udfcat.c
+own udfread test_udfread_api test_udfread_api.c udf_image.c
+own udfread test_udf_conformance test_udf_conformance.c udf_image.c
+own aacs aacs_info aacs_info.c
+
 # ---- The discs ----
 
 # The film: sound and picture of 62 seconds, as players leave out shorter ones. Its bit rate does not
@@ -129,6 +150,25 @@ identical() { # FILE FILE MESSAGE
     [ -z "$found" ] || fail "$3"$'\n'"$found"
 }
 
+# Where ours answers something else, each such case has its function here. It checks both answers
+# and then makes them equal, so that nothing else can hide behind it. `known` names the one of the
+# next comparison, with its disc.
+known=
+
+# The volume set identifier is that of the main descriptors; the reserve is for when those are damaged
+# (ECMA-167 3/8.4.2). genisoimage writes another one there. Test: the_names_are_those_of_the_main_copy.
+volume_set() { # IMAGE THEIRS OURS
+    local place at=()
+    # The places of both copies in the anchor, and the field in the first descriptor of each.
+    for place in 20 28; do
+        at+=($(($(od -An -t u4 -j $((256 * 2048 + place)) -N 4 "$1") * 2048 + 72)))
+    done
+    cmp -n 128 -i "${at[0]}:0" "$1" "$3" || fail "not the volume set of the main descriptors"
+    cmp -n 128 -i "${at[1]}:0" "$1" "$2" || fail "volume_set: theirs answers something new"
+    ! cmp -s -n 128 "$2" "$3" || fail "volume_set: there is no difference any more"
+    dd if="$3" of="$2" bs=128 count=1 conv=notrunc status=none
+}
+
 # Compares the run `name.$2` with the one that used their library.
 same() { # NAME WHICH
     diff "$work/$1.theirs.txt" "$work/$1.$2.txt" || fail "$1 prints something else ($2)"
@@ -156,6 +196,8 @@ compare() { # NAME SOURCE LIBRARY ARGUMENTS...  (OUT stands for the file to writ
             "${@/#OUT/$work/$name.$which.data}"
         used "$work/$name.$which" "$libraries" ${loads[$library]:-$library}
     done
+    # shellcheck disable=SC2086
+    [ -z "$known" ] || $known "$work/$name."{theirs,swapped}.data
     same "$name" swapped
     if [ -d "$here/../$library" ]; then
         cc -I"$here/../$library/include" "${flags[@]}" -o "$work/$source.ours" \
@@ -180,8 +222,11 @@ right() { # NAME FILES...
 compare dvdcss dvdcss dvdcss css.img OUT
 right dvdcss plain/css.img plain/css.img
 
+known='volume_set dvd.iso'
 compare udfread-dvd udfread udfread dvd.iso OUT
+known='volume_set bd.iso'
 compare udfread-bd udfread udfread bd.iso OUT
+known=
 compare udfread-250 udfread udfread bd250.iso OUT
 
 compare aacs-bd aacs aacs bd KEYDB.cfg bd/BDMV/STREAM/00001.m2ts OUT
@@ -201,20 +246,27 @@ right libbluray-250 plain/0000{1,2}.m2ts bd/AACS/Unit_Key_RO.inf
 
 # ---- VideoLAN's own tests and programs ----
 
-# One of them with their library and with ours in its place. It prints the same, and writes the same.
+# One of them with their library, with ours in its place, and built with our header where that is
+# possible. It prints the same, and writes the same.
 program() { # NAME LIBRARIES PROGRAM ARGUMENTS...  (OUT stands for the file to write)
-    local name=$1 libraries=$2 which folder
-    shift 2
-    for which in theirs swapped; do
+    local name=$1 libraries=$2 program=$3 which folder
+    shift 3
+    for which in theirs swapped ours; do
         folder=$work/lib
-        [ $which = theirs ] && folder=$theirs/lib
-        run "$folder:$theirs/lib" "$work/$name.$which" "${@/#OUT/$work/$name.$which.data}"
+        [ $which != theirs ] || folder=$theirs/lib
+        if [ $which = ours ]; then
+            program=$work/own/${program##*/}
+            [ -e "$program" ] || continue
+        fi
+        run "$folder:$theirs/lib" "$work/$name.$which" "$program" \
+            "${@/#OUT/$work/$name.$which.data}"
         # shellcheck disable=SC2086
         used "$work/$name.$which" "$folder" $libraries
         # A number that libaacs makes up anew each time.
         sed -i '/^Device binding ID:/d' "$work/$name.$which.txt"
+        diff -a "$work/$name.theirs.txt" "$work/$name.$which.txt" ||
+            fail "$name prints something else ($which)"
     done
-    diff -a "$work/$name.theirs.txt" "$work/$name.swapped.txt" || fail "$name prints something else"
     [ ! -e "$work/$name.theirs.data" ] || identical "$work/$name."{theirs,swapped}.data \
         "$name writes something else"
     echo "$name: $(wc -l < "$work/$name.swapped.txt") lines"

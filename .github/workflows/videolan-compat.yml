@@ -36,7 +36,7 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends genisoimage libgcrypt20-dev \
-            libgpg-error-dev ffmpeg dvdauthor vlc-bin vlc-plugin-base
+            libgpg-error-dev gdb ffmpeg dvdauthor vlc-bin vlc-plugin-base
       # theirs.sh names the commits, so a new one there builds them anew.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: theirs

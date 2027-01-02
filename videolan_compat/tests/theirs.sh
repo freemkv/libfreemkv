@@ -47,4 +47,13 @@ fetch libaacs 52084b52b2b63aa34898eaeab08e50257c7fb911 # 0.13.0
 mkdir -p "$prefix/bin" "$prefix/tests"
 cp "$work/libdvdcss/build/test/csstest" "$work"/libudfread/build/examples/{udfls,udfcat} \
     "$work"/libudfread/build/tests/{test_udfread_api,test_udf_conformance} "$prefix/bin"
+# The sources of their programs, to build them with our headers.
+mkdir -p "$prefix/src/util"
+cp "$work/libdvdcss/test/csstest.c" "$work"/libudfread/examples/{udfls,udfcat}.c \
+    "$work"/libudfread/tests/{test_udfread_api,test_udf_conformance,udf_image}.c \
+    "$work"/libudfread/tests/{test_api,test_util,udf_image}.h \
+    "$work"/libudfread/src/{ecma167,logger}.h "$work/libaacs/src/examples/aacs_info.c" "$prefix/src"
+cp "$work/libaacs/src/util/macro.h" "$prefix/src/util"
+# It is not installed, but describes what aacs_get_basic_cci returns.
+cp "$work/libaacs/src/libaacs/cci_data.h" "$prefix/include/libaacs"
 cp -R "$work/libudfread/tests/abi_check.sh" "$work/libudfread/tests/abi" "$prefix/tests"
