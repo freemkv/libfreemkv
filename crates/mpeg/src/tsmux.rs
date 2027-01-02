@@ -7,7 +7,7 @@
 use super::mpg::pack::{push_times, ts_bytes};
 use super::ps::EXTENDED_STREAM_ID;
 use super::ts::append_payload;
-use packetizer::codec::ns_to_ticks;
+use packetizer::codec::{ReassertCredit, ns_to_ticks};
 use packetizer::decode_ts::{DtsCounters, DtsDeriver};
 use packetizer::hevc::{
     KeyLoss, avcc_to_annex_b, carries_param_sets, cut_tail, has_nal, hvcc_to_annex_b,
@@ -122,6 +122,8 @@ struct Track {
     param_sets: Vec<u8>,
     // The track's frames carry parameter sets themselves: none are repeated for it.
     in_band: bool,
+    // What may be repeated of `param_sets`.
+    credit: ReassertCredit,
     /// Video codec: decides how the ES is framed AND how its `codec_private`
     /// parameter-set record is parsed. HEVC/H.264 need Annex-B conversion (hvcC/avcC parameter
     /// sets); MPEG-2/VC-1 are already start-code ES and must NOT be converted. Defaults to
@@ -158,6 +160,7 @@ impl Track {
             params_written: false,
             param_sets: Vec::new(),
             in_band: false,
+            credit: ReassertCredit::default(),
             codec: Codec::Hevc,
             cut: 0,
             wrote: false,
@@ -447,7 +450,8 @@ impl<W: Write> TsMuxer<W> {
     }
 
     /// Set codec_private data for a track: its VPS/SPS/PPS go out as Annex B NALs before the
-    /// first keyframe, and before every later one while the track's own frames carry none.
+    /// first keyframe, and before every later one while the track's own frames carry none. The
+    /// sequence header of MPEG-2 and VC-1 goes before a first keyframe that has none.
     ///
     /// `track` is the index into the PID slice passed to [`TsMuxer::new`].
     /// Returns [`Error::TrackRange`](crate::Error::TrackRange)
@@ -531,7 +535,7 @@ impl<W: Write> TsMuxer<W> {
                 return Ok(());
             }
         }
-        if t.mvc_base.is_some() && self.behind_base(track, pts_ns, keyframe, &mut data) {
+        if self.behind_base(track, pts_ns, keyframe, &mut data) {
             return Ok(());
         }
         let t = &mut self.tracks[track];
@@ -546,9 +550,7 @@ impl<W: Write> TsMuxer<W> {
         }
         if is_video {
             t.arrival_armed = true;
-            if t.gap.is_some() {
-                self.base_written(track, pts_ns)?;
-            }
+            self.base_written(track, pts_ns)?;
         }
 
         // One integer-tick origin for every track (J16), seeded by the FIRST frame of any
@@ -662,10 +664,8 @@ impl<W: Write> TsMuxer<W> {
         keyframe: bool,
         data: &mut Cow<'_, [u8]>,
     ) -> bool {
-        let Some(base) = self.tracks[track].mvc_base else {
-            return false;
-        };
-        let Some(g) = &mut self.tracks[base].gap else {
+        let base = self.tracks[track].mvc_base;
+        let Some(g) = base.and_then(|b| self.tracks[b].gap.as_mut()) else {
             return false;
         };
         if pts <= g.kept || (!g.open && pts > g.lost) {
@@ -845,7 +845,11 @@ impl<W: Write> TsMuxer<W> {
             if !omit && t.mvc_base.is_none() {
                 delimiter = aud(t.codec, data, length_size);
             }
-            let lead = keyframe && !(t.params_written && t.in_band);
+            t.credit.refill(data.len());
+            let mut lead = keyframe && !(t.params_written && t.in_band);
+            if lead && t.params_written {
+                lead = t.credit.take(t.param_sets.len());
+            }
             if keyframe && !t.params_written {
                 if let Some(cp) = &t.codec_private {
                     // avcC/hvcC are different box layouts; parsing one with the other's
@@ -882,7 +886,12 @@ impl<W: Write> TsMuxer<W> {
                 None => push_annex_b(&mut parts, data, length_size),
             }
         } else {
-            t.params_written |= is_video;
+            if is_video && !t.params_written {
+                t.params_written = true;
+                let private = t.codec_private.as_deref().unwrap_or_default();
+                param_sets.extend_from_slice(missing_header(codec, data, private));
+                parts.push(&param_sets);
+            }
             parts.push(data);
         }
 
@@ -1115,6 +1124,21 @@ impl<W: Write> TsMuxer<W> {
             }
         }
         self.writer.flush()
+    }
+}
+
+// The sequence header in `private`, and what follows it, when `data` has none ahead of its
+// picture; else nothing.
+pub(super) fn missing_header<'a>(codec: Codec, data: &[u8], private: &'a [u8]) -> &'a [u8] {
+    let (header, picture) = match codec {
+        Codec::Vc1 => (0x0F, 0x0D),
+        _ => (0xB3, 0x00),
+    };
+    let find = |d: &[u8], code| d.windows(4).position(|w| w == [0, 0, 1, code]);
+    let lead = &data[..find(data, picture).unwrap_or(data.len())];
+    match find(private, header) {
+        Some(at) if find(lead, header).is_none() => &private[at..],
+        _ => &[],
     }
 }
 

@@ -1228,3 +1228,20 @@ fn truehd_times_rise_where_the_clock_steps_back() {
     assert!(at.windows(2).all(|w| w[1] > w[0]), "{at:?}");
     assert_eq!(at[7] - at[0], 450, "{at:?}");
 }
+
+// The sequence header that a Matroska source tells only after the file was begun is in it.
+#[test]
+fn a_late_mpeg2_sequence_header_is_written() {
+    use packetizer::decode_ts::test_es as es;
+    let mut title = make_title();
+    title.streams = vec![video_of(Codec::Mpeg2, "")];
+    title.codec_privates = vec![None];
+    let (header, picture) = (es::mpeg2_seq(3, true), es::mpeg2_pic(1, 3));
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
+    assert!(stream.set_codec_private(0, &header).unwrap());
+    (stream.write(&pes_frame(0, 0, true, picture.clone()))).unwrap();
+    stream.finish().unwrap();
+    let written = demux(&[VIDEO_PID], &shared.lock().unwrap());
+    assert_eq!(written[0].data, [header, picture].concat());
+}

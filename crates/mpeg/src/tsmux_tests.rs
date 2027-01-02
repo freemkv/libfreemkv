@@ -1447,6 +1447,56 @@ fn a_track_with_sets_in_band_gets_no_repeat() {
     assert_eq!(markers.count(), 1);
 }
 
+// Crafted tiny keyframes do not multiply large parameter sets.
+#[test]
+fn tiny_keyframes_do_not_multiply_the_records_sets() {
+    let mut avcc = es::avcc(&es::sps_with_reorder(0).nal());
+    avcc.truncate(avcc.len() - 6);
+    avcc.extend_from_slice(&30_000u16.to_be_bytes());
+    avcc.extend([0x68; 30_000]);
+    let packets = muxed(&[VIDEO_PID], |mux| {
+        mux.set_video_codec(0, Codec::H264).unwrap();
+        mux.set_codec_private(0, avcc).unwrap();
+        for i in 0..100 {
+            let idr = [0, 0, 0, 2, 0x65, 0x88];
+            mux.write_frame(0, i * 41_000_000, true, &idr).unwrap();
+        }
+    });
+    let written = reassemble_es(&packets, VIDEO_PID).len();
+    assert!((90_000..100_000).contains(&written), "{written} bytes");
+}
+
+// A source that keeps the sequence header apart (Matroska) gets it back in the stream.
+#[test]
+fn a_sequence_header_kept_apart_goes_ahead_of_the_first_keyframe() {
+    let vc1 = [
+        &[0, 0, 1, 0x0F, 0xC0, 0x11, 0x22][..],
+        &[0, 0, 1, 0x0E, 0x33, 0x44],
+    ]
+    .concat();
+    let vc1_picture = vec![0, 0, 1, 0x0D, 0x55, 0x66, 0x77];
+    let info = [&[0x28u8; 40][..], &vc1].concat();
+    let mpeg2 = es::mpeg2_seq(3, true);
+    for (codec, private, header, picture) in [
+        (Codec::Mpeg2, mpeg2.clone(), mpeg2, es::mpeg2_pic(1, 3)),
+        (Codec::Vc1, info, vc1, vc1_picture),
+    ] {
+        let written = |first: &[u8]| {
+            let packets = muxed(&[VIDEO_PID], |mux| {
+                mux.set_video_codec(0, codec).unwrap();
+                mux.set_codec_private(0, private.clone()).unwrap();
+                mux.write_frame(0, 0, true, first).unwrap();
+                mux.write_frame(0, 41_666_667, true, &picture).unwrap();
+            });
+            reassemble_es(&packets, VIDEO_PID)
+        };
+        let whole = [&header[..], &picture, &picture].concat();
+        assert_eq!(written(&picture), whole, "{codec:?}");
+        let own = [&header[..], &picture].concat();
+        assert_eq!(written(&own), whole, "{codec:?} with its own header");
+    }
+}
+
 // A record cut after its SPS is said when the track starts, not again at each keyframe.
 #[test]
 fn a_truncated_record_is_not_warned_about_at_every_keyframe() {
@@ -1753,8 +1803,22 @@ fn clock_steps_do_not_multiply_the_input() {
 // The times written for a base view of `frames` 40 ms apart and for its dependent view, which
 // has a unit for each, and the units counted as lost.
 fn mvc_written(frames: &[(bool, &[u8])], dependent_first: bool) -> (Vec<u64>, Vec<u64>, u64) {
-    let sps = es::sps_with_reorder(0);
     let dependent = es::length_prefixed(&[vec![0x74, 0x11, 0x22]]);
+    let mut units = Vec::new();
+    for (i, &(key, data)) in (0..).zip(frames) {
+        let (base, view) = ((0, i, key, data), (1, i, false, &dependent[..]));
+        units.extend(if dependent_first {
+            [view, base]
+        } else {
+            [base, view]
+        });
+    }
+    mvc_units_written(&units)
+}
+
+// The same from `(track, picture, keyframe, data)`, in this order.
+fn mvc_units_written(units: &[(usize, i64, bool, &[u8])]) -> (Vec<u64>, Vec<u64>, u64) {
+    let sps = es::sps_with_reorder(0);
     let pids = [VIDEO_PID, VIDEO_PID + 1];
     let mut sink = Vec::new();
     let lost = {
@@ -1764,15 +1828,8 @@ fn mvc_written(frames: &[(bool, &[u8])], dependent_first: bool) -> (Vec<u64>, Ve
         }
         mux.set_codec_private(0, es::avcc(&sps.nal())).unwrap();
         mux.set_mvc_base(1, 0);
-        for (i, &(key, data)) in frames.iter().enumerate() {
-            let pts = i as i64 * 40_000_000;
-            if dependent_first {
-                mux.write_frame(1, pts, false, &dependent).unwrap();
-            }
-            mux.write_frame(0, pts, key, data).unwrap();
-            if !dependent_first {
-                mux.write_frame(1, pts, false, &dependent).unwrap();
-            }
+        for &(track, i, key, data) in units {
+            mux.write_frame(track, i * 40_000_000, key, data).unwrap();
         }
         mux.finish().unwrap();
         mux.cut_frames()
@@ -1804,4 +1861,28 @@ fn dependent_units_go_with_the_lost_base_pictures() {
     assert_eq!(got, (at(&[0, 1]), at(&[0, 1]), 0));
     let got = mvc_written(&frames, true);
     assert_eq!(got, (at(&[2, 3]), at(&[0, 2, 3]), 0));
+}
+
+// Dependent units far ahead of a base view that lost its keyframe wait for the next one: those
+// before it go, and no more than 256 wait.
+#[test]
+fn dependent_units_wait_for_the_next_base_keyframe() {
+    let idr = es::length_prefixed(&[vec![0x65, 0x88, 0x80]]);
+    let dependent = es::length_prefixed(&[vec![0x74, 0x11, 0x22]]);
+    let zeros = [0u8; 64];
+    let run = |ahead: std::ops::Range<i64>, next_key: i64| {
+        let mut units = vec![
+            (0, 0, true, &idr[..]),
+            (1, 0, false, &dependent[..]),
+            (0, 1, true, &zeros[..]),
+            (1, 1, false, &dependent[..]),
+        ];
+        units.extend(ahead.map(|i| (1, i, false, &dependent[..])));
+        units.push((0, next_key, true, &idr[..]));
+        mvc_units_written(&units)
+    };
+    let at = |shown: Vec<u64>| shown.iter().map(|i| H + i * 3_600).collect::<Vec<_>>();
+    assert_eq!(run(2..5, 4), (at(vec![0, 4]), at(vec![0, 4]), 4));
+    let kept = std::iter::once(0).chain(46..302).collect();
+    assert_eq!(run(2..302, 2), (at(vec![0, 2]), at(kept), 46));
 }

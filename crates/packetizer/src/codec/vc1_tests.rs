@@ -991,7 +991,7 @@ fn a_huge_parameter_set_is_not_kept_whole() {
     au.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME, 0xC0]);
     let mut parser = Vc1Parser::new();
     let frames = parser.parse(&make_pes(au, Some(0)));
-    assert!(parser.seq.cur.as_ref().is_some_and(|s| s.len() <= 65_536));
+    assert!(parser.seq.cur().is_some_and(|s| s.len() <= 65_536));
     assert!(
         frames[0].data.len() > 1 << 20,
         "the source's header is written"

@@ -9,6 +9,7 @@
 //! slots, so every kept frame keeps its PTS.
 
 use super::reorder::{PicOrder, SparsePtsReorder};
+use super::startcode::NalIterator;
 use super::{AccessUnit, MAX_REASSERT_BYTES, Packet, pts_or_last, pts_to_ns, push_length_prefixed};
 use std::collections::VecDeque;
 
@@ -45,8 +46,8 @@ const FALLBACK_PERIOD_NS: i64 = 1_000_000_000 / 24;
 // PTS steps below this are not a frame period (none is under 1/120 s).
 const MIN_PERIOD_NS: i64 = 5_000_000;
 
-// Most parameter sets carried from dropped pictures: as many as H.264 has ids for (256 PPS, 32
-// SPS, 32 subset SPS).
+// Most parameter sets carried from dropped pictures: more than H.264 has ids for (256 PPS, 32
+// SPS).
 const MAX_CARRIED_SETS: usize = 320;
 
 // Steps before a segment's own period may lengthen the one in force.
@@ -316,8 +317,10 @@ impl Decodable {
         }
         if ok {
             frame.discontinuity |= std::mem::take(&mut self.carry_discontinuity);
-            if !self.carried.is_empty() {
-                self.release_sets(&mut frame.data);
+            if !self.carried.is_empty()
+                && let Some(is_param_set) = self.is_param_set
+            {
+                self.release_sets(&mut frame.data, is_param_set);
             }
             Some(frame)
         } else {
@@ -349,10 +352,7 @@ impl Decodable {
     }
 
     // Put the carried parameter sets in front of a kept frame, but those it holds itself.
-    fn release_sets(&mut self, data: &mut Vec<u8>) {
-        let Some(is_param_set) = self.is_param_set else {
-            return;
-        };
+    fn release_sets(&mut self, data: &mut Vec<u8>, is_param_set: fn(u8) -> bool) {
         let mut lead = Vec::new();
         for set in std::mem::take(&mut self.carried) {
             if leading_sets(data, is_param_set).all(|own| own != set) {
@@ -489,6 +489,19 @@ impl PictureOut {
         };
         self.decodable.drops.report(codec);
         out
+    }
+
+    /// A PES that gave no frame. One of `data` without any NAL held a picture that is now
+    /// unreadable: lost, and a gap for the pictures after it.
+    #[cold]
+    pub(crate) fn left_out(&mut self, codec: &'static str, data: &[u8]) {
+        if NalIterator::new(data).next().is_some() {
+            return;
+        }
+        let (kept, bytes) = (self.decodable.drops.kept, data.len());
+        tracing::debug!(target: "packetizer", codec, kept, bytes, "a video packet without a start code: its picture is lost");
+        self.decodable.drops.record(false, true);
+        self.gap = true;
     }
 
     /// Pictures a gap cost.

@@ -160,7 +160,7 @@ impl Vc1Parser {
             entry: ParamSet::default(),
             pictures: PictureOut::new(true),
             held_headers: None,
-            reassert: ReassertCredit::new(),
+            reassert: ReassertCredit::default(),
             anchor_since_entry: false,
             oversized_warned: false,
         }
@@ -190,6 +190,11 @@ struct HeldHeaders {
 
 /// Most bytes of a header kept for CodecPrivate; a real one is well under 100.
 const MAX_PRIVATE_HEADER: usize = 0xFFFF;
+
+// VC-1 headers have no id: one of each kind is active.
+fn one_id(_: &[u8]) -> Option<u32> {
+    Some(0)
+}
 
 // The part of a header unit CodecPrivate carries.
 fn private_part(unit: &[u8]) -> &[u8] {
@@ -230,7 +235,7 @@ impl CodecParser for Vc1Parser {
                     let sh = header_unit(data, pos);
                     // A first header without a resolution gives way to the first with one.
                     let usable = |sh: &[u8]| parse_vc1_resolution(sh).is_some();
-                    if (self.seq).handle("vc1", sh, usable, &mut self.oversized_warned) {
+                    if (self.seq).handle("vc1", sh, one_id, usable, &mut self.oversized_warned) {
                         redefined_seq = Some(sh.to_vec());
                     }
                     opens = true;
@@ -239,7 +244,8 @@ impl CodecParser for Vc1Parser {
                     let b = data.get(pos + 4).copied().unwrap_or(0);
                     entry_flags = Some((b & 0x80 != 0, b & 0x40 != 0));
                     let ep = header_unit(data, pos);
-                    if (self.entry).handle("vc1", ep, |_| true, &mut self.oversized_warned) {
+                    if (self.entry).handle("vc1", ep, one_id, |_| true, &mut self.oversized_warned)
+                    {
                         redefined_ep = Some(ep.to_vec());
                     }
                     opens = true;
@@ -288,8 +294,8 @@ impl CodecParser for Vc1Parser {
         // The in-band prefix in canonical SMPTE 421M order, seq_header (0x0F) then entry_point (0x0E):
         // each header's redefined body if changed, else at a keyframe the active one.
         let [seq, ep] = self.reassert.take_all([
-            (self.seq.cur.as_deref()).filter(|_| keyframe && redefined_seq.is_none()),
-            (self.entry.cur.as_deref()).filter(|_| keyframe && redefined_ep.is_none()),
+            (self.seq.cur()).filter(|_| keyframe && redefined_seq.is_none()),
+            (self.entry.cur()).filter(|_| keyframe && redefined_ep.is_none()),
         ]);
         let mut prefix: Vec<u8> = [
             redefined_seq.as_deref().or(seq),
@@ -300,8 +306,7 @@ impl CodecParser for Vc1Parser {
 
         // An entry-point picture opens a segment; a B before the segment's next anchor is
         // leading (with CLOSED_ENTRY 0 it may predict from the anchor before the entry point).
-        let picture =
-            frame_start.and_then(|fs| vc1_picture(data.get(fs + 4..)?, self.seq.cur.as_deref()));
+        let picture = frame_start.and_then(|fs| vc1_picture(data.get(fs + 4..)?, self.seq.cur()));
         let need = match picture {
             None => Need::Nothing,
             Some(_) if keyframe => {

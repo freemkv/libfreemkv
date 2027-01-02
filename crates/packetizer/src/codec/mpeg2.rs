@@ -478,8 +478,6 @@ impl Mpeg2Parser {
                 let mut moved = origin - prev;
                 if moved < -WRAP_NS / 2 {
                     moved += WRAP_NS;
-                } else if moved > WRAP_NS / 2 {
-                    moved -= WRAP_NS;
                 }
                 let slack = field_period / 2;
                 moved > slack + field_period * unsure || moved < -slack - 2 * field_period * unsure

@@ -933,6 +933,10 @@
 - Opening an `.m2ts` or `.mpg` file from elsewhere: channels and sample rate come from the sound itself, no longer always 5.1 at 48 kHz, and HEVC video is no longer labelled BT.709.
 - Writing `.m2ts`: a damaged time of the first sound or subtitle no longer puts the whole title at zero, and crafted times cannot blow up the file. A track that lies wholly outside the clip marks is reported as missing. In 3D, pictures of the second view whose first view was lost are left out and counted. Ending the file after a failed write is an error.
 - Writing `.mpg`: LPCM of 20 or 24 bits that begins with silence keeps its depth when it is read back. Sound and subtitles left out for a damaged time are counted as lost.
+- **H.264 and HEVC titles that use several parameter sets of a kind keep all of them at every keyframe**, not only the last. After a clip change, seeking or a player that goes back to the first set no longer gives broken pictures.
+- H.264 and HEVC: a picture overwritten by damage is counted as lost, where it was missing without a word. HEVC pictures that no player shows, behind the end of a sequence, are left out.
+- M2TS: MPEG-2 and VC-1 video of a Matroska file that keeps the sequence header apart has it in front of the first picture. Without it a player could not decode the video.
+- M2TS: a made-up file of tiny keyframes with huge parameter sets no longer grows many times over when it is written.
 
 ### Changed
 

@@ -85,7 +85,7 @@ impl H264Parser {
             order_sps: None,
             unpaired_field: None,
             last_keyframe: false,
-            reassert: ReassertCredit::new(),
+            reassert: ReassertCredit::default(),
         }
     }
 
@@ -118,6 +118,19 @@ fn is_param_set(header: u8) -> bool {
 // Whether a parameter set can seed the avcC.
 fn sps_usable(n: &[u8]) -> bool {
     (4..=0xFFFF).contains(&n.len()) && parse_sps_dts_info(n).is_some()
+}
+
+// seq_parameter_set_id, 0..=31: behind profile, constraint flags and level.
+fn sps_id(n: &[u8]) -> Option<u32> {
+    let rbsp = unescape_ebsp(n.get(1..)?, 8);
+    let id = BitReader::new(rbsp.get(3..)?).read_ue()?;
+    Some(id).filter(|&id| id < 32)
+}
+
+// pic_parameter_set_id, 0..=255. It comes first, and no escape fits in front of its end.
+fn pps_id(n: &[u8]) -> Option<u32> {
+    let id = BitReader::new(n.get(1..)?).read_ue()?;
+    Some(id).filter(|&id| id < 256)
 }
 
 fn pps_usable(n: &[u8]) -> bool {
@@ -171,15 +184,17 @@ impl CodecParser for H264Parser {
                 // in-band on any change. In MVC passthrough these fall through to
                 // the default arm so subset SPS/PPS stay in-band (self-contained AU).
                 NAL_SPS if !mvc => {
-                    if self.sps.cur.as_deref() != Some(nal) {
+                    if self.sps.cur() != Some(nal) {
                         self.order_sps = parse_sps_dts_info(nal).or(self.order_sps);
                     }
-                    if (self.sps).handle("h264", nal, sps_usable, &mut self.oversized_warned) {
+                    let warned = &mut self.oversized_warned;
+                    if (self.sps).handle("h264", nal, sps_id, sps_usable, warned) {
                         push_length_prefixed(&mut inband_sps, nal);
                     }
                 }
                 NAL_PPS if !mvc => {
-                    if (self.pps).handle("h264", nal, pps_usable, &mut self.oversized_warned) {
+                    let warned = &mut self.oversized_warned;
+                    if (self.pps).handle("h264", nal, pps_id, pps_usable, warned) {
                         push_length_prefixed(&mut inband_pps, nal);
                     }
                 }
@@ -241,6 +256,7 @@ impl CodecParser for H264Parser {
         }
 
         if frame_data.is_empty() && inband_sps.is_empty() && inband_pps.is_empty() {
+            self.pictures.left_out("h264", &pes.data);
             return Vec::new();
         }
 
@@ -290,7 +306,7 @@ impl CodecParser for H264Parser {
         // instead, in its place.
         lead_with_param_sets(
             &mut frame_data,
-            [(&inband_sps, &self.sps), (&inband_pps, &self.pps)],
+            [(&inband_sps, &mut self.sps), (&inband_pps, &mut self.pps)],
             keyframe && !mvc,
             &mut self.reassert,
         );

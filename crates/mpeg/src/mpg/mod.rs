@@ -17,6 +17,7 @@ pub(crate) mod scan;
 #[cfg(test)]
 mod tests;
 
+use super::tsmux::missing_header;
 pub use fit::fit_report;
 use fit::{Carriage, PrivateKind, plan};
 use pack::{PsmEntry, SubStreamInfo};
@@ -761,18 +762,10 @@ impl<W: Write + Send> MpgSink<W> {
                 self.params_prepended = true;
                 // 13818-2 decoding starts at a sequence header; a source that moved it to
                 // codec_private (Matroska) gets it back ahead of the first picture.
-                let pic = picture_start(&data);
-                let has_seq = data[..pic].windows(4).any(|w| w == [0, 0, 1, 0xB3]);
-                let cp = self
-                    .title
-                    .codec_privates
-                    .get(frame.track)
-                    .and_then(|c| c.clone());
-                if let (false, Some(cp)) = (has_seq, cp)
-                    && cp.windows(4).any(|w| w == [0, 0, 1, 0xB3])
-                {
-                    data.splice(0..0, cp);
-                }
+                let private = self.title.codec_privates.get(frame.track);
+                let private = private.and_then(|c| c.as_deref()).unwrap_or_default();
+                let header = missing_header(Codec::Mpeg2, &data, private);
+                data.splice(0..0, header.iter().copied());
             }
             self.deriver.push(rel, &data);
             let mark = picture_start(&data);

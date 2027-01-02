@@ -1295,6 +1295,19 @@ fn a_unit_whose_first_bytes_end_a_pes_takes_that_pes_pts() {
     }
 }
 
+// The same without a gap: a packet that holds only the first bytes of a frame times that frame.
+#[test]
+fn a_packet_with_only_the_start_of_a_frame_times_it() {
+    let frame = make_ac3_frame(0, 20);
+    let (_, f) = parse_all(vec![
+        ac3_pes(frame.clone(), Some(90_000)),
+        ac3_pes(frame[..3].to_vec(), Some(93_600)),
+        ac3_pes(frame[3..].to_vec(), None),
+    ]);
+    let pts: Vec<i64> = f.iter().map(|f| f.pts_ns).collect();
+    assert_eq!(pts, [pts_to_ns(90_000), pts_to_ns(93_600)]);
+}
+
 #[test]
 fn a_damaged_run_at_the_end_is_counted() {
     let good = make_ac3_frame(0, 20);

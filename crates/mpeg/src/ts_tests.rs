@@ -2320,7 +2320,12 @@ fn damage_in_the_input_is_counted_once_per_pes() {
     let next = next.concat();
     let mut noise = vec![0xEE; BD_SOURCE_PACKET_BYTES];
     noise[4] = 0;
-    let rows: [(&str, Vec<u8>, u64); 17] = [
+    let rows: [(&str, Vec<u8>, u64); 18] = [
+        (
+            "a damaged start behind a whole PES",
+            [&whole[..], &next, &rest(8)].concat(),
+            1,
+        ),
         (
             "a damaged start behind a cut PES",
             [&s0[..], &c1, &c2, &next, &rest(8)].concat(),
@@ -2389,6 +2394,87 @@ fn damage_in_the_input_is_counted_once_per_pes() {
         demux.flush();
         assert_eq!(lost_count(&demux), want, "{row}");
     }
+}
+
+// A PES that ends with its header, or inside it, has nothing to keep: one warning, and no other.
+#[test]
+fn a_pes_without_data_at_the_end_is_not_said_to_be_kept() {
+    let pid = 0x1100;
+    for header in [200u8, 175] {
+        let mut pes = vec![0, 0, 1, 0xBD, 0x03, 0xE8, 0x80, 0, header];
+        pes.extend_from_slice(&[0xFF; 175]);
+        let mut demux = TsDemuxer::new(&[pid]);
+        demux.ends_with_file();
+        assert!(
+            demux
+                .feed_at(0, &ts_payload_packet(pid, true, 0, &pes))
+                .is_empty()
+        );
+        let (out, events) = crate::testlog::capture(|| demux.flush());
+        assert!(out.is_empty());
+        assert_eq!(lost_count(&demux), 1);
+        let said: Vec<_> = (events.iter())
+            .filter(|e| e.level == tracing::Level::WARN)
+            .map(|e| (e.message().contains("its header"), e.field("kept")))
+            .collect();
+        let want = if header == 200 {
+            (true, None)
+        } else {
+            (false, Some("false"))
+        };
+        assert_eq!(said, [want], "header of {header} bytes");
+    }
+}
+
+// A subtitle PES goes on with its last packet: a damaged start behind it is one loss.
+#[test]
+fn a_damaged_start_behind_a_subtitle_is_logged_once() {
+    let pid = 0x1200;
+    let mut next = audio_pes(pid, 4);
+    next[0][5] |= 0x80;
+    let mut demux = TsDemuxer::new(&[pid]);
+    demux.complete_by_length(pid);
+    let whole = audio_pes(pid, 0).concat();
+    assert_eq!(demux.feed_at(0, &whole).len(), 1);
+    let (out, events) = crate::testlog::capture(|| demux.feed_at(whole.len() as u64, &next[0]));
+    assert!(out.is_empty());
+    let said = (events.iter()).filter(|e| e.message().contains("lost or cut"));
+    assert_eq!(said.count(), 1);
+
+    // One that was cut in its header is a loss of its own.
+    let cut = es_packet_exact(pid, true, &[0, 0, 1, 0xBD]);
+    let mut demux = TsDemuxer::new(&[pid]);
+    demux.complete_by_length(pid);
+    demux.feed_at(0, &cut);
+    let (_, events) = crate::testlog::capture(|| demux.feed_at(192, &next[0]));
+    let said = (events.iter()).filter(|e| e.message().contains("lost or cut"));
+    assert_eq!(said.count(), 2);
+}
+
+// Sound joined across a hole that hides in step, then cut at the end: left out, and said so once.
+#[test]
+fn sound_left_out_at_the_end_is_logged_once() {
+    let pid = 0x1100;
+    let sound = audio_pes(pid, 0);
+    let mut noise = [0xEE_u8; BD_SOURCE_PACKET_BYTES];
+    noise[4] = 0;
+    let data = [
+        &sound[0][..],
+        &noise.repeat(32),
+        &sound[1],
+        &noise.repeat(3),
+    ]
+    .concat();
+    let mut demux = TsDemuxer::new(&[pid]);
+    let (out, events) = crate::testlog::capture(|| {
+        let mut out = demux.feed_at(0, &data);
+        out.extend(demux.flush());
+        out
+    });
+    assert!(out.is_empty());
+    assert_eq!(lost_count(&demux), 1);
+    let said = (events.iter()).filter(|e| e.message().contains("lost its tail"));
+    assert_eq!(said.count(), 1);
 }
 
 #[test]
@@ -2525,7 +2611,7 @@ fn scanned_audio_takes_its_channels_and_rate_from_the_first_frame() {
     use titles::{AudioChannels as Ch, SampleRate as Hz, Stream};
     type Row = (&'static str, u8, &'static [u8], (Ch, Hz));
     let usual = (Ch::Surround51, Hz::S48);
-    let rows: [Row; 18] = [
+    let rows: [Row; 20] = [
         (
             "AAC 2.0",
             0x0F,
@@ -2533,6 +2619,18 @@ fn scanned_audio_takes_its_channels_and_rate_from_the_first_frame() {
             (Ch::Stereo, Hz::S44_1),
         ),
         ("AAC 5.1", 0x0F, &[0xFF, 0xF1, 0x4D, 0x80], usual),
+        (
+            "AAC at 96 kHz",
+            0x0F,
+            &[0xFF, 0xF1, 0x40, 0x80],
+            (Ch::Stereo, Hz::S96),
+        ),
+        (
+            "AAC at 88.2 kHz",
+            0x0F,
+            &[0xFF, 0xF1, 0x44, 0x80],
+            (Ch::Stereo, Hz::S88_2),
+        ),
         (
             "AAC 7.1",
             0x0F,
