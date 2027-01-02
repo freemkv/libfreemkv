@@ -12,8 +12,7 @@ const DTS_SFREQ: [u32; 16] = [
 // DTS core base channel count per AMODE (ETSI TS 102 114 §5.3.1), as the parser counts them.
 const DTS_AMODE_CH: [u8; 16] = DTS_AMODE_CHANNELS;
 
-// Extension substream sync word, and the XLL (lossless) one inside it (FFmpeg
-// DCA_SYNCWORD_XLL).
+// Extension substream sync word, and the XLL (lossless) one inside it.
 const DTS_EXSS_SYNC: [u8; 4] = DTS_HD_EXT_SYNC;
 const DTS_XLL_SYNC: [u8; 4] = [0x41, 0xA2, 0x95, 0x47];
 

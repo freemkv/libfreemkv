@@ -5696,7 +5696,7 @@ fn cluster_sizes_are_unknown_until_finish_then_exact_and_seekable() {
 }
 
 // Issue #123. A VC-1 track is `V_MS/VFW/FOURCC`, whose block timestamps every player and
-// muxer reads as DTS (FFmpeg `ms_compat`, VLC `b_dts_only`, mkvmerge, GStreamer): the
+// muxer reads as DTS: the
 // blocks must rise in decode order, and the reader must rebuild the PTS from them.
 #[test]
 fn vc1_vfw_blocks_carry_decode_order_timestamps_and_read_back_their_pts() {

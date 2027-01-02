@@ -286,7 +286,7 @@ fn dvd_block(ch: usize, bits: u8, frames: usize) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn dvd_multichannel_blocks_emit_whole_sample_frames_only() {
-    // ffmpeg pcm-dvd block: odd/6 channels = `ch` groups (4 frames), 8ch = 2 groups
+    // A 20/24-bit block: odd/6 channels = `ch` groups (4 frames), 8ch = 2 groups
     // (1 frame). A lone group is not a whole frame and must be held back.
     for (ch, frames) in [(3usize, 4usize), (5, 4), (6, 4), (8, 1)] {
         for (bits, q) in [(24u8, 0x80u8), (20, 0x40)] {
@@ -649,8 +649,8 @@ fn dvd_bits_needed_is_the_smallest_lossless_depth() {
     assert_eq!(dvd_bits_needed(&[1, 2, 0x51, 3, 4, 0]), 24);
 }
 
-// MS-30 (FFmpeg pcm_dvd): "stream->lpcm_header[0] = 0x0c; … | st->codecpar->ch_layout.
-// nb_channels - 1; stream->lpcm_header[2] = 0x80;" — and the parser's own decode.
+// MS-30: byte 0 is 0x0C, byte 1 holds the rate, the depth and the channel count less one, and
+// byte 2 is 0x80. The parser reads the same back.
 #[test]
 fn dvd_header_matches_the_parser_and_ffmpeg() {
     assert_eq!(dvd_header(2, 48_000, 16), Some([0x0C, 0x01, 0x80]));

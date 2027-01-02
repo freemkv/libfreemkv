@@ -5,8 +5,8 @@
 //! interleaved big-endian PCM in WAVE_FORMAT_EXTENSIBLE channel order at the source
 //! depth: 16-bit stays 16-bit, 20- and 24-bit sources output 24-bit. The depth rides
 //! in `codec_private` (`output_depth`) so "A_PCM/INT/BIG" BitDepth matches.
-//! Layouts follow ffmpeg pcm-bluray.c (pad channel, LFE/surround
-//! remap) and pcm-dvd.c (20/24-bit sample groups and blocks).
+//! On BD an odd channel count has a pad channel, and LFE and surrounds are remapped; on DVD
+//! 20- and 24-bit samples come in groups and blocks.
 
 use super::pesbuf::PesFacts;
 use super::{AccessUnit, CodecParser, Packet};
@@ -50,7 +50,7 @@ fn bd_rate(code: u8) -> Option<u32> {
     }
 }
 
-/// DVD 20/24-bit block (ffmpeg pcm-dvd.c): (groups, samples per group, sample frames).
+/// DVD 20/24-bit block: (groups, samples per group, sample frames).
 /// A group is `g` MSB16 words then their low bits; a block is whole sample frames.
 fn dvd_block(channels: usize) -> (usize, usize, usize) {
     let g = if channels == 1 { 2 } else { 4 };
@@ -680,7 +680,7 @@ pub fn matches_track(cp: &[u8], a: &titles::AudioStream) -> bool {
 
 /// BD LPCM header bytes 2-3 for re-muxing parser output at `depth` to M2TS, or `None`
 /// when BD LPCM can't carry it. Reuses the source layout byte (the parser's
-/// codec_private) when it agrees; else the ffmpeg pcm-blurayenc.c default for the count.
+/// codec_private) when it agrees; else the usual layout for the count.
 pub fn bd_header(channels: u8, rate_hz: u32, source: Option<u8>, depth: u8) -> Option<[u8; 2]> {
     let bits = if depth == 16 { 1 << 6 } else { 3 << 6 };
     let fits = |&b: &u8| {
@@ -804,7 +804,7 @@ pub fn dvd_header(channels: usize, rate: u32, bits: u8) -> Option<[u8; 3]> {
     if !(1..=8).contains(&channels) {
         return None;
     }
-    // MS-30 (FFmpeg pcm_dvd): header[0] 0x0c, header[2] 0x80 (no dynamic range control).
+    // MS-30: header[0] 0x0c, header[2] 0x80 (no dynamic range control).
     Some([
         0x0C,
         (quant << 6) | (rate_code << 4) | (channels as u8 - 1),

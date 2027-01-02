@@ -64,7 +64,7 @@ pub fn parse(d: &[u8]) -> Option<Index> {
     if num_titles > MAX_TITLES {
         return None;
     }
-    // No titles is an index only with a First Play or Top Menu object (libbluray index_parse.c).
+    // No titles is an index only with a First Play or Top Menu object.
     let none = PlaybackObj::Hdmv { id_ref: 0xFFFF };
     if num_titles == 0 && first_play == none && top_menu == none {
         return None;

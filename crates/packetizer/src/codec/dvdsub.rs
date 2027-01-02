@@ -40,7 +40,7 @@ fn declared_size(d: &[u8]) -> Declared {
 }
 
 // Whether the unit ends before the control sequence its header points at: nothing in it can
-// be shown, and FFmpeg's decoder would join the next unit to it.
+// be shown, and a decoder would join the next unit to it.
 fn lacks_control(d: &[u8]) -> bool {
     let (at, head) = match d {
         [0, 0, ..] => (d.get(6..10), 6),

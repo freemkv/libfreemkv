@@ -222,10 +222,9 @@ pub struct MkvMuxer<W: Write + Seek> {
     /// Per MPEG-2 video track: the DefaultDuration measured from the kept frames.
     frame_rate_fixups: TrackMap<FrameRateFixup>,
     /// Per track: the DTS deriver of a `V_MS/VFW/FOURCC` video track (VC-1), else `None`.
-    /// A VfW-compatibility track stores decode-order timestamps, the AVI convention:
-    /// FFmpeg (`matroskadec` `ms_compat`, `matroskaenc` `write_dts`), VLC (`b_dts_only`),
-    /// GStreamer and mkvmerge (`m_use_dts` for VC-1) all write and read DTS there. A PTS
-    /// in display order reads back as a DTS going backwards at every B-picture.
+    /// A VfW-compatibility track stores decode-order timestamps, the AVI convention: muxers
+    /// write and players read DTS there. A PTS in display order reads back as a DTS going
+    /// backwards at every B-picture.
     vfw_dts: Vec<Option<DtsDeriver>>,
     /// Kept frames of every track, in arrival order, held while a VfW deriver's
     /// start-up window waits for the unit that resolves it.

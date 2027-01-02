@@ -1,8 +1,7 @@
 //! Presentation timestamps for VC-1 read from a Matroska VfW-compatibility track.
 //!
-//! A `V_MS/VFW/FOURCC` track stores decode-order timestamps, the AVI convention: FFmpeg
-//! (`matroskadec` `ms_compat`, `matroskaenc` `write_dts`), VLC (`b_dts_only`), GStreamer
-//! and mkvmerge (`m_use_dts` for VC-1) all write and read DTS there, and so does
+//! A `V_MS/VFW/FOURCC` track stores decode-order timestamps, the AVI convention: muxers
+//! write and players read DTS there, and so does
 //! [`super::mkv::MkvMuxer`]. A [`Frame`] carries a PTS, so the reader rebuilds it.
 //!
 //! VC-1 reorders by one anchor: B and BI pictures are never referenced (SMPTE 421M

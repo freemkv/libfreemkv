@@ -34,8 +34,7 @@ fn vc1_adv_seq_bits(sh: &[u8], n: usize) -> Option<u64> {
 }
 
 /// What an advanced-profile picture predicts from, for decodability: the PTYPE VLC, or for an
-/// interlaced sequence FCM then PTYPE or a field pair's FPTYPE (SMPTE 421M §7.1.1.4; FCM and
-/// FPTYPE as ffmpeg `vc1.c` reads them).
+/// interlaced sequence FCM then PTYPE or a field pair's FPTYPE (PTYPE: SMPTE 421M §7.1.1.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Vc1Pic {
     /// I, or an I/I or I/P field pair.
