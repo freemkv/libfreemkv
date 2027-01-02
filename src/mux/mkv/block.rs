@@ -670,8 +670,15 @@ impl<W: Write + Seek> MkvMuxer<W> {
             fixup.tracker.observe(data);
         }
 
-        // The first keyframe is out: what waited for it follows (the list is empty in the
-        // nested calls).
+        if self.pre_key.is_empty() {
+            return Ok(());
+        }
+        self.release_held()
+    }
+
+    // The first keyframe is out: write what waited for it.
+    #[cold]
+    fn release_held(&mut self) -> io::Result<()> {
         self.pre_key_bytes = 0;
         for h in std::mem::take(&mut self.pre_key) {
             self.write_block(h.block())?;

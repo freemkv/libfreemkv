@@ -7252,3 +7252,22 @@ fn a_lost_opening_without_video_keeps_the_clip_in_as_time_zero() {
     assert_eq!(times([120_000, 121_000]), [200_000, 210_000]);
     assert_eq!(times([100_020, 101_020]), [0, 10_000]);
 }
+
+// Without video the blocks held for the first keyframe follow it, whole and in the order they
+// came; those after them are written as they come.
+#[test]
+fn held_blocks_follow_the_first_keyframe_byte_for_byte() {
+    let tracks = [make_audio_track(), make_audio_track()];
+    let frames: Vec<(usize, i64, bool, Vec<u8>)> = [(1, 0), (1, 32), (0, 0), (1, 64), (0, 32)]
+        .iter()
+        .zip(1u8..)
+        .map(|(&(track, ms), mark)| (track, ms * 1_000_000, true, vec![mark; 64]))
+        .collect();
+    let (data, _) = mux_to_bytes(&tracks, &[], &frames);
+    let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
+    let mut got = Vec::new();
+    while let Some(f) = crate::pes::PesSource::read(&mut s).unwrap() {
+        got.push((f.track, f.pts, f.keyframe, f.data));
+    }
+    assert_eq!(got, frames);
+}
