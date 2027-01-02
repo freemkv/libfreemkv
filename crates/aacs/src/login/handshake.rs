@@ -1438,6 +1438,14 @@ pub fn read_data_keys(
     Ok((read_data_key, write_data_key))
 }
 
+/// Whether the drive can encrypt what it sends, as its certificate says. It needs no login, and the
+/// certificate is not checked: a login does that. `None`: the drive does not give it out.
+pub fn bus_encryption_capable(scsi: &mut dyn ScsiTransport) -> Option<bool> {
+    // REPORT KEY format 38h: four bytes, then the certificate with the bit in its byte 1.
+    let answer = scsi_read(scsi, &cdb_report_key(0, 0x38, 96), 96).ok()?;
+    Some(answer[5] & 0x01 != 0)
+}
+
 // ── Cert-handshake orchestration ────────────────────────────────────────────
 
 /// What a completed AACS host-certificate handshake learned: the Volume ID, the
@@ -2089,6 +2097,10 @@ pub(crate) fn read_media_serial(
 #[cfg(any(test, feature = "test-util"))]
 #[path = "handshake_test_util.rs"]
 pub mod test_util;
+
+#[cfg(any(test, feature = "test-util"))]
+#[path = "handshake_test_drive.rs"]
+mod test_drive;
 
 #[cfg(test)]
 #[path = "handshake_tests.rs"]
