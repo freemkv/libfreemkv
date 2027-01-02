@@ -4,13 +4,13 @@
 
 use super::fit::{AC3_IDS, DTS_IDS, LPCM_IDS, SUBPICTURE_IDS};
 use super::pack;
-use crate::disc::{
+use crate::ps::{PsDemuxer, PsPacket};
+use packetizer::codec::mpegaudio::mpa_frame_len;
+use std::collections::{BTreeMap, BTreeSet};
+use titles::{
     AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose,
     LabelQualifier, Resolution, SampleRate, Stream, SubtitleStream, VideoStream,
 };
-use crate::mux::ps::{PsDemuxer, PsPacket};
-use packetizer::codec::mpegaudio::mpa_frame_len;
-use std::collections::{BTreeMap, BTreeSet};
 
 // Sub-ids of E-AC-3 in private_stream_1; this crate never writes them.
 const EAC3_IDS: std::ops::RangeInclusive<u8> = 0xC0..=0xCF;
@@ -324,7 +324,7 @@ pub(crate) fn scan_streams(head: &[u8]) -> Option<Vec<Stream>> {
 }
 
 /// What the scan found: the streams, and the one video `stream_id` carried.
-pub(crate) struct Scan {
+pub struct Scan {
     pub streams: Vec<Stream>,
     /// Only this video `stream_id` is routed; others are left out (one video track).
     pub video_id: Option<u8>,
@@ -340,7 +340,7 @@ fn hierarchy(desc: &[u8]) -> Option<(u8, u8, u8)> {
 /// Streams of the program stream in `head`, in map order (else id order), with the
 /// `pid`s the DVD demux routes (`PsPacket::dvd_pid`), and the chosen video `stream_id`.
 /// `None` when `head` holds no pack or no stream this crate carries.
-pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
+pub fn scan(head: &[u8]) -> Option<Scan> {
     if !head.windows(4).any(|w| w == [0, 0, 1, 0xBA]) {
         return None;
     }
@@ -363,7 +363,7 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
             0 => "is inconsistent though its CRC_32 is right",
             _ => "fails its CRC_32",
         };
-        tracing::warn!(target: "mux", "mpg: program stream map {why}; using in-band probes only");
+        tracing::warn!(target: "mpeg", "mpg: program stream map {why}; using in-band probes only");
     }
     // Track order: the map's entries (0xBD expanded by the FMKV table), then anything seen
     // that it does not name, in id order (design §4 step 3).
@@ -426,20 +426,20 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
         match key {
             (0xE0..=0xEF, _) => {
                 if video_id.is_some() {
-                    tracing::warn!(target: "mux", stream_id = key.0, "mpg: a second video stream; left out");
+                    tracing::warn!(target: "mpeg", stream_id = key.0, "mpg: a second video stream; left out");
                     continue;
                 }
                 let at = es.windows(4).position(|w| w == [0, 0, 1, 0xB3]);
                 let at = at.unwrap_or(0);
                 let es = &es[at..(at + PROBE_BYTES).min(es.len())];
                 let Some((codec, res, rate, dar, colour)) = probe_video(es, ty) else {
-                    tracing::warn!(target: "mux", stream_id = key.0, "mpg: video stream with no MPEG-1/2 sequence header in the head; left out");
+                    tracing::warn!(target: "mpeg", stream_id = key.0, "mpg: video stream with no MPEG-1/2 sequence header in the head; left out");
                     continue;
                 };
                 video_res = res;
                 video_id = Some(key.0);
                 streams.push(Stream::Video(VideoStream {
-                    pid: crate::mux::ps::DVD_VIDEO_PID,
+                    pid: crate::ps::DVD_VIDEO_PID,
                     codec,
                     resolution: res,
                     frame_rate: rate,
@@ -477,11 +477,11 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                         Codec::Mp2,
                         (AudioChannels::Unknown, SampleRate::Unknown),
                         String::new(),
-                        crate::disc::MP2_EXTENSION_LABEL,
+                        titles::MP2_EXTENSION_LABEL,
                     ));
                 } else {
                     if not_mpa(ty, es) {
-                        tracing::warn!(target: "mux", stream_id = id, stream_type = ty, "mpg: audio stream of an unsupported type; left out");
+                        tracing::warn!(target: "mpeg", stream_id = id, stream_type = ty, "mpg: audio stream of an unsupported type; left out");
                         continue;
                     }
                     let (codec, ch, rate) = probe_mpeg_audio(es);
@@ -525,7 +525,7 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                             .map(|p| idx_text(p, video_res).into()),
                     }),
                     _ => {
-                        tracing::warn!(target: "mux", sub_id = sub, "mpg: private_stream_1 sub-stream of an unhandled kind; left out");
+                        tracing::warn!(target: "mpeg", sub_id = sub, "mpg: private_stream_1 sub-stream of an unhandled kind; left out");
                         continue;
                     }
                 };
@@ -554,7 +554,7 @@ pub(crate) fn scan(head: &[u8]) -> Option<Scan> {
                 }
             }
             _ => {
-                tracing::warn!(target: "mux", stream_id = id, "mpg: 13818-3 extension with no base stream it can pair with; left out");
+                tracing::warn!(target: "mpeg", stream_id = id, "mpg: 13818-3 extension with no base stream it can pair with; left out");
                 drop.push(i);
             }
         }

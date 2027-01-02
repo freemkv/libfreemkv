@@ -1,17 +1,17 @@
 use super::*;
-use crate::disc::{
+use packetizer::test_util::pes_frame;
+use titles::test_util::{audio_stream, clip, subtitle_stream};
+use titles::{
     AudioChannels, AudioStream, Codec, ColorSpace, DiscTitle, FrameRate, HdrFormat, Resolution,
     SampleRate, Stream as DiscStream, VideoStream,
 };
-use crate::test_util::parts;
-use crate::test_util::parts::{audio_stream, clip, pes_frame, subtitle_stream};
 
 fn hevc_video() -> DiscStream {
     DiscStream::Video(VideoStream {
         resolution: Resolution::R2160p,
         hdr: HdrFormat::Hdr10,
         color_space: ColorSpace::Bt2020,
-        ..parts::video_stream(0x1011, Codec::Hevc)
+        ..titles::test_util::video_stream(0x1011, Codec::Hevc)
     })
 }
 
@@ -114,13 +114,10 @@ fn a_video_track_with_no_resolved_resolution_is_an_error_not_a_zero_sized_track(
         Ok(_) => panic!("an unrenderable 0x0 track must not be written silently"),
         Err(e) => e,
     };
-    // `From<Error> for io::Error` stringifies as "E<code>[: ...]", so the
-    // code round-trips in the message.
-    assert!(
-        err.to_string()
-            .starts_with(&format!("E{}", crate::error::E_MP4_UNKNOWN_RESOLUTION)),
-        "the failure must name the missing dimensions, not a generic mux \
-             error; got {err}"
+    assert_eq!(
+        err.downcast::<Error>().unwrap(),
+        Error::UnknownResolution,
+        "the failure must name the missing dimensions, not a generic mux error"
     );
 }
 
@@ -131,7 +128,7 @@ fn no_video_track_is_an_error() {
         Ok(_) => panic!("expected no-video-track error"),
         Err(e) => e,
     };
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(err.downcast::<Error>().unwrap(), Error::NoVideoTrack);
 }
 
 fn frame(track: usize, pts_ns: i64, key: bool, data: Vec<u8>) -> Frame {
@@ -219,7 +216,7 @@ fn mp2_extension_is_reported_only_once_its_packets_arrive() {
         let mut a = audio(Codec::Mp2, "eng");
         if let DiscStream::Audio(x) = &mut a {
             x.pid = 0x00D0;
-            x.label = crate::disc::MP2_EXTENSION_LABEL.into();
+            x.label = titles::MP2_EXTENSION_LABEL.into();
         }
         a
     };
@@ -1283,10 +1280,9 @@ fn write_after_finish_is_rejected() {
     let err = s
         .write(&frame(0, 40_000_000, false, nal(8, 4)))
         .unwrap_err();
-    assert!(
-        err.to_string()
-            .starts_with(&format!("E{}", crate::error::E_STREAM_CLOSED)),
-        "write after finish must be StreamClosed; got {err}"
+    assert_eq!(
+        err.downcast::<packetizer::Error>().unwrap(),
+        packetizer::Error::Closed
     );
 }
 
@@ -1448,11 +1444,7 @@ fn a_secondary_video_is_never_the_main_video() {
         Ok(_) => panic!("expected no-video-track error"),
         Err(e) => e,
     };
-    assert!(
-        err.to_string()
-            .starts_with(&format!("E{}", crate::error::E_MP4_NO_VIDEO_TRACK)),
-        "{err}"
-    );
+    assert_eq!(err.downcast::<Error>().unwrap(), Error::NoVideoTrack);
 }
 
 #[test]
@@ -1544,7 +1536,7 @@ fn two_clip_title() -> DiscTitle {
     let mut t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
     t.clips = [(100u32, "00000"), (200, "00001")]
         .into_iter()
-        .map(|(start, id)| crate::disc::Clip {
+        .map(|(start, id)| titles::Clip {
             duration_secs: 100.0,
             ..clip(id, start * 45_000, (start + 100) * 45_000)
         })
@@ -1553,28 +1545,29 @@ fn two_clip_title() -> DiscTitle {
 }
 
 // Finish a mux of two frames before the first IN mark, then those at `inside`.
-fn finish_with_dropped_frames(inside: &[i64]) -> io::Error {
+fn finish_with_dropped_frames(inside: &[i64]) -> packetizer::Error {
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &two_clip_title()).unwrap();
     for &pts in [0, 1_000_000_000].iter().chain(inside) {
         let _ = s.write(&frame(0, pts, true, nal(8, 1)));
     }
-    s.finish().expect_err("the seam plan dropped the title")
+    let err = s.finish().expect_err("the seam plan dropped the title");
+    err.downcast().unwrap()
 }
 
 #[test]
 fn a_seam_plan_that_empties_the_mux_fails() {
     assert_eq!(
-        crate::error::error_code(&finish_with_dropped_frames(&[])),
-        Some(crate::error::E_SINK_WROTE_NOTHING)
+        finish_with_dropped_frames(&[]),
+        packetizer::Error::NothingWritten
     );
 }
 
 #[test]
 fn a_seam_plan_that_drops_most_of_the_mux_fails() {
-    assert_eq!(
-        crate::error::error_code(&finish_with_dropped_frames(&[150_000_000_000])),
-        Some(crate::error::E_SEAM_PLAN_DROPPED_MOST)
-    );
+    assert!(matches!(
+        finish_with_dropped_frames(&[150_000_000_000]),
+        packetizer::Error::MostDropped { .. }
+    ));
 }
 
 #[test]
@@ -1710,7 +1703,7 @@ fn a_damaged_picture_among_pulldown_steps_takes_its_own_slot() {
 #[test]
 fn a_damaged_picture_time_inside_the_clip_marks_takes_its_free_slot() {
     let mut t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
-    t.clips = vec![crate::disc::Clip {
+    t.clips = vec![titles::Clip {
         feed_span: Some((0, 1 << 20)),
         ..clip("00000", 100 * 45_000, 300 * 45_000)
     }];
@@ -1736,7 +1729,7 @@ fn audio_with_one_bad_time(start_ns: i64, bad_ns: i64) -> Mp4Sink<std::io::Curso
         vec![hevc_video(), audio(Codec::Ac3, "eng")],
         vec![Some(vec![1, 2, 3, 4]), None],
     );
-    t.clips = vec![crate::disc::Clip {
+    t.clips = vec![titles::Clip {
         feed_span: Some((0, 1 << 20)),
         ..clip("00000", 100 * 45_000, 300 * 45_000)
     }];

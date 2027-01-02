@@ -6,12 +6,7 @@
 //!
 //! This demuxer extracts PES packets from selected PIDs, with PTS/DTS timestamps.
 
-use crate::consts::BD_SOURCE_PACKET_BYTES;
-
-use crate::consts::TS_PACKET_BYTES;
-// Its name in `bench_internals.rs`.
-#[cfg(feature = "bench-internals")]
-pub(crate) use packetizer::Packet as PesPacket;
+use crate::consts::{BD_SOURCE_PACKET_BYTES, TS_PACKET_BYTES};
 use packetizer::{Packet, SourcePos};
 use std::sync::{
     Arc,
@@ -25,7 +20,7 @@ const SYNC_BYTE: u8 = 0x47;
 // concealed-gap signal; only externally-authored markers reach this now.
 const NULL_PID: u16 = 0x1FFF;
 /// BD-ROM secondary (picture-in-picture) video PIDs.
-pub(crate) const PIP_VIDEO_PIDS: std::ops::RangeInclusive<u16> = 0x1B00..=0x1B1F;
+pub const PIP_VIDEO_PIDS: std::ops::RangeInclusive<u16> = 0x1B00..=0x1B1F;
 // A continuity_counter repeats every 16 packets (4 bits).
 const CC_CYCLE: usize = 16;
 
@@ -197,7 +192,7 @@ impl PesAssembler {
         if self.active {
             if self.buffer.len().saturating_add(data.len()) > self.cap {
                 tracing::trace!(
-                    target: "mux",
+                    target: "mpeg",
                     pid = self.pid,
                     bytes = self.buffer.len(),
                     "PES buffer cap exceeded; dropping partial PES and resyncing on next PUSI",
@@ -315,7 +310,7 @@ impl PesAssembler {
     fn flush(&mut self, short: bool) -> Option<Packet> {
         self.head.clear();
         if short {
-            tracing::warn!(target: "mux", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, kept = !self.video, "bd-ts: the last PES lost its tail");
+            tracing::warn!(target: "mpeg", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, kept = !self.video, "bd-ts: the last PES lost its tail");
             if self.video {
                 self.drop_partial();
                 return None;
@@ -325,7 +320,7 @@ impl PesAssembler {
         if (self.video || self.declared_len > 0)
             && self.cut_short(self.hole, self.hole > 0, self.ended)
         {
-            tracing::warn!(target: "mux", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, "bd-ts: the last PES lost its tail; it is left out");
+            tracing::warn!(target: "mpeg", pid = self.pid, have = self.buffer.len(), declared = self.declared_len, "bd-ts: the last PES lost its tail; it is left out");
             self.drop_partial();
             return None;
         }
@@ -407,13 +402,13 @@ impl TsDemuxer {
 
     /// The count of losses at a cut end, shared with the reader. Losses before it are the read
     /// stage's to count.
-    pub(crate) fn lost_packets(&self) -> Arc<AtomicU64> {
+    pub fn lost_packets(&self) -> Arc<AtomicU64> {
         self.lost.clone()
     }
 
     /// Pass each PES of `pid` on with its last packet when it declares its length. For a
     /// sparse stream (subtitles): the next PES may be minutes away.
-    pub(crate) fn complete_by_length(&mut self, pid: u16) {
+    pub fn complete_by_length(&mut self, pid: u16) {
         for a in self.assemblers.iter_mut().filter(|a| a.pid == pid) {
             a.by_length = true;
         }
@@ -546,7 +541,7 @@ impl TsDemuxer {
             } else if data[p + 4] == SYNC_BYTE && data.get(p + step + 4) == Some(&SYNC_BYTE) {
                 if !self.sync_lost_logged {
                     self.sync_lost_logged = true;
-                    tracing::warn!(target: "mux", offset = p, "bd-ts: packet sync slipped; resynced");
+                    tracing::warn!(target: "mpeg", offset = p, "bd-ts: packet sync slipped; resynced");
                 }
                 return p;
             }
@@ -689,7 +684,7 @@ impl TsDemuxer {
             let short = hole > 0 && asm.active && asm.buffer.len() < asm.declared_len;
             if asm.cut_short(hole, gap, ended) {
                 tracing::trace!(
-                    target: "mux",
+                    target: "mpeg",
                     pid = asm.pid,
                     "PES lost its tail; dropping it",
                 );
@@ -713,7 +708,7 @@ impl TsDemuxer {
                 asm.pending_discontinuity = true;
                 if asm.active {
                     tracing::trace!(
-                        target: "mux",
+                        target: "mpeg",
                         pid = asm.pid,
                         "TS continuity break on non-PUSI continuation; dropping partial PES",
                     );
@@ -743,7 +738,7 @@ impl TsDemuxer {
     }
 
     /// The input is one whole file, so its end is no clip's or title's end.
-    pub(crate) fn ends_with_file(&mut self) {
+    pub fn ends_with_file(&mut self) {
         self.file_end = true;
     }
 
@@ -763,7 +758,7 @@ impl TsDemuxer {
         for a in &self.assemblers {
             if self.has_base && (!a.head.is_empty() || a.header_remaining > 0) {
                 headless = true;
-                tracing::warn!(target: "mux", pid = a.pid, "bd-ts: the last PES was cut in its header; it is left out");
+                tracing::warn!(target: "mpeg", pid = a.pid, "bd-ts: the last PES was cut in its header; it is left out");
             }
         }
         if cut || headless || short {
@@ -976,7 +971,7 @@ fn first_pes_head(pkt: &[u8]) -> Option<(u8, Option<AudioSync>)> {
 // A section failing its CRC_32 is still better than no streams, but never silent.
 fn unchecked_section(section: Option<Vec<u8>>, pid: u16, table_id: u8) -> Option<Vec<u8>> {
     if section.is_some() {
-        tracing::warn!(target: "mux", pid, table_id, "bd-ts: no PSI section passes its CRC_32; using the first copy");
+        tracing::warn!(target: "mpeg", pid, table_id, "bd-ts: no PSI section passes its CRC_32; using the first copy");
     }
     section
 }
@@ -1128,10 +1123,10 @@ fn psi_section_ok(section: &[u8]) -> bool {
 
 /// Scan BD-TS data for streams by parsing PAT and PMT tables.
 /// Returns None if no valid program is found.
-pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
+pub fn scan_streams(data: &[u8]) -> Option<Vec<titles::Stream>> {
     use super::tsmux::{STREAM_TYPE_AAC_ADTS, STREAM_TYPE_MPEG1_AUDIO, STREAM_TYPE_MPEG2_AUDIO};
-    use crate::consts::coding_type as c;
-    use crate::disc::*;
+    use titles::coding_type as c;
+    use titles::*;
 
     // Pass 1: find PMT PID from PAT (table_id 0x00 on PID 0).
     let pat = collect_psi_section(data, 0, 0x00)?;
@@ -1254,7 +1249,7 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
                     sample_rate: SampleRate::S48,
                     // BD-ROM's secondary audio stream types.
                     secondary: matches!(stream_type, c::AC3_PLUS_SECONDARY | c::DTS_HD_SECONDARY),
-                    purpose: crate::disc::LabelPurpose::Normal,
+                    purpose: titles::LabelPurpose::Normal,
                     label: Default::default(),
                 })),
                 CodecKind::Subtitle => Some(Stream::Subtitle(SubtitleStream {
@@ -1262,12 +1257,12 @@ pub fn scan_streams(data: &[u8]) -> Option<Vec<crate::disc::Stream>> {
                     codec,
                     language: "und".into(),
                     forced: false,
-                    qualifier: crate::disc::LabelQualifier::None,
+                    qualifier: titles::LabelQualifier::None,
                     codec_data: None,
                 })),
                 CodecKind::Unknown => {
                     tracing::warn!(
-                        target: "mux",
+                        target: "mpeg",
                         "dropping PMT stream entry with unknown stream_type {:#04x} (PID {:#06x})",
                         stream_type,
                         es_pid,

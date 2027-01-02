@@ -99,7 +99,11 @@ fn frame_size_ceiling_enforced_on_write_and_read() {
 
 #[test]
 fn frame_roundtrips_through_bytes() {
-    let frame = make_frame(3, 123_456);
+    let mut frame = make_frame(3, 123_456);
+    let coding = packetizer::codec::coding::CodingType::I;
+    frame.coding = Some(packetizer::codec::coding::PictureInfo::coding_type_only(
+        coding,
+    ));
     let mut buf = Vec::new();
     serialize(&frame, &mut buf).expect("serialize");
     let mut cursor = std::io::Cursor::new(buf);
@@ -110,6 +114,7 @@ fn frame_roundtrips_through_bytes() {
     assert_eq!(got.pts, frame.pts);
     assert_eq!(got.keyframe, frame.keyframe);
     assert_eq!(got.data, frame.data);
+    assert_eq!(got.coding, None, "how a picture is coded stays behind");
     // Next read is a clean EOF.
     assert!(deserialize(&mut cursor).unwrap().is_none());
 }

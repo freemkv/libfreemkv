@@ -6,7 +6,6 @@
 
 use super::mpg::pack::{push_times, ts_bytes};
 use super::ps::EXTENDED_STREAM_ID;
-use crate::disc::Codec;
 use packetizer::codec::ns_to_ticks;
 use packetizer::decode_ts::{DtsCounters, DtsDeriver};
 use packetizer::hevc::{
@@ -16,6 +15,7 @@ use packetizer::hevc::{
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use titles::Codec;
 
 const SYNC_BYTE: u8 = 0x47;
 use crate::consts::{BD_SOURCE_PACKET_BYTES, TS_PAYLOAD_BYTES};
@@ -171,7 +171,7 @@ pub struct TsMuxer<W: Write> {
     origin_ticks: Option<i64>,
     /// PES frames emitted, without those dropped before the first keyframe and those of an MVC
     /// dependent view, which no player shows alone. Zero makes `finish()` return
-    /// [`Error::MuxEmpty`](crate::error::Error::MuxEmpty), as `MkvMuxer.frame_count` does.
+    /// [`Error::Empty`](crate::Error::Empty), as `MkvMuxer.frame_count` does.
     frame_count: u64,
     /// Reusable Annex-B conversion buffer for NAL video, kept across frames so
     /// the conversion does not allocate (and free) a whole-frame buffer per
@@ -236,18 +236,18 @@ impl<W: Write> TsMuxer<W> {
         }
     }
 
-    // The state of `track`, or `MuxTrackRange`.
+    // The state of `track`, or `Error::TrackRange`.
     fn track_mut(&mut self, track: usize) -> io::Result<&mut Track> {
         let tracks = self.tracks.len();
         (self.tracks.get_mut(track))
-            .ok_or_else(|| crate::error::Error::MuxTrackRange { track, tracks }.into())
+            .ok_or_else(|| crate::Error::TrackRange { track, tracks }.into())
     }
 
     /// Declare each track's PMT stream_type: the output then carries a PAT and an HDMV
     /// PMT (PID [`PMT_PID`]) before the first PES and every 100 ms of PTS after it.
     pub(crate) fn set_program(&mut self, stream_types: Vec<u8>) -> io::Result<()> {
         if stream_types.len() != self.tracks.len() {
-            return Err(crate::error::Error::MuxTrackRange {
+            return Err(crate::Error::TrackRange {
                 track: stream_types.len(),
                 tracks: self.tracks.len(),
             }
@@ -288,7 +288,7 @@ impl<W: Write> TsMuxer<W> {
             }
         }
         if types.len() > MAX_PMT_ENTRIES && self.last_psi.is_none() {
-            tracing::warn!(target: "mux", tracks = types.len(), "bd-ts: PMT lists the first {MAX_PMT_ENTRIES} tracks only");
+            tracing::warn!(target: "mpeg", tracks = types.len(), "bd-ts: PMT lists the first {MAX_PMT_ENTRIES} tracks only");
         }
         self.last_psi = Some((pts, pts));
         let mut pat = vec![0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01];
@@ -398,7 +398,7 @@ impl<W: Write> TsMuxer<W> {
     /// Mark `track` as the MVC dependent view of `base` (design §2.3). Its own deriver
     /// takes the base's R and frame period; the PTS sequences match, so the DTS match
     /// whichever view arrives first (SSIF reads deliver the dependent first). Returns
-    /// [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange) for a bad index.
+    /// [`Error::TrackRange`](crate::Error::TrackRange) for a bad index.
     pub(crate) fn set_mvc_base(&mut self, track: usize, base: usize) -> io::Result<()> {
         self.track_mut(track.max(base))?;
         self.tracks[track].mvc_base = Some(base);
@@ -409,7 +409,7 @@ impl<W: Write> TsMuxer<W> {
     /// first keyframe, and before every later one while the track's own frames carry none.
     ///
     /// `track` is the index into the PID slice passed to [`TsMuxer::new`].
-    /// Returns [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange)
+    /// Returns [`Error::TrackRange`](crate::Error::TrackRange)
     /// for an out-of-range index.
     pub fn set_codec_private(&mut self, track: usize, data: Vec<u8>) -> io::Result<()> {
         let t = self.track_mut(track)?;
@@ -422,7 +422,7 @@ impl<W: Write> TsMuxer<W> {
     /// length-prefixed vs. plain start-code) and the `codec_private`
     /// parameter-set parser (avcC for H.264, hvcC for HEVC) — see
     /// [`Track::codec`]. Ignored (harmlessly) for a non-video track.
-    /// Returns [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange) for
+    /// Returns [`Error::TrackRange`](crate::Error::TrackRange) for
     /// an out-of-range index.
     pub fn set_video_codec(&mut self, track: usize, codec: Codec) -> io::Result<()> {
         self.track_mut(track)?.codec = codec;
@@ -433,7 +433,7 @@ impl<W: Write> TsMuxer<W> {
     /// are converted to Annex B; MPEG-2 and VC-1 are start-code streams and pass through.
     ///
     /// `track` is the index into the PID slice passed to [`TsMuxer::new`].
-    /// Returns [`Error::MuxTrackRange`](crate::error::Error::MuxTrackRange)
+    /// Returns [`Error::TrackRange`](crate::Error::TrackRange)
     /// for an out-of-range index.
     pub fn write_frame(
         &mut self,
@@ -668,7 +668,7 @@ impl<W: Write> TsMuxer<W> {
                     // instead of silently reporting success on parameter-set-free video.
                     if params.is_none() {
                         tracing::warn!(
-                            target: "mux",
+                            target: "mpeg",
                             track,
                             codec = ?t.codec,
                             codec_private_len = cp.len(),
@@ -853,7 +853,7 @@ impl<W: Write> TsMuxer<W> {
     /// End the stream: resolve the DTS start-up windows, drain the hold and flush the
     /// writer. BD-TS needs no stream trailer. Call once, after the last frame.
     ///
-    /// Returns [`Error::MuxEmpty`](crate::error::Error::MuxEmpty) when not a
+    /// Returns [`Error::Empty`](crate::Error::Empty) when not a
     /// single frame was emitted: an `m2ts://` sink that wrote only the FMKV
     /// header (e.g. undecryptable ciphertext yielded no demuxable frames, or
     /// every frame was dropped before the first keyframe) would otherwise be a
@@ -861,12 +861,12 @@ impl<W: Write> TsMuxer<W> {
     /// guard in `MkvMuxer::finish`.
     pub fn finish(&mut self) -> io::Result<()> {
         // EOF (design §2.3): resolve open start-up windows over the units that arrived and
-        // drain the hold BEFORE the MuxEmpty check, so a short input is written, not failed.
+        // drain the hold BEFORE the check for an empty output, so a short input is written, not failed.
         self.derivers().for_each(DtsDeriver::finish);
         self.drain_hold()?;
         for (track, t) in (self.tracks.iter().enumerate()).filter(|(_, t)| t.cut > 0) {
             tracing::warn!(
-                target: "mux",
+                target: "mpeg",
                 track,
                 frames = t.cut,
                 "bd-ts: damaged video access units; what was not a whole NAL was left out"
@@ -874,7 +874,7 @@ impl<W: Write> TsMuxer<W> {
         }
         if self.behind_cut > 0 {
             tracing::warn!(
-                target: "mux",
+                target: "mpeg",
                 frames = self.behind_cut,
                 "bd-ts: video frames lost with a damaged keyframe were left out"
             );
@@ -883,7 +883,7 @@ impl<W: Write> TsMuxer<W> {
         if c != DtsCounters::default() && !self.warned {
             self.warned = true;
             tracing::warn!(
-                target: "mux",
+                target: "mpeg",
                 dts_order_violations = c.order_violations,
                 dts_hold_overflow = c.hold_overflow,
                 "bd-ts: video DTS needed correction (PTS-only or guarded AUs)"
@@ -891,7 +891,7 @@ impl<W: Write> TsMuxer<W> {
         }
         if self.late_frames > 0 {
             tracing::warn!(
-                target: "mux",
+                target: "mpeg",
                 late_frames = self.late_frames,
                 "bd-ts: frames arrive after their DTS (source interleave over 1 s)"
             );
@@ -901,7 +901,7 @@ impl<W: Write> TsMuxer<W> {
         for (track, t) in self.tracks.iter().enumerate() {
             if t.unkeyed > 0 && t.arrival_armed {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mpeg",
                     track,
                     dropped = t.unkeyed,
                     "bd-ts: video frames before the first keyframe were left out"
@@ -909,12 +909,12 @@ impl<W: Write> TsMuxer<W> {
             }
         }
         if self.frame_count == 0 {
-            return Err(crate::error::Error::MuxEmpty.into());
+            return Err(crate::Error::Empty.into());
         }
         for (track, t) in self.tracks.iter().enumerate() {
             if is_video_pid(t.pid) && !t.arrival_armed {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mpeg",
                     track,
                     "bd-ts: video track never saw a keyframe; no video written"
                 );

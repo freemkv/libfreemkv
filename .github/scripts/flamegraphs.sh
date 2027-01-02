@@ -34,6 +34,8 @@ libfreemkv::pes::PesFrame packetizer::frame::Frame
 libfreemkv::pes::Pes(Sink|Source) packetizer::frame::Frame\1
 libfreemkv::pes::SourcePos packetizer::frame::SourcePos
 libfreemkv::mux::(au_assembly|codec|decode_ts|hevc|picture|resync|timeline) packetizer::\1
+libfreemkv::mux::(mpg|ps|ts|tsmux|m2ts) mpeg::\1
+libfreemkv::mux::mp4 mp4
 MOVED
 )
 

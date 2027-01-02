@@ -24,6 +24,8 @@ aacs = { package = "freemkv-aacs", path = "crates/aacs" }
 css = { package = "freemkv-css", path = "crates/css" }
 drive = { package = "freemkv-drive", path = "crates/drive" }
 menus = { package = "freemkv-menus", path = "crates/menus" }
+mp4 = { package = "freemkv-mp4", path = "crates/mp4" }
+mpeg = { package = "freemkv-mpeg", path = "crates/mpeg" }
 packetizer = { package = "freemkv-packetizer", path = "crates/packetizer" }
 titles = { package = "freemkv-titles", path = "crates/titles" }
 udf = { package = "freemkv-udf", path = "crates/udf" }
@@ -49,6 +51,8 @@ rip = [
     "scsi",
     "dep:aacs",
     "dep:css",
+    "dep:mp4",
+    "dep:mpeg",
     "dep:packetizer",
     "dep:titles",
     "dep:udf",
@@ -67,7 +71,7 @@ rip = [
 # `test-util`: `libfreemkv::test_util` fixtures for consumers' tests (dev-dependency
 # only; never in a release build). Implies the rip tree the fixtures build on.
 # Mux sinks use a fixed application stamp so parity goldens survive version bumps.
-test-util = ["rip", "aacs/test-util", "css/test-util", "drive/test-util", "packetizer/test-util", "titles/test-util", "udf/test-util"]
+test-util = ["rip", "aacs/test-util", "css/test-util", "drive/test-util", "mpeg/test-util", "packetizer/test-util", "titles/test-util", "udf/test-util"]
 # `keyproof`: exposes `aacs::content::unit_key_opens` — a data-free check
 # (one bit, never plaintext) for an offline tool that checks candidate keys.
 # NOT in `default`, so the open public API still cannot decrypt AACS (KU §2.2;
@@ -82,6 +86,8 @@ bench-internals = ["rip"]
 aacs = { workspace = true, optional = true }
 css = { workspace = true, optional = true }
 drive = { workspace = true }
+mp4 = { workspace = true, optional = true }
+mpeg = { workspace = true, optional = true }
 packetizer = { workspace = true, optional = true }
 titles = { workspace = true, optional = true }
 udf = { workspace = true, optional = true }

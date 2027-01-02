@@ -429,7 +429,8 @@ fn open_container(
                 halt: ctx.halt.clone(),
             };
             let staged = Stage::eager(file, opts.raw)?;
-            Ok(Box::new(super::mp4::Mp4Reader::from_reader(staged, name)?))
+            let reader = mp4::Mp4Reader::from_reader(staged, name);
+            Ok(Box::new(super::Container::of(reader)?))
         }
         StreamUrl::Mpg { ref path } => {
             validate_file_path(path, "mpg")?;
@@ -894,7 +895,7 @@ fn build_ps_pipeline(
         read_head(&mut stage, n, ISO_MUX_BATCH_SECTORS)?
     };
     drop(probe);
-    let scan = super::mpg::scan::scan(&head)
+    let scan = mpeg::mpg::scan(&head)
         .ok_or_else(|| -> io::Error { crate::error::Error::NoStreams.into() })?;
     let streams = scan.streams;
     let mut title = DiscTitle {

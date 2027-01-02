@@ -9,12 +9,8 @@
 //! Scope: progressive MP4 (`moov` + `mdat`); fragmented MP4 (`moof`, samples in
 //! `traf`/`trun`) is out of scope for now.
 
+use crate::Error;
 use crate::bytes::{be16, be32, be32_at, be64};
-use crate::disc::{
-    AudioChannels, AudioStream, Codec, ColorSpace, DeclaredTrack, DiscTitle, FrameRate, HdrFormat,
-    MeasuredCicp, Resolution, SampleRate, Stream as DiscStream, VideoStream,
-};
-use crate::labels::LabelPurpose;
 use packetizer::codec::ac3::ACMOD_CHANNELS;
 use packetizer::codec::dolby::chan_loc_channels;
 use packetizer::codec::dts_core::dts_hd_codec;
@@ -23,7 +19,12 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Display;
 use std::io::{self, Read, Seek, SeekFrom};
+use titles::LabelPurpose;
 use titles::cicp::{color_space_from_primaries, hdr_from_transfer};
+use titles::{
+    AudioChannels, AudioStream, Codec, ColorSpace, DeclaredTrack, DiscTitle, FrameRate, HdrFormat,
+    MeasuredCicp, Resolution, SampleRate, Stream as DiscStream, VideoStream,
+};
 
 const NS: i128 = 1_000_000_000;
 
@@ -277,7 +278,7 @@ struct Notes<'a> {
 
 impl Notes<'_> {
     fn warn(&self, what: impl Display) {
-        tracing::warn!(target: "mux", track = self.track, "mp4: {what}");
+        tracing::warn!(target: "mp4", track = self.track, "mp4: {what}");
     }
 
     fn hit(&mut self, bytes: u64, what: impl Display) {
@@ -286,8 +287,8 @@ impl Notes<'_> {
     }
 
     fn damaged(&mut self, what: &str) {
-        let code = crate::error::E_MP4_INVALID;
-        tracing::warn!(target: "mux", code, track = self.track, "mp4: {what}");
+        let error = Error::Invalid;
+        tracing::warn!(target: "mp4", %error, track = self.track, "mp4: {what}");
         self.damage.hit(0);
     }
 }
@@ -351,7 +352,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
         let swallowed =
             (traks.iter()).any(|t| find_box(t, b"trak").is_some() || hides(t, &[b"trak"]));
         if swallowed || hides(&moov, &[b"trak", b"mdia"]) {
-            tracing::warn!(target: "mux", "mp4: a damaged box in moov hides the tracks after it");
+            tracing::warn!(target: "mp4", "mp4: a damaged box in moov hides the tracks after it");
             shared.damage.hit(0);
         }
         for trak in traks {
@@ -377,7 +378,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
         let unread_fragments = fragments && tracks.is_empty();
         if fragments {
             tracing::warn!(
-                target: "mux",
+                target: "mp4",
                 tracks = tracks.len(),
                 "mp4: mvex present; any samples in moof boxes are not read"
             );
@@ -388,7 +389,7 @@ impl<R: Read + Seek> Mp4Reader<R> {
 
         // A file with nothing but unknown codecs is not one this reader can read.
         if !title.streams.iter().any(is_known) {
-            return Err(crate::error::Error::Mp4Invalid.into());
+            return Err(Error::Invalid.into());
         }
 
         // Emitted in global decode order so the consumer sees interleaved frames.
@@ -502,7 +503,7 @@ impl Shared {
                 return Err(Dropped(None));
             }
             Some(_) => {
-                tracing::debug!(target: "mux", track, "mp4: non-audio/video handler, skipping");
+                tracing::debug!(target: "mp4", track, "mp4: non-audio/video handler, skipping");
                 return Err(Dropped(None));
             }
             None => return dropped(lost(), "mdia has no readable hdlr"),
@@ -798,7 +799,7 @@ impl<R: Read + Seek + Send> FrameSource for Mp4Reader<R> {
                 // Counted at open.
                 Some(_) => {}
                 None if self.unread_fragments => {
-                    return Err(crate::error::Error::Mp4Invalid.into());
+                    return Err(Error::Invalid.into());
                 }
                 None => return Ok(None),
             }
@@ -840,7 +841,7 @@ impl<R: Read + Seek + Send> FrameSource for Mp4Reader<R> {
 // A file that ends inside a box header is malformed; any other read error is reported as is.
 fn header_err(e: io::Error) -> io::Error {
     if e.kind() == io::ErrorKind::UnexpectedEof {
-        crate::error::Error::Mp4Invalid.into()
+        Error::Invalid.into()
     } else {
         e
     }
@@ -875,13 +876,13 @@ fn read_moov<R: Read + Seek>(file: &mut R) -> io::Result<Vec<u8>> {
         // guarantees forward progress so a crafted size < 8 can't spin the loop.
         // checked_add stops a 64-bit largesize near u64::MAX from wrapping past the guard.
         if box_size < header_len || pos.checked_add(box_size).is_none_or(|end| end > file_end) {
-            return Err(crate::error::Error::Mp4Invalid.into());
+            return Err(Error::Invalid.into());
         }
         if &btype == b"moov" {
             let payload_len = box_size - header_len;
             // Absolute cap independent of the (sparse-file-inflatable) length.
             if payload_len > MAX_ALLOC_BYTES {
-                return Err(crate::error::Error::Mp4Invalid.into());
+                return Err(Error::Invalid.into());
             }
             let mut buf = vec![0u8; payload_len as usize];
             file.read_exact(&mut buf)?;
@@ -890,7 +891,7 @@ fn read_moov<R: Read + Seek>(file: &mut R) -> io::Result<Vec<u8>> {
         pos += box_size;
         file.seek(SeekFrom::Start(pos))?;
     }
-    Err(crate::error::Error::Mp4Invalid.into())
+    Err(Error::Invalid.into())
 }
 
 /// The first child box of `payload` with the given type — returns its payload
@@ -1027,7 +1028,7 @@ fn elst_offset_ticks(
     // survive mutation testing) only changes whether the warning fires — same shape below.
     if media_edits > 1 || odd_rate {
         tracing::warn!(
-            target: "mux",
+            target: "mp4",
             track = track_idx,
             media_edits,
             odd_rate,
@@ -1051,7 +1052,7 @@ fn elst_offset_ticks(
             // whether the warning below fires, never the return value.
             if empty_movie_ticks > 0 {
                 tracing::warn!(
-                    target: "mux",
+                    target: "mp4",
                     track = track_idx,
                     "mp4: edit list has an empty edit but the movie timescale is \
                      absent or zero, so its delay cannot be converted to media \
