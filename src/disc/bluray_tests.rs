@@ -202,8 +202,9 @@ fn large_jar() -> Vec<u8> {
 // each read of a dead drive can be a timeout.
 #[test]
 fn a_damaged_jar_is_tried_in_place_unless_reading_is_over() {
+    type Fail = fn() -> Error;
     let bad = PART_START + 4000 + 40;
-    let cases: [(fn() -> Error, u32, bool); 6] = [
+    let cases: [(Fail, u32, bool); 6] = [
         (bad_sector, 0, true),
         (failed_read_call, 500_000, true), // an image file
         (failed_read_call, 0, false),
