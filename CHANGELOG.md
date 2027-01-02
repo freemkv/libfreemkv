@@ -7,6 +7,7 @@
 - **FreeBSD: optical drives work through CAM (freemkv#144).** Drives are listed, opened by `/dev/cdN` or `/dev/passN`, and found again after they left the bus, and the library builds and passes its tests on FreeBSD 15. New, and not yet tried on a real drive. A normal user needs a devfs rule for `/dev/pass*`; `/dev/xpt0` is not used.
 - **CSS as a library of its own.** `crates/css` (library name `css`) recognises, cracks and descrambles CSS in memory, with no drive, disc or key code. This repository is a Cargo workspace now. Everything under `libfreemkv::css` stays where it was.
 - **AACS as a library of its own.** `crates/aacs` (library name `aacs`) parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. It holds no key and does not look for one. `libfreemkv::aacs` offers the same items as before and still gives no way to decrypt around the key check.
+- **A key source can ask for the BD+ files of a disc.** `ResolveCtx::bdplus_files` gives every `*.svm` file of `BDSVM`, unchanged, and not those of `BDSVM/BACKUP`. They are read from the disc, the image or the folder only when a source calls it. A file that cannot be read whole is an error, never a part of it. An `OnlineSource` of freemkv-keysources sends them to the key service the user entered, when that service asks for them.
 - `aacs::variant_error_code` and `aacs::mkb_class_error_code` give the error codes (E7100–E7109) of a failed media key derivation.
 
 ### Changed

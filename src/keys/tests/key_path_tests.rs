@@ -872,7 +872,7 @@ fn a_source_without_the_forensic_set_is_asked_a_few_times() {
     };
     let mut src = MemSource::new(vec![0xC0u8; sectors as usize * 2048]);
     let mut asked = 0;
-    let r = crate::keys::fmts::anchor(&mut src, &layout, None, &mut |_| {
+    let r = crate::keys::fmts::anchor(&mut src, &layout, None, &mut |_, _| {
         asked += 1;
         Ok(None)
     });
@@ -1181,7 +1181,7 @@ fn blank_segments_do_not_use_up_the_anchor_requests() {
         unit[4] = 0x47;
     }
     let mut src = MemSource::new(image);
-    let r = crate::keys::fmts::anchor(&mut src, &layout, None, &mut |b| {
+    let r = crate::keys::fmts::anchor(&mut src, &layout, None, &mut |_, b| {
         Ok((b[0][0] & 0xC0 != 0).then(|| vec![F1]))
     });
     assert!(matches!(r, Ok(crate::keys::fmts::Anchor::Keys(ref k)) if *k == [F1]));
@@ -1492,7 +1492,7 @@ fn a_thin_anchor_batch_does_not_use_up_the_requests() {
         &mut anchor_image(&units),
         &anchor_layout(3),
         None,
-        &mut |b| Ok(b.iter().all(|u| u[0] & 0xC0 != 0).then(|| vec![F1])),
+        &mut |_, b| Ok(b.iter().all(|u| u[0] & 0xC0 != 0).then(|| vec![F1])),
     );
     assert!(matches!(r, Ok(Anchor::Keys(ref k)) if *k == [F1]));
 
@@ -1501,7 +1501,7 @@ fn a_thin_anchor_batch_does_not_use_up_the_requests() {
         &mut anchor_image(&units),
         &anchor_layout(2),
         None,
-        &mut |_| Ok(Some(vec![F1])),
+        &mut |_, _| Ok(Some(vec![F1])),
     );
     assert!(matches!(r, Ok(Anchor::Keys(ref k)) if *k == [F1]));
 }
@@ -1568,7 +1568,7 @@ fn a_second_thin_anchor_batch_is_asked_with_too() {
         &mut anchor_image(&[(0, 0xC0), (1, 0xC0), (16, 0xC1), (17, 0xC1)]),
         &anchor_layout(2),
         None,
-        &mut |b| Ok(b.iter().any(|u| u[0] == 0xC1).then(|| vec![F1])),
+        &mut |_, b| Ok(b.iter().any(|u| u[0] == 0xC1).then(|| vec![F1])),
     );
     assert!(matches!(r, Ok(Anchor::Keys(ref k)) if *k == [F1]));
 }
