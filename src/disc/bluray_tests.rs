@@ -289,16 +289,16 @@ fn make_bdmv_fs_ext(
         ));
         icb += 1;
     }
-    let bdmv = fixture::dir(
+    let bdmv = dir(
         "BDMV",
         20,
         vec![],
         vec![
-            fixture::dir("STREAM", 22, stream_files, vec![]),
-            fixture::dir("CLIPINF", 24, clipinf_files, vec![]),
+            dir("STREAM", 22, stream_files, vec![]),
+            dir("CLIPINF", 24, clipinf_files, vec![]),
         ],
     );
-    let root = fixture::dir("", 10, vec![], vec![bdmv]);
+    let root = dir("", 10, vec![], vec![bdmv]);
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
     udf::read_filesystem(disc).expect("fs")
@@ -333,21 +333,21 @@ fn make_bdmv_fs_ssif(
         ));
         icb += 1;
     }
-    let bdmv = fixture::dir(
+    let bdmv = dir(
         "BDMV",
         40,
         vec![],
         vec![
-            fixture::dir(
+            dir(
                 "STREAM",
                 42,
                 vec![],
-                vec![fixture::dir("SSIF", 44, ssif_files, vec![])],
+                vec![dir("SSIF", 44, ssif_files, vec![])],
             ),
-            fixture::dir("CLIPINF", 46, clipinf_files, vec![]),
+            dir("CLIPINF", 46, clipinf_files, vec![]),
         ],
     );
-    let root = fixture::dir("", 10, vec![], vec![bdmv]);
+    let root = dir("", 10, vec![], vec![bdmv]);
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
     udf::read_filesystem(disc).expect("fs")

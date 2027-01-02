@@ -11,7 +11,6 @@ use crate::sector::DecryptingSectorSource;
 use crate::sector::read_stage::{
     MAX_FAILED_UNIT_READS, READ_RETRIES, read_batch, read_batch_narrowed, whole_unit_batch,
 };
-use crate::udf::fixture::{dir, dir_at};
 use std::collections::HashMap;
 
 // ── Self-contained in-memory UDF fixture toolkit ──────────────────
@@ -100,6 +99,26 @@ struct DirSpec {
     dir_data_lba: u32,
     files: Vec<FileSpec>,
     subdirs: Vec<DirSpec>,
+}
+
+fn dir(name: &str, icb_lba: u32, files: Vec<FileSpec>, subdirs: Vec<DirSpec>) -> DirSpec {
+    dir_at(name, icb_lba, icb_lba + 1, files, subdirs)
+}
+
+fn dir_at(
+    name: &str,
+    icb_lba: u32,
+    dir_data_lba: u32,
+    files: Vec<FileSpec>,
+    subdirs: Vec<DirSpec>,
+) -> DirSpec {
+    DirSpec {
+        name: name.to_string(),
+        icb_lba,
+        dir_data_lba,
+        files,
+        subdirs,
+    }
 }
 
 fn file(name: &str, icb_lba: u32, data_lba: u32, contents: Vec<u8>, long_ad: bool) -> FileSpec {
@@ -3537,7 +3556,7 @@ fn a_damaged_folder_makes_the_copy_incomplete() {
 
 #[test]
 fn a_folder_nested_too_deep_makes_the_copy_incomplete() {
-    let mut dir = crate::udf::fixture::dir(
+    let mut dir = dir(
         "d",
         28,
         vec![file("lost.bin", 60, 5000, vec![1; 2048], true)],
