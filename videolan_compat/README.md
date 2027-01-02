@@ -15,6 +15,20 @@ nothing of VideoLAN's code is in them.
 The README in each folder lists what differs from theirs. The crates in `crates/` do not depend on
 anything here.
 
+## Download
+
+From 1.9.0 on, each [release](https://github.com/freemkv/libfreemkv/releases) has the three libraries
+as `freemkv-disc-libraries-` with the system in its name: Linux (x86_64 and aarch64, with glibc 2.35 or
+newer, as in Ubuntu 22.04), macOS (Apple silicon and Intel in one file) and Windows (x86_64). In it are
+the shared libraries, each under the name that programs look for, their C headers and READMEs. The
+static libraries are not in it, nor import libraries for Windows: build those from source.
+
+The files are not signed by Apple. macOS blocks what a browser downloaded until you allow it:
+
+```sh
+xattr -dr com.apple.quarantine freemkv-disc-libraries-macos
+```
+
 ## Build
 
 ```sh
