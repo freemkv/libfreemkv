@@ -7,7 +7,7 @@ use titles::Codec;
 // open() read-ahead cap while inferring PCM depths (plus at most one block).
 pub(super) const PCM_PROBE_BYTES: usize = 64 << 20;
 // open() read-ahead cap while looking for each DTS track's first frame (plus one block).
-const DTS_PROBE_BYTES: usize = 16 << 20;
+pub(super) const DTS_PROBE_BYTES: usize = 16 << 20;
 
 // A PCM track that declares no BitDepth: the depth is inferred from the first
 // blocks' byte counts over their duration (see `MkvStream::resolve_pcm_depths`).

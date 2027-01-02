@@ -951,16 +951,19 @@ fn a_long_stretch_without_a_keyframe_is_split_into_cued_clusters() {
 }
 
 #[test]
-fn frames_before_the_first_keyframe_are_dropped_and_counted() {
-    let data = finished_file(&[make_video_track()], 60.0, &[], |m| {
-        for pts in [0, 1_000_000] {
-            m.write_frame(0, pts, false, &[1; 8], None, None).unwrap();
-        }
-        assert_eq!((m.dropped_pre_cluster, m.frame_count), (2, 0));
-        m.write_frame(0, 41_000_000, true, &[3; 8], None, None)
-            .unwrap();
-        assert_eq!((m.dropped_pre_cluster, m.frame_count), (2, 1));
+fn frames_before_the_first_keyframe_are_dropped_counted_and_said() {
+    let (data, events) = crate::testlog::capture(|| {
+        finished_file(&[make_video_track()], 60.0, &[], |m| {
+            for pts in [0, 1_000_000] {
+                m.write_frame(0, pts, false, &[1; 8], None, None).unwrap();
+            }
+            assert_eq!((m.dropped_pre_cluster, m.frame_count), (2, 0));
+            m.write_frame(0, 41_000_000, true, &[3; 8], None, None)
+                .unwrap();
+            assert_eq!((m.dropped_pre_cluster, m.frame_count), (2, 1));
+        })
     });
+    assert_eq!(warnings_saying(&events, "before the first cluster"), 1);
     let blocks = all_blocks(&data);
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].data, [3; 8]);
@@ -1164,6 +1167,21 @@ fn every_pgs_block_states_a_duration() {
     assert!(all_simple_block_tracks(&without_video).is_empty());
 }
 
+// A duration past 2^63 ns is damaged: it ends as one that is not known does.
+#[test]
+fn a_duration_out_of_range_is_not_known() {
+    let set = vec![0x16, 1];
+    let damaged = [
+        (0, 0, true, set.clone(), Some(u64::MAX)),
+        (0, 2_000_000_000, true, set, Some(1 << 63)),
+    ];
+    let data = mux_with_durations(&[make_subtitle_track()], &damaged);
+    let durations: Vec<u64> = (all_block_groups(&data).iter())
+        .map(|g| g.duration)
+        .collect();
+    assert_eq!(durations, [20_000, 300_000]);
+}
+
 // An SPU: its size, the offset of its first command sequence (6), 2 bytes of pixels, then the
 // sequences, each its delay, the offset of the next one (the last: its own) and its commands.
 #[test]
@@ -1279,6 +1297,29 @@ fn late_aac_codec_private_fills_the_reserve_exactly() {
             "len {len}: children fill the entry"
         );
         assert!(track_entry_child_body(&data, ebml::AUDIO).is_some());
+    }
+}
+
+// No player can set up a decoder for it.
+#[test]
+fn an_aac_track_left_without_its_codec_private_is_said() {
+    let aac = || MkvTrack {
+        codec_id: ebml::CODEC_AAC,
+        ..make_audio_track()
+    };
+    for (private, frames, said) in [(None, 1, 1), (Some([0x11, 0x90]), 1, 0), (None, 0, 0)] {
+        let (_, events) = crate::testlog::capture(|| {
+            finished_file(&[make_video_track(), aac()], 1.0, &[], |m| {
+                m.write_frame(0, 0, true, &[1; 8], None, None).unwrap();
+                for _ in 0..frames {
+                    m.write_frame(1, 0, true, &[1; 8], None, None).unwrap();
+                }
+                if let Some(private) = private {
+                    assert!(m.set_codec_private(1, &private).unwrap());
+                }
+            })
+        });
+        assert_eq!(warnings_saying(&events, "holds no CodecPrivate"), said);
     }
 }
 
@@ -2715,6 +2756,41 @@ fn a_flood_of_tiny_frames_does_not_grow_the_vfw_hold() {
     assert!(muxer.dts_hold.len() <= 65_536, "{}", muxer.dts_hold.len());
 }
 
+#[test]
+fn the_vfw_hold_is_bounded_in_bytes() {
+    let mut muxer = memory_muxer(&[vc1_track(), make_audio_track()]);
+    let open = vc1_pic(VC1_I);
+    muxer.write_frame(0, 0, true, &open, None, None).unwrap();
+    for _ in 0..10 {
+        let big = vec![0; 8 << 20];
+        muxer.write_frame(1, 0, false, &big, None, None).unwrap();
+        let held: usize = muxer.dts_hold.iter().map(|h| h.data.len()).sum();
+        assert!(held <= 64 << 20, "{held} bytes");
+    }
+}
+
+// The marks trimmed the pictures up to here, and no keyframe follows.
+#[test]
+fn sound_ahead_of_a_keyframe_that_never_comes_is_held_in_bounded_memory() {
+    for (frames, data, view) in [(70_000, 1, 0), (10, 8 << 20, 0), (10, 1, 8 << 20)] {
+        let mut muxer = memory_muxer(&[make_video_track(), make_audio_track()]);
+        muxer.set_clips(&[seam_clip("1", (100, 200), None)]);
+        let (at, late) = (99_500_000_000, 100_100_000_000);
+        muxer.write_frame(0, at, true, &[1], None, None).unwrap();
+        muxer.write_frame(0, late, false, &[1], None, None).unwrap();
+        let (data, view) = (vec![0; data], vec![0; view]);
+        let view = (!view.is_empty()).then_some(&view[..]);
+        for _ in 0..frames {
+            muxer.write_frame(1, late, true, &data, None, view).unwrap();
+        }
+        let size = |h: &HeldBlock| h.data.len() + h.block_additional.as_ref().map_or(0, Vec::len);
+        let held: usize = muxer.pre_key.iter().map(size).sum();
+        let count = muxer.pre_key.len();
+        assert!(held <= 64 << 20 && count <= 65_536, "{count}: {held} bytes");
+        assert!(count > 0);
+    }
+}
+
 // A TrueHD access unit opening with a major sync whose `format_info` is given.
 fn truehd_au(format_info: u32) -> Vec<u8> {
     let mut au = vec![0u8; 32];
@@ -3117,6 +3193,9 @@ fn a_flood_of_clusters_is_held_in_bounded_memory() {
             .unwrap();
     }
     assert!(muxer.cues.len() <= 1 << 18, "{} cues", muxer.cues.len());
+    // Thinned, not cut: every second one of the first 2^18 is still there.
+    let early = (muxer.cues.iter()).filter(|c| c.timestamp_ticks < (1 << 18) * 30_000);
+    assert_eq!(early.count(), 1 << 17);
     let held = muxer.cluster_sizes.len();
     assert!(held <= 1 << 16, "{held} cluster sizes");
     assert_eq!(muxer.pos, muxer.writer.position());
@@ -3186,6 +3265,52 @@ fn audio_between_the_in_mark_and_the_first_keyframe_keeps_its_time() {
     })
     .unwrap();
     assert_eq!(block_ticks(&data), [5000, 0, 2000, 4000, 6000]);
+}
+
+// The caller measured the lead of a keyframe that the marks then left out.
+#[test]
+fn the_lead_of_a_keyframe_outside_the_marks_does_not_move_the_file() {
+    let data = finish_written(&[make_video_track()], |m| {
+        m.set_clips(&[seam_clip("1", (100, 200), None)]);
+        m.set_origin_lead_ns(800_000_000_000, 0);
+        for secs in [900, 100, 101] {
+            m.write_frame(0, secs * 1_000_000_000, true, &[1; 16], None, None)
+                .unwrap();
+        }
+    });
+    assert_eq!(block_ticks(&data.unwrap()), [0, 10_000]);
+}
+
+// A leading B picture before the IN mark comes while the kept keyframe waits for its DTS: the
+// lead of the sound ahead of that keyframe still holds.
+#[test]
+fn a_picture_dropped_behind_the_first_keyframe_moves_nothing() {
+    use packetizer::codec::coding::{CodingType, PictureInfo};
+    let coded = |kind| Some(PictureInfo::coding_type_only(kind));
+    let mux = |leading: bool| {
+        let data = finish_written(&[vc1_track(), make_audio_track()], |m| {
+            m.set_clips(&[seam_clip("1", (100, 200), None)]);
+            m.set_origin_lead_ns(37_000_000, 0);
+            for (track, ms, coding, data) in [
+                (0, 100_042, coded(CodingType::I), vc1_pic(VC1_I)),
+                (1, 100_005, None, vec![1; 16]),
+                (0, 99_990, coded(CodingType::B), vc1_pic(VC1_B)),
+                (0, 100_167, coded(CodingType::P), vc1_pic(VC1_P)),
+                (0, 100_292, coded(CodingType::P), vc1_pic(VC1_P)),
+            ] {
+                if leading || ms > 100_000 {
+                    let key = track == 1 || ms == 100_042;
+                    let ns = ms * 1_000_000;
+                    m.write_frame_at_with_padding(
+                        track, ns, key, &data, None, None, None, coding, 0,
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        block_ticks(&data.unwrap())
+    };
+    assert_eq!(mux(true), mux(false));
 }
 
 // The opening of the title is missing: time 0 stays the clip's IN, as the chapters have it.

@@ -131,6 +131,27 @@ fn the_held_run_is_bounded_in_bytes() {
     }
 }
 
+// A damaged block time behind a picture does not show it before it decodes.
+#[test]
+fn a_waiting_anchor_is_never_placed_before_its_own_dts() {
+    let mut v = vc1(1);
+    v.push(frame(0, 5_000 * T, pic(I)));
+    v.push(frame(0, 2 * T, pic(P)));
+    assert_eq!(drain(&mut v), [(0, 5_000 * T)]);
+}
+
+// A crafted unit must not leave its megabytes behind as the track's sequence header.
+#[test]
+fn an_in_band_sequence_header_is_kept_bounded() {
+    let mut v = VfwPts::new([(0, None)]).unwrap();
+    let mut unit = SEQ.to_vec();
+    unit.resize(8 << 20, 0x55);
+    v.push(frame(0, 0, unit));
+    let kept = v.tracks[0].as_ref().unwrap().seq_header.as_ref().unwrap();
+    assert!(kept.starts_with(&SEQ));
+    assert!(kept.len() <= 64 << 10, "{} bytes kept", kept.len());
+}
+
 // Pictures whose type cannot be read keep their decode timestamp as PTS, which may be
 // wrong: said once per track.
 #[test]
