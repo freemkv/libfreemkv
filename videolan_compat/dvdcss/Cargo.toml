@@ -17,8 +17,10 @@ doctest = false
 
 [dependencies]
 css = { workspace = true }
+drive = { workspace = true }
 udf = { workspace = true }
 
 [dev-dependencies]
 css = { workspace = true, features = ["test-util"] }
+drive = { workspace = true, features = ["test-util"] }
 tempfile = "3"

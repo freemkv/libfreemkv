@@ -104,6 +104,9 @@ pub fn keys(given: Option<&Path>, disc: &[u8; 20]) -> Option<KeyDb> {
     for file in dirs.open_all("ProcessingDeviceKeysSimple.txt") {
         found |= keys.read_processing_keys(BufReader::new(file)).is_ok();
     }
+    for file in dirs.open_all("HostKeyCertificate.txt") {
+        found |= keys.read_host_cert(BufReader::new(file)).is_ok();
+    }
     if !found {
         log::error(format_args!("no key file found"));
     }

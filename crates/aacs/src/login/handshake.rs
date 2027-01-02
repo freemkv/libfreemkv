@@ -913,7 +913,7 @@ fn cdb_send_key(agid: u8, format: u8, len: u16) -> [u8; 12] {
 fn cdb_report_disc_structure(agid: u8, format: u8, len: u16) -> [u8; 12] {
     let mut cdb = [0u8; 12];
     cdb[0] = super::scsi::SCSI_READ_DISC_STRUCTURE;
-    cdb[1] = 0x01; // Blu-ray
+    cdb[1] = 0x01; // Blu-ray; `WithKind` changes it
     cdb[7] = format;
     cdb[8] = (len >> 8) as u8;
     cdb[9] = (len & 0xFF) as u8;
@@ -1436,6 +1436,14 @@ pub fn read_data_keys(
 
     auth.read_data_key = Some(read_data_key);
     Ok((read_data_key, write_data_key))
+}
+
+/// Whether the drive can encrypt what it sends, as its certificate says. It needs no login, and the
+/// certificate is not checked: a login does that. `None`: the drive does not give it out.
+pub fn bus_encryption_capable(scsi: &mut dyn ScsiTransport) -> Option<bool> {
+    // REPORT KEY format 38h: four bytes, then the certificate with the bit in its byte 1.
+    let answer = scsi_read(scsi, &cdb_report_key(0, 0x38, 96), 96).ok()?;
+    Some(answer[5] & 0x01 != 0)
 }
 
 // ── Cert-handshake orchestration ────────────────────────────────────────────
@@ -2089,6 +2097,10 @@ pub(crate) fn read_media_serial(
 #[cfg(any(test, feature = "test-util"))]
 #[path = "handshake_test_util.rs"]
 pub mod test_util;
+
+#[cfg(any(test, feature = "test-util"))]
+#[path = "handshake_test_drive.rs"]
+mod test_drive;
 
 #[cfg(test)]
 #[path = "handshake_tests.rs"]

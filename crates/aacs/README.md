@@ -39,8 +39,9 @@ fn decrypt_clip(
 }
 ```
 
-A Blu-ray or UHD drive gives the Volume ID only to a host that logs in with a certificate. You bring
-the certificate, and an implementation of `ScsiTransport` that sends one command to the drive:
+A Blu-ray, UHD or HD DVD drive gives the Volume ID only to a host that logs in with a certificate.
+You bring the certificate, and an implementation of `ScsiTransport` that sends one command to the
+drive:
 
 ```rust,no_run
 use aacs::login::{CertRouteFailure, Login, ScsiTransport};
@@ -58,6 +59,11 @@ fn log_in(
 }
 ```
 
+The login is for a Blu-ray or UHD. For an HD DVD write `Login::new().disc(DiscKind::HdDvd)`: a drive
+can refuse what is asked for the wrong kind of disc.
+
+`login::bus_encryption_capable` tells without a login whether the drive can encrypt what it sends.
+
 The constants in `login` are no secrets. They are the published parameters of the two elliptic
 curves, and the public keys with which the AACS authority's signatures are checked. No host
 certificate and no private key is among them.
@@ -65,7 +71,7 @@ certificate and no private key is among them.
 | Module | What is in it |
 |---|---|
 | `login` | The login with a host certificate: the Volume ID and the read data key of a UHD drive |
-| `keydb` | A key file that you have (`KEYDB.cfg`) |
+| `keydb` | A key file that you have (`KEYDB.cfg`), with its host certificates |
 | `inf` | The key file (`Unit_Key_RO.inf`, HD DVD `VTKF`) and the content certificate |
 | `cci` | The copy control flags of a Blu-ray (`CPSUnitNNNNN.cci`) |
 | `mkb` | The Media Key Block: records, type, version, revoked hosts and drives |

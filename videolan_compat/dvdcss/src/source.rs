@@ -4,10 +4,10 @@ use std::ffi::{c_int, c_void};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
-use udf::SectorRead;
 
-use crate::BLOCK;
+use crate::drive::DvdDrive;
 use crate::shared::path_of;
+use crate::{BLOCK, Log};
 
 /// `dvdcss_stream_cb` of the header.
 #[repr(C)]
@@ -28,15 +28,22 @@ pub struct IoVec {
 pub enum Source {
     File(File),
     Stream(*mut c_void, StreamCb),
-    Drive(Box<dyn SectorRead>),
+    Drive(Box<DvdDrive>),
 }
 
 impl Source {
     /// The image or the drive that `target` names.
-    pub fn open(target: &[u8]) -> io::Result<Self> {
+    pub fn open(target: &[u8], log: &Log) -> io::Result<Self> {
         let path = path_of(target)?;
         if target.is_empty() || is_drive(&path) {
-            return open_drive(&path).map(Source::Drive);
+            match DvdDrive::open(&path, log) {
+                Ok(drive) => return Ok(Source::Drive(Box::new(drive))),
+                // A device that takes no commands can still be read, if it is one with a file.
+                Err(e) if cfg!(unix) && !target.is_empty() => {
+                    log.debug(&format!("no login, the device is read as a file: {e}"));
+                }
+                Err(e) => return Err(e),
+            }
         }
         File::open(&path).map(Source::File)
     }
@@ -44,6 +51,14 @@ impl Source {
     /// Whether it can seek at all.
     pub fn seeks(&self) -> bool {
         !matches!(self, Source::Stream(_, StreamCb { seek: None, .. }))
+    }
+
+    /// What a drive says about the protection of its disc.
+    pub fn protection(&self) -> Option<u8> {
+        match self {
+            Source::Drive(drive) => drive.protection,
+            _ => None,
+        }
     }
 
     /// Goes to `block` for the next read.
@@ -77,7 +92,7 @@ impl Source {
             }
             Source::Drive(drive) => {
                 let block = block.ok_or(ErrorKind::InvalidInput)?;
-                drive.read_sectors(block, buf, true)
+                drive.read(block, buf)
             }
         }
     }
@@ -112,10 +127,4 @@ fn is_drive(path: &Path) -> bool {
 fn is_drive(path: &Path) -> bool {
     let name = path.as_os_str().as_encoded_bytes();
     matches!(name, [_, b':'] | [_, b':', b'\\'])
-}
-
-// Opens a drive and logs in to it, so that it gives its scrambled sectors out; an empty path is the
-// first drive there is. The one place to fill in when this library reads drives.
-fn open_drive(_path: &Path) -> io::Result<Box<dyn SectorRead>> {
-    Err(ErrorKind::Unsupported.into())
 }

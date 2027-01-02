@@ -15,8 +15,26 @@ It is an independent implementation and not made by VideoLAN. How to put it in p
 | Windows | `aacs.dll` | `libaacs.dll`, by libbluray |
 
 It reads the folder of a disc, an image, and whatever the program opens for it, of Blu-rays and
-HD DVDs. It does not log in to drives yet: a disc in a drive opens by the folder it is mounted at,
-when the key file has its volume ID or a key that needs none.
+HD DVDs.
+
+## Drives
+
+The volume ID of a disc is in no file: the drive gives it to a program that logs in with a host
+certificate. The library does so when the path is a drive (`/dev/sr0`, `D:`) or the folder where its
+disc is mounted, and the cache has no key of the disc. What the key file says of the disc is for when
+that fails. A drive that encrypts what it sends, for a disc that asks for it, also gives the key to
+undo that.
+
+- **Linux, FreeBSD:** the user needs the right to send commands to the drive, on Linux as a rule as a
+  member of the group `cdrom`.
+- **macOS:** the library does not log in. The system hands a drive over only when its disc is
+  unmounted, and the program reads the mounted disc. A key file with the volume ID, or with a key that
+  needs none, still opens it. Commands that macOS has for a mounted Blu-ray may be a way; that is not
+  tried.
+- **Windows:** the drive letter.
+
+This is tested with an imitated drive. Nobody has confirmed it with a real one yet, HD DVD least of
+all.
 
 ## Keys
 
@@ -29,9 +47,9 @@ names, or else `aacs/KEYDB.cfg` in the folder of the user and in that of the mac
 | macOS | `~/Library/Preferences` | `/Library/Preferences` |
 | Windows | `%APPDATA%` | `%ProgramData%` |
 
-`aacs/ProcessingDeviceKeysSimple.txt` is read from the same places. Of a `KEYDB.cfg` it takes the
-keys of a disc (`M`, `I`, `V`, `U`, `T`) and device and processing keys (`DK`, `PK`). Host
-certificates (`HC`) are for drives.
+`aacs/ProcessingDeviceKeysSimple.txt` and `aacs/HostKeyCertificate.txt` are read from the same places.
+Of a `KEYDB.cfg` it takes the keys of a disc (`M`, `I`, `V`, `U`, `T`), device and processing keys
+(`DK`, `PK`) and the host certificates for a drive (`HC`).
 
 Keys that were worked out are kept in `aacs` in the cache folder (`$XDG_CACHE_HOME` or `~/.cache`,
 `~/Library/Caches`, `%APPDATA%`), in files of the same form as those of libaacs, and so are the
@@ -48,11 +66,16 @@ newest revocation lists.
 
 ## What differs from libaacs
 
-- It does not talk to drives yet. The volume ID comes from the key file or the cache,
-  `aacs_get_pmsn` returns NULL, and a drive that encrypts the bus cannot be read.
+- On macOS it logs in to no drive, see above. libaacs unmounts the disc for it and mounts it again.
+- At most three host certificates are sent to a drive for one disc, as more can hang it: those first that
+  know the encryption of the bus, and one that the disc names as revoked only when there is no other. A
+  login that failed is not tried again until the disc is opened anew. libaacs sends all of them each time.
+- The key that undoes the encryption of the bus is not kept for the next time. libaacs falls back to a
+  kept one when the login fails.
 - No key is built in.
 - An image of a disc opens by its path. libaacs takes only a folder or what the program opens.
-- The signatures of certificates and of revocation lists are not checked.
+- The signatures of content certificates and of revocation lists are not checked. Those of host and drive
+  certificates are.
 - A disc opens without a key only when its usage files say that it is not encrypted. libaacs also
   opens it when they cannot be read, and then fails to decrypt.
 - `aacs_get_basic_cci` reads the usage file of the title's own CPS unit, and `digital_only` from the

@@ -1,6 +1,6 @@
 //! A key file (`KEYDB.cfg`) that you have: its keys for every disc, and those for one disc.
 
-use crate::types::DeviceKey;
+use crate::types::{DeviceKey, HostCert};
 use std::io::{self, BufRead, Read};
 
 /// The keys of a key file that are of use for one disc. [`KeyDb::read`] adds those of a file.
@@ -8,6 +8,8 @@ use std::io::{self, BufRead, Read};
 pub struct KeyDb {
     pub device_keys: Vec<DeviceKey>,
     pub processing_keys: Vec<[u8; 16]>,
+    /// Host certificates for the login to a drive (`login`), in the order of the file.
+    pub host_certs: Vec<HostCert>,
     /// The last entry for the disc; one that comes later takes the place of one before it.
     pub disc: Option<DiscKeys>,
 }
@@ -33,6 +35,7 @@ impl std::fmt::Debug for KeyDb {
         f.debug_struct("KeyDb")
             .field("device_keys", &self.device_keys.len())
             .field("processing_keys", &self.processing_keys.len())
+            .field("host_certs", &self.host_certs.len())
             .field("disc", &self.disc)
             .finish()
     }
@@ -76,7 +79,7 @@ impl KeyDb {
         }
     }
 
-    // A line of device or processing keys, after its first bar.
+    // A line of keys or certificates for every disc, after its first bar.
     fn global_keys(&mut self, fields: &str) {
         let mut fields = without_comment(fields).split('|').map(str::trim);
         let tag = fields.next().unwrap_or_default();
@@ -84,6 +87,8 @@ impl KeyDb {
             self.processing_keys.extend(fields.next().and_then(bytes));
         } else if tag.eq_ignore_ascii_case("DK") {
             self.device_keys.extend(device_key(fields));
+        } else if tag.eq_ignore_ascii_case("HC") {
+            self.host_certs.extend(host_cert(fields));
         }
     }
 
@@ -91,10 +96,19 @@ impl KeyDb {
     pub fn read_processing_keys(&mut self, file: impl BufRead) -> io::Result<()> {
         for line in file.split(b'\n') {
             let line = line?;
-            let digits = line.trim_ascii_start().get(..32);
-            let key = digits.and_then(|d| bytes(std::str::from_utf8(d).ok()?));
-            self.processing_keys.extend(key);
+            self.processing_keys.extend(bytes_at_start(&line));
         }
+        Ok(())
+    }
+
+    /// Adds the host certificate of `file`: its private key on the first line, and the certificate
+    /// itself on the second.
+    pub fn read_host_cert(&mut self, file: impl BufRead) -> io::Result<()> {
+        let mut lines = file.split(b'\n');
+        let mut line = || lines.next().transpose().map(Option::unwrap_or_default);
+        let (private_key, certificate) = (line()?, line()?);
+        let cert = bytes_at_start(&private_key).zip(bytes_at_start(&certificate));
+        self.host_certs.extend(cert.map(aacs1_cert));
         Ok(())
     }
 }
@@ -141,6 +155,31 @@ fn device_key<'a>(fields: impl Iterator<Item = &'a str>) -> Option<DeviceKey> {
         uv: place.filter(|&place| place != 0)?,
         u_mask_shift: shift?.try_into().ok()?,
     })
+}
+
+// `HOST_PRIV_KEY 0x.. | HOST_CERT 0x..`. What else a file has there is of no use for the login.
+fn host_cert<'a>(fields: impl Iterator<Item = &'a str>) -> Option<HostCert> {
+    let (mut private_key, mut certificate) = (None, None);
+    for field in fields {
+        let (name, value) = field
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .unwrap_or_default();
+        match name.to_ascii_uppercase().as_str() {
+            "HOST_PRIV_KEY" => private_key = bytes(value),
+            "HOST_CERT" => certificate = bytes(value),
+            _ => {}
+        }
+    }
+    Some(aacs1_cert((private_key?, certificate?)))
+}
+
+fn aacs1_cert((private_key, certificate): ([u8; 20], [u8; 92])) -> HostCert {
+    HostCert {
+        private_key,
+        certificate: certificate.to_vec(),
+        private_key_v2: None,
+        certificate_v2: None,
+    }
 }
 
 impl DiscKeys {
@@ -192,6 +231,12 @@ fn without_comment(line: &str) -> &str {
 fn strip_0x(digits: &str) -> &str {
     let rest = digits.strip_prefix("0x");
     rest.or_else(|| digits.strip_prefix("0X")).unwrap_or(digits)
+}
+
+// The `N` bytes that a line of a list starts with, whatever comes after them.
+fn bytes_at_start<const N: usize>(line: &[u8]) -> Option<[u8; N]> {
+    let digits = line.trim_ascii_start().get(..2 * N)?;
+    bytes(std::str::from_utf8(digits).ok()?)
 }
 
 // `N` bytes in hexadecimal digits, in one part or in several with a `0x` each.

@@ -114,8 +114,36 @@ fn a_line_without_an_end_is_read_in_parts() {
 }
 
 #[test]
+fn host_certificates() {
+    let (private_key, cert) = ("1a".repeat(20), "2B".repeat(92));
+    let db = read(&format!(
+        "| HC | HOST_PRIV_KEY 0x{private_key} | HOST_CERT 0x{cert} ; Revoked in MKBv1\n\
+         |hc|host_cert {cert}|host_priv_key {private_key}|HOST_NONCE 0x00 | HOST_KEY_POINT 0x00|\n\
+         | HC | HOST_PRIV_KEY 0x{private_key}\n\
+         | HC | HOST_PRIV_KEY 0x{private_key} | HOST_CERT 0x{cert}00\n"
+    ));
+    let mut file = KeyDb::default();
+    for text in [
+        format!("{private_key}\r\n  {cert} more\n"),
+        private_key.clone(),
+    ] {
+        file.read_host_cert(text.as_bytes()).expect("read");
+    }
+    assert_eq!((db.host_certs.len(), file.host_certs.len()), (2, 1));
+    for found in db.host_certs.iter().chain(&file.host_certs) {
+        assert_eq!(found.private_key, [0x1A; 20]);
+        assert_eq!(found.certificate, [0x2B; 92]);
+    }
+}
+
+#[test]
 fn no_key_is_printed() {
-    let db = read(&format!("0x{} = t | V | {}", "AB".repeat(20), key(0x77)));
+    let (disc, key) = ("AB".repeat(20), key(0x77));
+    let (host, cert) = ("77".repeat(20), "77".repeat(92));
+    let db = read(&format!(
+        "| HC | HOST_PRIV_KEY {host} | HOST_CERT {cert}\n0x{disc} = t | V | {key}"
+    ));
+    assert_eq!(db.host_certs.len(), 1);
     let text = format!("{db:?}");
     assert!(!text.contains("77") && !text.contains("119"), "{text}");
 }
