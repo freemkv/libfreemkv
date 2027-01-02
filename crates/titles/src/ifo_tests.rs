@@ -3178,7 +3178,7 @@ fn a_damaged_bup_in_use_is_reported() {
     assert!(warned("by position"), "{events:?}");
 }
 
-// The read error of VIDEO_TS.BUP is reported with its code.
+// The read error of VIDEO_TS.BUP is reported with its cause.
 #[test]
 fn an_unreadable_title_table_copy_is_reported() {
     let (mut disc, udf) = video_ts_disc(vec![("VTS_01_0.IFO", bup_fixture().1)]);
@@ -3187,7 +3187,7 @@ fn an_unreadable_title_table_copy_is_reported() {
     info.expect("the title sets still read");
     assert!(
         events.iter().any(|e| e.level == tracing::Level::WARN
-            && e.field("code").is_some()
+            && e.field("error") == Some("/VIDEO_TS/VIDEO_TS.BUP not found")
             && e.message().contains("VIDEO_TS.BUP")),
         "{events:?}"
     );
