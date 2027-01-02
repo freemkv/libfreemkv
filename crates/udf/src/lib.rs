@@ -78,12 +78,12 @@ const MAX_CACHED_FILE_BYTES: u64 = 50_000_000;
 #[doc(hidden)]
 pub const WHOLE_FILE: u64 = u64::MAX;
 
-// The smallest Main VDS extent an anchor may record (ECMA-167 3/10.2.1). One below it is not used.
-const VDS_MIN_SECTORS: u32 = 16;
-
-// The most sectors of a Volume Descriptor Sequence that are read. A real one is short, and ends
-// with a Terminating Descriptor.
+// The most sectors of one extent of a Volume Descriptor Sequence that are read. A real one is
+// short, and ends with a Terminating Descriptor.
 const VDS_MAX_SECTORS: u32 = 32;
+
+// The most pointers from one extent of a sequence to the next that are followed.
+const VDS_MAX_POINTERS: u32 = 100;
 
 // Where the Main VDS usually is: read when the anchor's own extent is no use.
 const VDS_FALLBACK_START: u32 = 32;
@@ -260,22 +260,23 @@ pub fn read_filesystem_sized<R: SectorRead + ?Sized>(
         0 => capacity,
         stated => stated,
     };
-    mount(&mut reader, true, capacity, Partition::Named)
+    mount(&mut reader, true, capacity)
 }
 
-/// [`read_filesystem`] of one partition.
-pub fn read_partition<R: SectorRead + ?Sized>(
+/// Mounts one partition and leaves its folders alone, `root` too: [`UdfFs::read_folder`] reads
+/// each when you need it, which is quicker than the whole tree.
+pub fn open_partition<R: SectorRead + ?Sized>(
     mut reader: &mut R,
     partition: Partition,
 ) -> Result<UdfFs> {
     let capacity = reader.capacity_sectors();
-    mount(&mut reader, true, capacity, partition)
+    mount::volume(&mut reader, true, capacity, partition)
 }
 
 /// The mount of [`read_name_patches`](image::read_name_patches): no leaf sizes, no recorded backups.
 #[doc(hidden)]
 pub fn read_filesystem_inner<R: SectorRead + ?Sized>(mut reader: &mut R) -> Result<UdfFs> {
-    mount(&mut reader, false, 0, Partition::Named)
+    mount(&mut reader, false, 0)
 }
 
 #[cfg(test)]

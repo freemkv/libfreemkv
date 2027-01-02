@@ -6,7 +6,7 @@ use super::extents::MetaMap;
 use super::names::parse_dstring;
 use super::rename::tag_intact;
 use super::{
-    DirEntry, Partition, UdfFs, VDS_FALLBACK_START, VDS_MAX_SECTORS, VDS_MIN_SECTORS, read_sector,
+    DirEntry, Partition, UdfFs, VDS_FALLBACK_START, VDS_MAX_POINTERS, VDS_MAX_SECTORS, read_sector,
 };
 use crate::bytes::{le16, le32, le64};
 use crate::error::{Error, Result};
@@ -55,6 +55,44 @@ fn read_anchor(reader: &mut dyn SectorRead, capacity: u32) -> Result<(u32, [u8; 
     Err(first)
 }
 
+// The extent of a descriptor sequence that `block` records at `at`, `None` for none: its first
+// sector, and its sectors, of which VDS_MAX_SECTORS are read.
+fn sequence_extent(block: &[u8], at: usize) -> Option<(u32, u32)> {
+    let (sectors, start) = (le32(block, at) / SECTOR_BYTES as u32, le32(block, at + 4));
+    (sectors > 0 && start.checked_add(sectors).is_some())
+        .then_some((start, sectors.min(VDS_MAX_SECTORS)))
+}
+
+// The sectors of a descriptor sequence, which goes on where a pointer in it says.
+struct Sequence {
+    sectors: std::ops::Range<u32>,
+    pointers: u32,
+}
+
+impl Sequence {
+    const POINTER: u16 = 3;
+
+    fn new((start, sectors): (u32, u32)) -> Self {
+        Sequence {
+            sectors: start..start.saturating_add(sectors),
+            pointers: 0,
+        }
+    }
+
+    fn sector(&mut self) -> Option<u32> {
+        self.sectors.next()
+    }
+
+    // Goes on in the extent that `pointer` names (ECMA-167 3/10.3), and returns it. Nothing behind
+    // the pointer counts. A loop of pointers ends.
+    fn follow(&mut self, pointer: &[u8]) -> Option<(u32, u32)> {
+        self.pointers += 1;
+        let next = sequence_extent(pointer, 20).filter(|_| self.pointers <= VDS_MAX_POINTERS);
+        self.sectors = Self::new(next.unwrap_or_default()).sectors;
+        next
+    }
+}
+
 /// A descriptor of the volume, as [`volume_descriptors`] gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VolumeDescriptor {
@@ -81,10 +119,9 @@ pub fn volume_descriptors<R: SectorRead + ?Sized>(
     let capacity = reader.capacity_sectors();
     let (_, avdp) = read_anchor(&mut reader, capacity)?;
     let at = if reserve { 24 } else { 16 };
-    let sectors = le32(&avdp, at) / SECTOR_BYTES as u32;
-    let start = le32(&avdp, at + 4);
+    let mut sequence = Sequence::new(sequence_extent(&avdp, at).unwrap_or_default());
     let mut found = Vec::new();
-    for lba in start..start.saturating_add(sectors.min(VDS_MAX_SECTORS)) {
+    while let Some(lba) = sequence.sector() {
         let mut desc = [0u8; SECTOR_BYTES];
         match read_sector(&mut reader, lba, &mut desc) {
             Err(e) if e.ends(&reader) => return Err(e),
@@ -102,6 +139,10 @@ pub fn volume_descriptors<R: SectorRead + ?Sized>(
             }
             5 => VolumeDescriptor::Partition,
             6 => VolumeDescriptor::LogicalVolume,
+            Sequence::POINTER => {
+                sequence.follow(&desc);
+                continue;
+            }
             8 => break,
             _ => continue,
         };
@@ -112,13 +153,8 @@ pub fn volume_descriptors<R: SectorRead + ?Sized>(
 
 // Mounts the volume. A `scan` reads leaf file sizes and takes the recorded backups; a mount for
 // renaming does neither. A backup anchor needs the source's size, so `capacity` 0 tries none.
-pub(super) fn mount(
-    reader: &mut dyn SectorRead,
-    scan: bool,
-    capacity: u32,
-    partition: Partition,
-) -> Result<UdfFs> {
-    let mut fs = volume(reader, scan, capacity, partition)?;
+pub(super) fn mount(reader: &mut dyn SectorRead, scan: bool, capacity: u32) -> Result<UdfFs> {
+    let mut fs = volume(reader, scan, capacity, Partition::Named)?;
     fs.read_tree(reader, scan)?;
     Ok(fs)
 }
@@ -150,7 +186,7 @@ pub fn open_volume<R: SectorRead + ?Sized>(
     volume(&mut reader, scan, capacity, Partition::Named)
 }
 
-fn volume(
+pub(super) fn volume(
     reader: &mut dyn SectorRead,
     scan: bool,
     capacity: u32,
@@ -161,20 +197,10 @@ fn volume(
     let mut mount_ranges = vec![(anchor, 1)];
 
     // Step 2: the Volume Descriptor Sequence (ECMA-167 3/10.2.1): the anchor's main extent, the
-    // customary sector 32, then the anchor's reserve. A recorded extent counts only if its shape
-    // is valid (>= 16 sectors, non-zero, non-wrapping).
-    let extent = |at: usize| {
-        let len = le32(&avdp, at);
-        let lba = le32(&avdp, at + 4);
-        match len.div_ceil(SECTOR_BYTES as u32) {
-            n if n >= VDS_MIN_SECTORS && lba > 0 && lba.checked_add(n).is_some() => {
-                Some((lba, n.min(VDS_MAX_SECTORS)))
-            }
-            _ => None,
-        }
-    };
-    let recorded = extent(16);
-    let reserve = extent(24).filter(|_| scan);
+    // customary sector 32, then the anchor's reserve. A short one counts too: ECMA-167 asks for 16
+    // sectors, and not every image has them.
+    let recorded = sequence_extent(&avdp, 16);
+    let reserve = sequence_extent(&avdp, 24).filter(|_| scan);
     let fallback = (VDS_FALLBACK_START, VDS_MAX_SECTORS);
     let mut candidates = Vec::with_capacity(3);
     candidates.extend(recorded);
@@ -207,7 +233,8 @@ fn volume(
         let mut newest = [0u32; 2];
         // Each partition's newest descriptor: (number, sequence, start). UDF 2.50 allows two.
         let mut parts: Vec<(u16, u32, u32)> = Vec::new();
-        for i in vds_start..vds_start.saturating_add(vds_sectors) {
+        let mut sequence = Sequence::new((vds_start, vds_sectors));
+        while let Some(i) = sequence.sector() {
             let mut desc = [0u8; SECTOR_BYTES];
             if let Err(e) = read_sector(reader, i, &mut desc) {
                 sweep_err = Some(e);
@@ -216,6 +243,10 @@ fn volume(
 
             let desc_tag = le16(&desc, 0);
             let seq = le32(&desc, 16);
+            if desc_tag == Sequence::POINTER {
+                mount_ranges.extend(sequence.follow(&desc));
+                continue;
+            }
             // Partition Descriptor: another partition's supersedes nothing.
             if desc_tag == 5 {
                 let number = le16(&desc, 22);

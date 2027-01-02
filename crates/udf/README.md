@@ -23,7 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `UdfFs::file_map` gives where a file is without holding the reader, for a program that reads many files at
-once, and `read_partition` mounts a partition of your choice. `volume_descriptors` shows both copies of what the
+once. `open_partition` mounts a partition of your choice without reading its tree, and
+`UdfFs::read_folder` then reads one folder. `volume_descriptors` shows both copies of what the
 volume says about itself.
 
 `Image` takes anything that reads and seeks. Two readers do more. `FileSectorSource` reads a large image

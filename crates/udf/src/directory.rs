@@ -2,7 +2,7 @@
 
 use super::extents::{FileEntry, MetaMap};
 use super::names::parse_udf_name;
-use super::{DirEntry, read_sector, rename};
+use super::{DirEntry, UdfFs, read_sector, rename};
 use crate::bytes::{le16, le32};
 use crate::error::{Error, Result};
 use crate::image::MAX_DIR_BYTES;
@@ -120,6 +120,8 @@ pub(super) struct Walk<'a> {
     reader: &'a mut dyn SectorRead,
     meta: &'a MetaMap,
     read_leaf_sizes: bool,
+    // For one folder alone: nothing below it is read, and its list is as long as its extents.
+    alone: bool,
     // FIDs visited, and sectors read.
     pub(super) budget: usize,
     dir_sectors: u32,
@@ -139,6 +141,7 @@ impl<'a> Walk<'a> {
             reader,
             meta,
             read_leaf_sizes,
+            alone: false,
             budget: 0,
             dir_sectors: 0,
             visited: HashSet::new(),
@@ -211,7 +214,7 @@ impl<'a> Walk<'a> {
                 // costs a whole sector, and its length is a disc-controlled 30-bit value.
                 let sector_count = extent.len.div_ceil(SECTOR_BYTES as u32);
                 sectors_read = sectors_read.saturating_add(sector_count);
-                if sectors_read > MAX_DIR_BYTES / SECTOR_BYTES as u32 {
+                if !self.alone && sectors_read > MAX_DIR_BYTES / SECTOR_BYTES as u32 {
                     return Err(Error::unread(meta.start()));
                 }
                 charge_dir_sectors(&mut self.dir_sectors, sector_count, meta)?;
@@ -235,7 +238,8 @@ impl<'a> Walk<'a> {
         // FID bytes (padding truncated above), so its length bounds the walk.
         let dir_end = dir_data.len();
         let info = entry.info_length();
-        let declared = fid_list_len(&entry, dir_end);
+        let stated = fid_list_len(&entry, dir_end);
+        let declared = if self.alone { dir_end } else { stated };
         if info > dir_end as u64 {
             tracing::warn!(target: "udf", icb_abs, info, held = dir_end, "directory's extents hold less than its information length; its files may be missing");
             self.incomplete.push(meta_lba);
@@ -262,6 +266,13 @@ impl<'a> Walk<'a> {
                 Fid::TAG => None,
                 _ => Some("bad FID tag"),
             };
+            if self.alone && fid.tag != Fid::TAG {
+                // Past the stated length it is padding.
+                match pos < stated {
+                    true => return Err(broken()),
+                    false => break,
+                }
+            }
             if let Some(what) = corrupt {
                 tracing::warn!(target: "udf", fid_tag = fid.tag, icb_abs, "corrupt directory: {what}");
                 self.incomplete.push(meta_lba);
@@ -284,7 +295,7 @@ impl<'a> Walk<'a> {
             // Global entry budget: abort if a crafted disc tries to
             // enumerate an astronomically large tree.
             self.budget = self.budget.saturating_add(1);
-            if self.budget > MAX_TOTAL_DIR_ENTRIES {
+            if !self.alone && self.budget > MAX_TOTAL_DIR_ENTRIES {
                 return Err(Error::unread(self.meta.start()));
             }
 
@@ -292,7 +303,7 @@ impl<'a> Walk<'a> {
             let is_dir = (fid.flags & 0x02) != 0;
             // Leaf FEs are read only for sizes, which only `read_name_patches` omits. A damaged
             // File Entry costs this entry only: a file of unknown size, or an empty folder.
-            let size = match self.read_leaf_sizes || is_dir {
+            let size = match !self.alone && (self.read_leaf_sizes || is_dir) {
                 true => read_file_size(self.reader, self.meta, icb_lba),
                 false => Ok(0),
             };
@@ -310,6 +321,10 @@ impl<'a> Walk<'a> {
                 size: if unread { 0 } else { size? },
                 entries: Vec::new(),
             };
+            if self.alone {
+                entries.push(child);
+                continue;
+            }
             if is_dir && (unread || depth >= MAX_DIR_DEPTH) {
                 if !unread {
                     tracing::warn!(target: "udf", icb_lba, "folder nested too deep: its files are not listed");
@@ -365,6 +380,24 @@ impl<'a> Walk<'a> {
             size: declared as u64,
             entries,
         })
+    }
+}
+
+impl UdfFs {
+    /// The entries of the folder `dir`, read now: files without their sizes (0), and folders
+    /// without what is in them, which another call reads. However deep the folder is, and however
+    /// many entries it has.
+    ///
+    /// Its list counts as far as its extents go, also past the length it states. Zeros end it, so
+    /// what stood in a lost sector is missing. Other bytes that are no entry are an `Err`.
+    pub fn read_folder<R: SectorRead + ?Sized>(
+        &self,
+        mut reader: &mut R,
+        dir: &DirEntry,
+    ) -> Result<Vec<DirEntry>> {
+        let mut walk = Walk::new(&mut reader, &self.meta, false);
+        walk.alone = true;
+        Ok(walk.directory(dir.meta_lba, "", 0)?.entries)
     }
 }
 

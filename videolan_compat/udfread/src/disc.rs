@@ -1,5 +1,6 @@
 //! An open image: where its blocks come from, and its folders under the names C programs get.
 
+use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_void};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -116,47 +117,33 @@ pub struct Disc {
     fs: UdfFs,
     pub volume_id: CString,
     pub volume_set_id: [u8; 128],
-    // The root is the first.
-    pub folders: Vec<Folder>,
+    // Those read so far, by the block of their File Entry.
+    folders: Mutex<HashMap<u32, Arc<Folder>>>,
 }
 
-#[derive(Default)]
-pub struct Folder {
-    pub items: Vec<Item>,
-    // Its list could not be read.
-    pub broken: bool,
-}
+/// What is in a folder, in the order of the disc.
+pub type Folder = Vec<Item>;
 
 pub struct Item {
     pub name: CString,
-    pub kind: Kind,
+    pub entry: DirEntry,
 }
-
-pub enum Kind {
-    /// By its place in [`Disc::folders`].
-    Folder(usize),
-    /// Without its name.
-    File(DirEntry),
-}
-
-static ROOT: Kind = Kind::Folder(0);
 
 impl Disc {
     /// Mounts `input`. It is dropped, not closed, when that fails.
     pub fn open(mut input: Input, partition: Partition, log: &Arc<Log>) -> udf::Result<Self> {
-        let fs = udf::read_partition(&mut input, partition)?;
+        let fs = udf::open_partition(&mut input, partition)?;
+        let root = items(fs.read_folder(&mut input, &fs.root)?);
         let names = ids(&mut input);
         let (volume_id, volume_set_id) =
             names.unwrap_or_else(|| (fs.volume_id.clone(), *fs.volume_set_id()));
-        let mut folders = Vec::new();
-        list(&fs, &fs.root, &mut folders);
         Ok(Disc {
             log: Arc::clone(log),
             input: Mutex::new(Some(input)),
             volume_id: mutf8(&volume_id),
             volume_set_id,
+            folders: Mutex::new(HashMap::from([(fs.root.meta_lba, Arc::new(root))])),
             fs,
-            folders,
         })
     }
 
@@ -168,26 +155,33 @@ impl Disc {
     }
 
     /// What `path` names; the root for a path of slashes alone.
-    pub fn find(&self, path: &[u8]) -> Option<&Kind> {
+    pub fn find(&self, path: &[u8]) -> Option<DirEntry> {
         let mut parts = path
             .split(|c| matches!(c, b'/' | b'\\'))
             .filter(|p| !p.is_empty());
-        let mut kind = &ROOT;
-        parts.try_for_each(|part| {
-            let Kind::Folder(folder) = kind else {
-                return None;
-            };
-            kind = self.find_in(*folder, part)?;
-            Some(())
-        })?;
-        Some(kind)
+        parts.try_fold(self.fs.root.clone(), |dir, part| {
+            named(&self.folder(&dir)?, part)
+        })
     }
 
-    /// What `name` is in the folder `folder`.
-    pub fn find_in(&self, folder: usize, name: &[u8]) -> Option<&Kind> {
-        let items = &self.folders[folder].items;
-        let item = items.iter().find(|i| i.name.as_bytes() == name);
-        Some(&item?.kind)
+    /// What is in the folder `dir`, read the first time. `None` for a file and, with a message, for
+    /// a folder that cannot be read.
+    pub fn folder(&self, dir: &DirEntry) -> Option<Arc<Folder>> {
+        if !dir.is_dir {
+            return None;
+        }
+        let mut folders = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(folder) = folders.get(&dir.meta_lba) {
+            return Some(Arc::clone(folder));
+        }
+        let mut input = self.input.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = self.fs.read_folder(input.as_mut()?, dir);
+        let entries = read
+            .map_err(|e| self.log.error(format_args!("cannot read a folder: {e}")))
+            .ok()?;
+        let folder = Arc::new(items(entries));
+        folders.insert(dir.meta_lba, Arc::clone(&folder));
+        Some(folder)
     }
 
     /// Where a file is. `None`, with a message, for one that cannot be read and for a link.
@@ -292,29 +286,18 @@ fn ids(input: &mut Input) -> Option<Ids> {
     last
 }
 
-// Adds `dir` and what is below it to `folders`, and returns its place there.
-fn list(fs: &UdfFs, dir: &DirEntry, folders: &mut Vec<Folder>) -> usize {
-    let at = folders.len();
-    folders.push(Folder::default());
-    let items = dir.entries.iter().map(|entry| Item {
+fn items(entries: Vec<DirEntry>) -> Folder {
+    let item = |entry: DirEntry| Item {
         name: mutf8(&entry.name),
-        kind: match entry.is_dir {
-            true => Kind::Folder(list(fs, entry, folders)),
-            false => Kind::File(DirEntry {
-                name: String::new(),
-                is_dir: false,
-                meta_lba: entry.meta_lba,
-                size: entry.size,
-                entries: Vec::new(),
-            }),
-        },
-    });
-    let items: Vec<Item> = items.collect();
-    folders[at] = Folder {
-        broken: items.is_empty() && fs.cut_short(dir).is_some(),
-        items,
+        entry,
     };
-    at
+    entries.into_iter().map(item).collect()
+}
+
+/// What `name` is in a folder.
+pub fn named(folder: &[Item], name: &[u8]) -> Option<DirEntry> {
+    let item = folder.iter().find(|i| i.name.as_bytes() == name);
+    Some(item?.entry.clone())
 }
 
 // A name as C programs get it: each UTF-16 unit on its own, so a character past U+FFFF takes six
