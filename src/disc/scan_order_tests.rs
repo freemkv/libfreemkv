@@ -524,8 +524,8 @@ fn bus_disc_failed_handshake_lists_titles_one_error_refuses_keys() {
 #[test]
 fn each_login_failure_is_recorded_as_its_own_error() {
     use crate::error::{
-        E_AACS_BUS_KEY_UNAVAILABLE, E_AACS_CERT_VERIFY, E_AACS_NO_HOST_CERT,
-        E_AACS_NO_USABLE_HOST_CERT,
+        E_AACS_BUS_KEY_UNAVAILABLE, E_AACS_NO_HOST_CERT, E_AACS_NO_USABLE_HOST_CERT,
+        E_AACS_RAW_READ_UNSUPPORTED,
     };
     let mut unsigned = test_hc();
     unsigned.certificate[91] ^= 1;
@@ -535,8 +535,8 @@ fn each_login_failure_is_recorded_as_its_own_error() {
         (vec![unsigned], |_| {}, E_AACS_NO_USABLE_HOST_CERT, 0),
         (
             vec![test_hc()],
-            |t| t.drive_cert_type = Some(0x01),
-            E_AACS_CERT_VERIFY,
+            |t| t.drive_cert_type = Some(0x11),
+            E_AACS_RAW_READ_UNSUPPORTED,
             1,
         ),
         (
@@ -559,6 +559,23 @@ fn each_login_failure_is_recorded_as_its_own_error() {
             crate::keys::check_decryptable(&d, false, None, &crate::keys::KeyScope::WholeDisc);
         assert_eq!(gate.unwrap_err().code(), want);
     }
+}
+
+// The same answer from the drive on a Blu-ray is a faulty drive certificate. The disc above is a
+// UHD by its content certificate (type 10h); this one has an AACS 1.0 certificate.
+#[test]
+fn a_bad_drive_certificate_on_a_blu_ray_is_not_a_missing_unlock() {
+    let mut mem = bd_disc(Some(true));
+    let mut aacs1 = cert(true);
+    aacs1[0] = 0x00;
+    aacs1[14] = 0xA0;
+    mem.put_bytes(CERT_LBA, &aacs1);
+    let mut rig = Rig::new(mem, |t| t.drive_cert_type = Some(0x01));
+    let d = Disc::scan(&mut rig.drive, &with_hc()).expect("scan");
+    assert_eq!(
+        d.aacs_error.as_ref().map(Error::code),
+        Some(crate::error::E_AACS_CERT_VERIFY)
+    );
 }
 
 // A transport fault mid-AKE is a failed handshake, as in 1.7 (BU40N field report): the

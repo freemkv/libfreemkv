@@ -509,7 +509,10 @@ fn disc_with_cert(cert_type: u8, bus_encryption: bool) -> (MemDisc, udf::UdfFs) 
 /// a handshake-class failure so the verdict records it for a bus-encrypted disc.
 #[test]
 fn incompatible_drive_refusal_maps_to_its_own_error() {
-    let e = super::cert_route_error(freemkv_unlock::CertRouteFailure::DriveIncompatible);
+    let e = super::cert_route_error(
+        freemkv_unlock::CertRouteFailure::DriveIncompatible,
+        aacs::mkb::AACS_MAJOR_UHD,
+    );
     assert!(matches!(e, Error::AacsDriveIncompatible), "got {e:?}");
     assert_eq!(e.code(), crate::error::E_AACS_DRIVE_INCOMPATIBLE);
     // bare, language-neutral Display
@@ -746,7 +749,7 @@ fn matrix_and_route(d: &Disc, drive: &crate::drive::Drive) -> (Vec<bool>, Option
         .into_iter()
         .map(|(n, _)| n)
         .collect();
-    assert_eq!(names, ["freemkv", "LD", "AACS", "DVD"]);
+    assert_eq!(names, ["freemkv", "AACS", "DVD"]);
     let did: Vec<_> = d
         .unlocker_matrix(drive)
         .into_iter()
@@ -758,20 +761,16 @@ fn matrix_and_route(d: &Disc, drive: &crate::drive::Drive) -> (Vec<bool>, Option
 #[test]
 fn bus_route_firmware_unlocker_named_by_what_ran() {
     let ok = scan_cert_disc(0x10, true, Some(hs_with(true, None)), None);
-    for (name, did) in [
-        ("freemkv", [true, false, false, false]),
-        ("LD", [false, true, false, false]),
-    ] {
-        let mut drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
-        drive.set_unlocker_name_for_test(name);
-        let (matrix, route) = matrix_and_route(&ok, &drive);
-        assert_eq!(
-            matrix, did,
-            "{name}: a firmware route excludes the cert route"
-        );
-        assert_eq!(route, Some(BusRoute::Firmware(name)));
-        assert_eq!(route.map(BusRoute::name), Some(name));
-    }
+    let mut drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
+    drive.set_unlocker_name_for_test("freemkv");
+    let (matrix, route) = matrix_and_route(&ok, &drive);
+    assert_eq!(
+        matrix,
+        [true, false, false],
+        "a firmware route excludes the cert route"
+    );
+    assert_eq!(route, Some(BusRoute::Firmware("freemkv")));
+    assert_eq!(route.map(BusRoute::name), Some("freemkv"));
 }
 
 #[test]
@@ -779,7 +778,7 @@ fn bus_route_host_cert_on_a_stock_drive() {
     let drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
     let ok = scan_cert_disc(0x10, true, Some(hs_with(false, Some([0x22; 16]))), None);
     let (matrix, route) = matrix_and_route(&ok, &drive);
-    assert_eq!(matrix, [false, false, true, false]);
+    assert_eq!(matrix, [false, true, false]);
     assert_eq!(route, Some(BusRoute::HostCert));
     assert_eq!(BusRoute::HostCert.name(), "AACS");
 }
@@ -791,13 +790,13 @@ fn bus_route_css_auth_for_a_dvd() {
     let mut drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
     drive.set_css_unlocked(true);
     let (matrix, route) = matrix_and_route(&dvd, &drive);
-    assert_eq!(matrix, [false, false, false, true]);
+    assert_eq!(matrix, [false, false, true]);
     assert_eq!(route, Some(BusRoute::CssAuth));
     assert_eq!(BusRoute::CssAuth.name(), "DVD");
     // A firmware-unlocked drive still runs CSS auth; the firmware route is reported.
     drive.set_unlocker_name_for_test("freemkv");
     let (matrix, route) = matrix_and_route(&dvd, &drive);
-    assert_eq!(matrix, [true, false, false, true]);
+    assert_eq!(matrix, [true, false, true]);
     assert_eq!(route, Some(BusRoute::Firmware("freemkv")));
 }
 
@@ -806,30 +805,24 @@ fn bus_route_none_when_nothing_did_work() {
     let drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
     let failed = scan_cert_disc(0x10, true, None, no_host_cert());
     let (matrix, route) = matrix_and_route(&failed, &drive);
-    assert_eq!(matrix, [false; 4]);
+    assert_eq!(matrix, [false; 3]);
     assert_eq!(route, None);
 }
 
 // Identity vs runtime: `claimed_by` answers from the DriveId via the unlock
-// crate's `claims`; `unlocked_by` only from what init recorded.
+// crate's `claims`; `unlocked_by` only from what init recorded. No unlocker knows a drive by
+// its identity: freemkv firmware and Pioneer drives are found by asking the drive.
 #[test]
-fn claimed_by_is_the_identity_fact_and_unlocked_by_the_runtime_one() {
+fn unlocked_by_is_the_runtime_fact_and_no_drive_is_claimed_by_identity() {
     let mut drive = crate::drive::Drive::from_transport(Box::new(NullScsi));
     assert_eq!(drive.claimed_by(), None);
     assert!(!drive.has_profile());
     assert_eq!(drive.platform_name(), "Unknown");
-    let catalog = freemkv_unlock::ld::profiles().expect("bundled catalog parses");
-    let p = &catalog.mt1959_b[0].identity;
     let id = &mut drive.drive_id;
-    id.vendor_id = p.vendor_id.clone();
-    id.product_id = p.product_id.clone();
-    id.product_revision = p.product_revision.clone();
-    id.vendor_specific = p.vendor_specific.clone();
-    id.firmware_date = p.firmware_date.clone();
-    assert_eq!(drive.claimed_by(), Some("LD"));
-    assert!(drive.has_profile());
-    assert_eq!(drive.unlocked_by(), None, "claiming is not unlocking");
-    assert_eq!(drive.platform_name(), "LD");
+    id.vendor_id = "HL-DT-ST".into();
+    id.product_id = "BD-RE BU40N".into();
+    assert_eq!(drive.claimed_by(), None);
+    assert_eq!(drive.platform_name(), "Unknown");
     drive.set_unlocker_name_for_test("freemkv");
     assert_eq!(drive.unlocked_by(), Some("freemkv"));
     assert_eq!(drive.platform_name(), "freemkv", "what ran wins");
@@ -1082,10 +1075,19 @@ fn each_cert_route_failure_has_its_error() {
         (F::VidUnavailable, code::E_AACS_VID_UNAVAILABLE),
         (F::Stopped, code::E_HALTED),
     ] {
-        let error = cert_route_error(failure);
+        let error = cert_route_error(failure, aacs::mkb::AACS_MAJOR_BD);
         assert_eq!(error.code(), want, "{failure:?}");
         // The scan's verdict keeps each of them, but for a Stop, which ends the scan.
         let kept = handshake_class_error(&error).map(|e| e.code());
+        assert_eq!(kept, (failure != F::Stopped).then_some(want), "{failure:?}");
+        // Only the drive's own certificate means something else on a UHD.
+        let uhd = cert_route_error(failure, aacs::mkb::AACS_MAJOR_UHD);
+        let want = match failure {
+            F::DriveCertInvalid => code::E_AACS_RAW_READ_UNSUPPORTED,
+            _ => want,
+        };
+        assert_eq!(uhd.code(), want, "{failure:?} on a UHD");
+        let kept = handshake_class_error(&uhd).map(|e| e.code());
         assert_eq!(kept, (failure != F::Stopped).then_some(want), "{failure:?}");
     }
 }

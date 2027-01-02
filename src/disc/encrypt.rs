@@ -124,6 +124,7 @@ pub(crate) fn handshake_class_error(e: &Error) -> Option<Error> {
         Error::AacsNoUsableHostCert => Some(Error::AacsNoUsableHostCert),
         Error::AacsCertVerify => Some(Error::AacsCertVerify),
         Error::AacsHostCertRejected => Some(Error::AacsHostCertRejected),
+        Error::AacsRawReadUnsupported => Some(Error::AacsRawReadUnsupported),
         Error::AacsVidUnavailable => Some(Error::AacsVidUnavailable),
         Error::AacsBusKeyUnavailable => Some(Error::AacsBusKeyUnavailable),
         Error::AacsDriveIncompatible => Some(Error::AacsDriveIncompatible),
@@ -503,9 +504,14 @@ fn authenticate(
 }
 
 // The Error the scan records for a failed cert route. A login that could not start says
-// nothing about the certificates: what is missing is the bus key (E7025).
-fn cert_route_error(failure: CertRouteFailure) -> Error {
+// nothing about the certificates: what is missing is the bus key (E7025). A drive that answers
+// the login with a certificate we cannot use, on a UHD (`version` 2), needs an unlock we do not
+// have for it: E7016, not a faulty certificate.
+fn cert_route_error(failure: CertRouteFailure, version: u8) -> Error {
     match failure {
+        CertRouteFailure::DriveCertInvalid if version >= aacs::mkb::AACS_MAJOR_UHD => {
+            Error::AacsRawReadUnsupported
+        }
         CertRouteFailure::NoHostCert => Error::AacsNoHostCert {
             path: "<no host cert>".into(),
         },
@@ -540,11 +546,11 @@ pub(super) fn bus_step_guard<T>(
 pub(super) fn aacs_bus_step(
     session: &mut crate::drive::Drive,
     opts: &ScanOptions,
-    mkb: &[u8],
+    cap: &AacsCapture,
 ) -> Result<BusOutcome> {
     let t0 = std::time::Instant::now();
     session.begin_session();
-    let r = bus_step_guard(session, |s| Disc::do_handshake_cert(s, opts, mkb))?;
+    let r = bus_step_guard(session, |s| Disc::do_handshake_cert(s, opts, &cap.mkb))?;
     tracing::info!(
         target: "freemkv::scan",
         phase = "do_handshake",
@@ -576,7 +582,7 @@ pub(super) fn aacs_bus_step(
                 ?reason,
                 "AACS cert handshake produced no VID; a key source may still supply this disc's key."
             );
-            Ok(BusOutcome::Failed(cert_route_error(reason)))
+            Ok(BusOutcome::Failed(cert_route_error(reason, cap.version)))
         }
     }
 }

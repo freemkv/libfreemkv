@@ -16,6 +16,14 @@
 - The title scan logs under the target `titles`, where it logged under `freemkv::disc` and `freemkv::scan`, and names the cause in words instead of an error code.
 - `DiscInputs::volume_label` is removed, as no key source is given the title of a disc any more. `ResolveCtx::title` has a default and goes next.
 
+### Removed
+
+- **LibreDrive is no longer used.** freemkv does not load MakeMKV's microcode into drives any more. Affected are LG (HL-DT-ST), ASUS and hp Blu-ray drives with a MediaTek chip that run the maker's own firmware: 206 firmware versions from 2012 to 2021 were known.
+  - DVDs still work on these drives.
+  - Blu-rays still work. A disc whose key needs the Volume ID now needs a host certificate from a key source.
+  - A UHD with bus encryption is refused, unless the drive gives its bus key to a host certificate. When the drive answers with a certificate freemkv cannot use, the error is E7016, this drive cannot read the disc, and no longer E7005.
+  - Drives with freemkv firmware and Pioneer drives with a Renesas chip are unlocked as before.
+
 ### Fixed
 
 - **Much less CPU to decrypt.** DVD packs are descrambled eight bytes at a time, and every disc is decrypted on one thread, as sharing the work between cores cost more than it saved. The decrypt thread setting now only speeds up the search for a device key.

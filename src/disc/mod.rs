@@ -397,7 +397,7 @@ impl Disc {
             let cap = reads.verdict(cap)?;
             let bus = if !dvd {
                 tracing::info!(target: "freemkv::scan", "phase: AACS handshake");
-                encrypt::aacs_bus_step(buffered.inner_mut(), opts, &cap.mkb)?
+                encrypt::aacs_bus_step(buffered.inner_mut(), opts, &cap)?
             } else if buffered.inner_mut().unlocked_by().is_some() {
                 encrypt::BusOutcome::FirmwareUnlocked
             } else {
