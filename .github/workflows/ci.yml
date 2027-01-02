@@ -290,23 +290,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: { path: libfreemkv }
-      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+      # Every dependent builds against THIS libfreemkv commit, each of its crates included.
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
         with:
           checkout: freemkv-unlock freemkv-keysources freemkv-engine freemkv-i18n freemkv
-      - name: Point every dependent at THIS libfreemkv commit
-        shell: bash
-        run: |
-          for c in freemkv-keysources freemkv-engine freemkv; do
-            mkdir -p "$c/.cargo"
-            cat > "$c/.cargo/config.toml" <<'EOF'
-          [patch.crates-io]
-          libfreemkv = { path = "../libfreemkv" }
-          freemkv-keysources = { path = "../freemkv-keysources" }
-          freemkv-engine = { path = "../freemkv-engine" }
-          freemkv-i18n = { path = "../freemkv-i18n" }
-          freemkv-unlock = { path = "../freemkv-unlock" }
-          EOF
-          done
+          self: freemkv-keysources
+          patch: &every-crate libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
+        with:
+          self: freemkv-engine
+          patch: *every-crate
+      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
+        with:
+          self: freemkv
+          patch: *every-crate
       # freemkv's app build (`--features gui`) compiles a GTK4 + libadwaita
       # shell, so testing it needs these pkg-config dev headers.
       - name: Install GTK4 + libadwaita development headers (for freemkv)
