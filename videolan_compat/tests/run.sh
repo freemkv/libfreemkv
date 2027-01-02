@@ -303,7 +303,7 @@ for sector in 1000 2000 3000; do
     program "csstest-$sector" dvdcss "$bin/csstest" css.img $sector
 done
 
-for disc in bd hd film-bd.iso; do
+for disc in bd hd film-bd; do
     program "aacs_info-$disc" aacs "$bin/aacs_info" -r -c "$disc" KEYDB.cfg
     grep -q '^libaacs open succeed' "$work/aacs_info-$disc.swapped.txt" ||
         fail "aacs_info does not open $disc"
@@ -313,7 +313,7 @@ program bd_info 'aacs udfread' "$bin/bd_info" film-bd.iso KEYDB.cfg
 keys=yes
 program bd_list_titles 'aacs udfread' "$bin/bd_list_titles" -l -c film-bd.iso
 keys=
-grep -q '^index:   1 duration: 00:01:02' "$work/bd_list_titles.swapped.txt" ||
+grep -q '^index:   1 duration: 00:01:04' "$work/bd_list_titles.swapped.txt" ||
     fail "bd_list_titles does not find the film"
 program bd_splice 'aacs udfread' "$bin/bd_splice" -t 1 -k KEYDB.cfg film-bd.iso OUT
 identical plain/film.m2ts "$work/bd_splice.swapped.data" "bd_splice writes another film"

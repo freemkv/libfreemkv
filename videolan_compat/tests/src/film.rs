@@ -11,8 +11,10 @@ use titles::test_util::bluray::{MarkSpec, PiSpec, build_mpls};
 const PACKET: usize = 192;
 // A packet that says nothing, to fill the last unit.
 const NULL_PACKET: [u8; 8] = [0, 0, 0, 0, 0x47, 0x1F, 0xFF, 0x10];
+// The title has room on both sides of the film, which ffmpeg starts at 1.4 seconds: a player takes out
+// what lies outside of it.
 const START: u32 = 45_000;
-const SECONDS: u32 = 62;
+const SECONDS: u32 = 64;
 
 /// `clean` has `dvd/VIDEO_TS` and `film.m2ts`.
 pub fn discs(out: &Out, clean: &Path) -> io::Result<()> {

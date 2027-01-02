@@ -191,7 +191,7 @@ this repository.
 | libdvdcss | `csstest` | Two scrambled titles and a clear one |
 | libudfread | `test_udfread_api`, `test_udf_conformance`, `abi_check.sh` | Images that the tests make |
 | libudfread | `udfls`, `udfcat` | DVD and Blu-ray images, UDF 1.02 and 2.50 |
-| libaacs | `aacs_info` | A Blu-ray folder and image, an HD DVD folder |
+| libaacs | `aacs_info` | Two Blu-ray folders and one of an HD DVD |
 | libbluray | `bd_info`, `bd_list_titles`, `bd_splice` | An encrypted Blu-ray with a film |
 | VLC 3 | VLC itself, without a screen | The film on a DVD and a Blu-ray, both encrypted |
 

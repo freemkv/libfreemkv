@@ -47,7 +47,7 @@ pub fn build_mpls(
         item.extend_from_slice(&pi.clip_id); // [0..5]
         item.extend_from_slice(b"M2TS"); // [5..9] codec_id
         item.push(0); // [9] reserved
-        item.push(0); // [10] is_multi_angle (bit 4) + connection_condition (low nibble)
+        item.push(1); // [10] is_multi_angle (bit 4) + connection_condition (low nibble): 1, a cut
         item.push(0); // [11] stc_id / reserved
         item.extend_from_slice(&pi.in_time.to_be_bytes()); // [12..16]
         item.extend_from_slice(&pi.out_time.to_be_bytes()); // [16..20]
