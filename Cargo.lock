@@ -349,9 +349,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "freemkv-menus"
+version = "0.1.0"
+dependencies = [
+ "freemkv-udf",
+ "tracing",
+]
+
+[[package]]
 name = "freemkv-titles"
 version = "0.1.0"
 dependencies = [
+ "freemkv-menus",
  "freemkv-udf",
  "roxmltree",
  "serde",

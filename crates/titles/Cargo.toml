@@ -16,6 +16,7 @@ name = "titles"
 test-util = ["udf/test-util"]
 
 [dependencies]
+menus = { workspace = true }
 # Parses an HD DVD playlist: real XML from the disc, with entity expansion bounded.
 roxmltree = "0.21"
 serde = "1"

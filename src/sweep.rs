@@ -1,5 +1,5 @@
-//! Seeded inputs for the tests that no parser panics on untrusted bytes. The crate `titles`
-//! compiles this file too.
+//! Seeded inputs for the tests that no parser panics on untrusted bytes. The crates
+//! `menus` and `titles` compile this file too.
 //!
 //! `FREEMKV_HARNESS_CASES` sets cases per generator per target (default 256).
 //! `FREEMKV_HARNESS_SEED` overrides the seed to reproduce a CI failure locally.

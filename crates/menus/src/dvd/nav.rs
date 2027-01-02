@@ -7,17 +7,15 @@
 //! `(VTS number, title-in-set)` coordinates.
 //!
 //! Contract: any parse error, menu-only entry, or non-convergence yields
-//! `None`; [`resolve_from_vmg`] never panics on any input.
+//! `None`; [`first_play`] never panics on any input.
 
-use super::vmcmd::{self, Compare, Instr};
-use crate::bytes::{be16_at, be32_at};
-use crate::ifo::{
+use super::command::{self, Compare, Instr};
+use super::{
     MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, TT_SRPT_ENTRY_LEN, TT_SRPT_HEADER_LEN, TT_SRPT_VTS_TTN,
     TT_SRPT_VTSN, VMG_MAGIC, VMG_MIN_LEN, VMG_TT_SRPT_PTR,
 };
+use crate::bytes::{be16_at, be32_at};
 use udf::SECTOR_BYTES;
-use udf::SectorRead;
-use udf::UdfFs;
 
 // ── VMGI management-table byte offsets into VIDEO_TS.IFO (DVD-Video spec) ─────
 // The VMGI_MAT header carries these fixed offsets: per-disc values live at
@@ -59,7 +57,7 @@ const SET_XOR: u8 = 11;
 
 /// The title the First-Play navigation selects, in VMG coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolvedTitle {
+pub struct FirstPlay {
     /// 1-based VMG title number (the TT_SRPT index the `JumpTT` named).
     pub title: u8,
     /// 1-based VTS (title set) number the title lives in.
@@ -226,7 +224,7 @@ fn fp_pre_commands(vmg: &[u8]) -> Option<Vec<[u8; 8]>> {
 /// Parse TT_SRPT into a per-title `(vtsn, vts_ttn)` list indexed by 1-based VMG
 /// title number. This is the mapping `JumpTT` needs: a title number → the VTS
 /// title-set coordinates that identify the corresponding scanned title.
-/// Not `ifo::parse_tt_srpt`, which drops entries: a `JumpTT` names one by its place in the table.
+/// Unlike `titles::ifo` this drops no entry: a `JumpTT` names one by its place in the table.
 fn tt_srpt_titles(vmg: &[u8]) -> Option<Vec<(u8, u8)>> {
     let sector = be32_at(vmg, VMG_TT_SRPT_PTR)? as usize;
     let base = sector.checked_mul(SECTOR_BYTES)?;
@@ -258,7 +256,7 @@ fn run_first_play(cmds: &[[u8; 8]]) -> Option<u8> {
         }
         budget -= 1;
 
-        let cmd = vmcmd::decode(&cmds[pc]);
+        let cmd = command::decode(&cmds[pc]);
 
         // A guarded command's predicate decides whether its instruction runs. `taken`
         // is the predicate result; `tainted` marks it undecidable (read a system
@@ -370,11 +368,10 @@ fn run_first_play(cmds: &[[u8; 8]]) -> Option<u8> {
 
 // ── Public entry points ──────────────────────────────────────────────────────
 
-/// Resolve the main-feature title from raw VMGI (`VIDEO_TS.IFO`) bytes.
-///
-/// Pure and total: any malformed/hostile input returns `None`, never panics.
-/// This is the harness entry point.
-pub fn resolve_from_vmg(vmg: &[u8]) -> Option<ResolvedTitle> {
+/// The title that First Play leads to, from the bytes of `VIDEO_TS.IFO` or its copy
+/// `VIDEO_TS.BUP`. `None` for a disc that opens in a menu, for a damaged file, and when the
+/// commands reach no title. It never panics.
+pub fn first_play(vmg: &[u8]) -> Option<FirstPlay> {
     if vmg.len() < VMG_MIN_LEN || &vmg[0..12] != VMG_MAGIC {
         return None;
     }
@@ -386,42 +383,13 @@ pub fn resolve_from_vmg(vmg: &[u8]) -> Option<ResolvedTitle> {
     let titles = tt_srpt_titles(vmg)?;
     let (vtsn, vts_ttn) = titles.get((ttn as usize) - 1).copied()?;
     if vtsn == 0 || vts_ttn == 0 {
-        return None; // invalid TT_SRPT entry, as in ifo::parse_tt_srpt
+        return None; // invalid TT_SRPT entry, as in titles::ifo
     }
-    Some(ResolvedTitle {
+    Some(FirstPlay {
         title: ttn,
         vtsn,
         vts_ttn,
     })
-}
-
-/// Resolve the main-feature title by reading the disc's VMGI and following its
-/// First-Play navigation. Returns `None` (→ caller keeps the heuristic) when the
-/// IFO cannot be read or the navigation does not deterministically reach a
-/// title.
-pub fn resolve_main_title(
-    reader: &mut dyn SectorRead,
-    udf: &UdfFs,
-    vmg_bytes: Option<&[u8]>,
-) -> Option<ResolvedTitle> {
-    // Reuse caller-supplied VIDEO_TS.IFO bytes when present, else read them.
-    let read;
-    let vmg: &[u8] = match vmg_bytes {
-        Some(bytes) => bytes,
-        None => {
-            read = udf.read_file(reader, "/VIDEO_TS/VIDEO_TS.IFO").ok()?;
-            &read
-        }
-    };
-    let resolved = resolve_from_vmg(vmg)?;
-    tracing::debug!(
-        target: "titles",
-        title = resolved.title,
-        vtsn = resolved.vtsn,
-        vts_ttn = resolved.vts_ttn,
-        "nav resolved main-feature title from First-Play program"
-    );
-    Some(resolved)
 }
 
 #[cfg(test)]

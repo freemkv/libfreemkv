@@ -8,9 +8,15 @@
 //! to build DiscTitle structs (parallel to MPLS for Blu-ray).
 
 use crate::bytes::{be16, be16_at, be32, be32_at};
-use crate::dvdnav::vmcmd as vm;
 use crate::error::{Error, Result};
 use crate::{Codec, Resolution};
+#[doc(hidden)]
+pub use menus::dvd::VMG_MAGIC;
+use menus::dvd::command as vm;
+use menus::dvd::{
+    MAX_TT_SRPT_TITLES, PGC_CMD_TBL_PTR, TT_SRPT_ENTRY_LEN, TT_SRPT_HEADER_LEN, TT_SRPT_VTS_TTN,
+    TT_SRPT_VTSN, VMG_MIN_LEN, VMG_TT_SRPT_PTR,
+};
 use udf::SectorRead;
 use udf::UdfFs;
 
@@ -360,12 +366,6 @@ pub struct DvdSubtitleAttr {
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
-#[doc(hidden)]
-pub const VMG_MAGIC: &[u8; 12] = b"DVDVIDEO-VMG";
-// TT_SRPT's sector, relative to VIDEO_TS.IFO (u32, VMGI_MAT).
-pub(crate) const VMG_TT_SRPT_PTR: usize = 0xC4;
-// The shortest VMGI the parsers read: to the end of the TT_SRPT pointer.
-pub(crate) const VMG_MIN_LEN: usize = VMG_TT_SRPT_PTR + 4;
 // VMG_CATEGORY is the u32 at 0x22 (libdvdread vmgi_mat_t); its second byte is the region mask.
 const VMG_REGION_MASK_OFFSET: usize = 0x23;
 #[doc(hidden)]
@@ -634,17 +634,6 @@ pub(crate) fn parse_vmg_with(
         bup_vmg: bup.map(|(data, _)| data),
     })
 }
-
-// Maximum TT_SRPT entries honoured (DVD-Video's own 99-title cap). The on-disc count is an
-// untrusted u16; without this, a crafted IFO could declare 65535 entries and blow up memory
-// re-parsing PGCs.
-pub(crate) const MAX_TT_SRPT_TITLES: usize = 99;
-
-// TT_SRPT: an 8-byte header, then 12-byte entries with the VTS number and the title's number in it.
-pub(crate) const TT_SRPT_HEADER_LEN: usize = 8;
-pub(crate) const TT_SRPT_ENTRY_LEN: usize = 12;
-pub(crate) const TT_SRPT_VTSN: usize = 6;
-pub(crate) const TT_SRPT_VTS_TTN: usize = 7;
 
 /// The VMG title table, in one walk.
 pub(crate) struct TtSrpt {
@@ -1245,8 +1234,7 @@ fn dvd_lang_to_iso639_2(raw: &str) -> String {
 // PGC fields (libdvdread pgc_t): the next PGC's number, and the playback mode (0 = in order).
 const PGC_NEXT_PGCN: usize = 0x9C;
 const PGC_PG_PLAYBACK_MODE: usize = 0xA2;
-// Its u16 table offsets, from the PGC's start: commands, program map, cell playback.
-pub(crate) const PGC_CMD_TBL_PTR: usize = 0xE4;
+// Its u16 table offsets, from the PGC's start: program map, cell playback.
 const PGC_PGM_MAP_PTR: usize = 0xE6;
 const PGC_CELL_PLAYBACK_PTR: usize = 0xE8;
 

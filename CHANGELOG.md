@@ -5,10 +5,12 @@
 ### Added
 
 - **FreeBSD: optical drives work through CAM (freemkv#144).** Drives are listed, opened by `/dev/cdN` or `/dev/passN`, and found again after they left the bus, and the library builds and passes its tests on FreeBSD 15. New, and not yet tried on a real drive. A normal user needs a devfs rule for `/dev/pass*`; `/dev/xpt0` is not used.
-- **CSS as a library of its own.** `crates/css` (library name `css`) recognises, cracks and descrambles CSS in memory, with no drive, disc or key code. This repository is a Cargo workspace now. Everything under `libfreemkv::css` stays where it was.
-- **AACS as a library of its own.** `crates/aacs` (library name `aacs`) parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. It holds no key and does not look for one. `libfreemkv::aacs` offers the same items as before and still gives no way to decrypt around the key check.
-- **UDF as a library of its own.** `crates/udf` (library name `udf`) reads the file system of a DVD, HD DVD, Blu-ray or UHD disc from anything that reads sectors, such as an open image file: the directory tree, whole files, and a file to seek in (`UdfFs::open`). It depends on nothing else of freemkv. `libfreemkv::{UdfFs, read_filesystem}` stay where they were.
-- **Disc titles as a library of their own.** `crates/titles` (library name `titles`) finds the titles of a DVD, HD DVD, Blu-ray or UHD disc and its main film from anything that reads sectors, such as an open image file. It holds `DiscTitle` with its streams, chapters and extents, and the parsers of the files that describe titles: DVD IFO, Blu-ray playlists, clip information and BD-J objects. It reads through `udf` and depends on nothing else of freemkv. Everything under `libfreemkv::disc` and `libfreemkv::labels` stays where it was.
+- **Parts of the library are libraries of their own.** This repository is a Cargo workspace now. Each crate in `crates/` needs no drive and nothing else of freemkv but the crates named here, and its README has an example. What libfreemkv offered from them stays where it was.
+  - `aacs` parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. It holds no key and does not look for one. `libfreemkv::aacs` still gives no way to decrypt around the key check.
+  - `css` recognises, cracks and descrambles CSS in memory.
+  - `menus` tells what a DVD, Blu-ray or UHD disc plays first, from its own navigation. It reads through `udf`.
+  - `titles` finds the titles of a DVD, HD DVD, Blu-ray or UHD disc and its main film. It holds `DiscTitle` with its streams, chapters and extents, and the parsers of DVD IFO files, Blu-ray playlists and clip information. It reads through `udf` and uses `menus`.
+  - `udf` reads the file system of a DVD, HD DVD, Blu-ray or UHD disc from anything that reads sectors, such as an open image file: the directory tree, whole files, and a file to seek in (`UdfFs::open`).
 - `aacs::variant_error_code` and `aacs::mkb_class_error_code` give the error codes (E7100–E7109) of a failed media key derivation.
 
 ### Changed
@@ -864,10 +866,7 @@
 ### Changed
 
 - **DVD: in a whole-disc copy, packs that no key opens are blanked (zero-filled) and counted as lost, as HD DVD packs already are.** They were counted but left scrambled. The log names the file, the place and the number of packs.
-- Debug log lines of the CSS cipher carry the target `css`, not `freemkv::css`. Add `css=debug` to a log filter that names `freemkv`.
-- Log lines of the key derivation carry the target `aacs`, not `freemkv::disc`. Add `aacs=warn` to a log filter that names `freemkv`.
-- Log lines of the file system reader carry the target `udf`, not `freemkv::udf`, and say what failed (`error`) where they had a `code`. Add `udf=warn` to a log filter that names `freemkv`.
-- Log lines about titles, playlists, IFO files and disc navigation carry the target `titles`, not `freemkv::disc`, `freemkv::scan`, `freemkv::mpls` or `freemkv::dvdnav`, and say what failed (`error`) where they had a `code`. Add `titles=warn` to a log filter that names `freemkv`.
+- Log lines of the crates carry the crate's name as their target: `aacs` for the key derivation (was `freemkv::disc`), `css` for the cipher (was `freemkv::css`), `menus` for disc navigation (was `freemkv::scan` or `freemkv::dvdnav`), `titles` for titles, playlists and IFO files (was `freemkv::disc`, `freemkv::scan` or `freemkv::mpls`) and `udf` for the file system (was `freemkv::udf`). They say what failed (`error`) where they had a `code`. A log filter that names `freemkv` needs these names too, such as `titles=warn`.
 - `disc::ContentFormat` may gain formats: a `match` on it outside the library needs a `_` arm.
 - The methods of `UdfFs` return `udf::Error`. `libfreemkv::Error` is made from it with `?` or `Error::from`, with the code it always had. They take any `udf::SectorRead`: `dyn SectorSource`, `Drive`, `FileSectorSource` and `DirImage` are ones.
 - `aacs::variant::{derive_media_key_variant, media_key_variant_from_kp}` take the key correction data as a last argument (`&[0; 16]` is what they used), as the library holds none.

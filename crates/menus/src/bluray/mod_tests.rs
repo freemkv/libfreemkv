@@ -56,14 +56,14 @@ fn resolve_feature_end_to_end_resolves_playlist() {
     let (mut disc, udf) = mount(&root);
 
     assert_eq!(
-        resolve_feature(&mut disc, &udf, |id| id == 11),
+        first_play(&mut disc, &udf, |id| id == 11),
         Some(11),
         "First-Play's unconditional PlayPL 11 must resolve as the feature"
     );
 }
 
 /// A malformed index (`index.bdmv` truncated to just its magic) must make
-/// the whole resolver abstain, not panic — proving `resolve_feature`
+/// the whole resolver abstain, not panic — proving `first_play`
 /// really is wired through `index::parse`'s failure path end-to-end.
 #[test]
 fn resolve_feature_abstains_on_malformed_index() {
@@ -82,7 +82,7 @@ fn resolve_feature_abstains_on_malformed_index() {
     let root = dir("", 10, vec![], vec![bdmv]);
     let (mut disc, udf) = mount(&root);
 
-    assert_eq!(resolve_feature(&mut disc, &udf, |id| id == 11), None);
+    assert_eq!(first_play(&mut disc, &udf, |id| id == 11), None);
 }
 
 // A BDMV folder holding these two navigation files.
@@ -104,7 +104,7 @@ fn nav_disc(index_bytes: Vec<u8>, mobj_bytes: Vec<u8>) -> MemDisc {
 fn the_warning(events: &[crate::testlog::CapturedEvent]) -> &crate::testlog::CapturedEvent {
     let warns: Vec<_> = events
         .iter()
-        .filter(|e| e.level == tracing::Level::WARN && e.target == "titles")
+        .filter(|e| e.level == tracing::Level::WARN && e.target == "menus")
         .collect();
     assert_eq!(warns.len(), 1, "{events:?}");
     assert_eq!(warns[0].field("path"), Some("/BDMV/index.bdmv"));
@@ -120,7 +120,7 @@ fn a_lost_navigation_file_is_logged() {
     // It does not parse.
     let mut disc = nav_disc(b"INDX".to_vec(), mobj_bytes.clone());
     let udf = udf::read_filesystem(&mut disc).expect("fs");
-    let (got, events) = crate::testlog::capture(|| resolve_feature(&mut disc, &udf, |id| id == 11));
+    let (got, events) = crate::testlog::capture(|| first_play(&mut disc, &udf, |id| id == 11));
     assert_eq!(got, None);
     the_warning(&events);
 
@@ -129,7 +129,7 @@ fn a_lost_navigation_file_is_logged() {
     let udf = udf::read_filesystem(&mut disc).expect("fs");
     let lba = udf.file_start_lba(&mut disc, "/BDMV/index.bdmv").unwrap();
     let mut disc = FaultyDisc::new(disc, &[lba], Fault::Sector, 0);
-    let (got, events) = crate::testlog::capture(|| resolve_feature(&mut disc, &udf, |id| id == 11));
+    let (got, events) = crate::testlog::capture(|| first_play(&mut disc, &udf, |id| id == 11));
     assert_eq!(got, None);
     assert!(the_warning(&events).field("error").is_some());
 }
