@@ -558,11 +558,6 @@ fn no_is_finished_spins_outside_halt() {
 // each is a §5.8 violation awaiting a per-site fix. The list only shrinks.
 const ALLOW_BASELINE: &[(&str, &str, usize)] = &[
     (
-        "crates/aacs/src/login/error.rs",
-        r#"expect(dead_code,reason="detailforDebug;theloginmatchesthecase")"#,
-        1,
-    ),
-    (
         "src/disc/extract.rs",
         r#"allow(clippy::too_many_arguments)"#,
         1,

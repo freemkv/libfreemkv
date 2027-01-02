@@ -5,8 +5,8 @@ use crate::scan::{
     CrackOutcome, MAX_TRIES, Search, crack_key_scan, spans_before, spans_from, stopped,
 };
 use crate::verify::{
-    MIN_PASSES, Marks, Verdict, blank_sealed, fits, opens_most, passed, raw_verdict, verify_key,
-    verify_most,
+    MIN_PASSES, Marks, Verdict, blank_sealed, fits, opens_most, passed, proven, raw_verdict,
+    verify_key, verify_most,
 };
 use crate::{crack_buffer, crack_pack_at, descramble_checked, descramble_region, scrambled_at};
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,7 +93,8 @@ impl DiscKeys {
     /// 2. its own cracked key;
     /// 3. any other key recovered on the disc, before or after it, that verifies, nearest VTS first.
     ///
-    /// A file left without one is settled as read: keyed, counted, passed or [`Error::NoKey`].
+    /// [`Error::NoKey`] when a file is proven scrambled and no key opens it. One that is not
+    /// settled gets its key, or is counted as lost, when it is read.
     /// `stop` is asked before each read.
     pub fn new(
         fs: &UdfFs,
@@ -118,8 +119,8 @@ impl DiscKeys {
         let mut listed = 0usize;
         let mut aed_sectors = 0u32;
         let mut unlisted = fs.listing_incomplete();
-        // The crack scans of all groups share this: `MAX_TRIES` sectors that find no key, or
-        // `FRUITLESS_COST` times as many that do.
+        // The crack scans of all groups share this: about `MAX_TRIES` sectors that find no key (see
+        // `key_group`), or `FRUITLESS_COST` times as many that do.
         let mut left = MAX_TRIES * FRUITLESS_COST;
         // ICBs already owned: an alias (any name, any group) adds no second owner.
         let mut seen = BTreeSet::new();
@@ -242,7 +243,8 @@ impl DiscKeys {
         })
     }
 
-    /// Tells the size of the disc, so that no key search reads past its end; 0 is unknown.
+    /// Tells the size of the disc, so that the search for the key of a VOB missing from the file
+    /// list does not read past its end; 0 is unknown.
     pub fn end_at(&mut self, sectors: u32) {
         if sectors != 0
             && let Some(hidden) = self.hidden.as_mut()
@@ -251,7 +253,8 @@ impl DiscKeys {
         }
     }
 
-    /// Marked packs no key opened, blanked since the last call.
+    /// Marked packs no key opened, blanked since the last call of this. Those of a read that
+    /// failed are not counted, as it is repeated.
     pub fn take_unopened(&mut self) -> u64 {
         std::mem::take(&mut self.unopened)
     }
@@ -342,18 +345,29 @@ impl DiscKeys {
         })
     }
 
-    /// Decrypts `buf`, read at `lba`, each file's sectors under its own key. `scan` looks for the
-    /// key of a file whose sample was clear, in the sectors it is given: [`crate::crack_rest`]
-    /// over the disc. `fallback` is the key for sectors of no file; it follows a change of the key.
+    /// Decrypts `buf`, read at `lba`, each file's sectors under its own key. `scan` looks for a
+    /// key not known yet in the sectors it is given: [`crate::crack_rest`] over the disc.
+    /// `fallback` is the key for sectors of no file; it follows a change of the key, unless the
+    /// file list is incomplete.
     pub fn decrypt_scanning(
+        &mut self,
+        lba: u32,
+        buf: &mut [u8],
+        fallback: Option<&mut [u8; 5]>,
+        scan: &mut KeyScan<'_>,
+    ) -> Result<()> {
+        let before = self.unopened;
+        self.decrypt_runs(lba, buf, fallback, scan)
+            .inspect_err(|_| self.unopened = before)
+    }
+
+    fn decrypt_runs(
         &mut self,
         lba: u32,
         buf: &mut [u8],
         mut fallback: Option<&mut [u8; 5]>,
         scan: &mut KeyScan<'_>,
     ) -> Result<()> {
-        // What a failed read left is not counted: it is repeated.
-        self.unopened = 0;
         // Clear sectors belong to the same run: the CSS seam self-gates and
         // keeps its bounded retry cadence until the owner changes.
         for (start, end, owner) in self.runs(lba, buf.len() / 2048) {
@@ -516,7 +530,7 @@ impl DiscKeys {
             return Ok(());
         };
         let end = next_owner.min(hidden.end);
-        let verifies = |k: &[u8; 5]| verify_key(k, run.chunks(2048)) == Verdict::Pass;
+        let verifies = |k: &[u8; 5]| proven(k, run);
         let own = |o: Option<(&u64, &(u64, [u8; 5]))>| {
             o.map(|(_, o)| *o).filter(|o| o.0 == end).map(|o| o.1)
         };
@@ -582,6 +596,7 @@ impl DiscKeys {
                 Some((starts, left))
             }
             None => {
+                let found = found.filter(|k| near != Some(*k));
                 let mut keys: Vec<[u8; 5]> = near.into_iter().chain(found).collect();
                 if cribbed {
                     add_crib_keys(run, &mut keys);
@@ -981,7 +996,8 @@ fn survivable<T>(read: Result<T>, reader: &dyn SectorRead) -> Result<Option<T>> 
 }
 
 // A VOB's key group: 0 and the set's name for a title VOB (`VTS_xx_1.VOB` to `_9`), 1 and that
-// name for a menu (`VTS_xx_0.VOB`), 2 for `VIDEO_TS.VOB`; `None` for any other file.
+// name for its menu (`VTS_xx_0.VOB`) or any other part, 2 for `VIDEO_TS.VOB`; `None` for any
+// other file.
 fn vob_group_of(name: &str) -> Option<(u8, String)> {
     let up = name.to_ascii_uppercase();
     let stem = up.strip_suffix(".VOB")?;

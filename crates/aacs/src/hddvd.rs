@@ -196,6 +196,7 @@ pub fn encrypt_file(file: &mut [u8], title_key: &[u8; 16]) {
 pub struct PackCipher(aes::Aes128);
 
 impl PackCipher {
+    /// Makes `title_key` ready.
     pub fn new(title_key: &[u8; 16]) -> Self {
         Self(new_cipher_for(title_key))
     }

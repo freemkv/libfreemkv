@@ -4,8 +4,9 @@
 //! applies the host key obtained through the AACS handshake.
 //!
 //! A [`BusMap`] limits de-bussing to AACS stream files and, within them, to
-//! aligned units whose copy-permission bits are set.
-//! Without a map, the caller must supply content-only sectors.
+//! aligned units whose copy-permission bits are set. A range whose place in its
+//! file is unknown is always de-bussed. Without a map, the caller must supply
+//! content-only sectors.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -247,6 +248,7 @@ pub struct BusGate {
 }
 
 impl BusGate {
+    /// A gate for the content that `map` names.
     pub fn new(map: Arc<BusMap>) -> Self {
         Self {
             map,
@@ -255,12 +257,13 @@ impl BusGate {
         }
     }
 
+    /// The content this gate knows.
     pub fn map(&self) -> &BusMap {
         &self.map
     }
 
     /// De-bus the whole sectors of `buf` (first at `base_lba`) that lie in
-    /// mapped content AND whose aligned unit has copy-permission bits set. A
+    /// mapped content AND whose aligned unit has copy-permission bits set, or is not known. A
     /// unit whose first sector is outside `buf` and uncached is decided by
     /// `head_byte0` (a raw one-sector read); unknown or unreadable = encrypted.
     pub fn debus(
@@ -385,8 +388,8 @@ impl BusStage {
     /// Map an unlock/handshake result to the bus stage: a cert-route Read Data
     /// Key (`Some`) means the host must de-bus content in software
     /// ([`BusStage::AacsHostKey`]); its absence (`None`) means bus encryption was
-    /// removed at the drive by a firmware/vendor unlock, or the disc never had it
-    /// ([`BusStage::Passthrough`]). This is the SINGLE decision point that wires
+    /// removed at the drive by a firmware/vendor unlock, or the disc never had it, or the drive kept
+    /// the key, and then the sectors stay encrypted ([`BusStage::Passthrough`]). This is the SINGLE decision point that wires
     /// the handshake to the drive's de-bus.
     pub fn from_read_data_key(read_data_key: Option<[u8; 16]>) -> Self {
         match read_data_key {

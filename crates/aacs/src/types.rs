@@ -4,9 +4,13 @@
 /// A device key for MKB subset-difference tree processing.
 #[derive(Clone)]
 pub struct DeviceKey {
+    /// The key.
     pub key: [u8; 16],
+    /// The device node: the low 16 bits of the device number.
     pub node: u16,
+    /// The `uv` number of the subset difference that the key stands for.
     pub uv: u32,
+    /// How many low bits the `u` mask leaves out.
     pub u_mask_shift: u8,
 }
 
@@ -29,8 +33,8 @@ pub struct MediaKey(pub [u8; 16]);
 pub struct Vuk(pub [u8; 16]);
 
 /// Processing Key (Kp, 16 bytes) — an MKB Subset-Difference key that yields the
-/// Media Key. A leaked/precomputed PK in the keydb, or the intermediate PK a
-/// device-key walk derives at its matching SD node.
+/// Media Key. One that is known already, or the
+/// one a device key gives at its matching node.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ProcessingKey(pub [u8; 16]);
 
@@ -40,7 +44,9 @@ pub struct ProcessingKey(pub [u8; 16]);
 /// which [`super::inf::UnitKeyFile`] has.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UnitKey {
+    /// The place of the key in the key file, from 0.
     pub idx: u32,
+    /// The key.
     pub key: [u8; 16],
     /// AACS 2.1 (FMTS) forensic **index** tag (see [`crate::segment`]).
     ///

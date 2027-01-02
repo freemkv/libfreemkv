@@ -6,7 +6,8 @@ thread_local! {
     /// How many times [`crate::descramble_region`] looked for a new key on this thread. Pins a
     /// bound on the work: a run of false cribs costs one search in every 16 packs.
     pub static RECRACK_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Key searches run on this thread.
+    /// Searches for the key of one pack on this thread, but for those [`crate::descramble_region`]
+    /// does before the end of its buffer.
     pub static CRIB_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Runs of [`crate::crack_key_scan`] on this thread.
     pub static CRACK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -22,6 +23,13 @@ pub fn dvd_pack_header(sector: &mut [u8], stream_id: u8) {
     sector[0x11] = stream_id;
     sector[0x12..0x14].copy_from_slice(&0x07ECu16.to_be_bytes());
     sector[0x14] = 0x80 | (sector[0x14] & 0x30);
+}
+
+/// Test fixture: `pack` with a PES length that is wrong, as an encoder may leave it: no packet
+/// follows at byte `end`.
+pub fn with_pes_end(mut pack: Vec<u8>, end: u16) -> Vec<u8> {
+    pack[0x12..0x14].copy_from_slice(&(end - 0x14).to_be_bytes());
+    pack
 }
 
 /// Test fixture: `n` crib-less scrambled packs whose plaintext carries the structure a key can

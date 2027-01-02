@@ -121,11 +121,11 @@ pub fn ts_key_opens(unit: &[u8], unit_key: &[u8; 16]) -> bool {
     content == 0 || synced >= content.min(KEY_PROOF_PACKETS)
 }
 
-/// The `(content, synced)` counts `ts_packet_counts` would see after `decrypt_unit`, from
+/// The `(content, synced)` counts `ts_packet_counts` would see after [`UnitCipher::decrypt`], from
 /// one AES block per source packet. CBC decrypts any block alone
 /// (`P[i] = AES_dec(C[i]) ⊕ C[i-1]`), and packet heads sit at block-aligned offsets ≥ 192.
 /// Packet 0 is skipped (its sync byte is in the clear seed), as are all-zero padding
-/// packets, which `decrypt_unit` zeroes.
+/// packets, which that zeroes.
 fn ts_unit_key_proof(unit: &[u8], unit_key: &[u8; 16]) -> (usize, usize) {
     use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
     use aes::{Aes128, Block};
@@ -135,7 +135,7 @@ fn ts_unit_key_proof(unit: &[u8], unit_key: &[u8; 16]) -> (usize, usize) {
     let block_at =
         |o: usize| -> Block { Array::try_from(&unit[o..o + 16]).expect("16-byte block") };
 
-    // Block key = AES-128E(unit_key, seed) ⊕ seed — `decrypt_unit`'s derivation.
+    // Block key = AES-128E(unit_key, seed) ⊕ seed, as [`UnitCipher::decrypt`] has it.
     let mut bk = block_at(0);
     Aes128::new(&(*unit_key).into()).encrypt_block(&mut bk);
     for (b, s) in bk.iter_mut().zip(&unit[..16]) {
@@ -204,6 +204,7 @@ pub fn ts_sync_count(unit: &[u8]) -> usize {
 pub struct UnitCipher(aes::Aes128Enc);
 
 impl UnitCipher {
+    /// Makes `unit_key` ready.
     pub fn new(unit_key: &[u8; 16]) -> Self {
         Self(unit_key_cipher(unit_key))
     }
@@ -270,6 +271,7 @@ pub fn encrypt_unit(unit: &mut [u8], unit_key: &[u8; 16]) -> bool {
 pub struct BusCipher(aes::Aes128);
 
 impl BusCipher {
+    /// Makes `read_data_key` ready.
     pub fn new(read_data_key: &[u8; 16]) -> Self {
         Self(new_cipher_for(read_data_key))
     }

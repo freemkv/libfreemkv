@@ -31,6 +31,18 @@ fn sense_parses_at_the_fixed_format_offsets() {
     assert!(!ScsiSense::from_buf(&buf).is_illegal_request());
 }
 
+// SPC-4 4.5.2: a drive may answer in descriptor format, current (72h) or deferred (73h).
+#[test]
+fn sense_in_descriptor_format_is_understood() {
+    for code in [0x72, 0x73] {
+        let mut buf = [0u8; 32];
+        buf[..4].copy_from_slice(&[code, 0xF5, 0x30, 0x02]);
+        let s = ScsiSense::from_buf(&buf);
+        assert_eq!((s.sense_key, s.asc, s.ascq), (0x05, 0x30, 0x02));
+        assert!(s.is_incompatible_medium());
+    }
+}
+
 // The fixture must honour the contract it tests: a drive sense is `Ok`
 // with non-zero status, a bus fault is `Err`. If this drifts, every
 // transport-contract test built on it silently stops testing anything.

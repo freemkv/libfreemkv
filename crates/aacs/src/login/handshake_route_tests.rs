@@ -308,6 +308,16 @@ fn the_same_certificate_from_two_sources_is_sent_once() {
     assert!(pauses(&t).is_empty(), "no wait for an attempt not made");
 }
 
+/// What was sent already does not hide the other certificates of a source.
+#[test]
+fn a_source_with_a_tried_certificate_still_gives_its_other_one() {
+    let [a, b] = [A, B].map(|id| test_util::host_cert(id, true));
+    let mut t = drive(|e| e.revoke_cert_sends = 1);
+    let mut s = Sources::new(vec![vec![a.clone()], vec![a.clone(), b.clone()]]);
+    route(&mut t, &mut s).expect("the second source's own certificate opens the drive");
+    assert_eq!(sent(&t), [a.certificate.clone(), b.certificate.clone()]);
+}
+
 #[test]
 fn at_most_three_attempts_reach_the_drive_a_second_apart() {
     let mut t = drive(|e| e.revoke_cert_sends = 9);
@@ -399,6 +409,10 @@ fn an_unlock_never_asks_for_the_serial_number() {
 /// not fit the bus key (Common book 0.953, 4.5 step 6) are all "no number".
 #[test]
 fn a_disc_without_a_serial_number_gives_none() {
+    let two = || {
+        let ids = [A, B];
+        Sources::new(ids.map(|id| vec![test_util::host_cert(id, true)]).into())
+    };
     let cases: [Break; 4] = [
         |e| e.serial = None,
         |e| e.serial = Some([0; 16]),
@@ -407,8 +421,8 @@ fn a_disc_without_a_serial_number_gives_none() {
     ];
     for (i, setup) in cases.into_iter().enumerate() {
         let mut t = drive(setup);
-        assert_eq!(serial(&mut t, &mut one_source()), Ok(None), "case {i}");
-        assert_eq!(formats(&t), [0x81], "case {i}");
+        assert_eq!(serial(&mut t, &mut two()), Ok(None), "case {i}");
+        assert_eq!(formats(&t), [0x81], "case {i}: one login is enough");
         assert_eq!(agid_ledger(&t.log), (1, false), "case {i}");
     }
 }
@@ -430,6 +444,50 @@ fn without_a_login_there_is_no_serial_number() {
     let mut t = drive(|e| (e.serial, e.revoke_cert_sends) = (Some(SERIAL), 9));
     assert_eq!(serial(&mut t, &mut sources()), Ok(None));
     assert_eq!((sent(&t).len(), formats(&t).len()), (3, 0));
+}
+
+/// The same certificates are sent, and held back, as for an unlock.
+#[test]
+fn the_serial_number_login_picks_its_certificates_as_an_unlock_does() {
+    let [a, b] = [A, B].map(|id| test_util::host_cert(id, true));
+    let mut t = drive(|e| (e.serial, e.revoke_cert_sends) = (Some(SERIAL), 1));
+    let again = || vec![a.clone()];
+    let mut s = Sources::new(vec![again(), again(), again(), vec![b.clone()]]);
+    assert_eq!(serial(&mut t, &mut s), Ok(Some(SERIAL)));
+    assert_eq!(sent(&t), [a.certificate.clone(), b.certificate.clone()]);
+
+    let mut t = drive(|e| e.serial = Some(SERIAL));
+    let mut s = Sources::new(vec![vec![a.clone()], vec![b.clone()]]).revoking(&[A]);
+    assert_eq!(serial(&mut t, &mut s), Ok(Some(SERIAL)));
+    assert_eq!(sent(&t), [&b.certificate[..]], "the listed one stays home");
+
+    // Nothing but a listed one: this drive does not enforce the list.
+    let mut t = drive(|e| e.serial = Some(SERIAL));
+    let mut s = Sources::new(vec![vec![a.clone()]]).revoking(&[A]);
+    assert_eq!(serial(&mut t, &mut s), Ok(Some(SERIAL)));
+}
+
+/// What no certificate can cure ends the serial number's login after one attempt.
+#[test]
+fn a_failure_of_the_drive_ends_the_serial_number_login() {
+    let sources = || {
+        let ids = [A, B];
+        Sources::new(ids.map(|id| vec![test_util::host_cert(id, true)]).into())
+    };
+    for reply in [Reply::illegal_request(), Reply::incompatible_medium()] {
+        let mut t = MockTransport::always(reply);
+        let mut s = sources();
+        assert_eq!(serial(&mut t, &mut s), Ok(None));
+        assert_eq!((s.asked, t.calls()), (1, 5));
+    }
+    let mut t = drive(|e| (e.serial, e.cert[60]) = (Some(SERIAL), e.cert[60] ^ 1));
+    let mut s = sources();
+    assert_eq!(serial(&mut t, &mut s), Ok(None));
+    assert_eq!((s.asked, sent(&t).len()), (1, 1));
+
+    let mut t = MockTransport::always(Reply::TransportFault);
+    let r = serial(&mut t, &mut sources());
+    assert_eq!(r, Err(CertRouteFailure::Transport), "dead during the login");
 }
 
 #[test]
