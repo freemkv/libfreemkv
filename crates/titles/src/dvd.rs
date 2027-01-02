@@ -444,8 +444,10 @@ pub(crate) fn scan_dvd_titles(
                 },
                 _ => Reach::Unknown,
             });
-            let mut selection_evidence = TitleSelectionEvidence::default();
-            selection_evidence.unlisted = unlisted;
+            let mut selection_evidence = TitleSelectionEvidence {
+                unlisted,
+                ..Default::default()
+            };
             // Random, shuffle, chained, multi-PGC, branching, button-jumping,
             // cut and guessed titles do not play just these cells in this order.
             if dvd_title.sequential

@@ -938,39 +938,6 @@ fn feature_with_non_video_first_playitem_not_disqualified() {
     );
 }
 
-// Audit T7: when every title is streamless, the pick is still
-// deterministic (largest) and the sort/image_crack_extents/diag pick
-// all name the same title (audit R9 single-source-of-truth).
-#[test]
-fn all_streamless_fallback_is_deterministic_and_consistent() {
-    let mut a = DiscTitle::empty();
-    a.playlist = "00010.mpls".into();
-    a.playlist_id = 10;
-    a.duration_secs = 600.0;
-    a.size_bytes = 500_000_000;
-    a.extents = vec![extent(10, 100)];
-    let mut b = DiscTitle::empty();
-    b.playlist = "00020.mpls".into();
-    b.playlist_id = 20;
-    b.duration_secs = 400.0;
-    b.size_bytes = 300_000_000;
-    b.extents = vec![extent(200, 50)];
-    let capacity = 50_000_000_000u64;
-
-    let mut titles = vec![b, a];
-    sort_main_feature(&mut titles, capacity, None, None);
-    assert_eq!(
-        titles[0].playlist_id, 10,
-        "the largest title is the deterministic fallback pick"
-    );
-    // image_crack_extents must agree with titles[0] (R9).
-    assert_eq!(
-        image_crack_extents(&titles),
-        titles[0].extents.as_slice(),
-        "image-crack extents must be the selected title's (single source of truth)"
-    );
-}
-
 /// Equal-clip TWINS (seamless-branching siblings) are NOT composites — a
 /// composite requires a PROPER subset — so both stay eligible and the
 /// physical tiebreak (here size) decides.

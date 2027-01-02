@@ -1,4 +1,5 @@
 use super::*;
+use crate::halt::Halt;
 use crate::udf::fixture::*;
 
 /// Control characters in the disc-authored title never reach a front end,

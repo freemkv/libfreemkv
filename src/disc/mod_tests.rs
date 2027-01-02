@@ -85,6 +85,39 @@ fn image_crack_extents_follow_canonical_title_order_not_sector_count() {
     assert_eq!(got[0].sector_count, 100_000);
 }
 
+// Audit T7: when every title is streamless, the pick is still
+// deterministic (largest) and the sort/image_crack_extents/diag pick
+// all name the same title (audit R9 single-source-of-truth).
+#[test]
+fn all_streamless_fallback_is_deterministic_and_consistent() {
+    let mut a = DiscTitle::empty();
+    a.playlist = "00010.mpls".into();
+    a.playlist_id = 10;
+    a.duration_secs = 600.0;
+    a.size_bytes = 500_000_000;
+    a.extents = vec![extent(10, 100)];
+    let mut b = DiscTitle::empty();
+    b.playlist = "00020.mpls".into();
+    b.playlist_id = 20;
+    b.duration_secs = 400.0;
+    b.size_bytes = 300_000_000;
+    b.extents = vec![extent(200, 50)];
+    let capacity = 50_000_000_000u64;
+
+    let mut titles = vec![b, a];
+    Disc::sort_titles_by_main_feature(&mut titles, capacity, None, None);
+    assert_eq!(
+        titles[0].playlist_id, 10,
+        "the largest title is the deterministic fallback pick"
+    );
+    // image_crack_extents must agree with titles[0] (R9).
+    assert_eq!(
+        Disc::image_crack_extents(&titles),
+        titles[0].extents.as_slice(),
+        "image-crack extents must be the selected title's (single source of truth)"
+    );
+}
+
 // ── scan_image's CSS-crack gate: DVD-only, never AACS/HD-DVD ────────────
 
 /// Minimal VIDEO_TS.IFO (VMG): one title, VTS 1, title 1. Layout mirrors

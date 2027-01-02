@@ -1,6 +1,6 @@
 use super::*;
+use crate::EpisodeEvidence;
 use crate::test_util::bluray::*;
-use crate::{AudioChannels, Resolution, SampleRate};
 use udf::fixture::*;
 use udf::{Fault, SectorRead};
 // MPLS builder (BD-ROM PlayList spec). Mirrors the layout `mpls::parse`
@@ -2777,7 +2777,7 @@ fn a_cut_playlist_folder_holds_the_bd_roster() {
     // The PLAYLIST folder states 52 bytes more than its extents hold.
     let at = PART_START + 26;
     let mut icb = [0u8; 2048];
-    disc.read_sectors(at, 1, &mut icb, false).expect("icb");
+    disc.read_sectors(at, &mut icb, false).expect("icb");
     let len = u64::from_le_bytes(icb[56..64].try_into().expect("8 bytes"));
     icb[56..64].copy_from_slice(&(len + 52).to_le_bytes());
     disc.put_bytes(at, &icb);

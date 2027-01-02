@@ -1,6 +1,8 @@
 use super::*;
 use crate::test_util::dvd::*;
 use crate::test_util::extent;
+use crate::title::chapter_name;
+use crate::{EpisodeEvidence, Resolution};
 use std::collections::HashMap;
 use udf::fixture::FaultyDisc;
 
@@ -3105,7 +3107,7 @@ fn a_dead_bus_in_a_unit_chain_ends_the_scan() {
 fn a_unit_walk_stops_when_the_scan_has_no_room() {
     let mut disc = three_unit_chain();
     let mut room = 2;
-    let walk = super::walk_units(&mut disc, 0, &icell(100, 159), None, &mut room);
+    let walk = super::walk_units(&mut disc, 0, &icell(100, 159), &mut room);
     assert!(matches!(walk, Ok(None)));
 }
 
