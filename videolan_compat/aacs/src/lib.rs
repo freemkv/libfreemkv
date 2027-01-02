@@ -71,7 +71,7 @@ enum Ciphers {
     #[default]
     None,
     // And what undoes the encryption of the bus, if there is one.
-    Units(Vec<UnitCipher>, Option<Box<BusCipher>>),
+    Units(Vec<Option<UnitCipher>>, Option<Box<BusCipher>>),
     HdDvd(Mutex<Playlist>),
 }
 
@@ -131,20 +131,26 @@ fn bytes_or_null<const N: usize>(bytes: Option<&[u8; N]>) -> *const u8 {
 impl Aacs {
     fn open(&self, path: Option<PathBuf>, key_file: Option<PathBuf>) -> c_int {
         let mut disc = lock(&self.disc);
-        if !matches!(disc.files, Files::Program(..)) {
-            disc.files = path.clone().map_or(Files::Nowhere, Files::at);
-        }
-        (disc.path, disc.key_file) = (path, key_file);
+        let files = match std::mem::take(&mut disc.files) {
+            files @ Files::Program(..) => files,
+            _ => path.clone().map_or(Files::Nowhere, Files::at),
+        };
+        // Nothing of a disc that was open before is true for this one.
+        *disc = Disc::new(disc.caching);
+        (disc.files, disc.path, disc.key_file) = (files, path, key_file);
         let (ciphers, error) = match disc.open() {
             Ok(Content::Units(keys, bus)) => {
-                let keys = keys.iter().map(UnitCipher::new);
+                let keys = keys.iter().map(|key| key.as_ref().map(UnitCipher::new));
                 let bus = bus.as_ref().map(|key| Box::new(BusCipher::new(key)));
                 (Ciphers::Units(keys.collect(), bus), SUCCESS)
             }
             Ok(Content::HdDvd) => (Ciphers::HdDvd(Mutex::default()), SUCCESS),
             Err(error) => (Ciphers::None, error),
         };
-        *self.ciphers.write().unwrap_or_else(PoisonError::into_inner) = ciphers;
+        let mut current = self.ciphers.write().unwrap_or_else(PoisonError::into_inner);
+        *current = ciphers;
+        self.unit.store(NOT_KNOWN, Ordering::Relaxed);
+        drop(current);
         if error == SUCCESS {
             log::info(format_args!("disc opened"));
         } else {
@@ -168,32 +174,41 @@ impl Aacs {
     }
 
     // Decrypts an aligned unit with the key in use, or looks for the one that fits.
-    fn decrypt(&self, keys: &[UnitCipher], unit: &mut [u8]) -> bool {
-        let opens = |key: &UnitCipher, unit: &mut [u8]| {
-            key.decrypt(unit);
-            let whole = content::ts_sync_count(unit) == ALIGNED_UNIT_LEN / 192;
-            if whole {
-                content::mark_clear(unit);
-            }
-            whole
-        };
+    fn decrypt(&self, keys: &[Option<UnitCipher>], unit: &mut [u8]) -> bool {
         let known = match keys {
             [_] => 0,
             _ => self.unit.load(Ordering::Relaxed),
         };
         if known != NOT_KNOWN {
-            return keys.get(known).is_some_and(|key| opens(key, unit));
+            let key = keys.get(known).and_then(Option::as_ref);
+            return key.is_some_and(|key| opens(key, unit));
         }
+        self.search(keys, unit)
+    }
+
+    // Decrypts an aligned unit with the key that fits, and keeps to that key.
+    fn search(&self, keys: &[Option<UnitCipher>], unit: &mut [u8]) -> bool {
         keys.iter().enumerate().any(|(at, key)| {
             let mut copy = unit.to_vec();
-            let fits = opens(key, &mut copy);
+            let fits = key.as_ref().is_some_and(|key| opens(key, &mut copy));
             if fits {
                 unit.copy_from_slice(&copy);
-                self.unit.store(at, Ordering::Relaxed);
+                // A title that was selected meanwhile stays.
+                let order = Ordering::Relaxed;
+                let _ = self.unit.compare_exchange(NOT_KNOWN, at, order, order);
             }
             fits
         })
     }
+}
+
+fn opens(key: &UnitCipher, unit: &mut [u8]) -> bool {
+    key.decrypt(unit);
+    let whole = content::ts_sync_count(unit) == ALIGNED_UNIT_LEN / 192;
+    if whole {
+        content::mark_clear(unit);
+    }
+    whole
 }
 
 // The place of the key of a title; title 0 is the Top Menu.
@@ -510,8 +525,11 @@ pub unsafe extern "C" fn aacs_get_bus_encryption(aacs: *mut Aacs) -> u32 {
     let get = |disc: &mut Disc| {
         let asks = disc.cert.as_ref().is_some_and(|cert| cert.bus_encryption);
         let enabled = if asks { BUS_ENCRYPTION_ENABLED } else { 0 };
-        let capable = disc.bus_capable().then_some(BUS_ENCRYPTION_CAPABLE);
-        enabled | capable.unwrap_or(0)
+        let capable = match disc.bus_capable() {
+            Some(true) => BUS_ENCRYPTION_CAPABLE,
+            _ => 0,
+        };
+        enabled | capable
     };
     // SAFETY: as in `aacs_set_key_caching`.
     unsafe { ask(aacs, 0, get) }

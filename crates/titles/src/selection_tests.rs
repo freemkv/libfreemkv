@@ -1,13 +1,5 @@
 use super::*;
-use crate::test_util as parts;
-use crate::{Clip, Extent};
-
-fn clip(id: &str, in_time: u32, out_time: u32) -> Clip {
-    Clip {
-        duration_secs: 0.0,
-        ..parts::clip(id, in_time, out_time)
-    }
-}
+use crate::test_util::{clip, extent};
 
 fn spans(segments: &[ContentSegment]) -> Vec<(&str, u64, u64)> {
     segments
@@ -31,10 +23,6 @@ fn clips_describe_content_only_when_every_item_is_exact() {
 
 #[test]
 fn cell_extents_are_half_open_sector_ranges_in_one_unit() {
-    let extent = |start_lba, sector_count| Extent {
-        start_lba,
-        sector_count,
-    };
     let segments = ContentSegment::from_cell_extents(&[extent(u32::MAX, 1), extent(10, 5)]);
     let top = u64::from(u32::MAX);
     assert_eq!(spans(&segments), [("", top, top + 1), ("", 10, 15)]);

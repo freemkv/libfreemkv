@@ -1,142 +1,99 @@
-//! Warner CTRM — `menu_base.prop` and/or `language_streams.txt`
-//!
-//! Two sub-formats from the same framework. A disc may have one or both.
-//! When both exist, language_streams.txt provides structured types while
-//! menu_base.prop provides stream number → button name mapping.
+//! Warner CTRM: `language_streams.txt` states the type of each stream, `menu_base.prop` the
+//! stream number and name of each menu button. A disc may have one or both.
 
 use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, vocab};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use udf::{SectorRead, UdfFs};
 
-// Untrusted-input caps: labels per language_streams, distinct menu_base prefixes,
-// and properties kept per prefix.
+// The files are untrusted: most labels of `language_streams.txt` and most prefixes of
+// `menu_base.prop`, and most properties kept per prefix.
 const MAX_CTRM_LABELS: usize = 4096;
 const MAX_PROPS_PER_PREFIX: usize = 64;
 // Menu entries kept per slot: a real slot has one per language.
 const MAX_ENTRIES_PER_SLOT: usize = 64;
 
-/// Cheap signature check: a CTRM disc ships `menu_base.prop` and/or
-/// `language_streams.txt` inside a `/BDMV/JAR/*` archive.
 pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     super::jar_file_exists(udf, "menu_base.prop")
         || super::jar_file_exists(udf, "language_streams.txt")
 }
 
-/// Full extraction: parses `language_streams.txt` (structured types) and
-/// `menu_base.prop` (stream numbers + button names), merging when both
-/// are present. Returns `None` when neither file is present/parseable or
-/// no labels result.
 pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
-    let mut labels_of = |file: &str, parse: fn(&str) -> Vec<StreamLabel>| {
-        let data = super::read_jar_file(reader, udf, file)?;
-        let labels = parse(&super::manifest_text(data, file));
-        (!labels.is_empty()).then_some(labels)
-    };
-    // Try language_streams.txt first (richer structured data)
-    let ls_labels = labels_of("language_streams.txt", parse_language_streams_text);
-
-    // Try menu_base.prop (stream numbers + key names)
-    let mb_labels = labels_of("menu_base.prop", parse_menu_base_text);
-
-    // A manifest the disc ships that gave nothing leaves the other one's labels incomplete.
+    // A file the disc ships that gave nothing leaves the other one's labels incomplete.
     let mut lost = false;
-    for (file, labels) in [
-        ("language_streams.txt", &ls_labels),
-        ("menu_base.prop", &mb_labels),
-    ] {
-        if labels.is_none() && super::jar_file_exists(udf, file) {
+    let mut labels_of = |file: &str, parse: fn(&str) -> Vec<StreamLabel>| {
+        let labels = super::read_jar_file(reader, udf, file)
+            .map(|data| parse(&super::manifest_text(data, file)))
+            .unwrap_or_default();
+        if labels.is_empty() && super::jar_file_exists(udf, file) {
             tracing::warn!(
                 file,
                 "ctrm: this label manifest gave no labels; the other one is used alone"
             );
             lost = true;
         }
-    }
-
-    // If we have both, merge: language_streams for structure, menu_base for names
-    let labels = match (ls_labels, mb_labels) {
-        (Some(ls), Some(mb)) => merge(ls, mb),
-        (Some(ls), None) => ls,
-        (None, Some(mb)) => mb,
-        (None, None) => return None,
+        labels
+    };
+    let streams = labels_of("language_streams.txt", parse_language_streams_text);
+    let buttons = labels_of("menu_base.prop", parse_menu_base_text);
+    let labels = if streams.is_empty() {
+        buttons
+    } else {
+        merge(streams, buttons)
     };
     if labels.is_empty() {
         return None;
     }
-    // High confidence: both language_streams.txt and menu_base.prop
-    // are structured key-value formats with documented types.
-    if lost {
-        return Some(ParseResult::medium(labels));
-    }
-    Some(ParseResult::high(labels))
+    Some(if lost {
+        ParseResult::medium(labels)
+    } else {
+        ParseResult::high(labels)
+    })
 }
 
-// language_streams.txt has the stream types, menu_base the button names, and what only a
-// name says (SDH, a descriptive or score track).
-fn merge(ls: Vec<StreamLabel>, mb: Vec<StreamLabel>) -> Vec<StreamLabel> {
-    // Match by stream number + type: the first menu_base entry wins, unless it states another
-    // language.
-    let mut mb_at: HashMap<(StreamLabelType, u16), Vec<&StreamLabel>> = HashMap::new();
-    for m in &mb {
-        let at = mb_at.entry((m.stream_type, m.stream_number)).or_default();
+// `streams` of language_streams.txt with the button names of menu_base.prop, and what only a
+// name says (SDH, a descriptive or score track); then the buttons of any other stream.
+fn merge(mut streams: Vec<StreamLabel>, buttons: Vec<StreamLabel>) -> Vec<StreamLabel> {
+    let slot = |l: &StreamLabel| (l.stream_type, l.stream_number);
+    let mut by_slot: HashMap<(StreamLabelType, u16), Vec<&StreamLabel>> = HashMap::new();
+    for button in &buttons {
+        let at = by_slot.entry(slot(button)).or_default();
         if at.len() < MAX_ENTRIES_PER_SLOT {
-            at.push(m);
+            at.push(button);
         }
     }
-    let mut result = ls;
-    for label in &mut result {
-        let entry = mb_at
-            .get(&(label.stream_type, label.stream_number))
-            .and_then(|at| {
-                let first = at.first()?;
-                if super::languages_compatible(&label.language, &first.language) {
-                    return Some(first);
-                }
-                // The first speaks of another language: only one that states this one will do.
-                at.iter()
-                    .find(|m| super::languages_agree(&label.language, &m.language))
-            });
-        let Some(m) = entry else {
+    for label in &mut streams {
+        // The first button of the slot, unless it states another language: then only one that
+        // states this language will do.
+        let button = by_slot.get(&slot(label)).and_then(|at| {
+            let first = at.first()?;
+            if super::languages_compatible(&label.language, &first.language) {
+                return Some(first);
+            }
+            at.iter()
+                .find(|b| super::languages_agree(&label.language, &b.language))
+        });
+        let Some(button) = button else {
             continue;
         };
         if label.name.is_empty() {
-            label.name = m.name.clone();
+            label.name = button.name.clone();
         }
         // language_streams.txt states forced and commentary itself; it has no SDH and no score.
-        if m.qualifier == LabelQualifier::Sdh && label.qualifier == LabelQualifier::None {
-            label.qualifier = m.qualifier;
+        if button.qualifier == LabelQualifier::Sdh && label.qualifier == LabelQualifier::None {
+            label.qualifier = button.qualifier;
         }
-        if matches!(m.purpose, LabelPurpose::Descriptive | LabelPurpose::Score)
-            && label.purpose == LabelPurpose::Normal
+        if matches!(
+            button.purpose,
+            LabelPurpose::Descriptive | LabelPurpose::Score
+        ) && label.purpose == LabelPurpose::Normal
         {
-            label.purpose = m.purpose;
+            label.purpose = button.purpose;
         }
     }
-    // Append menu_base-only streams (present in mb but not in ls by
-    // (stream_type, stream_number)); language_streams is authoritative for
-    // type/purpose but not necessarily a superset of menu_base.
-    let mut seen: HashSet<(StreamLabelType, u16)> = result
-        .iter()
-        .map(|l| (l.stream_type, l.stream_number))
-        .collect();
-    for mb_label in mb {
-        if seen.insert((mb_label.stream_type, mb_label.stream_number)) {
-            result.push(mb_label);
-        }
-    }
-    result
+    let mut seen: HashSet<(StreamLabelType, u16)> = streams.iter().map(slot).collect();
+    streams.extend(buttons.into_iter().filter(|b| seen.insert(slot(b))));
+    streams
 }
-
-// Prefix denotes a commentary group if it has a `commentary`/`comm`
-// segment (split on `_`) — not a substring scan, which would
-// over-match `common_*`/`community_*`.
-fn prefix_is_commentary(prefix: &str) -> bool {
-    prefix
-        .split('_')
-        .any(|seg| seg.eq_ignore_ascii_case("commentary") || seg.eq_ignore_ascii_case("comm"))
-}
-
-// ── language_streams.txt parser ────────────────────────────────────────────
 
 // The stream types of language_streams.txt: what each says of its stream.
 const STREAM_TYPES: &[(&str, StreamLabelType, LabelPurpose, LabelQualifier)] = {
@@ -155,7 +112,12 @@ const STREAM_TYPES: &[(&str, StreamLabelType, LabelPurpose, LabelQualifier)] = {
     ]
 };
 
-// Parses language_streams.txt body into labels: no I/O, so tests run this production code.
+// A stream number as written; slots start at 1, so 0 is none.
+fn stream_number(s: &str) -> Option<u16> {
+    s.parse::<u16>().ok().filter(|&n| n > 0)
+}
+
+// Rows of `id,type,stream number,language,variant or codec`.
 fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
     let mut labels = Vec::new();
     // Rows of an audio or subtitle type not known here: the first such type, and how many.
@@ -166,18 +128,14 @@ fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
             break;
         }
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.starts_with('#') {
             continue;
         }
-
         let parts: Vec<&str> = line.splitn(6, ',').map(str::trim).collect();
         let [_, kind, number, language, rest @ ..] = &parts[..] else {
             continue;
         };
-        // STN indices are 1-based; apply_labels pre-increments from 0 and
-        // never matches a 0, so a 0 here would emit a dead label. Skip it
-        // (matching the `n > 0` guard in parse_menu_base_text).
-        let Some(stream_num) = number.parse().ok().filter(|&n: &u16| n > 0) else {
+        let Some(stream_number) = stream_number(number) else {
             continue;
         };
         let Some(&(_, stream_type, purpose, qualifier)) =
@@ -192,19 +150,15 @@ fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
         let mut label = StreamLabel {
             purpose,
             qualifier,
-            ..StreamLabel::slot(stream_type, stream_num, *language)
+            ..StreamLabel::slot(stream_type, stream_number, *language)
         };
         match rest.first().copied().unwrap_or_default() {
             "" => {}
-            // Purpose variants
             "eda" => label.purpose = LabelPurpose::Descriptive,
-            // Dialect variants — pass through raw code from disc
+            // A region.
             code @ ("csp" | "cs" | "lsp" | "ls" | "cf" | "pf" | "bp" | "pp") => {
                 label.variant = code.to_string();
             }
-            // Everything else: defer to vocab::codec as the single source of
-            // codec-name truth — a known token gets its canonical name,
-            // otherwise it's stored as-is.
             code => label.codec_hint = vocab::codec(code).to_string(),
         }
         labels.push(label);
@@ -217,11 +171,8 @@ fn parse_language_streams_text(text: &str) -> Vec<StreamLabel> {
             "ctrm: stream types this parser does not know; those streams get no label from this file"
         );
     }
-
     labels
 }
-
-// ── menu_base.prop parser ──────────────────────────────────────────────────
 
 // `text` with its `\uXXXX` escapes decoded, as in a Java `.properties` value. Anything that is
 // not a whole escape, or follows another backslash, is kept as written.
@@ -258,16 +209,13 @@ fn decode_unicode_escapes(text: &str) -> String {
     out
 }
 
-// Parses menu_base.prop body into labels: no I/O, so tests exercise real parsing logic.
-// Returns labels sorted by (type, number).
+// Rows of `prefix.key=value`, one prefix per button. The labels are sorted by type and number.
 fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
-    // Parse key=value, group by prefix
-    // BTreeMap: deterministic prefix order so equal (type, number) ties sort stably.
-    let mut entries: BTreeMap<String, HashMap<String, String>> = BTreeMap::new();
-
+    // In prefix order, so that two buttons of one slot always come in the same order.
+    let mut buttons: BTreeMap<&str, HashMap<&str, &str>> = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with(['#', '!']) {
+        if line.starts_with(['#', '!']) {
             continue;
         }
         let Some((full_key, value)) = line.split_once('=') else {
@@ -276,82 +224,62 @@ fn parse_menu_base_text(text: &str) -> Vec<StreamLabel> {
         let Some((prefix, key)) = full_key.trim().rsplit_once('.') else {
             continue;
         };
-        if !entries.contains_key(prefix) && entries.len() >= MAX_CTRM_LABELS {
+        if !buttons.contains_key(prefix) && buttons.len() >= MAX_CTRM_LABELS {
             continue;
         }
-        let props = entries.entry(prefix.to_string()).or_default();
+        let props = buttons.entry(prefix).or_default();
         if props.len() < MAX_PROPS_PER_PREFIX || props.contains_key(key) {
-            props.insert(key.to_string(), value.trim_start().to_string());
+            props.insert(key, value.trim_start());
         }
     }
 
-    let mut labels = Vec::new();
-
-    for (prefix, props) in &entries {
-        // Audio by its class or its `audio_` prefix; the stream number is checked below.
-        // When an entry trips both (e.g. an `audio_` prefix with a class containing
-        // "SubtitleButton"), audio wins the type.
-        let class = props.get("class").map_or("", String::as_str);
-        let stream_type = if class.contains("AudioButton") || prefix.starts_with("audio_") {
-            StreamLabelType::Audio
-        } else if class.contains("SubtitleButton") || prefix.starts_with("subtitle_") {
-            StreamLabelType::Subtitle
-        } else {
-            continue;
-        };
-        // An entry may name both streams of a menu choice: only its own type's number is its
-        // slot; the other type's language still tells its language.
-        let (nums, langs) = match stream_type {
-            StreamLabelType::Audio => (
-                ["streamNumber", "audioStream"],
-                ["audioLanguage", "subtitleLanguage"],
-            ),
-            StreamLabelType::Subtitle => (
-                ["streamNumber", "subtitleStream"],
-                ["subtitleLanguage", "audioLanguage"],
-            ),
-        };
-        let stream_num_str = nums.iter().find_map(|k| props.get(*k));
-
-        let stream_num: u16 = match stream_num_str.and_then(|s| s.parse().ok()) {
-            Some(n) if n > 0 => n,
-            _ => continue,
-        };
-
-        let name = decode_unicode_escapes(props.get("name").map_or("", String::as_str));
-
-        // Ask vocab first (word-boundary matched, avoiding the "Commenter"
-        // false positive of the old `name.contains("comment")`), then fall
-        // back to the structural prefix check (`audio_commentary.foo`-style).
-        let purpose = match vocab::purpose(&name) {
-            LabelPurpose::Normal if prefix_is_commentary(prefix) => LabelPurpose::Commentary,
-            p => p,
-        };
-
-        // Qualifier (SDH/Forced) is a subtitle-only concept. Gate on the
-        // resolved type: an entry that resolved to Audio never carries one.
-        let qualifier = if stream_type == StreamLabelType::Subtitle {
-            vocab::qualifier(&name)
-        } else {
-            LabelQualifier::None
-        };
-
-        // Try to extract language from audioLanguage/subtitleLanguage prop
-        let language = langs
-            .iter()
-            .find_map(|k| props.get(*k))
-            .map_or("", String::as_str);
-
-        labels.push(StreamLabel {
-            name: super::label_text(&name),
-            purpose,
-            qualifier,
-            ..StreamLabel::slot(stream_type, stream_num, language)
-        });
-    }
-
+    let mut labels: Vec<StreamLabel> = buttons
+        .iter()
+        .filter_map(|(prefix, props)| button_label(prefix, props))
+        .collect();
     labels.sort_by_key(|l| (l.stream_type as u8, l.stream_number));
     labels
+}
+
+// The label of one menu button, if it selects a stream.
+fn button_label(prefix: &str, props: &HashMap<&str, &str>) -> Option<StreamLabel> {
+    let first = |keys: [&str; 2]| keys.iter().find_map(|k| props.get(*k)).copied();
+    let class = props.get("class").copied().unwrap_or_default();
+    // A button may name both streams of a menu choice: only its own type's number is its slot;
+    // the other type's language still tells its language.
+    let (stream_type, number, language) =
+        if class.contains("AudioButton") || prefix.starts_with("audio_") {
+            (
+                StreamLabelType::Audio,
+                first(["streamNumber", "audioStream"]),
+                first(["audioLanguage", "subtitleLanguage"]),
+            )
+        } else if class.contains("SubtitleButton") || prefix.starts_with("subtitle_") {
+            (
+                StreamLabelType::Subtitle,
+                first(["streamNumber", "subtitleStream"]),
+                first(["subtitleLanguage", "audioLanguage"]),
+            )
+        } else {
+            return None;
+        };
+    let stream_number = stream_number(number?)?;
+    let name = decode_unicode_escapes(props.get("name").copied().unwrap_or_default());
+
+    let mut label = StreamLabel::slot(stream_type, stream_number, language.unwrap_or_default());
+    label.purpose = vocab::purpose(&name);
+    // A whole segment of the prefix, as in `audio_commentary_1`: not `common` or `community`.
+    let is_commentary =
+        |s: &str| s.eq_ignore_ascii_case("commentary") || s.eq_ignore_ascii_case("comm");
+    if label.purpose == LabelPurpose::Normal && prefix.split('_').any(is_commentary) {
+        label.purpose = LabelPurpose::Commentary;
+    }
+    // Only a subtitle track is SDH or forced.
+    if stream_type == StreamLabelType::Subtitle {
+        label.qualifier = vocab::qualifier(&name);
+    }
+    label.name = super::label_text(&name);
+    Some(label)
 }
 
 #[cfg(test)]

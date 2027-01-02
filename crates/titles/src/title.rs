@@ -2,18 +2,16 @@
 
 use crate::{AudioStream, ClipId, Stream, SubtitleStream, TitleSelectionEvidence, VideoStream};
 
-/// Content format — determines how sectors are interpreted downstream.
+/// What the sectors of a title hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ContentFormat {
     /// Blu-ray BD Transport Stream (192-byte packets)
     BdTs,
-    /// MPEG-2 Program Stream: HD-DVD (`.evo`) and plain program-stream files. For AACS
-    /// content this selects the PS-aware encrypted-flag / structural checks.
+    /// MPEG-2 Program Stream: HD DVD (`.evo`) and plain program-stream files.
     MpegPs,
-    /// The program stream of a DVD-Video title (`.vob`), set only by the DVD scan: the same
-    /// container as [`Self::MpegPs`], plus what is DVD's alone (CSS, DVD navigation packs,
-    /// extents that are IFO cells). No other source gets the DVD-only stages.
+    /// The program stream of a DVD-Video title (`.vob`), with what is DVD's alone: CSS, navigation
+    /// packs, and extents that are IFO cells. Only the DVD scan sets it.
     DvdPs,
 }
 
@@ -65,12 +63,8 @@ pub struct Clip {
     pub duration_secs: f64,
     /// Source packet count (from CLPI, 0 if unavailable)
     pub source_packets: u32,
-    /// Byte range this clip's stream occupies within the TITLE'S FEED — the
-    /// concatenation of the title's extents, in the order the mux reads them.
-    /// `None` when it could not be determined. This is PROVENANCE: during an
-    /// overlap, two clips' mark ranges can share a timestamp, so a frame's
-    /// source byte offset (`Frame::source`) — which falls in exactly one
-    /// clip's span — is used for assignment instead of timestamps alone.
+    /// The bytes of the title's feed (its extents one after the other) that are this clip's, if
+    /// known. Where two clips overlap in time, they tell which one a frame is from.
     pub feed_span: Option<(u64, u64)>,
     /// The in/out marks run on the clock the clip's PES timestamps run on, so a mux can cut
     /// at them. Only the Blu-ray scanner sets it (PlayItem marks share the 45 kHz PTS clock).
@@ -82,24 +76,16 @@ pub struct Clip {
 pub struct Chapter {
     /// Chapter start time in seconds
     pub time_secs: f64,
-    /// Chapter name — the disc's own name when it carries one (DVD text
-    /// data), else a bare 1-based index ("1", "2", …). The library emits
-    /// no localized prose; apps prepend any "Chapter " prefix to ordinals.
+    /// The name the disc gives it (DVD text data), else its number: "1", "2", …
     pub name: String,
 }
 
-/// Default chapter name for the 0-based chapter index `i`: the bare
-/// 1-based ordinal as a string. Keeps chapter labelling language-neutral
-/// (apps localize) and gives BD and DVD a single source of truth.
-pub(crate) fn chapter_name(i: usize) -> String {
-    (i + 1).to_string()
-}
-
-// Chapters at `times` (seconds; before the start is at it), named by their ordinal.
+// Chapters at `times` (seconds; before the start is at it). The name is only the number: applications
+// add "Chapter" in their language.
 pub(crate) fn numbered_chapters(times: impl Iterator<Item = f64>) -> Vec<Chapter> {
     let chapter = |(i, time_secs): (usize, f64)| Chapter {
         time_secs: time_secs.max(0.0),
-        name: chapter_name(i),
+        name: (i + 1).to_string(),
     };
     times.enumerate().map(chapter).collect()
 }
@@ -146,9 +132,7 @@ impl DiscTitle {
         self.extents.iter().map(|e| e.sector_count as u64).sum()
     }
 
-    /// The title's audio streams, in declared order. Cleaner than matching on
-    /// the [`Stream`] enum for the common "iterate the audio tracks" case
-    /// (stream selection, the desktop UI's info panel, disc-info listing).
+    /// The title's audio streams, in declared order.
     pub fn audio_streams(&self) -> impl Iterator<Item = &AudioStream> {
         self.streams.iter().filter_map(|s| match s {
             Stream::Audio(a) => Some(a),
@@ -173,37 +157,19 @@ impl DiscTitle {
         })
     }
 
-    /// Whether this title carries at least one primary video stream. A title
-    /// with no video can never mux a feature — a playlist-obfuscation "decoy"
-    /// (long/large but streamless) is the canonical case — so main-feature
-    /// selection demotes it below every title that has video.
+    /// Whether this title has a video stream. One without is no film: some discs list long and large
+    /// titles without streams as decoys.
     pub fn has_video(&self) -> bool {
         self.video_streams().next().is_some()
     }
 
-    /// Whether this title PLAUSIBLY carries feature video content — a real
-    /// primary video stream, OR a size/duration profile only video explains
-    /// (at least 2 GB and 5 minutes). Deliberately MORE permissive than
-    /// [`Self::has_video`] (only ever ADMITS a title the stricter gate would
-    /// reject) so a bumper-led feature isn't wrongly disqualified, while a
-    /// clip-less pure-metadata decoy is still rejected. It is the `has-video` key of
-    /// main-feature selection.
+    /// Whether this title has a video stream, or is so large and long (2 GB and 5 minutes, with
+    /// clips) that it must have one: a film whose first clip is a bumper without video lists none.
+    /// The `has-video` key of [`MAIN_FEATURE_ORDER_KEYS`](crate::MAIN_FEATURE_ORDER_KEYS).
     pub fn has_probable_video(&self) -> bool {
         self.has_video()
             || (!self.clips.is_empty()
                 && self.size_bytes >= 2_000_000_000
                 && self.duration_secs >= 300.0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// chapter_name emits a bare 1-based ordinal (no localized prose).
-    #[test]
-    fn chapter_name_is_bare_ordinal() {
-        assert_eq!(chapter_name(0), "1");
-        assert_eq!(chapter_name(41), "42");
     }
 }

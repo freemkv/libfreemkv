@@ -1,25 +1,13 @@
-//! Shared label vocabulary — canonical mappings used by ≥1 label parser.
+//! The words of label data: codec tokens, language names, purposes and qualifiers, for every
+//! label parser.
 //!
-//! Labels come from BD-J authoring tool files, NOT BD spec fields. Central,
-//! regression-tested source of truth for: codec brand aliases, English /
-//! multi-word language name → ISO 639-2, and English text →
-//! [`LabelPurpose`] / [`LabelQualifier`].
-//!
-//! Only maps values we are 100% certain about; unknown input passes through raw or returns
-//! `None` — never guesses. Not for BD spec STN codec IDs; those decode in `mpls.rs`.
+//! They come from the files of authoring tools, not from a specification, so only what is
+//! certain is mapped: an unknown codec passes through, an unknown language is `None`.
 
 use super::{LabelPurpose, LabelQualifier};
-pub use crate::language::iso639_1_to_iso639_2;
+use crate::language::{iso639_1_to_iso639_2, iso639_b_to_t};
 
-// ── Codec aliases ────────────────────────────────────────────────────────────
-
-/// Map a codec identifier found in label data to its display name.
-///
-/// These are well-known codec identifiers used across multiple BD-J
-/// authoring tools. Matching is case-insensitive (on-disc tokens vary:
-/// `ATMOS`, `Atmos`, `atmos`). Unknown codes pass through unchanged (in
-/// their original casing) so callers can still surface vendor-specific
-/// tokens we haven't catalogued.
+/// The display name of a codec token, in any case. An unknown token is returned as written.
 pub fn codec(code: &str) -> &str {
     match code.to_ascii_uppercase().as_str() {
         "MLP" => "TrueHD",
@@ -27,47 +15,26 @@ pub fn codec(code: &str) -> &str {
         "DDL" => "Dolby Digital Plus",
         "WAV" => "PCM",
         "ATMOS" => "Dolby Atmos",
-        // "DTS" is recognized but has no distinct display alias — return
-        // the original token rather than a re-cased copy.
         _ => code,
     }
 }
 
-// ── Language: English / multi-word names → ISO 639-2 ─────────────────────────
-
-/// Result of [`lang`] — ISO code + human-readable regional variant.
-///
-/// `code` is ISO 639-2 (always 3 lowercase letters).
-/// `variant` is the regional dialect as a human-readable English word
-/// (`"Brazilian"`, `"Castilian"`, `"Canadian"`, `"Simplified"`, ...)
-/// or `""` when the input names just a bare language without
-/// dialect ("Spanish" → variant=""). It is a short display token
-/// suitable for the [`StreamLabel::variant`](super::StreamLabel) field,
-/// to be surfaced verbatim by the UI.
+/// What a language name says: its ISO 639-2/T code, and the regional variant as an English
+/// word for [`StreamLabel::variant`](super::StreamLabel) (`""` for a bare language).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LangInfo {
     pub code: &'static str,
     pub variant: &'static str,
 }
 
-/// Map a free-form language label fragment to an ISO 639-2 code AND
-/// (where applicable) its regional variant.
-///
-/// Handles bare English names ("English") and multi-word vendor variants ("Brazilian
-/// Portuguese"); compounds are checked before bare names, so the latter returns `variant:
-/// "Brazilian"` rather than a bare "Portuguese" match. Bare matches return `variant: ""`;
-/// `None` means unrecognized input (never a guess).
+/// The language an English text names ("English 5.1", "Brazilian Portuguese").
 pub fn lang(text: &str) -> Option<LangInfo> {
     let lower = text.to_lowercase();
-    // Multi-word compounds first. The first hit wins, so a needle that contains another one
-    // must come before it in COMPOUND_LANGS.
     for (needle, code, variant) in COMPOUND_LANGS {
         if lower.contains(needle) {
             return Some(LangInfo { code, variant });
         }
     }
-    // Bare names: word-boundary match (avoid "english" inside "englishman"
-    // or any other accidental substring).
     for (needle, code) in BARE_LANGS {
         if has_word(&lower, needle) {
             return Some(LangInfo { code, variant: "" });
@@ -76,6 +43,7 @@ pub fn lang(text: &str) -> Option<LangInfo> {
     None
 }
 
+// The first hit wins, so a needle that contains another one must come before it.
 const COMPOUND_LANGS: &[(&str, &str, &str)] = &[
     ("brazilian portuguese", "por", "Brazilian"),
     ("euro portuguese", "por", "European"),
@@ -86,7 +54,7 @@ const COMPOUND_LANGS: &[(&str, &str, &str)] = &[
     ("canadian french", "fra", "Canadian"),
     ("parisian french", "fra", "Parisian"),
     ("australian english", "eng", "Australian"),
-    ("austrailian english", "eng", "Australian"), // disc-corpus typo, keep matching
+    ("austrailian english", "eng", "Australian"), // a typo found on discs
     ("british english", "eng", "British"),
     ("simplified chinese", "zho", "Simplified"),
     ("traditional chinese", "zho", "Traditional"),
@@ -141,141 +109,69 @@ pub(super) const BARE_LANGS: &[(&str, &str)] = &[
     ("galician", "glg"),
 ];
 
-/// Map a short menu-graphic language token (as embedded in authoring
-/// filenames like `Feature_UHD01_Eng_Composite1.png`) to an ISO-639-2/T code.
-///
-/// These filename tokens are compact 2/3-letter abbreviations, NOT the full
-/// language names [`lang`] handles, so they get their own certain table.
-/// Accepts the ISO-639-2/B spellings some tools emit (`ger`, `fre`, `chi`)
-/// and normalizes to /T (`deu`, `fra`, `zho`). Case-insensitive. Returns
-/// `None` for anything not in the table — never guesses.
+// The languages accepted as a token of a file name, where any short word can stand.
+const MENU_LANGS: &[&str] = &[
+    "eng", "deu", "fra", "spa", "ita", "por", "jpn", "kor", "zho", "rus", "nld", "pol", "ces",
+    "dan", "fin", "nor", "swe", "hun", "ell", "tur", "ara", "hin", "tha", "ukr", "cat",
+];
+
+/// The ISO 639-2/T code of a language token in the name of a menu graphic
+/// (`Feature_UHD01_Eng_Composite1.png`): an ISO 639-1 or 639-2 code, or `jap`, in any case.
 pub fn menu_lang(token: &str) -> Option<&'static str> {
-    let t = token.trim().to_ascii_lowercase();
-    let code = match t.as_str() {
-        "eng" | "en" => "eng",
-        "ger" | "deu" | "de" => "deu",
-        "fre" | "fra" | "fr" => "fra",
-        "spa" | "es" => "spa",
-        "ita" | "it" => "ita",
-        "por" | "pt" => "por",
-        "jpn" | "jap" | "ja" => "jpn",
-        "kor" | "ko" => "kor",
-        "chi" | "zho" | "zh" => "zho",
-        "rus" | "ru" => "rus",
-        "dut" | "nld" | "nl" => "nld",
-        "pol" | "pl" => "pol",
-        "cze" | "ces" | "cs" => "ces",
-        "dan" | "da" => "dan",
-        "fin" | "fi" => "fin",
-        "nor" | "no" => "nor",
-        "swe" | "sv" => "swe",
-        "hun" | "hu" => "hun",
-        "gre" | "ell" | "el" => "ell",
-        "tur" | "tr" => "tur",
-        "ara" | "ar" => "ara",
-        "hin" | "hi" => "hin",
-        "tha" | "th" => "tha",
-        "ukr" | "uk" => "ukr",
-        "cat" | "ca" => "cat",
-        _ => return None,
+    let token = token.trim().to_ascii_lowercase();
+    let code = match token.as_str() {
+        "jap" => "jpn",
+        t => iso639_1_to_iso639_2(t)
+            .or_else(|| iso639_b_to_t(t))
+            .unwrap_or(t),
     };
-    Some(code)
+    MENU_LANGS.iter().find(|&&known| known == code).copied()
 }
 
-// ── ISO 639-1 → ISO 639-2 ────────────────────────────────────────────────────
-
-// ── Purpose ──────────────────────────────────────────────────────────────────
-
-/// Classify a free-form English label string into a [`LabelPurpose`].
-/// Case-insensitive; single words word-boundary matched, phrases substring
-/// matched:
-/// - "commentary", "director's commentary" → `Commentary`
-/// - "descriptive", "description", "audio description", "described" → `Descriptive`
-/// - "score", "music only" → `Score`
-/// - "ime" (alternate music for closing themes etc.) → `Ime`
-/// - anything else → `Normal`
+/// The purpose an English label text states. Single words match whole, phrases anywhere.
 pub fn purpose(text: &str) -> LabelPurpose {
     let lower = text.to_lowercase();
-    // Multi-word compounds first — they're more specific.
+    let word = |w| has_word(&lower, w);
     if lower.contains("audio description") || lower.contains("descriptive service") {
-        return LabelPurpose::Descriptive;
+        LabelPurpose::Descriptive
+    } else if lower.contains("music only") {
+        LabelPurpose::Score
+    } else if word("commentary") {
+        LabelPurpose::Commentary
+    } else if word("descriptive") || word("description") || word("described") {
+        LabelPurpose::Descriptive
+    } else if word("score") {
+        LabelPurpose::Score
+    } else if word("ime") {
+        LabelPurpose::Ime
+    } else {
+        LabelPurpose::Normal
     }
-    if lower.contains("music only") {
-        return LabelPurpose::Score;
-    }
-    if has_word(&lower, "commentary") {
-        return LabelPurpose::Commentary;
-    }
-    if has_word(&lower, "descriptive")
-        || has_word(&lower, "description")
-        || has_word(&lower, "described")
-    {
-        return LabelPurpose::Descriptive;
-    }
-    if has_word(&lower, "score") {
-        return LabelPurpose::Score;
-    }
-    if has_word(&lower, "ime") {
-        return LabelPurpose::Ime;
-    }
-    LabelPurpose::Normal
 }
 
-// ── Qualifier ────────────────────────────────────────────────────────────────
-
-/// Classify a free-form English label string into a [`LabelQualifier`].
-///
-/// Recognized keywords (case-insensitive, word-boundary matched):
-/// - "sdh", "captions" → `Sdh`
-/// - "forced", "forced narrative" → `Forced`
-/// - "rnib", "descriptive service" → `DescriptiveService`
-/// - anything else → `None`
-///
-/// SDH wins over Forced when both are present.
+/// The qualifier an English label text states; SDH wins over forced.
 pub fn qualifier(text: &str) -> LabelQualifier {
     let lower = text.to_lowercase();
-    if has_word(&lower, "sdh") || has_word(&lower, "captions") {
-        return LabelQualifier::Sdh;
+    let word = |w| has_word(&lower, w);
+    if word("sdh") || word("captions") {
+        LabelQualifier::Sdh
+    } else if lower.contains("descriptive service") || word("rnib") {
+        LabelQualifier::DescriptiveService
+    } else if word("forced") {
+        LabelQualifier::Forced
+    } else {
+        LabelQualifier::None
     }
-    if lower.contains("descriptive service") || has_word(&lower, "rnib") {
-        return LabelQualifier::DescriptiveService;
-    }
-    if has_word(&lower, "forced") {
-        return LabelQualifier::Forced;
-    }
-    LabelQualifier::None
 }
 
-// ── Internal: word-boundary matching ────────────────────────────────────────
-
-// True if `needle` appears in `haystack` at non-alphanumeric boundaries (`haystack` assumed
-// lowercase).
+// Whether the lower-case ASCII `needle` is a whole word of `haystack`. Any letter or digit
+// beside it, an accented or CJK one too, makes it part of a longer word.
 fn has_word(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    // Char-aware, not byte-level: an accented/CJK char adjacent to the match is
-    // alphanumeric and so NOT a boundary, preventing false positives like "sdh"
-    // inside "cafésch". Needles are ASCII, so byte offsets align with char bounds.
-    for (idx, _) in haystack.match_indices(needle) {
-        // Char immediately before the match.
-        let before_is_alnum = haystack[..idx]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        // Char immediately after the match.
-        let after_is_alnum = haystack[idx + needle.len()..]
-            .chars()
-            .next()
-            .is_some_and(char::is_alphanumeric);
-        if !before_is_alnum && !after_is_alnum {
-            return true;
-        }
-    }
-    false
+    haystack.match_indices(needle).any(|(at, _)| {
+        let (before, after) = (&haystack[..at], &haystack[at + needle.len()..]);
+        !before.ends_with(char::is_alphanumeric) && !after.starts_with(char::is_alphanumeric)
+    })
 }
-
-// ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "vocab_tests.rs"]

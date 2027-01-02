@@ -23,7 +23,7 @@ pub mod ifo;
 pub mod labels;
 #[doc(hidden)]
 pub mod language;
-pub mod mpls;
+mod mpls;
 #[doc(hidden)]
 pub mod names;
 mod ranking;
@@ -38,11 +38,9 @@ pub mod test_util;
 pub mod text;
 mod text_ids;
 mod title;
-#[doc(hidden)]
-pub mod xml;
+mod xml;
 
-#[doc(hidden)]
-pub use bluray::{stream_kind, title_clips};
+pub(crate) use bluray::{stream_kind, title_clips};
 pub use disc_name::disc_name;
 pub use error::{Error, Result};
 pub use hddvd::playlist_name as hddvd_playlist_name;

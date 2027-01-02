@@ -1,4 +1,3 @@
-use super::analyze::collect_chapter_summary;
 use super::*;
 use udf::Fault;
 use udf::fixture::{
@@ -11,14 +10,13 @@ const DATA: u32 = 10_000;
 pub(super) const MAX_SECTORS: usize = 512 * 512;
 
 fn disc_of(folder: &str, files: Vec<FileSpec>) -> (FaultyDisc<MemDisc>, UdfFs) {
-    let dir = |name: &str, icb, data, files, subdirs| dir_at(name, icb, data, files, subdirs);
     let (parent, leaf) = folder.rsplit_once('/').unwrap_or(("", folder));
-    let mut node = dir(leaf, 30, 5000, files, vec![]);
+    let mut node = dir_at(leaf, 30, 5000, files, vec![]);
     if !parent.is_empty() {
-        node = dir(parent, 14, 15, vec![], vec![node]);
+        node = dir_at(parent, 14, 15, vec![], vec![node]);
     }
-    let bdmv = dir("BDMV", 12, 13, vec![], vec![node]);
-    let root = dir("", 10, 11, vec![], vec![bdmv]);
+    let bdmv = dir_at("BDMV", 12, 13, vec![], vec![node]);
+    let root = dir_at("", 10, 11, vec![], vec![bdmv]);
     let (disc, udf) = mount(&root);
     (FaultyDisc::new(disc, &[], Fault::Sector, 0), udf)
 }
@@ -54,17 +52,6 @@ pub(super) fn data_sectors(disc: &FaultyDisc<MemDisc>) -> usize {
 fn the_mpls_labels_read_a_bounded_amount() {
     let (mut disc, udf) = repeats("PLAYLIST", &twelve(".mpls"), b"", 64 << 20);
     assert!(mpls_universal::parse(&mut disc, &udf, &Playlists::default()).is_none());
-    assert!(
-        data_sectors(&disc) <= MAX_SECTORS,
-        "{}",
-        data_sectors(&disc)
-    );
-}
-
-#[test]
-fn the_chapter_summary_reads_a_bounded_amount() {
-    let (mut disc, udf) = repeats("PLAYLIST", &twelve(".mpls"), b"", 64 << 20);
-    assert!(collect_chapter_summary(&mut disc, &udf).is_empty());
     assert!(
         data_sectors(&disc) <= MAX_SECTORS,
         "{}",

@@ -215,6 +215,37 @@ fn folders_list_their_entries_in_the_order_of_the_disc() {
     assert_eq!(disc.close().closed, 1);
 }
 
+// Each is read when the program asks for it, so a damaged one costs the others nothing.
+#[test]
+fn a_folder_opens_at_any_depth_unless_it_is_damaged() {
+    let deepest = dir(
+        "D",
+        40,
+        vec![file_with("F", 30, 500, b"deep".to_vec(), false)],
+        vec![],
+    );
+    let deep = (21..33).fold(deepest, |below, n| dir("D", 2 * n, vec![], vec![below]));
+    let empty = dir("Empty", 12, vec![], vec![]);
+    let damaged = dir("Damaged", 14, vec![], vec![]);
+    let mut disc = volume(&dir("", 10, vec![], vec![deep, empty, damaged]));
+    disc.put_bytes(PART_START + 13, &[0; 2048]);
+    disc.put_bytes(PART_START + 15, &[0xEE; 2048]);
+    let mut bytes = vec![0; SECTORS * BLOCK];
+    disc.read_sectors(0, &mut bytes, true).expect("image");
+
+    let disc = open(memory(bytes));
+    let (root, empty) = (disc.dir("/"), disc.dir("/Empty"));
+    assert_eq!((names(root).len(), names(empty).len()), (3, 0));
+    assert!(disc.dir("/Damaged").is_null());
+    let file = disc.file(&format!("{}/F", "/D".repeat(13)));
+    assert_eq!(read(file, 4), (4, b"deep".to_vec()));
+    unsafe { udfread_file_close(file) };
+    for dir in [root, empty] {
+        unsafe { udfread_closedir(dir) };
+    }
+    disc.close();
+}
+
 #[test]
 fn files_open_by_path_and_by_folder() {
     let disc = open(memory(image().0));
@@ -393,12 +424,12 @@ fn the_names_of_the_disc_and_of_its_set() {
     disc.close();
 }
 
-// The second copy of the descriptors names another set, as in an image of genisoimage, which also
-// gives each descriptor a number of its own.
+// The reserve copy of the descriptors counts only when the main one is damaged (ECMA-167 3/8.4.2).
+// Here it names another set, as in an image of genisoimage.
 #[test]
-fn the_set_is_the_one_that_libudfread_names() {
+fn the_names_are_those_of_the_main_copy() {
     // The numbers of the partition, the logical volume and the primary descriptor.
-    for (numbers, counts) in [([2, 3, 0], 0xBB), ([1, 1, 1], 0xAA)] {
+    for numbers in [[2, 3, 0], [1, 1, 1]] {
         let mut bytes = image().0;
         for (copy, set) in [(32, 0xAA), (64, 0xBB)] {
             for (n, number) in numbers.into_iter().enumerate() {
@@ -419,7 +450,7 @@ fn the_set_is_the_one_that_libudfread_names() {
         let disc = open(memory(bytes));
         let mut got = [0u8; 128];
         let size = unsafe { udfread_get_volume_set_id(disc.0, got.as_mut_ptr().cast(), 128) };
-        assert_eq!((size, got), (128, [counts; 128]), "{numbers:?}");
+        assert_eq!((size, got), (128, [0xAA; 128]), "{numbers:?}");
         let name = unsafe { CStr::from_ptr(udfread_get_volume_id(disc.0)) };
         assert_eq!(name, c"MY_CD");
         disc.close();

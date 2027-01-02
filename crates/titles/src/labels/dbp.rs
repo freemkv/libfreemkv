@@ -1,8 +1,7 @@
-//! "dbp" framework — a BD-J authoring framework identified by `com/dbp/`
-//! package paths in a top-level `/BDMV/JAR/<x>.jar`. Seen on UHD discs.
+//! dbp: discs with `com/dbp/` classes in a top-level jar, seen on UHD.
 //!
-//! Stream labels live as plain ASCII strings inside compiled `.class`
-//! files in the jar. Observed format:
+//! The stream labels are string constants of those classes. What stands before `TextField`
+//! varies and says nothing; `Subtitle0` is the button that turns subtitles off.
 //!
 //! ```text
 //! LTextField,Audio1,English Dolby Atmos,Fontstrip_Composite,...
@@ -10,29 +9,19 @@
 //! HTextField,Subtitle1,English SDH,Fontstrip_Composite,...
 //! ATextField,Subtitle0,None,Fontstrip_Composite,...
 //! ```
-//!
-//! The parser ignores any prefix before `TextField,`; `Subtitle0` is the disable-subtitles
-//! button, skipped. Classification lives in [`super::vocab`].
 
 use super::class_reader::CpInfo;
 use super::{ParseResult, StreamLabel, StreamLabelType, jar, vocab};
 use std::collections::BTreeMap;
 use udf::{SectorRead, UdfFs};
 
-/// The real dbp signal is the `com/dbp/` package prefix inside a top-level
-/// jar's central directory. With a reader in `detect`, we check that directly
-/// (a cheap central-directory scan, no class decode) so this parser claims
-/// only dbp discs instead of firing on every BD-J disc. `parse()` repeats the
-/// check as belt-and-suspenders.
 pub fn detect(reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     jar::any_jar_has_prefix(reader, udf, jar::DBP_PREFIX)
 }
 
-/// Scan every top-level `/BDMV/JAR/*.jar` for the dbp framework and
-/// extract its stream labels. Returns `None` if no jar carries a
-/// `com/dbp/` package path or none yields any labels.
+/// The labels of the first dbp jar that has any.
 pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
-    // One inflate budget for every jar this parse sweeps.
+    // One inflate budget for every jar.
     let mut budget = jar::PARSE_INFLATE_BUDGET;
     // A jar, or a class in one, could not be read: it may have held labels.
     let mut lost = false;
@@ -57,8 +46,6 @@ pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
                 tracing::warn!("dbp: not every jar and class was read; labels may be incomplete");
                 return Some(ParseResult::medium(labels));
             }
-            // High confidence: TextField,Audio1,... is a stable anchor
-            // pattern + vocab routes language/purpose/qualifier.
             Some(ParseResult::high(labels))
         },
     );
@@ -73,12 +60,7 @@ fn scan_jar<Z: std::io::Read + std::io::Seek>(
     budget: &mut u64,
     lost: &mut bool,
 ) -> Vec<StreamLabel> {
-    // BTreeMap keeps the last-written label per stream slot deterministic.
-    // The same TextField,Audio1,... string can appear in multiple classes
-    // (button-state variants, fallbacks); last write should agree, but wins defensively.
-    let mut audios: BTreeMap<u16, String> = BTreeMap::new();
-    let mut subs: BTreeMap<u16, String> = BTreeMap::new();
-
+    let mut fields = TextFields::default();
     let _: Option<()> = jar::try_each_class_checked(archive, budget, |_class_name, class| {
         let Some(class) = class else {
             *lost = true;
@@ -86,84 +68,69 @@ fn scan_jar<Z: std::io::Read + std::io::Seek>(
         };
         for (_idx, cp) in class.constant_pool.iter() {
             if let CpInfo::Utf8(s) = cp {
-                collect_textfield(s, &mut audios, &mut subs);
+                fields.collect(s);
             }
         }
         None
     });
 
-    let mut out = Vec::new();
-    for (num, label) in audios {
-        out.push(make_label(num, label, StreamLabelType::Audio));
-    }
-    for (num, label) in subs {
-        out.push(make_label(num, label, StreamLabelType::Subtitle));
-    }
-    out
+    let of_type = |fields: BTreeMap<u16, String>, stream_type: StreamLabelType| {
+        fields
+            .into_iter()
+            .map(move |(slot, text)| make_label(slot, text, stream_type))
+    };
+    of_type(fields.audio, StreamLabelType::Audio)
+        .chain(of_type(fields.subtitle, StreamLabelType::Subtitle))
+        .collect()
 }
 
-// Cap on bytes retained per stream label. CONSTANT_Utf8_info's `length` is a u16 (JVMS §4.4.7),
-// so a crafted constant could contribute up to 65535 bytes.
+// Most bytes kept of one label: a string constant can have 65,535.
 const MAX_LABEL_BYTES: usize = 256;
 
-// Cap on retained stream slots per type. Keys come from parse::<u16> on disc bytes, so all
-// 65536 slots per type are reachable.
+// Most slots kept per type, of the 65,535 a disc can name.
 const MAX_LABELS_PER_TYPE: usize = 512;
 
-/// Record `label` for stream `n`, honouring the retention caps. Existing
-/// slots are still overwritten at the cap so the documented last-write-wins
-/// behaviour is preserved; only NEW slots are refused.
-fn retain_label(map: &mut BTreeMap<u16, String>, n: u16, label: &str) {
-    if label.len() > MAX_LABEL_BYTES {
-        return;
-    }
-    if map.len() >= MAX_LABELS_PER_TYPE && !map.contains_key(&n) {
-        return;
-    }
-    map.insert(n, label.to_string());
+// The label texts by slot. Several classes can hold one field; the last one counts.
+#[derive(Default)]
+struct TextFields {
+    audio: BTreeMap<u16, String>,
+    subtitle: BTreeMap<u16, String>,
 }
 
-fn collect_textfield(
-    s: &str,
-    audios: &mut BTreeMap<u16, String>,
-    subs: &mut BTreeMap<u16, String>,
-) {
-    // Anchor on "TextField," — the prefix character before it varies
-    // (string-pool ordering inside compiled Java) and is irrelevant.
-    let Some(idx) = s.find("TextField,") else {
-        return;
-    };
-    let after = &s[idx + "TextField,".len()..];
-    let mut parts = after.splitn(3, ',');
-    let kind_n = parts.next().unwrap_or("").trim();
-    let label = parts.next().unwrap_or("").trim();
-    if label.is_empty() {
-        return;
-    }
-    let (map, number) = if let Some(number) = kind_n.strip_prefix("Audio") {
-        (audios, number)
-    } else if let Some(number) = kind_n.strip_prefix("Subtitle") {
-        (subs, number)
-    } else {
-        return;
-    };
-    // Stream numbers are 1-based; 0 (NO_STN_SLOT) can never bind. Subtitle0 is
-    // conventionally the "None / Off" disable button, not an actual subtitle stream.
-    if let Ok(n) = number.parse::<u16>()
-        && n > 0
-    {
-        retain_label(map, n, label);
+impl TextFields {
+    // Takes the field of the string constant `s`, if it is one of a stream.
+    fn collect(&mut self, s: &str) {
+        let Some((_, field)) = s.split_once("TextField,") else {
+            return;
+        };
+        let mut parts = field.splitn(3, ',').map(str::trim);
+        let (kind, label) = (parts.next(), parts.next());
+        let (kind, label) = (kind.unwrap_or_default(), label.unwrap_or_default());
+        let (fields, slot) = if let Some(slot) = kind.strip_prefix("Audio") {
+            (&mut self.audio, slot)
+        } else if let Some(slot) = kind.strip_prefix("Subtitle") {
+            (&mut self.subtitle, slot)
+        } else {
+            return;
+        };
+        if let Ok(slot @ 1..) = slot.parse::<u16>()
+            && !label.is_empty()
+            && label.len() <= MAX_LABEL_BYTES
+            && (fields.len() < MAX_LABELS_PER_TYPE || fields.contains_key(&slot))
+        {
+            fields.insert(slot, label.to_string());
+        }
     }
 }
 
-fn make_label(num: u16, label: String, stream_type: StreamLabelType) -> StreamLabel {
-    let lang_info = vocab::lang(&label);
+fn make_label(slot: u16, text: String, stream_type: StreamLabelType) -> StreamLabel {
+    let (language, variant) = vocab::lang(&text).map_or(("", ""), |l| (l.code, l.variant));
     StreamLabel {
-        variant: lang_info.map_or("", |l| l.variant).to_string(),
-        qualifier: vocab::qualifier(&label),
-        purpose: vocab::purpose(&label),
-        name: label,
-        ..StreamLabel::slot(stream_type, num, lang_info.map_or("", |l| l.code))
+        variant: variant.to_string(),
+        qualifier: vocab::qualifier(&text),
+        purpose: vocab::purpose(&text),
+        name: text,
+        ..StreamLabel::slot(stream_type, slot, language)
     }
 }
 

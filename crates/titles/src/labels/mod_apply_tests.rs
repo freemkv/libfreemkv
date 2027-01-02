@@ -1,10 +1,12 @@
 use super::*;
-use crate::test_util as parts;
-use crate::test_util::{audio_stream, subtitle_stream, video_stream};
-use crate::{
-    AudioChannels, AudioStream, Codec, ColorSpace, HdrFormat, Resolution, SubtitleStream,
-    VideoStream,
+use crate::test_util::{
+    audio_stream, bluray::build_mpls_items, clip, subtitle_stream, video_stream,
 };
+use crate::{AudioStream, SubtitleStream, fill_defaults};
+use AudioChannels::{Stereo, Surround51, Surround71};
+use LabelQualifier::{Forced, Sdh};
+
+const FEATURE: f64 = 7200.0;
 
 // For titles whose playlists nobody kept.
 fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
@@ -26,138 +28,111 @@ fn subtitle(pid: u16, language: &str) -> Stream {
     })
 }
 
-fn video() -> Stream {
-    Stream::Video(VideoStream {
-        resolution: Resolution::R2160p,
-        hdr: HdrFormat::Hdr10,
-        color_space: ColorSpace::Bt2020,
-        ..video_stream(0x1011, Codec::Hevc)
-    })
-}
-
-fn title_with(streams: Vec<Stream>) -> DiscTitle {
-    DiscTitle {
-        selection_evidence: Default::default(),
-        playlist: "00800.mpls".into(),
-        playlist_id: 800,
-        duration_secs: 7200.0,
-        size_bytes: 0,
-        clips: Vec::new(),
-        streams,
-        chapters: Vec::new(),
-        extents: Vec::new(),
-        content_format: crate::ContentFormat::BdTs,
-        codec_privates: Vec::new(),
-    }
-}
-
-/// A title that plays one named clip — the shape that matters for
-/// cross-playlist binding, where two playlists cover the same clip.
-fn title_on_clip(playlist: &str, clip_id: &str, streams: Vec<Stream>) -> DiscTitle {
-    DiscTitle {
-        selection_evidence: Default::default(),
-        playlist: playlist.into(),
-        clips: vec![crate::Clip {
-            duration_secs: 7200.0,
-            ..parts::clip(clip_id, 0, 0)
-        }],
-        ..title_with(streams)
-    }
-}
-
-/// Sentinel embedded in the crafted playlist name below. The capture keeps
-/// ONLY fields whose rendered form contains it, so the assertion cannot be
-/// fooled by another test's log output.
-const LOG_INJECTION_SENTINEL: &str = "FMKV-LOG-INJECTION-PROBE";
-
-// A crafted.mpls filename must be logged via `?` (Debug), not `%` (Display) — Display
-// writes control/ANSI bytes verbatim (CWE-117).
-#[test]
-fn a_disc_derived_playlist_name_is_escaped_in_the_log_not_written_verbatim() {
-    // A name whose bytes would clear the line and repaint it.
-    let evil = format!("\u{1b}[2K\u{1b}[31m{LOG_INJECTION_SENTINEL}\u{7}\u{1b}[0m.mpls");
-
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::None),
-        sub_label(2, "spa", LabelQualifier::None),
-        sub_label(3, "fra", LabelQualifier::None),
-    ];
-    let mut titles = vec![title_on_clip(
-        &evil,
-        "00294",
-        vec![
-            subtitle(0x12A0, "eng"),
-            subtitle(0x12A1, "spa"),
-            subtitle(0x12A2, "fra"),
-        ],
-    )];
-    // `testlog::capture` installs the crate's ONE global `tracing` subscriber,
-    // routing events to a thread-local sink; `tracing` caches interest
-    // globally, so a per-test subscriber would poison other tests' callsites.
-    let ((), events) = crate::testlog::capture(|| {
-        apply_labels(&labels, &mut titles);
-    });
-    let playlist: Vec<&str> = events
-        .iter()
-        .filter(|e| e.target.starts_with("titles::labels"))
-        .filter_map(|e| e.field("playlist"))
-        .filter(|v| v.contains(LOG_INJECTION_SENTINEL))
-        .collect();
-    assert!(
-        !playlist.is_empty(),
-        "the anchoring event must actually have fired, or this test proves \
-             nothing; captured: {events:?}"
-    );
-    for rendered in playlist {
-        assert!(
-            !rendered.contains('\u{1b}') && !rendered.contains('\u{7}'),
-            "a disc-controlled playlist name reached the log with its raw \
-                 control bytes intact: {rendered:?}"
-        );
-        assert!(
-            rendered.contains(LOG_INJECTION_SENTINEL),
-            "the name must still be legible once escaped: {rendered:?}"
-        );
-    }
-}
-
-fn sub_label(num: u16, lang: &str, qualifier: LabelQualifier) -> StreamLabel {
-    StreamLabel {
-        stream_id: None,
-        stream_number: num,
-        stream_type: StreamLabelType::Subtitle,
-        language: lang.into(),
-        name: String::new(),
-        purpose: LabelPurpose::Normal,
-        qualifier,
-        codec_hint: String::new(),
-        variant: String::new(),
-    }
-}
-
-/// `(pid, forced, qualifier)` for every subtitle of a title.
-fn sub_state(title: &DiscTitle) -> Vec<(u16, bool, LabelQualifier)> {
-    title
-        .streams
-        .iter()
-        .filter_map(|s| match s {
-            Stream::Subtitle(s) => Some((s.pid, s.forced, s.qualifier)),
-            _ => None,
-        })
+// Subtitles in these languages, on PIDs from 0x1200.
+fn subtitles(languages: &[&str]) -> Vec<Stream> {
+    (0x1200..)
+        .zip(languages)
+        .map(|(pid, language)| subtitle(pid, language))
         .collect()
 }
 
-fn audio_label(num: u16, lang: &str, codec_hint: &str, variant: &str) -> StreamLabel {
+// A title of `secs` seconds that plays `clips`.
+fn title(playlist: &str, clips: &[&str], secs: f64, streams: Vec<Stream>) -> DiscTitle {
+    let clips = clips.iter().map(|id| crate::Clip {
+        duration_secs: 3600.0,
+        ..clip(id, 0, 0)
+    });
+    DiscTitle {
+        playlist: playlist.into(),
+        duration_secs: secs,
+        clips: clips.collect(),
+        streams,
+        ..DiscTitle::empty()
+    }
+}
+
+// A title that does not say what it plays, with `labels` applied.
+fn applied(labels: &[StreamLabel], streams: Vec<Stream>) -> DiscTitle {
+    let mut title = title("00800.mpls", &[], FEATURE, streams);
+    apply_labels(labels, std::slice::from_mut(&mut title));
+    title
+}
+
+fn audio_labels(title: &DiscTitle) -> Vec<&str> {
+    title.audio_streams().map(|a| &*a.label).collect()
+}
+
+fn purposes(title: &DiscTitle) -> Vec<LabelPurpose> {
+    title.audio_streams().map(|a| a.purpose).collect()
+}
+
+// The qualifier of every subtitle; only a forced one has the flag.
+fn qualifiers(title: &DiscTitle) -> Vec<LabelQualifier> {
+    let subtitles = title.streams.iter().filter_map(|s| match s {
+        Stream::Subtitle(s) => Some(s),
+        _ => None,
+    });
+    subtitles
+        .inspect(|s| assert_eq!(s.forced, s.qualifier == Forced))
+        .map(|s| s.qualifier)
+        .collect()
+}
+
+pub(super) fn sub_label(slot: u16, lang: &str, qualifier: LabelQualifier) -> StreamLabel {
     StreamLabel {
-        stream_id: None,
-        stream_number: num,
-        stream_type: StreamLabelType::Audio,
-        language: lang.into(),
-        name: String::new(),
-        purpose: LabelPurpose::Normal,
-        qualifier: LabelQualifier::None,
+        qualifier,
+        ..StreamLabel::slot(StreamLabelType::Subtitle, slot, lang)
+    }
+}
+
+pub(super) fn audio_label(slot: u16, lang: &str, codec_hint: &str, variant: &str) -> StreamLabel {
+    StreamLabel {
         codec_hint: codec_hint.into(),
         variant: variant.into(),
+        ..StreamLabel::slot(StreamLabelType::Audio, slot, lang)
+    }
+}
+
+// `label` as the playlist floor gives it: it names its stream.
+pub(super) fn named(label: StreamLabel, clip: &str, pid: u16) -> StreamLabel {
+    let clip_id = clip.to_string();
+    StreamLabel {
+        stream_id: Some(StreamId { clip_id, pid }),
+        ..label
+    }
+}
+
+// The floor's subtitle labels of each clip, on PIDs from 0x1200.
+fn subtitle_floor(clips: &[&str], languages: &[&str]) -> Vec<StreamLabel> {
+    let mut labels = Vec::new();
+    for clip in clips {
+        for (slot, language) in (1..).zip(languages) {
+            let label = sub_label(slot, language, LabelQualifier::None);
+            labels.push(named(label, clip, 0x1200 + slot - 1));
+        }
+    }
+    labels
+}
+
+// A crafted playlist name is logged with its control bytes escaped: they could clear the line of
+// a terminal and repaint it.
+#[test]
+fn a_disc_derived_playlist_name_is_escaped_in_the_log_not_written_verbatim() {
+    let evil = "\u{1b}[2K\u{1b}[31mFMKV-PROBE\u{7}\u{1b}[0m.mpls";
+    let labels = [(1, "eng"), (2, "spa"), (3, "fra")]
+        .map(|(slot, lang)| sub_label(slot, lang, LabelQualifier::None));
+    let streams = subtitles(&["eng", "spa", "fra"]);
+    let mut titles = [title(evil, &["00294"], FEATURE, streams)];
+    let ((), events) = crate::testlog::capture(|| apply_labels(&labels, &mut titles));
+    let logged: Vec<&str> = events
+        .iter()
+        .filter(|e| e.target.starts_with("titles::labels"))
+        .filter_map(|e| e.field("playlist"))
+        .collect();
+    assert!(!logged.is_empty(), "no anchoring event: {events:?}");
+    for name in logged {
+        assert!(name.contains("FMKV-PROBE"), "{name:?}");
+        assert!(!name.contains(['\u{1b}', '\u{7}']), "{name:?}");
     }
 }
 
@@ -165,1226 +140,282 @@ fn audio_label(num: u16, lang: &str, codec_hint: &str, variant: &str) -> StreamL
 /// its marker label, so slot 2 names the next real audio track.
 #[test]
 fn apply_skips_mp2_extension_tracks() {
-    let mut ext = audio(0x00D0, Codec::Mp2, AudioChannels::Unknown, "eng");
-    if let Stream::Audio(a) = &mut ext {
-        a.label = crate::MP2_EXTENSION_LABEL.into();
+    let extension = Stream::Audio(AudioStream {
+        channels: AudioChannels::Unknown,
+        label: crate::MP2_EXTENSION_LABEL.into(),
+        ..audio_stream(0x00D0, Codec::Mp2)
+    });
+    let track = |pid| audio(pid, Codec::Mp2, Stereo, "eng");
+    let title = applied(
+        &[audio_label(2, "eng", "", "Commentary mix")],
+        vec![track(0x00C0), extension, track(0x00C1)],
+    );
+    let got = audio_labels(&title);
+    assert_eq!(got[..2], ["", crate::MP2_EXTENSION_LABEL]);
+    assert!(got[2].contains("Commentary mix"), "{got:?}");
+}
+
+// A hint stays when it fits the stream's codec and says more than it (Atmos, DTS:X); otherwise
+// the stream's own name is given, so that all tracks read alike.
+#[test]
+fn an_audio_label_names_the_codec_the_stream_has() {
+    for (codec, channels, hint, variant, want) in [
+        (Codec::TrueHd, Surround51, "Dolby Atmos", "", "Dolby Atmos"),
+        (Codec::Ac3Plus, Surround51, "Dolby Atmos", "", "Dolby Atmos"),
+        (Codec::DtsHdMa, Surround71, "DTS:X", "", "DTS:X"),
+        (
+            Codec::TrueHd,
+            Surround51,
+            "Dolby Atmos",
+            "Brazilian",
+            "(Brazilian) Dolby Atmos",
+        ),
+        // Plain names of the right codec.
+        (
+            Codec::Ac3Plus,
+            Surround51,
+            "AC-3+ 5.1",
+            "",
+            "Dolby Digital Plus 5.1",
+        ),
+        (Codec::Ac3, Stereo, "Dolby Digital", "", "Dolby Digital 2.0"),
+        // Names of another codec: a label bound to the wrong stream.
+        (
+            Codec::TrueHd,
+            Surround71,
+            "AC-3 2.0",
+            "",
+            "Dolby TrueHD 7.1",
+        ),
+        (
+            Codec::TrueHd,
+            Surround51,
+            "AC-3 5.1",
+            "",
+            "Dolby TrueHD 5.1",
+        ),
+        (
+            Codec::Ac3Plus,
+            Surround51,
+            "TrueHD 5.1",
+            "",
+            "Dolby Digital Plus 5.1",
+        ),
+        (Codec::Dts, Surround51, "dtsx", "", "DTS 5.1"),
+        // Beside a variant, the channels of TrueHD and LPCM are left out: they are corrected
+        // later, and this text is not.
+        (
+            Codec::Ac3,
+            Surround51,
+            "",
+            "Canadian",
+            "(Canadian) Dolby Digital 5.1",
+        ),
+        (
+            Codec::TrueHd,
+            Surround51,
+            "",
+            "Canadian",
+            "(Canadian) Dolby TrueHD",
+        ),
+        (
+            Codec::TrueHd,
+            Surround51,
+            "TrueHD",
+            "US",
+            "(US) Dolby TrueHD",
+        ),
+        (Codec::TrueHd, Surround51, "AC-3", "US", "(US) Dolby TrueHD"),
+        (Codec::Lpcm, Surround51, "LPCM", "US", "(US) LPCM"),
+        (
+            Codec::Ac3,
+            Surround51,
+            "Dolby Digital",
+            "US",
+            "(US) Dolby Digital 5.1",
+        ),
+    ] {
+        let labels = [audio_label(1, "eng", hint, variant)];
+        let title = applied(&labels, vec![audio(0x1100, codec, channels, "eng")]);
+        assert_eq!(audio_labels(&title), [want], "{hint:?} on {codec:?}");
     }
-    let mut titles = vec![title_with(vec![
-        video(),
-        audio(0x00C0, Codec::Mp2, AudioChannels::Stereo, "eng"),
-        ext,
-        audio(0x00C1, Codec::Mp2, AudioChannels::Stereo, "eng"),
-    ])];
-    let labels = vec![audio_label(2, "eng", "", "(Commentary mix)")];
-    apply_labels(&labels, &mut titles);
-    let labels_of: Vec<String> = titles[0]
-        .streams
-        .iter()
-        .filter_map(|s| match s {
-            Stream::Audio(a) => Some(a.label.to_string()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(labels_of[1], crate::MP2_EXTENSION_LABEL);
-    assert!(labels_of[2].contains("Commentary mix"), "{labels_of:?}");
-    assert!(!labels_of[0].contains("Commentary mix"), "{labels_of:?}");
 }
 
 #[test]
-fn apply_attaches_codec_hint_and_variant_to_audio() {
-    let mut titles = vec![title_with(vec![
-        video(),
-        audio(0x1100, Codec::TrueHd, AudioChannels::Surround51, "eng"),
-    ])];
-    let labels = vec![audio_label(1, "eng", "Dolby Atmos", "")];
-    apply_labels(&labels, &mut titles);
-
-    if let Stream::Audio(a) = &titles[0].streams[1] {
-        assert_eq!(a.label, "Dolby Atmos");
-    } else {
-        panic!("expected audio stream");
-    }
-}
-
-#[test]
-fn apply_combines_variant_and_codec_hint() {
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::TrueHd,
-        AudioChannels::Surround51,
-        "por",
-    )])];
-    let labels = vec![audio_label(1, "por", "Dolby Atmos", "Brazilian")];
-    apply_labels(&labels, &mut titles);
-
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "(Brazilian) Dolby Atmos");
-    } else {
-        panic!("expected audio stream");
-    }
-}
-
-#[test]
-fn apply_rejects_mismatched_codec_hint_and_uses_stream_codec() {
-    // TrueHD+Atmos relabel case: a TrueHD+Atmos main track the parser mislabeled
-    // "AC-3 2.0" (a compat-core hint bound to the wrong stream). The hint
-    // contradicts the stream's real codec → discard it, use the stream's own.
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::TrueHd,
-        AudioChannels::Surround71,
-        "eng",
-    )])];
-    let labels = vec![audio_label(1, "eng", "AC-3 2.0", "")];
-    apply_labels(&labels, &mut titles);
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "Dolby TrueHD 7.1");
-    } else {
-        panic!("expected audio stream");
-    }
-}
-
-#[test]
-fn apply_unshuffles_cross_labeled_streams() {
-    // Cross-bound hints case: hints fully cross-bound — a TrueHD stream wears "AC-3 5.1"
-    // and a DD+ stream wears "TrueHD 5.1". Each is corrected from its own
-    // stream codec, eliminating the shuffle.
-    let mut titles = vec![title_with(vec![
-        audio(0x1100, Codec::TrueHd, AudioChannels::Surround51, "eng"),
-        audio(0x1101, Codec::Ac3Plus, AudioChannels::Surround51, "spa"),
-    ])];
-    let labels = vec![
-        audio_label(1, "eng", "AC-3 5.1", ""),
-        audio_label(2, "spa", "TrueHD 5.1", ""),
-    ];
-    apply_labels(&labels, &mut titles);
-    let got: Vec<String> = titles[0]
-        .streams
-        .iter()
-        .filter_map(|s| {
-            if let Stream::Audio(a) = s {
-                Some(a.label.to_string())
-            } else {
-                None
+fn a_secondary_dts_express_track_keeps_its_name() {
+    for (secondary, want) in [
+        (true, "DTS Express 2.0"),
+        (false, "DTS-HD High Resolution 2.0"),
+    ] {
+        for hint in [Some("DTS Express"), Some("DTS-HD Secondary 2.0"), None] {
+            let stream = Stream::Audio(AudioStream {
+                secondary,
+                ..audio_stream(0x1A00, Codec::DtsHdHr)
+            });
+            let labels: Vec<_> = hint
+                .map(|h| audio_label(1, "eng", h, ""))
+                .into_iter()
+                .collect();
+            let mut title = applied(&labels, vec![stream]);
+            if hint.is_some() {
+                assert_eq!(audio_labels(&title), [want], "{hint:?}");
             }
-        })
-        .collect();
-    assert_eq!(got, vec!["Dolby TrueHD 5.1", "Dolby Digital Plus 5.1"]);
-}
-
-#[test]
-fn apply_keeps_consistent_richer_atmos_hint() {
-    // A DD+ Atmos stream legitimately labeled "Dolby Atmos" — the hint is
-    // richer than the spec codec yet consistent with it, so it's kept.
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::Ac3Plus,
-        AudioChannels::Surround51,
-        "eng",
-    )])];
-    let labels = vec![audio_label(1, "eng", "Dolby Atmos", "")];
-    apply_labels(&labels, &mut titles);
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "Dolby Atmos");
-    } else {
-        panic!("expected audio stream");
+            fill_defaults(std::slice::from_mut(&mut title));
+            assert_eq!(audio_labels(&title), [want], "{hint:?}, defaults filled");
+        }
     }
 }
 
+// A purpose is a field and never text; the name a parser read stands in when there is none.
 #[test]
-fn apply_keeps_consistent_dtsx_hint_on_dts_hd_ma() {
-    // DTS:X rides a DTS-HD MA core just as Atmos rides TrueHD. A correctly
-    // authored "DTS:X" hint on a DtsHdMa stream is richer than the spec
-    // codec yet consistent, so it's kept verbatim, not regenerated.
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::DtsHdMa,
-        AudioChannels::Surround71,
-        "eng",
-    )])];
-    let labels = vec![audio_label(1, "eng", "DTS:X", "")];
-    apply_labels(&labels, &mut titles);
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "DTS:X");
-    } else {
-        panic!("expected audio stream");
+fn a_purpose_or_else_the_name_reaches_the_audio_track() {
+    use LabelPurpose::{Commentary, Descriptive, Normal};
+    let none = LabelQualifier::None;
+    for (name, purpose, qualifier, want) in [
+        ("", Commentary, none, ("", Commentary)),
+        ("Commentary by Director", Commentary, none, ("", Commentary)),
+        ("Director's Cut", Normal, none, ("Director's Cut", Normal)),
+        (
+            "",
+            Normal,
+            LabelQualifier::DescriptiveService,
+            ("", Descriptive),
+        ),
+    ] {
+        let label = StreamLabel {
+            name: name.into(),
+            purpose,
+            qualifier,
+            ..audio_label(1, "eng", "", "")
+        };
+        let title = applied(&[label], vec![audio(0x1100, Codec::Ac3, Stereo, "eng")]);
+        assert_eq!((audio_labels(&title)[0], purposes(&title)[0]), want);
     }
 }
 
-#[test]
-fn dtsx_hint_consistent_with_dts_hd_carriers() {
-    use crate::Codec;
-    // The MED fix: a DTS:X hint must now be judged consistent with
-    // its DTS-HD lossless carriers (previously it was rejected,
-    // because says_dts_ma/says_dts_hr were both false for "DTS:X").
-    assert!(codec_hint_consistent("DTS:X", &Codec::DtsHdMa));
-    assert!(codec_hint_consistent("DTS-X 7.1", &Codec::DtsHdHr));
-    assert!(codec_hint_consistent("dtsx", &Codec::DtsHdMa));
-    // A plain DTS stream carries no DTS:X: the hint is a mis-bind, as Atmos is on AC-3.
-    assert!(!codec_hint_consistent("DTS:X", &Codec::Dts));
-    // But a DTS:X hint on a non-DTS stream is a genuine mismatch.
-    assert!(!codec_hint_consistent("DTS:X", &Codec::TrueHd));
-    assert!(!codec_hint_consistent("DTS:X", &Codec::Ac3Plus));
-}
-
-#[test]
-fn apply_normalizes_plain_consistent_hint_to_marketing() {
-    // A DD+ stream whose hint "AC-3+ 5.1" is correct but short-form; a sibling
-    // fallback track uses the marketing form, so a plain (non-richer)
-    // consistent hint is normalized to the stream's own to stay consistent.
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::Ac3Plus,
-        AudioChannels::Surround51,
-        "fra",
-    )])];
-    let labels = vec![audio_label(1, "fra", "AC-3+ 5.1", "")];
-    apply_labels(&labels, &mut titles);
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "Dolby Digital Plus 5.1");
-    } else {
-        panic!("expected audio stream");
-    }
-}
-
-#[test]
-fn apply_sets_purpose_on_audio_commentary() {
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::Ac3,
-        AudioChannels::Stereo,
-        "eng",
-    )])];
-    let labels = vec![StreamLabel {
-        stream_id: None,
-        stream_number: 1,
-        stream_type: StreamLabelType::Audio,
-        language: "eng".into(),
-        name: String::new(),
-        purpose: LabelPurpose::Commentary,
-        qualifier: LabelQualifier::None,
-        codec_hint: String::new(),
-        variant: String::new(),
-    }];
-    apply_labels(&labels, &mut titles);
-
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.purpose, LabelPurpose::Commentary);
-        // Label stays empty: no codec/variant; purpose is conveyed
-        // structurally, NOT as English text.
-        assert_eq!(a.label, "");
-    } else {
-        panic!("expected audio stream");
-    }
-}
-
-#[test]
-fn apply_uses_name_fallback_only_for_normal_purpose() {
-    // Name fallback fires when purpose=Normal and codec/variant are empty.
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::TrueHd,
-        AudioChannels::Surround71,
-        "eng",
-    )])];
-    let labels = vec![StreamLabel {
-        stream_id: None,
-        stream_number: 1,
-        stream_type: StreamLabelType::Audio,
-        language: "eng".into(),
-        name: "Director's Cut Edition".into(),
-        purpose: LabelPurpose::Normal,
-        qualifier: LabelQualifier::None,
-        codec_hint: String::new(),
-        variant: String::new(),
-    }];
-    apply_labels(&labels, &mut titles);
-
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "Director's Cut Edition");
-    } else {
-        panic!("expected audio stream");
-    }
-}
-
-#[test]
-fn apply_name_fallback_suppressed_for_non_normal_purpose() {
-    // Name fallback must NOT fire when purpose != Normal — the
-    // CLI is responsible for rendering purpose text.
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::Ac3,
-        AudioChannels::Stereo,
-        "eng",
-    )])];
-    let labels = vec![StreamLabel {
-        stream_id: None,
-        stream_number: 1,
-        stream_type: StreamLabelType::Audio,
-        language: "eng".into(),
-        name: "Commentary by Director".into(),
-        purpose: LabelPurpose::Commentary,
-        qualifier: LabelQualifier::None,
-        codec_hint: String::new(),
-        variant: String::new(),
-    }];
-    apply_labels(&labels, &mut titles);
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "", "label must not contain English purpose text");
-        assert_eq!(a.purpose, LabelPurpose::Commentary);
-    }
-}
-
-#[test]
-fn apply_sets_qualifier_on_subtitle_sdh() {
-    let mut titles = vec![title_with(vec![subtitle(0x1200, "eng")])];
-    let labels = vec![StreamLabel {
-        stream_id: None,
-        stream_number: 1,
-        stream_type: StreamLabelType::Subtitle,
-        language: "eng".into(),
-        name: String::new(),
-        purpose: LabelPurpose::Normal,
-        qualifier: LabelQualifier::Sdh,
-        codec_hint: String::new(),
-        variant: String::new(),
-    }];
-    apply_labels(&labels, &mut titles);
-
-    if let Stream::Subtitle(s) = &titles[0].streams[0] {
-        assert_eq!(s.qualifier, LabelQualifier::Sdh);
-        // SDH doesn't flip the `forced` flag.
-        assert!(!s.forced);
-    } else {
-        panic!("expected subtitle");
-    }
-}
-
-#[test]
-fn apply_flips_forced_flag_on_subtitle_forced_qualifier() {
-    let mut titles = vec![title_with(vec![subtitle(0x1200, "eng")])];
-    let labels = vec![StreamLabel {
-        stream_id: None,
-        stream_number: 1,
-        stream_type: StreamLabelType::Subtitle,
-        language: "eng".into(),
-        name: String::new(),
-        purpose: LabelPurpose::Normal,
-        qualifier: LabelQualifier::Forced,
-        codec_hint: String::new(),
-        variant: String::new(),
-    }];
-    apply_labels(&labels, &mut titles);
-    if let Stream::Subtitle(s) = &titles[0].streams[0] {
-        assert_eq!(s.qualifier, LabelQualifier::Forced);
-        assert!(s.forced);
-    }
-}
-
+// Audio and subtitle streams have a count of their own: audio 2 is not the second stream.
 #[test]
 fn apply_indexes_streams_by_type_separately() {
-    // Audio and subtitle each have their own 1-based index; an
-    // Audio #2 label maps to the 2nd audio stream, not the 2nd
-    // stream overall (which could be a subtitle).
-    let mut titles = vec![title_with(vec![
-        video(),
-        audio(0x1100, Codec::TrueHd, AudioChannels::Surround51, "eng"),
-        subtitle(0x1200, "eng"),
-        audio(0x1101, Codec::Ac3, AudioChannels::Stereo, "fra"),
-    ])];
-    let labels = vec![
+    let labels = [
         audio_label(1, "eng", "Dolby Atmos", ""),
         audio_label(2, "fra", "Dolby Digital", ""),
-        StreamLabel {
-            stream_id: None,
-            stream_number: 1,
-            stream_type: StreamLabelType::Subtitle,
-            language: "eng".into(),
-            name: String::new(),
-            purpose: LabelPurpose::Normal,
-            qualifier: LabelQualifier::Sdh,
-            codec_hint: String::new(),
-            variant: String::new(),
-        },
+        sub_label(1, "eng", Sdh),
     ];
-    apply_labels(&labels, &mut titles);
-
-    // Audio #1
-    if let Stream::Audio(a) = &titles[0].streams[1] {
-        assert_eq!(a.label, "Dolby Atmos");
-    }
-    // Audio #2 (4th stream overall). The plain "Dolby Digital" hint is
-    // consistent with the AC-3 stream but carries no channel info, so it's
-    // normalized to the stream's own uniform descriptor.
-    if let Stream::Audio(a) = &titles[0].streams[3] {
-        assert_eq!(a.label, "Dolby Digital 2.0");
-    }
-    // Subtitle #1
-    if let Stream::Subtitle(s) = &titles[0].streams[2] {
-        assert_eq!(s.qualifier, LabelQualifier::Sdh);
-    }
+    let title = applied(
+        &labels,
+        vec![
+            audio(0x1100, Codec::TrueHd, Surround51, "eng"),
+            subtitle(0x1200, "eng"),
+            audio(0x1101, Codec::Ac3, Stereo, "fra"),
+        ],
+    );
+    assert_eq!(audio_labels(&title), ["Dolby Atmos", "Dolby Digital 2.0"]);
+    assert_eq!(qualifiers(&title), [Sdh]);
 }
 
 #[test]
 fn apply_ignores_labels_for_nonexistent_streams() {
-    // A label for stream #99 with no matching stream is a no-op.
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::TrueHd,
-        AudioChannels::Surround51,
-        "eng",
-    )])];
-    let labels = vec![audio_label(99, "fra", "Dolby Digital", "")];
-    apply_labels(&labels, &mut titles);
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "", "label must be untouched");
+    for labels in [vec![], vec![audio_label(99, "fra", "Dolby Digital", "")]] {
+        let title = applied(
+            &labels,
+            vec![audio(0x1100, Codec::TrueHd, Surround51, "eng")],
+        );
+        assert_eq!(audio_labels(&title), [""]);
     }
 }
 
-// Cross-playlist mis-binding this module's two-tier binding stops: ordinal numbering would
-// put Forced on different PIDs per sibling playlist.
+// By the bare slot number a subtitle label binds only when it and the stream state the same
+// language, an audio label when they do not contradict: unlabelled beats mislabelled.
 #[test]
-fn forced_label_follows_the_pid_not_the_ordinal_across_sibling_playlists() {
-    // Six slots: three plain, a commentary subtitle, then two forced.
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::None),
-        sub_label(2, "spa", LabelQualifier::None),
-        sub_label(3, "fra", LabelQualifier::None),
-        sub_label(4, "eng", LabelQualifier::None),
-        sub_label(5, "spa", LabelQualifier::Forced),
-        sub_label(6, "fra", LabelQualifier::Forced),
-    ];
-    // The default rip target enumerates a seventh stream (0x12A4, a full
-    // English track) in the middle; its sibling does not.
-    let mut titles = vec![
-        title_on_clip(
-            "00801.mpls",
-            "00294",
-            vec![
-                subtitle(0x12A0, "eng"),
-                subtitle(0x12A1, "spa"),
-                subtitle(0x12A2, "fra"),
-                subtitle(0x12A3, "eng"),
-                subtitle(0x12A4, "eng"),
-                subtitle(0x12A5, "spa"),
-                subtitle(0x12A6, "fra"),
-            ],
-        ),
-        title_on_clip(
-            "00040.mpls",
-            "00294",
-            vec![
-                subtitle(0x12A0, "eng"),
-                subtitle(0x12A1, "spa"),
-                subtitle(0x12A2, "fra"),
-                subtitle(0x12A3, "eng"),
-                subtitle(0x12A5, "spa"),
-                subtitle(0x12A6, "fra"),
-            ],
-        ),
-    ];
-    apply_labels(&labels, &mut titles);
+fn ordinal_binding_drops_a_label_the_stream_language_does_not_confirm() {
+    let none = LabelQualifier::None;
+    let labels = [sub_label(1, "eng", none), sub_label(2, "fra", Forced)];
+    let title = applied(&labels, subtitles(&["eng", "spa"]));
+    assert_eq!(qualifiers(&title), [none, none]);
+    for (language, want) in [("eng", Forced), ("", none)] {
+        let title = applied(&[sub_label(1, "eng", Forced)], subtitles(&[language]));
+        assert_eq!(qualifiers(&title), [want], "{language:?}");
+    }
 
-    assert_eq!(
-        sub_state(&titles[0]),
+    let mut labels = [audio_label(1, "eng", "", ""), audio_label(2, "fra", "", "")];
+    labels[1].purpose = LabelPurpose::Commentary;
+    let title = applied(
+        &labels,
         vec![
-            (0x12A0, false, LabelQualifier::None),
-            (0x12A1, false, LabelQualifier::None),
-            (0x12A2, false, LabelQualifier::None),
-            (0x12A3, false, LabelQualifier::None),
-            // The extra stream the label list never described: untouched,
-            // and above all NOT forced.
-            (0x12A4, false, LabelQualifier::None),
-            (0x12A5, true, LabelQualifier::Forced),
-            (0x12A6, true, LabelQualifier::Forced),
+            audio(0x1100, Codec::TrueHd, Surround51, "eng"),
+            audio(0x1101, Codec::Ac3, Stereo, "spa"),
         ],
     );
-    // Same two PIDs forced in the sibling — the flags now agree.
-    assert_eq!(
-        sub_state(&titles[1]),
-        vec![
-            (0x12A0, false, LabelQualifier::None),
-            (0x12A1, false, LabelQualifier::None),
-            (0x12A2, false, LabelQualifier::None),
-            (0x12A3, false, LabelQualifier::None),
-            (0x12A5, true, LabelQualifier::Forced),
-            (0x12A6, true, LabelQualifier::Forced),
-        ],
-    );
+    assert_eq!(purposes(&title), [LabelPurpose::Normal; 2]);
 }
 
-// No anchor: ordinal fallback drops a label whose language contradicts the stream —
-// unlabelled beats mislabelled `forced`.
+// A hint may name its codec in many ways, and each stream takes only its own family's.
 #[test]
-fn ordinal_binding_drops_a_subtitle_label_that_contradicts_the_stream_language() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::None),
-        sub_label(2, "fra", LabelQualifier::Forced),
+fn a_codec_hint_is_consistent_with_its_own_codec_family() {
+    use Codec::{Ac3, Ac3Plus, Dts, DtsHdHr, DtsHdMa, Lpcm, TrueHd};
+    let table: [(&str, &[Codec], &[Codec]); 26] = [
+        ("True HD 7.1", &[TrueHd], &[Ac3]),
+        ("Dolby Digital", &[Ac3], &[Ac3Plus, Dts, Lpcm]),
+        ("AC-3 5.1", &[Ac3], &[TrueHd]),
+        ("Dolby Digital Plus", &[Ac3Plus], &[Ac3]),
+        ("E-AC-3", &[Ac3Plus], &[]),
+        ("EAC3 5.1", &[Ac3Plus], &[Ac3]),
+        ("AC3+ 5.1", &[Ac3Plus], &[Ac3]),
+        ("DD+", &[Ac3Plus], &[]),
+        ("Écoute dd+", &[Ac3Plus], &[Ac3]),
+        ("DTS", &[Dts], &[DtsHdMa, DtsHdHr]),
+        ("DTS-HD MA", &[DtsHdMa], &[]),
+        ("Master Audio", &[DtsHdMa], &[DtsHdHr, Ac3]),
+        ("DTS-HD HR", &[DtsHdHr], &[]),
+        ("High Resolution", &[DtsHdHr], &[DtsHdMa]),
+        ("LPCM 7.1", &[Lpcm], &[]),
+        ("LPCM", &[], &[TrueHd, Ac3]),
+        ("PCM", &[Lpcm], &[Ac3]),
+        // Object audio fits the codecs that carry it, unless the hint names the other carrier.
+        ("Atmos", &[TrueHd, Ac3Plus], &[DtsHdMa, Dts]),
+        ("LPCM Atmos", &[TrueHd], &[]),
+        ("Dolby Digital Plus Atmos", &[Ac3Plus], &[TrueHd]),
+        ("Dolby TrueHD Atmos", &[TrueHd], &[Ac3Plus]),
+        ("DTS:X", &[DtsHdMa], &[Dts, TrueHd, Ac3Plus]),
+        ("DTS-X 7.1", &[DtsHdHr], &[]),
+        ("dtsx", &[DtsHdMa], &[]),
+        // No codec named, no contradiction.
+        ("", &[TrueHd, Ac3, Lpcm], &[]),
+        ("Commentary", &[TrueHd, Ac3, Dts], &[]),
     ];
-    let mut titles = vec![title_with(vec![
-        subtitle(0x12A0, "eng"),
-        subtitle(0x12A1, "spa"),
-    ])];
-    apply_labels(&labels, &mut titles);
-    assert_eq!(
-        sub_state(&titles[0]),
-        vec![
-            (0x12A0, false, LabelQualifier::None),
-            (0x12A1, false, LabelQualifier::None),
-        ],
-    );
-}
-
-/// The same guard on the audio side: a label whose language contradicts
-/// the stream is not applied, so a shifted list cannot move `Commentary`
-/// onto a main dialogue track.
-#[test]
-fn ordinal_binding_drops_an_audio_label_that_contradicts_the_stream_language() {
-    let mut titles = vec![title_with(vec![
-        audio(0x1100, Codec::TrueHd, AudioChannels::Surround51, "eng"),
-        audio(0x1101, Codec::Ac3, AudioChannels::Stereo, "spa"),
-    ])];
-    let labels = vec![
-        audio_label(1, "eng", "", ""),
-        StreamLabel {
-            stream_id: None,
-            stream_number: 2,
-            stream_type: StreamLabelType::Audio,
-            language: "fra".into(),
-            name: String::new(),
-            purpose: LabelPurpose::Commentary,
-            qualifier: LabelQualifier::None,
-            codec_hint: String::new(),
-            variant: String::new(),
-        },
-    ];
-    apply_labels(&labels, &mut titles);
-    if let Stream::Audio(a) = &titles[0].streams[1] {
-        assert_eq!(a.purpose, LabelPurpose::Normal);
-    } else {
-        panic!("expected audio stream");
+    for (hint, fits, contradicts) in table {
+        for codec in fits {
+            assert!(codec_hint_consistent(hint, codec), "{hint:?} on {codec:?}");
+        }
+        for codec in contradicts {
+            assert!(!codec_hint_consistent(hint, codec), "{hint:?} on {codec:?}");
+        }
     }
 }
 
-// A single agreeing stream is not evidence: every disc has some
-// one-audio clip whose language matches label #1, so it must not anchor.
-#[test]
-fn a_single_stream_title_cannot_anchor_the_label_list() {
-    let labels = vec![sub_label(1, "eng", LabelQualifier::Sdh)];
-    let titles = vec![title_on_clip(
-        "01241.mpls",
-        "00294",
-        vec![subtitle(0x12A4, "eng")],
-    )];
-    assert_eq!(
-        find_anchor(
-            &VendorSlots::of(&labels),
-            &titles,
-            StreamLabelType::Subtitle
-        ),
-        None,
-    );
-}
-
-#[test]
-fn apply_empty_labels_does_not_touch_streams() {
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::TrueHd,
-        AudioChannels::Surround51,
-        "eng",
-    )])];
-    apply_labels(&[], &mut titles);
-    if let Stream::Audio(a) = &titles[0].streams[0] {
-        assert_eq!(a.label, "");
-    }
-}
-
-// ── codec_hint_consistent hardening ───────────────────────────────────────
-
-/// Spec: "Dolby Digital" (AC-3) hint is consistent ONLY with AC-3 streams;
-/// NOT with DD+ or TrueHD.
-/// Mutation: accept "Dolby Digital" as consistent with AC-3+ → DD+ mislabeled.
-#[test]
-fn codec_hint_consistent_ac3_not_confused_with_ddp() {
-    assert!(codec_hint_consistent("Dolby Digital", &Codec::Ac3));
-    assert!(codec_hint_consistent("AC-3 5.1", &Codec::Ac3));
-    assert!(!codec_hint_consistent("Dolby Digital", &Codec::Ac3Plus));
-    assert!(!codec_hint_consistent("AC-3 5.1", &Codec::TrueHd));
-}
-
-/// Spec: "Dolby Digital Plus" (AC-3+) is consistent with DD+ streams,
-/// NOT with plain AC-3.
-/// Mutation: merge DD and DD+ into one family check → mismatch undetected.
-#[test]
-fn codec_hint_consistent_ddp_not_confused_with_ac3() {
-    assert!(codec_hint_consistent("Dolby Digital Plus", &Codec::Ac3Plus));
-    assert!(codec_hint_consistent("E-AC-3", &Codec::Ac3Plus));
-    assert!(codec_hint_consistent("DD+", &Codec::Ac3Plus));
-    assert!(!codec_hint_consistent("Dolby Digital Plus", &Codec::Ac3));
-}
-
-/// Spec: "DTS" hint consistent with DTS streams, NOT DTS-HD families.
-/// Mutation: treat bare "DTS" hint as consistent with DtsHdMa → mismatch.
-#[test]
-fn codec_hint_consistent_dts_families_distinguished() {
-    assert!(codec_hint_consistent("DTS", &Codec::Dts));
-    assert!(!codec_hint_consistent("DTS", &Codec::DtsHdMa));
-    assert!(!codec_hint_consistent("DTS", &Codec::DtsHdHr));
-    assert!(codec_hint_consistent("DTS-HD MA", &Codec::DtsHdMa));
-    assert!(codec_hint_consistent("DTS-HD HR", &Codec::DtsHdHr));
-}
-
-/// Spec: "LPCM" hint consistent only with Lpcm codec.
-/// Mutation: make PCM consistent with all → mismatch undetected.
-#[test]
-fn codec_hint_consistent_lpcm() {
-    assert!(codec_hint_consistent("LPCM 7.1", &Codec::Lpcm));
-    assert!(codec_hint_consistent("PCM", &Codec::Lpcm));
-    assert!(!codec_hint_consistent("LPCM", &Codec::TrueHd));
-    assert!(!codec_hint_consistent("LPCM", &Codec::Ac3));
-}
-
-/// Spec: empty codec hint → consistent (no assertion = no contradiction).
-/// Mutation: return false for empty hint → streams with no hint lose their label.
-#[test]
-fn codec_hint_consistent_empty_hint() {
-    assert!(codec_hint_consistent("", &Codec::TrueHd));
-    assert!(codec_hint_consistent("", &Codec::Ac3));
-    assert!(codec_hint_consistent("", &Codec::Lpcm));
-}
-
-/// Spec: a pure-editorial hint (e.g. "Commentary") names no codec family
-/// and is therefore consistent with any codec stream.
-/// Mutation: parse "commentary" and return false → editorial labels discarded.
-#[test]
-fn codec_hint_consistent_editorial_hint_no_codec() {
-    assert!(codec_hint_consistent("Commentary", &Codec::TrueHd));
-    assert!(codec_hint_consistent("Commentary", &Codec::Ac3));
-    assert!(codec_hint_consistent("Commentary", &Codec::Dts));
-}
-
-/// Spec: codec_hint_adds_detail only returns true for Atmos and DTS:X.
-/// Mutation: return true for all hints → plain hints kept verbatim, no normalization.
 #[test]
 fn codec_hint_adds_detail_atmos_and_dtsx_only() {
-    assert!(codec_hint_adds_detail("Dolby Atmos"));
-    assert!(codec_hint_adds_detail("DTS:X"));
-    assert!(codec_hint_adds_detail("DTS-X 7.1"));
-    assert!(codec_hint_adds_detail("dtsx"));
-    assert!(!codec_hint_adds_detail("Dolby TrueHD"));
-    assert!(!codec_hint_adds_detail("DTS-HD Master Audio"));
-    assert!(!codec_hint_adds_detail("Dolby Digital Plus 5.1"));
-    assert!(!codec_hint_adds_detail(""));
-}
-
-// ── codec_hint_consistent: chained-OR boundary hardening. Each test
-// below isolates ONE `||` synonym clause so weakening it to `&&`
-// changes the verdict. Isolates the "true hd" (space form) synonym.
-#[test]
-fn codec_hint_consistent_truehd_space_synonym() {
-    assert!(codec_hint_consistent("True HD 7.1", &Codec::TrueHd));
-    assert!(!codec_hint_consistent("True HD 7.1", &Codec::Ac3));
-}
-
-// Isolates the "ac3+" (no-hyphen) synonym in says_ddp; must not fall
-// through to the plain-AC3 says_ac3 check.
-#[test]
-fn codec_hint_consistent_ddp_ac3_plus_no_hyphen_synonym() {
-    assert!(codec_hint_consistent("AC3+ 5.1", &Codec::Ac3Plus));
-    assert!(!codec_hint_consistent("AC3+ 5.1", &Codec::Ac3));
-}
-
-// Isolates the "eac3" synonym in says_ddp, last clause before
-// "digital plus"/"dd+".
-#[test]
-fn codec_hint_consistent_ddp_eac3_synonym() {
-    assert!(codec_hint_consistent("EAC3 5.1", &Codec::Ac3Plus));
-    assert!(!codec_hint_consistent("EAC3 5.1", &Codec::Ac3));
-}
-
-// Isolates the "pcm" (no "lpcm") synonym in says_lpcm.
-#[test]
-fn codec_hint_consistent_lpcm_bare_pcm_synonym() {
-    assert!(codec_hint_consistent("PCM", &Codec::Lpcm));
-    assert!(!codec_hint_consistent("PCM", &Codec::Ac3));
-}
-
-// Isolates says_dts_ma || says_dts_hr inside names_family.
-#[test]
-fn codec_hint_consistent_names_family_dts_ma_alone() {
-    assert!(!codec_hint_consistent("Master Audio", &Codec::Ac3));
-    assert!(codec_hint_consistent("Master Audio", &Codec::DtsHdMa));
-}
-
-// Isolates the Codec::TrueHd atmos arm: Atmos with a family that is not the other carrier.
-#[test]
-fn codec_hint_consistent_truehd_arm_atmos_alone() {
-    assert!(codec_hint_consistent("LPCM Atmos", &Codec::TrueHd));
-}
-
-// Spec: Codec::Dts is consistent ONLY when says_dts is true, not via any other named
-// family.
-#[test]
-fn codec_hint_consistent_dts_arm_not_bypassed() {
-    assert!(!codec_hint_consistent("Dolby Digital", &Codec::Dts));
-}
-
-// Spec: Codec::Lpcm is consistent ONLY when says_lpcm is true (same
-// bypass failure mode as the Dts arm above).
-#[test]
-fn codec_hint_consistent_lpcm_arm_not_bypassed() {
-    assert!(!codec_hint_consistent("Dolby Digital", &Codec::Lpcm));
-}
-
-// ── provenance: which labels may be reached by counting ────────────────
-
-/// An MPLS/CLPI-derived label naming clip `clip`, PID `pid`, sitting at
-/// slot `num` of its own playlist's table.
-fn derived_sub(clip: &str, pid: u16, num: u16, lang: &str) -> StreamLabel {
-    StreamLabel {
-        stream_id: Some(StreamId {
-            clip_id: clip.into(),
-            pid,
-        }),
-        ..sub_label(num, lang, LabelQualifier::None)
+    for hint in ["Dolby Atmos", "DTS:X", "DTS-X 7.1", "dtsx"] {
+        assert!(codec_hint_adds_detail(hint), "{hint}");
     }
-}
-
-fn derived_audio(clip: &str, pid: u16, num: u16, lang: &str, codec: &str) -> StreamLabel {
-    StreamLabel {
-        stream_id: Some(StreamId {
-            clip_id: clip.into(),
-            pid,
-        }),
-        ..audio_label(num, lang, codec, "")
-    }
-}
-
-// Spec: a label that names its own stream is never reachable through the slot lookup
-// (different coordinate systems).
-#[test]
-fn slot_lookup_never_returns_a_label_that_names_its_own_stream() {
-    let labels = vec![
-        derived_sub("00002", 0x1200, 1, "fra"),
-        sub_label(1, "eng", LabelQualifier::Sdh),
-    ];
-    let vendor = VendorSlots::of(&labels);
-    let found = vendor
-        .label(StreamLabelType::Subtitle, 1)
-        .expect("slot 1 is vendor's");
-    assert_eq!(found.language, "eng");
-    assert_eq!(found.qualifier, LabelQualifier::Sdh);
-}
-
-// Spec: the derived floor does not vote on which title anchors the vendor list, and cannot
-// VETO the title that does.
-#[test]
-fn the_derived_floor_cannot_veto_the_anchor() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::Sdh),
-        sub_label(2, "fra", LabelQualifier::Forced),
-        derived_sub("00050", 0x1202, 3, "spa"),
-    ];
-    let titles = vec![title_on_clip(
-        "00800.mpls",
-        "00800",
-        vec![
-            subtitle(0x12A0, "eng"),
-            subtitle(0x12A1, "fra"),
-            subtitle(0x12A2, "deu"),
-        ],
-    )];
-    assert_eq!(
-        find_anchor(
-            &VendorSlots::of(&labels),
-            &titles,
-            StreamLabelType::Subtitle
-        ),
-        Some(0),
-        "the feature reproduces every slot the VENDOR named"
-    );
-}
-
-// Spec: among titles the vendor list admits, the one that CONFIRMS more of it wins —
-// silence is not evidence, size alone must not win.
-#[test]
-fn the_anchor_is_the_title_that_confirms_most_of_the_list() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::Sdh),
-        sub_label(2, "fra", LabelQualifier::Forced),
-    ];
-    let titles = vec![
-        // Longer, but says nothing: compatible with anything, confirms none.
-        title_on_clip(
-            "00050.mpls",
-            "00050",
-            vec![
-                subtitle(0x1200, ""),
-                subtitle(0x1201, ""),
-                subtitle(0x1202, ""),
-            ],
-        ),
-        // Shorter, but reproduces the list.
-        title_on_clip(
-            "00800.mpls",
-            "00800",
-            vec![subtitle(0x12A0, "eng"), subtitle(0x12A1, "fra")],
-        ),
-    ];
-    assert_eq!(
-        find_anchor(
-            &VendorSlots::of(&labels),
-            &titles,
-            StreamLabelType::Subtitle
-        ),
-        Some(1)
-    );
-}
-
-// Spec: a vendor qualifier does not leak via ordinal fallback onto a different physical
-// stream (same ordinal, different clip).
-#[test]
-fn a_vendor_qualifier_does_not_leak_onto_a_featurettes_own_stream() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::Sdh),
-        sub_label(2, "fra", LabelQualifier::None),
-        // The floor names the featurette's single subtitle.
-        derived_sub("00076", 0x1200, 1, "eng"),
-    ];
-    let mut titles = vec![
-        title_on_clip(
-            "00800.mpls",
-            "00082",
-            vec![subtitle(0x12A0, "eng"), subtitle(0x12A1, "fra")],
-        ),
-        title_on_clip("00451.mpls", "00076", vec![subtitle(0x1200, "eng")]),
-    ];
-    apply_labels(&labels, &mut titles);
-    assert_eq!(
-        sub_state(&titles[0]),
-        vec![
-            (0x12A0, false, LabelQualifier::Sdh),
-            (0x12A1, false, LabelQualifier::None)
-        ],
-        "the feature IS the table the list describes and keeps its SDH"
-    );
-    assert_eq!(
-        sub_state(&titles[1]),
-        vec![(0x1200, false, LabelQualifier::None)],
-        "the featurette's own stream is not the feature's subtitle 1"
-    );
-}
-
-/// A title that plays SEVERAL clips in order — the shape the anchor's
-/// PID facts are harvested from.
-fn title_on_clips(playlist: &str, clip_ids: &[&str], streams: Vec<Stream>) -> DiscTitle {
-    DiscTitle {
-        selection_evidence: Default::default(),
-        playlist: playlist.into(),
-        clips: clip_ids
-            .iter()
-            .map(|id| crate::Clip {
-                marks_on_pes_clock: true,
-                feed_span: None,
-                clip_id: (*id).into(),
-                in_time: 0,
-                out_time: 0,
-                duration_secs: 3600.0,
-                source_packets: 0,
-            })
-            .collect(),
-        ..title_with(streams)
-    }
-}
-
-// Record, as the title scan does, that the STN of `supplier` lists every stream of the title
-// `playlist`, which goes on to play `next`.
-fn record_supplier(kept: &mut Playlists, playlist: &str, supplier: &[u8; 5], next: &[u8; 5]) {
-    let one = [(0x1100, 0x81, "eng")];
-    let items = [(supplier, 3600, &one[..]), (next, 3600, &one[..])];
-    let mpls = crate::test_util::bluray::build_mpls_items(&items);
-    kept.keep_title(playlist, &crate::mpls::parse(&mpls).expect("mpls"));
-}
-
-// Spec: the anchor proves a (clip, PID) fact only for the clip whose STN supplied the
-// stream, never every clip it plays.
-#[test]
-fn an_anchor_proves_pids_only_for_the_clip_its_table_came_from() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::Sdh),
-        sub_label(2, "fra", LabelQualifier::None),
-    ];
-    let mut kept = Playlists::default();
-    record_supplier(&mut kept, "00800.mpls", b"00082", b"00090");
-    let mut titles = vec![
-        // The anchor: clip 00082's STN supplied its streams; it merely CONTINUES into 00090.
-        title_on_clips(
-            "00800.mpls",
-            &["00082", "00090"],
-            vec![subtitle(0x1200, "eng"), subtitle(0x1201, "fra")],
-        ),
-        // Sibling playlist over the anchor's SECOND clip; reuses PID 0x1200
-        // (PIDs are only unique within a clip) but is Spanish, so the
-        // anchor's English SDH slot doesn't describe it.
-        title_on_clips("00451.mpls", &["00090"], vec![subtitle(0x1200, "spa")]),
-        // On the supplying clip the fact holds, language stated or not.
-        title_on_clips("00452.mpls", &["00082"], vec![subtitle(0x1200, "")]),
-    ];
-    super::apply_labels(&labels, &mut titles, &kept);
-
-    assert_eq!(
-        sub_state(&titles[0]),
-        vec![
-            (0x1200, false, LabelQualifier::Sdh),
-            (0x1201, false, LabelQualifier::None)
-        ],
-        "the anchor itself keeps the qualifiers the list states for it"
-    );
-    assert_eq!(
-        sub_state(&titles[1]),
-        vec![(0x1200, false, LabelQualifier::None)],
-        "a PID in a clip the anchor's table never described is not that \
-             table's stream 1"
-    );
-    assert_eq!(
-        sub_state(&titles[2]),
-        vec![(0x1200, false, LabelQualifier::Sdh)],
-        "the anchor's fact was never recorded: this test proves nothing"
-    );
-}
-
-// Spec: an anchor PID fact reaches a title only through the clip whose STN supplied that
-// title's stream, not any later clip it merely plays.
-#[test]
-fn an_anchor_pid_fact_does_not_reach_a_title_through_a_later_clip() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::Sdh),
-        sub_label(2, "fra", LabelQualifier::None),
-    ];
-    let mut kept = Playlists::default();
-    record_supplier(&mut kept, "00800.mpls", b"00082", b"00090");
-    record_supplier(&mut kept, "00451.mpls", b"00050", b"00082");
-    let mut titles = vec![
-        title_on_clips(
-            "00800.mpls",
-            &["00082", "00090"],
-            vec![subtitle(0x1200, "eng"), subtitle(0x1201, "fra")],
-        ),
-        // Own table is 00050's; it only continues into the anchor's clip 00082.
-        title_on_clips(
-            "00451.mpls",
-            &["00050", "00082"],
-            vec![subtitle(0x1200, "spa")],
-        ),
-        title_on_clips("00452.mpls", &["00082"], vec![subtitle(0x1200, "")]),
-    ];
-    super::apply_labels(&labels, &mut titles, &kept);
-    assert_eq!(
-        sub_state(&titles[1]),
-        vec![(0x1200, false, LabelQualifier::None)]
-    );
-    assert_eq!(
-        sub_state(&titles[2]),
-        vec![(0x1200, false, LabelQualifier::Sdh)],
-        "the anchor's fact was never recorded: this test proves nothing"
-    );
-}
-
-// Spec: a label list whose languages are all empty confirms nothing, so it anchors to no title.
-#[test]
-fn an_all_empty_language_list_anchors_to_no_title() {
-    let labels = vec![
-        sub_label(1, "", LabelQualifier::None),
-        sub_label(2, "", LabelQualifier::None),
-    ];
-    let titles = vec![
-        title_on_clips(
-            "00800.mpls",
-            &["00001"],
-            vec![subtitle(0x1200, "eng"), subtitle(0x1201, "fra")],
-        ),
-        title_on_clips(
-            "00801.mpls",
-            &["00002"],
-            vec![
-                subtitle(0x1200, "eng"),
-                subtitle(0x1201, "fra"),
-                subtitle(0x1202, "spa"),
-            ],
-        ),
-    ];
-    assert_eq!(
-        find_anchor(
-            &VendorSlots::of(&labels),
-            &titles,
-            StreamLabelType::Subtitle
-        ),
-        None
-    );
-}
-
-// Spec: ISO 639-2/B and /T spellings of one language agree.
-#[test]
-fn language_b_and_t_codes_agree() {
-    assert!(languages_compatible("fre", "fra"));
-    assert!(languages_agree("ger", "deu"));
-    assert!(languages_agree("CHI", "zho"));
-    assert!(!languages_agree("fre", "deu"));
-    assert!(!languages_compatible("fre", "deu"));
-}
-
-// Spec: an Atmos hint that names the OTHER carrier is a mis-bind.
-#[test]
-fn atmos_hint_naming_the_other_carrier_is_inconsistent() {
-    assert!(!codec_hint_consistent(
-        "Dolby Digital Plus Atmos",
-        &Codec::TrueHd
-    ));
-    assert!(codec_hint_consistent(
-        "Dolby Digital Plus Atmos",
-        &Codec::Ac3Plus
-    ));
-    assert!(!codec_hint_consistent(
-        "Dolby TrueHD Atmos",
-        &Codec::Ac3Plus
-    ));
-    assert!(codec_hint_consistent("Dolby TrueHD Atmos", &Codec::TrueHd));
-    assert!(codec_hint_consistent("Atmos", &Codec::TrueHd));
-}
-
-// Spec: a vendor codec/variant claim does not follow the ordinal onto a bonus clip that
-// carries a different codec.
-#[test]
-fn a_vendor_codec_claim_does_not_follow_the_ordinal_onto_a_bonus_clip() {
-    // This framework states no codec_hint and puts its descriptor in `name`,
-    // which `apply_labels` falls back to verbatim, so the codec-consistency
-    // guard never runs and cannot catch the mis-binding.
-    let feature_audio = StreamLabel {
-        name: "English Dolby Atmos".into(),
-        ..audio_label(1, "eng", "", "")
-    };
-    let labels = vec![
-        feature_audio,
-        audio_label(2, "eng", "", ""),
-        derived_audio("00020", 0x1100, 1, "eng", "AC-3"),
-    ];
-    let mut titles = vec![
-        title_on_clip(
-            "00001.mpls",
-            "00000",
-            vec![
-                audio(0x1100, Codec::TrueHd, AudioChannels::Surround51, "eng"),
-                audio(0x1101, Codec::Ac3, AudioChannels::Stereo, "eng"),
-            ],
-        ),
-        title_on_clip(
-            "00301.mpls",
-            "00020",
-            vec![audio(0x1100, Codec::Ac3, AudioChannels::Stereo, "eng")],
-        ),
-    ];
-    apply_labels(&labels, &mut titles);
-    let label_of = |t: &DiscTitle, i: usize| match &t.streams[i] {
-        Stream::Audio(a) => a.label.clone(),
-        _ => unreachable!(),
-    };
-    assert_eq!(
-        label_of(&titles[0], 0),
-        "English Dolby Atmos",
-        "the feature keeps the descriptor its own list states"
-    );
-    assert_eq!(
-        label_of(&titles[1], 0),
-        "Dolby Digital 2.0",
-        "the bonus clip describes the stream it actually carries"
-    );
-}
-
-// Spec: a title whose stream count is smaller than the vendor list's highest slot cannot be
-// the table that list describes.
-#[test]
-fn a_title_shorter_than_the_vendor_list_cannot_anchor_it() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::None),
-        sub_label(2, "fra", LabelQualifier::None),
-        sub_label(3, "deu", LabelQualifier::Forced),
-    ];
-    let titles = vec![
-        // Two streams, both confirming their slot: the strongest evidence
-        // on offer, and still not a table with a third slot in it.
-        title_on_clip(
-            "00050.mpls",
-            "00050",
-            vec![subtitle(0x1200, "eng"), subtitle(0x1201, "fra")],
-        ),
-        // Three streams, only the first stating a language — weaker
-        // evidence, but it is the only shape the list can be describing.
-        title_on_clip(
-            "00800.mpls",
-            "00800",
-            vec![
-                subtitle(0x12A0, "eng"),
-                subtitle(0x12A1, ""),
-                subtitle(0x12A2, ""),
-            ],
-        ),
-    ];
-    assert_eq!(
-        find_anchor(
-            &VendorSlots::of(&labels),
-            &titles,
-            StreamLabelType::Subtitle
-        ),
-        Some(1),
-        "only the three-stream title can hold a list whose top slot is 3"
-    );
-}
-
-// Spec: a slot the vendor list never names constrains nothing (these blobs under-yield by
-// design).
-#[test]
-fn an_unnamed_slot_does_not_disqualify_a_title() {
-    // The vendor names slots 1 and 3 only; slot 2 is its silence.
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::Sdh),
-        sub_label(3, "fra", LabelQualifier::Forced),
-    ];
-    let mut titles = vec![title_on_clip(
-        "00800.mpls",
-        "00800",
-        vec![
-            subtitle(0x12A0, "eng"),
-            subtitle(0x12A1, "deu"),
-            subtitle(0x12A2, "fra"),
-        ],
-    )];
-    assert_eq!(
-        find_anchor(
-            &VendorSlots::of(&labels),
-            &titles,
-            StreamLabelType::Subtitle
-        ),
-        Some(0)
-    );
-    apply_labels(&labels, &mut titles);
-    assert_eq!(
-        sub_state(&titles[0]),
-        vec![
-            (0x12A0, false, LabelQualifier::Sdh),
-            (0x12A1, false, LabelQualifier::None),
-            (0x12A2, true, LabelQualifier::Forced),
-        ]
-    );
-}
-
-/// A crafted union of STN tables can hold more streams than a `u16` slot numbers. Slots past
-/// the last one are unnumbered: no overflow, and none wraps round onto a vendor label.
-#[test]
-fn streams_past_the_last_slot_number_take_no_vendor_label() {
-    let n = usize::from(u16::MAX) + 2;
-    let audio_labels = vec![
-        audio_label(1, "eng", "", "First"),
-        audio_label(2, "eng", "", "Second"),
-    ];
-    let one = audio(0x1100, Codec::Ac3, AudioChannels::Surround51, "eng");
-    let mut titles = vec![title_with(vec![one; n])];
-    apply_labels(&audio_labels, &mut titles);
-    let named: Vec<usize> = titles[0]
-        .streams
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| matches!(s, Stream::Audio(a) if !a.label.is_empty()))
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(named, [0, 1]);
-
-    let sub_labels = vec![
-        sub_label(1, "eng", LabelQualifier::Forced),
-        sub_label(2, "eng", LabelQualifier::Forced),
-    ];
-    let mut titles = vec![title_with(vec![subtitle(0x1200, "eng"); n])];
-    apply_labels(&sub_labels, &mut titles);
-    let forced = sub_state(&titles[0]).iter().filter(|s| s.1).count();
-    assert_eq!(forced, 2);
-}
-
-/// A title on several clips whose scan left no record does not say which clip carries a
-/// stream: a label naming the longest, or the first, is not bound as this stream's own.
-#[test]
-fn a_stream_whose_clip_is_unknown_takes_no_label_by_id() {
-    let labels = vec![
-        derived_audio("00001", 0x1100, 1, "eng", "Dolby Atmos"),
-        derived_audio("00002", 0x1100, 1, "eng", "Dolby Atmos"),
-    ];
-    let stream = || audio(0x1100, Codec::TrueHd, AudioChannels::Surround71, "eng");
-    let mut titles = vec![
-        title_on_clips("00800.mpls", &["00001", "00002"], vec![stream()]),
-        title_on_clips("00801.mpls", &["00002", "00002"], vec![stream()]),
-    ];
-    apply_labels(&labels, &mut titles);
-    let label = |t: &DiscTitle| t.audio_streams().next().map(|a| a.label.to_string());
-    assert_eq!(label(&titles[0]).as_deref(), Some(""));
-    assert_eq!(label(&titles[1]).as_deref(), Some("Dolby Atmos"));
-}
-
-// A label for Mandarin and one for the general Chinese code match each other's streams, so a
-// playlist with the two swapped confirms as many slots as the right one. The one whose codes
-// agree directly is the table, however long the other is.
-#[test]
-fn the_anchor_prefers_codes_that_agree_directly_over_a_longer_playlist() {
-    let labels = vec![
-        audio_label(1, "yue", "", "Dub"),
-        audio_label(2, "zho", "", "Commentary"),
-    ];
-    let track = |pid: u16, lang: &str| audio(pid, Codec::Ac3, AudioChannels::Stereo, lang);
-    // `chi` is the /B spelling of `zho`, so it agrees directly.
-    let right = title_on_clip(
-        "00800.mpls",
-        "00001",
-        vec![track(0x1100, "yue"), track(0x1101, "chi")],
-    );
-    let swapped = title_on_clip(
-        "00801.mpls",
-        "00002",
-        vec![
-            track(0x1100, "zho"),
-            track(0x1101, "yue"),
-            track(0x1102, "eng"),
-        ],
-    );
-    for (titles, want) in [
-        (vec![swapped.clone(), right.clone()], 1),
-        (vec![right.clone(), swapped], 0),
+    for hint in [
+        "Dolby TrueHD",
+        "DTS-HD Master Audio",
+        "Dolby Digital Plus 5.1",
+        "",
     ] {
-        assert_eq!(
-            find_anchor(&VendorSlots::of(&labels), &titles, StreamLabelType::Audio),
-            Some(want)
-        );
+        assert!(!codec_hint_adds_detail(hint), "{hint}");
     }
-    // A match through the general code still anchors when nothing agrees better.
-    let general = title_on_clip(
-        "00802.mpls",
-        "00003",
-        vec![track(0x1100, "zho"), track(0x1101, "cmn")],
-    );
-    assert_eq!(
-        find_anchor(
-            &VendorSlots::of(&labels),
-            &[general],
-            StreamLabelType::Audio
-        ),
-        Some(0)
-    );
 }
 
 // The slot index answers as a scan of the list does: the first vendor label of a slot counts,
 // one that names its own stream never does, and the top slot is per type.
 #[test]
 fn the_vendor_slot_index_answers_as_a_scan_of_the_list() {
-    let labels = vec![
-        derived_sub("00002", 0x1200, 9, "fra"),
-        sub_label(2, "eng", LabelQualifier::Sdh),
+    let labels = [
+        named(sub_label(9, "fra", LabelQualifier::None), "00002", 0x1200),
+        named(sub_label(2, "fra", LabelQualifier::None), "00002", 0x1201),
+        sub_label(2, "eng", Sdh),
         sub_label(2, "deu", LabelQualifier::None),
         audio_label(5, "eng", "", ""),
         sub_label(3, "spa", LabelQualifier::None),
@@ -1399,392 +430,361 @@ fn the_vendor_slot_index_answers_as_a_scan_of_the_list() {
             assert_eq!(vendor.position(stream_type, n), scan, "slot {n}");
         }
     }
-    assert_eq!(vendor.position(sub, 2), Some(1));
+    assert_eq!(vendor.position(sub, 2), Some(2));
     assert_eq!(vendor.extent, [5, 3]);
+    // Nor does such a label speak against a title, by its language or by its slot.
+    let titles = [title(
+        "",
+        &["00001"],
+        FEATURE,
+        subtitles(&["eng", "eng", "spa"]),
+    )];
+    assert_eq!(find_anchor(&vendor, &titles, sub), Some(0));
 
     // Labels that all name their own stream anchor nothing.
-    let derived = [derived_sub("00001", 0x1200, 1, "eng")];
-    let title = title_on_clip("00800.mpls", "00001", vec![subtitle(0x1200, "eng"); 2]);
-    assert_eq!(find_anchor(&VendorSlots::of(&derived), &[title], sub), None);
+    let titles = [title("", &["00001"], FEATURE, subtitles(&["eng", "eng"]))];
+    let floor = subtitle_floor(&["00001"], &["eng"]);
+    assert_eq!(find_anchor(&VendorSlots::of(&floor), &titles, sub), None);
 }
 
-/// `label` for the PIDs 0x1100.. of each clip, as the playlist floor names them.
-fn audio_floor(clips: &[&str], langs: &[&str]) -> Vec<StreamLabel> {
-    let mut out = Vec::new();
-    for clip in clips {
-        for (i, lang) in (0u16..).zip(langs) {
-            out.push(derived_audio(clip, 0x1100 + i, i + 1, lang, ""));
-        }
+// The title a list of `(slot, language)` describes, of titles with these subtitle languages.
+#[test]
+fn the_anchor_is_the_title_that_confirms_most_of_the_list() {
+    type Row<'a> = (&'a [(u16, &'a str)], &'a [&'a [&'a str]], Option<usize>);
+    let table: [Row; 8] = [
+        // One agreeing stream is no evidence: some menu clip always has it.
+        (&[(1, "eng")], &[&["eng"]], None),
+        // The longer one contradicts nothing and confirms nothing.
+        (
+            &[(1, "eng"), (2, "fra")],
+            &[&["", "", ""], &["eng", "fra"]],
+            Some(1),
+        ),
+        (
+            &[(1, ""), (2, "")],
+            &[&["eng", "fra"], &["eng", "fra", "spa"]],
+            None,
+        ),
+        // Two streams cannot be a table with a third slot, however well they fit.
+        (
+            &[(1, "eng"), (2, "fra"), (3, "deu")],
+            &[&["eng", "fra"], &["eng", "", ""]],
+            Some(1),
+        ),
+        // A slot the list does not name constrains nothing.
+        (
+            &[(1, "eng"), (3, "fra")],
+            &[&["eng", "deu", "fra"]],
+            Some(0),
+        ),
+        // Codes that agree directly (`chi` is `zho`) beat a match through the general code, in
+        // either order of the titles and however long the other one is.
+        (
+            &[(1, "yue"), (2, "zho")],
+            &[&["zho", "yue", "eng"], &["yue", "chi"]],
+            Some(1),
+        ),
+        (
+            &[(1, "yue"), (2, "zho")],
+            &[&["yue", "chi"], &["zho", "yue", "eng"]],
+            Some(0),
+        ),
+        // Such a match still anchors when nothing agrees better.
+        (&[(1, "yue"), (2, "zho")], &[&["zho", "cmn"]], Some(0)),
+    ];
+    for (labels, titles, want) in table {
+        let list: Vec<_> = labels
+            .iter()
+            .map(|&(slot, lang)| sub_label(slot, lang, LabelQualifier::None))
+            .collect();
+        let discs: Vec<_> = titles
+            .iter()
+            .map(|languages| title("", &["00001"], FEATURE, subtitles(languages)))
+            .collect();
+        let got = find_anchor(&VendorSlots::of(&list), &discs, StreamLabelType::Subtitle);
+        assert_eq!(got, want, "{labels:?} for {titles:?}");
     }
-    out
 }
 
-fn purposes(title: &DiscTitle) -> Vec<LabelPurpose> {
-    title
-        .streams
-        .iter()
-        .filter_map(|s| match s {
-            Stream::Audio(a) => Some(a.purpose),
-            _ => None,
-        })
-        .collect()
+#[test]
+fn a_stream_in_a_slot_the_list_does_not_name_stays_unlabelled() {
+    let labels = [sub_label(1, "eng", Sdh), sub_label(3, "fra", Forced)];
+    // The video takes no slot.
+    let mut streams = vec![Stream::Video(video_stream(0x1011, Codec::H264))];
+    streams.extend(subtitles(&["eng", "deu", "fra"]));
+    let title = applied(&labels, streams);
+    assert_eq!(qualifiers(&title), [Sdh, LabelQualifier::None, Forced]);
+}
+
+// Two playlists of one clip, of which the first lists one stream more, in the middle: what the
+// list says follows the PIDs of the title it describes, not the slot numbers.
+#[test]
+fn forced_label_follows_the_pid_not_the_ordinal_across_sibling_playlists() {
+    let none = LabelQualifier::None;
+    let labels = [
+        sub_label(1, "eng", none),
+        sub_label(2, "spa", none),
+        sub_label(3, "fra", none),
+        sub_label(4, "eng", none),
+        sub_label(5, "spa", Forced),
+        sub_label(6, "fra", Forced),
+    ];
+    let seven = subtitles(&["eng", "spa", "fra", "eng", "eng", "spa", "fra"]);
+    let mut six = seven.clone();
+    six.remove(4);
+    let mut titles = [
+        title("00801.mpls", &["00294"], FEATURE, seven),
+        title("00040.mpls", &["00294"], FEATURE, six),
+    ];
+    apply_labels(&labels, &mut titles);
+    let want = [none, none, none, none, none, Forced, Forced];
+    assert_eq!(qualifiers(&titles[0]), want);
+    assert_eq!(qualifiers(&titles[1]), want[1..]);
+}
+
+// Record, as the title scan does, that the STN of `supplier` lists every stream of the title
+// `playlist`, which goes on to play `next`.
+fn record_supplier(kept: &mut Playlists, playlist: &str, supplier: &[u8; 5], next: &[u8; 5]) {
+    let one = [(0x1100, 0x81, "eng")];
+    let items = [(supplier, 3600, &one[..]), (next, 3600, &one[..])];
+    let mpls = crate::mpls::parse(&build_mpls_items(&items)).expect("mpls");
+    kept.keep_title(playlist, &mpls);
+}
+
+// A PID is only unique within a clip: what the described title proves about one holds for the
+// clip that supplied its streams, in the titles that clip supplied too.
+#[test]
+fn an_anchor_proves_pids_only_for_the_clip_its_table_came_from() {
+    let none = LabelQualifier::None;
+    let labels = [sub_label(1, "eng", Sdh), sub_label(2, "fra", none)];
+    let mut kept = Playlists::default();
+    record_supplier(&mut kept, "00800.mpls", b"00082", b"00090");
+    record_supplier(&mut kept, "00451.mpls", b"00050", b"00082");
+    for (playlist, clips, language, want) in [
+        // The clip the described title only goes on to play.
+        ("00450.mpls", &["00090"][..], "spa", none),
+        // A title that only goes on to play the supplying clip.
+        ("00451.mpls", &["00050", "00082"], "spa", none),
+        // On the supplying clip the fact holds, language stated or not.
+        ("00452.mpls", &["00082"], "", Sdh),
+    ] {
+        let feature = subtitles(&["eng", "fra"]);
+        let mut titles = [
+            title("00800.mpls", &["00082", "00090"], FEATURE, feature),
+            title(playlist, clips, FEATURE, subtitles(&[language])),
+        ];
+        super::apply_labels(&labels, &mut titles, &kept);
+        assert_eq!(qualifiers(&titles[0]), [Sdh, none]);
+        assert_eq!(qualifiers(&titles[1]), [want], "{playlist}");
+    }
+}
+
+// What the list says does not follow the slot number onto a clip the floor names.
+#[test]
+fn a_vendor_label_does_not_leak_onto_a_bonus_clips_own_stream() {
+    let none = LabelQualifier::None;
+    let mut labels = vec![sub_label(1, "eng", Sdh), sub_label(2, "fra", none)];
+    labels.extend(subtitle_floor(&["00076"], &["eng"]));
+    let mut titles = [
+        title(
+            "00800.mpls",
+            &["00082"],
+            FEATURE,
+            subtitles(&["eng", "fra"]),
+        ),
+        title("00451.mpls", &["00076"], FEATURE, subtitles(&["eng"])),
+    ];
+    apply_labels(&labels, &mut titles);
+    assert_eq!(qualifiers(&titles[0]), [Sdh, none]);
+    assert_eq!(qualifiers(&titles[1]), [none]);
+
+    // A framework that puts the codec in the name: no check of a hint can catch it there.
+    let atmos = StreamLabel {
+        name: "English Dolby Atmos".into(),
+        ..audio_label(1, "eng", "", "")
+    };
+    let labels = [
+        atmos,
+        audio_label(2, "eng", "", ""),
+        named(audio_label(1, "eng", "AC-3", ""), "00020", 0x1100),
+    ];
+    let feature = vec![
+        audio(0x1100, Codec::TrueHd, Surround51, "eng"),
+        audio(0x1101, Codec::Ac3, Stereo, "eng"),
+    ];
+    let bonus = vec![audio(0x1100, Codec::Ac3, Stereo, "eng")];
+    let mut titles = [
+        title("00001.mpls", &["00000"], FEATURE, feature),
+        title("00301.mpls", &["00020"], FEATURE, bonus),
+    ];
+    apply_labels(&labels, &mut titles);
+    assert_eq!(audio_labels(&titles[0])[0], "English Dolby Atmos");
+    assert_eq!(audio_labels(&titles[1]), ["Dolby Digital 2.0"]);
+}
+
+/// A crafted union of STN tables can hold more streams than a `u16` slot numbers. Slots past
+/// the last one are unnumbered: no overflow, and none wraps round onto a vendor label.
+#[test]
+fn streams_past_the_last_slot_number_take_no_vendor_label() {
+    let n = usize::from(u16::MAX) + 2;
+    let labels = [
+        audio_label(1, "eng", "", "First"),
+        audio_label(2, "eng", "", "Second"),
+        sub_label(1, "eng", Forced),
+        sub_label(2, "eng", Forced),
+    ];
+    let title = applied(
+        &labels,
+        vec![audio(0x1100, Codec::Ac3, Surround51, "eng"); n],
+    );
+    let got = audio_labels(&title);
+    let (first, rest) = got.split_at(2);
+    assert!(first.iter().all(|l| !l.is_empty()) && rest.iter().all(|l| l.is_empty()));
+
+    let title = applied(&labels, vec![subtitle(0x1200, "eng"); n]);
+    let forced = qualifiers(&title).iter().filter(|&&q| q == Forced).count();
+    assert_eq!(forced, 2);
+}
+
+/// A title on several clips whose scan left no record does not say which clip carries a
+/// stream: a label naming the longest, or the first, is not bound as this stream's own.
+#[test]
+fn a_stream_whose_clip_is_unknown_takes_no_label_by_id() {
+    let labels = ["00001", "00002"]
+        .map(|clip| named(audio_label(1, "eng", "Dolby Atmos", ""), clip, 0x1100));
+    for (clips, want) in [
+        (["00001", "00002"], ""),
+        (["00002", "00002"], "Dolby Atmos"),
+    ] {
+        let stream = audio(0x1100, Codec::TrueHd, Surround71, "eng");
+        let mut titles = [title("00800.mpls", &clips, FEATURE, vec![stream])];
+        apply_labels(&labels, &mut titles);
+        assert_eq!(audio_labels(&titles[0]), [want]);
+    }
 }
 
 // eng, fra, eng: the third track's codec and channels tell two films apart.
 fn eng_fra_eng(third: Codec, channels: AudioChannels) -> Vec<Stream> {
     vec![
-        audio(0x1100, Codec::TrueHd, AudioChannels::Surround51, "eng"),
-        audio(0x1101, Codec::Ac3, AudioChannels::Surround51, "fra"),
+        audio(0x1100, Codec::TrueHd, Surround51, "eng"),
+        audio(0x1101, Codec::Ac3, Surround51, "fra"),
         audio(0x1102, third, channels, "eng"),
     ]
 }
 
-fn commentary_list() -> Vec<StreamLabel> {
-    vec![
-        audio_label(1, "eng", "", ""),
-        audio_label(2, "fra", "", ""),
-        StreamLabel {
-            purpose: LabelPurpose::Commentary,
-            ..audio_label(3, "eng", "", "")
-        },
-    ]
-}
-
-#[test]
-fn a_descriptive_service_audio_label_is_descriptive() {
-    let labels = vec![StreamLabel {
-        qualifier: LabelQualifier::DescriptiveService,
-        ..audio_label(1, "eng", "", "")
-    }];
-    let mut titles = vec![title_with(vec![audio(
-        0x1100,
-        Codec::Ac3,
-        AudioChannels::Stereo,
-        "eng",
-    )])];
-    apply_labels(&labels, &mut titles);
-    assert_eq!(purposes(&titles[0]), [LabelPurpose::Descriptive]);
-}
-
-#[test]
-fn a_feature_with_one_subtitle_keeps_its_vendor_sdh() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::Sdh),
-        derived_sub("00001", 0x1200, 1, "eng"),
-    ];
-    let mut titles = vec![title_on_clip(
-        "00800.mpls",
-        "00001",
-        vec![subtitle(0x1200, "eng")],
-    )];
-    apply_labels(&labels, &mut titles);
-    assert_eq!(
-        sub_state(&titles[0]),
-        [(0x1200, false, LabelQualifier::Sdh)]
-    );
-}
-
-#[test]
-fn both_cuts_keep_the_commentary() {
-    let mut labels = commentary_list();
-    labels.extend(audio_floor(&["00001", "00002"], &["eng", "fra", "eng"]));
-    let cut = || eng_fra_eng(Codec::Ac3, AudioChannels::Stereo);
-    let mut titles = vec![
-        title_on_clip("00800.mpls", "00001", cut()),
-        title_on_clip("00801.mpls", "00002", cut()),
-    ];
-    apply_labels(&labels, &mut titles);
-    for t in &titles {
-        assert_eq!(purposes(t)[2], LabelPurpose::Commentary, "{}", t.playlist);
+// A list whose last track is the commentary, and the floor of `clips`.
+fn commentary_list(languages: &[&str], clips: &[&str]) -> Vec<StreamLabel> {
+    let slots = || (1u16..).zip(languages);
+    let mut labels: Vec<_> = slots()
+        .map(|(slot, lang)| audio_label(slot, lang, "", ""))
+        .collect();
+    labels.last_mut().expect("a track").purpose = LabelPurpose::Commentary;
+    for clip in clips {
+        let floor = slots()
+            .map(|(slot, lang)| named(audio_label(slot, lang, "", ""), clip, 0x1100 + slot - 1));
+        labels.extend(floor);
     }
+    labels
 }
 
+// Another cut of the feature and an episode under a "play all" are the same table; a second film
+// with the same languages and another track layout is not.
 #[test]
-fn an_episode_under_a_play_all_gets_the_labels() {
+fn every_title_with_the_described_table_keeps_the_commentary() {
+    use LabelPurpose::{Commentary, Normal};
     let clips = ["00001", "00002", "00003", "00004"];
-    let mut labels = commentary_list();
-    labels.extend(audio_floor(&clips, &["eng", "fra", "eng"]));
-    let table = || eng_fra_eng(Codec::Ac3, AudioChannels::Stereo);
-    let mut titles = vec![
-        title_on_clips("00800.mpls", &clips, table()),
-        DiscTitle {
-            duration_secs: 1800.0,
-            ..title_on_clip("00804.mpls", "00004", table())
-        },
-    ];
-    apply_labels(&labels, &mut titles);
-    assert_eq!(purposes(&titles[1])[2], LabelPurpose::Commentary);
-}
-
-#[test]
-fn an_undetermined_language_is_not_a_contradiction() {
-    assert!(languages_compatible("eng", "und"));
-    assert!(languages_compatible("UND", "fra"));
-    assert!(!languages_agree("und", "und"));
-}
-
-// Labels `eng SDH, fra`, a 7000 s feature and a 300 s extra with the same languages.
-#[test]
-fn a_short_extra_with_the_same_languages_is_not_the_feature() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::Sdh),
-        sub_label(2, "fra", LabelQualifier::None),
-        derived_sub("00001", 0x1200, 1, "eng"),
-        derived_sub("00001", 0x1201, 2, "fra"),
-        derived_sub("00002", 0x1200, 1, "eng"),
-        derived_sub("00002", 0x1201, 2, "fra"),
-    ];
-    let table = || vec![subtitle(0x1200, "eng"), subtitle(0x1201, "fra")];
-    let mut titles = vec![
-        DiscTitle {
-            duration_secs: 7000.0,
-            ..title_on_clip("00800.mpls", "00001", table())
-        },
-        DiscTitle {
-            duration_secs: 300.0,
-            ..title_on_clip("00900.mpls", "00002", table())
-        },
-    ];
-    apply_labels(&labels, &mut titles);
-    assert_eq!(sub_state(&titles[1])[0].2, LabelQualifier::None);
-}
-
-#[test]
-fn a_menu_clip_does_not_take_the_features_single_label() {
-    let labels = vec![
-        sub_label(1, "eng", LabelQualifier::Sdh),
-        derived_sub("00002", 0x1200, 1, "eng"),
-    ];
-    let mut titles = vec![
-        title_on_clip("00800.mpls", "00001", vec![subtitle(0x1200, "spa")]),
-        DiscTitle {
-            duration_secs: 60.0,
-            ..title_on_clip("00900.mpls", "00002", vec![subtitle(0x1200, "eng")])
-        },
-    ];
-    apply_labels(&labels, &mut titles);
-    assert_eq!(sub_state(&titles[1])[0].2, LabelQualifier::None);
-}
-
-// Same languages, another track layout: not another cut of the feature.
-#[test]
-fn a_second_film_with_the_same_languages_keeps_its_own_labels() {
-    let mut labels = commentary_list();
-    labels.extend(audio_floor(&["00001", "00002"], &["eng", "fra", "eng"]));
-    let mut titles = vec![
-        title_on_clip(
-            "00800.mpls",
-            "00001",
-            eng_fra_eng(Codec::Ac3, AudioChannels::Stereo),
+    let labels = commentary_list(&["eng", "fra", "eng"], &clips);
+    let table = || eng_fra_eng(Codec::Ac3, Stereo);
+    let film = eng_fra_eng(Codec::DtsHdMa, Surround51);
+    let feature = || title("00800.mpls", &["00001"], FEATURE, table());
+    let play_all = title("00800.mpls", &clips, FEATURE, table());
+    for (first, second, want) in [
+        (
+            feature(),
+            title("00801.mpls", &["00002"], FEATURE, table()),
+            Commentary,
         ),
-        DiscTitle {
-            duration_secs: 7000.0,
-            ..title_on_clip(
-                "00801.mpls",
-                "00002",
-                eng_fra_eng(Codec::DtsHdMa, AudioChannels::Surround51),
-            )
-        },
-    ];
-    apply_labels(&labels, &mut titles);
-    assert_eq!(purposes(&titles[1])[2], LabelPurpose::Normal);
-}
-
-#[test]
-fn featurettes_do_not_take_the_features_single_label_from_one_another() {
-    let clips = ["00001", "00002", "00003", "00004"];
-    let mut labels = vec![sub_label(1, "eng", LabelQualifier::Sdh)];
-    for clip in clips {
-        labels.push(derived_sub(clip, 0x1200, 1, "eng"));
-    }
-    let featurette = |playlist: &str, clip: &str| DiscTitle {
-        duration_secs: 600.0,
-        ..title_on_clip(
-            playlist,
-            clip,
-            vec![
-                subtitle(0x1200, "eng"),
-                subtitle(0x1201, "fra"),
-                subtitle(0x1202, "spa"),
-            ],
-        )
-    };
-    let mut titles = vec![
-        title_on_clip("00800.mpls", "00001", vec![subtitle(0x1200, "eng")]),
-        featurette("00901.mpls", "00002"),
-        featurette("00902.mpls", "00003"),
-        featurette("00903.mpls", "00004"),
-    ];
-    apply_labels(&labels, &mut titles);
-    let got: Vec<_> = titles.iter().map(|t| sub_state(t)[0].2).collect();
-    let none = LabelQualifier::None;
-    assert_eq!(got, [LabelQualifier::Sdh, none, none, none]);
-}
-
-#[test]
-fn no_title_takes_a_label_the_feature_contradicts() {
-    let clips = ["00001", "00002", "00003", "00004"];
-    let mut labels = vec![sub_label(1, "eng", LabelQualifier::Sdh)];
-    for clip in clips {
-        labels.push(derived_sub(clip, 0x1200, 1, "eng"));
-    }
-    let featurette = |playlist: &str, clip: &str| DiscTitle {
-        duration_secs: 600.0,
-        ..title_on_clip(
-            playlist,
-            clip,
-            vec![
-                subtitle(0x1200, "eng"),
-                subtitle(0x1201, "fra"),
-                subtitle(0x1202, "spa"),
-            ],
-        )
-    };
-    let mut titles = vec![
-        title_on_clip("00800.mpls", "00001", vec![subtitle(0x1200, "spa")]),
-        featurette("00901.mpls", "00002"),
-        featurette("00902.mpls", "00003"),
-        featurette("00903.mpls", "00004"),
-    ];
-    apply_labels(&labels, &mut titles);
-    let got: Vec<_> = titles.iter().map(|t| sub_state(t)[0].2).collect();
-    assert_eq!(got, [LabelQualifier::None; 4]);
-}
-
-#[test]
-fn a_variant_without_a_hint_keeps_the_codec() {
-    for (codec, want) in [
-        (Codec::Ac3, "(Canadian) Dolby Digital 5.1"),
-        // TrueHD channels are corrected later, and this text is not.
-        (Codec::TrueHd, "(Canadian) Dolby TrueHD"),
+        (
+            play_all,
+            title("00804.mpls", &["00004"], 1800.0, table()),
+            Commentary,
+        ),
+        (
+            feature(),
+            title("00802.mpls", &["00002"], 7000.0, film),
+            Normal,
+        ),
     ] {
-        let mut titles = vec![title_with(vec![audio(
-            0x1100,
-            codec,
-            AudioChannels::Surround51,
-            "fra",
-        )])];
-        apply_labels(&[audio_label(1, "fra", "", "Canadian")], &mut titles);
-        let Stream::Audio(a) = &titles[0].streams[0] else {
-            panic!("expected audio stream");
-        };
-        assert_eq!(a.label, want);
+        let mut titles = [first, second];
+        apply_labels(&labels, &mut titles);
+        assert_eq!(purposes(&titles[0])[2], Commentary);
+        assert_eq!(purposes(&titles[1])[2], want, "{}", titles[1].playlist);
     }
 }
 
 // A menu loop of one track that outlasts the feature.
 #[test]
 fn a_long_loop_does_not_take_the_features_labels() {
-    let mut labels = vec![
-        audio_label(1, "eng", "", ""),
-        audio_label(2, "fra", "", ""),
-        audio_label(3, "spa", "", ""),
-        audio_label(4, "eng", "", ""),
-    ];
-    labels[3].purpose = LabelPurpose::Commentary;
-    let track = |pid, language| audio(pid, Codec::Ac3, AudioChannels::Stereo, language);
-    let mut titles = vec![
-        DiscTitle {
-            duration_secs: 14404.0,
-            ..title_on_clip("00900.mpls", "00002", vec![track(0x1100, "eng")])
-        },
-        DiscTitle {
-            duration_secs: 6454.0,
-            ..title_on_clip(
-                "00800.mpls",
-                "00001",
-                vec![
-                    track(0x1100, "eng"),
-                    track(0x1101, "fra"),
-                    track(0x1102, "spa"),
-                    track(0x1103, "eng"),
-                ],
-            )
-        },
+    let languages = ["eng", "fra", "spa", "eng"];
+    let labels = commentary_list(&languages, &[]);
+    let track = |(pid, language)| audio(pid, Codec::Ac3, Stereo, language);
+    let feature = (0x1100..).zip(languages).map(track).collect();
+    let mut titles = [
+        title(
+            "00900.mpls",
+            &["00002"],
+            14404.0,
+            vec![track((0x1100, "eng"))],
+        ),
+        title("00800.mpls", &["00001"], 6454.0, feature),
     ];
     apply_labels(&labels, &mut titles);
     assert_eq!(purposes(&titles[1])[3], LabelPurpose::Commentary);
     assert_eq!(purposes(&titles[0]), [LabelPurpose::Normal]);
 }
 
+// `eng SDH` belongs to the feature alone: no extra takes it, from the feature or from another
+// extra, and nobody does when the feature contradicts it.
 #[test]
-fn a_variant_beside_a_codec_hint_states_no_provisional_layout() {
-    for (codec, hint, want) in [
-        (Codec::TrueHd, "TrueHD", "(US) Dolby TrueHD"),
-        (Codec::TrueHd, "AC-3", "(US) Dolby TrueHD"),
-        (Codec::Lpcm, "LPCM", "(US) LPCM"),
-        (Codec::Ac3, "Dolby Digital", "(US) Dolby Digital 5.1"),
+fn an_extra_does_not_take_the_features_sdh() {
+    let none = LabelQualifier::None;
+    let three = ["eng", "fra", "spa"];
+    for (slots, feature, extra, secs, want) in [
+        (&["eng"][..], &["eng"][..], None, 0.0, Sdh),
+        // An extra with the languages of the feature.
+        (
+            &["eng", "fra"],
+            &["eng", "fra"],
+            Some(&["eng", "fra"][..]),
+            300.0,
+            Sdh,
+        ),
+        // A menu clip.
+        (&["eng"], &["spa"], Some(&["eng"]), 60.0, none),
+        // Featurettes alike.
+        (&["eng"], &["eng"], Some(&three), 600.0, Sdh),
+        (&["eng"], &["spa"], Some(&three), 600.0, none),
     ] {
-        let mut titles = vec![title_with(vec![audio(
-            0x1100,
-            codec,
-            AudioChannels::Surround51,
-            "eng",
-        )])];
-        apply_labels(&[audio_label(1, "eng", hint, "US")], &mut titles);
-        let Stream::Audio(a) = &titles[0].streams[0] else {
-            panic!("expected audio stream");
-        };
-        assert_eq!(a.label, want, "{hint}");
-    }
-}
-
-#[test]
-fn a_secondary_dts_express_track_keeps_its_name() {
-    for (secondary, want) in [
-        (true, "DTS Express 2.0"),
-        (false, "DTS-HD High Resolution 2.0"),
-    ] {
-        let mut stream = audio(0x1A00, Codec::DtsHdHr, AudioChannels::Stereo, "eng");
-        if let Stream::Audio(a) = &mut stream {
-            a.secondary = secondary;
+        let clips = ["00001", "00002", "00003", "00004"];
+        let mut labels: Vec<_> = (1..)
+            .zip(slots)
+            .map(|(slot, lang)| sub_label(slot, lang, none))
+            .collect();
+        labels[0].qualifier = Sdh;
+        labels.extend(subtitle_floor(&clips, slots));
+        let mut titles = vec![title(
+            "00800.mpls",
+            &clips[..1],
+            FEATURE,
+            subtitles(feature),
+        )];
+        if let Some(languages) = extra {
+            let on = |clip| title("00900.mpls", &[clip], secs, subtitles(languages));
+            titles.extend(clips[1..].iter().copied().map(on));
         }
-        let mut titles = vec![title_with(vec![stream])];
-        apply_labels(&[audio_label(1, "eng", "DTS Express", "")], &mut titles);
-        let Stream::Audio(a) = &titles[0].streams[0] else {
-            panic!("expected audio stream");
-        };
-        assert_eq!(a.label, want, "secondary: {secondary}");
-    }
-}
-
-#[test]
-fn a_dtsx_hint_does_not_name_a_plain_dts_track() {
-    let stream = audio(0x1100, Codec::Dts, AudioChannels::Surround51, "eng");
-    let mut titles = vec![title_with(vec![stream])];
-    apply_labels(&[audio_label(1, "eng", "dtsx", "")], &mut titles);
-    let Stream::Audio(a) = &titles[0].streams[0] else {
-        panic!("expected audio stream");
-    };
-    assert_eq!(a.label, "DTS 5.1");
-}
-
-#[test]
-fn a_secondary_dts_express_track_is_named_without_a_framework_hint() {
-    for (secondary, want) in [
-        (true, "DTS Express 2.0"),
-        (false, "DTS-HD High Resolution 2.0"),
-    ] {
-        for labels in [
-            vec![audio_label(1, "eng", "DTS-HD Secondary 2.0", "")],
-            Vec::new(),
-        ] {
-            let mut stream = audio(0x1A00, Codec::DtsHdHr, AudioChannels::Stereo, "eng");
-            if let Stream::Audio(a) = &mut stream {
-                a.secondary = secondary;
-            }
-            let mut titles = vec![title_with(vec![stream])];
-            apply_labels(&labels, &mut titles);
-            fill_defaults(&mut titles);
-            let Stream::Audio(a) = &titles[0].streams[0] else {
-                panic!("expected audio stream");
-            };
-            assert_eq!(
-                a.label,
-                want,
-                "secondary: {secondary}, hints: {}",
-                labels.len()
-            );
-        }
+        apply_labels(&labels, &mut titles);
+        let got: Vec<_> = titles.iter().map(|t| qualifiers(t)[0]).collect();
+        assert_eq!(got[0], want, "{feature:?}");
+        assert!(got[1..].iter().all(|&q| q == none), "{extra:?}: {got:?}");
     }
 }

@@ -1,5 +1,8 @@
-//! Writes the files of three discs to the folder it is given, each encrypted file with the same
-//! file decrypted beside it: what a library must read. `run.sh` makes images of them.
+//! Writes the files of test discs to the folder it is given, each encrypted file with the same
+//! file decrypted beside it: what a library must read. `run.sh` makes images of them. A second
+//! folder has a clean film to make two more of.
+
+mod film;
 
 use aacs::content::{ALIGNED_UNIT_LEN, cpi_cleared, encrypt_unit};
 use aacs::hddvd::{encrypt_file, encrypt_pack};
@@ -23,8 +26,11 @@ const TITLES: [(u32, [u8; 16]); 2] = [(1, [0xD1; 16]), (5, [0xD5; 16])];
 const PLAYLIST: &str = "VPLST000.XPL";
 
 fn main() -> io::Result<()> {
-    let out = env::args_os().nth(1).ok_or(io::ErrorKind::InvalidInput)?;
-    let out = Out(out.into());
+    let mut args = env::args_os().skip(1);
+    let out = Out(args.next().ok_or(io::ErrorKind::InvalidInput)?.into());
+    if let Some(clean) = args.next() {
+        film::discs(&out, Path::new(&clean))?;
+    }
     dvd(&out)?;
     let blu_ray = blu_ray(&out)?;
     image(&out, "bd", "bd250.iso")?;
@@ -100,19 +106,7 @@ fn unit(key: &[u8; 16], seed: u8) -> (Vec<u8>, Vec<u8>) {
 // A disc whose two streams have a key each. Returns the hash that names it in a key file.
 fn blu_ray(out: &Out) -> io::Result<String> {
     extras(out, "bd")?;
-    let vuk = derive_vuk(&MEDIA, &VOLUME_ID);
-    let sealed = UNITS.map(|key| made::sealed_key(&vuk, &key));
-    let mut units = made::unit_key_ro(AacsVersion::V10, &sealed, &[1, 2]);
-    // libaacs takes a file of 2048 bytes or fewer for a damaged one.
-    units.resize(4096, 0);
-    out.put("bd/AACS/Unit_Key_RO.inf", &units)?;
-    let mut mkb = made::mkb(68, &PROCESSING, &MEDIA);
-    mkb.resize(1 << 20, 0);
-    out.put("bd/AACS/MKB_RO.inf", &mkb)?;
-    for n in 1..=2 {
-        let usage = made::cps_unit_usage([0x03, 0x10], 1, 0);
-        out.put(&format!("bd/AACS/CPSUnit0000{n}.cci"), &usage)?;
-    }
+    let hash = aacs_files(out, "bd")?;
     for (key, n) in UNITS.iter().zip(1..) {
         let (mut stream, mut plain) = (Vec::new(), Vec::new());
         for seed in 0..100 {
@@ -122,6 +116,24 @@ fn blu_ray(out: &Out) -> io::Result<String> {
         }
         out.put(&format!("bd/BDMV/STREAM/0000{n}.m2ts"), &stream)?;
         out.put(&format!("plain/0000{n}.m2ts"), &plain)?;
+    }
+    Ok(hash)
+}
+
+// The folder `AACS` of a Blu-ray with a key for each of two titles. Returns its hash.
+fn aacs_files(out: &Out, disc: &str) -> io::Result<String> {
+    let vuk = derive_vuk(&MEDIA, &VOLUME_ID);
+    let sealed = UNITS.map(|key| made::sealed_key(&vuk, &key));
+    let mut units = made::unit_key_ro(AacsVersion::V10, &sealed, &[1, 2]);
+    // libaacs takes a file of 2048 bytes or fewer for a damaged one.
+    units.resize(4096, 0);
+    out.put(&format!("{disc}/AACS/Unit_Key_RO.inf"), &units)?;
+    let mut mkb = made::mkb(68, &PROCESSING, &MEDIA);
+    mkb.resize(1 << 20, 0);
+    out.put(&format!("{disc}/AACS/MKB_RO.inf"), &mkb)?;
+    for n in 1..=2 {
+        let usage = made::cps_unit_usage([0x03, 0x10], 1, 0);
+        out.put(&format!("{disc}/AACS/CPSUnit0000{n}.cci"), &usage)?;
     }
     Ok(hex(&disc_hash(&units)))
 }

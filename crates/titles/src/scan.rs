@@ -32,7 +32,7 @@ pub fn scan<R: SectorRead + ?Sized>(mut reader: &mut R, fs: &UdfFs) -> Result<Sc
         playlists: Playlists::default(),
     };
     if fs.find_dir("/BDMV").is_some() {
-        scan.titles = bluray::scan_bluray_titles(&mut reader, fs, &mut scan.playlists)?;
+        (scan.titles, scan.playlists) = bluray::scan_bluray_titles(&mut reader, fs)?;
     } else if fs.find_dir("/HVDVD_TS").is_some() {
         scan.content_format = ContentFormat::MpegPs;
         scan.titles = hddvd::scan_hddvd_titles(&mut reader, fs)?;
