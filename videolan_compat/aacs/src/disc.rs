@@ -1,7 +1,7 @@
 //! An open disc: its AACS files, and the way from the keys of the user to those of its content.
 
 use aacs::derive::{self, derive_media_key_from_dk, derive_media_key_from_pk};
-use aacs::inf::{self, Aacs2Cert, ContentCert, UnitKeyFile};
+use aacs::inf::{self, ContentCert, UnitKeyFile};
 use aacs::keydb::{DiscKeys, KeyDb};
 use aacs::mkb::{self, AacsVersion, Revoked};
 use aacs::{cci, hddvd};
@@ -116,7 +116,6 @@ pub struct Disc {
     /// The SHA-1 of the key file.
     pub id: Option<[u8; 20]>,
     pub cert: Option<ContentCert>,
-    pub cert2: Option<Aacs2Cert>,
     pub units: Option<UnitKeyFile>,
     hd_dvd: bool,
     mkb_version: Option<u32>,
@@ -147,7 +146,6 @@ impl Disc {
         let cert = ["AACS/Content000.cer", "AACS/Content001.cer"];
         if let Some(cert) = cert.iter().find_map(|name| self.files.read(name)) {
             self.cert = inf::parse_content_cert(&cert);
-            self.cert2 = inf::parse_aacs2_cert(&cert);
         }
         let version = self.version();
         let units = self.either("Unit_Key_RO.inf", |data| {

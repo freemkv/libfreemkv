@@ -39,7 +39,7 @@ fn bd_cert(units: u16) -> Vec<u8> {
 #[test]
 fn a_certificate_gives_its_id_and_the_bdj_root_hash() {
     let cert = parse_content_cert(&bd_cert(2)).unwrap();
-    assert_eq!(cert.id, Some([1, 2, 3, 4, 5, 6]));
+    assert_eq!(cert.id, [1, 2, 3, 4, 5, 6]);
     assert_eq!(cert.bdj_root_hash, Some(HASH));
     // All zero: the disc has no BD-J root certificate.
     let mut none = bd_cert(2);
@@ -53,17 +53,12 @@ fn a_hash_is_read_only_from_a_section_of_the_known_layout() {
     let whole = bd_cert(1);
     for len in 20..whole.len() {
         let cert = parse_content_cert(&whole[..len]).unwrap();
-        assert_eq!(cert.id, Some([1, 2, 3, 4, 5, 6]));
+        assert_eq!(cert.id, [1, 2, 3, 4, 5, 6]);
         assert_eq!(cert.bdj_root_hash.is_some(), len >= 68, "{len}");
     }
     let mut other = bd_cert(1);
     other[25] += 1;
     assert_eq!(parse_content_cert(&other).unwrap().bdj_root_hash, None);
-    // No published layout of an AACS 2 certificate: unknown, not guessed.
-    let mut uhd = bd_cert(1);
-    uhd[0] = 0x10;
-    let cert = parse_content_cert(&uhd).unwrap();
-    assert_eq!((cert.id, cert.bdj_root_hash), (None, None));
 }
 
 #[test]
@@ -72,14 +67,22 @@ fn an_aacs_2_certificate_gives_its_id_and_bdj_root() {
     cert[0] = 0x10;
     cert[14..20].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
     cert[25] = 102;
-    let none = parse_aacs2_cert(&cert).expect("certificate");
-    assert_eq!((none.id, none.bdj_root_hash), ([1, 2, 3, 4, 5, 6], None));
+    let hashes = |cert: &[u8]| {
+        let cert = parse_content_cert(cert).expect("certificate");
+        assert_eq!(cert.id, [1, 2, 3, 4, 5, 6]);
+        (cert.bdj_root_hash, cert.bdj_root_hash_v2)
+    };
+    assert_eq!(hashes(&cert), (None, None), "zeros are no hash");
     cert[60..92].fill(0xC7);
-    let with = parse_aacs2_cert(&cert).expect("certificate");
-    assert_eq!(with.bdj_root_hash, Some([0xC7; 32]));
+    assert_eq!(hashes(&cert), (None, Some([0xC7; 32])));
+    for len in 20..92 {
+        assert_eq!(hashes(&cert[..len]), (None, None), "{len}");
+    }
     cert[25] = 65;
-    assert_eq!(parse_aacs2_cert(&cert), Some(none), "no room for a hash");
-    cert[0] = 0;
-    assert_eq!(parse_aacs2_cert(&cert), None, "AACS 1");
-    assert_eq!(parse_aacs2_cert(&cert[..19]), None);
+    assert_eq!(hashes(&cert), (None, None), "no room for a hash");
+    // The layout of AACS 1 says nothing here, and the other way round.
+    let mut old = bd_cert(3);
+    assert_eq!(hashes(&old), (Some(HASH), None));
+    old[0] = 0x10;
+    assert_eq!(hashes(&old).0, None);
 }

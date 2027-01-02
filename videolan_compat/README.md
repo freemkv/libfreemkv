@@ -60,85 +60,92 @@ For libaacs alone there is another way on every system: libbluray loads the libr
   drive that has to be logged in to.
 - **Needs a drive**: the answer is only in a drive, so it says that there is none.
 
-Each has a test in `src/tests.rs` of its folder. [`tests`](tests) runs the same programs with
-VideoLAN's libraries and with ours and compares every byte, also through libdvdread and libbluray.
+Each has a test of our own in `src/tests.rs` of its folder. **Compared** means that
+[`tests`](tests) also gives the same program VideoLAN's library and ours, and every byte and every
+answer is the same. Where that says nothing about a case, the last column names it.
 
 ### dvdcss
 
-| Function | | |
-|---|---|---|
-| `dvdcss_open` | Without a drive | |
-| `dvdcss_open_stream` | Works | |
-| `dvdcss_close` | Works | |
-| `dvdcss_seek` | Works | The key is worked out from the title's data |
-| `dvdcss_read` | Works | |
-| `dvdcss_readv` | Works | |
-| `dvdcss_error` | Works | |
-| `dvdcss_is_scrambled` | Without a drive | 1, as an image does not say |
-| `dvdcss_get_encryption_type` | Needs a drive | 0 |
+| Function | | Compared | |
+|---|---|---|---|
+| `dvdcss_open` | Without a drive | Yes | |
+| `dvdcss_open_stream` | Works | Yes | |
+| `dvdcss_close` | Works | Yes | |
+| `dvdcss_seek` | Works | Yes | The key is worked out from the title's data |
+| `dvdcss_read` | Works | Yes | |
+| `dvdcss_readv` | Works | Yes | |
+| `dvdcss_error` | Works | No | The texts are our own |
+| `dvdcss_is_scrambled` | Without a drive | Yes | 1, as an image does not say |
+| `dvdcss_get_encryption_type` | Needs a drive | Yes | 0 |
 
 ### udfread
 
-| Function | |
-|---|---|
-| `udfread_init` | Works |
-| `udfread_select_partition` | Works |
-| `udfread_set_log` | Works |
-| `udfread_set_log_level` | Works |
-| `udfread_open` | Works |
-| `udfread_open_input` | Works |
-| `udfread_close` | Works |
-| `udfread_get_volume_id` | Works |
-| `udfread_get_volume_set_id` | Works |
-| `udfread_opendir` | Works |
-| `udfread_opendir_at` | Works |
-| `udfread_readdir` | Works |
-| `udfread_rewinddir` | Works |
-| `udfread_closedir` | Works |
-| `udfread_file_open` | Works |
-| `udfread_file_openat` | Works |
-| `udfread_file_close` | Works |
-| `udfread_file_size` | Works |
-| `udfread_file_lba` | Works |
-| `udfread_read_blocks` | Works |
-| `udfread_file_read` | Works |
-| `udfread_file_tell` | Works |
-| `udfread_file_seek` | Works |
-| `udfread_get_version` | Works |
+The images compared are of UDF 1.02, as on a DVD. UDF 2.50, as on a Blu-ray,
+is covered only by the tests of [`crates/udf`](../crates/udf).
+
+| Function | | Compared | |
+|---|---|---|---|
+| `udfread_init` | Works | Yes | |
+| `udfread_select_partition` | Works | The first partition | One of several: tests of `udf` |
+| `udfread_set_log` | Works | No | The texts are our own |
+| `udfread_set_log_level` | Works | No | |
+| `udfread_open` | Works | UDF 1.02 | UDF 2.50: tests of `udf` |
+| `udfread_open_input` | Works | UDF 1.02 | UDF 2.50: tests of `udf` |
+| `udfread_close` | Works | Yes | |
+| `udfread_get_volume_id` | Works | Yes | |
+| `udfread_get_volume_set_id` | Works | Yes | |
+| `udfread_opendir` | Works | Yes | |
+| `udfread_opendir_at` | Works | Yes | |
+| `udfread_readdir` | Works | Yes | |
+| `udfread_rewinddir` | Works | Yes | |
+| `udfread_closedir` | Works | Yes | |
+| `udfread_file_open` | Works | Yes | |
+| `udfread_file_openat` | Works | Yes | |
+| `udfread_file_close` | Works | Yes | |
+| `udfread_file_size` | Works | Yes | |
+| `udfread_file_lba` | Works | UDF 1.02 | UDF 2.50: tests of `udf` |
+| `udfread_read_blocks` | Works | Yes | |
+| `udfread_file_read` | Works | Yes | |
+| `udfread_file_tell` | Works | Yes | |
+| `udfread_file_seek` | Works | Yes | |
+| `udfread_get_version` | Works | Yes | |
 
 ### aacs
 
-| Function | | |
-|---|---|---|
-| `aacs_error_str` | Works | |
-| `aacs_get_version` | Works | |
-| `aacs_init` | Works | |
-| `aacs_set_key_caching` | Works | |
-| `aacs_open_device` | Without a drive | |
-| `aacs_open` | Without a drive | |
-| `aacs_open2` | Without a drive | |
-| `aacs_close` | Works | |
-| `aacs_register_file` | Works | |
-| `aacs_set_fopen` | Works | |
-| `aacs_select_title` | Works | |
-| `aacs_decrypt_unit` | Without a drive | Not what a drive encrypted once more for the bus |
-| `aacs_decrypt_bus` | Needs a drive | Leaves the unit as it is |
-| `aacs_decrypt_file` | Works | Menu files of an HD DVD |
-| `aacs_get_mkb_version` | Works | |
-| `aacs_get_disc_id` | Works | |
-| `aacs_get_vid` | Without a drive | From the key file or the cache |
-| `aacs_get_pmsn` | Needs a drive | NULL |
-| `aacs_get_mk` | Works | NULL when the key file leads to none |
-| `aacs_get_content_cert_id` | Works | |
-| `aacs_get_bdj_root_cert_hash` | Works | |
-| `aacs2_get_bdj_root_cert_hash` | Works | |
-| `aacs_get_device_binding_id` | Works | |
-| `aacs_get_device_nonce` | Works | |
-| `aacs_get_hrl` | Works | |
-| `aacs_get_drl` | Works | |
-| `aacs_free_rl` | Works | |
-| `aacs_get_bus_encryption` | Without a drive | What the disc asks for, not what the drive can do |
-| `aacs_get_basic_cci` | Works | |
+libaacs accepts only certificates with a valid signature, which a disc made for a test has not. What
+comes from one is covered by our own tests only.
+
+| Function | | Compared | |
+|---|---|---|---|
+| `aacs_error_str` | Works | Yes | |
+| `aacs_get_version` | Works | Yes | |
+| `aacs_init` | Works | Yes | |
+| `aacs_set_key_caching` | Works | No | |
+| `aacs_open_device` | Without a drive | AACS 1 | AACS 2 opens with a key of the disc itself: own tests |
+| `aacs_open` | Without a drive | The error | A disc that opens: own tests |
+| `aacs_open2` | Without a drive | AACS 1 | |
+| `aacs_close` | Works | Yes | |
+| `aacs_register_file` | Works | No | |
+| `aacs_set_fopen` | Works | Yes | |
+| `aacs_select_title` | Works | Yes | |
+| `aacs_decrypt_unit` | Without a drive | Yes | Not what a drive encrypted once more for the bus |
+| `aacs_decrypt_bus` | Needs a drive | Yes | Leaves the unit as it is |
+| `aacs_decrypt_file` | Works | Yes | Menu files of an HD DVD |
+| `aacs_get_mkb_version` | Works | Yes | |
+| `aacs_get_disc_id` | Works | Yes | |
+| `aacs_get_vid` | Without a drive | Yes | From the key file or the cache |
+| `aacs_get_pmsn` | Needs a drive | Yes | NULL |
+| `aacs_get_mk` | Works | Yes | NULL when the key file leads to none |
+| `aacs_get_content_cert_id` | Works | No certificate | The ID itself: own tests. For AACS 2 no layout is published |
+| `aacs_get_bdj_root_cert_hash` | Works | No certificate | The hash itself: own tests |
+| `aacs2_get_bdj_root_cert_hash` | Works | No certificate | The hash itself: own tests. No layout is published |
+| `aacs_get_device_binding_id` | Works | No | It is random |
+| `aacs_get_device_nonce` | Works | No | It is random |
+| `aacs_get_hrl` | Works | No list | A list with entries: own tests |
+| `aacs_get_drl` | Works | No list | A list with entries: own tests |
+| `aacs_free_rl` | Works | Yes | |
+| `aacs_get_bus_encryption` | Without a drive | No certificate | What the disc asks for: own tests. Not what the drive can do |
+| `aacs_get_basic_cci` | Works | No | It differs on purpose, see [aacs](aacs/README.md) |
 
 ## Run the comparison
 

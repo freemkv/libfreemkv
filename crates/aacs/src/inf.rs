@@ -313,11 +313,14 @@ pub struct ContentCert {
     /// V20 from V21: only the MKB type does (`MkbType::CategoryC21`).
     pub version: AacsVersion,
     /// The Content Certificate ID: Applicant ID and Content Sequence Number (`[BD]` Table 2-1).
-    /// `None` for AACS 2, whose certificate has no published layout.
-    pub id: Option<[u8; 6]>,
+    /// No layout of an AACS 2 certificate is published; players rely on it being the same.
+    pub id: [u8; 6],
     /// The SHA-1 of the BD-J root certificate (`[BD]` §2.3.2.4). `None` when the disc has none,
     /// and for AACS 2.
     pub bdj_root_hash: Option<[u8; 20]>,
+    /// The SHA-256 of the BD-J root certificate of an AACS 2 disc, where players look for it: no
+    /// layout is published. `None` when the disc has none, and for AACS 1.
+    pub bdj_root_hash_v2: Option<[u8; 32]>,
 }
 
 /// Parse a Content Certificate (ContentXXX.cer) file.
@@ -344,37 +347,20 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
     // AacsBusKeyUnavailable fail-loud gate in disc/encrypt.rs.
     let bus_encryption = (data[1] >> 7) & 1 == 1;
 
-    let published = version == AacsVersion::V10;
     Some(ContentCert {
         bus_encryption,
         version,
-        id: data[14..20].try_into().ok().filter(|_| published),
-        bdj_root_hash: published.then(|| bdj_root_hash(data)).flatten(),
-    })
-}
-
-/// What the certificate of an AACS 2 disc seems to say. Its layout is not published: this is how
-/// players read it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Aacs2Cert {
-    /// The Content Certificate ID, as in AACS 1.
-    pub id: [u8; 6],
-    /// The SHA-256 of the BD-J root certificate. `None` when the disc has none.
-    pub bdj_root_hash: Option<[u8; 32]>,
-}
-
-/// Reads the certificate (`ContentXXX.cer`) of an AACS 2 disc, `None` for any other.
-pub fn parse_aacs2_cert(data: &[u8]) -> Option<Aacs2Cert> {
-    if parse_content_cert(data)?.version == AacsVersion::V10 {
-        return None;
-    }
-    // 34 bytes of zeros, the hash, 34 more, then the number of CPS units and a hash for each.
-    let specific = u16::from_be_bytes(*data.get(24..)?.first_chunk()?);
-    let hash = data.get(60..).and_then(<[u8]>::first_chunk).copied();
-    Some(Aacs2Cert {
         id: data[14..20].try_into().ok()?,
-        bdj_root_hash: hash.filter(|hash| specific >= 66 && *hash != [0; 32]),
+        bdj_root_hash: bdj_root_hash(data).filter(|_| version == AacsVersion::V10),
+        bdj_root_hash_v2: bdj_root_hash_v2(data).filter(|_| version != AacsVersion::V10),
     })
+}
+
+// 34 bytes of zeros, the hash, 34 more, then the number of CPS units and a hash for each.
+fn bdj_root_hash_v2(cert: &[u8]) -> Option<[u8; 32]> {
+    let section = u16::from_be_bytes(*cert.get(24..)?.first_chunk()?);
+    let hash: [u8; 32] = *cert.get(60..)?.first_chunk()?;
+    (section >= 66 && hash != [0; 32]).then_some(hash)
 }
 
 // `[BD]` Table 2-1: the format-specific section (its length at byte 24) is a manifest hash, the

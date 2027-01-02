@@ -435,10 +435,7 @@ pub unsafe extern "C" fn aacs_get_mk(aacs: *mut Aacs) -> *const u8 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aacs_get_content_cert_id(aacs: *mut Aacs) -> *const u8 {
-    let get = |disc: &mut Disc| {
-        let id = disc.cert.as_ref().and_then(|cert| cert.id.as_ref());
-        bytes_or_null(id.or(disc.cert2.as_ref().map(|cert| &cert.id)))
-    };
+    let get = |disc: &mut Disc| bytes_or_null(disc.cert.as_ref().map(|cert| &cert.id));
     // SAFETY: as in `aacs_set_key_caching`.
     unsafe { ask(aacs, null(), get) }
 }
@@ -456,7 +453,7 @@ pub unsafe extern "C" fn aacs_get_bdj_root_cert_hash(aacs: *mut Aacs) -> *const 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aacs2_get_bdj_root_cert_hash(aacs: *mut Aacs) -> *const u8 {
     let get = |disc: &mut Disc| {
-        let hash = disc.cert2.as_ref().and_then(|c| c.bdj_root_hash.as_ref());
+        let hash = disc.cert.as_ref().and_then(|c| c.bdj_root_hash_v2.as_ref());
         bytes_or_null(hash)
     };
     // SAFETY: as in `aacs_set_key_caching`.

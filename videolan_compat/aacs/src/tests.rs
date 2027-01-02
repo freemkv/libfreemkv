@@ -206,6 +206,25 @@ fn a_disc_opens_with_any_of_the_keys_of_its_entry() {
 }
 
 #[test]
+fn a_disc_of_aacs_2_opens_with_a_key_of_its_own() {
+    let test = Test::blu_ray();
+    let mut cert = vec![0; 200];
+    cert[0] = 0x10;
+    test.put("disc/AACS/Content000.cer", &cert);
+    let sealed = UNITS.map(|key| sealed_key(&vuk(), &key));
+    let units = unit_key_ro(AacsVersion::V20, &sealed, &[1, 2]);
+    test.put("disc/AACS/Unit_Key_RO.inf", &units);
+    test.keys(&format!("| V | {}", hex(&vuk())));
+    let disc = c_path(&test.path("disc"));
+    let aacs = Open(unsafe { aacs_open(disc.as_ptr(), null()) });
+    assert!(!aacs.0.is_null());
+    for (title, key) in [(1, 0), (2, 1)] {
+        unsafe { aacs_select_title(aacs.0, title) };
+        assert!(plays(&aacs, &UNITS[key], 7), "title {title}");
+    }
+}
+
+#[test]
 fn the_key_file_that_the_program_names_is_the_one() {
     let test = Test::blu_ray();
     test.keys(&format!("| V | {}", hex(&vuk())));
@@ -667,12 +686,19 @@ fn the_newest_revocation_lists_are_kept() {
     for (version, entries, kept) in [(10, &old[..], 10), (12, &new[..], 12), (11, &old[..], 12)] {
         let mut block = mkb(version, &PROCESSING, &MEDIA);
         block.extend(revocation_record(0x21, entries));
-        block.extend(revocation_record(0x20, &[]));
+        let drives = if version == 12 { &old[..] } else { &[] };
+        block.extend(revocation_record(0x20, drives));
         test.put("disc/AACS/MKB_RO.inf", &block);
         test.open();
         let want = if kept == 12 { &new[..] } else { &old[..] };
         assert_eq!(list(aacs_get_hrl), (kept, want.to_vec()));
-        assert_eq!(list(aacs_get_drl), (0, vec![]));
+        // An empty list is not kept.
+        let want = if kept == 12 {
+            (12, old.to_vec())
+        } else {
+            (0, vec![])
+        };
+        assert_eq!(list(aacs_get_drl), want);
     }
     assert_eq!(size_of::<RlEntry>(), 8);
     unsafe {
