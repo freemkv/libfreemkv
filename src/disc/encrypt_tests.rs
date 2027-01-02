@@ -504,6 +504,25 @@ fn disc_with_cert(cert_type: u8, bus_encryption: bool) -> (MemDisc, udf::UdfFs) 
     (disc, udf)
 }
 
+/// A drive that refuses this disc's format (a UHD disc in an AACS 1.0 drive) maps to the
+/// specific `AacsDriveIncompatible`, not the generic bus-key/fault error, and that error is
+/// a handshake-class failure so the verdict records it for a bus-encrypted disc.
+#[test]
+fn incompatible_drive_refusal_maps_to_its_own_error() {
+    let e = super::cert_route_error(freemkv_unlock::CertRouteFailure::DriveIncompatible);
+    assert!(matches!(e, Error::AacsDriveIncompatible), "got {e:?}");
+    assert_eq!(e.code(), crate::error::E_AACS_DRIVE_INCOMPATIBLE);
+    // bare, language-neutral Display
+    assert_eq!(
+        e.to_string(),
+        format!("E{}", crate::error::E_AACS_DRIVE_INCOMPATIBLE)
+    );
+    assert!(matches!(
+        super::handshake_class_error(&Error::AacsDriveIncompatible),
+        Some(Error::AacsDriveIncompatible)
+    ));
+}
+
 /// Live-drive (handshake Some) + bus_encryption cert + NO read_data_key: the
 /// state is kept for triage, and the policy records AacsBusKeyUnavailable —
 /// the wrong-keys guard (a VID-only/OEM handshake cannot remove bus encryption).
