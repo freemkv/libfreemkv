@@ -1,136 +1,52 @@
 name: Benchmarks
-
-# Runs the benches of two versions in turn on one machine, so a change in speed or memory is
-# measured and not guessed. Started by hand, or by a push to a bench/* branch. Never a gate:
-# a shared runner is noisy, so read the spread over the rounds before believing a difference.
+# Scratch branch, never merged: the single steps of several versions.
 on:
   workflow_dispatch:
-    inputs:
-      base:
-        description: Version to compare with (a tag, branch or commit)
-        default: v1.8.15
-      rounds:
-        description: Rounds of each version
-        default: '3'
-      benches:
-        description: The benches to run, by name, separated by spaces
-        default: mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers
-      musl:
-        description: Build for musl, as the released CLI is
-        type: boolean
-        default: false
-  push:
-    branches: ['bench/**']
-
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  bench:
-    # Always GitHub's: our own machines run several jobs at once.
+  steps:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    env:
-      BASE: ${{ inputs.base || 'v1.8.15' }}
-      ROUNDS: ${{ inputs.rounds || '3' }}
-
-      BENCHES: ${{ inputs.benches || 'mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers' }}
-      # Function names and inlined calls for the flamegraphs; the code is the same.
-      CARGO_PROFILE_BENCH_DEBUG: 1
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 0
           path: libfreemkv
-      - name: Check out the version to compare with
-        run: |
-          set -euo pipefail
-          sha=$(git -C libfreemkv rev-parse --verify --end-of-options "$BASE^{commit}" 2>/dev/null ||
-            git -C libfreemkv rev-parse --verify --end-of-options "origin/$BASE^{commit}")
-          # A clone, not a worktree: 1.8.15 is built anew on every call where .git is no directory.
-          git clone -q --shared --no-checkout libfreemkv base
-          git -C base checkout -q --detach "$sha"
-          # Both sides run the same benches, or their numbers could not be compared. A release before
-          # 1.9.0 is one crate and gets them from the commit below, where they were written for it.
-          # So do not change what a bench measures, add another one.
-          one_crate=ade3731494255707e611a751d2d35b8334c56a62
-          if [ -e base/src/mux/bench_internals.rs ]; then
-            git -C libfreemkv archive "$one_crate" benches src/mux/bench_internals.rs | tar x -C base
-            for b in $BENCHES; do
-              grep -q "^name = \"$b\"" base/Cargo.toml ||
-                printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> base/Cargo.toml
-            done
-            # The app's allocator, in the same version on both sides.
-            v=$(grep -A1 '^name = "mimalloc"' libfreemkv/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
-            grep -q '^mimalloc = ' base/Cargo.toml ||
-              sed -i "s/^\[dev-dependencies\]\$/&\nmimalloc = \"=$v\"/" base/Cargo.toml
-          else
-            (cd libfreemkv && tar c benches crates/*/benches) | tar x -C base
-          fi
-      - name: Read the crate's MSRV
-        id: msrv
-        working-directory: libfreemkv
-        run: echo "v=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
-          toolchain: ${{ steps.msrv.outputs.v }}
-      - name: Build for musl
-        if: inputs.musl
-        run: |
-          sudo apt-get -qq update && sudo apt-get -qq install -y musl-tools
-          rustup target add x86_64-unknown-linux-musl
-          echo CARGO_BUILD_TARGET=x86_64-unknown-linux-musl >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: |
-            libfreemkv
-            base
-      - name: Build both
+          toolchain: '1.88'
+          targets: x86_64-unknown-linux-musl
+      - name: The trees
         run: |
           set -euo pipefail
-          args=(); for b in $BENCHES; do args+=(--bench "$b"); done
-          (cd base && cargo bench --no-run "${args[@]}")
-          (cd libfreemkv && cargo bench --no-run "${args[@]}")
-      - name: Run them in turn
-        run: |
-          set -euo pipefail
-          mkdir -p results
-          lscpu | tee results/machine.txt
-          for round in $(seq "$ROUNDS"); do
-            for b in $BENCHES; do
-              # The order swaps each round, so a machine that slows down favours neither.
-              if [ $((round % 2)) -eq 1 ]; then order="base libfreemkv"; else order="libfreemkv base"; fi
-              for side in $order; do
-                name=new; if [ "$side" = base ]; then name=base; fi
-                echo "== $b, round $round, $name"
-                (cd "$side" && cargo bench --bench "$b") 2>&1 | tee "results/$b-$round-$name.txt"
-              done
+          lscpu | grep "Model name"
+          sudo apt-get -qq update && sudo apt-get -qq install -y musl-tools >/dev/null
+          tree() { git clone -q --shared --no-checkout libfreemkv "$1"; git -C "$1" checkout -q --detach "$(git -C libfreemkv rev-parse --verify "$2^{commit}" 2>/dev/null || git -C libfreemkv rev-parse "origin/$2")"; echo "$1 $(git -C "$1" log --oneline -1)"; }
+          tree 1815 v1.8.15; tree before 0996b262; tree dev 70c1496b; tree audit audit/mp4-mkv; tree group perf/3d-blocks; tree h264 fix/h264-hevc
+          v=$(grep -A1 '^name = "mimalloc"' dev/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          for d in 1815 before; do
+            git -C libfreemkv archive ade3731494255707e611a751d2d35b8334c56a62 benches src/mux/bench_internals.rs | tar x -C $d
+            if [ $d = before ]; then git -C $d checkout -q -- benches src/mux/bench_internals.rs; fi
+            for b in mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers; do
+              grep -q "^name = \"$b\"" $d/Cargo.toml || printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> $d/Cargo.toml
             done
+            grep -q '^mimalloc = ' $d/Cargo.toml || sed -i "s/^\[dev-dependencies\]\$/&\nmimalloc = \"=$v\"/" $d/Cargo.toml
           done
-      # Where the CPU goes, by call stack, old against new. After the measured runs, which perf
-      # must not disturb; a failure here is a warning and loses none of their numbers.
-      - name: Flamegraphs
-        continue-on-error: true
-        timeout-minutes: 120
+          build() { (cd "$1"; shift; cargo bench -q --no-run "$@"; cargo bench -q --no-run --target x86_64-unknown-linux-musl "$@"); }
+          for d in 1815 dev audit group; do build $d --bench mux_mkv_write; done
+          for d in 1815 before dev h264; do build $d --bench mux_audio_framers --bench mux_ts_demux --bench mux_video_parsers; done
+      - name: Run
         run: |
           set -euo pipefail
-          sudo apt-get -qq update
-          # The C library's symbols name its memcpy and malloc.
-          sudo apt-get -qq install -y linux-tools-common "linux-tools-$(uname -r)" libc6-dbg
-          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          cargo install --locked inferno --version 0.12.8
-          cargo install --locked addr2line --version 0.27.1 --features bin
-          read -ra benches <<< "$BENCHES"
-          libfreemkv/.github/scripts/flamegraphs.sh base libfreemkv results/flamegraphs "${benches[@]}"
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: benchmarks-${{ github.run_id }}-${{ github.run_attempt }}
-          path: results
-          if-no-files-found: warn
-          retention-days: 30
+          for r in $(seq 5); do for libc in gnu musl; do
+            t=(); if [ "$libc" = musl ]; then t=(--target x86_64-unknown-linux-musl); fi
+            go() { for d in $2; do (cd $d && cargo bench -q --bench "$1" "${t[@]}" -- ${3:-} 2>&1) | perl -ne 'if (/^(\S+\/\S+)\s*$/) { $n = $1 } elsif (/^(\S*)\s+time:\s+(.*)/) { print "STEP '$libc' '$d' ", ($1 || $n), "  time:  $2\n" }'; done; }
+            case $((r % 2)) in 0) a="1815 dev audit group"; b="1815 before dev h264" ;; 1) a="group audit dev 1815"; b="h264 dev before 1815" ;; esac
+            go mux_mkv_write "$a"; go mux_audio_framers "$b" truehd; go mux_ts_demux "$b"; go mux_video_parsers "$b"
+          done; done
