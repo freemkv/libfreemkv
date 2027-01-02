@@ -84,11 +84,15 @@ fn mkb_type_and_version_decode_from_the_type_record() {
     mkb.extend([0x00, 0x00, 0x00, 0x00]);
     assert_eq!(mkb_type_raw(&mkb), Some(MKB_21_CATEGORY_C));
     assert_eq!(mkb_version(&mkb), Some(100));
-    assert_eq!(mkb_is_uhd(&mkb), Some(true), "2.1 Category C is UHD");
+    assert_eq!(
+        mkb_type(&mkb).map(MkbType::is_uhd),
+        Some(true),
+        "2.1 Category C is UHD"
+    );
 
     let bd = type_and_version(MKB_TYPE_4_PRERECORDED, 68);
     assert_eq!(
-        mkb_is_uhd(&bd),
+        mkb_type(&bd).map(MkbType::is_uhd),
         Some(false),
         "AACS 1.0 prerecorded is not UHD"
     );
@@ -117,7 +121,11 @@ fn mkb_version_reads_a_genuine_version_one_prerecorded_mkb() {
         Some(MkbType::Prerecorded),
         "AACS 1.0 pre-recorded Blu-ray type must still decode alongside v1"
     );
-    assert_eq!(mkb_is_uhd(&mkb), Some(false), "a v1 BD is not UHD");
+    assert_eq!(
+        mkb_type(&mkb).map(MkbType::is_uhd),
+        Some(false),
+        "a v1 BD is not UHD"
+    );
 }
 
 #[test]

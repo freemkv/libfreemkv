@@ -1,7 +1,7 @@
 //! AACS primitive types shared across the resolve chain.
 //!
 //! These structs describe AACS key material (device keys, host
-//! certificates, per-disc entries). They carry no parsing logic — the
+//! certificates, unit keys). They carry no parsing logic — the
 //! keydb.cfg format lives in the `freemkv-keysources` crate. libfreemkv
 //! owns only the crypto and these value types that flow through it.
 
@@ -87,29 +87,6 @@ impl UnitKey {
             index_number,
         }
     }
-
-    /// Whether this key decrypts ordinary (non-forensic) content (index 0).
-    pub const fn is_default_index(&self) -> bool {
-        self.index_number == 0
-    }
-}
-
-/// A per-disc entry from the key database. Unused by this crate, which never reads a keydb:
-/// the parser's own type is `freemkv_keysources::DiscEntry`.
-#[derive(Clone)]
-pub struct DiscEntry {
-    /// Disc hash (20 bytes, hex)
-    pub disc_hash: String,
-    /// Disc title
-    pub title: String,
-    /// Media Key (16 bytes) — from MKB processing
-    pub media_key: Option<[u8; 16]>,
-    /// Disc ID (16 bytes)
-    pub disc_id: Option<[u8; 16]>,
-    /// Volume Unique Key (16 bytes) — decrypts title keys
-    pub vuk: Option<[u8; 16]>,
-    /// Unit keys (title keys) indexed by CPS unit number
-    pub unit_keys: Vec<(u32, [u8; 16])>,
 }
 
 // ── Redacting `Debug` impls: types above carry AACS secrets; derived `Debug`
@@ -174,23 +151,6 @@ impl std::fmt::Debug for UnitKey {
             .finish()
     }
 }
-
-impl std::fmt::Debug for DiscEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DiscEntry")
-            .field("disc_hash", &self.disc_hash)
-            .field("title", &self.title)
-            .field("media_key", &self.media_key.map(|_| "<redacted>"))
-            .field("disc_id", &self.disc_id.map(|_| "<redacted>"))
-            .field("vuk", &self.vuk.map(|_| "<redacted>"))
-            .field("unit_keys_len", &self.unit_keys.len())
-            .finish()
-    }
-}
-
-#[cfg(test)]
-#[path = "types_unit_key_tests.rs"]
-mod unit_key_tests;
 
 #[cfg(test)]
 #[path = "types_redaction_tests.rs"]

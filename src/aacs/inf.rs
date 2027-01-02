@@ -1,5 +1,5 @@
 //! AACS on-disc key-input files: `Unit_Key_RO.inf` parsing, the disc-hash
-//! keydb lookup key, the Content Certificate, and the in-drive MKB read.
+//! keydb lookup key, and the Content Certificate.
 //! These turn raw disc files into the structures the key paths consume.
 
 use super::mkb::*;
@@ -270,97 +270,11 @@ pub fn parse_title_keys(data: &[u8], version: AacsVersion) -> Option<UnitKeyFile
     }
 }
 
-/// MKB disc structure format code.
-const MKB_DISC_STRUCTURE_FORMAT: u8 = 0x83;
-
-/// MKB pack buffer size.
-const MKB_PACK_SIZE: usize = 32772;
-
-/// Read one MKB pack: returns (declared pack count, payload). A short transfer or a
-/// payload past the buffer is a drive fault, never a holed MKB.
-fn read_mkb_pack(
-    session: &mut dyn crate::scsi::ScsiTransport,
-    pack: u32,
-) -> crate::error::Result<(usize, Option<Vec<u8>>)> {
-    use crate::scsi::{DataDirection, SCSI_READ_DISC_STRUCTURE};
-
-    let mut cdb = [
-        SCSI_READ_DISC_STRUCTURE,
-        0x01,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        MKB_DISC_STRUCTURE_FORMAT,
-        (MKB_PACK_SIZE >> 8) as u8,
-        (MKB_PACK_SIZE & 0xFF) as u8,
-        0x00,
-        0x00,
-    ];
-    // Pack number goes in address field
-    cdb[2..6].copy_from_slice(&pack.to_be_bytes());
-
-    let mut buf = vec![0u8; MKB_PACK_SIZE];
-    // Transport errors propagate: swallowing one would return a truncated MKB as Ok.
-    let r = session.execute(&cdb, DataDirection::FromDevice, &mut buf, 10_000)?;
-
-    // A GOOD status with no header transferred is a drive fault, not an empty MKB.
-    if r.bytes_transferred < 4 {
-        return Err(crate::error::Error::AacsKeyRead);
-    }
-    let data_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-    let num_packs = buf[3] as usize;
-    if data_len < 2 {
-        return Ok((num_packs, None));
-    }
-    let len = data_len - 2;
-    if len > MKB_PACK_SIZE - 4 || r.bytes_transferred < 4 + len {
-        return Err(crate::error::Error::AacsKeyRead);
-    }
-    Ok((num_packs, Some(buf[4..4 + len].to_vec())))
-}
-
-/// Read MKB from drive via SCSI (REPORT DISC STRUCTURE format 0x83).
-/// Returns the concatenated MKB data from all packs. A short or over-long pack is a
-/// drive fault (`AacsKeyRead`), never a holed MKB; a header-only pack in a multi-pack MKB is
-/// `AacsKeyRead`; a single header-only pack is an empty MKB.
-pub fn read_mkb_from_drive(
-    session: &mut dyn crate::scsi::ScsiTransport,
-) -> crate::error::Result<Vec<u8>> {
-    let (num_packs, first) = read_mkb_pack(session, 0)?;
-    let Some(mut mkb) = first else {
-        // A declared multi-pack MKB whose first pack carries no data is a hole.
-        if num_packs > 1 {
-            return Err(crate::error::Error::AacsKeyRead);
-        }
-        return Ok(Vec::new());
-    };
-    // A header-only pack in a multi-pack MKB is a hole, not an empty MKB.
-    if num_packs > 1 && mkb.is_empty() {
-        return Err(crate::error::Error::AacsKeyRead);
-    }
-
-    // Read remaining packs
-    for pack in 1..num_packs {
-        let (_, body) = read_mkb_pack(session, pack as u32)?;
-        let body = body.ok_or(crate::error::Error::AacsKeyRead)?;
-        if body.is_empty() {
-            return Err(crate::error::Error::AacsKeyRead);
-        }
-        mkb.extend_from_slice(&body);
-    }
-
-    Ok(mkb)
-}
-
 /// AACS Content Certificate — identifies disc AACS version and features.
 #[derive(Debug)]
 pub struct ContentCert {
     /// Bus encryption enabled flag
     pub bus_encryption: bool,
-    /// Content Certificate ID (6 bytes)
-    pub cc_id: [u8; 6],
     /// AACS generation indicated by the certificate type byte.
     ///
     /// Cert type `0x00` → [`AacsVersion::V10`], `0x10` → [`AacsVersion::V20`];
@@ -380,7 +294,7 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
         return None;
     }
 
-    // Layout: [0] type, [1] bit7 BEE flag, [14..20] cc_id. Only observed types
+    // Layout: [0] type, [1] bit7 BEE flag, [14..20] certificate ID. Only observed types
     // parse: 0x10 AACS2, 0x00 AACS1 (HD DVD's 0x00 is reverse-engineered from
     // retail discs); anything else is None.
     let version = match data[0] {
@@ -392,12 +306,9 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
     // a bus-encrypted cert (byte1=0x80) read as `false`, defeating the
     // AacsBusKeyUnavailable fail-loud gate in disc/encrypt.rs.
     let bus_encryption = (data[1] >> 7) & 1 == 1;
-    let mut cc_id = [0u8; 6];
-    cc_id.copy_from_slice(&data[14..20]);
 
     Some(ContentCert {
         bus_encryption,
-        cc_id,
         version,
     })
 }
@@ -405,10 +316,6 @@ pub fn parse_content_cert(data: &[u8]) -> Option<ContentCert> {
 #[cfg(test)]
 #[path = "inf_vtkf_tests.rs"]
 mod vtkf_tests;
-
-#[cfg(test)]
-#[path = "inf_read_mkb_tests.rs"]
-mod read_mkb_tests;
 
 #[cfg(test)]
 #[path = "inf_unit_key_ro_tests.rs"]

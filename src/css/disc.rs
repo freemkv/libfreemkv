@@ -375,7 +375,7 @@ impl DiscKeys {
                     self.decrypt_hidden(at, run, fallback, scan)?;
                 }
                 None => {
-                    crate::decrypt::decrypt_sectors(run, fallback, 0)?;
+                    crate::decrypt::decrypt_sectors(run, fallback)?;
                 }
             }
         }
@@ -708,7 +708,7 @@ fn open_packs(run: &mut [u8], keys: &[[u8; 5]]) -> Result<Option<(Starts, u64)>>
         match key.map(|k| keys[k]) {
             // One pack at a time: a key found in one must not carry to the next.
             Some(title_key) => {
-                crate::decrypt::decrypt_sectors(s, &mut DecryptKeys::Css { title_key }, 0)?;
+                crate::decrypt::decrypt_sectors(s, &mut DecryptKeys::Css { title_key })?;
                 if starts.last().map(|s| s.1) != Some(title_key) {
                     starts.push((i, title_key));
                 }

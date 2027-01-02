@@ -1,6 +1,13 @@
 use super::super::lfsr::scramble_sector;
 use super::*;
 
+/// The title key of a scrambled sector whose plaintext at byte 0x80 is `plain`.
+fn recover_title_key(sector: &[u8], plain: &[u8]) -> Option<[u8; 5]> {
+    let crypted = &sector[ENCRYPTED_START..ENCRYPTED_START + 10];
+    let key = recover_title_key_from_plain(crypted, plain, &sector_seed(sector))?;
+    descramble_matches(sector, &key, plain).then_some(key)
+}
+
 // Synthesize a scrambled sector for a title key/seed with `plain` at byte 0x80.
 fn synth_sector(title_key: &[u8; 5], seed: &[u8; 5], plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut plaintext = vec![0u8; SECTOR_BYTES];
@@ -53,13 +60,6 @@ fn crack_unscrambled_returns_none() {
 fn crack_too_short_returns_none() {
     let sector = vec![0u8; 100];
     assert!(crack_title_key(&sector).is_none());
-}
-
-#[test]
-fn recover_needs_min_plain() {
-    let sector = vec![0u8; SECTOR_BYTES];
-    let short_plain = [0u8; 4];
-    assert!(recover_title_key(&sector, &short_plain).is_none());
 }
 
 /// The known plaintext used at byte 0x80 for the direct-recovery tests.
@@ -171,64 +171,7 @@ fn crack_title_key_recovers_via_attack_pattern() {
     }
 }
 
-/// recover_title_key_from_plain inverts descramble_sector exactly: scramble
-/// a known body, hand back the keystream-derived key, and the recovered
-/// key (XOR-back included) reproduces the plaintext.
-#[test]
-fn recovered_key_descrambles_back_to_plaintext() {
-    let cases: &[([u8; 5], [u8; 5])] = &[
-        (
-            [0x42, 0x13, 0x37, 0xBE, 0xEF],
-            [0x11, 0x22, 0x33, 0x44, 0x55],
-        ),
-        (
-            [0x9A, 0x78, 0x56, 0x34, 0x12],
-            [0xA5, 0x5A, 0x0F, 0xF0, 0xCC],
-        ),
-        (
-            [0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
-            [0x01, 0x01, 0x01, 0x01, 0x01],
-        ),
-    ];
-    for (title_key, seed) in cases {
-        let (mut sector, body) = synth_sector(title_key, seed, &PES);
-        let recovered = recover_title_key(&sector, &PES).expect("recover_title_key returned None");
-        descramble_sector(&recovered, &mut sector);
-        assert_eq!(
-            &sector[ENCRYPTED_START..SECTOR_BYTES],
-            &body[ENCRYPTED_START..SECTOR_BYTES],
-            "descramble with recovered key did not reproduce the body \
-                 for title={title_key:02x?} seed={seed:02x?}"
-        );
-    }
-}
-
 // ── early-return guards ────────────────────────────────────────────────
-
-#[test]
-fn recover_rejects_sector_one_byte_short() {
-    let mut sector = vec![0u8; SECTOR_BYTES - 1];
-    sector[FLAG_BYTE] = 0x30;
-    assert!(recover_title_key(&sector, &PES).is_none());
-}
-
-#[test]
-fn recover_rejects_unscrambled_sector() {
-    let sector = vec![0x00u8; SECTOR_BYTES];
-    assert!(recover_title_key(&sector, &PES).is_none());
-}
-
-#[test]
-fn recover_high_flag_bits_are_not_scramble() {
-    for &flag in &[0x40u8, 0x80, 0xC0] {
-        let mut sector = vec![0x11u8; SECTOR_BYTES];
-        sector[FLAG_BYTE] = flag;
-        assert!(
-            recover_title_key(&sector, &PES).is_none(),
-            "flag {flag:#04x} has scramble bits clear; recover must return None"
-        );
-    }
-}
 
 #[test]
 fn crack_high_flag_bits_are_not_scramble() {
@@ -270,35 +213,11 @@ fn crack_full_path_never_panics() {
     }
 }
 
-// ── entry-point guards on caller- and disc-supplied lengths: a sector buffer that ENDS
-// inside the encrypted region must be refused, not sliced.
-#[test]
-fn recover_rejects_a_sector_that_ends_inside_the_encrypted_region() {
-    for len in [0x81usize, 0x85, 0x89] {
-        let mut sector = vec![0x11u8; len];
-        sector[FLAG_BYTE] = 0x30; // scrambled, so no other guard fires first
-        assert!(
-            recover_title_key(&sector, &PES).is_none(),
-            "a {len}-byte buffer cannot supply ten ciphertext bytes at 0x80"
-        );
-    }
-}
-
-// A buffer LONGER than one sector is still one sector: both entry points must recover from
-// the first SECTOR_BYTES.
+// A buffer LONGER than one sector is still one sector.
 #[test]
 fn a_buffer_longer_than_one_sector_still_yields_its_key() {
     let title_key = [0x42u8, 0x13, 0x37, 0xBE, 0xEF];
     let seed = [0x11u8, 0x22, 0x33, 0x44, 0x55];
-
-    let (sector, _) = synth_sector(&title_key, &seed, &PES);
-    let mut padded = sector.clone();
-    padded.extend_from_slice(&[0xA7u8; 512]);
-    assert_eq!(
-        recover_title_key(&padded, &PES),
-        Some(title_key),
-        "a two-and-a-bit-sector buffer must still recover the first sector's key"
-    );
 
     let (periodic, _) = synth_periodic_sector(&title_key, &seed, 5);
     let mut padded = periodic.clone();
@@ -336,19 +255,6 @@ fn recover_accepts_more_than_ten_bytes_of_known_plaintext() {
 fn a_recoverable_sector_with_the_scramble_bits_cleared_is_still_refused() {
     let title_key = [0x42u8, 0x13, 0x37, 0xBE, 0xEF];
     let seed = [0x11u8, 0x22, 0x33, 0x44, 0x55];
-
-    let (mut sector, _) = synth_sector(&title_key, &seed, &PES);
-    assert_eq!(
-        recover_title_key(&sector, &PES),
-        Some(title_key),
-        "fixture check: with the flag set this sector's key IS recoverable"
-    );
-    sector[FLAG_BYTE] = 0x00;
-    assert_eq!(
-        recover_title_key(&sector, &PES),
-        None,
-        "scramble bits clear → no title key, even though one could be found"
-    );
 
     let (mut periodic, _) = synth_periodic_sector(&title_key, &seed, 5);
     assert!(

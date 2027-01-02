@@ -168,19 +168,6 @@ fn clear_unit_is_not_flagged_encrypted() {
 }
 
 #[test]
-fn ts_packet_total_no_off_by_one() {
-    // Max sync count = stride positions visited (offset 4, 196, ...) = ceil((len-4)/192).
-    // For the 6144-byte unit, offsets 4..=5956 → 32 positions.
-    let unit = vec![0u8; ALIGNED_UNIT_LEN];
-    assert_eq!(ts_packet_total(&unit), 32);
-    // Confirm the loop visits exactly that many stride positions.
-    let visited = (4..ALIGNED_UNIT_LEN)
-        .step_by(BD_SOURCE_PACKET_BYTES)
-        .count();
-    assert_eq!(visited, ts_packet_total(&unit));
-}
-
-#[test]
 fn is_clean_min4_proof_floor() {
     // ONE rule: clean iff `synced >= min(E, 4)` over ENCRYPTED (non-padding)
     // packets — E>4 needs any 4, E<=4 needs all present. Build NON-ZERO payloads
@@ -329,9 +316,7 @@ fn test_decrypt_unit_synthetic() {
         }
         off += BD_SOURCE_PACKET_BYTES;
     }
-    // Assert against the single canonical packet count, not the old
-    // `(len - 4) / 192 + 1` form that `ts_packet_total` corrected away from.
-    assert_eq!(count, ts_packet_total(&unit));
+    assert_eq!(count, 32);
 }
 
 // ── Helpers for the hardening tests below ──────────────────────────────
@@ -977,7 +962,7 @@ fn decrypt_unit_roundtrip_restores_all_syncs() {
 
     decrypt_unit(&mut unit, &unit_key);
     // All 32 stride positions carry sync after decrypt.
-    assert_eq!(ts_sync_count(&unit), ts_packet_total(&unit));
+    assert_eq!(ts_sync_count(&unit), 32);
     assert!(crate::aacs::content::is_clean(
         &unit,
         crate::disc::ContentFormat::BdTs
@@ -1243,20 +1228,6 @@ fn aacs_unit_encrypted_requires_a_whole_aligned_unit() {
     );
     unit[0] = 0x00;
     assert!(!aacs_unit_encrypted(&unit, BdTs), "CPI clear is not");
-}
-
-#[test]
-fn ts_packet_total_for_various_lengths() {
-    // One per offset 4 + k * 192 below the length.
-    assert_eq!(ts_packet_total(&[0u8; 192]), 1);
-    assert_eq!(ts_packet_total(&[0u8; 384]), 2);
-    assert_eq!(ts_packet_total(&[0u8; 191]), 1);
-    // 6144 = 32 packets.
-    assert_eq!(ts_packet_total(&[0u8; ALIGNED_UNIT_LEN]), 32);
-    assert_eq!(ts_packet_total(&[0u8; 4]), 0);
-    assert_eq!(ts_packet_total(&[0u8; 196]), 1);
-    let sector = [0x47u8; 2048];
-    assert_eq!(ts_sync_count(&sector), ts_packet_total(&sector));
 }
 
 // The decrypt-less BD-TS path `ts_unit_key_opens` returns the same verdict as

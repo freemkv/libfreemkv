@@ -859,6 +859,7 @@
 ### Removed
 
 - Functions nothing calls: `scsi::get_config_010c` (`DriveId::from_drive` keeps the reply in `raw_gc_010c`), `PassProgress::{good_pct, bad_pct, pending_pct}` (divide the byte counters by `bytes_total_disc`), `Heartbeat::tick_cpu`, `Disc::capacity_gb` (use `capacity_bytes`), `VideoStream::label_str` and `AudioStream::label_str` (use `label`), `AacsKeyMap::key_idx_for` (use `entry_for`), `aacs::host_certs::collect_host_certs` (use `collect_host_certs_with_halt`), and the deprecated `css::crack_key` (use `crack_key_outcome`), `Drive::is_ready` (use `unlocked_by().is_some()`) and `Drive::has_unlocker` (use `claimed_by().is_some()`).
+- AACS and CSS items nothing calls: `aacs::{host_certs, index_select}`, `aacs::PATH_MKB_RW`, `aacs::content::ts_packet_total`, `aacs::derive::probe::{mkb_subdiff, mkb_cvalues, mkb_record_body}`, `aacs::inf::{read_mkb_from_drive, read_mkb_pack}`, `ContentCert::cc_id`, `aacs::mkb::{mkb_find_subdiff_records, mkb_find_cvalues, mkb_is_uhd}`, `aacs::segment::{fmts_key_ranges, segment_for_unit, lba_byte_offset}` and the `Segment` range helpers, `SegmentKeyTable::record_payload`, `UnitKey::is_default_index`, `aacs::types::DiscEntry`, `css::{crack_key_outcome, has_scramble_flag_bits}`, `css::keyless::recover_title_key`. `decrypt::decrypt_sectors_in_content` is `decrypt_sectors`, which no longer takes the unit key index it ignored.
 
 ## [1.8.15] — 2026-12-30
 

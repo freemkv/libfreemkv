@@ -140,34 +140,6 @@ fn recover_title_key_from_plain(
     }
 }
 
-/// Recover the CSS title key from a scrambled sector via known plaintext.
-///
-/// `plain` is the expected plaintext at byte 0x80 (≥10 bytes); returns the key only
-/// if it descrambles the sector back to `plain`, guarding a rare spurious LFSR match.
-///
-/// Production cracks via [`crack_title_key`], which derives its own crib; only this module's
-/// unit tests call this. It stays `pub` because it is part of the published API.
-#[doc(hidden)]
-pub fn recover_title_key(sector: &[u8], plain: &[u8]) -> Option<[u8; 5]> {
-    if sector.len() < SECTOR_BYTES || plain.len() < 10 {
-        return None;
-    }
-    if sector[FLAG_BYTE] & 0x30 == 0 {
-        return None;
-    }
-
-    let seed = sector_seed(sector);
-
-    let crypted = &sector[ENCRYPTED_START..ENCRYPTED_START + 10];
-    let key = recover_title_key_from_plain(crypted, plain, &seed)?;
-
-    if descramble_matches(sector, &key, plain) {
-        Some(key)
-    } else {
-        None
-    }
-}
-
 fn sector_seed(sector: &[u8]) -> [u8; 5] {
     let mut seed = [0u8; 5];
     seed.copy_from_slice(&sector[SEED_OFFSET..SEED_OFFSET + 5]);

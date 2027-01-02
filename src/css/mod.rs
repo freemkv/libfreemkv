@@ -2,18 +2,10 @@
 //!
 //! CSS uses a weak 40-bit LFSR stream cipher (broken since 1999).
 //!
-//! The title key is recovered keylessly: [`crack_key_outcome`] recovers it
+//! The title key is recovered keylessly: the crack scan recovers it
 //! directly from the scrambled data (see the [`keyless`] module), needing no
 //! player keys, disc-key recovery, or external key file. Sectors are then
 //! decrypted with [`descramble_sector`].
-//!
-//! Usage:
-//! ```rust,ignore
-//! match css::crack_key_outcome(reader, extents, batch, None) {
-//!     CrackOutcome::Cracked(state) => css::descramble_sector(&state, &mut sector),
-//!     _ => { /* unencrypted, uncrackable, unreadable, or halted */ }
-//! }
-//! ```
 
 pub(crate) mod disc;
 pub mod keyless;
@@ -70,8 +62,7 @@ impl std::fmt::Debug for CssState {
 /// - `Unreadable`: the source died, or more failed than was read and none was scrambled.
 /// - `Halted`: cancelled by the halt token or a read returning `Halted`.
 #[derive(Debug)]
-#[non_exhaustive]
-pub enum CrackOutcome {
+pub(crate) enum CrackOutcome {
     Cracked(CssState),
     Unencrypted,
     ScrambledUncracked,
@@ -80,36 +71,11 @@ pub enum CrackOutcome {
 }
 
 impl CrackOutcome {
-    /// The cracked `CssState`, if any. `None` for every other outcome.
-    pub fn into_state(self) -> Option<CssState> {
-        match self {
-            CrackOutcome::Cracked(s) => Some(s),
-            _ => None,
-        }
-    }
-
     /// True when scrambled sectors were seen but no key was recovered — the
     /// case callers must surface as a hard error instead of "unencrypted".
     pub fn is_scrambled_uncracked(&self) -> bool {
         matches!(self, CrackOutcome::ScrambledUncracked)
     }
-}
-
-/// Recovers the CSS title key with no keys: scans a bounded sector budget across `extents`, on a
-/// live drive or an image, and returns the first sector's key the known-plaintext attack gives
-/// (see [`keyless`]). "Encrypted but uncrackable" must become a hard error, never plaintext.
-///
-/// Takes an optional cooperative-cancellation token: polls `halt` once per
-/// batch (the same cadence sweep/patch use) and emits a `freemkv::heartbeat`
-/// beat ("css_crack") each batch so a stuck scan over bad sectors stays
-/// visible in the log rather than hanging silently.
-pub fn crack_key_outcome(
-    reader: &mut dyn SectorSource,
-    extents: &[Extent],
-    batch_sectors: u16,
-    halt: Option<&crate::halt::Halt>,
-) -> CrackOutcome {
-    crack_key_scan(reader, extents, batch_sectors, halt, MAX_TRIES).outcome
 }
 
 // The first extent holding sector `lba`, and how far into it that is.
@@ -346,8 +312,12 @@ impl Scan {
 // Packs a [`Scan`] keeps (128 KiB).
 const SCAN_PACKS: usize = 64;
 
-// The crack scan over `extents`, at most `budget` sectors of them, judging each sector with
-// [`scrambled_at`].
+/// Recovers the CSS title key with no keys: scans at most `budget` sectors of `extents`, on a live
+/// drive or an image, and ends at the first sector whose key the known-plaintext attack gives (see
+/// [`keyless`]). "Encrypted but uncrackable" must become a hard error, never plaintext.
+///
+/// Polls `halt` once per batch and beats `freemkv::heartbeat` ("css_crack") each batch, so a scan
+/// stuck over bad sectors stays visible in the log.
 pub(crate) fn crack_key_scan(
     reader: &mut dyn SectorSource,
     extents: &[Extent],
@@ -765,20 +735,6 @@ fn descramble_cribbed(
             Step::Done
         }
     }
-}
-
-/// Whether bits 4-5 of the sub-header byte 0x14 are set. NOTHING MORE.
-///
-/// This is deliberately NOT called `is_scrambled`: byte 0x14 is only meaningful inside an
-/// MPEG-2 PS pack, and treating the flag alone as proof of scrambling corrupted a real disc.
-///
-/// **Callers want [`is_scrambled_pack`].** It also requires the pack start
-/// code, which every genuinely scrambled VOB sector carries and no IFO sector
-/// does. This stays public only because an integration test asserts the flag
-/// extraction directly; it has no production callers.
-#[doc(hidden)]
-pub fn has_scramble_flag_bits(sector: &[u8]) -> bool {
-    sector.len() >= 2048 && (sector[0x14] >> 4) & 0x03 != 0
 }
 
 /// The 4-byte MPEG-2 Program Stream pack-start code (`00 00 01 BA`) every DVD

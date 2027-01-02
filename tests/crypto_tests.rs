@@ -43,40 +43,6 @@ fn css_descramble_sector_roundtrip_via_public_api() {
     assert_ne!(&sector[128..256], &original[128..256]);
 }
 
-/// Test: has_scramble_flag_bits detects the raw flag bits correctly.
-#[test]
-fn css_is_scrambled_detection() {
-    let mut sector = vec![0u8; 2048];
-    assert!(
-        !css::has_scramble_flag_bits(&sector),
-        "empty sector should not be scrambled"
-    );
-
-    sector[0x14] = 0x10; // bit 4 set
-    assert!(
-        css::has_scramble_flag_bits(&sector),
-        "bit 4 set should be detected"
-    );
-
-    sector[0x14] = 0x20; // bit 5 set
-    assert!(
-        css::has_scramble_flag_bits(&sector),
-        "bit 5 set should be detected"
-    );
-
-    sector[0x14] = 0x30; // both bits set
-    assert!(
-        css::has_scramble_flag_bits(&sector),
-        "both bits set should be detected"
-    );
-
-    sector[0x14] = 0xCF; // bits 4-5 clear, other bits set
-    assert!(
-        !css::has_scramble_flag_bits(&sector),
-        "bits 4-5 clear should not be scrambled"
-    );
-}
-
 // ── AACS Public API Tests ───────────────────────────────────────────────────
 
 // Test 6: build a synthetic aligned unit with TS sync bytes, encrypt via
@@ -571,4 +537,36 @@ fn aacs_parse_unit_key_ro_minimal() {
     // disc_hash should be deterministic
     let hash = aacs::inf::disc_hash(&data);
     assert_eq!(ukf.disc_hash, hash);
+}
+
+/// Test: AACS unit encryption detection works.
+#[test]
+fn aacs_encryption_flag_detection() {
+    // A clear unit: TS syncs (0x47) intact at every 192-byte packet.
+    let mut unit = vec![0u8; aacs::content::ALIGNED_UNIT_LEN];
+    let mut off = 4;
+    while off < aacs::content::ALIGNED_UNIT_LEN {
+        unit[off] = 0x47;
+        off += 192;
+    }
+    // Encryption is the scrambled body (TS syncs destroyed), NOT a flag bit.
+    assert!(aacs::content::is_clean(
+        &unit,
+        libfreemkv::disc::ContentFormat::BdTs
+    ));
+
+    // Flag bits on a synced unit do not make it look encrypted.
+    unit[0] = 0xC0;
+    unit[7] = 0xC0;
+    assert!(aacs::content::is_clean(
+        &unit,
+        libfreemkv::disc::ContentFormat::BdTs
+    ));
+
+    // Scrambled body (syncs gone) → encrypted.
+    let scrambled = vec![0x99u8; aacs::content::ALIGNED_UNIT_LEN];
+    assert!(!aacs::content::is_clean(
+        &scrambled,
+        libfreemkv::disc::ContentFormat::BdTs
+    ));
 }
