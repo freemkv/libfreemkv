@@ -4,11 +4,16 @@
 // What a caller must keep to is the C header's text, once for all.
 #![allow(clippy::missing_safety_doc)]
 
+mod drive;
 #[path = "../../shared.rs"]
 mod shared;
+#[path = "../../shared_drive.rs"]
+mod shared_drive;
 mod source;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_drive;
 
 use css::TitleKey;
 use shared::guard;
@@ -87,13 +92,13 @@ fn title_only(method: Option<&str>) -> Option<bool> {
 }
 
 impl Dvdcss {
-    fn open(source: impl FnOnce() -> io::Result<Source>) -> Option<Box<Self>> {
+    fn open(source: impl FnOnce(&Log) -> io::Result<Source>) -> Option<Box<Self>> {
         let mut log = Log::from_env();
         let Some(title_only) = title_only(std::env::var("DVDCSS_METHOD").ok().as_deref()) else {
             log.error(c"unknown method, use 'title', 'key' or 'disc'");
             return None;
         };
-        let source = match source() {
+        let source = match source(&log) {
             Ok(source) => source,
             Err(e) => {
                 log.debug(&format!("cannot open: {e}"));
@@ -158,6 +163,10 @@ impl Dvdcss {
 
     // Makes the key of the title that starts at `block` the current one.
     fn title(&mut self, block: c_int) -> bool {
+        if self.source.protection() == Some(0) {
+            self.key = NO_KEY;
+            return true;
+        }
         if let Some(key) = self.keys.get(&block) {
             self.key = *key;
             return true;
@@ -220,10 +229,10 @@ pub unsafe extern "C" fn dvdcss_open(target: *const c_char) -> *mut Dvdcss {
         }
         // SAFETY: not null, and the header asks for a C string.
         let given = unsafe { CStr::from_ptr(target) }.to_bytes().to_vec();
-        handed_over(Dvdcss::open(|| {
+        handed_over(Dvdcss::open(|log| {
             match std::env::var_os("DVDCSS_RAW_DEVICE") {
-                Some(device) => Source::open(device.as_encoded_bytes()),
-                None => Source::open(&given),
+                Some(device) => Source::open(device.as_encoded_bytes(), log),
+                None => Source::open(&given, log),
             }
         }))
     })
@@ -240,7 +249,7 @@ pub unsafe extern "C" fn dvdcss_open_stream(
         }
         // SAFETY: not null, and the header asks for a filled structure.
         let callbacks = unsafe { callbacks.read() };
-        handed_over(Dvdcss::open(|| Ok(Source::Stream(stream, callbacks))))
+        handed_over(Dvdcss::open(|_| Ok(Source::Stream(stream, callbacks))))
     })
 }
 
@@ -387,14 +396,19 @@ pub unsafe extern "C" fn dvdcss_error(disc: *const Dvdcss) -> *const c_char {
     disc.map_or(c"no disc", |d| d.log.error).as_ptr()
 }
 
-// An image says nothing about its encryption, so it counts as scrambled, as it does for libdvdcss.
+// Only a drive can tell: an image counts as scrambled, as it does for libdvdcss.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dvdcss_is_scrambled(disc: *mut Dvdcss) -> c_int {
-    c_int::from(!disc.is_null())
+    // SAFETY: as in `dvdcss_seek`.
+    let disc = unsafe { disc.as_ref() };
+    c_int::from(disc.is_some_and(|disc| disc.source.protection() != Some(0)))
 }
 
-// The protections of DVD-Audio and of recorders, 1 and 2, are not read here.
+// 1 is CSS, and CPPM on a DVD-Audio; 2 is CPRM.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dvdcss_get_encryption_type(_disc: *mut Dvdcss) -> c_int {
-    0
+pub unsafe extern "C" fn dvdcss_get_encryption_type(disc: *mut Dvdcss) -> c_int {
+    // SAFETY: as in `dvdcss_seek`.
+    let disc = unsafe { disc.as_ref() };
+    let kind = disc.and_then(|disc| disc.source.protection());
+    kind.unwrap_or(0).into()
 }

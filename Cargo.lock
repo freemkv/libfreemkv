@@ -352,6 +352,7 @@ name = "freemkv-compat-aacs"
 version = "0.1.0"
 dependencies = [
  "freemkv-aacs",
+ "freemkv-drive",
  "freemkv-udf",
  "getrandom",
  "libc",
@@ -363,6 +364,7 @@ name = "freemkv-compat-dvdcss"
 version = "0.1.0"
 dependencies = [
  "freemkv-css",
+ "freemkv-drive",
  "freemkv-udf",
  "tempfile",
 ]
