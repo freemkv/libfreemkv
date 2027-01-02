@@ -91,14 +91,12 @@ pub struct Chapter {
 /// Default chapter name for the 0-based chapter index `i`: the bare
 /// 1-based ordinal as a string. Keeps chapter labelling language-neutral
 /// (apps localize) and gives BD and DVD a single source of truth.
-#[doc(hidden)]
-pub fn chapter_name(i: usize) -> String {
+pub(crate) fn chapter_name(i: usize) -> String {
     (i + 1).to_string()
 }
 
 // Chapters at `times` (seconds; before the start is at it), named by their ordinal.
-#[doc(hidden)]
-pub fn numbered_chapters(times: impl Iterator<Item = f64>) -> Vec<Chapter> {
+pub(crate) fn numbered_chapters(times: impl Iterator<Item = f64>) -> Vec<Chapter> {
     let chapter = |(i, time_secs): (usize, f64)| Chapter {
         time_secs: time_secs.max(0.0),
         name: chapter_name(i),
@@ -195,5 +193,17 @@ impl DiscTitle {
             || (!self.clips.is_empty()
                 && self.size_bytes >= 2_000_000_000
                 && self.duration_secs >= 300.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// chapter_name emits a bare 1-based ordinal (no localized prose).
+    #[test]
+    fn chapter_name_is_bare_ordinal() {
+        assert_eq!(chapter_name(0), "1");
+        assert_eq!(chapter_name(41), "42");
     }
 }

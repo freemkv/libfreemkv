@@ -1,6 +1,10 @@
 //! Title parts for tests: each function takes what a test is about and fills in the
 //! rest, so a test states another field only when that field matters (`..video_stream(..)`).
 
+pub mod bluray;
+pub mod dvd;
+pub mod hddvd;
+
 use crate::{
     AudioChannels, AudioStream, Clip, Codec, ColorSpace, Extent, FrameRate, HdrFormat,
     LabelPurpose, LabelQualifier, Resolution, SampleRate, SubtitleStream, VideoStream,

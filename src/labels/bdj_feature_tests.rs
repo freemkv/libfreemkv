@@ -486,6 +486,7 @@ fn candidates_missing_from_scan_stats_are_confirmed_by_a_re_read() {
     let known = [PlaylistStat {
         id: 800,
         secs: 7000,
+        cut: false,
         audio: 6,
     }];
     for (other, want) in [(build_mpls(20, 2), Some(800)), (b"garbage".to_vec(), None)] {
@@ -516,6 +517,7 @@ fn candidates_past_the_read_budget_abstain() {
     let known = [PlaylistStat {
         id: 800,
         secs: 7000,
+        cut: false,
         audio: 6,
     }];
     assert_eq!(resolve(&mut disc, &udf, &known), None);
@@ -534,6 +536,7 @@ fn tier2_uses_known_playlist_stats() {
     let known = [PlaylistStat {
         id: 800,
         secs: 7000,
+        cut: false,
         audio: 6,
     }];
     let hint = resolve(&mut disc, &udf, &known).expect("hint from known stats");
@@ -1159,14 +1162,14 @@ fn a_cut_playlist_is_no_runner_up() {
 fn a_cut_title_is_not_scored_by_its_length() {
     let cut = cut_mpls(40, 2);
     let (mut disc, udf) = two_candidates(cut.clone(), build_mpls(4200, 2));
-    let _stash = crate::labels::stash_scope();
+    let mut kept = crate::mpls::Playlists::default();
     let parsed = crate::mpls::parse(&cut).expect("what is left of it");
-    crate::labels::stash_playlist("00800.mpls", parsed);
+    kept.keep("00800.mpls", parsed);
     let mut title = crate::disc::DiscTitle::empty();
     title.playlist = "00800.mpls".into();
     title.playlist_id = 800;
     title.duration_secs = 40.0;
-    let hint = crate::labels::resolve_feature_hint(&mut disc, &udf, None, &[title]);
+    let hint = crate::labels::resolve_feature_hint(&mut disc, &udf, None, &[title], &kept);
     assert_eq!(hint, None);
 }
 

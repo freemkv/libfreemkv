@@ -1,19 +1,10 @@
 use super::*;
-use crate::udf::fixture::*;
+use crate::test_util::bluray::*;
+use crate::{AudioChannels, Resolution, SampleRate};
+use udf::fixture::*;
+use udf::{Fault, SectorRead};
 // MPLS builder (BD-ROM PlayList spec). Mirrors the layout `mpls::parse`
 // reads (header@0, PlayList@playlist_start, PlayListMark@mark_start).
-
-struct PiSpec {
-    clip_id: [u8; 5],
-    in_time: u32,
-    out_time: u32,
-}
-
-struct MarkSpec {
-    mark_type: u8,
-    play_item_ref: u16,
-    timestamp: u32,
-}
 
 /// One STN stream entry: stream_entry (len(1)=3, type(1)=0x01, pid(2))
 /// plus stream_attributes (len(1) + coding_type(1) + payload). Matches
@@ -63,101 +54,8 @@ fn se_video_hevc_flags(pid: u16, dynamic_range: u8, color_space: u8, flags: Opti
     out
 }
 
-/// Build an MPLS playlist. `stn_counts` = (video, audio, pg, ig,
-/// sec_audio, sec_video, pip_pg, dv); `stream_entries` are appended on
-/// the FIRST play item in that order.
-fn build_mpls(
-    items: &[PiSpec],
-    stn_counts: (u8, u8, u8, u8, u8, u8, u8, u8),
-    stream_entries: &[Vec<u8>],
-    marks: &[MarkSpec],
-) -> Vec<u8> {
-    let playlist_start: u32 = 58;
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"MPLS0200"); // type+version
-    buf.extend_from_slice(&playlist_start.to_be_bytes()); // [8..12]
-    buf.extend_from_slice(&[0u8; 28]); // mark_start placeholder + pad to 40
-    // AppInfoPlayList: length(4) = 14, reserved(1), PlayList_playback_type(1) = 1
-    // (sequential), playback_count(2), UO_mask(8), flags(2).
-    buf.extend_from_slice(&14u32.to_be_bytes());
-    buf.extend_from_slice(&[0, 1]);
-    buf.extend_from_slice(&[0u8; 12]);
-
-    // PlayList section: length(4) + reserved(2) + num_play_items(2)
-    // + num_sub_paths(2) header.
-    let pl_start = buf.len();
-    buf.extend_from_slice(&[0u8; 4]); // length placeholder
-    buf.extend_from_slice(&[0u8; 2]); // reserved
-    buf.extend_from_slice(&(items.len() as u16).to_be_bytes());
-    buf.extend_from_slice(&[0u8; 2]); // num_sub_paths
-
-    for (idx, pi) in items.iter().enumerate() {
-        let mut item = Vec::new();
-        item.extend_from_slice(&pi.clip_id); // [0..5]
-        item.extend_from_slice(b"M2TS"); // [5..9] codec_id
-        item.push(0); // [9] reserved
-        item.push(0); // [10] is_multi_angle (bit 4) + connection_condition (low nibble)
-        item.push(0); // [11] stc_id / reserved
-        item.extend_from_slice(&pi.in_time.to_be_bytes()); // [12..16]
-        item.extend_from_slice(&pi.out_time.to_be_bytes()); // [16..20]
-        item.extend_from_slice(&[0u8; 8]); // [20..28] UO_mask
-        item.push(0); // [28] misc
-        item.push(0); // [29] still_mode
-        item.extend_from_slice(&[0u8; 2]); // [30..32] still_time
-        if idx == 0 {
-            // STN table: length(2)+reserved(2)+counts(8)+reserved(4).
-            let stn_start = item.len();
-            item.extend_from_slice(&[0u8; 2]); // length placeholder
-            item.extend_from_slice(&[0u8; 2]); // reserved
-            item.push(stn_counts.0);
-            item.push(stn_counts.1);
-            item.push(stn_counts.2);
-            item.push(stn_counts.3);
-            item.push(stn_counts.4);
-            item.push(stn_counts.5);
-            item.push(stn_counts.6);
-            item.push(stn_counts.7);
-            item.extend_from_slice(&[0u8; 4]); // reserved
-            for se in stream_entries {
-                item.extend_from_slice(se);
-            }
-            let stn_len = (item.len() - stn_start - 2) as u16;
-            item[stn_start..stn_start + 2].copy_from_slice(&stn_len.to_be_bytes());
-        }
-        buf.extend_from_slice(&(item.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&item);
-    }
-
-    let pl_len = (buf.len() - pl_start - 4) as u32;
-    buf[pl_start..pl_start + 4].copy_from_slice(&pl_len.to_be_bytes());
-
-    // PlayListMark section.
-    let mark_start = buf.len() as u32;
-    buf[12..16].copy_from_slice(&mark_start.to_be_bytes());
-    let mark_section_len = 2 + marks.len() * 14;
-    buf.extend_from_slice(&(mark_section_len as u32).to_be_bytes());
-    buf.extend_from_slice(&(marks.len() as u16).to_be_bytes());
-    for m in marks {
-        buf.push(0); // [0] reserved
-        buf.push(m.mark_type); // [1] mark_type
-        buf.extend_from_slice(&m.play_item_ref.to_be_bytes()); // [2..4]
-        buf.extend_from_slice(&m.timestamp.to_be_bytes()); // [4..8]
-        buf.extend_from_slice(&[0u8; 6]); // [8..14] PID + duration
-    }
-    buf
-}
-
 // CLPI builder. `clpi::parse` reads "HDMV" magic, prog_info_start@12,
 // cpi_start@16, source_packet_count@56. Zeroing prog_info/cpi disables them.
-
-fn build_clpi(source_packet_count: u32) -> Vec<u8> {
-    let mut d = vec![0u8; 60];
-    d[0..4].copy_from_slice(b"HDMV");
-    d[4..8].copy_from_slice(b"0200");
-    // seq_info_start/prog_info_start/cpi_start all 0 → skipped.
-    d[56..60].copy_from_slice(&source_packet_count.to_be_bytes());
-    d
-}
 
 // ---------------------------------------------------------------
 // Tests: parse_playlist
@@ -181,7 +79,7 @@ fn parse_playlist_drops_under_30_seconds() {
     );
     let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
     assert!(
-        Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+        parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
             .expect("scan")
             .is_none(),
         "playlists shorter than 30s must be skipped"
@@ -204,7 +102,7 @@ fn parse_playlist_keeps_exactly_30_seconds() {
         &[],
     );
     let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("30s playlist must be kept");
     assert!((t.duration_secs - 30.0).abs() < 1e-6);
@@ -219,15 +117,15 @@ fn parse_playlist_rejects_non_mpls() {
     let udf = make_min_fs(&mut disc);
     let junk = vec![0u8; 100];
     let (t, events) = crate::testlog::capture(|| {
-        Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &junk).expect("scan")
+        parse_playlist(&mut disc, &udf, "00001.mpls", &junk).expect("scan")
     });
     assert!(t.is_none());
     let line = events
         .iter()
-        .find(|e| e.target == "freemkv::disc")
+        .find(|e| e.target == "titles")
         .unwrap_or_else(|| panic!("a dropped playlist must be logged; got {events:?}"));
     assert_eq!(line.level, tracing::Level::WARN);
-    assert_eq!(line.message(), format!("E{}", crate::error::E_MPLS_PARSE));
+    assert_eq!(line.field("error"), Some("damaged playlist"));
 }
 
 /// Build the minimal fixture: an empty `BDMV/` directory (no STREAM,
@@ -371,7 +269,7 @@ fn parse_playlist_single_clip_size_and_extent() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     // BD source packet = 192 bytes (188 TS + 4-byte timestamp header).
@@ -405,7 +303,7 @@ fn parse_playlist_clip_duration_secs_computed_from_ticks() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.clips.len(), 1);
@@ -433,7 +331,7 @@ fn parse_playlist_fmts_clip_resolves_extent() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.size_bytes, 4000 * 192, "size from .clpi source packets");
@@ -469,7 +367,7 @@ fn parse_playlist_dedups_repeated_clip_extents_and_size() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     // Extent and size counted ONCE despite two PlayItems.
@@ -512,7 +410,7 @@ fn parse_playlist_unknown_clpi_count_sizes_from_extents() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.size_bytes, 1000 * 2048);
@@ -544,7 +442,7 @@ fn parse_playlist_distinct_clips_accumulate_in_order() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.extents.len(), 2);
@@ -574,7 +472,7 @@ fn parse_playlist_missing_clpi_yields_no_title() {
         &[],
     );
     let (t, events) = crate::testlog::capture(|| {
-        Disc::parse_playlist(&mut disc, &udf, "00009.mpls", &mpls).expect("scan")
+        parse_playlist(&mut disc, &udf, "00009.mpls", &mpls).expect("scan")
     });
     assert!(
         t.is_none(),
@@ -585,13 +483,13 @@ fn parse_playlist_missing_clpi_yields_no_title() {
     );
     let line = events
         .iter()
-        .find(|e| e.target == "freemkv::disc")
+        .find(|e| e.target == "titles")
         .unwrap_or_else(|| panic!("a dropped title must be accounted; got {events:?}"));
     assert_eq!(line.field("clip"), Some("\"00009\""));
     assert_eq!(
-        line.message(),
-        format!("E{}", crate::error::E_UDF_NOT_FOUND),
-        "the read's OWN code — an absent .clpi is not a scratched or \
+        line.field("cause"),
+        Some("no such file"),
+        "the read's OWN cause — an absent .clpi is not a scratched or \
              malformed one, and triaging them together hides the population \
              that actually exists: {line:?}"
     );
@@ -648,7 +546,7 @@ fn parse_playlist_unrecorded_extent_yields_no_title() {
     assert!(
         matches!(
             udf.file_extents(&mut disc, "/BDMV/STREAM/00001.m2ts"),
-            Err(::udf::Error::Unrecorded { .. })
+            Err(udf::Error::Unrecorded { .. })
         ),
         "a read plan over an unrecorded extent must be refused"
     );
@@ -662,7 +560,7 @@ fn parse_playlist_unrecorded_extent_yields_no_title() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls).expect("scan");
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls).expect("scan");
     assert!(
         t.is_none(),
         "the only clip has no truthful read plan, so offering the title \
@@ -708,7 +606,7 @@ fn parse_playlist_unreadable_clip_icb_yields_no_title() {
     assert!(
         matches!(
             udf.file_extents(&mut disc, "/BDMV/STREAM/00001.m2ts"),
-            Err(::udf::Error::Damaged { .. })
+            Err(udf::Error::Damaged { .. })
         ),
         "fixture must fail as damaged, not as unrecorded"
     );
@@ -723,7 +621,7 @@ fn parse_playlist_unreadable_clip_icb_yields_no_title() {
         &[],
     );
     let (t, events) = crate::testlog::capture(|| {
-        Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls).expect("scan")
+        parse_playlist(&mut disc, &udf, "00001.mpls", &mpls).expect("scan")
     });
     assert!(
         t.is_none(),
@@ -732,17 +630,15 @@ fn parse_playlist_unreadable_clip_icb_yields_no_title() {
              its bytes; got {:?}",
         t.map(|t| (t.size_bytes, t.extents))
     );
-    // ...and the refusal is accounted with the SCRATCH's own code.
-    // Mutation: a fixed `"E6017"` here files a scratched sector as an
-    // authoring hole and fails this assertion.
+    // ...and the refusal is accounted with the SCRATCH's own cause.
     let line = events
         .iter()
-        .find(|e| e.target == "freemkv::disc")
+        .find(|e| e.target == "titles")
         .unwrap_or_else(|| panic!("a dropped title must be accounted; got {events:?}"));
     assert_eq!(
-        line.message(),
-        format!("E{}", crate::error::E_DISC_READ),
-        "the error's OWN code: {line:?}"
+        line.field("cause"),
+        Some("damaged file system entry"),
+        "the error's OWN cause: {line:?}"
     );
 }
 
@@ -758,7 +654,7 @@ fn parse_playlist_logs_a_non_absence_ssif_failure_the_m2ts_fallback_hid() {
     assert!(
         matches!(
             udf.file_extents(&mut disc, "/BDMV/STREAM/SSIF/00001.ssif"),
-            Err(::udf::Error::Damaged { .. })
+            Err(udf::Error::Damaged { .. })
         ),
         "fixture must fail the SSIF as damaged, not as absent"
     );
@@ -778,23 +674,23 @@ fn parse_playlist_logs_a_non_absence_ssif_failure_the_m2ts_fallback_hid() {
         &[],
     );
     let (t, events) = crate::testlog::capture(|| {
-        Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls).expect("scan")
+        parse_playlist(&mut disc, &udf, "00001.mpls", &mpls).expect("scan")
     });
     let t = t.expect("the base view resolved, so the 2D title still ships");
     assert_eq!(t.extents.len(), 1, "base-view extents present");
 
     let line = events
         .iter()
-        .find(|e| e.target == "freemkv::disc")
+        .find(|e| e.target == "titles")
         .unwrap_or_else(|| {
             panic!("silently shipping 2D off a 3D disc must be logged; got {events:?}")
         });
     assert_eq!(line.level, tracing::Level::WARN);
     assert_eq!(line.field("clip"), Some("\"00001\""));
     assert_eq!(
-        line.message(),
-        format!("E{}", crate::error::E_DISC_READ),
-        "the SSIF failure's OWN code, not a fixed one: {line:?}"
+        line.field("cause"),
+        Some("damaged file system entry"),
+        "the SSIF failure's OWN cause, not a fixed one: {line:?}"
     );
 }
 
@@ -818,7 +714,7 @@ fn parse_playlist_maps_video_stream() {
         &[se_video(0x1011, 0x24)],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let videos: Vec<_> = t
@@ -850,7 +746,7 @@ fn parse_playlist_maps_hdr10_bt2020_from_hevc_nibbles() {
         &[se_video_hevc(0x1011, 1, 2)],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let v = t
@@ -894,7 +790,7 @@ fn parse_playlist_maps_hdr_plus_flag_to_hdr10_plus() {
         &[se_video_hevc_flags(0x1011, 1, 2, Some(0x40)), el],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let hdr: Vec<_> = t
@@ -924,7 +820,7 @@ fn parse_playlist_maps_dolby_vision_bt709_from_hevc_nibbles() {
         &[se_video_hevc(0x1011, 2, 1)],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let v = t
@@ -957,7 +853,7 @@ fn parse_playlist_pgs_in_audio_slot_becomes_subtitle() {
         &[se_pg(0x1100, 0x90, b"eng")],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert!(
@@ -987,7 +883,7 @@ fn parse_playlist_maps_audio_stream() {
         &[se_audio(0x1100, 0x81, b"eng")],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let audios: Vec<_> = t
@@ -1024,7 +920,7 @@ fn parse_playlist_secondary_audio_flag_set_for_stream_type_5() {
         &[se_audio(0x1a00, 0x83, b"eng")],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let audios: Vec<_> = t
@@ -1057,7 +953,7 @@ fn parse_playlist_maps_pg_subtitle() {
         &[se_pg(0x1200, 0x90, b"fra")],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let subs: Vec<_> = t
@@ -1089,7 +985,7 @@ fn parse_playlist_skips_pip_pg_subtitles() {
         &[se_pg(0x1200, 0x90, b"fra"), se_pg(0x1a20, 0x90, b"eng")],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let subs: Vec<u16> = t
@@ -1125,7 +1021,7 @@ fn parse_playlist_3d_adds_dependent_view_stream() {
         &[se_video(0x1011, 0x1B)],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let videos: Vec<_> = t
@@ -1148,7 +1044,7 @@ fn parse_playlist_3d_adds_dependent_view_stream() {
     assert!(dep.secondary, "dependent view must be marked secondary");
     assert_eq!(
         dep.label,
-        crate::disc::MVC_DEPENDENT_LABEL,
+        crate::MVC_DEPENDENT_LABEL,
         "dependent view must carry the MVC dependent-view label"
     );
 }
@@ -1170,7 +1066,7 @@ fn parse_playlist_3d_does_not_duplicate_existing_dependent_stream() {
         &[se_video(0x1011, 0x1B), se_video(0x1012, 0x1B)],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let dep_count = t
@@ -1200,7 +1096,7 @@ fn parse_playlist_3d_size_covers_the_interleaved_extents() {
         &[se_video(0x1011, 0x1B)],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.size_bytes, 1000 * 2048);
@@ -1236,7 +1132,7 @@ fn parse_playlist_maps_format_rate_nibbles_and_secondary_video() {
         ],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let videos: Vec<_> = t.video_streams().collect();
@@ -1255,93 +1151,14 @@ fn parse_playlist_maps_format_rate_nibbles_and_secondary_video() {
 /// One unreadable playlist is skipped with a warning; the healthy one survives.
 #[test]
 fn scan_bluray_titles_skips_an_unreadable_playlist() {
-    struct FailingReader<'a> {
-        inner: &'a mut MemDisc,
-        fail_lba: u32,
-    }
-    impl SectorSource for FailingReader<'_> {
-        fn read_sectors(
-            &mut self,
-            lba: u32,
-            count: u16,
-            buf: &mut [u8],
-            recovery: bool,
-        ) -> Result<usize> {
-            if lba == self.fail_lba {
-                return Err(Error::DiscRead {
-                    sector: lba as u64,
-                    status: Some(0x02),
-                    sense: None,
-                });
-            }
-            self.inner.read_sectors(lba, count, buf, recovery)
-        }
-    }
     let mut disc = MemDisc::new();
     let udf = two_playlist_bd_fs(&mut disc);
-    let mut reader = FailingReader {
-        inner: &mut disc,
-        fail_lba: PART_START + 30000, // 00800.mpls's data extent
-    };
-    let titles = Disc::scan_bluray_titles(&mut reader, &udf, None).expect("scan survives");
+    // 00800.mpls's data extent
+    let mut reader = FaultyDisc::new(disc, &[PART_START + 30000], Fault::Sector, 0);
+    let titles =
+        scan_bluray_titles(&mut reader, &udf, &mut Playlists::default()).expect("scan survives");
     assert_eq!(titles.len(), 1);
     assert_eq!(titles[0].playlist, "00801.mpls");
-}
-
-/// A Stop that lands during the final playlist's reads is `Halted`, not a
-/// silently truncated list.
-#[test]
-fn scan_bluray_titles_polls_halt_after_the_last_playlist() {
-    struct CancellingReader<'a> {
-        inner: &'a mut MemDisc,
-        halt: crate::halt::Halt,
-        cancel_lba: u32,
-    }
-    impl SectorSource for CancellingReader<'_> {
-        fn read_sectors(
-            &mut self,
-            lba: u32,
-            count: u16,
-            buf: &mut [u8],
-            recovery: bool,
-        ) -> Result<usize> {
-            if lba == self.cancel_lba {
-                self.halt.cancel();
-            }
-            self.inner.read_sectors(lba, count, buf, recovery)
-        }
-    }
-    let mut disc = MemDisc::new();
-    let udf = two_playlist_bd_fs(&mut disc);
-    let halt = crate::halt::Halt::new();
-    let mut reader = CancellingReader {
-        inner: &mut disc,
-        halt: halt.clone(),
-        cancel_lba: PART_START + 40000, // 00801.mpls, the last playlist
-    };
-    let res = Disc::scan_bluray_titles(&mut reader, &udf, Some(&halt));
-    assert!(matches!(res, Err(Error::Halted)), "got {res:?}");
-}
-
-/// Control characters in the disc-authored title never reach a front end,
-/// whether raw or written as a character reference.
-#[test]
-fn read_meta_title_drops_control_characters() {
-    let xml = b"<x><di:name>A&#27;[2JB\x07C</di:name></x>".to_vec();
-    let dl = dir(
-        "DL",
-        30,
-        vec![file_with("bdmt_eng.xml", 104, 50000, xml, false)],
-        vec![],
-    );
-    let meta = dir("META", 28, vec![], vec![dl]);
-    let bdmv = dir("BDMV", 20, vec![], vec![meta]);
-    let root = dir("", 10, vec![], vec![bdmv]);
-    let (mut disc, udf) = mount(&root);
-    assert_eq!(
-        Disc::read_meta_title(&mut disc, &udf),
-        Some("A[2JBC".to_string())
-    );
 }
 
 // ---------------------------------------------------------------
@@ -1386,7 +1203,7 @@ fn parse_playlist_only_entry_marks_become_chapters() {
             }, // reserved → drop
         ],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(
@@ -1425,7 +1242,7 @@ fn parse_playlist_chapter_time_accounts_for_preceding_play_items() {
             timestamp: pi1_in, // at the very start of PI1
         }],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.chapters.len(), 1);
@@ -1467,7 +1284,7 @@ fn parse_playlist_chapter_within_offset_divides_ticks_to_seconds() {
             timestamp: pi1_in + within_ticks,
         }],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.chapters.len(), 1);
@@ -1499,7 +1316,7 @@ fn parse_playlist_negative_chapter_time_clamped_to_zero() {
             timestamp: 0, // before in_time → would be negative
         }],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.chapters.len(), 1);
@@ -1526,7 +1343,7 @@ fn parse_playlist_mark_with_bad_play_item_ref_dropped() {
             timestamp: 0,
         }],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert!(
@@ -1556,7 +1373,7 @@ fn parse_playlist_id_strips_suffix_case_insensitive() {
         &[],
     );
     // Uppercase suffix must still parse the numeric stem.
-    let t = Disc::parse_playlist(&mut disc, &udf, "00800.MPLS", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00800.MPLS", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.playlist_id, 800);
@@ -1582,7 +1399,7 @@ fn parse_playlist_id_non_numeric_defaults_zero() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "MENU.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "MENU.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.playlist_id, 0);
@@ -1607,7 +1424,7 @@ fn parse_playlist_id_falls_back_to_zero_when_suffix_is_not_mpls() {
     // "00800zzzzz": stripping the last 5 bytes would leave "00800" (a
     // valid u16), but the suffix isn't ".mpls" so nothing may be
     // stripped -- the whole (non-numeric) string must fail to parse.
-    let t = Disc::parse_playlist(&mut disc, &udf, "00800zzzzz", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00800zzzzz", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(
@@ -1671,7 +1488,7 @@ fn scan_bluray_titles_keeps_long_drops_short() {
     let root = dir("", 10, vec![], vec![bdmv]);
     let (mut disc, udf) = mount(&root);
 
-    let titles = Disc::scan_bluray_titles(&mut disc, &udf, None).expect("scan");
+    let titles = scan_bluray_titles(&mut disc, &udf, &mut Playlists::default()).expect("scan");
     assert_eq!(titles.len(), 1, "only the 2h playlist should survive");
     assert_eq!(titles[0].playlist_id, 800);
 }
@@ -1700,7 +1517,7 @@ fn scan_bluray_titles_skips_non_mpls_extension_file() {
     let root = dir("", 10, vec![], vec![bdmv]);
     let (mut disc, udf) = mount(&root);
 
-    let titles = Disc::scan_bluray_titles(&mut disc, &udf, None).expect("scan");
+    let titles = scan_bluray_titles(&mut disc, &udf, &mut Playlists::default()).expect("scan");
     assert!(
         titles.is_empty(),
         "a PLAYLIST entry not ending in .mpls must be skipped regardless of content"
@@ -1714,83 +1531,13 @@ fn scan_bluray_titles_no_playlist_dir_is_empty() {
     let mut disc = MemDisc::new();
     let udf = make_min_fs(&mut disc); // BDMV exists, no PLAYLIST
     assert!(
-        Disc::scan_bluray_titles(&mut disc, &udf, None)
+        scan_bluray_titles(&mut disc, &udf, &mut Playlists::default())
             .expect("scan")
             .is_empty()
     );
 }
 
-// A SectorSource that fails every read in `halt_range` with Error::Halted — how a live
-// drive behaves once Stop is pressed. Reads outside the range succeed.
-struct HaltingReader<'a> {
-    inner: &'a mut MemDisc,
-    halt_range: std::ops::Range<u32>,
-}
-impl SectorSource for HaltingReader<'_> {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        if self.halt_range.contains(&lba) {
-            return Err(Error::Halted);
-        }
-        self.inner.read_sectors(lba, count, buf, recovery)
-    }
-}
-
-/// Lay a BDMV holding TWO 2-hour playlists (00800.mpls at data LBA 30000,
-/// 00801.mpls at 40000) over one fully wired clip. Both playlists are
-/// keepable, so a scan that returns fewer than two titles has LOST one.
-fn two_playlist_bd_fs(disc: &mut MemDisc) -> udf::UdfFs {
-    two_playlist_bd_fs_with_clpi(disc, build_clpi(4000))
-}
-
-fn two_playlist_bd_fs_with_clpi(disc: &mut MemDisc, clpi: Vec<u8>) -> udf::UdfFs {
-    let long_mpls = || {
-        build_mpls(
-            &[PiSpec {
-                clip_id: *b"00001",
-                in_time: 0,
-                out_time: 7200 * 45000, // 2 h
-            }],
-            (0, 0, 0, 0, 0, 0, 0, 0),
-            &[],
-            &[],
-        )
-    };
-    let stream = dir(
-        "STREAM",
-        22,
-        vec![file("00001.m2ts", 100, 5000, 1000 * 2048, true)],
-        vec![],
-    );
-    let clipinf = dir(
-        "CLIPINF",
-        24,
-        vec![file_with("00001.clpi", 102, 8000, clpi, false)],
-        vec![],
-    );
-    let playlist = dir(
-        "PLAYLIST",
-        26,
-        vec![
-            file_with("00800.mpls", 104, 30000, long_mpls(), false),
-            file_with("00801.mpls", 110, 40000, long_mpls(), false),
-        ],
-        vec![],
-    );
-    let bdmv = dir("BDMV", 20, vec![], vec![stream, clipinf, playlist]);
-    let root = dir("", 10, vec![], vec![bdmv]);
-    build_udf_skeleton(disc, 10);
-    lay_dir(disc, &root);
-    udf::read_filesystem(disc).expect("fs")
-}
-
-// A Stop on a live drive never touches ScanOptions::halt; the enumerator must not swallow a
-// Halted read into a successful (shorter) scan. Halt lands on the LAST playlist
+// The enumerator must not swallow a read that a Stop ended into a successful (shorter) scan. Halt lands on the LAST playlist
 // deliberately.
 #[test]
 fn halted_playlist_read_is_not_reported_as_a_shorter_disc() {
@@ -1799,19 +1546,16 @@ fn halted_playlist_read_is_not_reported_as_a_shorter_disc() {
     // Sanity: both playlists enumerate when nothing is cancelled, so a
     // truncated result below can only be the cancel.
     assert_eq!(
-        Disc::scan_bluray_titles(&mut disc, &udf, None)
+        scan_bluray_titles(&mut disc, &udf, &mut Playlists::default())
             .expect("scan")
             .len(),
         2,
         "fixture must offer two keepable playlists"
     );
-    let mut reader = HaltingReader {
-        inner: &mut disc,
-        halt_range: PART_START + 40000..u32::MAX, // 00801.mpls's data extent
-    };
-    let res = Disc::scan_bluray_titles(&mut reader, &udf, None);
+    let mut reader = FaultyDisc::new(disc, &[PART_START + 40000], Fault::Ended, 0);
+    let res = scan_bluray_titles(&mut reader, &udf, &mut Playlists::default());
     assert!(
-        matches!(res, Err(Error::Halted)),
+        matches!(&res, Err(e) if e.ends(&reader)),
         "a read cancelled by the drive's own halt flag must surface as a \
              cancelled scan, not as a shorter title list; got {:?}",
         res.map(|ts| ts.iter().map(|t| t.playlist.clone()).collect::<Vec<_>>())
@@ -1836,13 +1580,10 @@ fn halted_clpi_read_is_not_accounted_as_an_unresolvable_clip() {
     );
     // Only the CLIPINF data extent is cancelled; the MPLS bytes are
     // already in hand and every other structure reads normally.
-    let mut reader = HaltingReader {
-        inner: &mut disc,
-        halt_range: PART_START + 8000..PART_START + 8001,
-    };
-    let res = Disc::parse_playlist(&mut reader, &udf, "00800.mpls", &mpls);
+    let mut reader = FaultyDisc::new(disc, &[PART_START + 8000], Fault::Ended, 0);
+    let res = parse_playlist(&mut reader, &udf, "00800.mpls", &mpls);
     assert!(
-        matches!(res, Err(Error::Halted)),
+        matches!(&res, Err(e) if e.ends(&reader)),
         "a cancelled .clpi read must propagate, not drop the title as a \
              disc defect; got {:?}",
         res.map(|t| t.map(|t| (t.size_bytes, t.extents)))
@@ -1868,13 +1609,10 @@ fn halted_extent_resolve_is_not_a_title_missing_its_clip() {
     // ONE sector is cancelled: the .m2ts ICB (LBA 100), exactly where
     // `file_extents` looks. The .clpi still reads, so the earlier CLIPINF
     // arm is not the thing under test here.
-    let mut reader = HaltingReader {
-        inner: &mut disc,
-        halt_range: PART_START + 100..PART_START + 101,
-    };
-    let res = Disc::parse_playlist(&mut reader, &udf, "00800.mpls", &mpls);
+    let mut reader = FaultyDisc::new(disc, &[PART_START + 100], Fault::Ended, 0);
+    let res = parse_playlist(&mut reader, &udf, "00800.mpls", &mpls);
     assert!(
-        matches!(res, Err(Error::Halted)),
+        matches!(&res, Err(e) if e.ends(&reader)),
         "a cancelled extent resolve must propagate, not yield a title \
              claiming its full runtime with none of the clip's bytes; got {:?}",
         res.map(|t| t.map(|t| (t.size_bytes, t.extents)))
@@ -1884,106 +1622,6 @@ fn halted_extent_resolve_is_not_a_title_missing_its_clip() {
 // ---------------------------------------------------------------
 // Tests: read_meta_title
 // ---------------------------------------------------------------
-
-/// read_meta_title extracts <di:name> from BDMV/META/DL/*eng*.xml and
-/// prefers the English file (bluray.rs `eng.or_else(first)`).
-#[test]
-fn read_meta_title_extracts_english_di_name() {
-    let xml = b"<x><di:name>My Movie</di:name></x>".to_vec();
-    let dl = dir(
-        "DL",
-        30,
-        vec![file_with("bdmt_eng.xml", 104, 50000, xml, false)],
-        vec![],
-    );
-    let meta = dir("META", 28, vec![], vec![dl]);
-    let bdmv = dir("BDMV", 20, vec![], vec![meta]);
-    let root = dir("", 10, vec![], vec![bdmv]);
-    let (mut disc, udf) = mount(&root);
-    assert_eq!(
-        Disc::read_meta_title(&mut disc, &udf),
-        Some("My Movie".to_string())
-    );
-}
-
-/// Entities in <di:name> are decoded.
-#[test]
-fn read_meta_title_decodes_xml_entities() {
-    let xml = b"<x><di:name>Tom &amp; Jerry</di:name></x>".to_vec();
-    let dl = dir(
-        "DL",
-        30,
-        vec![file_with("bdmt_eng.xml", 104, 50000, xml, false)],
-        vec![],
-    );
-    let meta = dir("META", 28, vec![], vec![dl]);
-    let bdmv = dir("BDMV", 20, vec![], vec![meta]);
-    let root = dir("", 10, vec![], vec![bdmv]);
-    let (mut disc, udf) = mount(&root);
-    assert_eq!(
-        Disc::read_meta_title(&mut disc, &udf),
-        Some("Tom & Jerry".to_string())
-    );
-}
-
-/// The placeholder title "Blu-ray" and empty titles are rejected
-/// (bluray.rs `!title.is_empty() && title != "Blu-ray"`).
-#[test]
-fn read_meta_title_rejects_placeholder_and_empty() {
-    for body in ["<di:name>Blu-ray</di:name>", "<di:name>   </di:name>"] {
-        let dl = dir(
-            "DL",
-            30,
-            vec![file_with(
-                "bdmt_eng.xml",
-                104,
-                50000,
-                body.as_bytes().to_vec(),
-                false,
-            )],
-            vec![],
-        );
-        let meta = dir("META", 28, vec![], vec![dl]);
-        let bdmv = dir("BDMV", 20, vec![], vec![meta]);
-        let root = dir("", 10, vec![], vec![bdmv]);
-        let (mut disc, udf) = mount(&root);
-        assert_eq!(
-            Disc::read_meta_title(&mut disc, &udf),
-            None,
-            "placeholder/empty title must be rejected for body {body:?}"
-        );
-    }
-}
-
-// A non-.xml file must be ignored even if its content looks like valid meta XML: extension
-// gating, not content sniffing, decides eligibility.
-#[test]
-fn read_meta_title_ignores_non_xml_file_regardless_of_content() {
-    let bogus = b"<x><di:name>Should Not Be Used</di:name></x>".to_vec();
-    let dl = dir(
-        "DL",
-        30,
-        vec![file_with("bdmt_eng.txt", 104, 50000, bogus, false)],
-        vec![],
-    );
-    let meta = dir("META", 28, vec![], vec![dl]);
-    let bdmv = dir("BDMV", 20, vec![], vec![meta]);
-    let root = dir("", 10, vec![], vec![bdmv]);
-    let (mut disc, udf) = mount(&root);
-    assert_eq!(
-        Disc::read_meta_title(&mut disc, &udf),
-        None,
-        "a non-.xml file must be ignored even if its content looks like valid meta XML"
-    );
-}
-
-/// No META directory → None.
-#[test]
-fn read_meta_title_no_meta_dir_is_none() {
-    let mut disc = MemDisc::new();
-    let udf = make_min_fs(&mut disc);
-    assert_eq!(Disc::read_meta_title(&mut disc, &udf), None);
-}
 
 // A clip whose stream file is absent under every name must drop the title (like a
 // missing .clpi), not keep it counting bytes that have no extents.
@@ -2016,7 +1654,7 @@ fn parse_playlist_missing_stream_yields_no_title() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls).expect("scan");
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls).expect("scan");
     assert!(t.is_none(), "missing stream file must drop the title");
 }
 
@@ -2024,16 +1662,13 @@ struct CountingDisc {
     inner: MemDisc,
     reads: usize,
 }
-impl SectorSource for CountingDisc {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
+impl SectorRead for CountingDisc {
+    fn capacity_sectors(&self) -> u32 {
+        self.inner.capacity_sectors()
+    }
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> std::io::Result<usize> {
         self.reads += 1;
-        self.inner.read_sectors(lba, count, buf, recovery)
+        self.inner.read_sectors(lba, buf, retry)
     }
 }
 
@@ -2055,7 +1690,7 @@ fn parse_playlist_repeated_clip_reads_clpi_once() {
         };
         let items: Vec<PiSpec> = (0..n).map(pi).collect();
         let mpls = build_mpls(&items, (0, 0, 0, 0, 0, 0, 0, 0), &[], &[]);
-        Disc::parse_playlist(&mut cd, &udf, "00001.mpls", &mpls)
+        parse_playlist(&mut cd, &udf, "00001.mpls", &mpls)
             .expect("scan")
             .expect("title");
         reads.push(cd.reads);
@@ -2069,21 +1704,15 @@ struct LbaWatch {
     lba: u32,
     hits: u32,
 }
-impl SectorSource for LbaWatch {
+impl SectorRead for LbaWatch {
     fn capacity_sectors(&self) -> u32 {
         self.inner.capacity_sectors()
     }
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> Result<usize> {
-        if lba <= self.lba && self.lba < lba + count as u32 {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> std::io::Result<usize> {
+        if lba <= self.lba && self.lba < lba + (buf.len() / 2048) as u32 {
             self.hits += 1;
         }
-        self.inner.read_sectors(lba, count, buf, recovery)
+        self.inner.read_sectors(lba, buf, retry)
     }
 }
 
@@ -2097,7 +1726,7 @@ fn scan_bluray_titles_reads_shared_clpi_once_across_playlists() {
         lba: PART_START + 8000,
         hits: 0,
     };
-    let titles = Disc::scan_bluray_titles(&mut w, &udf, None).expect("scan");
+    let titles = scan_bluray_titles(&mut w, &udf, &mut Playlists::default()).expect("scan");
     assert_eq!(titles.len(), 2);
     assert_eq!(w.hits, 1, "shared .clpi re-read per playlist");
 }
@@ -2113,7 +1742,7 @@ fn scan_bluray_titles_resolves_shared_clip_extents_once() {
         lba: PART_START + 100,
         hits: 0,
     };
-    let titles = Disc::scan_bluray_titles(&mut w, &udf, None).expect("scan");
+    let titles = scan_bluray_titles(&mut w, &udf, &mut Playlists::default()).expect("scan");
     assert_eq!(titles.len(), 2);
     assert_eq!(w.hits, 1, "shared clip's extents re-resolved per playlist");
     assert_eq!(titles[0].extents, titles[1].extents);
@@ -2147,7 +1776,7 @@ fn scan_bluray_titles_reads_only_the_clpi_header() {
         lba: PART_START + 8001,
         hits: 0,
     };
-    let titles = Disc::scan_bluray_titles(&mut w, &udf, None).expect("scan");
+    let titles = scan_bluray_titles(&mut w, &udf, &mut Playlists::default()).expect("scan");
     assert_eq!(titles.len(), 2);
     assert_eq!(w.hits, 0, "the scan read past the .clpi header");
     for t in &titles {
@@ -2157,23 +1786,6 @@ fn scan_bluray_titles_reads_only_the_clpi_header() {
             "size from the header's packet count"
         );
     }
-}
-
-// The in-loop poll must fire before any playlist is read (the post-loop poll alone would
-// also yield Halted, so count reads).
-#[test]
-fn scan_bluray_titles_polls_halt_before_reading_each_playlist() {
-    let mut disc = MemDisc::new();
-    let udf = two_playlist_bd_fs(&mut disc);
-    let mut cd = CountingDisc {
-        inner: disc,
-        reads: 0,
-    };
-    let halt = crate::halt::Halt::new();
-    halt.cancel();
-    let res = Disc::scan_bluray_titles(&mut cd, &udf, Some(&halt));
-    assert!(matches!(res, Err(Error::Halted)), "got {res:?}");
-    assert_eq!(cd.reads, 0, "a cancelled scan must not read any playlist");
 }
 
 // Each clip's feed_span is its byte range in the concatenated extents; a repeated clip
@@ -2196,7 +1808,7 @@ fn parse_playlist_feed_spans_follow_extent_order_and_repeat() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.extents.len(), 2);
@@ -2228,7 +1840,7 @@ fn parse_playlist_clip_without_extents_gets_no_feed_span() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(t.extents.len(), 1);
@@ -2328,7 +1940,7 @@ fn parse_playlist_multi_extent_clip_feed_span_covers_sum() {
         &[],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let got: Vec<(u32, u32)> = t
@@ -2366,41 +1978,11 @@ fn parse_playlist_chapter_names_are_dense_ordinals_after_filter() {
         &[],
         &[mk(2, 0), mk(1, 10), mk(2, 20), mk(1, 30), mk(1, 40)],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let names: Vec<&str> = t.chapters.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["1", "2", "3"]);
-}
-
-// With both bdmt_eng.xml and another language present, English wins regardless of order;
-// with no English file the first XML is used.
-#[test]
-fn read_meta_title_prefers_english_then_falls_back_to_first() {
-    let title_of = |names: &[&str]| {
-        let files = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                let xml = format!("<x><di:name>T-{n}</di:name></x>").into_bytes();
-                file_with(n, 104 + i as u32, 50000 + i as u32 * 10, xml, false)
-            })
-            .collect();
-        let dl = dir("DL", 30, files, vec![]);
-        let meta = dir("META", 28, vec![], vec![dl]);
-        let bdmv = dir("BDMV", 20, vec![], vec![meta]);
-        let root = dir("", 10, vec![], vec![bdmv]);
-        let (mut disc, udf) = mount(&root);
-        Disc::read_meta_title(&mut disc, &udf)
-    };
-    assert_eq!(
-        title_of(&["bdmt_fra.xml", "bdmt_eng.xml"]).as_deref(),
-        Some("T-bdmt_eng.xml")
-    );
-    assert_eq!(
-        title_of(&["bdmt_fra.xml", "bdmt_deu.xml"]).as_deref(),
-        Some("T-bdmt_fra.xml")
-    );
 }
 
 // ---------------------------------------------------------------
@@ -2476,7 +2058,7 @@ fn episodes_bd_fs(disc: &mut MemDisc, playlists: &[(&str, Vec<u8>)]) -> udf::Udf
 fn scan_episodes(playlists: &[(&str, Vec<u8>)]) -> Vec<DiscTitle> {
     let mut disc = MemDisc::new();
     let udf = episodes_bd_fs(&mut disc, playlists);
-    Disc::scan_bluray_titles(&mut disc, &udf, None).expect("scan")
+    scan_bluray_titles(&mut disc, &udf, &mut Playlists::default()).expect("scan")
 }
 
 // (playlist id, ordinal) for each title of the 00800 roster; None when not Authored by it.
@@ -2566,25 +2148,12 @@ fn a_short_playlist_does_not_hold_the_bd_roster() {
 // A playlist that cannot be read could be a competing play-all: no roster.
 #[test]
 fn an_unreadable_playlist_holds_the_bd_roster() {
-    struct Failing<'a>(&'a mut MemDisc, u32);
-    impl SectorSource for Failing<'_> {
-        fn read_sectors(&mut self, lba: u32, n: u16, buf: &mut [u8], rec: bool) -> Result<usize> {
-            if lba == self.1 {
-                return Err(Error::DiscRead {
-                    sector: lba as u64,
-                    status: Some(0x02),
-                    sense: None,
-                });
-            }
-            self.0.read_sectors(lba, n, buf, rec)
-        }
-    }
     let mut playlists = episode_playlists();
     playlists.push(("00900.mpls", episode_mpls(&[b"00001", b"00002"])));
     let mut disc = MemDisc::new();
     let udf = episodes_bd_fs(&mut disc, &playlists);
-    let mut reader = Failing(&mut disc, PART_START + 30400); // 00900.mpls
-    let titles = Disc::scan_bluray_titles(&mut reader, &udf, None).expect("scan");
+    let mut reader = FaultyDisc::new(disc, &[PART_START + 30400], Fault::Sector, 0); // 00900.mpls
+    let titles = scan_bluray_titles(&mut reader, &udf, &mut Playlists::default()).expect("scan");
     assert_eq!(titles.len(), 4);
     assert_no_roster(&titles);
 }
@@ -2625,7 +2194,7 @@ fn truncated_after_two(clips: [&[u8; 5]; 3]) -> Vec<u8> {
 fn a_truncated_playlist_has_no_segments() {
     let mut disc = MemDisc::new();
     let udf = episodes_bd_fs(&mut disc, &[]);
-    let t = Disc::parse_playlist(&mut disc, &udf, "00800.mpls", &truncated_playall())
+    let t = parse_playlist(&mut disc, &udf, "00800.mpls", &truncated_playall())
         .expect("scan")
         .expect("title");
     assert_eq!(t.clips.len(), 2, "the items before the damage are kept");
@@ -2663,7 +2232,7 @@ fn a_random_or_shuffle_playlist_has_no_segments() {
     for (kind, described) in [(1u8, true), (2, false), (3, false), (0, false)] {
         let mut mpls = episode_mpls(&[b"00001", b"00002"]);
         mpls[45] = kind;
-        let t = Disc::parse_playlist(&mut disc, &udf, "00800.mpls", &mpls)
+        let t = parse_playlist(&mut disc, &udf, "00800.mpls", &mpls)
             .expect("scan")
             .expect("title");
         assert_eq!(t.clips.len(), 2);
@@ -2682,149 +2251,6 @@ fn a_shuffle_playall_is_no_wrapper() {
     let titles = scan_episodes(&playlists);
     assert_eq!(titles.len(), 4);
     assert_no_roster(&titles);
-}
-
-// ── Label binding over a playlist's PlayItem union ──────────────────────────
-
-use crate::labels::clpi_orphan_tests::{StnItem, build_mpls_items};
-use crate::labels::{StreamId, StreamLabel, StreamLabelType};
-
-// Scans one title per `(file name, play items)` inside a playlist stash, as `Disc::scan` does,
-// then binds `labels` to them.
-fn titles_labelled(playlists: &[(&str, &[StnItem<'_>])], labels: &[StreamLabel]) -> Vec<DiscTitle> {
-    let mut disc = MemDisc::new();
-    let clips = [
-        ("00010", 100, 400, 5000),
-        ("00020", 100, 400, 9000),
-        ("00030", 100, 400, 13_000),
-    ];
-    let udf = make_bdmv_fs(&mut disc, &clips);
-    let _stash = crate::labels::stash_scope();
-    let mut titles: Vec<DiscTitle> = playlists
-        .iter()
-        .map(|(name, items)| {
-            Disc::parse_playlist(&mut disc, &udf, name, &build_mpls_items(items))
-                .expect("scan")
-                .expect("title")
-        })
-        .collect();
-    crate::labels::apply_labels(labels, &mut titles);
-    titles
-}
-
-fn audio_name(stream_id: Option<StreamId>, slot: u16, lang: &str, variant: &str) -> StreamLabel {
-    StreamLabel {
-        stream_id,
-        stream_number: slot,
-        stream_type: StreamLabelType::Audio,
-        language: lang.into(),
-        name: String::new(),
-        purpose: LabelPurpose::Normal,
-        qualifier: crate::disc::LabelQualifier::None,
-        codec_hint: String::new(),
-        variant: variant.into(),
-    }
-}
-
-// `(PID, label)` of each audio track.
-fn audio_labels(t: &DiscTitle) -> Vec<(u16, String)> {
-    t.audio_streams()
-        .map(|a| (a.pid, a.label.to_string()))
-        .collect()
-}
-
-/// Two playlists share the long clip and each adds a short one of its own that reuses a PID
-/// for another stream. The anchor's label for that PID stays with the anchor's short clip.
-#[test]
-fn an_anchor_label_does_not_reach_another_clips_stream_on_the_same_pid() {
-    let vendor = [
-        audio_name(None, 1, "eng", "Main"),
-        audio_name(None, 2, "fra", "Dub"),
-        audio_name(None, 3, "eng", "Commentary"),
-    ];
-    let feature: StnItem = (
-        b"00010",
-        7000,
-        &[(0x1100, 0x83, "eng"), (0x1101, 0x81, "fra")],
-    );
-    let titles = titles_labelled(
-        &[
-            (
-                "00800.mpls",
-                &[feature, (b"00020", 60, &[(0x1103, 0x81, "eng")])],
-            ),
-            (
-                "00801.mpls",
-                &[feature, (b"00030", 60, &[(0x1103, 0x81, "spa")])],
-            ),
-        ],
-        &vendor,
-    );
-    let anchor = audio_labels(&titles[0]);
-    assert_eq!(
-        anchor,
-        [
-            (0x1100, "(Main) Dolby TrueHD".to_string()),
-            (0x1101, "(Dub) Dolby Digital 5.1".to_string()),
-            (0x1103, "(Commentary) Dolby Digital 5.1".to_string()),
-        ]
-    );
-    let other = audio_labels(&titles[1]);
-    assert_eq!(
-        other[..2],
-        anchor[..2],
-        "the shared clip's streams keep theirs"
-    );
-    assert_eq!(other[2], (0x1103, String::new()), "another clip's stream");
-}
-
-/// The longest PlayItem may list no usable stream: its title's streams come from the item
-/// that does, and a label naming that clip binds to them.
-#[test]
-fn a_label_binds_by_the_clip_that_supplied_the_streams_not_the_longest_clip() {
-    let id = |clip: &str| {
-        Some(StreamId {
-            clip_id: clip.into(),
-            pid: 0x1100,
-        })
-    };
-    let labels = [
-        audio_name(id("00010"), 1, "eng", "Longest"),
-        audio_name(id("00020"), 1, "eng", "Supplier"),
-    ];
-    let items: [StnItem; 2] = [
-        (b"00010", 7000, &[]),
-        (b"00020", 600, &[(0x1100, 0x81, "eng")]),
-    ];
-    let titles = titles_labelled(&[("00800.mpls", &items)], &labels);
-    assert_eq!(
-        audio_labels(&titles[0]),
-        [(0x1100, "(Supplier) Dolby Digital 5.1".to_string())]
-    );
-}
-
-/// A short intro in front of the feature does not name the feature's streams.
-#[test]
-fn a_label_binds_by_the_feature_clip_behind_a_short_intro() {
-    let id = |clip: &str| {
-        Some(StreamId {
-            clip_id: clip.into(),
-            pid: 0x1100,
-        })
-    };
-    let labels = [
-        audio_name(id("00010"), 1, "eng", "Intro"),
-        audio_name(id("00020"), 1, "eng", "Feature"),
-    ];
-    let items: [StnItem; 2] = [
-        (b"00010", 20, &[(0x1100, 0x81, "eng")]),
-        (b"00020", 7000, &[(0x1100, 0x83, "eng")]),
-    ];
-    let titles = titles_labelled(&[("00800.mpls", &items)], &labels);
-    assert_eq!(
-        audio_labels(&titles[0]),
-        [(0x1100, "(Feature) Dolby TrueHD".to_string())]
-    );
 }
 
 // A clip's stream file is resolved once per scan; the playlists after the first must still be
@@ -2846,9 +2272,17 @@ fn every_playlist_over_a_3d_clip_is_3d() {
     let mut memo = ClipMemo::new(&udf);
     let mut complete = true;
     for name in ["00800.mpls", "00801.mpls"] {
-        let t = Disc::parse_playlist_memo(&mut disc, &udf, name, &mpls, &mut memo, &mut complete)
-            .expect("scan")
-            .expect("title");
+        let t = parse_playlist_memo(
+            &mut disc,
+            &udf,
+            name,
+            &mpls,
+            &mut memo,
+            &mut Playlists::default(),
+            &mut complete,
+        )
+        .expect("scan")
+        .expect("title");
         let video: Vec<u16> = t.video_streams().map(|v| v.pid).collect();
         assert_eq!(video, [0x1011, 0x1012], "{name}");
         assert_eq!(t.size_bytes, 1000 * 2048, "{name}");
@@ -2871,201 +2305,17 @@ fn parse_playlist_drops_unassigned_and_ig_entries_from_the_audio_slots() {
         &[
             se_audio(0x1100, 0x81, b"eng"),
             se_audio(0, 0x81, b"deu"),
-            se_pg(0x1400, crate::consts::coding_type::IG, b"spa"),
+            se_pg(0x1400, crate::coding_type::IG, b"spa"),
             se_audio(0x1101, 0x81, b"fra"),
         ],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let audio: Vec<u16> = t.audio_streams().map(|a| a.pid).collect();
     assert_eq!(audio, [0x1100, 0x1101]);
     assert_eq!(t.streams.len(), 2, "{:?}", t.streams);
-}
-
-const LABELS_LBA: u32 = PART_START + 31_000;
-const NAV_INDEX_LBA: u32 = PART_START + 31_100;
-
-// Two titles of two clips each and the authoring tool's label list (at LABELS_LBA) for the
-// first one, plus an index.bdmv (at NAV_INDEX_LBA) that starts nothing.
-fn labelled_two_clip_disc() -> MemDisc {
-    let feature: StnItem = (
-        b"00001",
-        7000,
-        &[(0x1100, 0x81, "eng"), (0x1101, 0x81, "eng")],
-    );
-    let logo: StnItem = (b"00002", 60, &[]);
-    // This title's own streams come from its longer first clip, so the feature's tracks sit
-    // one slot later than the label list says.
-    let longer: StnItem = (b"00003", 7100, &[(0x1200, 0x81, "fra")]);
-    let playlists = [
-        file_with(
-            "00800.mpls",
-            120,
-            30_000,
-            build_mpls_items(&[feature, logo]),
-            false,
-        ),
-        file_with(
-            "00801.mpls",
-            121,
-            30_100,
-            build_mpls_items(&[longer, feature]),
-            false,
-        ),
-    ];
-    let xml = br#"<playlists><playlist name="Feature" id="00800" aud="eng,eng" aud_com1_idx="1"/></playlists>"#;
-    let clips = 1..=3u32;
-    let streams = clips.clone().map(|n| {
-        file(
-            &format!("{n:05}.m2ts"),
-            100 + n,
-            5000 * n,
-            1000 * 2048,
-            true,
-        )
-    });
-    let clipinf = clips.map(|n| {
-        file_with(
-            &format!("{n:05}.clpi"),
-            110 + n,
-            20_000 + n,
-            build_clpi(4000),
-            false,
-        )
-    });
-    let jar = dir(
-        "00000",
-        32,
-        vec![file_with("playlists.xml", 130, 31_000, xml.to_vec(), false)],
-        vec![],
-    );
-    let bdmv = dir(
-        "BDMV",
-        20,
-        vec![file_with(
-            "index.bdmv",
-            131,
-            31_100,
-            b"INDX0200".to_vec(),
-            false,
-        )],
-        vec![
-            dir("STREAM", 22, streams.collect(), vec![]),
-            dir("CLIPINF", 24, clipinf.collect(), vec![]),
-            dir("PLAYLIST", 26, playlists.into(), vec![]),
-            dir("JAR", 30, vec![], vec![jar]),
-        ],
-    );
-    volume(&dir("", 10, vec![], vec![bdmv]))
-}
-
-// A whole scan binds the authoring tool's labels by the clip that carries each stream, on
-// titles of several clips too. Only the scan knows those clips, so the record it keeps has to
-// last from the title pass to the label pass.
-#[test]
-fn a_scan_binds_labels_on_titles_of_several_clips() {
-    let mut disc = labelled_two_clip_disc();
-    let scanned =
-        Disc::scan_image(&mut disc, 500_000, &crate::disc::ScanOptions::default()).expect("scan");
-    let purposes = |id: u16| -> Vec<(u16, LabelPurpose)> {
-        let title = scanned.titles.iter().find(|t| t.playlist_id == id);
-        title
-            .expect("both playlists are titles")
-            .audio_streams()
-            .map(|a| (a.pid, a.purpose))
-            .collect()
-    };
-    let (main, commentary) = (LabelPurpose::Normal, LabelPurpose::Commentary);
-    assert_eq!(purposes(800), [(0x1100, main), (0x1101, commentary)]);
-    assert_eq!(
-        purposes(801),
-        [(0x1200, main), (0x1100, main), (0x1101, commentary)]
-    );
-}
-
-// `src`'s scan as `Disc::scan_image` runs it once the filesystem is read.
-fn scan_faulty(src: &mut FaultyDisc<MemDisc>, udf: udf::UdfFs) -> Result<Disc> {
-    Disc::scan_fs(src, 500_000, &crate::disc::ScanOptions::default(), udf)
-}
-
-// 00801.mpls, 00001.clpi and the File Entry of 00001.m2ts in `two_playlist_bd_fs`, with the
-// titles left without them.
-const BD_TITLE_SOURCES: [(u32, usize); 3] = [
-    (PART_START + 40_000, 1),
-    (PART_START + 8_000, 2),
-    (PART_START + 100, 0),
-];
-
-// A sector that hangs the drive is damage: like a bad sector, or a bad range of an image file,
-// it costs only the titles that need it.
-#[test]
-fn a_hanging_sector_under_a_playlist_or_a_clip_costs_only_its_titles() {
-    let scan = |lba: u32, fault: fn() -> Error, sectors: u32| {
-        let mut disc = MemDisc::new();
-        let udf = two_playlist_bd_fs(&mut disc);
-        let mut src = FaultyDisc::new(disc, &[lba], fault, sectors);
-        scan_faulty(&mut src, udf).map(|d| d.titles.len())
-    };
-    for (lba, left) in BD_TITLE_SOURCES {
-        for fault in BUS_FAULTS.into_iter().chain([bad_sector as fn() -> Error]) {
-            let r = scan(lba, fault, 0);
-            assert!(matches!(r, Ok(n) if n == left), "{lba}: {r:?}");
-        }
-        let image = scan(lba, failed_read_call, 500_000);
-        assert_eq!(image.ok(), Some(left), "{lba}: image");
-    }
-}
-
-// A bus that dies there ends the scan with its error: dropping the titles would hand back a
-// shorter list that looks complete.
-#[test]
-fn a_dead_bus_under_a_playlist_or_a_clip_ends_the_scan() {
-    for (lba, _) in BD_TITLE_SOURCES {
-        for fault in BUS_FAULTS {
-            let mut disc = MemDisc::new();
-            let udf = two_playlist_bd_fs(&mut disc);
-            let mut src = FaultyDisc::new(disc, &[lba], fault, 0).after(AfterFault::Dead);
-            let r = scan_faulty(&mut src, udf).map(|d| d.titles.len());
-            assert!(
-                matches!(&r, Err(e) if e.code() == fault().code()),
-                "{lba}: {r:?}"
-            );
-        }
-    }
-}
-
-// A sector that hangs the drive under the labels or the disc's own navigation costs a label or
-// a hint, never a title, and is logged. A dead bus there, and a Stop, end the scan.
-#[test]
-fn a_hanging_sector_under_the_labels_or_the_navigation_keeps_the_titles() {
-    let scan = |lba: u32, fault: fn() -> Error, after: AfterFault| {
-        let mut disc = labelled_two_clip_disc();
-        let udf = udf::read_filesystem(&mut disc).expect("fs");
-        let mut src = FaultyDisc::new(disc, &[lba], fault, 0).after(after);
-        scan_faulty(&mut src, udf).map(|d| d.titles.len())
-    };
-    for lba in [LABELS_LBA, NAV_INDEX_LBA] {
-        for fault in BUS_FAULTS {
-            let (r, events) = crate::testlog::capture(|| scan(lba, fault, AfterFault::SameSectors));
-            assert!(matches!(r, Ok(2)), "{lba}: {r:?}");
-            let code = fault().code().to_string();
-            assert!(
-                events.iter().any(|e| e.level == tracing::Level::WARN
-                    && e.field("lba") == Some(lba.to_string().as_str())
-                    && e.field("error_code") == Some(code.as_str())),
-                "{lba}: {events:?}"
-            );
-            let r = scan(lba, fault, AfterFault::Dead);
-            assert!(
-                matches!(&r, Err(e) if e.code() == fault().code()),
-                "{lba}: {r:?}"
-            );
-        }
-        let r = scan(lba, || Error::Halted, AfterFault::SameSectors);
-        assert!(matches!(r, Err(Error::Halted)), "{lba}: {r:?}");
-    }
 }
 
 // One playlist of `items` one-second play items, all naming clip 00001.
@@ -3089,12 +2339,13 @@ fn a_scan_holds_a_bounded_number_of_records() {
     let mut complete = true;
     let (mut titles, mut clips) = (0usize, 0usize);
     for _ in 0..40 {
-        let title = Disc::parse_playlist_memo(
+        let title = parse_playlist_memo(
             &mut disc,
             &udf,
             "00001.mpls",
             &mpls,
             &mut memo,
+            &mut Playlists::default(),
             &mut complete,
         )
         .expect("scan");
@@ -3129,22 +2380,22 @@ fn a_clip_without_extents_is_logged_and_holds_the_roster() {
     let mut memo = ClipMemo::new(&udf);
     let mut complete = true;
     let (title, events) = crate::testlog::capture(|| {
-        Disc::parse_playlist_memo(
+        parse_playlist_memo(
             &mut disc,
             &udf,
             "00001.mpls",
             &mpls,
             &mut memo,
+            &mut Playlists::default(),
             &mut complete,
         )
         .expect("scan")
     });
     assert!(title.is_some());
     assert!(!complete);
-    let code = format!("E{}", crate::error::E_UDF_NO_USABLE_EXTENT);
     assert!(
         events.iter().any(|e| e.level == tracing::Level::WARN
-            && e.message() == code
+            && e.field("cause") == Some("no sectors")
             && e.field("clip") == Some("\"00001\"")),
         "{events:?}"
     );
@@ -3171,16 +2422,17 @@ fn failing_clip_files_share_the_scans_repeats() {
 
     let mut disc = MemDisc::new();
     let udf = make_bdmv_fs(&mut disc, &clips);
-    let mut src = FaultyDisc::new(disc, &bad, bad_sector, 0);
+    let mut src = FaultyDisc::new(disc, &bad, Fault::Sector, 0);
     let mut memo = ClipMemo::new(&udf);
     let (_, events) = crate::testlog::capture(|| {
         for _ in 0..10 {
-            let title = Disc::parse_playlist_memo(
+            let title = parse_playlist_memo(
                 &mut src,
                 &udf,
                 "00001.mpls",
                 &mpls,
                 &mut memo,
+                &mut Playlists::default(),
                 &mut true,
             )
             .expect("scan");
@@ -3203,17 +2455,18 @@ fn a_failing_clip_file_is_read_at_most_eight_times() {
     for lba in [PART_START + 6000, PART_START + 100] {
         let mut disc = MemDisc::new();
         let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
-        let mut src = FaultyDisc::new(disc, &[lba], bad_sector, 0);
+        let mut src = FaultyDisc::new(disc, &[lba], Fault::Sector, 0);
         let mpls = repeated_clip_mpls(60);
         let mut memo = ClipMemo::new(&udf);
         let (_, events) = crate::testlog::capture(|| {
             for _ in 0..20 {
-                let title = Disc::parse_playlist_memo(
+                let title = parse_playlist_memo(
                     &mut src,
                     &udf,
                     "00001.mpls",
                     &mpls,
                     &mut memo,
+                    &mut Playlists::default(),
                     &mut true,
                 )
                 .expect("scan");
@@ -3248,7 +2501,7 @@ fn sd_video_reports_its_unknown_aspect() {
             &[],
         );
         let (title, events) = crate::testlog::capture(|| {
-            Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+            parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
                 .expect("scan")
                 .expect("title")
         });
@@ -3260,66 +2513,6 @@ fn sd_video_reports_its_unknown_aspect() {
         });
         assert_eq!(warned, sd, "{events:?}");
     }
-}
-
-// `/BDMV/META/DL` holding `files`, the n-th one's data at LBA `50000 + 10n`.
-fn meta_fs(disc: &mut MemDisc, files: &[(&str, &str)]) -> udf::UdfFs {
-    let files: Vec<(&str, Vec<u8>)> = files
-        .iter()
-        .map(|&(name, di_name)| {
-            let xml = format!("<x><di:name>{di_name}</di:name></x>");
-            (name, xml.into_bytes())
-        })
-        .collect();
-    meta_fs_bytes(disc, &files)
-}
-
-fn meta_fs_bytes(disc: &mut MemDisc, files: &[(&str, Vec<u8>)]) -> udf::UdfFs {
-    let files: Vec<FileSpec> = files
-        .iter()
-        .enumerate()
-        .map(|(i, (name, xml))| {
-            file_with(
-                name,
-                104 + i as u32,
-                50000 + i as u32 * 10,
-                xml.clone(),
-                false,
-            )
-        })
-        .collect();
-    let dl = dir("DL", 30, files, vec![]);
-    let meta = dir("META", 28, Vec::new(), vec![dl]);
-    let bdmv = dir("BDMV", 20, Vec::new(), vec![meta]);
-    let root = dir("", 10, Vec::new(), vec![bdmv]);
-    build_udf_skeleton(disc, 10);
-    lay_dir(disc, &root);
-    udf::read_filesystem(disc).expect("fs")
-}
-
-#[test]
-fn read_meta_title_falls_back_past_an_unusable_english_file() {
-    // A placeholder in the English file.
-    let mut disc = MemDisc::new();
-    let udf = meta_fs(
-        &mut disc,
-        &[("bdmt_eng.xml", "Blu-ray"), ("bdmt_deu.xml", "Der Film")],
-    );
-    assert_eq!(
-        Disc::read_meta_title(&mut disc, &udf).as_deref(),
-        Some("Der Film")
-    );
-    // An unreadable English file.
-    let mut disc = MemDisc::new();
-    let udf = meta_fs(
-        &mut disc,
-        &[("bdmt_eng.xml", "The Film"), ("bdmt_deu.xml", "Der Film")],
-    );
-    let mut src = FaultyDisc::new(disc, &[PART_START + 50000], bad_sector, 0);
-    assert_eq!(
-        Disc::read_meta_title(&mut src, &udf).as_deref(),
-        Some("Der Film")
-    );
 }
 
 // A healthy `00001.m2ts` beside a `00001.ssif` whose descriptor does not parse.
@@ -3377,9 +2570,17 @@ fn a_remembered_fallback_resolution_is_charged_once() {
     let mut memo = ClipMemo::new(&udf);
     let mut cost = || {
         let before = memo.room;
-        Disc::parse_playlist_memo(&mut disc, &udf, "00001.mpls", &mpls, &mut memo, &mut true)
-            .expect("scan")
-            .expect("title");
+        parse_playlist_memo(
+            &mut disc,
+            &udf,
+            "00001.mpls",
+            &mpls,
+            &mut memo,
+            &mut Playlists::default(),
+            &mut true,
+        )
+        .expect("scan")
+        .expect("title");
         before - memo.room
     };
     let (first, second) = (cost(), cost());
@@ -3404,7 +2605,7 @@ fn a_dts_hd_combo_rate_is_declared_at_the_extension_s_rate() {
         ],
         &[],
     );
-    let t = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let t = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     let rates: Vec<_> = t.audio_streams().map(|a| a.sample_rate).collect();
@@ -3413,119 +2614,6 @@ fn a_dts_hd_combo_rate_is_declared_at_the_extension_s_rate() {
         rates.iter().map(SampleRate::hz).collect::<Vec<_>>(),
         [96_000.0, 192_000.0]
     );
-}
-
-#[test]
-fn a_disc_title_is_cut_to_a_bounded_length() {
-    let mut disc = MemDisc::new();
-    let name = "A".repeat(10_000);
-    let udf = meta_fs(&mut disc, &[("bdmt_eng.xml", name.as_str())]);
-    let title = Disc::read_meta_title(&mut disc, &udf).expect("title");
-    assert_eq!(title.chars().count(), 255);
-}
-
-#[test]
-fn a_utf16_disc_title_is_read() {
-    let mut disc = MemDisc::new();
-    let mut xml = vec![0xFF, 0xFE];
-    xml.extend(
-        "<x><di:name>The Film</di:name></x>"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes),
-    );
-    let udf = meta_fs_bytes(&mut disc, &[("bdmt_eng.xml", xml)]);
-    assert_eq!(
-        Disc::read_meta_title(&mut disc, &udf).as_deref(),
-        Some("The Film")
-    );
-}
-
-#[test]
-fn a_stop_ends_an_image_scan_at_the_next_read() {
-    // Serves `inner`, and asks for a Stop when sector `at` is read.
-    struct StopsAt {
-        inner: MemDisc,
-        at: u32,
-        halt: crate::halt::Halt,
-        reads: Vec<u32>,
-    }
-    impl SectorSource for StopsAt {
-        fn read_sectors(
-            &mut self,
-            lba: u32,
-            count: u16,
-            buf: &mut [u8],
-            recovery: bool,
-        ) -> crate::error::Result<usize> {
-            self.reads.push(lba);
-            if lba == self.at {
-                self.halt.cancel();
-            }
-            self.inner.read_sectors(lba, count, buf, recovery)
-        }
-    }
-    let mut disc = MemDisc::new();
-    // "Blu-ray" is a placeholder, so the second file is tried.
-    let udf = meta_fs(
-        &mut disc,
-        &[("bdmt_eng.xml", "Blu-ray"), ("bdmt_deu.xml", "Der Film")],
-    );
-    let halt = crate::halt::Halt::new();
-    let mut src = StopsAt {
-        inner: disc,
-        at: PART_START + 50000,
-        halt: halt.clone(),
-        reads: Vec::new(),
-    };
-    let opts = ScanOptions {
-        halt: Some(halt),
-        ..Default::default()
-    };
-    let got = Disc::scan_fs(&mut src, 500_000, &opts, udf);
-    assert!(matches!(got, Err(crate::error::Error::Halted)));
-    assert!(!src.reads.contains(&(PART_START + 50010)));
-}
-
-#[test]
-fn the_disc_title_search_is_bounded_over_all_folders() {
-    let folders: Vec<DirSpec> = (0..4u32)
-        .map(|i| {
-            dir_at(
-                &format!("D{i}"),
-                200 + 40 * i,
-                201 + 40 * i,
-                (0..32u32)
-                    .map(|k| {
-                        file_with(
-                            &format!("{k}.xml"),
-                            202 + 40 * i + k,
-                            50000 + 32 * i + k,
-                            b"<x/>".to_vec(),
-                            false,
-                        )
-                    })
-                    .collect(),
-                vec![],
-            )
-        })
-        .collect();
-    let dir = |name: &str, icb_lba: u32, subdirs: Vec<DirSpec>| {
-        crate::udf::fixture::dir(name, icb_lba, vec![], subdirs)
-    };
-    let meta = dir("META", 28, folders);
-    let bdmv = dir("BDMV", 20, vec![meta]);
-    let root = dir("", 10, vec![bdmv]);
-    let (disc, udf) = mount(&root);
-
-    let mut src = FaultyDisc::new(disc, &[], bad_sector, 0);
-    assert_eq!(Disc::read_meta_title(&mut src, &udf), None);
-    let data: std::collections::HashSet<u32> = src
-        .reads
-        .iter()
-        .copied()
-        .filter(|&lba| lba >= PART_START + 50000)
-        .collect();
-    assert!(data.len() <= 96, "{} title files read", data.len());
 }
 
 // An empty `00001.ssif` beside a 1000-sector `00001.m2ts` (ICB at 100).
@@ -3570,7 +2658,7 @@ fn an_empty_ssif_does_not_hide_the_m2ts() {
         &[se_video(0x1011, 0x1B)],
         &[],
     );
-    let title = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let title = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(title.extents.first().map(|e| e.sector_count), Some(1000));
@@ -3589,18 +2677,15 @@ struct ReadsWithin {
     sectors: u32,
 }
 
-impl SectorSource for ReadsWithin {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> crate::error::Result<usize> {
-        self.sectors += (lba..lba + u32::from(count))
+impl SectorRead for ReadsWithin {
+    fn capacity_sectors(&self) -> u32 {
+        self.disc.capacity_sectors()
+    }
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> std::io::Result<usize> {
+        self.sectors += (lba..lba + (buf.len() / 2048) as u32)
             .filter(|&at| at >= self.from && at - self.from < self.len)
             .count() as u32;
-        self.disc.read_sectors(lba, count, buf, recovery)
+        self.disc.read_sectors(lba, buf, retry)
     }
 }
 
@@ -3650,7 +2735,7 @@ fn the_playlists_of_one_scan_are_read_up_to_a_limit() {
         len: 768,
         sectors: 0,
     };
-    Disc::scan_bluray_titles(&mut src, &udf, None).expect("scan");
+    scan_bluray_titles(&mut src, &udf, &mut Playlists::default()).expect("scan");
     assert!(src.sectors <= 2048, "read {} sectors", src.sectors);
 }
 
@@ -3664,8 +2749,8 @@ fn an_empty_ssif_does_not_hide_a_failed_m2ts() {
         out_time: 60 * 45000,
     };
     let mpls = build_mpls(&[pi], (0, 0, 0, 0, 0, 0, 0, 0), &[], &[]);
-    let mut src = FaultyDisc::new(disc, &[PART_START + 100], bad_sector, 0);
-    let title = Disc::parse_playlist(&mut src, &udf, "00001.mpls", &mpls).expect("scan");
+    let mut src = FaultyDisc::new(disc, &[PART_START + 100], Fault::Sector, 0);
+    let title = parse_playlist(&mut src, &udf, "00001.mpls", &mpls).expect("scan");
     assert!(title.is_none(), "{:?}", title.map(|t| t.extents));
 }
 
@@ -3679,7 +2764,7 @@ fn an_empty_clip_adds_nothing_to_the_title_size() {
         out_time: 60 * 45000,
     };
     let mpls = build_mpls(&[pi], (0, 0, 0, 0, 0, 0, 0, 0), &[], &[]);
-    let title = Disc::parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
+    let title = parse_playlist(&mut disc, &udf, "00001.mpls", &mpls)
         .expect("scan")
         .expect("title");
     assert_eq!(title.size_bytes, 0);
@@ -3697,77 +2782,9 @@ fn a_cut_playlist_folder_holds_the_bd_roster() {
     icb[56..64].copy_from_slice(&(len + 52).to_le_bytes());
     disc.put_bytes(at, &icb);
     let udf = udf::read_filesystem(&mut disc).expect("fs");
-    let titles = Disc::scan_bluray_titles(&mut disc, &udf, None).expect("scan");
+    let titles = scan_bluray_titles(&mut disc, &udf, &mut Playlists::default()).expect("scan");
     assert_eq!(titles.len(), 4);
     assert_no_roster(&titles);
-}
-
-#[test]
-fn a_disc_title_is_read_in_every_form_the_labels_read() {
-    for body in [
-        "<d><di:title>The Film</di:title></d>",
-        "<d><name>The Film</name></d>",
-        "<d><x:name>The Film</x:name></d>",
-        "<d><di:name xml:lang=\"en\">The Film</di:name></d>",
-    ] {
-        let mut disc = MemDisc::new();
-        let udf = meta_fs_bytes(&mut disc, &[("bdmt_eng.xml", body.as_bytes().to_vec())]);
-        assert_eq!(
-            Disc::read_meta_title(&mut disc, &udf).as_deref(),
-            Some("The Film"),
-            "{body}"
-        );
-    }
-}
-
-// A name in the table of contents is a menu entry's, not the disc's.
-#[test]
-fn a_contents_entry_is_not_the_disc_title() {
-    let english = "<d><di:name>Blu-ray</di:name><di:tableOfContents>\
-                   <di:titleName>Play</di:titleName></di:tableOfContents></d>";
-    let mut disc = MemDisc::new();
-    let udf = meta_fs_bytes(
-        &mut disc,
-        &[
-            ("bdmt_eng.xml", english.as_bytes().to_vec()),
-            (
-                "bdmt_deu.xml",
-                b"<d><di:name>Der Film</di:name></d>".to_vec(),
-            ),
-        ],
-    );
-    assert_eq!(
-        Disc::read_meta_title(&mut disc, &udf).as_deref(),
-        Some("Der Film")
-    );
-}
-
-// Other metadata files may name a chapter or a scene with a plain `name`.
-#[test]
-fn a_plain_name_outside_the_title_files_is_not_the_disc_title() {
-    let title = |other: &[u8]| {
-        let mut disc = MemDisc::new();
-        let udf = meta_fs_bytes(
-            &mut disc,
-            &[
-                (
-                    "bdmt_eng.xml",
-                    b"<d><di:name>Blu-ray</di:name></d>".to_vec(),
-                ),
-                ("tnmt_eng_00001.xml", other.to_vec()),
-            ],
-        );
-        Disc::read_meta_title(&mut disc, &udf)
-    };
-    assert_eq!(title(b"<d><name>Chapter 1</name></d>"), None);
-    assert_eq!(
-        title(b"<d><name>Chapter 1</name><di:name>The Film</di:name></d>").as_deref(),
-        Some("The Film")
-    );
-    assert_eq!(
-        title(b"<d><di:name>Blu-ray</di:name><di:title>Scene 1</di:title></d>"),
-        None
-    );
 }
 
 // Only the packet count comes from the `.clpi`: without it the clip is sized by its extents.
@@ -3775,10 +2792,10 @@ fn a_plain_name_outside_the_title_files_is_not_the_disc_title() {
 fn a_clip_whose_clpi_cannot_be_read_is_sized_by_its_extents() {
     let mut disc = MemDisc::new();
     let udf = make_bdmv_fs(&mut disc, &[("00001", 100, 400, 5000)]);
-    let mut src = FaultyDisc::new(disc, &[PART_START + 6000], bad_sector, 0);
+    let mut src = FaultyDisc::new(disc, &[PART_START + 6000], Fault::Sector, 0);
     let mpls = repeated_clip_mpls(60);
     let (title, events) = crate::testlog::capture(|| {
-        Disc::parse_playlist(&mut src, &udf, "00001.mpls", &mpls).expect("scan")
+        parse_playlist(&mut src, &udf, "00001.mpls", &mpls).expect("scan")
     });
     let title = title.expect("title");
     assert_eq!(title.size_bytes, 100 * 2048);
@@ -3793,7 +2810,7 @@ fn a_clip_whose_clpi_cannot_be_read_is_sized_by_its_extents() {
 fn a_clip_whose_clpi_does_not_parse_keeps_its_titles() {
     let mut disc = MemDisc::new();
     let udf = two_playlist_bd_fs_with_clpi(&mut disc, vec![0; 60]);
-    let titles = Disc::scan_bluray_titles(&mut disc, &udf, None).expect("scan");
+    let titles = scan_bluray_titles(&mut disc, &udf, &mut Playlists::default()).expect("scan");
     assert_eq!(titles.len(), 2);
 }
 
@@ -3812,9 +2829,16 @@ fn every_playlist_dropped_for_a_missing_clip_is_said() {
     let mut complete = true;
     let (_, events) = crate::testlog::capture(|| {
         for name in ["00001.mpls", "00002.mpls", "00003.mpls"] {
-            let title =
-                Disc::parse_playlist_memo(&mut disc, &udf, name, &mpls, &mut memo, &mut complete)
-                    .expect("scan");
+            let title = parse_playlist_memo(
+                &mut disc,
+                &udf,
+                name,
+                &mpls,
+                &mut memo,
+                &mut Playlists::default(),
+                &mut complete,
+            )
+            .expect("scan");
             assert!(title.is_none());
         }
     });
@@ -3822,7 +2846,7 @@ fn every_playlist_dropped_for_a_missing_clip_is_said() {
         .iter()
         .filter(|e| {
             e.level == tracing::Level::WARN
-                && e.target == "freemkv::disc"
+                && e.target == "titles"
                 && e.field("clip").is_some_and(|c| c.contains("00099"))
         })
         .count();
@@ -3842,12 +2866,13 @@ fn a_play_item_that_ends_before_it_starts_leaves_the_scan_incomplete() {
     let mpls = build_mpls(&items, (0, 0, 0, 0, 0, 0, 0, 0), &[], &[]);
     let mut memo = ClipMemo::new(&udf);
     let mut complete = true;
-    Disc::parse_playlist_memo(
+    parse_playlist_memo(
         &mut disc,
         &udf,
         "00001.mpls",
         &mpls,
         &mut memo,
+        &mut Playlists::default(),
         &mut complete,
     )
     .expect("scan");

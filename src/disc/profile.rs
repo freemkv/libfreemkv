@@ -274,7 +274,7 @@ impl DiscProfile {
     /// The selected main-feature title, or `None` when the disc scanned to zero
     /// titles (a data-only image with no /BDMV, /HVDVD_TS or /VIDEO_TS). Never
     /// panics — mirrors the `Option`-returning main-feature accessors elsewhere
-    /// (`titles.first()`, `dvdnav::resolve_main_title`).
+    /// (`titles.first()`, the disc's own first play).
     pub fn main_title(&self) -> Option<&TitleProfile> {
         self.titles.get(self.main_title)
     }

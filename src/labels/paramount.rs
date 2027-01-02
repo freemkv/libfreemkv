@@ -50,7 +50,7 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
 /// The feature playlist hint for a `playlists.xml` `<playlist>` element: its
 /// authoring id, surfaced so title selection can prefer it over a size-inflated decoy.
 fn element_hint(feature: &str) -> Option<super::FeaturePlaylistHint> {
-    super::FeaturePlaylistHint::from_authoring_id(&xml::attr(feature, "id")?)
+    super::authored_hint(&xml::attr(feature, "id")?)
 }
 
 // One cell of the `forced_sub` CSV. Reads like a boolean but is an enumeration.

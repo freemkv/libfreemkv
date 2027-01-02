@@ -1,7 +1,8 @@
 use super::*;
-use crate::sector::SectorSource;
-use crate::test_util::parts::extent;
+use crate::test_util::dvd::*;
+use crate::test_util::extent;
 use std::collections::HashMap;
+use udf::fixture::FaultyDisc;
 
 // In-memory disc + minimal UDF image (single physical partition,
 // metadata_start == partition_start). Offsets cited against
@@ -29,21 +30,17 @@ impl MemDisc {
         }
     }
 }
-impl SectorSource for MemDisc {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> crate::error::Result<usize> {
-        let need = count as usize * 2048;
-        for i in 0..count as u32 {
-            let off = i as usize * 2048;
-            let s = self.sectors.get(&(lba + i)).copied().unwrap_or([0u8; 2048]);
-            buf[off..off + 2048].copy_from_slice(&s);
+impl SectorRead for MemDisc {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], _retry: bool) -> std::io::Result<usize> {
+        for (i, s) in buf.chunks_exact_mut(2048).enumerate() {
+            let at = lba + i as u32;
+            s.copy_from_slice(self.sectors.get(&at).unwrap_or(&[0u8; 2048]));
         }
-        Ok(need)
+        Ok(buf.len())
+    }
+
+    fn capacity_sectors(&self) -> u32 {
+        0
     }
 }
 
@@ -120,7 +117,7 @@ fn build_udf_skeleton(disc: &mut MemDisc, root_icb_lba: u32) {
 
 /// Build a UDF tree with a single VIDEO_TS directory holding the given
 /// files, and return the navigable UdfFs over `disc`.
-fn build_video_ts_fs(disc: &mut MemDisc, files: &[FileSpec]) -> crate::udf::UdfFs {
+fn build_video_ts_fs(disc: &mut MemDisc, files: &[FileSpec]) -> udf::UdfFs {
     let mut fids = Vec::new();
     push_fid(&mut fids, "", 50, true, true);
     for f in files {
@@ -141,38 +138,7 @@ fn build_video_ts_fs(disc: &mut MemDisc, files: &[FileSpec]) -> crate::udf::UdfF
     disc.put(PART_START + 10, build_file_icb(root_fids.len() as u32, 11));
     disc.put_bytes(PART_START + 11, &root_fids);
     build_udf_skeleton(disc, 10);
-    crate::udf::read_filesystem(disc).expect("fs")
-}
-
-// IFO builders (DVD-Video spec, offsets per ifo.rs). VIDEO_TS.IFO layout.
-fn build_vmg(
-    titles: &[(
-        u16, /*chapters*/
-        u8,  /*vts*/
-        u8,  /*vts_title*/
-    )],
-) -> Vec<u8> {
-    // Put TT_SRPT at sector 1 (offset 2048).
-    let tt_srpt_sector = 1u32;
-    let mut d = vec![0u8; 2 * 2048];
-    d[0..12].copy_from_slice(b"DVDVIDEO-VMG");
-    d[0xC4..0xC8].copy_from_slice(&tt_srpt_sector.to_be_bytes());
-    let base = tt_srpt_sector as usize * 2048;
-    d[base..base + 2].copy_from_slice(&(titles.len() as u16).to_be_bytes());
-    for (i, (chapters, vts, vts_title)) in titles.iter().enumerate() {
-        let e = base + 8 + i * 12;
-        d[e + 2..e + 4].copy_from_slice(&chapters.to_be_bytes());
-        d[e + 6] = *vts;
-        d[e + 7] = *vts_title;
-    }
-    d
-}
-
-/// Cell playback info entry (24 bytes): category byte@0, BCD time@4..8,
-/// first_sector(u32 BE)@8, last_sector(u32 BE)@20.
-fn write_cell(buf: &mut [u8], off: usize, first_sector: u32, last_sector: u32) {
-    buf[off + 8..off + 12].copy_from_slice(&first_sector.to_be_bytes());
-    buf[off + 20..off + 24].copy_from_slice(&last_sector.to_be_bytes());
+    udf::read_filesystem(disc).expect("fs")
 }
 
 /// Like [`write_cell`] but also stamps the cell-category byte (`+0`) so a
@@ -180,92 +146,6 @@ fn write_cell(buf: &mut [u8], off: usize, first_sector: u32, last_sector: u32) {
 fn write_cell_cat(buf: &mut [u8], off: usize, first: u32, last: u32, category: u8) {
     write_cell(buf, off, first, last);
     buf[off] = category;
-}
-
-// VTS_XX_0.IFO + PGCIT + PGC layout (offsets, vtstt_vobs vs vtsm_vobs).
-#[allow(clippy::too_many_arguments)]
-fn build_vts(
-    vob_start: u32,
-    video_b0: u8,
-    audio: &[(
-        u8,      /*b0 coding/sr*/
-        u8,      /*b1 channels*/
-        [u8; 2], /*lang*/
-    )],
-    subs: &[[u8; 2]],
-    cells: &[(u32, u32)],
-    palette_nonzero: bool,
-) -> Vec<u8> {
-    // Total file: header sector(s) + PGCIT at sector 2.
-    let pgcit_sector = 2u32;
-    let mut d = vec![0u8; 4 * 2048];
-    d[0..12].copy_from_slice(b"DVDVIDEO-VTS");
-    d[0xC4..0xC8].copy_from_slice(&vob_start.to_be_bytes()); // vtstt_vobs (Title VOBS)
-    d[0xCC..0xD0].copy_from_slice(&pgcit_sector.to_be_bytes());
-    d[0x200] = video_b0;
-    d[0x202..0x204].copy_from_slice(&(audio.len() as u16).to_be_bytes());
-    for (i, (b0, b1, lang)) in audio.iter().enumerate() {
-        let a = 0x204 + i * 8;
-        d[a] = *b0;
-        d[a + 1] = *b1;
-        d[a + 2] = lang[0];
-        d[a + 3] = lang[1];
-    }
-    d[0x254..0x256].copy_from_slice(&(subs.len() as u16).to_be_bytes());
-    for (i, lang) in subs.iter().enumerate() {
-        let s = 0x256 + i * 6;
-        d[s + 2] = lang[0];
-        d[s + 3] = lang[1];
-    }
-
-    // PGCIT: one PGC.
-    let pg = pgcit_sector as usize * 2048;
-    d[pg..pg + 2].copy_from_slice(&1u16.to_be_bytes()); // num_pgcs = 1
-    // PGC info entry 0 at pg+8; PGC byte offset (rel to PGCIT) at +4.
-    let pgc_rel: u32 = 0x100; // PGC body 256 bytes into the PGCIT
-    d[pg + 8 + 4..pg + 8 + 8].copy_from_slice(&pgc_rel.to_be_bytes());
-    let pgc = pg + pgc_rel as usize;
-    // Ensure room for PGC (needs >= 0xEA past pgc, plus cell table).
-    d[pgc + 0x02] = 1; // nr_of_programs
-    d[pgc + 0x03] = cells.len() as u8; // nr_of_cells
-    // BCD playback time 00:00:30:00 → 30 s, frame-rate bits 0b01 (25fps)
-    // not needed; keep simple 30s. BCD: hh,mm,ss,frame|rate.
-    d[pgc + 0x04] = 0x00;
-    d[pgc + 0x05] = 0x00;
-    d[pgc + 0x06] = 0x30; // 30 seconds BCD
-    d[pgc + 0x07] = 0b0100_0000; // rate bits = 01 (25fps); 0 frames
-    // pgm map ptr @0xE6, cell playback ptr @0xE8 (rel to PGC start).
-    let cell_tbl_rel: u16 = 0xF0;
-    let pgm_map_rel: u16 = 0xEC;
-    d[pgc + 0xE6..pgc + 0xE8].copy_from_slice(&pgm_map_rel.to_be_bytes());
-    d[pgc + 0xE8..pgc + 0xEA].copy_from_slice(&cell_tbl_rel.to_be_bytes());
-    // Program map: program 0 → first cell 1.
-    d[pgc + pgm_map_rel as usize] = 1;
-    // Cell playback table.
-    let cell_base = pgc + cell_tbl_rel as usize;
-    for (i, (first, last)) in cells.iter().enumerate() {
-        write_cell(&mut d, cell_base + i * 24, *first, *last);
-    }
-    // Palette at PGC+0xA4: 16 × [pad,Y,Cb,Cr]. Non-zero if requested.
-    if palette_nonzero {
-        d[pgc + 0xA4 + 1] = 0x40; // Y of color 0
-    }
-    // SPST_CTL: every declared subpicture present, all four ids = its ordinal.
-    let ordinal: Vec<u32> = (0..subs.len() as u32)
-        .map(|i| 0x8000_0000 | (i << 24) | (i << 16) | (i << 8) | i)
-        .collect();
-    set_spst(&mut d, &ordinal);
-    let ast: Vec<u16> = (0..audio.len() as u16).map(|i| 0x8000 | (i << 8)).collect();
-    set_ast(&mut d, &ast);
-    d
-}
-
-// Overwrites build_vts's PGC_AST_CTL (PGC+0x0C, 8 x u16 BE).
-fn set_ast(vts: &mut [u8], ctl: &[u16]) {
-    let at = 2 * 2048 + 0x100 + 0x0C;
-    for (i, c) in ctl.iter().enumerate() {
-        vts[at + i * 2..at + i * 2 + 2].copy_from_slice(&c.to_be_bytes());
-    }
 }
 
 // Scans a one-VTS disc and returns its first title's (pid, language) audio tracks.
@@ -288,11 +168,7 @@ fn scan_audio(vts: Vec<u8>) -> (Vec<(u16, String)>, Vec<String>) {
             },
         ],
     );
-    let (t, ev) = crate::testlog::capture(|| {
-        Disc::scan_dvd_titles(&mut disc, &udf, None)
-            .expect("scan")
-            .0
-    });
+    let (t, ev) = crate::testlog::capture(|| scan_dvd_titles(&mut disc, &udf).expect("scan").0);
     let audio = t[0]
         .streams
         .iter()
@@ -388,48 +264,6 @@ fn scan_dvd_titles_mp2_audio_routes_by_ast_to_pes_id() {
     assert_eq!(scan_audio(vts).0, vec![(0x00C3, "fra".to_string())]);
 }
 
-// Scans a one-title disc whose IFO declares one MP2 stream (b0, b1), muxes `frame` as its
-// first audio frame, and returns the MKV Tracks/Audio/Channels value.
-fn scanned_mp2_mkv_channels(b0: u8, b1: u8, frame: &[u8]) -> u8 {
-    use crate::mux::mkv::{MkvMuxer, MkvTrack};
-    let t = &scan_title(build_vts(
-        0,
-        0x00,
-        &[aud((b0, b1), b"en")],
-        &[],
-        &[(0, 9)],
-        false,
-    ));
-    let tracks: Vec<MkvTrack> = t
-        .streams
-        .iter()
-        .filter_map(|s| match s {
-            Stream::Video(v) => Some(MkvTrack::video(v)),
-            Stream::Audio(a) => Some(MkvTrack::audio(a)),
-            _ => None,
-        })
-        .collect();
-    let mut out = std::io::Cursor::new(Vec::new());
-    let mut m = MkvMuxer::new(&mut out, &tracks, None, 0.0, &[]).unwrap();
-    m.write_frame(0, 0, true, &[1, 2], None, None).unwrap();
-    // A count above nch commits after RUN_FRAMES CRC-valid frames in a row.
-    for _ in 0..crate::mux::codec::mp2_channels::RUN_FRAMES {
-        m.write_frame(1, 0, false, frame, None, None).unwrap();
-    }
-    m.finish().unwrap();
-    let d = out.into_inner();
-    let at = d
-        .windows(4)
-        .position(|w| w == [0x16, 0x54, 0xAE, 0x6B])
-        .expect("Tracks");
-    let ch = at
-        + d[at..]
-            .windows(2)
-            .position(|w| w == [0x9F, 0x81])
-            .expect("Channels");
-    d[ch + 2]
-}
-
 fn scan_title(vts: Vec<u8>) -> DiscTitle {
     let mut disc = MemDisc::new();
     let udf = build_video_ts_fs(
@@ -449,41 +283,7 @@ fn scan_title(vts: Vec<u8>) -> DiscTitle {
             },
         ],
     );
-    Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0
-        .remove(0)
-}
-
-/// Scan to MKV: IFO coding mode 3 declares 6 channels ("channels-1" = 5); the stored 0xC0
-/// base has an extension stream, so the track holds the stereo base only.
-#[test]
-fn scan_to_mkv_mp2_mode3_with_extension_stream_is_stereo() {
-    use crate::mux::codec::mp2_channels::tests::{MC_3_2_LFE, Mc, STEREO_256, Spec, write};
-    let f = write(Spec {
-        mc: Some(Mc {
-            ext: true,
-            ..MC_3_2_LFE
-        }),
-        ..STEREO_256
-    })
-    .0;
-    // mpucoder IFO: coding mode "3 Mpeg-2ext", byte 1 bits 2-0 "channels-1".
-    assert_eq!(scanned_mp2_mkv_channels(0x60, 0x05, &f), 2);
-}
-
-/// Scan to MKV with the multichannel data stored in the base frame.
-/// This is per spec; do not change without a spec citation proving otherwise.
-#[test]
-fn scan_to_mkv_mp2_mode3_without_extension_stream_keeps_5_1() {
-    use crate::mux::codec::mp2_channels::tests::{MC_3_2_LFE, STEREO_256, Spec, write};
-    let f = write(Spec {
-        mc: Some(MC_3_2_LFE),
-        ..STEREO_256
-    })
-    .0;
-    // 13818-3 §2.5.2.13: "'0' no extension stream present" with 3/2 + LFE.
-    assert_eq!(scanned_mp2_mkv_channels(0x60, 0x05, &f), 6);
+    scan_dvd_titles(&mut disc, &udf).expect("scan").0.remove(0)
 }
 
 // (pid, language, is_mp2_extension) of every audio track of a one-title disc.
@@ -553,14 +353,6 @@ fn scan_dvd_titles_logs_routed_audio_id_per_title() {
     );
 }
 
-// Overwrites build_vts's PGC_SPST_CTL (PGC+0x1C, 32 x u32 BE).
-fn set_spst(vts: &mut [u8], ctl: &[u32]) {
-    let at = 2 * 2048 + 0x100 + 0x1C;
-    for (i, c) in ctl.iter().enumerate() {
-        vts[at + i * 4..at + i * 4 + 4].copy_from_slice(&c.to_be_bytes());
-    }
-}
-
 // Scans a one-VTS disc and returns its first title's (pid, language) subtitles.
 fn scan_subs(vts: Vec<u8>) -> Vec<(u16, String)> {
     let mut disc = MemDisc::new();
@@ -581,9 +373,7 @@ fn scan_subs(vts: Vec<u8>) -> Vec<(u16, String)> {
             },
         ],
     );
-    let t = Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0;
+    let t = scan_dvd_titles(&mut disc, &udf).expect("scan").0;
     t[0].streams
         .iter()
         .filter_map(|s| match s {
@@ -667,29 +457,8 @@ fn scan_dvd_titles_all_subpictures_absent_is_traced() {
     );
 }
 
-// Tests. HaltingReader fails every read at/above halt_at with Error::Halted, mimicking a
-// live drive after a Stop.
-struct HaltingReader<'a> {
-    inner: &'a mut MemDisc,
-    halt_at: u32,
-}
-impl SectorSource for HaltingReader<'_> {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> crate::error::Result<usize> {
-        if lba >= self.halt_at {
-            return Err(crate::error::Error::Halted);
-        }
-        self.inner.read_sectors(lba, count, buf, recovery)
-    }
-}
-
-// A drive Stop must surface as Err(Error::Halted), not a truncated/empty scan. Regression:
-// two prior swallow sites (parse_vmg placeholder entry; scan_dvd_titles's Err(_) =>
+// A drive Stop must surface as an error that ends the scan, not a truncated/empty scan.
+// Regression: two prior swallow sites (parse_vmg placeholder entry; scan_dvd_titles's Err(_) =>
 // Vec::new()).
 #[test]
 fn halted_ifo_read_is_not_reported_as_a_shorter_disc() {
@@ -724,21 +493,16 @@ fn halted_ifo_read_is_not_reported_as_a_shorter_disc() {
     // Sanity: both title sets enumerate when nothing is cancelled, so a
     // short list below can only be the cancel.
     assert_eq!(
-        Disc::scan_dvd_titles(&mut disc, &udf, None)
-            .expect("scan")
-            .0
-            .len(),
+        scan_dvd_titles(&mut disc, &udf).expect("scan").0.len(),
         2,
         "fixture must offer two title sets"
     );
 
-    let mut reader = HaltingReader {
-        inner: &mut disc,
-        halt_at: PART_START + 7000, // VTS_02_0.IFO's data extent
-    };
-    let res = Disc::scan_dvd_titles(&mut reader, &udf, None);
+    // VTS_02_0.IFO's data extent
+    let mut reader = FaultyDisc::new(&mut disc, &[PART_START + 7000], Fault::Ended, 0);
+    let res = scan_dvd_titles(&mut reader, &udf);
     assert!(
-        matches!(res, Err(crate::error::Error::Halted)),
+        matches!(&res, Err(e) if e.ends(&reader)),
         "a cancelled title-set read must surface as a cancelled scan, not \
              as a disc with fewer titles; got {:?}",
         res.map(|(ts, _, _)| ts.iter().map(|t| t.playlist.clone()).collect::<Vec<_>>())
@@ -747,13 +511,10 @@ fn halted_ifo_read_is_not_reported_as_a_shorter_disc() {
     // The same cancel one level up: VIDEO_TS.IFO itself. This is the
     // `Err(_) => Vec::new()` path — a cancel that used to report a DVD as
     // carrying no titles whatsoever.
-    let mut reader = HaltingReader {
-        inner: &mut disc,
-        halt_at: PART_START + 5000,
-    };
-    let res = Disc::scan_dvd_titles(&mut reader, &udf, None);
+    let mut reader = FaultyDisc::new(&mut disc, &[PART_START + 5000], Fault::Ended, 0);
+    let res = scan_dvd_titles(&mut reader, &udf);
     assert!(
-        matches!(res, Err(crate::error::Error::Halted)),
+        matches!(&res, Err(e) if e.ends(&reader)),
         "a cancelled VMG read must surface as a cancelled scan, not as an \
              empty disc; got {:?}",
         res.map(|(ts, _, _)| ts.len())
@@ -767,12 +528,7 @@ fn scan_dvd_titles_no_ifo_is_empty() {
     let mut disc = MemDisc::new();
     // VIDEO_TS exists but VIDEO_TS.IFO is missing.
     let udf = build_video_ts_fs(&mut disc, &[]);
-    assert!(
-        Disc::scan_dvd_titles(&mut disc, &udf, None)
-            .expect("scan")
-            .0
-            .is_empty()
-    );
+    assert!(scan_dvd_titles(&mut disc, &udf).expect("scan").0.is_empty());
 }
 
 /// Single VTS, single title, one cell. Extent absolute LBA =
@@ -808,9 +564,7 @@ fn scan_dvd_titles_single_cell_extent_math() {
             },
         ],
     );
-    let titles = Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0;
+    let titles = scan_dvd_titles(&mut disc, &udf).expect("scan").0;
     assert_eq!(titles.len(), 1);
     let t = &titles[0];
     assert_eq!(t.extents.len(), 1);
@@ -856,9 +610,7 @@ fn scan_dvd_titles_uses_title_vobs_not_menu_vobs() {
             },
         ],
     );
-    let titles = Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0;
+    let titles = scan_dvd_titles(&mut disc, &udf).expect("scan").0;
     assert_eq!(titles.len(), 1);
     let t = &titles[0];
     assert_eq!(t.extents.len(), 1);
@@ -907,9 +659,7 @@ fn scan_dvd_titles_extent_is_absolute_three_term_sum() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     assert_eq!(t.extents.len(), 1);
     let got = t.extents[0].start_lba;
     // The one correct answer: all three terms summed (9000 + 700 + 33).
@@ -970,9 +720,7 @@ fn scan_dvd_titles_multi_cell_extents_in_order() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     assert_eq!(t.extents.len(), 2);
     assert_eq!(t.extents[0].start_lba, 9500); // ifo_lba(9000) + 500 + 0
     assert_eq!(t.extents[0].sector_count, 100);
@@ -1018,9 +766,7 @@ fn scan_dvd_titles_pal_frame_rate_and_video_pid() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     let v = t
         .streams
         .iter()
@@ -1075,9 +821,7 @@ fn scan_dvd_titles_ntsc_color_is_smpte170m() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     let v = t
         .streams
         .iter()
@@ -1135,9 +879,7 @@ fn scan_dvd_titles_mixed_audio_codecs_distinct_pids() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     let audios: Vec<_> = t
         .streams
         .iter()
@@ -1203,9 +945,7 @@ fn scan_dvd_titles_lpcm_routes_to_a0_pid_range() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     let audios: Vec<_> = t
         .streams
         .iter()
@@ -1259,9 +999,7 @@ fn scan_dvd_titles_multiple_vobsub_tracks_distinct_pids() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     let subs: Vec<_> = t
         .streams
         .iter()
@@ -1330,9 +1068,7 @@ fn scan_dvd_titles_subtitle_palette_codec_data() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     let sub = t
         .streams
         .iter()
@@ -1390,9 +1126,7 @@ fn scan_dvd_titles_numbering_increments_per_title() {
             },
         ],
     );
-    let titles = Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0;
+    let titles = scan_dvd_titles(&mut disc, &udf).expect("scan").0;
     assert_eq!(titles.len(), 2);
     // title_number is a running counter across all title sets.
     assert_eq!(titles[0].playlist_id, 1);
@@ -1453,7 +1187,7 @@ fn scan_dvd_titles_nav_promotes_first_play_target() {
             },
         ],
     );
-    let (titles, nav_feature, _) = Disc::scan_dvd_titles(&mut disc, &udf, None).expect("scan");
+    let (titles, nav_feature, _) = scan_dvd_titles(&mut disc, &udf).expect("scan");
     assert_eq!(titles.len(), 2);
     // Sanity: the resolver reached the branch with the VTS-2 target.
     assert_eq!(
@@ -1501,7 +1235,7 @@ fn scan_dvd_titles_nav_target_is_matched_by_vts_number() {
             },
         ],
     );
-    let (titles, nav_feature, _) = Disc::scan_dvd_titles(&mut disc, &udf, None).expect("scan");
+    let (titles, nav_feature, _) = scan_dvd_titles(&mut disc, &udf).expect("scan");
     assert_eq!(titles.len(), 2);
     assert_eq!(nav_feature, Some(1));
 }
@@ -1524,52 +1258,6 @@ fn one_title_dvd(disc: &mut MemDisc) -> udf::UdfFs {
             },
         ],
     )
-}
-
-// A Stop raised before the scan, or during its last reads, is `Halted`, never a list.
-#[test]
-fn scan_dvd_titles_honours_the_halt_token() {
-    struct CancellingReader<'a> {
-        inner: &'a mut MemDisc,
-        halt: crate::halt::Halt,
-        reads: u32,
-    }
-    impl SectorSource for CancellingReader<'_> {
-        fn read_sectors(
-            &mut self,
-            lba: u32,
-            count: u16,
-            buf: &mut [u8],
-            recovery: bool,
-        ) -> crate::error::Result<usize> {
-            self.reads += 1;
-            if lba >= PART_START + 6000 {
-                self.halt.cancel();
-            }
-            self.inner.read_sectors(lba, count, buf, recovery)
-        }
-    }
-    let mut disc = MemDisc::new();
-    let udf = one_title_dvd(&mut disc);
-    let halt = crate::halt::Halt::new();
-    halt.cancel();
-    let mut reader = CancellingReader {
-        inner: &mut disc,
-        halt: halt.clone(),
-        reads: 0,
-    };
-    let res = Disc::scan_dvd_titles(&mut reader, &udf, Some(&halt));
-    assert!(matches!(res, Err(crate::error::Error::Halted)), "{res:?}");
-    assert_eq!(reader.reads, 0, "a cancelled scan reads nothing");
-
-    let halt = crate::halt::Halt::new();
-    let mut reader = CancellingReader {
-        inner: &mut disc,
-        halt: halt.clone(),
-        reads: 0,
-    };
-    let res = Disc::scan_dvd_titles(&mut reader, &udf, Some(&halt));
-    assert!(matches!(res, Err(crate::error::Error::Halted)), "{res:?}");
 }
 
 /// chapter_times from the IFO become Chapter entries with ordinal
@@ -1596,9 +1284,7 @@ fn scan_dvd_titles_chapters_present() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     // One program in the program map → one chapter time (0.0 for the
     // first program). Name is the ordinal from chapter_name(0).
     assert_eq!(t.chapters.len(), 1);
@@ -1637,7 +1323,7 @@ fn an_interleaved_cell_reads_only_its_own_units() {
         nav_pack(&mut disc, vob + 100, 9, 30); // unit 100..=109, next at 130
         nav_pack(&mut disc, vob + 130, 4, 20); // unit 130..=134, next at 150
         nav_pack(&mut disc, vob + 150, 9, end_marker); // unit 150..=159, last
-        let units = super::interleaved_units(&mut disc, vob, &icell(100, 159), None)
+        let units = super::interleaved_units(&mut disc, vob, &icell(100, 159))
             .unwrap()
             .unwrap();
         let spans: Vec<(u32, u32)> = units
@@ -1654,42 +1340,33 @@ fn an_interleaved_cell_reads_only_its_own_units() {
 fn an_interleaved_cell_unit_walk_stays_inside_the_cell() {
     let mut disc = MemDisc::new();
     nav_pack(&mut disc, 100, 50, 0x7FFF_FFFF);
-    let units = super::interleaved_units(&mut disc, 0, &icell(100, 120), None)
+    let units = super::interleaved_units(&mut disc, 0, &icell(100, 120))
         .unwrap()
         .unwrap();
     assert_eq!((units[0].start_lba, units[0].sector_count), (100, 21));
     assert!(
-        super::interleaved_units(&mut disc, 0, &icell(500, 600), None)
+        super::interleaved_units(&mut disc, 0, &icell(500, 600))
             .unwrap()
             .is_none()
     );
 }
 
-// A source that reads `inner`, cancels `halt` after `cancel_after` reads, and answers a
-// read at or past `short_from` with Ok(0) and the buffer untouched.
+// A source that reads `inner` and answers a read at or past `short_from` with Ok(0) and the
+// buffer untouched.
 struct WalkReader<'a> {
     inner: &'a mut MemDisc,
-    halt: crate::halt::Halt,
-    cancel_after: u32,
     short_from: u32,
-    reads: u32,
 }
-impl SectorSource for WalkReader<'_> {
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        recovery: bool,
-    ) -> crate::error::Result<usize> {
-        self.reads += 1;
-        if self.reads >= self.cancel_after {
-            self.halt.cancel();
-        }
+impl SectorRead for WalkReader<'_> {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> std::io::Result<usize> {
         if lba >= self.short_from {
             return Ok(0);
         }
-        self.inner.read_sectors(lba, count, buf, recovery)
+        self.inner.read_sectors(lba, buf, retry)
+    }
+
+    fn capacity_sectors(&self) -> u32 {
+        0
     }
 }
 
@@ -1701,30 +1378,13 @@ fn three_unit_chain() -> MemDisc {
     disc
 }
 
-// A Stop during the unit walk ends it as Halted, whether raised between reads or by the
-// drive's own read; neither is mistaken for an unreadable chain.
+// A Stop during the unit walk ends it, and is not mistaken for an unreadable chain.
 #[test]
 fn an_interleaved_unit_walk_stops_on_halt() {
-    let mut disc = three_unit_chain();
-    let halt = crate::halt::Halt::new();
-    let mut reader = WalkReader {
-        inner: &mut disc,
-        halt: halt.clone(),
-        cancel_after: 1,
-        short_from: u32::MAX,
-        reads: 0,
-    };
-    let walk = super::interleaved_units(&mut reader, 0, &icell(100, 159), Some(&halt));
-    assert!(matches!(walk, Err(Error::Halted)), "{walk:?}");
-    assert_eq!(reader.reads, 1, "no read after the Stop");
-
-    let mut disc = three_unit_chain();
-    let mut drive = HaltingReader {
-        inner: &mut disc,
-        halt_at: 130,
-    };
-    let walk = super::interleaved_units(&mut drive, 0, &icell(100, 159), None);
-    assert!(matches!(walk, Err(Error::Halted)), "{walk:?}");
+    let mut drive = FaultyDisc::new(three_unit_chain(), &[130], Fault::Ended, 0);
+    let walk = super::interleaved_units(&mut drive, 0, &icell(100, 159));
+    assert!(matches!(&walk, Err(e) if e.ends(&drive)), "{walk:?}");
+    assert_eq!(drive.reads, [100, 130], "no read after the Stop");
 }
 
 // A read that returns short leaves the last pack in the buffer: the walk gives the cell
@@ -1734,12 +1394,9 @@ fn a_short_read_in_the_unit_walk_is_unreadable() {
     let mut disc = three_unit_chain();
     let mut reader = WalkReader {
         inner: &mut disc,
-        halt: crate::halt::Halt::new(),
-        cancel_after: u32::MAX,
         short_from: 130,
-        reads: 0,
     };
-    let walk = super::interleaved_units(&mut reader, 0, &icell(100, 159), None);
+    let walk = super::interleaved_units(&mut reader, 0, &icell(100, 159));
     assert!(matches!(walk, Ok(None)), "{walk:?}");
 }
 
@@ -1748,7 +1405,7 @@ fn a_short_read_in_the_unit_walk_is_unreadable() {
 fn an_interleaved_unit_spanning_every_sector_does_not_overflow() {
     let mut disc = MemDisc::new();
     nav_pack(&mut disc, 0, u32::MAX, 0xFFFF_FFFF);
-    let walk = super::interleaved_units(&mut disc, 0, &icell(0, u32::MAX), None);
+    let walk = super::interleaved_units(&mut disc, 0, &icell(0, u32::MAX));
     assert!(matches!(walk, Ok(None)), "{walk:?}");
 }
 
@@ -1777,9 +1434,7 @@ fn scan_dvd_titles_chapter_names_from_text_data() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     assert_eq!(t.chapters.len(), 1);
     assert_eq!(t.chapters[0].name, "Opening");
 }
@@ -1859,9 +1514,7 @@ fn scan_dvd_titles_drops_leading_scene_index_cell() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     // The leading 0x90 cell is dropped: 2 feature extents, not 3.
     assert_eq!(t.extents.len(), 2, "leading angle sub-block cell dropped");
     // First extent starts at the feature cell (vob 1000 + 100), not at 1000+0.
@@ -1912,9 +1565,7 @@ fn scan_dvd_titles_plain_feature_untouched() {
             },
         ],
     );
-    let t = &Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0[0];
+    let t = &scan_dvd_titles(&mut disc, &udf).expect("scan").0[0];
     // Nothing dropped: both cells become extents, starting at the very head.
     assert_eq!(t.extents.len(), 2);
     assert_eq!(t.extents[0].start_lba, 9000 + 1000); // ifo_lba + vtstt + 0, head intact
@@ -1949,9 +1600,7 @@ fn scan_dvd_titles_mp2_audio_routes_to_pes_ids() {
             },
         ],
     );
-    let titles = Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0;
+    let titles = scan_dvd_titles(&mut disc, &udf).expect("scan").0;
     let t = &titles[0];
     let audio_pids: Vec<u16> = t
         .streams
@@ -1998,10 +1647,7 @@ fn scan_vts_named(vts: Vec<u8>, nchap: u16, names: &[&[u8]]) -> DiscTitle {
             },
         ],
     );
-    Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0
-        .remove(0)
+    scan_dvd_titles(&mut disc, &udf).expect("scan").0.remove(0)
 }
 
 // Adds a VTS_PTT_SRPT to a `build_vts_cells` IFO: title 1's chapters, (PGCN, PGN) each.
@@ -2148,7 +1794,7 @@ fn scan_dvd_titles_dropped_head_adjusts_duration_and_chapters() {
 }
 
 // VIDEO_TS / VTS IFOs are garbage or real, BUPs are garbage or real.
-fn ifo_bup_disc(ifo_ok: bool, bup_ok: bool) -> (MemDisc, crate::udf::UdfFs) {
+fn ifo_bup_disc(ifo_ok: bool, bup_ok: bool) -> (MemDisc, udf::UdfFs) {
     let mut disc = MemDisc::new();
     let vmg = build_vmg(&[(1, 1, 1)]);
     let vts = build_vts_cells(1000, 0x00, &[(0, 99, 0x00, 0x10)], &[1]);
@@ -2173,7 +1819,7 @@ fn ifo_bup_disc(ifo_ok: bool, bup_ok: bool) -> (MemDisc, crate::udf::UdfFs) {
 
 fn scan_ifo_bup(ifo_ok: bool, bup_ok: bool) -> Result<Vec<DiscTitle>> {
     let (mut disc, udf) = ifo_bup_disc(ifo_ok, bup_ok);
-    Disc::scan_dvd_titles(&mut disc, &udf, None).map(|r| r.0)
+    scan_dvd_titles(&mut disc, &udf).map(|r| r.0)
 }
 
 // A bad IFO falls back to its BUP; VOBs stay anchored at the IFO's own LBA.
@@ -2329,7 +1975,7 @@ fn scan_disc(vmg: Vec<u8>, vts: Vec<u8>) -> (Vec<DiscTitle>, DiscRegion) {
             },
         ],
     );
-    let (titles, _, region) = Disc::scan_dvd_titles(&mut disc, &udf, None).expect("scan");
+    let (titles, _, region) = scan_dvd_titles(&mut disc, &udf).expect("scan");
     (titles, region)
 }
 
@@ -2559,9 +2205,7 @@ fn scan_files(vmg: Vec<u8>, files: Vec<(&str, Vec<u8>)>) -> Vec<DiscTitle> {
         });
     }
     let udf = build_video_ts_fs(&mut disc, &specs);
-    Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0
+    scan_dvd_titles(&mut disc, &udf).expect("scan").0
 }
 
 // A title set whose IFO and BUP are both unusable could hold a competing play-all.
@@ -3238,100 +2882,18 @@ fn a_title_of_only_secondary_angle_cells_keeps_its_cells() {
 }
 
 // A dead bus in the unit walk ends it: the cell's whole range, the answer to a damaged chain,
-// would put another program's units into the title. An image's bad range is such a damage.
+// would put another program's units into the title. An unreadable sector is such a damage.
 #[test]
 fn a_dead_bus_in_the_unit_walk_is_the_bus_error() {
-    use crate::error::Error;
-    struct FaultFrom<'a> {
-        inner: &'a mut MemDisc,
-        lba: u32,
-        fault: fn() -> Error,
-        sectors: u32,
-    }
-    impl SectorSource for FaultFrom<'_> {
-        fn capacity_sectors(&self) -> u32 {
-            self.sectors
-        }
-        fn read_sectors(
-            &mut self,
-            lba: u32,
-            count: u16,
-            buf: &mut [u8],
-            recovery: bool,
-        ) -> crate::error::Result<usize> {
-            if lba >= self.lba {
-                return Err((self.fault)());
-            }
-            self.inner.read_sectors(lba, count, buf, recovery)
-        }
-    }
-    let timed_out: fn() -> Error = || Error::ScsiError {
-        opcode: 0x28,
-        status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
-        sense: None,
+    let walk = |fault| {
+        let mut reader = FaultyDisc::new(three_unit_chain(), &[130], fault, 0);
+        let walk = super::interleaved_units(&mut reader, 0, &icell(100, 159));
+        walk.map_err(|e| e.ends(&reader))
     };
-    let failed_ioctl: fn() -> Error = || Error::IoError {
-        source: std::io::Error::from(std::io::ErrorKind::Other),
-    };
-    let walk = |fault, sectors| {
-        let mut disc = three_unit_chain();
-        let mut reader = FaultFrom {
-            inner: &mut disc,
-            lba: 130,
-            fault,
-            sectors,
-        };
-        super::interleaved_units(&mut reader, 0, &icell(100, 159), None)
-    };
-    for fault in [timed_out, failed_ioctl] {
-        let r = walk(fault, 0);
-        assert!(matches!(&r, Err(e) if e.code() == fault().code()), "{r:?}");
-    }
-    let r = walk(failed_ioctl, 500_000);
-    assert!(matches!(r, Ok(None)), "{r:?}");
-}
-
-// Where `ifo_bup_disc` keeps its IFOs and their backups.
-const VMG_IFO: u32 = PART_START + 5000;
-const VTS_IFO: u32 = PART_START + 6000;
-const VMG_BUP: u32 = PART_START + 7000;
-const VTS_BUP: u32 = PART_START + 8000;
-
-// An IFO whose sector hangs the drive is a damaged IFO: its backup is used, and without one
-// only the titles under it are lost. A bus that dies there ends the scan, at once: "no titles"
-// would look like an empty disc.
-#[test]
-fn a_hanging_ifo_uses_its_backup_and_a_dead_bus_ends_the_scan() {
-    use crate::error::Error;
-    use crate::udf::fixture::{AfterFault, BUS_FAULTS, FaultyDisc, bad_sector, failed_read_call};
-    let scan = |bup_ok: bool, at: &[u32], fault: fn() -> Error, sectors: u32, after| {
-        let (disc, udf) = ifo_bup_disc(true, bup_ok);
-        let mut src = FaultyDisc::new(disc, at, fault, sectors).after(after);
-        let opts = crate::disc::ScanOptions::default();
-        let titles = Disc::scan_fs(&mut src, 500_000, &opts, udf).map(|d| d.titles.len());
-        (titles, src.reads.len() - src.failed_at.unwrap_or(0))
-    };
-    let hangs = AfterFault::SameSectors;
-    for pair in [[VMG_IFO, VMG_BUP], [VTS_IFO, VTS_BUP]] {
-        for fault in BUS_FAULTS.into_iter().chain([bad_sector as fn() -> Error]) {
-            let (r, _) = scan(true, &pair[..1], fault, 0, hangs);
-            assert!(matches!(r, Ok(1)), "{pair:?}: the backup reads: {r:?}");
-            let (r, _) = scan(false, &pair[..1], fault, 0, hangs);
-            assert!(matches!(r, Ok(0)), "{pair:?}, bad backup: {r:?}");
-            let (r, _) = scan(true, &pair, fault, 0, hangs);
-            assert!(matches!(r, Ok(0)), "{pair:?}: {r:?}");
-        }
-        let (image, _) = scan(true, &pair, failed_read_call, 500_000, hangs);
-        assert!(matches!(image, Ok(0)), "{pair:?}, image: {image:?}");
-        for fault in BUS_FAULTS {
-            let (r, later) = scan(true, &pair[..1], fault, 0, AfterFault::Dead);
-            assert!(
-                matches!(&r, Err(e) if e.code() == fault().code()),
-                "{pair:?}: {r:?}"
-            );
-            // Its repeat, and the read of a known-good sector.
-            assert!(later <= 2, "{pair:?}: {later} more reads of a dead bus");
-        }
+    assert!(matches!(walk(Fault::Ended), Err(true)));
+    for fault in [Fault::Sector, Fault::NoAnswer] {
+        let r = walk(fault);
+        assert!(matches!(r, Ok(None)), "{r:?}");
     }
 }
 
@@ -3370,9 +2932,7 @@ fn scan_two_versions(vts: Vec<u8>) -> Vec<DiscTitle> {
         file("VTS_01_0.IFO", 62, 6000, vts),
     ];
     let udf = build_video_ts_fs(&mut disc, &files);
-    let titles = Disc::scan_dvd_titles(&mut disc, &udf, None)
-        .expect("scan")
-        .0;
+    let titles = scan_dvd_titles(&mut disc, &udf).expect("scan").0;
     assert_eq!(titles.len(), 2);
     titles
 }
@@ -3482,7 +3042,7 @@ fn only_titles_sharing_over_half_their_sectors_are_versions() {
 
 // `alternates_vts` with cell 100-129 of titles 1, 2 and 7 interleaved, as a three-unit chain.
 // Returns the disc, its filesystem and the title set's VOB start.
-fn interleaved_alternates() -> (MemDisc, crate::udf::UdfFs, u32) {
+fn interleaved_alternates() -> (MemDisc, udf::UdfFs, u32) {
     let (mut vts, at) = alternates_vts();
     vts[at[0] + 240] = 0x04;
     vts[at[1] + 240] = 0x04;
@@ -3514,10 +3074,9 @@ fn interleaved_alternates() -> (MemDisc, crate::udf::UdfFs, u32) {
 
 #[test]
 fn an_interleaved_chain_is_read_once_per_scan() {
-    use crate::udf::fixture::{FaultyDisc, bad_sector};
     let (disc, udf, base) = interleaved_alternates();
-    let mut reader = FaultyDisc::new(disc, &[], bad_sector, 0);
-    Disc::scan_dvd_titles(&mut reader, &udf, None).expect("scan");
+    let mut reader = FaultyDisc::new(disc, &[], Fault::Sector, 0);
+    scan_dvd_titles(&mut reader, &udf).expect("scan");
     let reads = reader.reads.iter().filter(|&&lba| lba == base + 100);
     assert_eq!(reads.count(), 1);
 }
@@ -3525,7 +3084,7 @@ fn an_interleaved_chain_is_read_once_per_scan() {
 #[test]
 fn a_scan_reads_an_interleaved_cells_own_units() {
     let (mut disc, udf, base) = interleaved_alternates();
-    let (titles, _, _) = Disc::scan_dvd_titles(&mut disc, &udf, None).expect("scan");
+    let (titles, _, _) = scan_dvd_titles(&mut disc, &udf).expect("scan");
     let got: Vec<(u32, u32)> = titles[0]
         .extents
         .iter()
@@ -3536,17 +3095,10 @@ fn a_scan_reads_an_interleaved_cells_own_units() {
 
 #[test]
 fn a_dead_bus_in_a_unit_chain_ends_the_scan() {
-    use crate::udf::fixture::{BUS_FAULTS, FaultyDisc};
-    for fault in BUS_FAULTS {
-        let (disc, udf, base) = interleaved_alternates();
-        let mut reader = FaultyDisc::new(disc, &[base + 110], fault, 0);
-        let r = Disc::scan_dvd_titles(&mut reader, &udf, None);
-        assert!(
-            matches!(&r, Err(e) if e.code() == fault().code()),
-            "{}",
-            fault().code()
-        );
-    }
+    let (disc, udf, base) = interleaved_alternates();
+    let mut reader = FaultyDisc::new(disc, &[base + 110], Fault::Ended, 0);
+    let r = scan_dvd_titles(&mut reader, &udf);
+    assert!(matches!(&r, Err(e) if e.ends(&reader)), "{r:?}");
 }
 
 #[test]
@@ -3604,7 +3156,7 @@ fn an_ifo_that_lists_no_titles_uses_its_bup() {
             ),
         ],
     );
-    let (titles, _, _) = Disc::scan_dvd_titles(&mut disc, &udf, None).expect("scan");
+    let (titles, _, _) = scan_dvd_titles(&mut disc, &udf).expect("scan");
     assert_eq!(titles.len(), 1);
 }
 
@@ -3686,7 +3238,7 @@ fn first_play_reaches_a_title_only_the_bup_lists() {
             file("VTS_03_0.IFO", 68, 8000, vts(300, 29)),
         ],
     );
-    let (titles, nav_feature, _) = Disc::scan_dvd_titles(&mut disc, &udf, None).expect("scan");
+    let (titles, nav_feature, _) = scan_dvd_titles(&mut disc, &udf).expect("scan");
     assert_eq!(titles.len(), 3);
     assert_eq!(nav_feature, Some(3));
 }
@@ -3696,7 +3248,7 @@ fn a_unit_that_runs_into_the_next_is_cut_there() {
     let mut disc = MemDisc::new();
     nav_pack(&mut disc, 100, 9, 1);
     nav_pack(&mut disc, 101, 9, 0xFFFF_FFFF);
-    let units = super::interleaved_units(&mut disc, 0, &icell(100, 159), None)
+    let units = super::interleaved_units(&mut disc, 0, &icell(100, 159))
         .unwrap()
         .unwrap();
     let spans: Vec<(u32, u32)> = units

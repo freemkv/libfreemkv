@@ -353,6 +353,7 @@ name = "freemkv-titles"
 version = "0.1.0"
 dependencies = [
  "freemkv-udf",
+ "roxmltree",
  "serde",
  "tracing",
 ]
@@ -508,7 +509,6 @@ dependencies = [
  "libfreemkv",
  "loom",
  "memchr",
- "roxmltree",
  "rustix",
  "serde",
  "serde_json",

@@ -8,11 +8,12 @@
 - **CSS as a library of its own.** `crates/css` (library name `css`) recognises, cracks and descrambles CSS in memory, with no drive, disc or key code. This repository is a Cargo workspace now. Everything under `libfreemkv::css` stays where it was.
 - **AACS as a library of its own.** `crates/aacs` (library name `aacs`) parses the AACS files of a Blu-ray, UHD or HD DVD disc, derives its unit keys from a key you have and decrypts the content, in memory. It holds no key and does not look for one. `libfreemkv::aacs` offers the same items as before and still gives no way to decrypt around the key check.
 - **UDF as a library of its own.** `crates/udf` (library name `udf`) reads the file system of a DVD, HD DVD, Blu-ray or UHD disc from anything that reads sectors, such as an open image file: the directory tree, whole files, and a file to seek in (`UdfFs::open`). It depends on nothing else of freemkv. `libfreemkv::{UdfFs, read_filesystem}` stay where they were.
-- **The title model and the disc parsers as a library of their own.** `crates/titles` (library name `titles`) holds `DiscTitle` with its streams, chapters and extents, and parses the files that describe titles: DVD IFO, Blu-ray playlists, clip information and BD-J objects. It reads through `udf` and depends on nothing else of freemkv. Everything under `libfreemkv::disc` and `libfreemkv::labels` stays where it was.
+- **Disc titles as a library of their own.** `crates/titles` (library name `titles`) finds the titles of a DVD, HD DVD, Blu-ray or UHD disc and its main film from anything that reads sectors, such as an open image file. It holds `DiscTitle` with its streams, chapters and extents, and the parsers of the files that describe titles: DVD IFO, Blu-ray playlists, clip information and BD-J objects. It reads through `udf` and depends on nothing else of freemkv. Everything under `libfreemkv::disc` and `libfreemkv::labels` stays where it was.
 - `aacs::variant_error_code` and `aacs::mkb_class_error_code` give the error codes (E7100–E7109) of a failed media key derivation.
 
 ### Changed
 
+- The title scan logs under the target `titles`, where it logged under `freemkv::disc` and `freemkv::scan`, and names the cause in words instead of an error code.
 - `DiscInputs::volume_label` is removed, as no key source is given the title of a disc any more. `ResolveCtx::title` has a default and goes next.
 
 ### Fixed

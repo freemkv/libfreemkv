@@ -5,8 +5,10 @@
 //! so its offset is `32 + 2 + (number_of_angles - 1) * 10`. The primary angle's
 //! clip is already present at the start of the PlayItem.
 
+use crate::ClipId;
 use crate::bytes::{be16, be16_at, be32};
 use crate::error::{Error, Result};
+use std::collections::{HashMap, HashSet};
 
 // Cap on the STN entries one playlist holds: a 64 MiB file could name 17 million. 262,144 x 40
 // bytes, doubled by `Vec` growth, plus the languages is about 25 MB; a playlist of 1000 items
@@ -443,7 +445,7 @@ fn is_usable_feature_entry(e: &StreamEntry) -> bool {
 fn merge_play_item_stns(
     mut item_stns: Vec<(usize, u32, Vec<StreamEntry>)>,
 ) -> (Vec<StreamEntry>, Vec<usize>, usize, usize) {
-    use std::collections::hash_map::{Entry, HashMap};
+    use std::collections::hash_map::Entry;
     if item_stns.is_empty() {
         return (Vec::new(), Vec::new(), 0, 0);
     }
@@ -621,6 +623,121 @@ pub(crate) fn decode_bd_lang(raw: &[u8]) -> String {
             String::from_utf8_lossy(w).into_owned()
         }
         _ => String::new(),
+    }
+}
+
+/// The clip that carries each stream of one playlist: the primary PlayItem's
+/// ([`Playlist::primary_clip_id`]), except for the PIDs only another PlayItem's STN lists.
+#[derive(Clone, Debug)]
+pub struct StreamClips {
+    primary: ClipId,
+    added: HashMap<u16, ClipId>,
+}
+
+impl StreamClips {
+    /// `None` for a playlist with no play item.
+    pub fn of(playlist: &Playlist) -> Option<Self> {
+        let primary = playlist.primary_clip_id()?;
+        let mut added = HashMap::new();
+        for (i, s) in playlist.streams.iter().enumerate() {
+            if let Some(clip) = playlist.stream_clip_id(i).filter(|&c| c != primary) {
+                added.entry(s.pid).or_insert_with(|| ClipId::from(clip));
+            }
+        }
+        Some(StreamClips {
+            primary: primary.into(),
+            added,
+        })
+    }
+
+    /// Every stream in the one clip `id`.
+    pub fn all_in(id: ClipId) -> Self {
+        StreamClips {
+            primary: id,
+            added: HashMap::new(),
+        }
+    }
+
+    /// The clip that carries the stream `pid`.
+    pub fn clip(&self, pid: u16) -> &str {
+        self.added.get(&pid).unwrap_or(&self.primary)
+    }
+}
+
+/// The streams of one playlist and the clips they are in.
+#[derive(Debug)]
+pub struct PlaylistStreams {
+    /// `None` for a playlist with no play item.
+    pub clips: Option<StreamClips>,
+    pub streams: Vec<StreamEntry>,
+}
+
+// Cap on STN entries `Playlists` holds; past it a playlist has to be read again.
+const MAX_KEPT_ENTRIES: usize = 65_536;
+
+// Cap on the PIDs the title records name by another clip than their primary one. A real title
+// adds a handful; a crafted one could add 65,535.
+const MAX_TITLE_PIDS: usize = 65_536;
+
+/// What a scan keeps of the playlists it read, by file name as the disc lists it: enough to
+/// name their streams without another read. The size is bounded, so a playlist can be missing.
+#[derive(Debug, Default)]
+pub struct Playlists {
+    by_name: HashMap<String, PlaylistStreams>,
+    entries: usize,
+    // The playlists that are titles: the clips carrying their streams.
+    titles: HashMap<String, StreamClips>,
+    // PIDs those records name besides their primary clip's.
+    title_pids: usize,
+    // Files whose play item list was cut short.
+    cut: HashSet<String>,
+}
+
+impl Playlists {
+    /// The streams of the playlist file `name`.
+    pub fn streams(&self, name: &str) -> Option<&PlaylistStreams> {
+        self.by_name.get(name)
+    }
+
+    /// The clips that carry the streams of the title read from the file `name`. Kept for more
+    /// playlists than [`streams`](Self::streams) has.
+    pub fn title_clips(&self, name: &str) -> Option<&StreamClips> {
+        self.titles.get(name)
+    }
+
+    /// Whether the playlist file `name` was cut short ([`Playlist::truncated`]).
+    pub fn was_cut(&self, name: &str) -> bool {
+        self.cut.contains(name)
+    }
+
+    /// Keeps which clip carries each stream of a title. Past the cap nothing is kept: the clips
+    /// of that title's streams are then not known.
+    #[doc(hidden)]
+    pub fn keep_title(&mut self, name: &str, playlist: &Playlist) {
+        if let Some(clips) = StreamClips::of(playlist) {
+            let pids = self.title_pids.saturating_add(clips.added.len());
+            if pids <= MAX_TITLE_PIDS {
+                self.title_pids = pids;
+                self.titles.insert(name.to_string(), clips);
+            }
+        }
+    }
+
+    /// Keeps the streams of a playlist and their clips.
+    #[doc(hidden)]
+    pub fn keep(&mut self, name: &str, playlist: Playlist) {
+        if playlist.truncated {
+            self.cut.insert(name.to_string());
+        }
+        let n = playlist.streams.len();
+        if self.entries.saturating_add(n) > MAX_KEPT_ENTRIES {
+            return;
+        }
+        self.entries += n;
+        let clips = StreamClips::of(&playlist);
+        let streams = playlist.streams;
+        self.by_name
+            .insert(name.to_string(), PlaylistStreams { clips, streams });
     }
 }
 

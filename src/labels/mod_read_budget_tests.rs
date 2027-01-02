@@ -51,7 +51,7 @@ pub(super) fn data_sectors(disc: &FaultyDisc<MemDisc>) -> usize {
 #[test]
 fn the_mpls_labels_read_a_bounded_amount() {
     let (mut disc, udf) = repeats("PLAYLIST", &twelve(".mpls"), b"", 64 << 20);
-    assert!(mpls_universal::parse(&mut disc, &udf).is_none());
+    assert!(mpls_universal::parse(&mut disc, &udf, &Playlists::default()).is_none());
     assert!(
         data_sectors(&disc) <= MAX_SECTORS,
         "{}",
@@ -109,7 +109,7 @@ fn a_file_of_absurd_size_does_not_end_the_pass() {
         file_with("00001.mpls", 41, 9000, good, true),
     ];
     let (mut disc, udf) = disc_of("PLAYLIST", files);
-    let r = mpls_universal::parse(&mut disc, &udf).expect("labels");
+    let r = mpls_universal::parse(&mut disc, &udf, &Playlists::default()).expect("labels");
     assert_eq!(r.labels.len(), 1);
 }
 

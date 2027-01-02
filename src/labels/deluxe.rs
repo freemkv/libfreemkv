@@ -23,6 +23,7 @@ use super::class_reader::{
     TABLESWITCH, WIDE,
 };
 use super::{LabelPurpose, ParseResult, StreamLabel, StreamLabelType, jar, vocab};
+use crate::mpls::Playlists;
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 use std::collections::btree_map::Entry;
@@ -36,14 +37,19 @@ pub fn detect(reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
     jar::any_jar_has_prefix(reader, udf, jar::DELUXE_PREFIX)
 }
 
-pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+pub fn parse(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+    playlists: &Playlists,
+) -> Option<ParseResult> {
     // One inflate budget for every sweep over every jar this parse opens.
-    parse_with_budget(reader, udf, jar::PARSE_INFLATE_BUDGET)
+    parse_with_budget(reader, udf, playlists, jar::PARSE_INFLATE_BUDGET)
 }
 
 fn parse_with_budget(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
+    playlists: &Playlists,
     mut budget: u64,
 ) -> Option<ParseResult> {
     // Per-studio dispatch signal: Deluxe authored the framework for several
@@ -200,8 +206,15 @@ fn parse_with_budget(
             },
         )?;
         let jar = found.jar.clone();
-        let Some(mut result) = rate(reader, udf, &mut reads, found, studio.as_deref(), budget)
-        else {
+        let Some(mut result) = rate(
+            reader,
+            udf,
+            playlists,
+            &mut reads,
+            found,
+            studio.as_deref(),
+            budget,
+        ) else {
             continue;
         };
         // A rejected jar showed that the disc has several stream lists: of a later jar only the
@@ -251,6 +264,7 @@ struct Found {
 fn rate(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
+    playlists: &Playlists,
     reads: &mut super::ReadBudget,
     found: Found,
     studio: Option<&str>,
@@ -261,7 +275,7 @@ fn rate(
         &found.arrays,
         &found.titles,
         &found.master,
-        |id| super::mpls_universal::playlist_slots(reader, udf, reads, id),
+        |id| super::mpls_universal::playlist_slots(reader, udf, reads, playlists, id),
     );
     // A type no title lists keeps the list the whole walk gives.
     labels.extend(running_labels(found.running, covered));

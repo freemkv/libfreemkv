@@ -1,15 +1,22 @@
-//! Blu-ray title scanning — MPLS playlist parsing, CLPI clip info, BD metadata.
+//! Blu-ray titles: the playlists, with the clips they play.
 
-use super::*;
-use crate::clpi;
-use crate::keys::evidence::fatal_read_of;
-use crate::mpls;
-use crate::sector::SectorSource;
-use crate::udf;
+use crate::error::{Error, Result};
+use crate::mpls::{self, MPLS_TICKS_PER_SEC, Playlists};
+use crate::{
+    AudioChannels, AudioStream, Chapter, Clip, ClipId, Codec, ColorSpace, ContentFormat,
+    ContentSegment, DiscTitle, Extent, FrameRate, HdrFormat, LabelPurpose, LabelQualifier,
+    MVC_DEPENDENT_LABEL, Resolution, SampleRate, Stream, SubtitleStream, TitleSelectionEvidence,
+    VideoStream, clpi, numbered_chapters,
+};
+use std::fmt;
+use udf::SectorRead;
 
 // Stream extensions probed for a BD clip, in priority order: `.m2ts` normally, AACS 2.1 uses
 // `.fmts`, 3D uses `.ssif`. HD-DVD's `.evo` is a different tree and does NOT belong here.
 const CLIP_STREAM_EXTS: [&str; 3] = ["m2ts", "fmts", "ssif"];
+
+// A source packet: a transport packet of 188 bytes behind a timestamp of 4.
+const BD_SOURCE_PACKET_BYTES: u64 = 192;
 
 // Playlists shorter than this are menus or stubs.
 const MIN_TITLE_SECS: f64 = 30.0;
@@ -19,24 +26,50 @@ const PLAY_ALL_END_SLACK_TICKS: u64 = 45_000;
 
 // A clip's `(start, sectors)` extents, shared by every title naming the clip.
 type Extents = std::sync::Arc<[(u32, u32)]>;
-// A clip's resolution: (extents, from the SSIF, first non-absence failure code).
-type Resolved = (Option<Extents>, bool, Option<u16>);
+// A clip's resolution: (extents, from the SSIF, first failure other than absence).
+type Resolved = (Option<Extents>, bool, Option<Loss>);
+
+// Why a clip lacks (some of) its data, kept for the next title that names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loss {
+    Absent,
+    Empty,
+    Unrecorded,
+    Unread,
+    Damaged,
+    ClipInfo,
+}
+
+impl From<&Error> for Loss {
+    fn from(e: &Error) -> Self {
+        match e {
+            Error::Udf(udf::Error::NotFound { .. }) => Loss::Absent,
+            Error::Udf(udf::Error::Unrecorded { .. }) => Loss::Unrecorded,
+            Error::Udf(udf::Error::Read(_)) => Loss::Unread,
+            Error::Clpi => Loss::ClipInfo,
+            _ => Loss::Damaged,
+        }
+    }
+}
+
+impl fmt::Display for Loss {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Loss::Absent => "no such file",
+            Loss::Empty => "no sectors",
+            Loss::Unrecorded => "a part was never recorded",
+            Loss::Unread => "read failed",
+            Loss::Damaged => "damaged file system entry",
+            Loss::ClipInfo => "damaged clip information file",
+        })
+    }
+}
 
 // Reads a failing clip file gets in one scan: a marginal sector often reads on a later try.
 const MAX_CLIP_TRIES: u8 = 8;
 
 // Repeats of failed `.clpi` reads in one scan, over all clips: the count is only a size hint.
 const MAX_CLPI_REPEATS: u8 = 8;
-// Title files tried per folder: one per language.
-const MAX_META_FILES: usize = 32;
-// Folders of META looked at, and title files read over all of them: room for three full
-// folders, so the one with the name is reached in any order.
-const MAX_META_FOLDERS: usize = 32;
-const MAX_META_TRIES: usize = 3 * MAX_META_FILES;
-// Most bytes of a disc-title XML file read, and characters of the title kept: a real file is a
-// few KB, and 255 characters bounds a crafted name.
-const MAX_META_BYTES: usize = 1024 * 1024;
-const MAX_TITLE_CHARS: usize = 255;
 // Most memory the clips, chapters, streams and extents of one scan's titles may take. The most a
 // disc can author (2000 playlists of 999 items) needs about 300 MB; a crafted one asks for 100x.
 const MAX_SCAN_BYTES: usize = if cfg!(test) { 4 << 20 } else { 512 << 20 };
@@ -47,8 +80,8 @@ const MAX_PLAYLIST_BYTES: u64 = if cfg!(test) { 4 << 20 } else { 512 << 20 };
 /// Per-scan clip memo: each `.clpi` packet count and each clip's stream extents, keyed by
 /// clip_id, plus the STREAM and STREAM/SSIF directories indexed once by name.
 pub(super) struct ClipMemo<'a> {
-    // The count, or a failed read: (tries, the last code).
-    pkts: std::collections::HashMap<String, std::result::Result<u32, (u8, u16)>>,
+    // The count, or a failed read: (tries, the last reason).
+    pkts: std::collections::HashMap<String, std::result::Result<u32, (u8, Loss)>>,
     // (tries, the last outcome).
     exts: std::collections::HashMap<String, (u8, Resolved)>,
     stream: udf::FileIndex<'a>,
@@ -62,7 +95,7 @@ pub(super) struct ClipMemo<'a> {
 }
 
 impl<'a> ClipMemo<'a> {
-    pub(super) fn new(udf_fs: &'a udf::UdfFs) -> Self {
+    pub(crate) fn new(udf_fs: &'a udf::UdfFs) -> Self {
         ClipMemo {
             pkts: std::collections::HashMap::new(),
             exts: std::collections::HashMap::new(),
@@ -84,7 +117,7 @@ impl<'a> ClipMemo<'a> {
                 true
             }
             None => {
-                tracing::warn!(target: "freemkv::disc", bytes, "title list too large; title dropped");
+                tracing::warn!(target: "titles", bytes, "title list too large; title dropped");
                 false
             }
         }
@@ -102,18 +135,18 @@ impl<'a> ClipMemo<'a> {
 
     // A clip's extents from UDF allocation descriptors (dual-layer discs split files across
     // layers): STREAM/SSIF/<clip>.ssif (3D, both eyes), else STREAM/<clip>.{m2ts,fmts,ssif}.
-    // Returns (extents, from the SSIF, first non-absence failure code); `Err`: Stop, dead bus.
+    // Returns a `Resolved`; `Err` when reading is over.
     fn resolve_extents(
         &self,
-        reader: &mut dyn SectorSource,
+        reader: &mut dyn SectorRead,
         udf_fs: &udf::UdfFs,
         clip_id: &str,
     ) -> Result<Resolved> {
         let candidates = std::iter::once((&self.ssif, "SSIF/", "ssif"))
             .chain(CLIP_STREAM_EXTS.iter().map(|ext| (&self.stream, "", *ext)));
-        // ABSENCE is the only benign failure — the fallback exists for it. DiscRead,
-        // UdfAdChainTooLong or UdfEmbeddedData mean bytes are unresolved.
-        let mut unresolved: Option<u16> = None;
+        // ABSENCE is the only benign failure — the fallback exists for it. Any other means bytes
+        // are unresolved.
+        let mut unresolved: Option<Loss> = None;
         let mut empty: Option<Extents> = None;
         for (i, (dir, sub, ext)) in candidates.enumerate() {
             let name = format!("{clip_id}.{ext}");
@@ -121,26 +154,23 @@ impl<'a> ClipMemo<'a> {
                 continue;
             };
             let path = format!("/BDMV/STREAM/{sub}{name}");
-            match udf_fs
-                .entry_extents(reader, entry, &path)
-                .map_err(Error::from)
-            {
+            match udf_fs.entry_extents(reader, entry, &path) {
                 // A file with no data is no candidate while another may have some.
                 Ok(exts) if !exts.iter().any(|&(lba, n)| lba > 0 && n > 0) => {
                     empty.get_or_insert(exts.into());
                 }
                 Ok(exts) => {
                     if empty.is_some() {
-                        tracing::warn!(target: "freemkv::disc", clip = ?clip_id, used = %path,
-                            "E{}", crate::error::E_UDF_NO_USABLE_EXTENT);
+                        tracing::warn!(target: "titles", clip = ?clip_id, used = %path,
+                            "a stream file holds no data; using another of the clip");
                     }
                     return Ok((Some(exts.into()), i == 0, unresolved));
                 }
                 // A Stop or a dead bus says nothing about the clip: the scan ends with it.
-                Err(e) if fatal_read_of(reader, &e) => return Err(e),
-                Err(Error::UdfNotFound { .. }) => {}
+                Err(e) if e.ends(reader) => return Err(e.into()),
+                Err(udf::Error::NotFound { .. }) => {}
                 Err(e) => {
-                    unresolved.get_or_insert(e.code());
+                    unresolved.get_or_insert(Loss::from(&e.into()));
                 }
             }
         }
@@ -156,360 +186,357 @@ fn stem<'a>(name: &'a str, ext: &str) -> Option<&'a str> {
     tail.eq_ignore_ascii_case(ext).then_some(stem)
 }
 
-impl Disc {
-    // Scan Blu-ray titles from MPLS playlists. `halt` is polled between playlists and once more
-    // after the loop; a Stop or a dead bus ends the scan instead of shortening the list.
-    pub(super) fn scan_bluray_titles(
-        reader: &mut dyn SectorSource,
-        udf_fs: &udf::UdfFs,
-        halt: Option<&crate::halt::Halt>,
-    ) -> Result<Vec<DiscTitle>> {
-        let mut titles = Vec::new();
-        // Packet counts and stream extents per clip, shared across playlists so each .clpi
-        // is read and each clip's extents resolved once per scan.
-        let mut memo = ClipMemo::new(udf_fs);
-        // Cleared when a playlist that should be a title is lost or cut: any roster over
-        // the rest is unproven.
-        let mut complete = true;
-        let mut room = MAX_PLAYLIST_BYTES;
-        let mut omitted = 0usize;
-        if let Some(playlist_dir) = udf_fs.find_dir("/BDMV/PLAYLIST") {
-            // A playlist missing from a damaged list could compete with any roster.
-            if udf_fs.cut_short(playlist_dir).is_some() {
-                complete = false;
-            }
-            // The entry a path lookup of each name finds (the first of that name).
-            let by_name = udf::FileIndex::of(Some(playlist_dir));
-            for entry in &playlist_dir.entries {
-                if halt.is_some_and(|h| h.is_cancelled()) {
-                    return Err(Error::Halted);
-                }
-                if !entry.is_dir && stem(&entry.name, ".mpls").is_some() {
-                    let file = by_name.get(&entry.name).unwrap_or(entry);
-                    // At least a sector each: an empty playlist costs a read too. One over
-                    // the cap is refused by `read_entry` unread.
-                    let sector = crate::consts::SECTOR_BYTES as u64;
-                    let cost = if file.size > udf::MAX_FILE_BYTES {
-                        sector
-                    } else {
-                        file.size.max(sector)
-                    };
-                    let Some(left) = room.checked_sub(cost) else {
-                        complete = false;
-                        omitted += 1;
-                        continue;
-                    };
-                    room = left;
-                    let mpls_data = match udf_fs.read_entry(reader, file).map_err(Error::from) {
-                        Ok(data) => data,
-                        // Not this playlist's fault: a title dropped for it would leave a
-                        // shorter list that looks complete.
-                        Err(e) if fatal_read_of(reader, &e) => return Err(e),
-                        // Every other read failure keeps the pre-existing
-                        // best-effort skip: one unreadable playlist is not a
-                        // reason to abandon the disc, but it holds the roster.
-                        Err(e) => {
-                            complete = false;
-                            tracing::warn!(
-                                target: "freemkv::disc",
-                                playlist = ?entry.name,
-                                "E{}", e.code()
-                            );
-                            continue;
-                        }
-                    };
-                    if let Some(title) = Self::parse_playlist_memo(
-                        reader,
-                        udf_fs,
-                        &entry.name,
-                        &mpls_data,
-                        &mut memo,
-                        &mut complete,
-                    )? {
-                        titles.push(title);
-                    }
-                }
-            }
+// Scan Blu-ray titles from MPLS playlists, which go to `playlists` too. A Stop or a dead bus
+// ends the scan instead of shortening the list.
+pub(crate) fn scan_bluray_titles(
+    reader: &mut dyn SectorRead,
+    udf_fs: &udf::UdfFs,
+    playlists: &mut Playlists,
+) -> Result<Vec<DiscTitle>> {
+    let mut titles = Vec::new();
+    // Packet counts and stream extents per clip, shared across playlists so each .clpi
+    // is read and each clip's extents resolved once per scan.
+    let mut memo = ClipMemo::new(udf_fs);
+    // Cleared when a playlist that should be a title is lost or cut: any roster over
+    // the rest is unproven.
+    let mut complete = true;
+    let mut room = MAX_PLAYLIST_BYTES;
+    let mut omitted = 0usize;
+    if let Some(playlist_dir) = udf_fs.find_dir("/BDMV/PLAYLIST") {
+        // A playlist missing from a damaged list could compete with any roster.
+        if udf_fs.cut_short(playlist_dir).is_some() {
+            complete = false;
         }
-        if omitted > 0 {
-            tracing::warn!(
-                target: "freemkv::disc",
-                omitted,
-                "playlists exceed what one scan reads; the rest are not listed"
-            );
-        }
-        // Polled again AFTER the loop: a cancel raised during the final
-        // iteration's reads has nothing left to poll, so without this the
-        // last playlist could still slip a truncated list through as success.
-        if halt.is_some_and(|h| h.is_cancelled()) {
-            return Err(Error::Halted);
-        }
-        // A playlist's duration and clips are all it plays: no `Reach` bounds are needed.
-        super::selection_partition::annotate(
-            &mut titles,
-            "bd-playall-partition-v1",
-            complete,
-            &[],
-            PLAY_ALL_END_SLACK_TICKS,
-        );
-        Ok(titles)
-    }
-
-    // `parse_playlist_memo` with a fresh memo, its completeness discarded.
-    #[cfg(test)]
-    pub(super) fn parse_playlist(
-        reader: &mut dyn SectorSource,
-        udf_fs: &udf::UdfFs,
-        filename: &str,
-        data: &[u8],
-    ) -> Result<Option<DiscTitle>> {
-        let mut memo = ClipMemo::new(udf_fs);
-        Self::parse_playlist_memo(reader, udf_fs, filename, data, &mut memo, &mut true)
-    }
-
-    // One MPLS playlist as a DiscTitle. `Ok(None)`: under 30 s, or lost, which clears `complete`
-    // (as truncation and a dropped clip do). `Err`: a Stop, a gone source or a dead bus. A failed
-    // clip read is tried `MAX_CLIP_TRIES` times a scan (`.clpi`: `MAX_CLPI_REPEATS` too).
-    pub(super) fn parse_playlist_memo(
-        reader: &mut dyn SectorSource,
-        udf_fs: &udf::UdfFs,
-        filename: &str,
-        data: &[u8],
-        memo: &mut ClipMemo<'_>,
-        complete: &mut bool,
-    ) -> Result<Option<DiscTitle>> {
-        let parsed = match mpls::parse(data).map_err(Error::from) {
-            Ok(p) => p,
-            Err(e) => {
-                // Real code, matching the CLPI path: a malformed playlist is
-                // dropped, but never silently.
-                tracing::warn!(target: "freemkv::disc", playlist = ?filename, "E{}", e.code());
-                *complete = false;
-                return Ok(None);
-            }
-        };
-        if parsed.truncated {
-            *complete = false;
-        }
-        let title = Self::describe_playlist(reader, udf_fs, filename, &parsed, memo)?;
-        // Below 30 s is filtered on purpose; any other miss lost a title.
-        if title.is_none() && parsed.duration_ticks() as f64 / MPLS_TICKS_PER_SEC >= MIN_TITLE_SECS
-        {
-            *complete = false;
-        }
-        // A clip without a byte span leaves the title short: no roster over it is proven.
-        if title
-            .as_ref()
-            .is_some_and(|t| t.clips.iter().any(|c| c.feed_span.is_none()))
-        {
-            *complete = false;
-        }
-        // The labels pass binds by the clip carrying each stream, and reuses these STN tables
-        // instead of reading the playlist again.
-        if title.is_some() {
-            crate::labels::stash_title_clips(filename, &parsed);
-        }
-        crate::labels::stash_playlist(filename, parsed);
-        Ok(title)
-    }
-
-    fn describe_playlist(
-        reader: &mut dyn SectorSource,
-        udf_fs: &udf::UdfFs,
-        filename: &str,
-        parsed: &mpls::Playlist,
-        memo: &mut ClipMemo<'_>,
-    ) -> Result<Option<DiscTitle>> {
-        let duration_ticks = parsed.duration_ticks();
-        let duration_secs = duration_ticks as f64 / MPLS_TICKS_PER_SEC;
-
-        // Skip very short playlists
-        if duration_secs < MIN_TITLE_SECS {
-            return Ok(None);
-        }
-
-        // A title holds one clip and one content segment per play item.
-        let items = parsed.play_items.len();
-        if !(memo.charge::<Clip>(items)
-            && memo.charge::<ContentSegment>(items)
-            && memo.charge::<Chapter>(parsed.marks.len())
-            && memo.charge::<Stream>(parsed.streams.len()))
-        {
-            return Ok(None);
-        }
-
-        // Parse each clip for size, duration, and sector extents
-        let mut extents = Vec::new();
-        let mut total_size: u64 = 0;
-        // Set when any clip resolves to a STREAM/SSIF/<clip>.ssif — a Blu-ray 3D
-        // interleaved stream carrying both base and MVC dependent views. Drives
-        // reading the SSIF for both eyes and adding the dependent-view below.
-        let mut is_3d = false;
-        let mut clips = Vec::with_capacity(parsed.play_items.len());
-        // BD playlists legally reference the same .m2ts clip_id from multiple PlayItems;
-        // extents and packet count are counted ONCE per unique clip (mux reads in order), or
-        // a duplicate muxes the A/V twice, inflating size.
-        let mut seen_clips: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        // Byte offset of the next extent within the TITLE'S FEED (the concatenation
-        // of `extents` in read order). Each clip's span is recorded so a frame's
-        // source offset identifies its clip by lookup, not by ambiguous timestamps.
-        let mut feed_pos: u64 = 0;
-        let mut spans: std::collections::HashMap<&str, (u64, u64)> =
-            std::collections::HashMap::new();
-        // The REAL code of a clip without (all) its data: DiscRead, UdfNotFound and ClpiParse
-        // are different populations to triage.
-        let lost = |clip: &str, code: u16| {
-            tracing::warn!(target: "freemkv::disc", playlist = ?filename, clip = ?clip, "E{}", code);
-        };
-        // `memo.pkts` memoizes the packet count per clip_id: neither a repeated PlayItem nor
-        // another playlist may re-read/re-parse a .clpi (hostile MPLS floods would never finish).
-
-        for play_item in &parsed.play_items {
-            let id = play_item.clip_id.as_str();
-            let clip_dur =
-                play_item.out_time.saturating_sub(play_item.in_time) as f64 / MPLS_TICKS_PER_SEC;
-
-            let known = memo.pkts.get(id).copied();
-            let pkt_count: u32 = if let Some(Ok(n)) = known {
-                n
-            } else if seen_clips.contains(id) {
-                0 // its `.clpi` failed at the clip's first play item here
-            } else {
-                // Only the header is read (the packet count). Without it the clip is sized by its
-                // stream file's extents; a clip the disc lists no `.clpi` for gives no title.
-                let failed = known.and_then(|k| k.err());
-                let read = match failed {
-                    Some((tries, code)) if tries >= MAX_CLIP_TRIES || memo.clpi_repeats == 0 => {
-                        Err(code)
-                    }
-                    _ => match udf_fs
-                        .read_file_prefix(
-                            reader,
-                            &format!("/BDMV/CLIPINF/{id}.clpi"),
-                            clpi::HEADER_BYTES,
-                        )
-                        .map_err(Error::from)
-                        .and_then(|head| Ok(clpi::packet_count(&head)?))
-                    {
-                        Ok(n) => {
-                            memo.pkts.insert(id.to_string(), Ok(n));
-                            Ok(n)
-                        }
-                        // A Stop or a dead bus, not a disc defect: classifying it as an
-                        // unresolvable clip would truncate the title list at success.
-                        Err(e) if fatal_read_of(reader, &e) => return Err(e),
-                        Err(e) => {
-                            // An absent file costs no read.
-                            if failed.is_some() && e.code() != crate::error::E_UDF_NOT_FOUND {
-                                memo.clpi_repeats = memo.clpi_repeats.saturating_sub(1);
-                            }
-                            let tries = failed.map_or(0, |k| k.0) + 1;
-                            memo.pkts.insert(id.to_string(), Err((tries, e.code())));
-                            Err(e.code())
-                        }
-                    },
+        // The entry a path lookup of each name finds (the first of that name).
+        let by_name = udf::FileIndex::of(Some(playlist_dir));
+        for entry in &playlist_dir.entries {
+            if !entry.is_dir && stem(&entry.name, ".mpls").is_some() {
+                let file = by_name.get(&entry.name).unwrap_or(entry);
+                // At least a sector each: an empty playlist costs a read too. One over
+                // the cap is refused by `read_entry` unread.
+                let sector = udf::SECTOR_BYTES as u64;
+                let cost = if file.size > udf::image::MAX_FILE_BYTES {
+                    sector
+                } else {
+                    file.size.max(sector)
                 };
-                if let Err(code) = read {
-                    let dropped = code == crate::error::E_UDF_NOT_FOUND
-                        && udf_fs
-                            .find_dir("/BDMV/CLIPINF")
-                            .or_else(|| udf_fs.find_dir("/BDMV"))
-                            .is_none_or(|d| udf_fs.cut_short(d).is_none());
-                    // Once per clip, and for every playlist dropped for it: later ones only
-                    // replay the code.
-                    if failed.is_none() || dropped {
-                        lost(id, code);
-                    } else {
-                        tracing::debug!(target: "freemkv::disc", playlist = ?filename, clip = ?id, "E{}", code);
+                let Some(left) = room.checked_sub(cost) else {
+                    complete = false;
+                    omitted += 1;
+                    continue;
+                };
+                room = left;
+                let mpls_data = match udf_fs.read_entry(reader, file) {
+                    Ok(data) => data,
+                    // Not this playlist's fault: a title dropped for it would leave a
+                    // shorter list that looks complete.
+                    Err(e) if e.ends(reader) => return Err(e.into()),
+                    // Every other read failure keeps the pre-existing
+                    // best-effort skip: one unreadable playlist is not a
+                    // reason to abandon the disc, but it holds the roster.
+                    Err(e) => {
+                        complete = false;
+                        tracing::warn!(
+                            target: "titles",
+                            playlist = ?entry.name,
+                            error = %e,
+                            "playlist unreadable; its title is not listed"
+                        );
+                        continue;
                     }
-                    if dropped {
+                };
+                if let Some(title) = parse_playlist_memo(
+                    reader,
+                    udf_fs,
+                    &entry.name,
+                    &mpls_data,
+                    &mut memo,
+                    playlists,
+                    &mut complete,
+                )? {
+                    titles.push(title);
+                }
+            }
+        }
+    }
+    if omitted > 0 {
+        tracing::warn!(
+            target: "titles",
+            omitted,
+            "playlists exceed what one scan reads; the rest are not listed"
+        );
+    }
+    // A playlist's duration and clips are all it plays: no `Reach` bounds are needed.
+    crate::selection_partition::annotate(
+        &mut titles,
+        "bd-playall-partition-v1",
+        complete,
+        &[],
+        PLAY_ALL_END_SLACK_TICKS,
+    );
+    Ok(titles)
+}
+
+// `parse_playlist_memo` with a fresh memo, its completeness discarded.
+#[cfg(test)]
+fn parse_playlist(
+    reader: &mut dyn SectorRead,
+    udf_fs: &udf::UdfFs,
+    filename: &str,
+    data: &[u8],
+) -> Result<Option<DiscTitle>> {
+    let mut memo = ClipMemo::new(udf_fs);
+    parse_playlist_memo(
+        reader,
+        udf_fs,
+        filename,
+        data,
+        &mut memo,
+        &mut Playlists::default(),
+        &mut true,
+    )
+}
+
+// One MPLS playlist as a DiscTitle. `Ok(None)`: under 30 s, or lost, which clears `complete`
+// (as truncation and a dropped clip do). `Err`: a Stop, a gone source or a dead bus. A failed
+// clip read is tried `MAX_CLIP_TRIES` times a scan (`.clpi`: `MAX_CLPI_REPEATS` too).
+fn parse_playlist_memo(
+    reader: &mut dyn SectorRead,
+    udf_fs: &udf::UdfFs,
+    filename: &str,
+    data: &[u8],
+    memo: &mut ClipMemo<'_>,
+    playlists: &mut Playlists,
+    complete: &mut bool,
+) -> Result<Option<DiscTitle>> {
+    let parsed = match mpls::parse(data) {
+        Ok(p) => p,
+        Err(e) => {
+            // A malformed playlist is dropped, but never silently.
+            tracing::warn!(target: "titles", playlist = ?filename, error = %e, "playlist unusable; its title is not listed");
+            *complete = false;
+            return Ok(None);
+        }
+    };
+    if parsed.truncated {
+        *complete = false;
+    }
+    let title = describe_playlist(reader, udf_fs, filename, &parsed, memo)?;
+    // Below 30 s is filtered on purpose; any other miss lost a title.
+    if title.is_none() && parsed.duration_ticks() as f64 / MPLS_TICKS_PER_SEC >= MIN_TITLE_SECS {
+        *complete = false;
+    }
+    // A clip without a byte span leaves the title short: no roster over it is proven.
+    if title
+        .as_ref()
+        .is_some_and(|t| t.clips.iter().any(|c| c.feed_span.is_none()))
+    {
+        *complete = false;
+    }
+    // Names for the streams are bound by the clip carrying each, and come from these STN
+    // tables without another read.
+    if title.is_some() {
+        playlists.keep_title(filename, &parsed);
+    }
+    playlists.keep(filename, parsed);
+    Ok(title)
+}
+
+fn describe_playlist(
+    reader: &mut dyn SectorRead,
+    udf_fs: &udf::UdfFs,
+    filename: &str,
+    parsed: &mpls::Playlist,
+    memo: &mut ClipMemo<'_>,
+) -> Result<Option<DiscTitle>> {
+    let duration_ticks = parsed.duration_ticks();
+    let duration_secs = duration_ticks as f64 / MPLS_TICKS_PER_SEC;
+
+    // Skip very short playlists
+    if duration_secs < MIN_TITLE_SECS {
+        return Ok(None);
+    }
+
+    // A title holds one clip and one content segment per play item.
+    let items = parsed.play_items.len();
+    if !(memo.charge::<Clip>(items)
+        && memo.charge::<ContentSegment>(items)
+        && memo.charge::<Chapter>(parsed.marks.len())
+        && memo.charge::<Stream>(parsed.streams.len()))
+    {
+        return Ok(None);
+    }
+
+    // Parse each clip for size, duration, and sector extents
+    let mut extents = Vec::new();
+    let mut total_size: u64 = 0;
+    // Set when any clip resolves to a STREAM/SSIF/<clip>.ssif — a Blu-ray 3D
+    // interleaved stream carrying both base and MVC dependent views. Drives
+    // reading the SSIF for both eyes and adding the dependent-view below.
+    let mut is_3d = false;
+    let mut clips = Vec::with_capacity(parsed.play_items.len());
+    // BD playlists legally reference the same .m2ts clip_id from multiple PlayItems;
+    // extents and packet count are counted ONCE per unique clip (mux reads in order), or
+    // a duplicate muxes the A/V twice, inflating size.
+    let mut seen_clips: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Byte offset of the next extent within the TITLE'S FEED (the concatenation
+    // of `extents` in read order). Each clip's span is recorded so a frame's
+    // source offset identifies its clip by lookup, not by ambiguous timestamps.
+    let mut feed_pos: u64 = 0;
+    let mut spans: std::collections::HashMap<&str, (u64, u64)> = std::collections::HashMap::new();
+    // A clip without (all) its data, with the reason: an absent, an unread and a damaged file
+    // are different populations to triage.
+    let lost = |clip: &str, cause: Loss| {
+        tracing::warn!(target: "titles", playlist = ?filename, clip = ?clip, %cause, "a clip of this playlist lacks data");
+    };
+    // `memo.pkts` memoizes the packet count per clip_id: neither a repeated PlayItem nor
+    // another playlist may re-read/re-parse a .clpi (hostile MPLS floods would never finish).
+
+    for play_item in &parsed.play_items {
+        let id = play_item.clip_id.as_str();
+        let clip_dur =
+            play_item.out_time.saturating_sub(play_item.in_time) as f64 / MPLS_TICKS_PER_SEC;
+
+        let known = memo.pkts.get(id).copied();
+        let pkt_count: u32 = if let Some(Ok(n)) = known {
+            n
+        } else if seen_clips.contains(id) {
+            0 // its `.clpi` failed at the clip's first play item here
+        } else {
+            // Only the header is read (the packet count). Without it the clip is sized by its
+            // stream file's extents; a clip the disc lists no `.clpi` for gives no title.
+            let failed = known.and_then(|k| k.err());
+            let read = match failed {
+                Some((tries, cause)) if tries >= MAX_CLIP_TRIES || memo.clpi_repeats == 0 => {
+                    Err(cause)
+                }
+                _ => match udf_fs
+                    .read_file_prefix(
+                        reader,
+                        &format!("/BDMV/CLIPINF/{id}.clpi"),
+                        clpi::HEADER_BYTES,
+                    )
+                    .map_err(Error::from)
+                    .and_then(|head| clpi::packet_count(&head))
+                {
+                    Ok(n) => {
+                        memo.pkts.insert(id.to_string(), Ok(n));
+                        Ok(n)
+                    }
+                    // A Stop or a dead bus, not a disc defect: classifying it as an
+                    // unresolvable clip would truncate the title list at success.
+                    Err(e) if e.ends(reader) => return Err(e),
+                    Err(e) => {
+                        let cause = Loss::from(&e);
+                        // An absent file costs no read.
+                        if failed.is_some() && cause != Loss::Absent {
+                            memo.clpi_repeats = memo.clpi_repeats.saturating_sub(1);
+                        }
+                        let tries = failed.map_or(0, |k| k.0) + 1;
+                        memo.pkts.insert(id.to_string(), Err((tries, cause)));
+                        Err(cause)
+                    }
+                },
+            };
+            if let Err(cause) = read {
+                let dropped = cause == Loss::Absent
+                    && udf_fs
+                        .find_dir("/BDMV/CLIPINF")
+                        .or_else(|| udf_fs.find_dir("/BDMV"))
+                        .is_none_or(|d| udf_fs.cut_short(d).is_none());
+                // Once per clip, and for every playlist dropped for it: later ones only
+                // replay the reason.
+                if failed.is_none() || dropped {
+                    lost(id, cause);
+                } else {
+                    tracing::debug!(target: "titles", playlist = ?filename, clip = ?id, %cause, "a clip of this playlist lacks data");
+                }
+                if dropped {
+                    return Ok(None);
+                }
+            }
+            read.unwrap_or(0)
+        };
+
+        // Marked seen only now: a clip seen and not in `memo.pkts` is one whose `.clpi` failed.
+        let first_ref = seen_clips.insert(id);
+
+        // Only fetch/push the physical extents and add to the
+        // total size the first time this clip_id is seen.
+        if first_ref {
+            // WHOLE-clip size/extents on purpose (no EP-map seek): out-of-mark
+            // bytes are dropped downstream by PTS at the SeamPlan — see
+            // `SeamPlan::place` of the muxer, `raw_ns >= in_ns && <= out_ns`.
+            let clpi_bytes = pkt_count as u64 * BD_SOURCE_PACKET_BYTES;
+            // A clean resolution is memoized; a failed or fell-back one is tried up to
+            // `MAX_CLIP_TRIES` times a scan, then replayed (and logged).
+            let (file_exts, from_ssif, unresolved) = match memo.exts.get(id) {
+                Some((tries, r)) if *tries >= MAX_CLIP_TRIES || matches!(r, (Some(_), _, None)) => {
+                    r.clone()
+                }
+                known => {
+                    let tries = known.map_or(0, |k| k.0) + 1;
+                    let r = memo.resolve_extents(reader, udf_fs, id)?;
+                    // The memo keeps the list: pay for it once.
+                    if let Some(exts) = &r.0
+                        && (r.2.is_none() || tries == 1)
+                        && !memo.charge::<Extent>(exts.len())
+                    {
                         return Ok(None);
                     }
+                    memo.exts.insert(id.to_string(), (tries, r.clone()));
+                    r
                 }
-                read.unwrap_or(0)
             };
-
-            // Marked seen only now: a clip seen and not in `memo.pkts` is one whose `.clpi` failed.
-            let first_ref = seen_clips.insert(id);
-
-            // Only fetch/push the physical extents and add to the
-            // total size the first time this clip_id is seen.
-            if first_ref {
-                // WHOLE-clip size/extents on purpose (no EP-map seek): out-of-mark
-                // bytes are dropped downstream by PTS at the SeamPlan — see
-                // `SeamPlan::place` (src/mux/timeline.rs) `raw_ns >= in_ns && <= out_ns`.
-                let clpi_bytes = pkt_count as u64 * crate::consts::BD_SOURCE_PACKET_BYTES as u64;
-                // A clean resolution is memoized; a failed or fell-back one is tried up to
-                // `MAX_CLIP_TRIES` times a scan, then replayed (and logged).
-                let (file_exts, from_ssif, unresolved) = match memo.exts.get(id) {
-                    Some((tries, r))
-                        if *tries >= MAX_CLIP_TRIES || matches!(r, (Some(_), _, None)) =>
-                    {
-                        r.clone()
-                    }
-                    known => {
-                        let tries = known.map_or(0, |k| k.0) + 1;
-                        let r = memo.resolve_extents(reader, udf_fs, id)?;
-                        // The memo keeps the list: pay for it once.
-                        if let Some(exts) = &r.0
-                            && (r.2.is_none() || tries == 1)
-                            && !memo.charge::<Extent>(exts.len())
-                        {
-                            return Ok(None);
-                        }
-                        memo.exts.insert(id.to_string(), (tries, r.clone()));
-                        r
-                    }
-                };
-                // The .ssif interleaves the dependent view, so the CLPI count (base
-                // view only) under-sizes what the extents deliver.
-                is_3d |= from_ssif;
-                // Nothing resolved: a hole was the reason, or every candidate was merely absent and
-                // the clip's bytes are gone. Drop the whole title, or the clip contributes no extents
-                // while durations/size still count it — data loss in the shape of a normal rip.
-                let Some(file_exts) = file_exts else {
-                    lost(id, unresolved.unwrap_or(crate::error::E_UDF_NOT_FOUND));
-                    return Ok(None);
-                };
-                // A non-absence failure the FALLBACK papered over: `.ssif` failed
-                // non-benignly but `.m2ts` resolved. LOGGED, not refused — the
-                // fallback IS a truthful 2D read plan; dropping trades it for none.
-                if let Some(code) = unresolved {
-                    tracing::warn!(target: "freemkv::disc", playlist = ?filename, clip = ?id, fell_back = true, code, "E{}", code);
-                }
-                if !memo.charge::<Extent>(file_exts.len()) {
-                    return Ok(None);
-                }
-                let span_start = feed_pos;
-                push_extents(&file_exts, &mut extents, &mut feed_pos);
-                if feed_pos > span_start {
-                    spans.insert(id, (span_start, feed_pos));
-                } else {
-                    // The title stays: its other clips are a truthful read plan.
-                    lost(id, crate::error::E_UDF_NO_USABLE_EXTENT);
-                }
-                // A damaged CLPI reports no packet count, and an empty stream file delivers
-                // none of them: size the clip by its extents.
-                total_size += if pkt_count == 0 || from_ssif || feed_pos == span_start {
-                    feed_pos - span_start
-                } else {
-                    clpi_bytes
-                };
+            // The .ssif interleaves the dependent view, so the CLPI count (base
+            // view only) under-sizes what the extents deliver.
+            is_3d |= from_ssif;
+            // Nothing resolved: a hole was the reason, or every candidate was merely absent and
+            // the clip's bytes are gone. Drop the whole title, or the clip contributes no extents
+            // while durations/size still count it — data loss in the shape of a normal rip.
+            let Some(file_exts) = file_exts else {
+                lost(id, unresolved.unwrap_or(Loss::Absent));
+                return Ok(None);
+            };
+            // A non-absence failure the FALLBACK papered over: `.ssif` failed
+            // non-benignly but `.m2ts` resolved. LOGGED, not refused — the
+            // fallback IS a truthful 2D read plan; dropping trades it for none.
+            if let Some(cause) = unresolved {
+                tracing::warn!(target: "titles", playlist = ?filename, clip = ?id, fell_back = true, %cause, "a stream file of this clip lacks data; using another");
             }
-
-            clips.push(Clip {
-                feed_span: spans.get(id).copied(),
-                marks_on_pes_clock: true,
-                clip_id: memo.clip_id(id),
-                in_time: play_item.in_time,
-                out_time: play_item.out_time,
-                duration_secs: clip_dur,
-                source_packets: pkt_count,
-            });
+            if !memo.charge::<Extent>(file_exts.len()) {
+                return Ok(None);
+            }
+            let span_start = feed_pos;
+            push_extents(&file_exts, &mut extents, &mut feed_pos);
+            if feed_pos > span_start {
+                spans.insert(id, (span_start, feed_pos));
+            } else {
+                // The title stays: its other clips are a truthful read plan.
+                lost(id, Loss::Empty);
+            }
+            // A damaged CLPI reports no packet count, and an empty stream file delivers
+            // none of them: size the clip by its extents.
+            total_size += if pkt_count == 0 || from_ssif || feed_pos == span_start {
+                feed_pos - span_start
+            } else {
+                clpi_bytes
+            };
         }
 
-        // Build streams from STN table
-        let mut streams: Vec<Stream> = parsed
+        clips.push(Clip {
+            feed_span: spans.get(id).copied(),
+            marks_on_pes_clock: true,
+            clip_id: memo.clip_id(id),
+            in_time: play_item.in_time,
+            out_time: play_item.out_time,
+            duration_secs: clip_dur,
+            source_packets: pkt_count,
+        });
+    }
+
+    // Build streams from STN table
+    let mut streams: Vec<Stream> = parsed
             .streams
             .iter()
             .filter_map(|s| {
@@ -524,7 +551,7 @@ impl Disc {
                         codec,
                         language: s.language.as_str().into(),
                         forced: false,
-                        qualifier: crate::disc::LabelQualifier::None,
+                        qualifier: LabelQualifier::None,
                         codec_data: None,
                     }))
                 };
@@ -563,7 +590,7 @@ impl Disc {
                     })),
                     mpls::STREAM_CATEGORY_AUDIO | mpls::STREAM_CATEGORY_SECONDARY_AUDIO => {
                         // Guard: misaligned PG (0x90) is a subtitle; misaligned IG (0x91) is skipped.
-                        if s.coding_type == crate::consts::coding_type::IG {
+                        if s.coding_type == crate::coding_type::IG {
                             None
                         } else if matches!(codec, Codec::Pgs) {
                             subtitle()
@@ -575,7 +602,7 @@ impl Disc {
                                 language: s.language.as_str().into(),
                                 sample_rate: SampleRate::from_audio_rate(s.audio_rate),
                                 secondary: s.stream_type == mpls::STREAM_CATEGORY_SECONDARY_AUDIO,
-                                purpose: crate::disc::LabelPurpose::Normal,
+                                purpose: LabelPurpose::Normal,
                                 label: Default::default(),
                             }))
                         }
@@ -586,7 +613,7 @@ impl Disc {
                     // Stream type 4 = IG, unknown types -- skip.
                     other => {
                         tracing::warn!(
-                            target: "freemkv::disc",
+                            target: "titles",
                             "dropping STN stream entry: unhandled stream_type {} (PID {:#06x}, coding_type {:#04x})",
                             other,
                             s.pid,
@@ -598,147 +625,82 @@ impl Disc {
             })
             .collect();
 
-        let sd = streams.iter().filter_map(|s| match s {
-            Stream::Video(v) if v.resolution.is_sd() => Some(v),
+    let sd = streams.iter().filter_map(|s| match s {
+        Stream::Video(v) if v.resolution.is_sd() => Some(v),
+        _ => None,
+    });
+    for v in sd {
+        tracing::warn!(
+            target: "titles",
+            playlist = ?filename,
+            pid = v.pid,
+            secondary = v.secondary,
+            "SD video: display aspect unknown, the coded size will be used"
+        );
+    }
+
+    // 3D: add the MVC dependent (right-eye) stream, PID = base PID + 1 (base
+    // STN omits it; lives in MPLS STN_table_SS). `is_3d` latches per
+    // PLAYLIST, so a mixed 3D/2D playlist over-claims 3D for 2D frames.
+    if is_3d
+        && let Some(base) = streams.iter().find_map(|s| match s {
+            Stream::Video(v) => Some(v.clone()),
             _ => None,
-        });
-        for v in sd {
-            tracing::warn!(
-                target: "freemkv::disc",
-                playlist = ?filename,
-                pid = v.pid,
-                secondary = v.secondary,
-                "SD video: display aspect unknown, the coded size will be used"
-            );
+        })
+    {
+        let dep_pid = base.pid.wrapping_add(1);
+        let have_dep = streams
+            .iter()
+            .any(|s| matches!(s, Stream::Video(v) if v.pid == dep_pid));
+        if !have_dep {
+            streams.push(Stream::Video(VideoStream {
+                pid: dep_pid,
+                secondary: true,
+                label: std::borrow::Cow::Borrowed(MVC_DEPENDENT_LABEL),
+                ..base
+            }));
         }
+    }
 
-        // 3D: add the MVC dependent (right-eye) stream, PID = base PID + 1 (base
-        // STN omits it; lives in MPLS STN_table_SS). `is_3d` latches per
-        // PLAYLIST, so a mixed 3D/2D playlist over-claims 3D for 2D frames.
-        if is_3d
-            && let Some(base) = streams.iter().find_map(|s| match s {
-                Stream::Video(v) => Some(v.clone()),
-                _ => None,
-            })
-        {
-            let dep_pid = base.pid.wrapping_add(1);
-            let have_dep = streams
-                .iter()
-                .any(|s| matches!(s, Stream::Video(v) if v.pid == dep_pid));
-            if !have_dep {
-                streams.push(Stream::Video(VideoStream {
-                    pid: dep_pid,
-                    secondary: true,
-                    label: std::borrow::Cow::Borrowed(crate::disc::MVC_DEPENDENT_LABEL),
-                    ..base
-                }));
-            }
-        }
-
-        // Convert marks to chapters: mark_type 1 is an entry-mark; 2/0 aren't. Each mark's
-        // timestamp is in its own PlayItem's timebase: position = preceding durations (prefix
-        // sums, same order and empty-sum start as a per-mark sum) + offset.
-        let mut item_starts = Vec::with_capacity(parsed.play_items.len() + 1);
-        let mut acc: f64 = std::iter::empty::<f64>().sum();
+    // Convert marks to chapters: mark_type 1 is an entry-mark; 2/0 aren't. Each mark's
+    // timestamp is in its own PlayItem's timebase: position = preceding durations (prefix
+    // sums, same order and empty-sum start as a per-mark sum) + offset.
+    let mut item_starts = Vec::with_capacity(parsed.play_items.len() + 1);
+    let mut acc: f64 = std::iter::empty::<f64>().sum();
+    item_starts.push(acc);
+    for p in &parsed.play_items {
+        acc += p.out_time.saturating_sub(p.in_time) as f64 / MPLS_TICKS_PER_SEC;
         item_starts.push(acc);
-        for p in &parsed.play_items {
-            acc += p.out_time.saturating_sub(p.in_time) as f64 / MPLS_TICKS_PER_SEC;
-            item_starts.push(acc);
-        }
-        let marks = parsed.marks.iter().filter(|m| m.is_chapter_mark());
-        let chapters = numbered_chapters(marks.filter_map(|m| {
-            let pi_idx = m.play_item_ref as usize;
-            let pi = parsed.play_items.get(pi_idx)?;
-            let within = (m.timestamp as f64 - pi.in_time as f64) / MPLS_TICKS_PER_SEC;
-            Some(item_starts[pi_idx] + within)
-        }));
-
-        let playlist_num = stem(filename, ".mpls").unwrap_or(filename);
-        let playlist_id = playlist_num.parse::<u16>().unwrap_or(0);
-
-        let mut selection_evidence = TitleSelectionEvidence::default();
-        // Random, shuffle and cut playlists do not play exactly these items in order.
-        if parsed.plays_in_order() {
-            selection_evidence.segments = ContentSegment::from_clips(&clips);
-        }
-        Ok(Some(DiscTitle {
-            selection_evidence,
-            playlist: filename.to_string(),
-            playlist_id,
-            duration_secs,
-            size_bytes: total_size,
-            clips,
-            streams,
-            chapters,
-            extents,
-            content_format: ContentFormat::BdTs,
-            codec_privates: Vec::new(),
-        }))
     }
+    let marks = parsed.marks.iter().filter(|m| m.is_chapter_mark());
+    let chapters = numbered_chapters(marks.filter_map(|m| {
+        let pi_idx = m.play_item_ref as usize;
+        let pi = parsed.play_items.get(pi_idx)?;
+        let within = (m.timestamp as f64 - pi.in_time as f64) / MPLS_TICKS_PER_SEC;
+        Some(item_starts[pi_idx] + within)
+    }));
 
-    /// The disc title from the XML files of every folder under `BDMV/META`: a `bdmt_*.xml`
-    /// (Blu-ray Disc Meta Table) title, or a literal `<di:name>` in any other. In a folder
-    /// English goes first, then the listed order. `None` when no file states a usable title.
-    pub(super) fn read_meta_title(
-        reader: &mut dyn SectorSource,
-        udf_fs: &udf::UdfFs,
-    ) -> Option<String> {
-        let meta_dir = udf_fs.find_dir("/BDMV/META")?;
-        let mut tries = MAX_META_TRIES;
-        let folders = meta_dir.entries.iter().filter(|e| e.is_dir);
-        for sub in folders.take(MAX_META_FOLDERS) {
-            let dl_path = format!("/BDMV/META/{}", sub.name);
-            if let Some(dl_dir) = udf_fs.find_dir(&dl_path) {
-                let mut xml_files: Vec<_> = dl_dir
-                    .entries
-                    .iter()
-                    .filter(|e| !e.is_dir && stem(&e.name, ".xml").is_some())
-                    .collect();
+    let playlist_num = stem(filename, ".mpls").unwrap_or(filename);
+    let playlist_id = playlist_num.parse::<u16>().unwrap_or(0);
 
-                // English first, then the listed order.
-                xml_files.sort_by_key(|e| !e.name.to_lowercase().contains("eng"));
-                for entry in xml_files.into_iter().take(MAX_META_FILES.min(tries)) {
-                    tries -= 1;
-                    let path = format!("{}/{}", dl_path, entry.name);
-                    let data = match udf_fs
-                        .read_file_prefix(reader, &path, MAX_META_BYTES)
-                        .map_err(Error::from)
-                    {
-                        Ok(data) => data,
-                        // The scan's reads keep a Stop or a dead bus and end with it.
-                        Err(e) if fatal_read_of(reader, &e) => return None,
-                        Err(e) => {
-                            // Only this file's name is lost; the volume id can stand in.
-                            tracing::warn!(
-                                target: "freemkv::scan",
-                                phase = "meta_title",
-                                error_code = e.code(),
-                                "disc title file unreadable"
-                            );
-                            continue;
-                        }
-                    };
-                    let xml = xml_text(&data);
-                    // Other metadata may name a chapter or a scene: there only a literal `di:name`
-                    // counts.
-                    let stated = if crate::labels::is_bdmt_filename(&entry.name) {
-                        Some(&*xml)
-                    } else {
-                        xml.find("<di:name>").and_then(|at| {
-                            let len = xml[at..].find("</di:name>")? + "</di:name>".len();
-                            Some(&xml[at..at + len])
-                        })
-                    };
-                    // Control characters are dropped there: this text reaches terminals and
-                    // file names.
-                    if let Some(title) = stated.and_then(crate::labels::title_element) {
-                        return Some(title.chars().take(MAX_TITLE_CHARS).collect());
-                    }
-                }
-            }
-        }
-        None
+    let mut selection_evidence = TitleSelectionEvidence::default();
+    // Random, shuffle and cut playlists do not play exactly these items in order.
+    if parsed.plays_in_order() {
+        selection_evidence.segments = ContentSegment::from_clips(&clips);
     }
+    Ok(Some(DiscTitle {
+        selection_evidence,
+        playlist: filename.to_string(),
+        playlist_id,
+        duration_secs,
+        size_bytes: total_size,
+        clips,
+        streams,
+        chapters,
+        extents,
+        content_format: ContentFormat::BdTs,
+        codec_privates: Vec::new(),
+    }))
 }
 
 /// Append each usable `(lba, sectors)` to `extents`, advancing `feed_pos` by its bytes. An extent
@@ -750,8 +712,7 @@ fn push_extents(file_exts: &[(u32, u32)], extents: &mut Vec<Extent>, feed_pos: &
                 start_lba: lba,
                 sector_count: sectors,
             });
-            *feed_pos =
-                feed_pos.saturating_add(sectors as u64 * crate::consts::SECTOR_BYTES as u64);
+            *feed_pos = feed_pos.saturating_add(sectors as u64 * udf::SECTOR_BYTES as u64);
         }
     }
 }

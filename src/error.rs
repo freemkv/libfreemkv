@@ -55,11 +55,8 @@ pub const E_UDF_UNRECORDED_EXTENT: u16 = 6017;
 pub const E_UDF_EMBEDDED_DATA: u16 = 6018;
 /// A file that EXISTS and whose allocation descriptors resolved without error,
 /// yet yields not one usable extent: an empty AD list, or a list every entry of
-/// which is zero-length or points at LBA 0. Reported by the HD DVD and Blu-ray clip
-/// resolvers (`disc::hddvd`, `disc::bluray`).
-///
-/// It has no [`Error`] variant on purpose: `UdfFs::file_extents` returns `Ok(vec![])` here and
-/// the CALLER detects the condition.
+/// which is zero-length or points at LBA 0. It has no [`Error`] variant, and the title scan,
+/// which meets such files, logs the cause as text.
 pub const E_UDF_NO_USABLE_EXTENT: u16 = 6019;
 pub const E_IMAGE_ENDS_BEFORE_READ: u16 = 6020;
 /// A whole-disc image (`iso://`, sweep) is refused: a bus-encrypted Clip AV stream
@@ -70,8 +67,8 @@ pub const E_BUS_STREAM_UNMAPPED: u16 = 6021;
 /// whole-disc image (`iso://` copy, `dir://` extract): only the chosen titles, nav
 /// and UDF were ever read, so the rest of it is not disc data.
 pub const E_IMAGE_SCOPED: u16 = 6022;
-/// An HD-DVD `ADV_OBJ/VPLST*.XPL` playlist exceeds the parser's size cap. Logged by
-/// `disc::hddvd`, which then falls back to the per-clip heuristic; no [`Error`] variant.
+/// An HD-DVD `ADV_OBJ/VPLST*.XPL` playlist exceeds the parser's size cap. No [`Error`] variant:
+/// the title scan logs it as text and makes each clip a title.
 pub const E_XPL_TOO_LARGE: u16 = 6023;
 
 // AACS (7xxx)
