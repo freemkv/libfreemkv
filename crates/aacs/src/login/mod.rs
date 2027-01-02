@@ -145,3 +145,7 @@ fn unlocked(h: handshake::CertHandshake) -> Unlocked {
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "disc_tests.rs"]
+mod disc_tests;
