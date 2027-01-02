@@ -29,8 +29,8 @@ pub struct MediaKey(pub [u8; 16]);
 pub struct Vuk(pub [u8; 16]);
 
 /// Processing Key (Kp, 16 bytes) — an MKB Subset-Difference key that yields the
-/// Media Key. A leaked/precomputed PK in the keydb, or the intermediate PK a
-/// device-key walk derives at its matching SD node.
+/// Media Key. One that is known already, or the
+/// one a device key gives at its matching node.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ProcessingKey(pub [u8; 16]);
 

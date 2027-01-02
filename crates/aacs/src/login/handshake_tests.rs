@@ -1547,7 +1547,7 @@ fn aacs2_authenticate_p256_wrapper_propagates_transport_fault() {
 fn aacs2_p256_is_experimental_and_disabled_in_production() {
     // black_box so clippy doesn't fold the const into a constant assertion:
     // this is a deliberate regression guard on the production default.
-    let enabled = std::hint::black_box(AACS2_P256_EXPERIMENTAL);
+    let enabled = std::hint::black_box(AACS2_P256_ENABLED);
     assert!(
         !enabled,
         "the native AACS 2.0 P-256 path must stay disabled until a captured \

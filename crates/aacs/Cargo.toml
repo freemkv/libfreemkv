@@ -12,8 +12,8 @@ publish = false
 name = "aacs"
 
 [features]
-# `aacs::test_util`, `aacs::login::test_util` and the encrypting helpers: synthetic key files,
-# certificates and packs for tests, never in a release.
+# `aacs::test_util` and `aacs::login::test_util`: synthetic key files, certificates and packs for
+# tests, never in a release.
 test-util = []
 
 [dependencies]

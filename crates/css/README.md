@@ -65,7 +65,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-All files of one title set share a title key, and another title set usually has another.
+The title files of one set (`VTS_01_1.VOB` to `VTS_01_9.VOB`) share a key. Its menu
+(`VTS_01_0.VOB`), `VIDEO_TS.VOB` and the other sets usually have others.
 `title_key_at` finds the key of the title that starts at a given sector, as players ask for it.
 `descramble_region` handles many packs at once and follows a change of the key. The module `verify`
 tells whether a key from elsewhere fits some packs.

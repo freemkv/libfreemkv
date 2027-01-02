@@ -334,7 +334,8 @@ pub fn mkb_content_len(mkb: &[u8]) -> usize {
 /// headers (4 bytes: type + BE24 length) as [`mkb_content_len`] does. `Ok(end)`: the walk
 /// stopped on a header inside `buf` (the `00 000000` end marker, padding, or a header that
 /// frames no record), so the stream ends at `end`. `Err(need)`: a record, or the header
-/// after it, runs past `buf`; the stream needs at least `need` bytes to be seen.
+/// after it, runs past `buf`; the stream needs at least `need` bytes to be seen. A record starts
+/// at `need - 4`, so the walk can go on from there with more of the file.
 pub fn mkb_prefix_end(buf: &[u8]) -> std::result::Result<usize, usize> {
     let mut pos = 0usize;
     loop {
@@ -358,6 +359,7 @@ pub fn trim_mkb(mut mkb: Vec<u8>) -> Vec<u8> {
     let n = mkb_content_len(&mkb);
     if n > 0 {
         mkb.truncate(n);
+        mkb.shrink_to_fit();
     }
     mkb
 }

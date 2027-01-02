@@ -677,7 +677,7 @@ fn unlock_css_reads_succeeds() {
     };
     // unlock_css_reads doesn't probe GET CONFIGURATION itself (that's
     // `unlock`'s job); it goes straight to bus-auth.
-    unlock_css_reads(&mut t, 0).expect("css bus-auth + best-effort disc key succeed");
+    unlock_css_reads(&mut t).expect("css bus-auth + best-effort disc key succeed");
 }
 
 // A drive whose bus-auth succeeds but which refuses the best-effort disc key read, or whose
@@ -718,7 +718,7 @@ fn disc_key_refusal_is_non_fatal_to_the_overall_unlock() {
             host_challenge: [0u8; 10],
         };
         let mut t = DiscKeyRefusingDrive(drive, no_answer);
-        unlock_css_reads(&mut t, 0)
+        unlock_css_reads(&mut t)
             .expect("bus-auth succeeded; a failed best-effort disc-key read must not fail it");
     }
 }
@@ -806,7 +806,7 @@ fn css_emu() -> CssEmu {
 fn css_success_keeps_agid() {
     use scsi::mock::{StopFake, agid_ledger, is_agid_release};
     let mut t = StopFake::new(css_emu());
-    unlock_css_reads(&mut t, 0).expect("the bus-auth completes");
+    unlock_css_reads(&mut t).expect("the bus-auth completes");
     let (allocs, held) = agid_ledger(&t.log);
     assert_eq!(
         (allocs, held),

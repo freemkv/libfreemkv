@@ -5,7 +5,8 @@
 //! allocate an AGID, exchange host/drive certs and key points, verify
 //! signatures, derive the bus key via ECDH, then read VID / Read Data Keys.
 //!
-//! Supports AACS 1.0 and AACS 2.0 cert chains.
+//! Only the AACS 1.0 certificate chain is live, which 2.0 drives accept too. The 2.0 chain is
+//! written but off ([`AACS2_P256_ENABLED`]).
 use super::error::{Error, Result};
 use super::scsi::{AgidGuard, DataDirection, ScsiTransport};
 use super::supply::{CertRouteFailure, HostCertSupply, SupplyStopped};
@@ -37,6 +38,21 @@ fn handshake_err(err: Error, fallback: Error) -> Error {
             asc = sense.asc,
             ascq = sense.ascq,
             "the drive refused a step of the AACS login"
+        );
+    } else if let Error::ShortTransfer {
+        opcode,
+        expected,
+        got,
+    } = &err
+    {
+        tracing::info!(
+            target: "freemkv::disc",
+            phase = "aacs_step_short",
+            error_code = fallback.code(),
+            opcode = *opcode,
+            expected = *expected,
+            got = *got,
+            "the drive sent too little for a step of the AACS login"
         );
     }
     fallback
@@ -187,10 +203,10 @@ const AACS2_LA_PUB_Y: [u8; 32] = [
     0x0F, 0x68, 0x4A, 0x05, 0x96, 0xE9, 0xCE, 0x00, 0xC4, 0xD3, 0xFE, 0x6E, 0x24, 0x45, 0x4D, 0xD0,
 ];
 
-// EXPERIMENTAL gate for the native AACS 2.0 (P-256) AKE. The 2.0 cert offsets are PROVISIONAL,
+// Gate for the native AACS 2.0 (P-256) AKE. The 2.0 cert offsets are PROVISIONAL,
 // so only the production real-anchor verify is gated off; tests still exercise the AKE. Flip
 // once a real cert lands.
-const AACS2_P256_EXPERIMENTAL: bool = false;
+const AACS2_P256_ENABLED: bool = false;
 
 // AACS 1.0 LA (Licensing Administrator) public key on the 160-bit curve,
 // big-endian; validated on-curve and against a genuine LA-signed host cert
@@ -418,7 +434,7 @@ fn point_on_curve(x: &BigUint, y: &BigUint, a: &BigUint, b: &BigUint, p: &BigUin
 
 /// Convert BigUint to fixed-size big-endian bytes, zero-padded.
 fn to_bytes_be_padded(n: &BigUint, len: usize) -> Vec<u8> {
-    let bytes = n.to_bytes_be();
+    let bytes = Zeroizing::new(n.to_bytes_be()); // may be a private key
     if bytes.len() >= len {
         bytes[bytes.len() - len..].to_vec()
     } else {
@@ -446,10 +462,12 @@ fn ecdsa_sign(priv_key: &[u8; 20], data: &[u8]) -> ([u8; 20], [u8; 20]) {
         // Rejection sampling for k: reducing raw RNG bytes mod n would bias
         // k toward small values (n isn't a power of two), a known ECDSA
         // key-recovery weakness — redraw any candidate >= n instead.
-        let mut k_bytes = [0u8; 20];
+        // A known k gives the private key away. LIMITATION: `k` and its inverse are `BigUint`s,
+        // whose heap limbs zeroize cannot reach (see compute_bus_key).
+        let mut k_bytes = Zeroizing::new([0u8; 20]);
         use rand::Rng;
-        rand::rng().fill_bytes(&mut k_bytes);
-        let k = BigUint::from_bytes_be(&k_bytes);
+        rand::rng().fill_bytes(&mut k_bytes[..]);
+        let k = BigUint::from_bytes_be(&k_bytes[..]);
         if k.is_zero() || k >= n {
             continue;
         }
@@ -553,10 +571,10 @@ fn ecdsa_sign_p256(priv_key: &[u8; 32], data: &[u8]) -> ([u8; 32], [u8; 32]) {
         // Rejection sampling for the nonce — see ecdsa_sign for rationale
         // (avoid the modulo bias that reducing raw RNG bytes mod n would
         // introduce).
-        let mut k_bytes = [0u8; 32];
+        let mut k_bytes = Zeroizing::new([0u8; 32]);
         use rand::Rng;
-        rand::rng().fill_bytes(&mut k_bytes);
-        let k = BigUint::from_bytes_be(&k_bytes);
+        rand::rng().fill_bytes(&mut k_bytes[..]);
+        let k = BigUint::from_bytes_be(&k_bytes[..]);
         if k.is_zero() || k >= n {
             continue;
         }
@@ -646,8 +664,8 @@ fn verify_cert_p256(cert: &[u8], la_x: &[u8; 32], la_y: &[u8; 32]) -> bool {
 }
 
 // Extract public key from an AACS 2.0 cert (32-byte x,y). Returns zeroed
-// key pair if `cert` is too short for the fixed offsets (matches the
-// `>= 132` guard in `verify_cert_p256`) so a hostile cert can't panic.
+// key pair if `cert` is too short for the fixed offsets (68
+// bytes), so a hostile cert cannot panic.
 fn cert_pub_key_p256(cert: &[u8]) -> ([u8; 32], [u8; 32]) {
     let mut x = [0u8; 32];
     let mut y = [0u8; 32];
@@ -709,8 +727,7 @@ fn verify_cert(cert: &[u8]) -> bool {
 
 /// `verify_cert` with the LA trust anchor as a parameter, so a drive-side test
 /// emulator can present a certificate signed by a self-generated test LA key
-/// (the production anchor's private half doesn't exist). Production threads
-/// `AACS_LA_PUB_X/Y` via `verify_cert`.
+/// (the production anchor's private half doesn't exist). Production passes [`AACS_LA`].
 fn verify_cert_with_anchor(cert: &[u8], la_x: &[u8; 20], la_y: &[u8; 20]) -> bool {
     if cert.len() < 92 {
         return false;
@@ -726,8 +743,7 @@ fn verify_cert_with_anchor(cert: &[u8], la_x: &[u8; 20], la_y: &[u8; 20]) -> boo
 }
 
 // Extract public key from certificate. Returns a zeroed key pair if `cert`
-// is too short for the fixed offsets (matches the `>= 92` guard in
-// `verify_cert`), so a short/hostile cert cannot panic on the slice index.
+// is too short for the fixed offsets (52 bytes), so a hostile cert cannot panic.
 fn cert_pub_key(cert: &[u8]) -> ([u8; 20], [u8; 20]) {
     let mut x = [0u8; 20];
     let mut y = [0u8; 20];
@@ -741,7 +757,7 @@ fn cert_pub_key(cert: &[u8]) -> ([u8; 20], [u8; 20]) {
 
 /// True iff the stored host private key matches the certificate's public key on
 /// the AACS 1.0 curve (`private_key · G == cert_pub_key(cert)`). A genuine,
-/// LA-signed cert can still be paired in a keydb with the WRONG private key,
+/// LA-signed cert can still come with the WRONG private key,
 /// which can never establish a bus key ("KEY NOT ESTABLISHED"): this is what
 /// distinguishes a DEAD pairing from a live one. Returns `false` (never panics)
 /// on a short cert, a private key `≡ 0 (mod n)`, or a point at infinity. A key
@@ -966,10 +982,8 @@ impl std::fmt::Debug for AacsAuth {
 /// Perform the full AACS authentication handshake against the production AACS
 /// 1.0 LA anchor.
 ///
-/// Requires a host private key (20 bytes) and host certificate (92 bytes)
-/// from the KEYDB.cfg HC entry. The orchestration entry [`run_cert_handshake`]
-/// drives the live path via [`aacs_authenticate_with_anchor`]; this real-anchor
-/// convenience is exercised directly by the AKE tests.
+/// Requires a host private key (20 bytes) and host certificate (92 bytes). A convenience for the
+/// AKE tests; the live path calls [`aacs1_ake`].
 #[cfg(test)]
 pub fn aacs_authenticate(
     session: &mut dyn ScsiTransport,
@@ -987,9 +1001,7 @@ pub fn aacs_authenticate(
 
 /// [`aacs_authenticate`] with the AACS 1.0 LA trust anchor as a parameter, so a
 /// drive-side test emulator can present a certificate signed by a self-generated
-/// test LA key (the production anchor's private half doesn't exist). Production
-/// threads `AACS_LA_PUB_X/Y` via [`aacs_authenticate`]. Mirrors the P-256 twin
-/// [`aacs2_authenticate_p256_with_anchor`].
+/// test LA key (the production anchor's private half doesn't exist). For tests alone, too.
 #[cfg(test)]
 fn aacs_authenticate_with_anchor(
     session: &mut dyn ScsiTransport,
@@ -1103,7 +1115,7 @@ fn aacs_authenticate_with_agid(
 
     // Only a type-0x01 (1.0) cert is verifiable here; accepting 0x11 would skip this and
     // the step-6 verify yet run ECDH (bus-key hole). 0x11 gets P-256 only when enabled
-    // (AACS2_P256_EXPERIMENTAL, off in production); otherwise the handshake fails.
+    // (AACS2_P256_ENABLED, off in production); otherwise the handshake fails.
     if drive_cert[0] == 0x01 {
         if !verify_cert_with_anchor(&drive_cert, la_x, la_y) {
             return Err(V1Fail::DriveCert);
@@ -1136,7 +1148,7 @@ fn aacs_authenticate_with_agid(
 
     // Verify sign(host_nonce || drive_key_point) against the LA-verified drive
     // cert's key. Always runs: only the type-0x01 cert verified above reaches
-    // here, so cert_pub_key's AACS-1.0 offsets are correct (0x11 was let through).
+    // here, so cert_pub_key's AACS-1.0 offsets are correct.
     {
         let (drive_pub_x, drive_pub_y) = cert_pub_key(&drive_cert);
         let mut verify_data = [0u8; 60];
@@ -1206,7 +1218,7 @@ fn aacs_authenticate_with_agid(
 
 // Native AACS 2.0 handshake (P-256/SHA-256), returning the AGID still held in its guard like
 // `aacs1_ake`. LA anchor is a parameter so tests drive the full AKE; its 2.0 cert offsets are
-// PROVISIONAL, so run_cert_handshake gates it off (see AACS2_P256_EXPERIMENTAL).
+// PROVISIONAL, so run_cert_handshake gates it off (see AACS2_P256_ENABLED).
 fn aacs2_authenticate_p256_with_anchor<'a>(
     session: &'a mut (dyn ScsiTransport + 'a),
     host_priv_key: &[u8; 32],
@@ -1486,13 +1498,13 @@ pub fn run_cert_handshake(
 ) -> std::result::Result<CertHandshake, CertRouteFailure> {
     // Production threads the real LA anchors. The native P-256 (AACS 2.0) path
     // is DISABLED at this boundary while its cert offsets are provisional (see
-    // `AACS2_P256_EXPERIMENTAL`), so it can't silently mis-verify a real disc.
+    // `AACS2_P256_ENABLED`), so it can't silently mis-verify a real disc.
     run_cert_handshake_with_anchors(
         scsi,
         host_certs,
         AACS_LA,
         (&AACS2_LA_PUB_X, &AACS2_LA_PUB_Y),
-        AACS2_P256_EXPERIMENTAL,
+        AACS2_P256_ENABLED,
     )
 }
 
@@ -1512,7 +1524,8 @@ enum FinishErr {
 
 /// Read the Volume ID with a completed login, and say whether the drive is Bus Encryption
 /// Capable. MMC-6 4.22.4.2: the drive ends the login with this read, so nothing more can be
-/// asked with its AGID, which the guard releases. `idx` is for log correlation only.
+/// asked with its AGID, which the guard releases. `idx` names
+/// the candidate in the log: the place of the certificate, or of the source that gave it.
 fn read_vid(
     mut guard: AgidGuard<'_>,
     mut auth: AacsAuth,
@@ -1524,7 +1537,7 @@ fn read_vid(
         tracing::debug!(
             target: "freemkv::disc",
             phase = "handshake_vid_read_failed",
-            cert_index = idx,
+            candidate = idx,
             error_code = e.code(),
             transport_failure = transport,
             "auth ok but volume ID read failed"
@@ -1562,7 +1575,7 @@ fn finish_auth(
             tracing::debug!(
                 target: "freemkv::disc",
                 phase = "handshake_read_data_key_failed",
-                cert_index = idx,
+                candidate = idx,
                 error_code = e.code(),
                 transport_failure = transport,
                 "auth + VID read OK, but the drive served no read_data_key (bus key); \
@@ -1578,7 +1591,7 @@ fn finish_auth(
     tracing::debug!(
         target: "freemkv::disc",
         phase = "handshake_ok",
-        cert_index = idx,
+        candidate = idx,
         has_volume_id = volume_id != [0u8; 16],
         bus_encryption_capable,
         has_read_data_key = read_data_key.is_some(),
@@ -1651,7 +1664,7 @@ fn attempt_one_cert(
                     tracing::debug!(
                         target: "freemkv::disc",
                         phase = "aacs1_vid_mac_p256_fallback",
-                        cert_index = idx,
+                        candidate = idx,
                         "1.0 AKE completed but the VID MAC failed; retrying the native P-256 AKE"
                     );
                 }
@@ -1674,7 +1687,7 @@ fn attempt_one_cert(
                 tracing::debug!(
                     target: "freemkv::disc",
                     phase = "aacs1_reject_p256_fallback",
-                    cert_index = idx,
+                    candidate = idx,
                     error_code = e.code(),
                     "AACS 1.0 AKE rejected; falling through to the native P-256 AKE"
                 );
@@ -1718,7 +1731,7 @@ const PER_CERT_BACKOFF_MS: u64 = 1000;
 /// parameters, so tests can drive the full 1.0 and 2.0 AKEs under self-generated
 /// test anchors (the production anchors' private halves don't exist) and exercise
 /// the P-256 fall-through that production keeps gated off. Production threads the
-/// real anchors + `AACS2_P256_EXPERIMENTAL` via [`run_cert_handshake`].
+/// real anchors + `AACS2_P256_ENABLED` via [`run_cert_handshake`].
 pub(crate) fn run_cert_handshake_with_anchors(
     scsi: &mut dyn ScsiTransport,
     host_certs: &[HostCert],
@@ -1736,14 +1749,16 @@ pub(crate) fn run_cert_handshake_with_anchors(
 
     let la = (la_v1.0, la_v1.1, la_v2.0, la_v2.1);
     let mut last_err_code: Option<u16> = None;
-    // The wedge guard caps attempts that TOUCH the drive; the free up-front
-    // skip below does not consume it, so bad keydb entries at the front of the
+    // The certificates sent. The wedge guard caps attempts that TOUCH the drive; the free
+    // up-front skips below do not consume it, so bad or repeated entries at the front of the
     // list can't exhaust the cap before a VALID cert further down is tried.
-    let mut drive_attempts = 0usize;
+    let mut sent: Vec<&HostCert> = Vec::new();
+    // Every attempt so far got no login session: no certificate was refused.
+    let mut no_session = true;
     // Set once the drive's own 1.0 cert/key failed: no later 1.0 AKE can pass.
     let mut v1_drive_dead = false;
     for (idx, hc) in host_certs.iter().enumerate() {
-        if drive_attempts >= MAX_CERT_ATTEMPTS {
+        if sent.len() >= MAX_CERT_ATTEMPTS {
             tracing::debug!(
                 target: "freemkv::disc",
                 phase = "cert_attempt_cap_reached",
@@ -1771,14 +1786,28 @@ pub(crate) fn run_cert_handshake_with_anchors(
                 phase = "cert_skip_dead_pairing",
                 cert_index = idx,
                 host_id = %cert_host_id_hex(&hc.certificate),
-                "skipping host cert: it is truncated or its stored private key does not \
-                 match its certificate public key (dead keydb pairing); no drive round-trip"
+                "skipping host cert: it is truncated or its private key does not match its \
+                 certificate's public key; no drive round-trip"
+            );
+            continue;
+        }
+        let again = |s: &&HostCert| {
+            s.certificate == hc.certificate
+                && s.private_key == hc.private_key
+                && (!has_v2 || s.certificate_v2 == hc.certificate_v2)
+        };
+        if sent.iter().any(again) {
+            tracing::debug!(
+                target: "freemkv::disc",
+                phase = "host_cert_already_tried",
+                cert_index = idx,
+                "skipping a host certificate that was already tried"
             );
             continue;
         }
         // Halt-aware (stop-design-v5 §2.3 "The per-cert backoff … uses `pause`"): a
-        // Stop ends the wait at once, surfacing as the transport abort it is.
-        if drive_attempts > 0
+        // Stop ends the wait at once.
+        if !sent.is_empty()
             && scsi
                 .pause(std::time::Duration::from_millis(PER_CERT_BACKOFF_MS))
                 .is_err()
@@ -1789,9 +1818,9 @@ pub(crate) fn run_cert_handshake_with_anchors(
                 cert_index = idx,
                 "per-cert backoff interrupted (operation stopped); aborting"
             );
-            return Err(CertRouteFailure::Transport);
+            return Err(CertRouteFailure::Stopped);
         }
-        drive_attempts += 1;
+        sent.push(hc);
         match attempt_one_cert(scsi, hc, idx, la, v1_ok && !v1_drive_dead, has_v2) {
             CertOutcome::Ok(ch) => return Ok(ch),
             CertOutcome::Transport => {
@@ -1805,37 +1834,48 @@ pub(crate) fn run_cert_handshake_with_anchors(
             }
             CertOutcome::VidUnavailable => return Err(CertRouteFailure::VidUnavailable),
             CertOutcome::Reject {
+                error: Error::AacsDriveIncompatible,
+                ..
+            } => return Err(CertRouteFailure::DriveIncompatible),
+            CertOutcome::Reject {
                 error,
                 v1_drive_dead: dead,
             } => {
                 last_err_code = Some(error.code());
                 v1_drive_dead |= dead;
+                no_session &= matches!(error, Error::AacsAgidAlloc);
             }
         }
     }
-    // No cert reached the drive (all skipped as dead pairings, or list empty):
-    // a keydb/host-cert problem, not a drive rejection — report it as such rather
-    // than the less accurate HandshakeRejected the drive never issued.
-    if drive_attempts == 0 {
+    // No cert reached the drive (all skipped as dead pairings, or list empty): a problem of the
+    // certificates, not a refusal by the drive.
+    if sent.is_empty() {
         tracing::info!(
             target: "freemkv::disc",
             phase = "no_usable_host_cert",
             host_cert_count,
-            "no host certificate was usable (all skipped as dead keydb pairings); \
+            "no host certificate was usable (each has a wrong private key or is cut short); \
              no drive round-trip was made"
         );
         return Err(CertRouteFailure::NoUsableHostCert);
     }
+    let reason = if v1_drive_dead {
+        CertRouteFailure::DriveCertInvalid
+    } else if no_session {
+        CertRouteFailure::DriveFault
+    } else {
+        CertRouteFailure::HostCertRejected
+    };
     tracing::info!(
         target: "freemkv::disc",
-        phase = "vid_cert_rejected",
+        phase = "host_cert_login_failed",
         host_cert_count,
-        tried = drive_attempts,
+        tried = sent.len(),
         last_error_code = last_err_code,
-        drive_side = v1_drive_dead,
-        "The drive rejected the AACS host certificate, so no Volume ID was obtained."
+        ?reason,
+        "No AACS host certificate opened the drive, so no Volume ID was obtained."
     );
-    Err(CertRouteFailure::HostCertRejected)
+    Err(reason)
 }
 
 // ── Certificates asked source by source ─────────────────────────────────────
@@ -1866,16 +1906,28 @@ pub fn aacs1_host_cert_fault(hc: &HostCert) -> Option<&'static str> {
 }
 
 /// The one certificate of a source that may be sent, and whether the disc's revocation
-/// list names it. Among the valid ones: not listed before listed, then Bus Encryption
-/// Capable before not (a capable drive refuses a host that is not), then the source's order.
+/// list names it. Among the valid ones not `tried` yet: not listed before listed, then Bus
+/// Encryption Capable before not (a capable drive refuses a host that is not), then the source's
+/// order.
 fn pick_host_cert<'c>(
     certs: &'c [HostCert],
+    tried: &[Vec<u8>],
     source: usize,
     la: (&[u8; 20], &[u8; 20]),
     supply: &dyn HostCertSupply,
 ) -> Option<(&'c HostCert, bool)> {
     let mut best: Option<(&HostCert, (bool, bool))> = None;
     for (idx, hc) in certs.iter().enumerate() {
+        if tried.contains(&hc.certificate) {
+            tracing::debug!(
+                target: "freemkv::disc",
+                phase = "host_cert_already_tried",
+                source,
+                cert_index = idx,
+                "this source gives a host certificate that was already tried"
+            );
+            continue;
+        }
         if let Some(check) = v1_cert_fault(hc, la) {
             tracing::info!(
                 target: "freemkv::disc",
@@ -1928,10 +1980,7 @@ fn try_host_cert(
         CertOutcome::Reject { error, .. } => {
             // Only the answer to the certificate itself proves a refusal; a drive may
             // give it a command late, so a later failure counts as a possible one.
-            let proven = matches!(
-                error,
-                Error::AacsCertRejected | Error::AacsCertRead | Error::AacsCertVerify
-            );
+            let proven = matches!(error, Error::AacsCertRejected | Error::AacsCertRead);
             tracing::info!(
                 target: "freemkv::disc",
                 phase = "host_cert_not_accepted",
@@ -1947,10 +1996,8 @@ fn try_host_cert(
     }
 }
 
-/// Ask `supply` for one source after the other and log in with the one certificate picked
-/// from each, until the drive opens or a failure shows that no certificate can help. One
-/// on the disc's revocation list is sent only when there was no other to send: a
-/// compliant drive refuses it, but not every drive enforces the list.
+/// Log in with the certificates of `supply`, as [`each_host_cert`] gives them, until the drive
+/// opens or a failure shows that no certificate can help.
 pub(crate) fn run_cert_route(
     scsi: &mut dyn ScsiTransport,
     supply: &mut dyn HostCertSupply,
@@ -1960,7 +2007,7 @@ pub(crate) fn run_cert_route(
         supply,
         AACS_LA,
         (&AACS2_LA_PUB_X, &AACS2_LA_PUB_Y),
-        AACS2_P256_EXPERIMENTAL,
+        AACS2_P256_ENABLED,
     )
     .inspect_err(|reason| {
         tracing::info!(
@@ -1982,6 +2029,27 @@ pub(crate) fn run_cert_route_with_anchors(
     allow_p256: bool,
 ) -> std::result::Result<CertHandshake, CertRouteFailure> {
     let la = (la_v1.0, la_v1.1, la_v2.0, la_v2.1);
+    each_host_cert(scsi, supply, la_v1, |scsi, hc, source, listed| {
+        try_host_cert(scsi, hc, source, listed, la, allow_p256)
+    })
+}
+
+/// Ask `supply` for one source after the other and `attempt` a login with the one certificate
+/// picked from each, at most [`MAX_CERT_ATTEMPTS`], until one gives an answer or an error. One
+/// on the disc's revocation list is sent only when there was no other to send: a compliant
+/// drive refuses it, but not every drive enforces the list. `attempt` is given the
+/// certificate, its source, and whether it is listed; its `Ok(None)` is a refusal.
+fn each_host_cert<T>(
+    scsi: &mut dyn ScsiTransport,
+    supply: &mut dyn HostCertSupply,
+    la_v1: (&[u8; 20], &[u8; 20]),
+    mut attempt: impl FnMut(
+        &mut dyn ScsiTransport,
+        &HostCert,
+        usize,
+        bool,
+    ) -> std::result::Result<Option<T>, CertRouteFailure>,
+) -> std::result::Result<T, CertRouteFailure> {
     let mut offered = false;
     // The certificates sent so far, one per drive attempt.
     let mut tried: Vec<Vec<u8>> = Vec::new();
@@ -1996,7 +2064,7 @@ pub(crate) fn run_cert_route_with_anchors(
         let source = sources;
         sources += 1;
         offered |= !certs.is_empty();
-        let Some((hc, listed)) = pick_host_cert(&certs, source, la_v1, supply) else {
+        let Some((hc, listed)) = pick_host_cert(&certs, &tried, source, la_v1, supply) else {
             continue;
         };
         if listed {
@@ -2013,30 +2081,20 @@ pub(crate) fn run_cert_route_with_anchors(
             }
             continue;
         }
-        if tried.contains(&hc.certificate) {
-            tracing::debug!(
-                target: "freemkv::disc",
-                phase = "host_cert_already_tried",
-                source,
-                "this source gives a host certificate that was already tried"
-            );
-            continue;
-        }
         // Halt-aware (stop-design-v5 §2.3): a Stop ends the wait at once.
         let backoff = std::time::Duration::from_millis(PER_CERT_BACKOFF_MS);
         if !tried.is_empty() && scsi.pause(backoff).is_err() {
             return Err(CertRouteFailure::Stopped);
         }
         tried.push(hc.certificate.clone());
-        if let Some(ch) = try_host_cert(scsi, hc, source, false, la, allow_p256)? {
-            return Ok(ch);
+        if let Some(answer) = attempt(scsi, hc, source, false)? {
+            return Ok(answer);
         }
     }
     if tried.is_empty()
         && let Some((source, hc)) = &first_listed
     {
-        return try_host_cert(scsi, hc, *source, true, la, allow_p256)?
-            .ok_or(CertRouteFailure::HostCertRejected);
+        return attempt(scsi, hc, *source, true)?.ok_or(CertRouteFailure::HostCertRejected);
     }
     Err(if !tried.is_empty() {
         CertRouteFailure::HostCertRejected
@@ -2048,30 +2106,16 @@ pub(crate) fn run_cert_route_with_anchors(
 }
 
 /// The Pre-recorded Media Serial Number, in a login of its own: the drive ends a login with
-/// the read of an ID (MMC-6 4.22.4.2). Certificates are picked as in [`run_cert_route`].
-/// `None` when the disc has no number or no login worked. The value identifies one copy of
-/// a disc, so it is never logged. Common book 0.953, 4.5.
+/// the read of an ID (MMC-6 4.22.4.2). Certificates are tried as in [`run_cert_route`].
+/// `None` when the drive gives no number, or none with the right MAC, or no login worked. The
+/// value identifies one copy of a disc, so it is never logged. Common book 0.953, 4.5.
 pub(crate) fn read_media_serial(
     scsi: &mut dyn ScsiTransport,
     supply: &mut dyn HostCertSupply,
     la: (&[u8; 20], &[u8; 20]),
 ) -> std::result::Result<Option<[u8; 16]>, CertRouteFailure> {
-    let (mut source, mut tried) = (0usize, 0usize);
-    while tried < MAX_CERT_ATTEMPTS {
-        let certs = match supply.next_source() {
-            Ok(Some(certs)) => certs,
-            Ok(None) => break,
-            Err(SupplyStopped) => return Err(CertRouteFailure::Stopped),
-        };
-        source += 1;
-        let Some((hc, _)) = pick_host_cert(&certs, source - 1, la, supply) else {
-            continue;
-        };
-        let backoff = std::time::Duration::from_millis(PER_CERT_BACKOFF_MS);
-        if tried > 0 && scsi.pause(backoff).is_err() {
-            return Err(CertRouteFailure::Stopped);
-        }
-        tried += 1;
+    // An attempt that settles the matter gives `Some`, with the number or without.
+    let answer = each_host_cert(scsi, supply, la, |scsi, hc, _, _| {
         let read = match aacs1_ake(scsi, &hc.private_key, &hc.certificate, la.0, la.1) {
             Ok((auth, mut guard)) => read_media_id(&mut *guard, &auth, 0x81),
             Err(V1Fail::Other(e)) if e.is_scsi_transport_failure() => Err(e),
@@ -2079,17 +2123,28 @@ pub(crate) fn read_media_serial(
             Err(
                 V1Fail::DriveCert
                 | V1Fail::Other(Error::AacsAgidAlloc | Error::AacsDriveIncompatible),
-            ) => break,
-            Err(V1Fail::Other(_)) => continue,
+            ) => return Ok(Some(None)),
+            Err(V1Fail::Other(_)) => return Ok(None),
         };
-        return match read {
-            Ok(id) if id == [0x00; 16] || id == [0xFF; 16] => Ok(None),
-            Ok(id) => Ok(Some(id)),
+        match read {
+            Ok(id) if id == [0x00; 16] || id == [0xFF; 16] => Ok(Some(None)),
+            Ok(id) => Ok(Some(Some(id))),
             Err(e) if e.is_scsi_transport_failure() => Err(CertRouteFailure::Transport),
-            Err(_) => Ok(None),
-        };
+            Err(e) => {
+                tracing::debug!(
+                    target: "freemkv::disc",
+                    phase = "media_serial_not_read",
+                    error_code = e.code(),
+                    "the login worked, but the drive gave no media serial number, or a wrong MAC"
+                );
+                Ok(Some(None))
+            }
+        }
+    });
+    match answer {
+        Err(e @ (CertRouteFailure::Transport | CertRouteFailure::Stopped)) => Err(e),
+        answer => Ok(answer.ok().flatten()),
     }
-    Ok(None)
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────

@@ -4,14 +4,15 @@ use super::{aes_cmac_16, compute_bus_key, ecdsa_sign, ecdsa_verify, generate_hos
 use crate::crypto::aes_ecb_encrypt;
 use crate::login::scsi::{DataDirection, ScsiTransport};
 
-// Plays the DRIVE side of a genuine AACS 1.0 handshake: type-0x01 cert signed
-// by its own test LA key, step-6 signed with the cert key, same bus key as the
-// host (ECDH symmetric). Auth + VID read SUCCEED, then dies on read-data-keys.
+/// Plays the DRIVE side of a genuine AACS 1.0 handshake: type-0x01 cert signed
+/// by its own test LA key, step-6 signed with the cert key, same bus key as the
+/// host (ECDH symmetric). Auth + VID read SUCCEED, then dies on read-data-keys.
 pub struct DriveEmu {
     /// Public half of the synthetic AACS 1.0 LA anchor. A test
     /// threads `la_x`/`la_y` into `run_cert_handshake_with_anchors`; the private
     /// half signs `cert` once, in `new`.
     pub la_x: [u8; 20],
+    /// Its other half.
     pub la_y: [u8; 20],
     /// Drive long-term (certificate) keypair: its public half is embedded in
     /// `cert`, and it signs the step-6 drive key point.
@@ -24,6 +25,7 @@ pub struct DriveEmu {
     eph_priv: [u8; 20],
     eph_x: [u8; 20],
     eph_y: [u8; 20],
+    /// The Volume ID of the disc.
     pub vid: [u8; 16],
     /// The Pre-recorded Media Serial Number; `None` refuses its read.
     pub serial: Option<[u8; 16]>,
@@ -93,6 +95,7 @@ impl DriveEmu {
         Self::with_bec(true)
     }
 
+    /// A drive that can encrypt the bus, or not.
     pub fn with_bec(bec: bool) -> Self {
         let (la_x, la_y) = super::test_util::la_anchor();
         let (lt_priv, lt_x, lt_y) = generate_host_key_pair();

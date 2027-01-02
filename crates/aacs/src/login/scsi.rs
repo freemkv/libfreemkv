@@ -148,12 +148,17 @@ pub(crate) struct ScsiSense {
 }
 
 impl ScsiSense {
-    /// Parse the fixed-format sense buffer (key at byte 2, ASC at 12, ASCQ at 13).
+    /// Parse a sense buffer (SPC-4 4.5): in descriptor format (72h, 73h) the key, ASC and ASCQ
+    /// are bytes 1 to 3, else bytes 2, 12 and 13.
     pub fn from_buf(sense: &[u8; 32]) -> Self {
+        let [key, asc, ascq] = match sense[0] & 0x7F {
+            0x72 | 0x73 => [1, 2, 3],
+            _ => [2, 12, 13],
+        };
         ScsiSense {
-            sense_key: sense[2] & 0x0F,
-            asc: sense[12],
-            ascq: sense[13],
+            sense_key: sense[key] & 0x0F,
+            asc: sense[asc],
+            ascq: sense[ascq],
         }
     }
     /// ILLEGAL REQUEST (sense key 0x05) — the drive won't honor the command.

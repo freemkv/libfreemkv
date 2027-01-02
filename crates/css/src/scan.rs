@@ -41,7 +41,8 @@ pub enum CrackOutcome {
     /// Nothing among the sectors read (at most [`MAX_TRIES`]) shows scrambling. A few marked packs
     /// that read as plain or cannot be judged are stray bits. No proof: keep watching.
     Unencrypted,
-    /// Scrambled, or the drive refuses to read: no key recovered.
+    /// No key recovered from sectors that are scrambled, that the drive refuses as CSS-locked, or
+    /// that are all missing without an error, as past the end of a cut image.
     ScrambledUncracked,
     /// Reading is over ([`Fault::Ended`]), or more failed than was read and none was scrambled.
     Unreadable(io::Error),
@@ -50,7 +51,7 @@ pub enum CrackOutcome {
 }
 
 impl CrackOutcome {
-    /// Whether the sectors are scrambled and gave no key: an error, never "unencrypted".
+    /// Whether it is [`CrackOutcome::ScrambledUncracked`]: an error, never "unencrypted".
     pub fn is_scrambled_uncracked(&self) -> bool {
         matches!(self, CrackOutcome::ScrambledUncracked)
     }
@@ -139,7 +140,8 @@ pub fn crack_rest(
 pub struct Scan {
     /// How it ended.
     pub outcome: CrackOutcome,
-    /// Nothing was read, or more sectors failed to read than were read.
+    /// Of the sectors tried, more could not be read, or are missing, than were read. Those refused
+    /// as CSS-locked count only when nothing was read.
     pub lost: bool,
     /// A sector it tried could not be read.
     pub missed: bool,
@@ -147,7 +149,8 @@ pub struct Scan {
     pub locked: bool,
     /// Sectors tried; 0 for a scan a Stop or a dead source ended.
     pub tried: u32,
-    /// The first marked packs that do not read as plain, to verify a key on.
+    /// The first marked packs that do not read as plain, to verify a key on. Empty when the scan
+    /// found the key itself.
     pub packs: Vec<u8>,
     /// What the marked packs met are.
     pub marks: verify::Marks,
@@ -207,8 +210,10 @@ pub fn crack_key_scan(
     // A refusal as CSS-locked proves encryption; only a run of them ends the scan.
     let mut saw_locked = false;
     let mut consecutive_locked = 0u32;
-    // Sectors actually inspected: zero means no verdict (never Unencrypted).
+    // Sectors inspected. None of those tried: no verdict, never `Unencrypted`.
     let mut inspected = 0u32;
+    // Empty reads, as past the end of a cut image: like `failed`, but they give no error.
+    let mut empty = 0u32;
     // Sectors lost to non-locked read failures: more lost than inspected is no clear verdict.
     let mut failed = 0u32;
     let mut first_err: Option<io::Error> = None;
@@ -221,7 +226,7 @@ pub fn crack_key_scan(
             }
             // Saturating: `start` may come from a crafted IFO/UDF extent.
             let lba = start.saturating_add(i);
-            let n = (count - i).min(batch);
+            let n = (count - i).min(batch).min(budget - tried);
             let want = n as usize * 2048;
             let mut advance = n;
             match reader.read_sectors(lba, &mut buf[..want], true) {
@@ -233,6 +238,7 @@ pub fn crack_key_scan(
                     advance = (usable as u32).max(1);
                     if usable == 0 {
                         tried += 1;
+                        empty += 1;
                     }
                     for s in 0..usable {
                         tried += 1;
@@ -248,6 +254,8 @@ pub fn crack_key_scan(
                                     tried,
                                     marks,
                                     missed: inspected < tried,
+                                    locked: saw_locked,
+                                    read_err: first_err,
                                     ..Scan::ended(found)
                                 };
                             }
@@ -287,10 +295,10 @@ pub fn crack_key_scan(
 
     // Nothing inspected, or more unreadable than inspected, is no verdict: the read error, or
     // without one the same as uncracked.
-    let lost = tried > 0 && (inspected == 0 || failed > inspected);
+    let no_verdict = tried > 0 && (inspected == 0 || failed > inspected);
     let outcome = if marks.scrambled() || saw_locked {
         CrackOutcome::ScrambledUncracked
-    } else if lost {
+    } else if no_verdict {
         first_err
             .take()
             .map_or(CrackOutcome::ScrambledUncracked, CrackOutcome::Unreadable)
@@ -299,7 +307,7 @@ pub fn crack_key_scan(
     };
     Scan {
         outcome,
-        lost,
+        lost: no_verdict || failed + empty > inspected,
         missed: inspected < tried,
         locked: saw_locked,
         tried,
