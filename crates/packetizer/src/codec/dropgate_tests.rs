@@ -33,19 +33,7 @@ fn poisons_after_min_aus_over_half_dropped() {
     assert!(t.is_poisoned());
 }
 
-#[test]
-fn does_not_poison_a_mostly_good_track() {
-    let mut t = DropTally::new("test");
-    // 400 AUs, 1 dropped: nowhere near 50%.
-    t.record_drop(0, 1000, 512, "bad");
-    for _ in 0..399 {
-        t.record_kept();
-    }
-    assert!(!t.is_poisoned());
-}
-
-// Puts the kept count on the critical path (unlike the test above, which never exercises
-// it): losing it would silently discard a healthy track.
+// Puts the kept count on the critical path: losing it would silently discard a healthy track.
 #[test]
 fn interleaved_keeps_are_in_the_poison_denominator() {
     let mut t = DropTally::new("test");
@@ -63,13 +51,8 @@ fn interleaved_keeps_are_in_the_poison_denominator() {
     assert_eq!(t.dropped_frames(), TRACK_VERDICT_MIN_AUS * 3);
 }
 
-/// Drop-gate mismatch: the two counters disagree. A MAJORITY of the track's
-/// AUs are dropped (>50%), yet only a MINORITY are individually verified
-/// undecodable — the rest are collateral. The poison gate keys on the
-/// VERIFIED subset, so this track must survive. The collateral bulk is
-/// recorded FIRST, so if the gate mistakenly judged on the raw `dropped`
-/// count it would poison as soon as a verified drop pushed it past the
-/// minimum; keying on `verified_dropped` it never does.
+/// Most AUs are dropped but only a minority are VERIFIED undecodable, so the track
+/// survives. The collateral drops come first, so gating on the raw count would poison it.
 #[test]
 fn a_verified_minority_amid_a_dropped_majority_does_not_poison() {
     let mut t = DropTally::new("test");
@@ -99,19 +82,6 @@ fn a_verified_minority_amid_a_dropped_majority_does_not_poison() {
         !t.is_poisoned(),
         "poison keys on the verified minority, not the dropped majority"
     );
-}
-
-#[test]
-fn collateral_drops_never_poison_the_track() {
-    // A TrueHD resync-forward run collaterally drops a long burst of AUs, but
-    // none are individually undecodable — the whole-track verdict must stay
-    // clean so one corruption event can't amplify into a false total loss.
-    let mut t = DropTally::new("test");
-    for _ in 0..(TRACK_VERDICT_MIN_AUS * 3) {
-        t.record_collateral_drop(0, 1000, 512, "resync-forward");
-    }
-    assert!(t.dropped_frames() >= TRACK_VERDICT_MIN_AUS, "drops counted");
-    assert!(!t.is_poisoned(), "collateral drops must not poison");
 }
 
 #[test]

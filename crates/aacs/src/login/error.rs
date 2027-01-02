@@ -19,7 +19,7 @@ pub enum Error {
     /// Our OWN just-produced host signature failed to verify against our host
     /// certificate's public key. This means
     /// the loaded host cert's private key does not match its certificate — a
-    /// mispaired keydb entry — so shipping the signature would only earn an
+    /// wrong pair — so shipping the signature would only earn an
     /// opaque "KEY NOT ESTABLISHED" from the drive. Fail fast, host-side.
     AacsHostSignVerify,
     /// The drive refused to start the AACS login for this medium: it answered the AGID
@@ -33,7 +33,6 @@ pub enum Error {
     /// The buffer the step would have parsed is the caller's own zero fill, so
     /// consuming it would turn a failed command into a "successful" handshake
     /// step built entirely out of zeros.
-    #[expect(dead_code, reason = "detail for Debug; the login matches the case")]
     ShortTransfer {
         opcode: u8,
         expected: usize,

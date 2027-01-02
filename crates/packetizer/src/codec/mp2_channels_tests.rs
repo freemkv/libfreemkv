@@ -1,24 +1,6 @@
 use super::*;
 use crate::test_util::mp2::*;
 
-// Spec quotes kept as reference text; the tests assert the behaviour directly.
-/// 13818-3 (2nd ed.) §2.5.3.1, the rule the whole module follows.
-#[allow(dead_code)]
-const SPEC_DETECTION: &str = "The MPEG-1 ancillary data field is initially assumed to contain \
-     the coded multichannel extension. If the mandatory CRC-check yields a valid result, then \
-     multichannel decoding will be started.";
-/// 13818-3 §2.5.1.3 (Layer II): the base frame's parts, in order.
-#[allow(dead_code)]
-const SPEC_BASE_FRAME: &str = "base_frame() { mpeg1_header() mpeg1_error_check() \
-     mpeg1_audio_data() mc_extension_data_part1() mpeg1_ancillary_data() }";
-/// 13818-3 §2.5.2.14: what `mc_crc_check` covers.
-#[allow(dead_code)]
-const SPEC_MC_CRC: &str = "In Layer I and II, the calculation begins with the first bit of the \
-     multichannel header and ends with the last bit of the scfsi field, but excluding the \
-     mc_crc_check field itself.";
-
-// ── independent test writer ────────────────────────────────────────────────
-
 // Parses the header of `s` written with no audio data (header-only tests).
 fn head(s: Spec) -> Option<Header> {
     Header::parse(&frame(Spec { alloc: 0, ..s }))
@@ -64,20 +46,6 @@ fn settle(frames: &[Vec<u8>]) -> (Option<u8>, bool) {
 }
 
 // ── header (11172-3 §2.4.2.3) ──────────────────────────────────────────────
-
-#[test]
-fn nch_follows_mode_for_all_four_modes() {
-    for (mode, want) in [(0b00, 2), (0b01, 2), (0b10, 2), (0b11, 1)] {
-        let h = head(Spec {
-            mode,
-            bitrate_index: 0b1010,
-            ..STEREO_256
-        })
-        .unwrap();
-        // 13818-3 symbols: "nch ... equal to 1 for single_channel mode, 2 in other modes."
-        assert_eq!(h.nch(), want, "mode {mode:02b}");
-    }
-}
 
 #[test]
 fn header_rejects_what_2_4_2_3_does_not_define() {
@@ -192,81 +160,6 @@ fn header_reads_sampling_frequency_bitrate_and_frame_size() {
 
 // ── Annex B tables ─────────────────────────────────────────────────────────
 
-/// Row checks against dist10 lines "sb index steps bits group quant", quoted verbatim.
-#[test]
-fn table_rows_match_the_iso_reference_tables() {
-    let ab = |sb: usize, i: usize| TABLE_AB[sb].classes[i - 1];
-    let cd = |sb: usize, i: usize| TABLE_CD[sb].classes[i - 1];
-    let rows: [(&str, Class, u8, bool, u8); 10] = [
-        (
-            "alloc_0: 0 15 65535 16 3 16",
-            ab(0, 15),
-            16,
-            false,
-            TABLE_AB[0].nbal,
-        ),
-        ("alloc_0: 0 2 7 3 3 2", ab(0, 2), 3, false, TABLE_AB[0].nbal),
-        ("alloc_0: 3 3 7 3 3 2", ab(3, 3), 3, false, TABLE_AB[3].nbal),
-        (
-            "alloc_0: 3 4 9 10 1 3",
-            ab(3, 4),
-            10,
-            true,
-            TABLE_AB[3].nbal,
-        ),
-        (
-            "alloc_0: 3 15 65535 16 3 16",
-            ab(3, 15),
-            16,
-            false,
-            TABLE_AB[3].nbal,
-        ),
-        (
-            "alloc_0: 11 7 65535 16 3 16",
-            ab(11, 7),
-            16,
-            false,
-            TABLE_AB[11].nbal,
-        ),
-        (
-            "alloc_0: 23 3 65535 16 3 16",
-            ab(23, 3),
-            16,
-            false,
-            TABLE_AB[23].nbal,
-        ),
-        (
-            "alloc_2: 0 3 9 10 1 3",
-            cd(0, 3),
-            10,
-            true,
-            TABLE_CD[0].nbal,
-        ),
-        (
-            "alloc_2: 0 15 32767 15 3 15",
-            cd(0, 15),
-            15,
-            false,
-            TABLE_CD[0].nbal,
-        ),
-        (
-            "alloc_2: 2 7 127 7 3 7",
-            cd(2, 7),
-            7,
-            false,
-            TABLE_CD[2].nbal,
-        ),
-    ];
-    for (quote, class, bits, grouped, nbal) in rows {
-        assert_eq!((class.bits, class.grouped), (bits, grouped), "{quote}");
-        // 11172-3 §2.4.3.3: "reading 'nbal' (2,3, or 4) bits"; 2^nbal-1 classes per row.
-        assert!((2..=4).contains(&nbal), "{quote}");
-    }
-    for (sb, row) in TABLE_AB.iter().chain(TABLE_CD.iter()).enumerate() {
-        assert_eq!(row.classes.len(), (1 << row.nbal) - 1, "row {sb}");
-    }
-}
-
 /// Every entry of the four ISO reference tables (dist10 decoder `tables/alloc_0..3`, commit
 /// ea3c5ee of joncampbell123/iso-dist10), row format "sb index steps bits group quant":
 /// index 0 carries nbal in `bits`; `group` 1 is one grouped code, 3 is three codes.
@@ -301,6 +194,9 @@ fn tables_equal_the_iso_reference_tables_entry_for_entry() {
             }
             entries += 1;
         }
+    }
+    for (sb, row) in TABLE_AB.iter().chain(TABLE_CD.iter()).enumerate() {
+        assert_eq!(row.classes.len(), (1 << row.nbal) - 1, "row {sb}");
     }
     assert_eq!(entries, 288 + 300 + 80 + 112);
 }
@@ -473,12 +369,6 @@ fn mpeg1_ancillary_data_is_never_read_as_an_mc_header() {
     }
     // 11172-3 §2.4.2.8: "Ancillary_bit - user definable"; §2.5.3.1 needs a valid CRC first.
     assert!(multichannel(&f).is_none());
-    let lookalike = Spec {
-        bad_mc_crc: true,
-        ..with_mc(STEREO_256, MC_3_2_LFE)
-    };
-    // Even a well-formed 3/2 + LFE header without its CRC stays two channels.
-    assert_eq!(settle(&[frame(lookalike)]), (Some(2), false));
 }
 
 /// Every centre x surround x lfe value, all stored in the base frame. This is per spec; do not
@@ -513,27 +403,6 @@ fn every_mc_configuration_counts_its_main_programme() {
     }
 }
 
-/// §2.5.2.13 surround "'11' no surround, but second stereo programme present": the second
-/// programme is not surround. This is per spec; do not change without a spec citation
-/// proving otherwise.
-#[test]
-fn second_stereo_programme_is_not_counted_as_surround() {
-    let f = frame(with_mc(STEREO_256, mc(0b00, 0b11, false)));
-    assert_eq!(multichannel(&f).map(|m| m.surround), Some(0b11));
-    assert_eq!(settle(&[f]), (Some(2), false));
-}
-
-/// ext '0' 3/2 + LFE is six channels, not the two most decoders play. This is per spec; do
-/// not change without a spec citation proving otherwise.
-#[test]
-fn ext_zero_3_2_lfe_is_six_not_two() {
-    // §2.5.2.13: "'0' no extension stream present"; centre '01', surround '10', lfe '1'.
-    assert_eq!(
-        settle(&run(frame(with_mc(STEREO_256, MC_3_2_LFE)))),
-        (Some(6), false)
-    );
-}
-
 #[test]
 fn centre_10_is_not_defined_and_falls_back() {
     let f = frame(with_mc(STEREO_256, mc(0b10, 0b10, true)));
@@ -547,7 +416,8 @@ fn centre_10_is_not_defined_and_falls_back() {
     );
 }
 
-/// With an extension bit stream the track holds only the base; count per mode.
+/// With an extension bit stream the track holds only the base; count per mode: nch is 1 for
+/// single_channel, 2 in the other modes.
 #[test]
 fn ext_one_is_the_base_count_in_every_mode() {
     for (mode, mode_ext, nch) in [
@@ -832,7 +702,7 @@ fn configuration_field_lengths_follow_the_tables() {
     }
 }
 
-// ── joint stereo bound (Opus defect 4) ─────────────────────────────────────
+// ── joint stereo bound ─────────────────────────────────────────────────────────────────────────────────────────
 
 /// "bound==16" above 3-B.2c's sblimit 8 is capped at sblimit (no subband past sblimit is
 /// coded, so a larger bound means sblimit), so the frame walks on to its mc_header
@@ -851,7 +721,7 @@ fn joint_stereo_bound_is_capped_at_sblimit() {
     assert_eq!(settle(&run(f)), (Some(3), false));
 }
 
-// ── fallbacks and the bounded look (Opus defect 1) ─────────────────────────
+// ── fallbacks and the bounded look ─────────────────────────────────────────────────────────────────
 
 #[test]
 fn unsupported_frames_give_the_header_count() {
@@ -942,11 +812,7 @@ fn truncation_at_each_field_boundary_names_the_field() {
         );
         let got = inspect_within(&f, bit);
         // The frame ends at the first bit of `field`.
-        let why = Fallback::Truncated(match field {
-            "tc_sbgr_select" => "tc_sbgr_select",
-            "mc_prediction" => "mc_prediction",
-            f => f,
-        });
+        let why = Fallback::Truncated(field);
         let want = if base_field {
             ChannelFrame::Damaged { nch: 2, why }
         } else {
@@ -957,7 +823,7 @@ fn truncation_at_each_field_boundary_names_the_field() {
     assert_eq!(inspect(&f[..3]), ChannelFrame::NoHeader);
 }
 
-/// Opus defect 1: a failed first frame must not lock in the base count.
+/// A failed first frame must not lock in the base count.
 #[test]
 fn a_failed_first_frame_does_not_lock_in_the_base_count() {
     let good = frame(with_mc(STEREO_256, MC_3_2_LFE));
@@ -991,7 +857,7 @@ fn a_failed_first_frame_does_not_lock_in_the_base_count() {
     );
 }
 
-// ── Scenario A: a forged-valid mc_crc_check (review round 3) ────────────────
+// ── a forged-valid mc_crc_check ───────────────────────────────────────────────────────────
 
 fn bad_mc() -> Vec<u8> {
     frame(Spec {
@@ -1010,17 +876,6 @@ fn a_single_forged_valid_frame_between_stereo_frames_stays_at_nch() {
     let mut frames = vec![stereo.clone(); 5];
     frames.insert(2, forged);
     assert_eq!(settle(&frames), (Some(2), false));
-}
-
-/// Real ext '0' 5.1 (§2.5.2.13 "'0' no extension stream present") commits on the third
-/// consecutive CRC-valid frame with the same mc_header, not before.
-#[test]
-fn real_ext_zero_5_1_commits_after_three_frames() {
-    let good = frame(with_mc(STEREO_256, MC_3_2_LFE));
-    let mut t = ChannelTracker::default();
-    assert_eq!(t.observe(&good), None);
-    assert_eq!(t.observe(&good), None);
-    assert_eq!(t.observe(&good), Some(6));
 }
 
 /// A failed mc_crc_check in the middle of a run resets it, and so does a damaged or

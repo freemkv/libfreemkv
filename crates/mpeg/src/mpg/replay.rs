@@ -51,23 +51,6 @@ fn ts(b: &[u8], prefix: u8) -> Result<u64, String> {
         | u64::from(b[4] >> 1))
 }
 
-/// CRC_32 of Annex A (MSB first, polynomial 0x04C11DB7, register preset to ones, no final
-/// XOR), bit by bit: independent of the sink's table so a shared bug cannot hide.
-pub(super) fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c ^= u32::from(b) << 24;
-        for _ in 0..8 {
-            c = if c & 0x8000_0000 != 0 {
-                (c << 1) ^ 0x04C1_1DB7
-            } else {
-                c << 1
-            };
-        }
-    }
-    c
-}
-
 /// The offset of the first `picture_start_code` (`00 00 01 00`) in a video AU, 0 if none.
 pub(super) fn picture_start(es: &[u8]) -> usize {
     let mut i = 0;
@@ -234,8 +217,7 @@ pub(super) fn arrival(p: &Parsed, k: usize, x: usize) -> i128 {
     i128::from(pk.scr) + (d * 540_000).div_euclid(i128::from(pk.rate))
 }
 
-/// One stream's access units, as the fixture knows them: `(size, mark)`.
-pub(super) type Aus = BTreeMap<Key, Vec<(usize, usize)>>;
+pub(super) use crate::test_util::Aus;
 
 /// What the replay found beyond hard failures.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -275,7 +257,7 @@ pub(super) fn replay(p: &Parsed, aus: &Aus) -> Result<Found, String> {
     let [(0, psm)] = &p.psms[..] else {
         return Err("the program stream map is not (only) in the first pack".into());
     };
-    if crc32(psm) != 0 || psm.len() - 6 > pack::MAX_PSM_LENGTH {
+    if pack::crc32(psm) != 0 || psm.len() - 6 > pack::MAX_PSM_LENGTH {
         return Err("PSM CRC_32 or length".into());
     }
     if !p.end_code {
@@ -301,7 +283,7 @@ pub(super) fn replay(p: &Parsed, aus: &Aus) -> Result<Found, String> {
     // Per stream: P-STD fields, timestamps and AU bytes.
     let keys: std::collections::BTreeSet<Key> = p.pes.iter().map(|x| x.key).collect();
     // Buffer events: (time, buffer stream_id, +bytes / −bytes).
-    let mut events: Vec<(i128, u8, i64, i128)> = Vec::new();
+    let mut events: Vec<(i128, u8, i64)> = Vec::new();
     // Design §2.4 (MPG3-7): an AU larger than its buffer can never fit; it is late by
     // definition and overflows Bn while resident, `(stream_id, first byte, decode)`.
     let mut oversize: Vec<(u8, i128, i128)> = Vec::new();
@@ -459,25 +441,20 @@ pub(super) fn replay(p: &Parsed, aus: &Aus) -> Result<Found, String> {
             if t_last > dec || big {
                 found.late_aus += 1;
             }
-            events.push((dec, key.0, -(size as i64) - au_of_pes_hdr[a], 0));
+            events.push((dec, key.0, -(size as i64) - au_of_pes_hdr[a]));
             j += size;
         }
         for x in &pes {
             // Payload bytes (sub-stream header included) enter Bn; checked at the PES's
             // first byte against removals up to then (MS-16).
             let bytes = (x.end - x.data_off) as i64;
-            events.push((
-                arrival(p, x.pack, x.data_off),
-                key.0,
-                bytes,
-                arrival(p, x.pack, x.end - 1),
-            ));
+            events.push((arrival(p, x.pack, x.data_off), key.0, bytes));
         }
     }
     // MS-16: 0 ≤ Fn(t) ≤ BSn, one buffer per stream_id (0xBD shared).
     events.sort_by_key(|e| (e.0, e.2 > 0));
     let mut fill: BTreeMap<u8, i64> = BTreeMap::new();
-    for (t, sid, delta, _) in &events {
+    for (t, sid, delta) in &events {
         let f = fill.entry(*sid).or_default();
         *f += delta;
         let (scale, size) = bounds[sid];

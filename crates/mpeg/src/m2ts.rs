@@ -13,12 +13,6 @@ fn lpcm_bd_header(a: &titles::AudioStream, cp: Option<&[u8]>) -> Option<[u8; 2]>
     packetizer::codec::lpcm::bd_header(a.channels.count(), a.sample_rate.hz() as u32, src, depth)
 }
 
-/// The ADTS header an `m2ts://` sink re-frames an AAC track with, or `None` when its
-/// AudioSpecificConfig is missing or not signallable in ADTS and `create` leaves it out.
-fn aac_adts_template(cp: Option<&[u8]>) -> Option<[u8; 7]> {
-    cp.and_then(packetizer::codec::adts::adts_template)
-}
-
 /// Why [`M2tsStream`] leaves stream `i` of `title` out, if it does: an AAC or LPCM track that it
 /// cannot re-frame, or VC-1 with no start codes.
 pub fn fit_refusal(title: &DiscTitle, i: usize) -> Option<packetizer::SkipReason> {
@@ -31,7 +25,9 @@ pub fn fit_refusal(title: &DiscTitle, i: usize) -> Option<packetizer::SkipReason
         }
         DiscStream::Audio(a) => {
             let carried = match a.codec {
-                titles::Codec::Aac => aac_adts_template(cp).is_some(),
+                titles::Codec::Aac => cp
+                    .and_then(packetizer::codec::adts::adts_template)
+                    .is_some(),
                 titles::Codec::Lpcm => lpcm_bd_header(a, cp).is_some(),
                 _ => true,
             };
@@ -180,31 +176,32 @@ impl M2tsStream {
             }
             let repack = match s {
                 DiscStream::Audio(a) if a.codec == titles::Codec::Aac => {
-                    let Some(h) = aac_adts_template(cp.as_deref()) else {
+                    let template = cp
+                        .as_deref()
+                        .and_then(packetizer::codec::adts::adts_template);
+                    if template.is_none() {
                         tracing::warn!(
                             target: "mpeg",
                             track = i,
                             "AAC config not representable as ADTS; track omitted from M2TS"
                         );
-                        route.push(None);
-                        continue;
-                    };
-                    Repack::Adts(h)
+                    }
+                    template.map(Repack::Adts)
                 }
                 DiscStream::Audio(a) if a.codec == titles::Codec::Lpcm => {
-                    let Some(h) = lpcm_bd_header(a, cp.as_deref()) else {
+                    let header = lpcm_bd_header(a, cp.as_deref());
+                    if let Some(h) = header {
+                        // Advertise the layout actually packed, not a rejected source byte.
+                        let depth = packetizer::codec::lpcm::output_depth(cp.as_deref());
+                        cp = Some(packetizer::codec::lpcm::tagged_layout(h[0], depth));
+                    } else {
                         tracing::warn!(
                             target: "mpeg",
                             track = i,
                             "LPCM layout/rate not representable as BD LPCM; track omitted from M2TS"
                         );
-                        route.push(None);
-                        continue;
-                    };
-                    // Advertise the layout actually packed, not a rejected source byte.
-                    let depth = packetizer::codec::lpcm::output_depth(cp.as_deref());
-                    cp = Some(packetizer::codec::lpcm::tagged_layout(h[0], depth));
-                    Repack::Lpcm(h)
+                    }
+                    header.map(Repack::Lpcm)
                 }
                 DiscStream::Video(v)
                     if v.codec == titles::Codec::Vc1
@@ -215,10 +212,13 @@ impl M2tsStream {
                         track = i,
                         "WMV3 video has no start codes or sequence header; track omitted from M2TS"
                     );
-                    route.push(None);
-                    continue;
+                    None
                 }
-                _ => Repack::Verbatim,
+                _ => Some(Repack::Verbatim),
+            };
+            let Some(repack) = repack else {
+                route.push(None);
+                continue;
             };
             let mut s = s.clone();
             if !keep[i] {
@@ -242,7 +242,7 @@ impl M2tsStream {
         let pids: Vec<u16> = out.streams.iter().map(DiscStream::pid).collect();
         let boxed: Box<dyn Write + Send> = Box::new(writer);
         let mut muxer = super::tsmux::TsMuxer::new(boxed, &pids);
-        muxer.set_program(out.streams.iter().map(stream_type).collect())?;
+        muxer.set_program(out.streams.iter().map(stream_type).collect());
         // Declaring the codec decides both ES framing (HEVC/H.264 are length-
         // prefixed → need Annex-B conversion; MPEG-2/VC-1 are already start-code
         // ES) and which param-set parser applies (avcC vs hvcC) — kept as one fact.
@@ -260,7 +260,7 @@ impl M2tsStream {
             if let (DiscStream::Video(v), Some(base)) = (s, base)
                 && v.is_mvc_dependent()
             {
-                muxer.set_mvc_base(i, base)?;
+                muxer.set_mvc_base(i, base);
             }
         }
         for (i, cp) in out.codec_privates.iter().enumerate() {
@@ -268,15 +268,10 @@ impl M2tsStream {
                 muxer.set_codec_private(i, data.clone())?;
             }
         }
-        let ref_video = title
-            .streams
-            .iter()
-            .enumerate()
-            .find(|&(i, s)| {
-                matches!(s, DiscStream::Video(v) if !v.is_mvc_dependent())
-                    && matches!(route.get(i), Some(Some(_)))
-            })
-            .map(|(i, _)| i);
+        let ref_video = (0..title.streams.len()).find(|&i| {
+            matches!(&title.streams[i], DiscStream::Video(v) if !v.is_mvc_dependent())
+                && route[i].is_some()
+        });
         Ok(Self {
             disc_title: title.clone(),
             muxer,
@@ -330,13 +325,14 @@ impl packetizer::FrameSink for M2tsStream {
         // LPCM/AAC BD-TS can't carry and VC-1 Simple/Main (known from create), MPEG-2 extension
         // tracks whose packets arrived, and video that never reached a keyframe.
         let mut out: Vec<usize> = (0..self.route.len())
-            .filter(|&i| self.route[i].is_none() && !self.excluded.contains(i))
+            .filter(|&i| {
+                let cut = match self.route[i] {
+                    None => !self.excluded.contains(i),
+                    Some((out, _)) => self.muxer.never_armed(out) || self.muxer.all_cut(out),
+                };
+                cut || (self.too_long[i] > 0 && !self.written[i])
+            })
             .chain(self.excluded.seen())
-            .chain((0..self.route.len()).filter(|&i| {
-                matches!(&self.route[i], Some((out, _))
-                    if self.muxer.never_armed(*out) || self.muxer.all_cut(*out))
-            }))
-            .chain((0..self.route.len()).filter(|&i| self.too_long[i] > 0 && !self.written[i]))
             .collect();
         out.sort_unstable();
         out.dedup();

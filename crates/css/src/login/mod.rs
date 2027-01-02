@@ -162,19 +162,18 @@ const PERM_VARIANT: [[u8; 32]; 2] = [
 ///
 /// Runs the bus-auth challenge-response (which sets the drive's ASF=1 and is
 /// what actually unlocks scrambled-sector reads), then a best-effort,
-/// non-fatal disc-key REPORT KEY. The title-key REPORT KEY is NOT issued: it
+/// non-fatal disc-key READ DISC STRUCTURE. The title-key REPORT KEY is NOT issued: it
 /// is unnecessary (descrambling is keyless — the key is recovered directly
 /// from the data, so no device key is derived) and its hard failure on some
 /// USB bridges used to abort the whole unlock (the 7014 bug). The bytes are
 /// discarded.
-fn unlock_css_reads(scsi: &mut dyn ScsiTransport, lba: u32) -> Result<()> {
+fn unlock_css_reads(scsi: &mut dyn ScsiTransport) -> Result<()> {
     let t0 = std::time::Instant::now();
-    tracing::info!(target: "freemkv::css", phase = "unlock_css_reads", lba, "begin");
-    let r = unlock_css_reads_inner(scsi, lba);
+    tracing::info!(target: "freemkv::css", phase = "unlock_css_reads", "begin");
+    let r = unlock_css_reads_inner(scsi);
     tracing::info!(
         target: "freemkv::css",
         phase = "unlock_css_reads",
-        lba,
         ok = r.is_ok(),
         elapsed_ms = t0.elapsed().as_millis() as u64,
         "end"
@@ -191,12 +190,12 @@ pub fn unlock(scsi: &mut dyn ScsiTransport) -> Result<bool> {
     if !mounted_disc_is_dvd(scsi)? {
         tracing::debug!(
             target: "freemkv::css",
-            phase = "dvd_unlocker_not_dvd",
-            "DvdUnlocker invoked on a non-DVD profile; declining"
+            phase = "unlock_not_dvd",
+            "the drive reports no DVD; no CSS login"
         );
         return Ok(false);
     }
-    match unlock_css_reads(scsi, 0) {
+    match unlock_css_reads(scsi) {
         Ok(()) => Ok(true),
         Err(e) if e.is_transport_failure() => Err(e),
         Err(_) => Ok(false),
@@ -262,12 +261,16 @@ fn mounted_disc_is_dvd(scsi: &mut dyn ScsiTransport) -> Result<bool> {
                 transport_failure = err.is_transport_failure(),
                 "GET CONFIGURATION failed while probing for a DVD"
             );
-            Err(err)
+            if err.is_transport_failure() {
+                Err(err)
+            } else {
+                Ok(false)
+            }
         }
     }
 }
 
-fn unlock_css_reads_inner(scsi: &mut dyn ScsiTransport, _lba: u32) -> Result<()> {
+fn unlock_css_reads_inner(scsi: &mut dyn ScsiTransport) -> Result<()> {
     tracing::debug!(target: "freemkv::css", "css unlock: begin");
     // The bus-auth challenge-response sets ASF=1, which is what opens
     // scrambled-sector reads. It's the only required step, so a failure
@@ -276,10 +279,10 @@ fn unlock_css_reads_inner(scsi: &mut dyn ScsiTransport, _lba: u32) -> Result<()>
         tracing::warn!(target: "freemkv::css", error_code = e.code(), "css unlock: bus authentication failed");
     })?;
     tracing::debug!(target: "freemkv::css", agid, "css unlock: bus authentication ok");
-    // Disc-key REPORT KEY: best-effort only, for firmware that ties part of
-    // its read-unlock to it; bytes are unused and failure is non-fatal.
+    // Best effort, for firmware that ties part of its read-unlock to it; the bytes are unused.
+    // A bridge may give no answer to this alone: a bus that is dead fails the next read.
     if let Err(e) = read_disc_key(scsi, agid) {
-        tracing::debug!(target: "freemkv::css", error_code = e.code(), "css unlock: disc-key REPORT KEY skipped (non-fatal)");
+        tracing::debug!(target: "freemkv::css", error_code = e.code(), "css unlock: disc-key READ DISC STRUCTURE failed (non-fatal)");
     }
     tracing::debug!(target: "freemkv::css", "css unlock: ok");
     Ok(())

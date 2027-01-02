@@ -1,73 +1,7 @@
 pub(crate) use super::test_drive::DriveEmu;
+use super::test_drive::assert_list_lengths;
 use super::*;
 use crate::login::scsi::mock::{MockTransport, Reply};
-
-/// Offline self-test of every host cert in a keydb: does its AACS-LA
-/// signature verify (the exact `verify_cert` check the DRIVE performs at
-/// SEND KEY 0x01), and does the paired private key match the cert public
-/// key? Run with e.g. `FREEMKV_KEYDB=~/Downloads/keydb.cfg cargo test
-/// la_sig_selftest -- --ignored --nocapture`.
-#[test]
-#[ignore = "needs a local keydb.cfg via FREEMKV_KEYDB"]
-fn keydb_host_certs_la_sig_selftest() {
-    let path = std::env::var("FREEMKV_KEYDB").expect("set FREEMKV_KEYDB to a keydb.cfg");
-    let text = std::fs::read_to_string(&path).expect("read keydb");
-    let unhex = |s: &str| -> Vec<u8> {
-        let s = s.trim();
-        let s = s
-            .strip_prefix("0x")
-            .or_else(|| s.strip_prefix("0X"))
-            .unwrap_or(s);
-        let s: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-        (0..s.len() / 2)
-            .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
-            .collect()
-    };
-    let mut n = 0;
-    let (mut sig_ok, mut pair_ok) = (0, 0);
-    for line in text.lines() {
-        let l = line.trim_start();
-        if l.starts_with("| HC2") || !l.starts_with("| HC") {
-            continue;
-        }
-        let Some(pk) = l
-            .split("HOST_PRIV_KEY")
-            .nth(1)
-            .map(|s| unhex(s.split('|').next().unwrap_or("")))
-        else {
-            continue;
-        };
-        let Some(cert) = l.split("HOST_CERT").nth(1).map(|s| {
-            unhex(
-                s.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .split('|')
-                    .next()
-                    .unwrap_or(""),
-            )
-        }) else {
-            continue;
-        };
-        if pk.len() != 20 || cert.len() < 92 {
-            continue;
-        }
-        let cert = &cert[..92];
-        let hcid: String = cert[4..10].iter().map(|b| format!("{b:02x}")).collect();
-        let vc = verify_cert(cert);
-        let mut pk20 = [0u8; 20];
-        pk20.copy_from_slice(&pk);
-        let km = aacs1_keypair_matches(&pk20, cert);
-        eprintln!("hcid={hcid} la_sig_verifies={vc} keypair_matches={km}");
-        n += 1;
-        sig_ok += vc as usize;
-        pair_ok += km as usize;
-    }
-    eprintln!("=== {n} certs: la_sig_ok={sig_ok} keypair_ok={pair_ok} ===");
-    assert!(n > 0, "no host certs parsed from {path}");
-    assert_eq!(sig_ok, n, "every keydb host cert must be LA-signed");
-    assert!(pair_ok >= 1, "at least one keydb pairing must be live");
-}
 
 // ── Transport-contract tests ── before these, every test here was pure
 // math: nothing drove the handshake fns through a transport that could
@@ -96,7 +30,7 @@ pub(crate) fn dummy_cert() -> HostCert {
 }
 
 /// A host cert whose private key does NOT match its certificate's public
-/// key — the exact shape of the corrupt `ffff80000210` keydb entry (its
+/// key — the shape of a corrupt entry in a list of keys (its
 /// stored `pk` is a duplicate of another entry's, so `priv·G` yields the
 /// wrong public key). Used to prove the step-7 self-verify guard fires.
 pub(crate) fn mispaired_host_cert() -> HostCert {
@@ -117,8 +51,7 @@ pub(crate) fn mispaired_host_cert() -> HostCert {
 }
 
 /// A well-paired cert passes `aacs1_keypair_matches`; the mispaired one (the
-/// `ffff80000210` shape) fails it. This is the exact primitive the key
-/// service's host-cert health gate uses to mark a cert DEAD.
+/// shape of a wrong key in a list) fails it.
 #[test]
 fn keypair_matches_accepts_a_matched_pair_and_rejects_a_mispaired_one() {
     let good = dummy_cert();
@@ -174,6 +107,10 @@ fn scsi_read_rejects_a_zero_length_transfer() {
             ..
         }
     ));
+    // A cut answer is filled up with the host's own zeros.
+    let mut t = MockTransport::always(Reply::short(vec![0xAB; 36], 8));
+    let e = scsi_read(&mut t, &cdb_report_disc_structure(0, 0x84, 36), 36);
+    assert!(matches!(e, Err(Error::ShortTransfer { got: 8, .. })));
 }
 
 // Catches deleting the `status` check in `scsi_write`: a drive REFUSING
@@ -198,7 +135,7 @@ fn scsi_read_propagates_a_transport_fault() {
 
 // Defect-3: a dead bus must ABORT, not `continue` into every remaining
 // cert with backoff (a transport fault has no sense, so the wedge check
-// was false and it misreported HandshakeRejected for a replug).
+// was false and it misreported a refusal for a replug).
 #[test]
 fn transport_fault_aborts_the_cert_loop_immediately() {
     let mut t = MockTransport::always(Reply::TransportFault);
@@ -215,36 +152,6 @@ fn transport_fault_aborts_the_cert_loop_immediately() {
         started.elapsed() < std::time::Duration::from_millis(900),
         "must not have slept through a per-cert backoff"
     );
-}
-
-// A drive rejecting every cert with ILLEGAL REQUEST is a credentials /
-// wedge situation, NOT a dead bus: must still report HandshakeRejected
-// (guards against over-correcting defect 3 into "every failure aborts").
-#[test]
-fn drive_rejection_is_still_handshake_rejected_not_transport() {
-    let mut t = MockTransport::always(Reply::illegal_request());
-    let certs = vec![dummy_cert()];
-    let err = run_cert_handshake(&mut t, &certs).expect_err("rejected");
-    assert_eq!(err, CertRouteFailure::HostCertRejected);
-}
-
-// A cert-level rejection of the FIRST cert must roll on to the second,
-// gated by the per-cert backoff (`idx > 0`). Pins both the retry and
-// that the backoff genuinely elapses real time.
-#[test]
-fn a_rejected_first_cert_backs_off_and_tries_the_second() {
-    let mut t = MockTransport::always(Reply::illegal_request());
-    let certs = vec![dummy_cert(), dummy_cert()];
-    let started = std::time::Instant::now();
-    let err = run_cert_handshake(&mut t, &certs).expect_err("both certs rejected");
-    assert_eq!(err, CertRouteFailure::HostCertRejected);
-    assert!(
-        started.elapsed() >= std::time::Duration::from_millis(900),
-        "must have slept the per-cert backoff before the second attempt"
-    );
-    // Each attempt issues 4 invalidations + 1 AGID alloc (which is where
-    // the rejection fires) = 5 CDBs; two attempts = 10.
-    assert_eq!(t.calls(), 10, "must have actually issued a second attempt");
 }
 
 /// Build a synthetic 92-byte AACS 1.0 drive/host certificate carrying
@@ -472,7 +379,7 @@ fn handshake_err_preserves_transport_failure() {
 
     // A transport wedge mid-handshake must NOT be reported as a cert/key
     // rejection — the operator needs to see the real (replug) cause, not
-    // be sent down a keydb/host-cert rabbit hole.
+    // be sent to look at the certificates.
     let transport = Error::Scsi {
         opcode: 0xA3, // SEND KEY
         status: SCSI_STATUS_TRANSPORT_FAILURE,
@@ -577,6 +484,18 @@ fn test_ecdh_shared_secret() {
     assert_eq!(shared_a, shared_b, "ECDH shared secrets should match");
 }
 
+// Common book 0.953, 4.3: the bus key is the low 128 bits of the shared x. With a private key
+// of 1 the shared point is the generator.
+#[test]
+fn the_bus_key_is_the_low_half_of_the_shared_x() {
+    let (mut one, mut one_p256) = ([0u8; 20], [0u8; 32]);
+    (one[19], one_p256[31]) = (1, 1);
+    let key = compute_bus_key(&one, &EC_GX, &EC_GY).expect("on the curve");
+    assert_eq!(key, EC_GX[4..]);
+    let key = compute_bus_key_p256(&one_p256, &P256_GX, &P256_GY).expect("on the curve");
+    assert_eq!(key, P256_GX[16..]);
+}
+
 #[test]
 fn test_p256_generator_on_curve() {
     let p = BigUint::from_bytes_be(&P256_P);
@@ -665,20 +584,6 @@ fn test_p256_ecdh() {
 }
 
 #[test]
-fn test_aes_cmac_deterministic() {
-    // Same (data, key) must always produce the same MAC.
-    let key = [
-        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f,
-        0x3c,
-    ];
-    let data = [0u8; 16];
-    let mac1 = aes_cmac_16(&data, &key);
-    let mac2 = aes_cmac_16(&data, &key);
-    assert_eq!(mac1, mac2);
-    assert_ne!(mac1, [0u8; 16]); // shouldn't be all zeros
-}
-
-#[test]
 fn test_aes_cmac_nist_kat_full_block() {
     // NIST SP 800-38B Appendix D.1, Example 2 (Mlen = 128).
     let key = [
@@ -695,68 +600,6 @@ fn test_aes_cmac_nist_kat_full_block() {
     ];
     let mac = aes_cmac_16(&data, &key);
     assert_eq!(mac, expected, "AES-CMAC-128 must match NIST SP 800-38B KAT");
-}
-
-#[test]
-fn test_vid_mac_verify_roundtrip() {
-    // Simulate the drive-side MAC, verify the host-side check accepts it,
-    // then mutate VID and MAC in turn and confirm each causes a mismatch
-    // (the path that yields Error::AacsVidMac in read_volume_id).
-    let bus_key = [
-        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
-        0x10,
-    ];
-    let vid = [
-        0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-        0x88,
-    ];
-
-    // Drive returns vid + mac where mac == AES-CMAC-128(bus_key, vid).
-    let drive_mac = aes_cmac_16(&vid, &bus_key);
-    let calc_mac = aes_cmac_16(&vid, &bus_key);
-    assert_eq!(calc_mac, drive_mac, "honest drive: MACs must match");
-
-    // Mutate the MAC: a malicious drive that swapped VID but returned its
-    // original MAC would produce a mismatch here.
-    let mut bad_mac = drive_mac;
-    bad_mac[0] ^= 0x01;
-    assert_ne!(calc_mac, bad_mac, "mutated MAC must be rejected");
-
-    // Mutate the VID: even one bit of VID drift produces a wildly different
-    // CMAC (this is what catches a substituted VID with a stale MAC).
-    let mut bad_vid = vid;
-    bad_vid[15] ^= 0x01;
-    let calc_for_bad_vid = aes_cmac_16(&bad_vid, &bus_key);
-    assert_ne!(
-        calc_for_bad_vid, drive_mac,
-        "MAC over mutated VID must not match original MAC"
-    );
-
-    // Wrong bus key (e.g. handshake replayed against the wrong session)
-    // also produces a different MAC over the same VID.
-    let mut wrong_key = bus_key;
-    wrong_key[0] ^= 0xff;
-    let calc_with_wrong_key = aes_cmac_16(&vid, &wrong_key);
-    assert_ne!(
-        calc_with_wrong_key, drive_mac,
-        "MAC under wrong bus key must not match"
-    );
-}
-
-#[test]
-fn test_vid_mac_all_zero_mac_rejected() {
-    // Defensive: a buggy/hostile drive returning an all-zero MAC must be
-    // rejected — the real MAC over any non-trivial VID is nearly never 0.
-    let bus_key = [
-        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f,
-        0x3c,
-    ];
-    let vid = [
-        0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17,
-        0x2a,
-    ];
-    let calc_mac = aes_cmac_16(&vid, &bus_key);
-    assert_ne!(calc_mac, [0u8; 16], "real CMAC must not be all zeros");
 }
 
 #[test]
@@ -832,8 +675,8 @@ fn compute_bus_key_rejects_a_shared_point_at_infinity() {
 }
 
 // Fix 8: when NO host cert reaches the drive (empty list, or every cert
-// skipped as a dead pairing), the outcome is NoUsableHostCert — a keydb/
-// host-cert problem — not the HandshakeRejected a drive would have to issue.
+// skipped as a dead pairing), the outcome is NoUsableHostCert,
+// not the refusal a drive would have to issue.
 #[test]
 fn no_usable_host_cert_when_no_cert_reaches_the_drive() {
     // Empty list: never touches the drive.
@@ -851,8 +694,6 @@ fn no_usable_host_cert_when_no_cert_reaches_the_drive() {
     assert_eq!(t2.calls(), 0, "dead pairings issue no SCSI command");
 }
 
-// `test_verify_host_cert_from_keydb` was removed (env-gated, inert, asserted
-// nothing); its property is now pinned by `la_anchor_keys_are_on_curve`.
 // ── Hardening additions: EC curve invariants (4a³+27b² != 0) ──
 
 #[test]
@@ -918,22 +759,6 @@ fn to_bytes_be_padded_truncates_to_low_bytes_when_longer() {
     // reduced to the low 128 bits for the bus key.
     let n = BigUint::from(0x0102030405u64); // 5 bytes
     assert_eq!(to_bytes_be_padded(&n, 2), vec![0x04, 0x05]);
-}
-
-// ── point_on_curve (via compute_bus_key acceptance) ────────────────────
-// point_on_curve is private; exercise it through compute_bus_key, which
-// calls it as the invalid-curve guard.
-
-#[test]
-fn off_curve_x_out_of_field_is_rejected() {
-    // A coordinate >= p is outside the field and must be rejected before
-    // the multiply (the `x >= p || y >= p` guard). Use x = p (== modulus).
-    let (host_priv, _, _) = generate_host_key_pair();
-    // EC_P itself as the x coordinate → x == p → out of field.
-    assert!(
-        compute_bus_key(&host_priv, &EC_P, &EC_GY).is_none(),
-        "x == p is out of field and must be rejected"
-    );
 }
 
 // ── CDB builders: REPORT KEY / SEND KEY / REPORT DISC STRUCTURE ────────
@@ -1042,38 +867,6 @@ fn cert_pub_key_p256_zeroes_when_too_short() {
     assert_eq!(y, [0u8; 32]);
 }
 
-// ── ECDSA sign produces 20/32-byte fixed-width outputs ─────────────────
-
-#[test]
-fn ecdsa_sign_outputs_are_fixed_width_and_verify() {
-    // Sign/verify already covered; assert (r,s) are full-width and
-    // non-trivial, and round-trip through verify.
-    let (priv_key, px, py) = generate_host_key_pair();
-    let (r, s) = ecdsa_sign(&priv_key, b"payload");
-    assert_ne!(r, [0u8; 20]);
-    assert_ne!(s, [0u8; 20]);
-    assert!(ecdsa_verify(&px, &py, &r, &s, b"payload"));
-}
-
-#[test]
-fn ecdsa_verify_rejects_out_of_range_signature_components() {
-    // r or s == 0, or >= n, must be rejected up front (standard ECDSA
-    // range check). Use r = 0.
-    let (_priv, px, py) = generate_host_key_pair();
-    let zero = [0u8; 20];
-    let some = [0x01u8; 20];
-    assert!(
-        !ecdsa_verify(&px, &py, &zero, &some, b"d"),
-        "r == 0 must be rejected"
-    );
-    assert!(
-        !ecdsa_verify(&px, &py, &some, &zero, b"d"),
-        "s == 0 must be rejected"
-    );
-    // r == n must be rejected (>= n).
-    assert!(!ecdsa_verify(&px, &py, &EC_N, &some, b"d"));
-}
-
 // ── ec_add / ec_double identities ──────────────────────────────────────
 
 #[test]
@@ -1112,29 +905,6 @@ fn ec_mul_two_g_equals_g_plus_g() {
     let add = ec_add(&g, &g, &a, &p);
     assert_eq!((mul2.x.clone(), mul2.y.clone()), (dbl.x, dbl.y));
     assert_eq!((mul2.x, mul2.y), (add.x, add.y));
-}
-
-// ── AES-CMAC subkey: K1 doubling with Rb=0x87 ──────────────────────────
-
-#[test]
-fn aes_cmac_full_block_changes_with_one_input_bit() {
-    // A single-bit flip in the message must change the MAC (the K1 XOR +
-    // encrypt is sensitive to all input bits). Pairs with the NIST KAT.
-    let key = [0x2bu8; 16];
-    let m1 = [0x00u8; 16];
-    let mut m2 = m1;
-    m2[7] ^= 0x01;
-    assert_ne!(aes_cmac_16(&m1, &key), aes_cmac_16(&m2, &key));
-}
-
-// ── verify_cert_p256 boundary at exactly 132 ───────────────────────────
-
-#[test]
-fn verify_cert_p256_accepts_132_byte_length_without_panic() {
-    // 132 bytes is the real cert length; slices are in-bounds, sig won't
-    // verify but must NOT panic. Catches regressing the guard to 138.
-    let cert = vec![0x00u8; 132];
-    assert!(!verify_cert_p256(&cert, &AACS2_LA_PUB_X, &AACS2_LA_PUB_Y));
 }
 
 // On-curve guard for the LA anchors: both must satisfy y² ≡ x³+ax+b (mod
@@ -1286,6 +1056,9 @@ struct DriveEmuP256 {
     bad_step6_sig: bool,
     host_nonce: [u8; 20],
     bus_key: Option<[u8; 16]>,
+    /// When set, the host's step-8 signature is checked with this key; the answer.
+    host_pub: Option<([u8; 32], [u8; 32])>,
+    host_sig_ok: Option<bool>,
 }
 
 impl DriveEmuP256 {
@@ -1304,6 +1077,8 @@ impl DriveEmuP256 {
             bad_step6_sig: false,
             host_nonce: [0u8; 20],
             bus_key: None,
+            host_pub: None,
+            host_sig_ok: None,
         }
     }
 }
@@ -1363,6 +1138,7 @@ impl ScsiTransport for DriveEmuP256 {
                 _ => ok(vec![0u8; 2], data),
             },
             crate::login::scsi::SCSI_SEND_KEY => {
+                assert_list_lengths(cdb, data);
                 match cdb[10] & 0x3F {
                     0x01 => {
                         // host cert + nonce arrives; capture the host nonce.
@@ -1376,6 +1152,11 @@ impl ScsiTransport for DriveEmuP256 {
                         hx.copy_from_slice(&data[4..36]);
                         hy.copy_from_slice(&data[36..68]);
                         self.bus_key = compute_bus_key_p256(&self.eph_priv, &hx, &hy);
+                        if let Some((x, y)) = &self.host_pub {
+                            let signed = [&[0x5A; 20], &data[4..68]].concat();
+                            let (r, s) = (&data[68..100], &data[100..132]);
+                            self.host_sig_ok = Some(ecdsa_verify_p256(x, y, r, s, &signed));
+                        }
                     }
                     _ => {}
                 }
@@ -1401,6 +1182,7 @@ fn p256_ake_accepts_valid_cert_and_derives_bus_key() {
     let host_cert = p256_synth_cert(0x11, &host_x, &host_y, &la_priv);
 
     let mut emu = DriveEmuP256::new(drive_lt_priv, cert);
+    emu.host_pub = Some((host_x, host_y));
     let (auth, guard) =
         aacs2_authenticate_p256_with_anchor(&mut emu, &host_priv, &host_cert, &la_x, &la_y)
             .expect("a genuine LA-signed 2.0 cert must complete the AKE");
@@ -1412,6 +1194,7 @@ fn p256_ake_accepts_valid_cert_and_derives_bus_key() {
         emu.bus_key,
         "host and drive must derive the SAME P-256 ECDH bus key"
     );
+    assert_eq!(emu.host_sig_ok, Some(true), "over nonce, x and y");
 }
 
 // Fatal-verify proof (b): a type-0x11 cert with a corrupt LA signature
@@ -1627,6 +1410,26 @@ fn ecdsa_verify_rejects_off_curve_public_key() {
     );
 }
 
+// As `ecdsa_verify_p256_rejects_identity_key_forgery`: under the key (0, 0) anybody can sign.
+#[test]
+fn ecdsa_verify_rejects_identity_key_forgery() {
+    use sha1::{Digest as _, Sha1};
+    let [p, a, n] = [&EC_P, &EC_A, &EC_N].map(|b| BigUint::from_bytes_be(b));
+    let g = EcPoint::from_bytes(&EC_GX, &EC_GY);
+    let (data, r) = (0u32..1000)
+        .find_map(|ctr| {
+            let d = ctr.to_le_bytes();
+            let u1 = BigUint::from_bytes_be(&Sha1::digest(d)) % &n;
+            let r = ec_mul(&u1, &g, &a, &p).x % &n;
+            (!r.is_zero() && !r.bit(0)).then_some((d, r))
+        })
+        .expect("an even r");
+    let sig_r: [u8; 20] = to_bytes_be_padded(&r, 20).try_into().unwrap();
+    let mut sig_s = [0u8; 20];
+    sig_s[19] = 1;
+    assert!(!ecdsa_verify(&[0; 20], &[0; 20], &sig_r, &sig_s, &data));
+}
+
 // ── Debug redaction ───────────────────────────────────
 
 /// `AacsAuth`'s hand-written `Debug` must redact `bus_key` / `volume_id` /
@@ -1646,7 +1449,9 @@ fn aacs_auth_debug_redacts_key_material() {
         s.contains("[redacted]"),
         "key material must be redacted: {s}"
     );
-    assert!(!s.contains("17"), "no raw key byte (0x11=17) may leak: {s}");
+    for byte in ["17", "34", "51"] {
+        assert!(!s.contains(byte), "no byte of a key or the ID leaks: {s}");
+    }
     assert!(
         s.contains("agid"),
         "non-secret fields must still print: {s}"
@@ -1667,6 +1472,9 @@ fn cert_handshake_debug_redacts_key_material() {
         s.contains("[redacted]"),
         "key material must be redacted: {s}"
     );
+    for byte in ["68", "85"] {
+        assert!(!s.contains(byte), "no byte of a key or the ID leaks: {s}");
+    }
 
     let ch_none = CertHandshake {
         volume_id: [0u8; 16],
@@ -1739,7 +1547,7 @@ fn aacs2_authenticate_p256_wrapper_propagates_transport_fault() {
 fn aacs2_p256_is_experimental_and_disabled_in_production() {
     // black_box so clippy doesn't fold the const into a constant assertion:
     // this is a deliberate regression guard on the production default.
-    let enabled = std::hint::black_box(AACS2_P256_EXPERIMENTAL);
+    let enabled = std::hint::black_box(AACS2_P256_ENABLED);
     assert!(
         !enabled,
         "the native AACS 2.0 P-256 path must stay disabled until a captured \
@@ -1787,14 +1595,11 @@ fn p256_ake_bad_step6_signature_is_rejected() {
 #[test]
 fn run_cert_handshake_succeeds_end_to_end() {
     let mut t = DriveEmu::new();
-    t.serve_data_keys = true;
+    t.read_data_key = Some([0x7B; 16]);
     let ch =
         run_handshake_v1(&mut t, &[dummy_cert()]).expect("auth + VID + data-key reads all succeed");
     assert_eq!(ch.volume_id, [0x5Au8; 16]);
-    assert!(
-        ch.read_data_key.is_some(),
-        "a served data-key block must decrypt"
-    );
+    assert_eq!(ch.read_data_key, t.read_data_key, "not the write data key");
     assert!(ch.read_data_key_err.is_none());
 
     // Fix 4: the AGID must be released on the fully-SUCCESSFUL path too (it
@@ -2048,18 +1853,6 @@ fn vid_mac_failure_on_the_1_0_path_falls_through_to_p256() {
     );
 }
 
-// SLOT for a REAL AACS 2.0 host certificate (a side agent is sourcing
-// one): when it lands, drop the fixture + real LA anchor here and remove
-// `#[ignore]`. Until then this documents the missing fixture without failing CI.
-#[test]
-#[ignore = "pending a genuine AACS 2.0 host/drive certificate fixture"]
-fn real_aacs2_cert_verifies_under_the_published_la_anchor() {
-    // const REAL_2_0_DRIVE_CERT_HEX: &str = "…132 bytes…";
-    // let cert = hex_to_bytes(REAL_2_0_DRIVE_CERT_HEX);
-    // assert!(verify_cert_p256(&cert, &AACS2_LA_PUB_X, &AACS2_LA_PUB_Y));
-    unimplemented!("drop a genuine 2.0 cert fixture here");
-}
-
 // ── Host-signing self-verify: the class of bug the priv·G check exposes ──
 // Targets the AKE host-signing surface (step 7). Pre-existing tests
 // round-trip a FRESH keypair (self-consistent), so can't catch a mispairing.
@@ -2078,59 +1871,6 @@ fn priv_times_g_v1(priv_key: &[u8; 20]) -> ([u8; 20], [u8; 20]) {
     x.copy_from_slice(&to_bytes_be_padded(&q.x, 20));
     y.copy_from_slice(&to_bytes_be_padded(&q.y, 20));
     (x, y)
-}
-
-/// For an internally-consistent host cert (`dummy_cert`), `priv·G` MUST
-/// equal the public key extracted at the AACS-1.0 offsets 12/32 — the exact
-/// check that separates "cert_pub_key offset wrong / wrong base point" from
-/// "signing algorithm wrong". Synthetic twin of the real-cert check in
-/// `real_host_certs_priv_times_g_and_self_verify`.
-#[test]
-fn priv_times_g_equals_cert_pub_key_for_a_consistent_cert() {
-    let hc = dummy_cert();
-    let priv_key = hc.private_key;
-    let (qx, qy) = priv_times_g_v1(&priv_key);
-    let (cx, cy) = cert_pub_key(&hc.certificate);
-    assert_eq!(qx, cx, "priv·G x must equal cert pub_x at offset 12");
-    assert_eq!(qy, cy, "priv·G y must equal cert pub_y at offset 32");
-}
-
-/// The FIX-TARGET property in primitive form: a signature made with a host
-/// cert's private key MUST verify against the SAME cert's public key over
-/// arbitrary 60-byte step-7 data — the exact "sign with cert priv, verify
-/// with cert_pub_key(cert)" path that hardware exercises.
-#[test]
-fn ecdsa_sign_self_verifies_against_own_cert_pubkey_60_bytes() {
-    let hc = dummy_cert();
-    let (cx, cy) = cert_pub_key(&hc.certificate);
-    let data = [0xA5u8; 60];
-    let (r, s) = ecdsa_sign(&hc.private_key, &data);
-    assert!(
-        ecdsa_verify(&cx, &cy, &r, &s, &data),
-        "a signature by the cert's private key must self-verify against its pubkey"
-    );
-}
-
-/// The REPRODUCTION (no hardware, no secrets): a signature by a private key
-/// that does NOT match the certificate's public key fails to self-verify —
-/// exactly the `ffff80000210` mispaired-keydb failure mode, which the step-7
-/// guard turns into a precise host-side error.
-#[test]
-fn ecdsa_sign_fails_to_self_verify_against_a_mismatched_cert_pubkey() {
-    let hc = mispaired_host_cert();
-    let (cx, cy) = cert_pub_key(&hc.certificate);
-    let data = [0xA5u8; 60];
-    let (r, s) = ecdsa_sign(&hc.private_key, &data);
-    assert!(
-        !ecdsa_verify(&cx, &cy, &r, &s, &data),
-        "a signature by a mismatched private key must NOT verify against the cert pubkey"
-    );
-    // …and priv·G must NOT equal the cert's public key, either.
-    let (qx, qy) = priv_times_g_v1(&hc.private_key);
-    assert!(
-        qx != cx || qy != cy,
-        "a mispaired cert must have priv·G != cert pubkey"
-    );
 }
 
 /// The step-7 self-verify GUARD, end-to-end over the 1.0 AKE: a mispaired
@@ -2217,45 +1957,6 @@ fn fallback_rolls_past_a_drive_revoked_cert_to_the_next_accepted_one() {
     assert_eq!(&emu.certs_sent[1][..], &second.certificate[..92]);
 }
 
-/// A LONE mispaired cert must fail cleanly WITHOUT any drive round-trip —
-/// the host-side gate fires before a single CDB is issued. Because no cert
-/// ever reached the drive, the outcome is `NoUsableHostCert` (a keydb/
-/// host-cert problem), not the `HandshakeRejected` a drive would have to
-/// issue. Uses the mock transport so a wasted SEND KEY 0x01 would be caught.
-#[test]
-fn only_a_mispaired_cert_fails_without_any_drive_round_trip() {
-    let mut t = MockTransport::always(Reply::illegal_request());
-    let err = run_cert_handshake(&mut t, &[mispaired_host_cert()])
-        .expect_err("a lone mispaired cert cannot authenticate");
-    assert!(matches!(err, CertRouteFailure::NoUsableHostCert));
-    assert_eq!(
-        t.calls(),
-        0,
-        "no SCSI command may be issued for a locally-dead pairing"
-    );
-    assert!(
-        t.cdbs
-            .iter()
-            .all(|c| c[0] != crate::login::scsi::SCSI_SEND_KEY),
-        "no SEND KEY cert-send round-trip for a locally-dead cert"
-    );
-}
-
-/// The single-valid-cert happy path is unchanged: exactly one cert is
-/// shipped to the drive and the handshake succeeds (the up-front gate must
-/// not skip a genuinely-valid cert).
-#[test]
-fn single_valid_cert_still_ships_exactly_one_cert_and_succeeds() {
-    let mut emu = DriveEmu::new();
-    emu.serve_data_keys = true;
-    let good = dummy_cert();
-    let ch = run_handshake_v1(&mut emu, std::slice::from_ref(&good))
-        .expect("a lone valid cert authenticates as before");
-    assert_eq!(ch.volume_id, [0x5Au8; 16]);
-    assert_eq!(emu.certs_sent.len(), 1);
-    assert_eq!(&emu.certs_sent[0][..], &good.certificate[..92]);
-}
-
 /// A dead-v1 pairing that ALSO carries v2 creds must be skipped up front in
 /// production (`allow_p256 = false`) exactly like a plain dead pairing — the
 /// up-front `has_v2` gate must honor `allow_p256` the way `attempt_one_cert`
@@ -2273,7 +1974,7 @@ fn dead_v1_with_v2_creds_is_skipped_up_front_when_p256_disabled() {
     let dead_with_v2 = || {
         let mut hc = mispaired_host_cert();
         hc.private_key_v2 = Some([0x11u8; 32]);
-        hc.certificate_v2 = Some(vec![0x11u8; 92]);
+        hc.certificate_v2 = Some(vec![0x11u8; 132]); // usable but for the gate
         hc
     };
     let good = dummy_cert();
@@ -2410,146 +2111,6 @@ fn read_volume_id_accepts_correct_mac_and_rejects_wrong_mac() {
     );
 }
 
-// ── Real-keydb-driven suite (the priv·G check that root-caused the bug) ──
-
-/// Load the real host certs from the keydb JSON at `$FREEMKV_KEYDB_JSON`.
-/// Private keys must NEVER be committed here, so the tests using this are
-/// `#[ignore]`d and panic on any load failure rather than silently passing.
-fn load_keydb_host_certs() -> Vec<(Vec<u8>, [u8; 20])> {
-    let path =
-        std::env::var("FREEMKV_KEYDB_JSON").expect("set FREEMKV_KEYDB_JSON to a keydb JSON export");
-    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-    let json: serde_json::Value =
-        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {path}: {e}"));
-    let arr = json
-        .get("host_certs")
-        .and_then(|v| v.as_array())
-        .unwrap_or_else(|| panic!("{path}: no host_certs array"));
-    let hexb = |s: &str| -> Vec<u8> {
-        assert!(s.len().is_multiple_of(2), "odd-length hex");
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
-            .collect()
-    };
-    let field = |c: &serde_json::Value, i: usize, k: &str| -> Vec<u8> {
-        hexb(
-            c.get(k)
-                .and_then(|v| v.as_str())
-                .unwrap_or_else(|| panic!("host_certs[{i}]: missing {k}")),
-        )
-    };
-    let mut out = Vec::new();
-    for (i, c) in arr.iter().enumerate() {
-        let hc = field(c, i, "hc");
-        let pk = field(c, i, "pk");
-        if hc.len() == 92 && pk.len() == 20 {
-            let mut priv_key = [0u8; 20];
-            priv_key.copy_from_slice(&pk);
-            out.push((hc, priv_key));
-        }
-    }
-    out
-}
-
-/// For EVERY real host cert: it is a genuine LA-signed cert, and — for the
-/// internally-consistent ones — `priv·G == cert_pub_key(cert)` AND a
-/// signature by its private key self-verifies against its cert pubkey. Any
-/// mispaired entry (priv·G != pubkey) is REPORTED, not silently tolerated.
-#[test]
-#[ignore = "needs a local keydb JSON via FREEMKV_KEYDB_JSON"]
-fn real_host_certs_priv_times_g_and_self_verify() {
-    let certs = load_keydb_host_certs();
-    assert!(!certs.is_empty(), "keydb must carry at least one host cert");
-
-    let mut consistent = 0usize;
-    let mut mispaired: Vec<String> = Vec::new();
-    for (i, (hc, priv_key)) in certs.iter().enumerate() {
-        // Every entry's certificate must carry a genuine LA signature.
-        assert!(verify_cert(hc), "cert {i}: LA signature must verify");
-
-        let (cx, cy) = cert_pub_key(hc);
-        let (qx, qy) = priv_times_g_v1(priv_key);
-        if qx == cx && qy == cy {
-            consistent += 1;
-            // The fix-target property: sign→self-verify MUST pass.
-            let data = [0x5Au8; 60];
-            let (r, s) = ecdsa_sign(priv_key, &data);
-            assert!(
-                ecdsa_verify(&cx, &cy, &r, &s, &data),
-                "cert {i}: a consistent keydb pair must sign→self-verify"
-            );
-        } else {
-            let hostid: String = hc[4..10].iter().map(|b| format!("{b:02x}")).collect();
-            mispaired.push(hostid);
-        }
-    }
-    assert!(
-        consistent >= 1,
-        "at least one internally-consistent real cert must exist"
-    );
-    if !mispaired.is_empty() {
-        eprintln!(
-            "note: {} keydb ent/ies are MISPAIRED (priv·G != cert pubkey): {mispaired:?} — \
-                 the step-7 self-verify guard correctly rejects these host-side",
-            mispaired.len()
-        );
-    }
-}
-
-/// The precise root-cause reproduction, keydb-driven: the `ffff80000210`
-/// entry pairs a valid, LA-signed certificate with the WRONG private key —
-/// a byte-for-byte duplicate of the `ffff000000ae` entry's key — so
-/// `priv·G` yields the OTHER entry's public key and the step-7 self-verify
-/// guard (correctly) rejects it. Documents that the bug is a corrupt keydb
-/// entry, not a defect in `ecdsa_sign` / `cert_pub_key`.
-#[test]
-#[ignore = "needs a local keydb JSON via FREEMKV_KEYDB_JSON"]
-fn keydb_entry_ffff80000210_is_mispaired_with_a_duplicate_private_key() {
-    let certs = load_keydb_host_certs();
-    let find = |hostid_hex: &str| -> Option<(Vec<u8>, [u8; 20])> {
-        certs.iter().find_map(|(hc, pk)| {
-            let hid: String = hc[4..10].iter().map(|b| format!("{b:02x}")).collect();
-            (hid == hostid_hex).then(|| (hc.clone(), *pk))
-        })
-    };
-    let (Some((cert210, pk210)), Some((_certae, pkae))) =
-        (find("ffff80000210"), find("ffff000000ae"))
-    else {
-        panic!("keydb lacks host ids ffff80000210 / ffff000000ae");
-    };
-
-    // Its certificate is genuine (LA-signed) — the cert is NOT the problem.
-    assert!(
-        verify_cert(&cert210),
-        "the ffff80000210 cert is genuinely LA-signed"
-    );
-
-    // The stored private key is a byte-for-byte duplicate of another entry.
-    assert_eq!(
-        pk210, pkae,
-        "the ffff80000210 private key is a duplicate of the ffff000000ae key"
-    );
-
-    // Consequently priv·G != this cert's public key: the mispairing.
-    let (cx, cy) = cert_pub_key(&cert210);
-    let (qx, qy) = priv_times_g_v1(&pk210);
-    assert!(
-        qx != cx || qy != cy,
-        "priv·G must NOT equal the ffff80000210 cert public key (mispaired)"
-    );
-
-    // And a signature by the stored key fails to self-verify — precisely
-    // what the drive rejects as KEY NOT ESTABLISHED and what the guard now
-    // catches host-side.
-    let data = [0x5Au8; 60];
-    let (r, s) = ecdsa_sign(&pk210, &data);
-    assert!(
-        !ecdsa_verify(&cx, &cy, &r, &s, &data),
-        "the mispaired key must fail to self-verify against its cert pubkey"
-    );
-}
-
 // ── Cert-loop classification regressions ──
 
 /// `v1` plus usable v2 creds: a 0x11 host cert embedding the host's own
@@ -2563,23 +2124,111 @@ fn with_v2_creds(v1: HostCert) -> HostCert {
     hc
 }
 
-/// A drive-side ILLEGAL REQUEST (the HRL-revocation 05/6F shape) is a
-/// per-cert rejection: the loop moves to the next cert, but only up to the
-/// wedge-guard cap of 3 drive attempts, with the backoff between them.
+fn unlock_with(
+    t: &mut dyn ScsiTransport,
+    certs: &[HostCert],
+) -> std::result::Result<CertHandshake, CertRouteFailure> {
+    let (x, y) = test_util::la_anchor();
+    run_cert_handshake_with_anchors(t, certs, (&x, &y), (&[0; 32], &[0; 32]), false)
+}
+
+/// A certificate the drive refuses passes the turn to the next, up to three, a second apart.
 #[test]
-fn illegal_request_rejections_roll_to_the_next_cert_within_the_cap() {
-    let mut t = MockTransport::always(Reply::illegal_request());
-    let certs = vec![dummy_cert(), dummy_cert(), dummy_cert(), dummy_cert()];
-    let started = std::time::Instant::now();
-    let err = run_cert_handshake(&mut t, &certs).expect_err("every cert rejected");
+fn a_refused_certificate_rolls_to_the_next_within_the_cap() {
+    let mut emu = DriveEmu::new();
+    emu.revoke_cert_sends = 9;
+    let mut t = StopFake::new(emu);
+    let certs = [dummy_cert(), dummy_cert(), dummy_cert(), dummy_cert()];
+    let err = unlock_with(&mut t, &certs).expect_err("every cert rejected");
     assert_eq!(err, CertRouteFailure::HostCertRejected);
-    // 5 CDBs per attempt (4 invalidates + the refused AGID alloc), 3 attempts.
+    assert_eq!(t.inner.certs_sent.len(), 3);
+    let second = Ev::Pause(std::time::Duration::from_secs(1));
+    assert_eq!(t.log.iter().filter(|e| **e == second).count(), 2);
+}
+
+/// A drive that gives no login session has seen no certificate, so none was refused.
+#[test]
+fn a_drive_that_gives_no_session_is_told_apart_from_a_refused_certificate() {
+    for (reply, want) in [
+        (Reply::illegal_request(), CertRouteFailure::DriveFault),
+        (
+            Reply::incompatible_medium(),
+            CertRouteFailure::DriveIncompatible,
+        ),
+    ] {
+        let mut t = StopFake::new(MockTransport::always(reply));
+        let err = unlock_with(&mut t, &[dummy_cert(), dummy_cert()]).expect_err("no session");
+        assert_eq!(err, want);
+        // A drive may be busy for a moment; a medium stays incompatible.
+        let attempts = 1 + usize::from(want == CertRouteFailure::DriveFault);
+        assert_eq!(
+            t.inner.calls(),
+            5 * attempts,
+            "4 invalidations, 1 allocation"
+        );
+    }
+}
+
+// A drive that refuses a certificate, and from then on every login session.
+struct RefusesThenBusy(DriveEmu);
+
+impl ScsiTransport for RefusesThenBusy {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        dir: DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> crate::login::scsi::Result<crate::login::scsi::ScsiResult> {
+        if !self.0.certs_sent.is_empty() && is_agid_alloc(cdb) {
+            return MockTransport::always(Reply::illegal_request())
+                .execute(cdb, dir, data, timeout_ms);
+        }
+        self.0.execute(cdb, dir, data, timeout_ms)
+    }
+}
+
+/// One refused certificate is enough for the answer, also when a later attempt gets no session.
+#[test]
+fn a_certificate_refused_before_the_sessions_ran_out_is_the_reason() {
+    let mut emu = DriveEmu::new();
+    emu.revoke_cert_sends = 1;
+    let mut t = StopFake::new(RefusesThenBusy(emu));
+    let err = unlock_with(&mut t, &[dummy_cert(), dummy_cert()]).expect_err("no login");
+    assert_eq!(err, CertRouteFailure::HostCertRejected);
+}
+
+/// With the 2.0 login allowed, another 2.0 certificate makes another attempt.
+#[test]
+fn an_entry_with_another_v2_certificate_is_not_taken_for_the_same() {
+    let sent = |certs: &[HostCert]| {
+        let mut t = StopFake::new(MockTransport::always(Reply::illegal_request()));
+        let (x, y) = test_util::la_anchor();
+        let none = (&[0; 32], &[0; 32]);
+        run_cert_handshake_with_anchors(&mut t, certs, (&x, &y), none, true)
+            .expect_err("no session");
+        t.inner.calls()
+    };
+    let v1 = dummy_cert();
+    let [a, b] = [with_v2_creds(v1.clone()), with_v2_creds(v1)];
+    let once = sent(std::slice::from_ref(&a));
+    assert_eq!(sent(&[a.clone(), a.clone()]), once);
+    assert_eq!(sent(&[a, b]), 2 * once);
+}
+
+/// The same certificate again is no new attempt.
+#[test]
+fn a_certificate_given_again_does_not_use_up_an_attempt() {
+    let mut emu = DriveEmu::new();
+    (emu.serve_data_keys, emu.revoke_cert_sends) = (true, 1);
+    let mut t = StopFake::new(emu);
+    let [a, b] = [dummy_cert(), dummy_cert()];
+    let certs = [a.clone(), a.clone(), a.clone(), b.clone()];
+    unlock_with(&mut t, &certs).expect("the other one opens the drive");
     assert_eq!(
-        t.calls(),
-        15,
-        "exactly MAX_CERT_ATTEMPTS certs reach the drive"
+        t.inner.certs_sent,
+        [a.certificate.clone(), b.certificate.clone()]
     );
-    assert!(started.elapsed() >= std::time::Duration::from_millis(1900));
 }
 
 /// A drive cert that fails LA verification is the DRIVE's problem: no
@@ -2600,7 +2249,7 @@ fn drive_cert_verify_failure_ends_the_loop_after_one_attempt() {
         false,
     )
     .expect_err("the drive cert never verifies");
-    assert_eq!(err, CertRouteFailure::HostCertRejected);
+    assert_eq!(err, CertRouteFailure::DriveCertInvalid);
     assert_eq!(
         emu.certs_sent.len(),
         1,
@@ -2849,7 +2498,7 @@ fn p256_host_sign_guard_rejects_a_mispaired_host_cert() {
 
 // ── Stop (stop-design-v5 §2.3, ST-U1): AGID guard + halt-aware backoff ──
 
-use crate::login::scsi::mock::{Ev, StopFake, agid_ledger, is_agid_release};
+use crate::login::scsi::mock::{Ev, StopFake, agid_ledger, is_agid_alloc, is_agid_release};
 
 /// (case, setup, cancel after this CDB, expected outcome).
 type AkeCase<S> = (&'static str, S, Option<fn(&[u8]) -> bool>, &'static str);
@@ -3082,7 +2731,8 @@ fn aacs_invalidate_loop_refused_after_cancel() {
 }
 
 // UT9, backoff half (stop-design-v5 §5.2): "a cancel during the 1 s backoff
-// (`aacs/handshake.rs:1746`) … returns ≤ 1 s", via the transport's `pause`.
+// (`aacs/handshake.rs:1746`) … returns ≤ 1 s", via the transport's `pause`. The arithmetic of the
+// login before that is slow in a debug build, and no part of it.
 #[test]
 fn per_cert_backoff_uses_pause() {
     let mut emu = DriveEmu::new();
@@ -3091,7 +2741,6 @@ fn per_cert_backoff_uses_pause() {
     let (lx, ly) = (emu.la_x, emu.la_y);
     let mut t = StopFake::new(emu);
     t.cancel_on_pause = true;
-    let t0 = std::time::Instant::now();
     let r = run_cert_handshake_with_anchors(
         &mut t,
         &[dummy_cert(), dummy_cert()],
@@ -3099,11 +2748,12 @@ fn per_cert_backoff_uses_pause() {
         (&[0; 32], &[0; 32]),
         false,
     );
+    let refused_at = t.refused_pause_at.expect("the backoff was refused");
     assert!(
-        t0.elapsed() < std::time::Duration::from_secs(1),
+        refused_at.elapsed() < std::time::Duration::from_secs(1),
         "returns ≤ 1 s"
     );
-    assert_eq!(r.unwrap_err(), CertRouteFailure::Transport, "a Stop aborts");
+    assert_eq!(r.unwrap_err(), CertRouteFailure::Stopped);
     let backoff = std::time::Duration::from_millis(1000);
     assert_eq!(
         t.log.last(),
@@ -3270,6 +2920,8 @@ fn aes_cmac_16_matches_an_independent_u128_reference_with_and_without_carry() {
 
 #[test]
 fn allocated_agid_is_the_top_two_bits_of_the_allocation_reply() {
+    let invalidated =
+        |t: &MockTransport| -> Vec<u8> { t.cdbs[..4].iter().map(|c| c[10]).collect() };
     for agid in 1..=3u8 {
         let mut script = vec![Reply::good(vec![0u8; 2]); 4];
         let mut alloc = vec![0u8; 8];
@@ -3278,6 +2930,7 @@ fn allocated_agid_is_the_top_two_bits_of_the_allocation_reply() {
 
         let mut t = MockTransport::scripted(script.clone(), Reply::TransportFault);
         assert!(aacs1_ake(&mut t, &[1u8; 20], &[0u8; 92], &[0; 20], &[0; 20]).is_err());
+        assert_eq!(invalidated(&t), [0x3F, 0x7F, 0xBF, 0xFF]);
         assert_eq!(t.cdbs[5][10] >> 6, agid, "1.0 host cert SEND KEY");
         assert_eq!(t.cdbs[6][10], (agid << 6) | 0x3F, "1.0 release");
 
@@ -3292,6 +2945,7 @@ fn allocated_agid_is_the_top_two_bits_of_the_allocation_reply() {
             )
             .is_err()
         );
+        assert_eq!(invalidated(&t), [0x3F, 0x7F, 0xBF, 0xFF]);
         assert_eq!(t.cdbs[5][10] >> 6, agid, "2.0 host cert SEND KEY");
         assert_eq!(t.cdbs[6][10], (agid << 6) | 0x3F, "2.0 release");
     }

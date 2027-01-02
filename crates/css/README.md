@@ -15,8 +15,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut keys = css::DiscKeys::new(&fs, &mut image, None)?;
     let mut sectors = vec![0; 64 * css::SECTOR_LEN];
     for (start, count) in keys.content_ranges() {
-        for lba in (start..start + count).step_by(64) {
-            let n = image.read_sectors(lba, &mut sectors, true)?;
+        let end = start + count;
+        for lba in (start..end).step_by(64) {
+            let part = (end - lba).min(64) as usize * css::SECTOR_LEN;
+            let n = image.read_sectors(lba, &mut sectors[..part], true)?;
             // Some files show only now that they are scrambled: their key is searched for then.
             keys.decrypt_scanning(lba, &mut sectors[..n], None, &mut |spans| {
                 css::crack_rest(&mut image, spans, 64, None)
@@ -65,7 +67,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-All files of one title set share a title key, and another title set usually has another.
+The title files of one set (`VTS_01_1.VOB` to `VTS_01_9.VOB`) share a key. Its menu
+(`VTS_01_0.VOB`), `VIDEO_TS.VOB` and the other sets usually have others.
 `title_key_at` finds the key of the title that starts at a given sector, as players ask for it.
 `descramble_region` handles many packs at once and follows a change of the key. The module `verify`
 tells whether a key from elsewhere fits some packs.

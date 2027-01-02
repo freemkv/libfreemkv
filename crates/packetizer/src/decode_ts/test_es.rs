@@ -38,13 +38,16 @@ impl BitWriter {
     }
     /// rbsp_trailing_bits(): a stop bit then zero alignment.
     pub fn trailing(&mut self) -> Vec<u8> {
-        self.u(1, 1);
+        self.u(1, 1).take()
+    }
+    /// The bytes written, zero-padded to a whole byte.
+    pub fn take(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.bytes)
     }
 }
 
 /// Insert emulation-prevention bytes: `00 00` followed by a byte ≤ 3 gets a `03`.
-pub fn add_epb(rbsp: &[u8]) -> Vec<u8> {
+fn add_epb(rbsp: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rbsp.len() + 8);
     let mut zeros = 0;
     for &b in rbsp {
@@ -56,6 +59,13 @@ pub fn add_epb(rbsp: &[u8]) -> Vec<u8> {
         out.push(b);
     }
     out
+}
+
+// A NAL unit: its header bytes, then the emulation-prevented RBSP.
+fn nal_unit(header: &[u8], w: &mut BitWriter) -> Vec<u8> {
+    let mut nal = header.to_vec();
+    nal.extend(add_epb(&w.trailing()));
+    nal
 }
 
 /// Length-prefix (4 octets) and concatenate NAL units: the IR form of H.264/HEVC.
@@ -79,7 +89,6 @@ pub struct H264Sps {
     pub width_mbs: u32,
     pub height_map_units: u32,
     pub frame_mbs_only: bool,
-    pub log2_max_frame_num: u32,
     pub vui: Option<H264Vui>,
 }
 
@@ -104,13 +113,12 @@ impl Default for H264Sps {
             width_mbs: 120,
             height_map_units: 68,
             frame_mbs_only: true,
-            log2_max_frame_num: 4,
             vui: None,
         }
     }
 }
 
-pub fn hrd(w: &mut BitWriter) {
+fn hrd(w: &mut BitWriter) {
     w.ue(0).u(4, 3).u(4, 5); // cpb_cnt_minus1, bit_rate_scale, cpb_size_scale
     w.ue(2999).ue(9999).flag(false); // bit_rate_value_minus1, cpb_size_value_minus1, cbr
     w.u(5, 23).u(5, 23).u(5, 23).u(5, 24);
@@ -139,7 +147,7 @@ impl H264Sps {
                 }
             }
         }
-        w.ue(self.log2_max_frame_num - 4).ue(self.poc_type);
+        w.ue(0).ue(self.poc_type); // log2_max_frame_num_minus4
         match self.poc_type {
             0 => {
                 w.ue(2);
@@ -187,9 +195,7 @@ impl H264Sps {
                 w.flag(true).ue(0).ue(0).ue(16).ue(16).ue(reorder).ue(dpb);
             }
         }
-        let mut nal = vec![0x67];
-        nal.extend(add_epb(&w.trailing()));
-        nal
+        nal_unit(&[0x67], &mut w)
     }
 }
 
@@ -204,7 +210,7 @@ pub fn h264_slice(
 ) -> Vec<u8> {
     let mut w = BitWriter::default();
     w.ue(first_mb).ue(if idr { 7 } else { 5 }).ue(0);
-    w.u(sps.log2_max_frame_num, frame_num as u64);
+    w.u(4, frame_num as u64);
     if !sps.frame_mbs_only {
         w.flag(field.is_some());
         if let Some(bottom) = field {
@@ -212,9 +218,7 @@ pub fn h264_slice(
         }
     }
     w.u(24, 0); // slice data stand-in: zeros exercise emulation prevention
-    let mut nal = vec![if idr { 0x65 } else { 0x41 }];
-    nal.extend(add_epb(&w.trailing()));
-    nal
+    nal_unit(&[if idr { 0x65 } else { 0x41 }], &mut w)
 }
 
 /// An HEVC SPS NAL (type 33). `ordering`: the (max_dec_pic_buffering_minus1,
@@ -246,9 +250,7 @@ pub fn hevc_sps(max_sub_layers_minus1: u32, ordering: &[(u32, u32, u32)]) -> Vec
         w.ue(dpb).ue(reorder).ue(latency);
     }
     w.u(16, 0);
-    let mut nal = vec![33 << 1, 0x01];
-    nal.extend(add_epb(&w.trailing()));
-    nal
+    nal_unit(&[33 << 1, 0x01], &mut w)
 }
 
 /// An HEVC SPS (R = `reorder`) coded through to `vui_timing_info` (H.265 §7.3.2.2, E.2.1):
@@ -316,9 +318,7 @@ pub fn hevc_sps_vui(reorder: u32, timing: Option<(u32, u32)>, scaling: bool) -> 
         w.u(32, n as u64).u(32, t as u64).flag(false).flag(false);
     }
     w.flag(false).flag(false); // bitstream_restriction, sps_extension
-    let mut nal = vec![33 << 1, 0x01];
-    nal.extend(add_epb(&w.trailing()));
-    nal
+    nal_unit(&[33 << 1, 0x01], &mut w)
 }
 
 /// An HEVC coded slice NAL of `nal_type` (the deriver reads only the type).
@@ -329,50 +329,21 @@ pub fn hevc_slice(nal_type: u8) -> Vec<u8> {
 /// MPEG-2 sequence header + sequence_extension (`low_delay`), frame_rate_code `frc`.
 pub fn mpeg2_seq(frc: u8, low_delay: bool) -> Vec<u8> {
     let mut v = vec![
-        0,
-        0,
-        1,
-        0xB3,
-        0x78,
-        0x04,
-        0x38,
-        0x30 | frc,
-        0xFF,
-        0xFF,
-        0xE0,
-        0x18,
+        0, 0, 1, 0xB3, 0x78, 0x04, 0x38, 0x30, 0xFF, 0xFF, 0xE0, 0x18,
     ];
-    v.extend_from_slice(&[
-        0,
-        0,
-        1,
-        0xB5,
-        0x14,
-        0x8A,
-        0x00,
-        0x01,
-        0x00,
-        (low_delay as u8) << 7,
-    ]);
+    v[7] |= frc;
+    v.extend_from_slice(&[0, 0, 1, 0xB5, 0x14, 0x8A, 0x00, 0x01, 0x00]);
+    v.push((low_delay as u8) << 7);
     v
 }
 
 /// The sequence header alone (MPEG-1 style: no sequence_extension).
 pub fn mpeg1_seq(frc: u8) -> Vec<u8> {
-    vec![
-        0,
-        0,
-        1,
-        0xB3,
-        0x16,
-        0x00,
-        0xF0,
-        0x10 | frc,
-        0xFF,
-        0xFF,
-        0xE0,
-        0x18,
-    ]
+    let mut v = vec![
+        0, 0, 1, 0xB3, 0x16, 0x00, 0xF0, 0x10, 0xFF, 0xFF, 0xE0, 0x18,
+    ];
+    v[7] |= frc;
+    v
 }
 
 /// MPEG-2 picture header (coding type 1 I, 2 P, 3 B) + picture_coding_extension with

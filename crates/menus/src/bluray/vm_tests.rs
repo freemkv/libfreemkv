@@ -510,3 +510,10 @@ fn a_disc_that_refuses_other_regions_keeps_the_pick() {
     program.push(play_pl(800));
     assert_eq!(plays(&[&program], &[], 800), Some(800));
 }
+
+// In region A the programs end without a film, which names no other one.
+#[test]
+fn a_setting_under_which_nothing_plays_keeps_the_pick() {
+    let program = [cmp_imm(EQ, PSR | 20, 1), jump_object(99), play_pl(800)];
+    assert_eq!(plays(&[&program], &[], 800), Some(800));
+}

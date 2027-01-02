@@ -15,34 +15,7 @@
 use super::super::adts::{AdtsParser, adts_frame_len};
 use super::super::mpegaudio::{MpegAudioParser, mpa_frame_len};
 use super::super::{AccessUnit, CodecParser, Packet, pts_to_ns};
-use crate::test_util::pes_packet;
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
-    }
-    fn chance(&mut self, per_mille: u64) -> bool {
-        self.below(1000) < per_mille
-    }
-    fn bytes(&mut self, n: usize) -> Vec<u8> {
-        (0..n).map(|_| self.next() as u8).collect()
-    }
-}
-
-// splitmix64: distinct, well-mixed streams for consecutive seeds.
-fn mix(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    (z ^ (z >> 31)) | 1
-}
+use crate::test_util::{Rng, mix, pes_packet};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Codec {
@@ -129,43 +102,28 @@ fn frame(c: Codec, rng: &mut Rng, id: usize, key: u8, good: bool) -> Truth {
     }
 }
 
-enum Parser {
-    Adts(AdtsParser),
-    Mpeg(MpegAudioParser),
+// The drop counts, which `CodecParser` does not carry.
+trait Counted: CodecParser {
+    fn dropped(&self) -> u64;
+    fn verified(&self) -> u64;
 }
-impl Parser {
-    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
-        match self {
-            Parser::Adts(p) => p.parse(pes),
-            Parser::Mpeg(p) => p.parse(pes),
+macro_rules! counted {
+    ($($parser:ty),*) => {$(
+        impl Counted for $parser {
+            fn dropped(&self) -> u64 {
+                self.frames.tally.dropped_frames()
+            }
+            fn verified(&self) -> u64 {
+                self.frames.tally.verified_dropped()
+            }
         }
-    }
-    fn flush(&mut self) -> Vec<AccessUnit> {
-        match self {
-            Parser::Adts(p) => p.flush(),
-            Parser::Mpeg(p) => p.flush(),
-        }
-    }
-    fn dropped(&self) -> u64 {
-        match self {
-            Parser::Adts(p) => p.dropped_frames(),
-            Parser::Mpeg(p) => p.dropped_frames(),
-        }
-    }
-    fn verified(&self) -> u64 {
-        match self {
-            Parser::Adts(p) => p.verified_dropped(),
-            Parser::Mpeg(p) => p.verified_dropped(),
-        }
-    }
+    )*};
 }
+counted!(AdtsParser, MpegAudioParser);
 
-pub(super) struct Outcome {
-    pub violations: Vec<String>,
-}
-
-pub(super) fn case(seed: u64) -> Outcome {
-    let mut rng = Rng(mix(seed));
+// The invariants the case broke.
+fn case(seed: u64) -> Vec<String> {
+    let mut rng = Rng(mix(seed.wrapping_add(0x9E37_79B9_7F4A_7C15)));
     let codec = if rng.chance(500) {
         Codec::Adts
     } else {
@@ -260,9 +218,9 @@ pub(super) fn case(seed: u64) -> Outcome {
     cuts.push(stream.len());
     cuts.sort();
     cuts.dedup();
-    let mut p = match codec {
-        Codec::Adts => Parser::Adts(AdtsParser::new()),
-        Codec::Mpeg => Parser::Mpeg(MpegAudioParser::new()),
+    let mut p: Box<dyn Counted> = match codec {
+        Codec::Adts => Box::new(AdtsParser::new()),
+        Codec::Mpeg => Box::new(MpegAudioParser::new()),
     };
     let (mut out, mut named, mut need_pts, mut from) = (Vec::new(), Vec::new(), false, 0);
     for &to in &cuts {
@@ -286,8 +244,18 @@ pub(super) fn case(seed: u64) -> Outcome {
     }
     out.extend(p.flush());
     check(
-        &frames, &lost, &times, &named, &frame_at, gaps, min_frame, header, codec, &stream, &out,
-        &p,
+        &frames,
+        &lost,
+        &times,
+        &named,
+        &frame_at,
+        gaps,
+        min_frame,
+        header,
+        codec,
+        &stream,
+        &out,
+        p.as_ref(),
     )
 }
 
@@ -304,8 +272,8 @@ fn check(
     codec: Codec,
     stream: &[u8],
     out: &[AccessUnit],
-    p: &Parser,
-) -> Outcome {
+    p: &dyn Counted,
+) -> Vec<String> {
     let n = frames.len();
     let mut v = Vec::new();
     let ns = |i: usize| pts_to_ns(times[i]);
@@ -509,7 +477,7 @@ fn check(
             ));
         }
     }
-    Outcome { violations: v }
+    v
 }
 
 fn cases() -> u64 {
@@ -523,9 +491,9 @@ fn cases() -> u64 {
 fn resync_properties_hold_on_generated_adts_and_mpeg_streams() {
     let mut failing = Vec::new();
     for c in 0..cases() {
-        let o = case(0x5EED_0000 + c);
-        if !o.violations.is_empty() {
-            failing.push((c, o.violations));
+        let violations = case(0x5EED_0000 + c);
+        if !violations.is_empty() {
+            failing.push((c, violations));
         }
     }
     let shown: Vec<_> = failing.iter().take(3).collect();

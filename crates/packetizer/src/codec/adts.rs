@@ -19,53 +19,33 @@ const ADTS_SAMPLE_RATE_VALID: [u32; 16] = [
 /// Length of the fixed ADTS header without CRC.
 const ADTS_HEADER_BYTES: usize = 7;
 
-/// ADTS header verdict for the packet head.
-enum AdtsVerdict {
-    /// No 12-bit ADTS sync at the head — not an ADTS frame we can validate.
-    NoSync,
-    /// Sync present and the structural fields are legal.
-    Valid,
-    /// Sync present but a field is reserved or the frame length is shorter than its headers.
-    Invalid,
-}
-
-fn adts_verdict(data: &[u8]) -> AdtsVerdict {
+// Frame length of a valid ADTS header, with no parser state touched. `None` without the sync,
+// with a reserved field, or with a frame length shorter than its headers.
+pub(super) fn adts_frame_len(data: &[u8]) -> Option<usize> {
     // Need the full 7-byte fixed+variable header to read frame_length.
     if data.len() < ADTS_HEADER_BYTES {
-        return AdtsVerdict::NoSync;
+        return None;
     }
     // [13818-7 §8.1.1.2] syncword: "The bit string '1111 1111 1111'."
     if data[0] != 0xFF || (data[1] & 0xF0) != 0xF0 {
-        return AdtsVerdict::NoSync;
+        return None;
     }
     // [§8.1.1.2] layer: "Set to '00'." ID: "MPEG identifier, set to '1'" (MPEG-2), where
     // [§7.1 Table 31] profile "3 (reserved)" and [Table 35] "0xc reserved".
     let mpeg2 = data[1] & 0x08 != 0;
     let sr_index = usize::from((data[2] >> 2) & 0x0F);
     if data[1] & 0x06 != 0 || (mpeg2 && (data[2] >> 6 == 3 || sr_index == 0xc)) {
-        return AdtsVerdict::Invalid;
+        return None;
     }
     if ADTS_SAMPLE_RATE_VALID[sr_index] == 0 {
-        return AdtsVerdict::Invalid;
+        return None;
     }
     // [§8.1.1.2] frame_length: "Length of the frame including headers and error_check in
     // bytes", so at least 7, or 9 with the CRC ("protection_absent" '0').
-    let frame_length = declared_len(data);
+    let frame_length =
+        (usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | usize::from(data[5] >> 5);
     let header_bytes = if data[1] & 0x01 == 0 { 9 } else { 7 };
-    if frame_length < header_bytes {
-        return AdtsVerdict::Invalid;
-    }
-    AdtsVerdict::Valid
-}
-
-// [13818-7 §8.1.1.2] frame_length, 13 bits, of a header of at least 7 bytes.
-fn declared_len(d: &[u8]) -> usize {
-    (usize::from(d[3] & 3) << 11) | (usize::from(d[4]) << 3) | usize::from(d[5] >> 5)
-}
-
-// Frame length of a valid ADTS header, with no parser state touched.
-pub(super) fn adts_frame_len(data: &[u8]) -> Option<usize> {
-    matches!(adts_verdict(data), AdtsVerdict::Valid).then(|| declared_len(data))
+    (frame_length >= header_bytes).then_some(frame_length)
 }
 
 // [13818-7 §8.1.1.1] adts_fixed_header(): "does not change from frame to frame." Keyed on its
@@ -151,7 +131,7 @@ pub fn adts_frame(template: [u8; ADTS_HEADER_BYTES], raw: &[u8], blocks: u8) -> 
 }
 
 pub struct AdtsParser {
-    frames: AudioFrames,
+    pub(super) frames: AudioFrames,
     config: Option<Vec<u8>>,
     config_changes: u64,
     // Warned of multi-block frames: with a CRC (dropped), without one (stored whole).
@@ -177,6 +157,7 @@ impl AdtsParser {
                     frame_ns: adts_frame_ns,
                     // [13818-7 §8.1.1.2] frame_length "including headers": at least 7 bytes.
                     min_frame: ADTS_HEADER_BYTES,
+                    min_header: ADTS_HEADER_BYTES,
                     unframed: true,
                 },
             ),
@@ -185,18 +166,6 @@ impl AdtsParser {
             unsupported_warned: [false; 2],
             pid: 0,
         }
-    }
-    /// Access units dropped as undecodable: a lower bound where no later timestamp measured a
-    /// corrupt run (at EOS or a gap), which counts the fewest AUs it allows.
-    pub fn dropped_frames(&self) -> u64 {
-        self.frames.dropped_frames()
-    }
-    #[cfg(test)]
-    pub(crate) fn verified_dropped(&self) -> u64 {
-        self.frames.verified_dropped()
-    }
-    pub fn dropped_duration_ns(&self) -> u64 {
-        self.frames.dropped_duration_ns()
     }
 }
 
@@ -208,9 +177,7 @@ fn adts_header(
     warned: &mut [bool; 2],
     pid: u16,
 ) -> Option<Header> {
-    if !matches!(adts_verdict(data), AdtsVerdict::Valid) {
-        return None;
-    }
+    let bytes = adts_frame_len(data)?;
     let rate_index = (data[2] >> 2) & 15;
     let object_type = (data[2] >> 6) + 1;
     let channels = ((data[2] & 1) << 2) | (data[3] >> 6);
@@ -224,7 +191,6 @@ fn adts_header(
         }
         return None;
     }
-    let bytes = adts_frame_len(data)?;
     if blocks > 0 && data.len() >= bytes && !std::mem::replace(&mut warned[1], true) {
         tracing::warn!(target: "packetizer", pid, "AAC frames hold several raw data blocks; each frame is stored whole, as one access unit");
     }
@@ -334,13 +300,14 @@ impl CodecParser for AdtsParser {
         let mut out = Vec::new();
         if pes.discontinuity {
             // A frame still awaiting its successor is emitted before the gap clears it.
-            out = self.frames.drain_before_gap(ADTS_HEADER_BYTES, |d| {
-                adts_header(d, config, changes, warned, pid)
-            });
+            out = self
+                .frames
+                .drain_before_gap(|d| adts_header(d, config, changes, warned, pid));
         }
-        out.extend(self.frames.parse(pes, ADTS_HEADER_BYTES, |d| {
-            adts_header(d, config, changes, warned, pid)
-        }));
+        out.extend(
+            self.frames
+                .parse(pes, |d| adts_header(d, config, changes, warned, pid)),
+        );
         self.pid = pid;
         out
     }
@@ -348,9 +315,9 @@ impl CodecParser for AdtsParser {
     fn flush(&mut self) -> Vec<AccessUnit> {
         let (config, changes, pid) = (&mut self.config, &mut self.config_changes, self.pid);
         let warned = &mut self.unsupported_warned;
-        let out = self.frames.flush_with(ADTS_HEADER_BYTES, |d| {
-            adts_header(d, config, changes, warned, pid)
-        });
+        let out = self
+            .frames
+            .flush_with(|d| adts_header(d, config, changes, warned, pid));
         if let Some([_, b]) = self.config.as_deref()
             && (b >> 3) & 15 == 0
         {

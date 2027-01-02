@@ -12,42 +12,27 @@ use super::{AccessUnit, CodecParser, Packet};
 // Length of an MPEG audio frame header.
 const MPA_HEADER_BYTES: usize = 4;
 
-/// Decoded validity of a candidate MPEG-audio header.
-enum MpaVerdict {
-    /// No 11-bit sync at the packet head — not a frame we can validate.
-    NoSync,
-    /// Sync present and every field is legal — decodable.
-    Valid,
-    /// Sync present but a field is reserved/invalid — a conformant header parser
-    /// rejects this exactly.
-    Invalid,
-}
-
-// Header-only check (ISO/IEC 11172-3 / 13818-3); ACCEPTS free-format
-// (bitrate_index == 0), NOT the stricter reject a full decoder applies.
-fn mpa_verdict(data: &[u8]) -> MpaVerdict {
+// Header-only check (ISO/IEC 11172-3 / 13818-3): the sync is there and no field is reserved.
+// ACCEPTS free-format (bitrate_index == 0), NOT the stricter reject a full decoder applies.
+fn mpa_valid(data: &[u8]) -> bool {
     if data.len() < MPA_HEADER_BYTES {
-        return MpaVerdict::NoSync;
+        return false;
     }
     let h = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     // [11172-3 §2.4.2.3] syncword: "the bit string '1111 1111 1111'." MPEG 2.5 (not ISO)
     // reuses its last bit as a version bit, so only the first 11 are required here.
     if (h & 0xffe0_0000) != 0xffe0_0000 {
-        return MpaVerdict::NoSync;
+        return false;
     }
     // [11172-3 §2.4.2.3] Layer: "00" reserved; sampling_frequency: '11' reserved;
     // [13818-3 §2.4.2.3] bitrate_index "'1111' forbidden"; version '01' is reserved.
-    if (h & (3 << 19)) == (1 << 19)
-        || (h & (3 << 17)) == 0
-        || (h & (0xf << 12)) == (0xf << 12)
-        || (h & (3 << 10)) == (3 << 10)
-    {
-        return MpaVerdict::Invalid;
-    }
     // bitrate_index == 0 (free format) is NOT rejected: it's a legal, decodable
     // mode (decoder derives frame size from sync spacing); rejecting it would
     // be a false positive on a clean stream.
-    MpaVerdict::Valid
+    (h & (3 << 19)) != (1 << 19)
+        && (h & (3 << 17)) != 0
+        && (h & (0xf << 12)) != (0xf << 12)
+        && (h & (3 << 10)) != (3 << 10)
 }
 
 // [11172-3 §2.4.2.3] bit_rate_index tables (ID '1') and [13818-3 §2.4.2.3] "for ID=0", kbit/s;
@@ -136,7 +121,7 @@ const LAYER_III: u8 = 0b01;
 // slot equals four bytes") and "N = 144 * bit_rate / sampling_frequency." (Layers II/III, one
 // byte); [§2.4.2.3] padding_bit "'1'": "the frame contains an additional slot".
 fn frame_header(data: &[u8], free_size: &mut Option<usize>, eos: bool) -> Option<Header> {
-    if !matches!(mpa_verdict(data), MpaVerdict::Valid) {
+    if !mpa_valid(data) {
         return None;
     }
     let version = (data[1] >> 3) & 3;
@@ -204,7 +189,7 @@ pub fn mpa_frame_len(d: &[u8]) -> Option<usize> {
 }
 
 pub struct MpegAudioParser {
-    frames: AudioFrames,
+    pub(super) frames: AudioFrames,
     // Free-format frame size (without padding), learned from the first sync spacing.
     free_size: Option<usize>,
 }
@@ -228,23 +213,12 @@ impl MpegAudioParser {
                     },
                     // Smallest fixed-rate frame: ID '0' Layer III, 8 kbit/s at 24 kHz, 24 bytes.
                     min_frame: 24,
+                    min_header: MPA_HEADER_BYTES,
                     unframed: false,
                 },
             ),
             free_size: None,
         }
-    }
-    /// Access units dropped as undecodable: a lower bound where no later timestamp measured a
-    /// corrupt run (at EOS or a gap), which counts the fewest AUs it allows.
-    pub fn dropped_frames(&self) -> u64 {
-        self.frames.dropped_frames()
-    }
-    #[cfg(test)]
-    pub(crate) fn verified_dropped(&self) -> u64 {
-        self.frames.verified_dropped()
-    }
-    pub fn dropped_duration_ns(&self) -> u64 {
-        self.frames.dropped_duration_ns()
     }
 }
 impl CodecParser for MpegAudioParser {
@@ -255,23 +229,19 @@ impl CodecParser for MpegAudioParser {
             let free_size = &mut self.free_size;
             out = self
                 .frames
-                .drain_before_gap(MPA_HEADER_BYTES, |d| frame_header(d, free_size, true));
+                .drain_before_gap(|d| frame_header(d, free_size, true));
             self.free_size = None;
         }
         let free_size = &mut self.free_size;
         out.extend(
             self.frames
-                .parse(pes, MPA_HEADER_BYTES, |d| frame_header(d, free_size, false)),
+                .parse(pes, |d| frame_header(d, free_size, false)),
         );
         out
     }
     fn flush(&mut self) -> Vec<AccessUnit> {
         let free_size = &mut self.free_size;
-        self.frames
-            .flush_with(MPA_HEADER_BYTES, |d| frame_header(d, free_size, true))
-    }
-    fn codec_private(&self) -> Option<Vec<u8>> {
-        None
+        self.frames.flush_with(|d| frame_header(d, free_size, true))
     }
 
     fn lost_units(&self) -> u64 {

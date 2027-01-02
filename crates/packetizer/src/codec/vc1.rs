@@ -194,11 +194,6 @@ fn private_part(unit: &[u8]) -> &[u8] {
     &unit[..unit.len().min(MAX_PRIVATE_HEADER)]
 }
 
-// A first sequence header without a resolution gives way to the first that has one.
-fn has_resolution(sh: &[u8]) -> bool {
-    parse_vc1_resolution(sh).is_some()
-}
-
 impl CodecParser for Vc1Parser {
     fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         super::parse_cloned(self, pes)
@@ -221,8 +216,6 @@ impl CodecParser for Vc1Parser {
         let mut redefined_seq: Option<Vec<u8>> = None;
         let mut redefined_ep: Option<Vec<u8>> = None;
 
-        // Scan for start codes (00 00 01 XX), reusing the shared SIMD-backed
-        // scanner rather than a hand-rolled byte-by-byte loop.
         let data = &pes.data;
         let mut i = 0;
         while let Some(pos) = find_start_code(data, i) {
@@ -233,7 +226,9 @@ impl CodecParser for Vc1Parser {
             match sc_type {
                 SC_SEQUENCE_HEADER => {
                     let sh = header_unit(data, pos);
-                    if (self.seq).handle("vc1", sh, has_resolution, &mut self.oversized_warned) {
+                    // A first header without a resolution gives way to the first with one.
+                    let usable = |sh: &[u8]| parse_vc1_resolution(sh).is_some();
+                    if (self.seq).handle("vc1", sh, usable, &mut self.oversized_warned) {
                         redefined_seq = Some(sh.to_vec());
                     }
                     opens = true;
@@ -407,11 +402,7 @@ pub(crate) fn parse_vc1_resolution(sh: &[u8]) -> Option<(u32, u32)> {
     // ×2 both are always >= 2. Only the upper bound can fail.
     let w = coded_width * 2;
     let h = coded_height * 2;
-    if w <= 8192 && h <= 8192 {
-        Some((w, h))
-    } else {
-        None
-    }
+    (w <= 8192 && h <= 8192).then_some((w, h))
 }
 
 // WMV3 is VC-1 Simple/Main profile: no start codes and no sequence header (SMPTE 421M), so only

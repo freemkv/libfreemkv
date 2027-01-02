@@ -1312,3 +1312,28 @@ fn blank_file_entries_do_not_end_the_range_walks() {
     (fs_of(0, 1, files.clone()).metadata_sector_ranges(&mut r)).expect("the read-ahead");
     (stream_fs(files).non_stream_ranges(&mut r)).expect("the staging");
 }
+
+// Without a metadata partition the lists of the folders are added one by one. One that does not
+// read is left out, and a drive that gives no answer for many ends the walk.
+#[test]
+fn folders_that_do_not_read_are_left_out_of_the_ranges() {
+    for (count, fits) in [(3, true), (40, false)] {
+        let folders = (100..100 + count).map(|i| listed_dir(&format!("D{i}"), i, Vec::new()));
+        let fs = fs_of(0, 0, folders.collect());
+        let at: Vec<u32> = (100..100 + count).collect();
+        let mut src = FaultyDisc::new(GenReader::new(0), &at, Fault::NoAnswer, 0);
+        let (got, events) = crate::testlog::capture(|| fs.metadata_sector_ranges(&mut src));
+        assert_eq!(got.is_ok(), fits, "{count}: {got:?}");
+        assert!(src.failures <= 9, "{count}: {}", src.failures);
+        let warned = (events.iter()).any(|e| e.level == tracing::Level::WARN && e.target == "udf");
+        assert!(warned, "{events:?}");
+    }
+}
+
+// A reader that does not say what an error means: the sector is bad, and the rest is read.
+#[test]
+fn an_error_means_a_bad_sector_where_the_reader_says_nothing() {
+    let image = Image::new(std::io::Cursor::new(Vec::<u8>::new())).expect("image");
+    let error = std::io::Error::other("unknown");
+    assert_eq!(image.fault(&error), Fault::Sector);
+}

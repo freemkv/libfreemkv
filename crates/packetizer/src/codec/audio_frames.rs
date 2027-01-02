@@ -59,6 +59,8 @@ pub(super) struct SyncSpec {
     pub frame_ns: fn(&[u8]) -> Option<u64>,
     /// Smallest legal frame in bytes: the I2 bound on the AUs a run's bytes can hold.
     pub min_frame: usize,
+    /// Bytes `header` and `frame_len` need to judge a frame.
+    pub min_header: usize,
     /// Packets may hold raw access units with no header (AAC). MPEG audio has no such form.
     pub unframed: bool,
 }
@@ -126,7 +128,7 @@ pub(super) struct AudioFrames {
     // I3 backstop: the last emitted frame's stream key, PTS and duration.
     emitted: Option<(u32, i64, u64)>,
     backstop_logged: bool,
-    tally: DropTally,
+    pub(super) tally: DropTally,
 }
 
 impl AudioFrames {
@@ -155,27 +157,13 @@ impl AudioFrames {
         }
     }
 
-    /// Access units dropped as undecodable. A lower bound where no later timestamp measured
-    /// a run (EOS, a gap): such a run counts the fewest AUs it allows (I5).
-    pub fn dropped_frames(&self) -> u64 {
-        self.tally.dropped_frames()
-    }
     /// Access units lost to damage.
     pub fn lost_units(&self) -> u64 {
         self.tally.lost_units()
     }
-    pub fn dropped_duration_ns(&self) -> u64 {
-        self.tally.dropped_duration_ns()
-    }
-    #[cfg(test)]
-    pub fn verified_dropped(&self) -> u64 {
-        self.tally.verified_dropped()
-    }
-
     pub fn parse(
         &mut self,
         pes: &Packet,
-        min_header: usize,
         header: impl FnMut(&[u8]) -> Option<Header>,
     ) -> Vec<AccessUnit> {
         let facts = PesFacts::of(pes);
@@ -213,7 +201,7 @@ impl AudioFrames {
         if headless && self.sync.unframed {
             self.raw_packets += 1;
             self.tally.record_kept();
-            let pts_ns = facts.presentation_ns().unwrap_or(self.next_pts);
+            let pts_ns = facts.pts_ns.unwrap_or(self.next_pts);
             self.next_pts = pts_ns;
             return vec![AccessUnit {
                 pts_ns,
@@ -233,7 +221,7 @@ impl AudioFrames {
         if self.buf.len().saturating_add(pes.data.len()) > MAX_BUFFERED {
             self.clear_buf();
             self.tally.record_drop(
-                facts.presentation_ns().unwrap_or(self.next_pts),
+                facts.pts_ns.unwrap_or(self.next_pts),
                 0,
                 pes.data.len(),
                 "buffer-limit",
@@ -242,10 +230,10 @@ impl AudioFrames {
         }
         self.buf.push_with(data, facts);
         // Nothing the waiting lock needs has come: do not search the held bytes again.
-        if self.hold && facts.presentation_ns().is_none() && self.buf.len() <= MAX_HOLD {
+        if self.hold && facts.pts_ns.is_none() && self.buf.len() <= MAX_HOLD {
             return Vec::new();
         }
-        self.frame_buffered(min_header, false, header)
+        self.frame_buffered(false, header)
     }
 
     // Offset of the first sync whose frame is chained to the next one or ends the packet.
@@ -271,7 +259,7 @@ impl AudioFrames {
     // Stamp the unit at `consumed`: a new PES timestamp re-anchors the running clock.
     fn anchor_at(&mut self, consumed: usize) -> PesFacts {
         let facts = self.buf.facts_at(consumed);
-        if let Some(pts) = facts.presentation_ns()
+        if let Some(pts) = facts.pts_ns
             && self.anchor != Some(pts)
         {
             self.anchor = Some(pts);
@@ -286,11 +274,11 @@ impl AudioFrames {
     // lock waits until it can be placed (I3).
     fn frame_buffered(
         &mut self,
-        min_header: usize,
         eos: bool,
         mut header: impl FnMut(&[u8]) -> Option<Header>,
     ) -> Vec<AccessUnit> {
         self.hold = false;
+        let min_header = self.sync.min_header;
         let mut frames = Vec::new();
         let mut consumed = 0;
         // Bytes that may be searched for twin candidates, so crafted input stays linear.
@@ -302,7 +290,15 @@ impl AudioFrames {
         while self.buf.len() - consumed >= min_header {
             let data = &self.buf.as_slice()[consumed..];
             let sync = self.sync.may_sync(data);
-            let Some(chained) = self.chains(data, min_header, eos) else {
+            // Outside a resync every header stands. After a gap every header may lie in the
+            // carried fragment's payload, even at the PES's first byte: the first frame chains
+            // like a resync lock.
+            let chained = if self.resync.is_none() && !self.unlocked {
+                Some(true)
+            } else {
+                self.locks(data, eos)
+            };
+            let Some(chained) = chained else {
                 break;
             };
             let (twin, veto) = self.coterminal(data, consumed, &mut twin_budget);
@@ -311,7 +307,7 @@ impl AudioFrames {
             }
             let data = &self.buf.as_slice()[consumed..];
             let chained = chained && !twin;
-            if chained && self.false_length(data, min_header, eos, &mut length_budget) {
+            if chained && self.false_length(data, eos, &mut length_budget) {
                 self.skip_byte(consumed, sync);
                 consumed += 1;
                 continue;
@@ -430,20 +426,11 @@ impl AudioFrames {
         (false, None)
     }
 
-    // Outside a resync every header stands. Inside one, a frame counts if a valid header
-    // follows it, or if it matches the last good frame's fixed header and ends at a sync-shaped
-    // (corrupt) header or at EOS. `None` waits for more bytes. Pure: no parser state is touched.
-    fn chains(&self, data: &[u8], min_header: usize, eos: bool) -> Option<bool> {
-        // After a gap every header may lie in the carried fragment's payload, even at the PES's
-        // first byte: the first frame chains like a resync lock.
-        if self.resync.is_none() && !self.unlocked {
-            return Some(true);
-        }
-        self.locks(data, min_header, eos)
-    }
-
-    // The chain rule of a lock. `None` waits for more bytes. Pure: no parser state is touched.
-    fn locks(&self, data: &[u8], min_header: usize, eos: bool) -> Option<bool> {
+    // The chain rule of a lock: a frame counts if a valid header follows it, or if it matches
+    // the last good frame's fixed header and ends at a sync-shaped (corrupt) header or at EOS.
+    // `None` waits for more bytes. Pure: no parser state is touched.
+    fn locks(&self, data: &[u8], eos: bool) -> Option<bool> {
+        let min_header = self.sync.min_header;
         let Some(n) = (self.sync.frame_len)(data) else {
             return Some(false);
         };
@@ -481,7 +468,7 @@ impl AudioFrames {
     // Outside a run: the header's length is false if a frame of the stream that would lock
     // starts inside it. Looked for only in doubt: no sync where the frame ends, or, with no
     // more data coming, an end past the data.
-    fn false_length(&self, data: &[u8], min_header: usize, eos: bool, budget: &mut usize) -> bool {
+    fn false_length(&self, data: &[u8], eos: bool, budget: &mut usize) -> bool {
         if self.resync.is_some() || self.unlocked {
             return false;
         }
@@ -535,8 +522,8 @@ impl AudioFrames {
             };
             if ours(i + m).and_then(self.sync.frame_len).is_some()
                 || (eos
-                    && data.len() < i + m + min_header
-                    && self.locks(d, min_header, true) == Some(true))
+                    && data.len() < i + m + self.sync.min_header
+                    && self.locks(d, true) == Some(true))
             {
                 return true;
             }
@@ -556,7 +543,7 @@ impl AudioFrames {
     fn skip_byte(&mut self, consumed: usize, sync: bool) {
         let due = std::mem::take(&mut self.header_due);
         if let Some(r) = &self.resync
-            && let Some(p) = self.buf.facts_at(consumed).presentation_ns()
+            && let Some(p) = self.buf.facts_at(consumed).pts_ns
             && self.anchor != Some(p)
             && r.mid != Some(p)
         {
@@ -572,11 +559,7 @@ impl AudioFrames {
             }
         }
         if self.anchor.is_none() {
-            self.gap_pts = self
-                .buf
-                .facts_at(consumed)
-                .presentation_ns()
-                .or(self.gap_pts);
+            self.gap_pts = self.buf.facts_at(consumed).pts_ns.or(self.gap_pts);
         }
         if self.resync.is_none() && (sync || due) {
             let before = self.anchor;
@@ -649,7 +632,7 @@ impl AudioFrames {
         let fresh = self
             .buf
             .facts_at(consumed)
-            .presentation_ns()
+            .pts_ns
             .filter(|&p| self.anchor != Some(p) && r.mid != Some(p));
         let next = self
             .buf
@@ -777,7 +760,7 @@ impl AudioFrames {
                 .record_collateral_drop(p.stamp, dur as i64, 0, "resync-lost");
         }
         let facts = self.buf.facts_at(consumed);
-        if let Some(pts) = facts.presentation_ns() {
+        if let Some(pts) = facts.pts_ns {
             self.anchor = Some(pts);
         }
         self.next_pts = p.stamp;
@@ -826,10 +809,9 @@ impl AudioFrames {
     // data coming (as at EOS), then drop the rest.
     pub fn drain_before_gap(
         &mut self,
-        min_header: usize,
         header: impl FnMut(&[u8]) -> Option<Header>,
     ) -> Vec<AccessUnit> {
-        let frames = self.frame_buffered(min_header, true, header);
+        let frames = self.frame_buffered(true, header);
         self.clear_buf();
         frames
     }
@@ -842,12 +824,8 @@ impl AudioFrames {
 
     // EOS: frame what `header` can size now that no more data is coming, then drop the
     // rest. A trailing partial syncframe is not decodable; never manufacture one.
-    pub fn flush_with(
-        &mut self,
-        min_header: usize,
-        header: impl FnMut(&[u8]) -> Option<Header>,
-    ) -> Vec<AccessUnit> {
-        let frames = self.frame_buffered(min_header, true, header);
+    pub fn flush_with(&mut self, header: impl FnMut(&[u8]) -> Option<Header>) -> Vec<AccessUnit> {
+        let frames = self.frame_buffered(true, header);
         self.settle_run();
         // Data came, and never a frame or a fault: say so rather than end silently.
         if self.framed

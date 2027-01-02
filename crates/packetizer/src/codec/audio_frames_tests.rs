@@ -1,28 +1,31 @@
 use super::*;
-use crate::test_util::pes_packet;
+use crate::test_util::{make_pes, pes_packet};
 
-// L044: once poisoned, later drops are collateral; they must not add to the verified count.
+// A spec no header ever matches.
+fn no_frame_spec() -> SyncSpec {
+    SyncSpec {
+        mask: 0xf0,
+        frame_len: |_| None,
+        fixed: |_| 0,
+        frame_ns: |_| None,
+        min_frame: 7,
+        min_header: 7,
+        unframed: true,
+    }
+}
+
+// Once poisoned, later drops are collateral; they must not add to the verified count.
 #[test]
 fn drops_after_poison_are_collateral() {
-    let mut af = AudioFrames::new(
-        "test",
-        SyncSpec {
-            mask: 0xf0,
-            frame_len: |_| None,
-            fixed: |_| 0,
-            frame_ns: |_| None,
-            min_frame: 7,
-            unframed: true,
-        },
-    );
+    let mut af = AudioFrames::new("test", no_frame_spec());
     while !af.tally.is_poisoned() {
         af.tally.record_drop(0, 0, 1, "bad");
     }
     let verified = af.tally.verified_dropped();
     let pes = pes_packet(0x1100, Some(0), vec![0xFF; 16]);
-    assert!(af.parse(&pes, 7, |_| None).is_empty());
+    assert!(af.parse(&pes, |_| None).is_empty());
     assert_eq!(
-        af.dropped_frames(),
+        af.tally.dropped_frames(),
         verified + 1,
         "the poisoned PES is counted"
     );
@@ -40,6 +43,7 @@ fn a_veto_does_not_outlive_its_buffer() {
             fixed: |_| 0,
             frame_ns: |_| Some(1000),
             min_frame: 4,
+            min_header: 4,
             unframed: true,
         },
     );
@@ -50,7 +54,7 @@ fn a_veto_does_not_outlive_its_buffer() {
         discontinuity: true,
         ..pes_packet(0x1100, Some(0), frame.repeat(2))
     };
-    let frames = af.parse(&pes, 4, |d| {
+    let frames = af.parse(&pes, |d| {
         (d[..2] == [0xFF, 0xF1]).then_some(Header {
             bytes: 16,
             skip: 0,
@@ -93,10 +97,6 @@ fn adts(len: usize, rate: u8) -> Vec<u8> {
     f
 }
 
-fn packet(data: Vec<u8>, pts: Option<i64>) -> Packet {
-    pes_packet(0x1100, pts, data)
-}
-
 // Work bound: a lock waiting for a timestamp is not searched again for each small packet.
 #[test]
 fn a_lock_waiting_for_a_timestamp_is_not_searched_again() {
@@ -115,11 +115,11 @@ fn a_lock_waiting_for_a_timestamp_is_not_searched_again() {
     let mut parser = crate::codec::adts::AdtsParser::new();
     MARK_WORK.with(|c| c.set(0));
     TWIN_BYTES.with(|c| c.set(0));
-    let mut f = parser.parse(&packet(first, Some(0)));
+    let mut f = parser.parse(&make_pes(first, Some(0)));
     for &b in &trickle {
-        f.extend(parser.parse(&packet(vec![b], None)));
+        f.extend(parser.parse(&make_pes(vec![b], None)));
     }
-    f.extend(parser.parse(&packet(good, Some(14 * SLOT))));
+    f.extend(parser.parse(&make_pes(good, Some(14 * SLOT))));
     f.extend(parser.flush());
     let work = MARK_WORK.with(|c| c.get());
     let searched = TWIN_BYTES.with(|c| c.get());
@@ -147,9 +147,9 @@ fn lock_placement_work_is_bounded() {
     let fed = 3 * good.len() + refused.len();
     let mut parser = crate::codec::adts::AdtsParser::new();
     WALKED.with(|c| c.set(0));
-    parser.parse(&packet(good.repeat(2), Some(0)));
-    parser.parse(&packet(refused, None));
-    parser.parse(&packet(good, Some(90_000)));
+    parser.parse(&make_pes(good.repeat(2), Some(0)));
+    parser.parse(&make_pes(refused, None));
+    parser.parse(&make_pes(good, Some(90_000)));
     let walked = WALKED.with(|c| c.get());
     assert!(walked > 0, "the fixture must reach the walk");
     assert!(
@@ -160,17 +160,7 @@ fn lock_placement_work_is_bounded() {
 
 #[test]
 fn lost_slots_are_claimed_once() {
-    let mut af = AudioFrames::new(
-        "test",
-        SyncSpec {
-            mask: 0xf0,
-            frame_len: |_| None,
-            fixed: |_| 0,
-            frame_ns: |_| None,
-            min_frame: 7,
-            unframed: true,
-        },
-    );
+    let mut af = AudioFrames::new("test", no_frame_spec());
     af.last_frame = Some((100, 1000));
     af.unpinned = (6993, 0);
     for _ in 0..2 {
@@ -184,7 +174,7 @@ fn lost_slots_are_claimed_once() {
         af.end_run(0, p);
     }
     // No more than the bytes of both runs hold.
-    let dropped = af.dropped_frames();
+    let dropped = af.tally.dropped_frames();
     assert!(dropped <= 7007 / 7 + 2, "{dropped}");
 }
 
@@ -207,7 +197,7 @@ fn twin_search_charges_free_format_headers() {
     }
     let len = data.len();
     let mut parser = crate::codec::mpegaudio::MpegAudioParser::new();
-    let mut pes = packet(data, Some(0));
+    let mut pes = make_pes(data, Some(0));
     pes.discontinuity = true;
     TWIN_BYTES.with(|c| c.set(0));
     parser.parse(&pes);
@@ -250,12 +240,13 @@ fn search_within_budget(unframed: bool) {
             fixed: |d| u32::from(u16::from_be_bytes([d[2], d[3]])),
             frame_ns: |_| Some(1000),
             min_frame: 6,
+            min_header: 6,
             unframed,
         },
     );
     let pes = pes_packet(0x1100, Some(0), data);
     LENGTH_BYTES.with(|c| c.set(0));
-    af.parse(&pes, 6, |d| {
+    af.parse(&pes, |d| {
         (d.len() >= 6).then(|| Header {
             bytes: usize::from(u16::from_be_bytes([d[4], d[5]])),
             skip: 0,

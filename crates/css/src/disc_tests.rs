@@ -106,12 +106,25 @@ fn same_owner_retry_cadence_includes_clear_sectors() {
 
 #[test]
 fn equal_key_bytes_do_not_merge_different_owners() {
-    let wire = false_positive_scrambled_pack().to_vec();
-    let mut css = disc_keys(&[&[(10, 1)], &[(11, 1)]]);
-    let mut buf = [wire.clone(), wire].concat();
+    let mut css = disc_keys(&[&[(10, 2)], &[(12, 2)]]);
+    let mut buf = false_positive_scrambled_pack().repeat(4);
     RECRACK_ATTEMPTS.with(|c| c.set(0));
     css.decrypt(10, &mut buf, &mut Some(A)).unwrap();
-    assert_eq!(RECRACK_ATTEMPTS.with(|c| c.get()), 2);
+    // Two for each owner: its first false crib, and its last when its run ends. One run of four
+    // would make three.
+    assert_eq!(RECRACK_ATTEMPTS.with(|c| c.get()), 4);
+}
+
+// A caller may ask for the count after many reads.
+#[test]
+fn lost_packs_are_counted_until_they_are_taken() {
+    let foreign = checkable_sectors(&C, 1, 2).0;
+    let mut css = disc_keys(&[&[(10, 2)]]);
+    for at in [10, 11] {
+        css.decrypt(at, &mut foreign.clone(), &mut None).unwrap();
+    }
+    assert_eq!(css.take_unopened(), 2);
+    assert_eq!(css.take_unopened(), 0);
 }
 
 #[test]

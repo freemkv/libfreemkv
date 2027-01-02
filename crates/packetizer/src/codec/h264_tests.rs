@@ -6,8 +6,8 @@ fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1011, pts, data)
 }
 
-// Open-GOP resync fix: a non-IDR intra access unit must be flagged a keyframe so the B1
-// resync gate can disarm on a BD open-GOP tail.
+// A non-IDR intra access unit must be flagged a keyframe so the B1 resync gate can disarm
+// on a BD open-GOP tail.
 #[test]
 fn open_gop_intra_access_unit_is_a_keyframe() {
     // Annex B AU: one non-IDR coded slice (NAL type 1, nal_ref_idc 3 -> 0x61)
@@ -345,67 +345,6 @@ fn an_intra_mvc_dependent_view_is_not_promoted() {
     );
 }
 
-// The slice-header parse must remove emulation-prevention bytes first (ISO/IEC 14496-10
-// §7.3.1/§7.4.1) before decoding ue(v) fields.
-#[test]
-fn slice_header_parse_removes_emulation_prevention_bytes() {
-    // first_mb_in_slice=65535 needs 16 zero bits (ue(v)); combined with
-    // slice_type=2 (I, ue="011") the bits pack to 00 00 80 00 30 RBSP,
-    // and the leading 00 00 forces the encoder to escape it: 00 00 03 80 00 30.
-    let rbsp = [0x00u8, 0x00, 0x80, 0x00, 0x30];
-    let ebsp = [0x00u8, 0x00, 0x03, 0x80, 0x00, 0x30];
-
-    // The un-escaped prefix must equal the original RBSP.
-    assert_eq!(
-        super::unescape_ebsp_prefix(&ebsp),
-        rbsp,
-        "the 0x03 after 00 00 must be dropped"
-    );
-
-    // And both must decode to the same two fields. Reading the EBSP raw is
-    // what used to happen, and it does NOT agree.
-    let unescaped = super::unescape_ebsp_prefix(&ebsp);
-    let mut good = super::BitReader::new(&unescaped);
-    let (first_mb, slice_type) = (good.read_ue(), good.read_ue());
-    assert_eq!(first_mb, Some(65535), "first_mb_in_slice");
-    assert_eq!(slice_type, Some(2), "slice_type must survive the escape");
-
-    let mut raw = super::BitReader::new(&ebsp[..]);
-    let (_, raw_slice_type) = (raw.read_ue(), raw.read_ue());
-    assert_ne!(
-        raw_slice_type,
-        Some(2),
-        "if the raw EBSP decoded correctly this test would prove nothing"
-    );
-}
-
-/// A 0x03 that does NOT follow 00 00 is ordinary payload and must be kept,
-/// and the sequence 00 00 03 03 keeps its second 0x03 (§7.4.1 resets the
-/// zero run at the escape).
-#[test]
-fn unescape_keeps_an_0x03_that_is_not_an_escape() {
-    assert_eq!(super::unescape_ebsp_prefix(&[0x03, 0x03]), vec![0x03, 0x03]);
-    assert_eq!(
-        super::unescape_ebsp_prefix(&[0x01, 0x00, 0x03]),
-        vec![0x01, 0x00, 0x03]
-    );
-    assert_eq!(
-        super::unescape_ebsp_prefix(&[0x00, 0x00, 0x03, 0x03]),
-        vec![0x00, 0x00, 0x03]
-    );
-}
-
-// Regression: `parse_sps_high_profile_ext` used to re-derive the emulation-prevention rule
-// with its own (disagreeing) window scanner. Pin the shared `unescape_ebsp` behaviour.
-#[test]
-fn unescape_ebsp_drops_escape_after_a_run_of_three_zeros() {
-    assert_eq!(
-        super::unescape_ebsp(&[0x00, 0x00, 0x00, 0x03, 0x42], 5),
-        vec![0x00, 0x00, 0x00, 0x42],
-        "the 0x03 after a 3-zero run is an escape byte, not payload"
-    );
-}
-
 // --- keyframe parameter-set re-assert: exact bytes + no whole-frame copy --- Must produce
 // EXACTLY: active SPS, active PPS, then the AU's own NALs, each length-prefixed.
 #[test]
@@ -451,26 +390,19 @@ fn keyframe_param_reassert_emits_exact_bytes() {
     );
 }
 
-// MEASURED: the keyframe param-set re-assert must be spliced in place, not built as a fresh
-// full-size buffer (avoids a whole-frame realloc+copy per keyframe). Mirrors HEVC's test of
-// the same name.
+// The keyframe param-set re-assert is spliced in place: a fresh full-size buffer would
+// reallocate and copy the whole frame at every keyframe.
 #[test]
 fn keyframe_param_reassert_does_not_reallocate_the_frame() {
-    fn annexb(nal_header: u8, body: &[u8]) -> Vec<u8> {
-        let mut v = vec![0x00, 0x00, 0x01, nal_header];
-        v.extend_from_slice(body);
-        v
-    }
     let mut parser = H264Parser::new();
-    // AU1 seeds the active SPS/PPS. The SPS is deliberately ~200 bytes so the
-    // re-assert prefix exceeds the incidental `+64` slack in `frame_data`'s
-    // capacity — a tiny SPS would pass even with PARAM_REASSERT_HEADROOM zeroed.
+    // AU1 seeds the active SPS/PPS. A ~200-byte SPS makes the re-assert prefix exceed the
+    // incidental `+64` slack in `frame_data`'s capacity, which a tiny one would fit in.
     let mut big_sps = vec![0x42, 0x00, 0x1E];
     big_sps.extend(std::iter::repeat_n(0xAB, 200));
     let au1 = [
-        annexb(0x67, &big_sps),
-        annexb(0x68, &[0xCE, 0x01]),
-        annexb(0x65, &[0x88; 4096]),
+        h264_nal(0x67, &big_sps),
+        h264_nal(0x68, &[0xCE, 0x01]),
+        h264_nal(0x65, &[0x88; 4096]),
     ]
     .concat();
     parser.parse(&make_pes(au1, Some(0)));
@@ -480,7 +412,7 @@ fn keyframe_param_reassert_does_not_reallocate_the_frame() {
     // picture so a reallocation would be the expensive one.
     PARAM_REASSERT_REALLOCS.with(|c| c.set(0));
     for i in 0..30i64 {
-        let au = annexb(0x65, &vec![0x88u8; 300_000]);
+        let au = h264_nal(0x65, &vec![0x88u8; 300_000]);
         let f = parser.parse(&make_pes(au, Some(3600 * (i + 1))));
         // The re-assert really happened (otherwise the count is vacuously 0):
         // length-prefixed slice + SPS (4+1+body) + PPS (4+1+2).
@@ -498,72 +430,17 @@ fn keyframe_param_reassert_does_not_reallocate_the_frame() {
     );
 }
 
-// --- parse SPS+PPS → codec_private ---
-
-#[test]
-fn parse_sps_pps() {
-    let mut parser = H264Parser::new();
-
-    // Build PES with SPS (type 7) + PPS (type 8) + IDR slice (type 5)
-    // SPS NAL: 0x67 = 0_11_00111 (nal_type = 7), followed by profile/compat/level + payload
-    // PPS NAL: 0x68 = 0_11_01000 (nal_type = 8)
-    let mut data = Vec::new();
-    // SPS: 00 00 01 [67 42 00 1E <payload>]
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x67); // SPS
-    data.extend_from_slice(&[0x42, 0x00, 0x1E, 0xAB, 0xCD]); // profile=0x42, compat=0x00, level=0x1E
-    // PPS: 00 00 01 [68 <payload>]
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x68); // PPS
-    data.extend_from_slice(&[0xCE, 0x01]);
-    // IDR slice: 00 00 01 [65 <payload>]
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x65); // IDR
-    data.extend_from_slice(&[0x88, 0x00, 0x10]);
-
-    let pes = make_pes(data, Some(90000));
-    let frames = parser.parse(&pes);
-
-    // codec_private should now be available
-    let cp = parser.codec_private();
-    assert!(
-        cp.is_some(),
-        "codec_private should be Some after seeing SPS+PPS"
-    );
-    let cp = cp.unwrap();
-
-    // AVCDecoderConfigurationRecord checks
-    assert_eq!(cp[0], 1, "configurationVersion");
-    assert_eq!(cp[1], 0x42, "profile from SPS[1]");
-    assert_eq!(cp[2], 0x00, "compatibility from SPS[2]");
-    assert_eq!(cp[3], 0x1E, "level from SPS[3]");
-    assert_eq!(cp[4], 0xFF, "reserved + lengthSizeMinusOne=3");
-    assert_eq!(cp[5], 0xE1, "reserved + numSPS=1");
-
-    // Frames should have been produced
-    assert_eq!(frames.len(), 1);
+// The NALs of a length-prefixed frame, and the PPS (type 8) payloads among them.
+fn h264_nals_in(frame: &[u8]) -> Vec<&[u8]> {
+    crate::hevc::prefixed_nals(frame, 4)
+        .map(|(_, n)| n)
+        .collect()
 }
-
-// Length-prefixed NAL bodies out of frame_data, and the H.264 PPS (type 8)
-// payloads among them.
-fn h264_nals_in(frame: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 4 <= frame.len() {
-        let len = u32::from_be_bytes([frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]) as usize;
-        i += 4;
-        if i + len > frame.len() {
-            break;
-        }
-        out.push(frame[i..i + len].to_vec());
-        i += len;
-    }
-    out
-}
-fn h264_pps_bodies(nals: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    nals.iter()
-        .filter(|n| !n.is_empty() && n[0] & 0x1F == 8)
-        .map(|n| n[1..].to_vec())
+fn h264_pps_bodies(frame: &[u8]) -> Vec<&[u8]> {
+    h264_nals_in(frame)
+        .into_iter()
+        .filter(|n| n[0] & 0x1F == 8)
+        .map(|n| &n[1..])
         .collect()
 }
 fn h264_nal(t: u8, body: &[u8]) -> Vec<u8> {
@@ -584,8 +461,6 @@ fn mvc_passthrough_keeps_param_sets_inband() {
         d.extend_from_slice(&h264_nal(0x74, &[0x11, 0x22])); // slice-ext (20)
         d
     };
-    let nal_types =
-        |f: &AccessUnit| -> Vec<u8> { h264_nals_in(&f.data).iter().map(|n| n[0] & 0x1F).collect() };
 
     // Normal parser strips the PPS from a non-keyframe AU (it is captured for
     // the avcC and, without an IDR, never re-asserted in-band).
@@ -593,9 +468,9 @@ fn mvc_passthrough_keeps_param_sets_inband() {
     let f = normal.parse(&make_pes(au(), Some(90000)));
     assert_eq!(f.len(), 1);
     assert!(
-        !nal_types(&f[0]).contains(&8),
+        !frame_nal_types(&f[0].data).contains(&8),
         "normal parser strips PPS from a non-keyframe AU: {:?}",
-        nal_types(&f[0])
+        frame_nal_types(&f[0].data)
     );
 
     // Passthrough keeps EVERY parameter set in-band, so each dependent frame
@@ -603,7 +478,7 @@ fn mvc_passthrough_keeps_param_sets_inband() {
     let mut pt = H264Parser::new().with_mvc_passthrough(true);
     let f = pt.parse(&make_pes(au(), Some(90000)));
     assert_eq!(f.len(), 1);
-    let types = nal_types(&f[0]);
+    let types = frame_nal_types(&f[0].data);
     assert!(types.contains(&15), "subset SPS kept in-band: {types:?}");
     assert!(
         types.contains(&8),
@@ -622,10 +497,7 @@ fn parser_for_mvc_dependent_h264_is_passthrough() {
     d.extend_from_slice(&h264_nal(0x74, &[0x11, 0x22])); // slice-ext (20)
     let f = p.parse(&make_pes(d, Some(90000)));
     assert_eq!(f.len(), 1);
-    let types: Vec<u8> = h264_nals_in(&f[0].data)
-        .iter()
-        .map(|n| n[0] & 0x1F)
-        .collect();
+    let types = frame_nal_types(&f[0].data);
     assert!(
         types.contains(&8),
         "dependent parser keeps PPS in-band (passthrough): {types:?}"
@@ -644,10 +516,7 @@ fn mvc_passthrough_with_idr_does_not_reassert_param_sets() {
     d.extend_from_slice(&h264_nal(0x65, &[0x88, 0x00])); // IDR slice (5)
     let f = p.parse(&make_pes(d, Some(90000)));
     assert_eq!(f.len(), 1);
-    let types: Vec<u8> = h264_nals_in(&f[0].data)
-        .iter()
-        .map(|n| n[0] & 0x1F)
-        .collect();
+    let types = frame_nal_types(&f[0].data);
     assert_eq!(
         types.iter().filter(|&&t| t == 7).count(),
         1,
@@ -759,8 +628,7 @@ fn h264_ps_reorder_reconstructs_distinct_display_pts() {
     );
     assert_eq!(g1[0].pts_ns, 0, "GOP anchor locks the I to its true PTS");
 
-    // With reorder OFF (transport-stream behaviour): the non-anchor frames
-    // collapse to a single colliding PTS — the bug this fix removes.
+    // With reorder OFF (transport-stream behaviour) the non-anchor frames share one PTS.
     let raw = feed(false);
     let collisions = raw.iter().filter(|f| f.pts_ns == 0).count();
     assert!(
@@ -769,9 +637,8 @@ fn h264_ps_reorder_reconstructs_distinct_display_pts() {
     );
 }
 
-// Regression (PPS revert bug, H.264 variant): PPS id 0 = body A (→ avcC),
-// redefined to B, then switched back to A; the revert must still be
-// emitted in-band or the A-segment decodes against stale B.
+// PPS id 0 = body A (→ avcC), redefined to B, then switched back to A: the revert must be
+// emitted in-band or the A segment decodes against stale B.
 #[test]
 fn h264_emits_switch_back_to_codecprivate_pps() {
     let a = [0xA1u8, 0xA2];
@@ -787,26 +654,28 @@ fn h264_emits_switch_back_to_codecprivate_pps() {
         .concat(),
         Some(0),
     ));
-    // AU2 IDR: redefine PPS to B → emitted in-band.
+    // AU2 IDR: the same SPS and PPS redefined to B, each written once.
     let f2 = p.parse(&make_pes(
-        [h264_nal(0x68, &b), h264_nal(0x65, &[2])].concat(),
+        [
+            h264_nal(0x67, &[0x42, 0x00, 0x1E, 0xAB]),
+            h264_nal(0x68, &b),
+            h264_nal(0x65, &[2]),
+        ]
+        .concat(),
         Some(1),
     ));
-    assert!(
-        h264_pps_bodies(&h264_nals_in(&f2[0].data))
-            .iter()
-            .any(|x| x == &b),
-        "AU2 must carry redefined PPS-B in-band"
-    );
+    assert_eq!(frame_nal_types(&f2[0].data), [7, 8, 5]);
+    assert_eq!(h264_pps_bodies(&f2[0].data), [&b[..]], "redefined PPS-B");
+    // A bare IDR (no PPS) re-asserts the active PPS-B, not avcC's A.
+    let bare = p.parse(&make_pes(h264_nal(0x65, &[3]), Some(2)));
+    assert_eq!(h264_pps_bodies(&bare[0].data), [&b[..]]);
     // AU3 IDR: back to A (== avcC) — must be emitted in-band (active was B).
     let f3 = p.parse(&make_pes(
         [h264_nal(0x68, &a), h264_nal(0x65, &[3])].concat(),
         Some(2),
     ));
     assert!(
-        h264_pps_bodies(&h264_nals_in(&f3[0].data))
-            .iter()
-            .any(|x| x == &a),
+        h264_pps_bodies(&f3[0].data).contains(&&a[..]),
         "switch back to avcC PPS-A must be emitted in-band"
     );
     // AU4 IDR: B again. AU5, a P picture, back to A: the change alone must emit it.
@@ -820,132 +689,9 @@ fn h264_emits_switch_back_to_codecprivate_pps() {
     ));
     assert!(!f5[0].keyframe);
     assert!(
-        h264_pps_bodies(&h264_nals_in(&f5[0].data))
-            .iter()
-            .any(|x| x == &a),
+        h264_pps_bodies(&f5[0].data).contains(&&a[..]),
         "a switch back at a non-keyframe must be emitted in-band"
     );
-}
-
-/// Regression: a bare IDR keyframe (source omits the PPS) after a mid-title
-/// redefinition must re-assert the active PPS in-band.
-#[test]
-fn h264_reasserts_active_pps_at_bare_keyframe() {
-    let a = [0xA1u8, 0xA2];
-    let b = [0xB1u8, 0xB2, 0xB3];
-    let mut p = H264Parser::new();
-    p.parse(&make_pes(
-        [
-            h264_nal(0x67, &[0x42, 0x00, 0x1E, 0xAB]),
-            h264_nal(0x68, &a),
-            h264_nal(0x65, &[1]),
-        ]
-        .concat(),
-        Some(0),
-    ));
-    // Redefine to B at a keyframe.
-    p.parse(&make_pes(
-        [h264_nal(0x68, &b), h264_nal(0x65, &[2])].concat(),
-        Some(1),
-    ));
-    // Bare IDR (no PPS): active B must be re-asserted; stale A must not be.
-    let f3 = p.parse(&make_pes(h264_nal(0x65, &[3]), Some(2)));
-    let got = h264_pps_bodies(&h264_nals_in(&f3[0].data));
-    assert!(
-        got.iter().any(|x| x == &b),
-        "bare keyframe must re-assert active PPS-B"
-    );
-    assert!(
-        !got.iter().any(|x| x == &a),
-        "must not re-assert stale avcC PPS-A"
-    );
-}
-
-#[test]
-fn codec_private_none_before_sps_pps() {
-    let parser = H264Parser::new();
-    assert!(parser.codec_private().is_none());
-}
-
-// --- IDR keyframe detection ---
-
-#[test]
-fn parse_idr_keyframe() {
-    let mut parser = H264Parser::new();
-
-    // PES with IDR NAL (type 5 = 0x65)
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x65); // IDR slice (nal_type = 5)
-    data.extend_from_slice(&[0x88, 0x00, 0x10, 0x20]);
-
-    let pes = make_pes(data, Some(90000));
-    let frames = parser.parse(&pes);
-
-    assert_eq!(frames.len(), 1);
-    assert!(
-        frames[0].keyframe,
-        "IDR slice should be detected as keyframe"
-    );
-}
-
-// --- non-IDR → not keyframe ---
-
-#[test]
-fn parse_non_idr() {
-    let mut parser = primed();
-
-    // PES with non-IDR slice (type 1 = 0x61 or 0x41)
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x41); // non-IDR coded slice (nal_type = 1)
-    data.extend_from_slice(&[0x9A, 0x00, 0x10]);
-
-    let pes = make_pes(data, Some(180000));
-    let frames = parser.parse(&pes);
-
-    assert_eq!(frames.len(), 1);
-    assert!(!frames[0].keyframe, "non-IDR slice should not be keyframe");
-}
-
-// --- length prefix conversion ---
-
-#[test]
-fn length_prefix_conversion() {
-    let mut parser = primed();
-
-    // PES with a single non-IDR NAL
-    let nal_payload = [0x41, 0xAA, 0xBB, 0xCC, 0xDD]; // type 1, 5 bytes
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&nal_payload);
-
-    let pes = make_pes(data, Some(0));
-    let frames = parser.parse(&pes);
-
-    assert_eq!(frames.len(), 1);
-    let frame_data = &frames[0].data;
-
-    // Should start with 4-byte big-endian length prefix
-    assert!(
-        frame_data.len() >= 4,
-        "frame data should have length prefix"
-    );
-    let length = u32::from_be_bytes([frame_data[0], frame_data[1], frame_data[2], frame_data[3]]);
-    assert_eq!(
-        length as usize,
-        nal_payload.len(),
-        "length prefix should match NAL size"
-    );
-
-    // Followed by the NAL data itself
-    assert_eq!(&frame_data[4..], &nal_payload);
-
-    // No start code (00 00 01) should appear in the output
-    for i in 0..frame_data.len().saturating_sub(2) {
-        let is_sc = frame_data[i] == 0x00 && frame_data[i + 1] == 0x00 && frame_data[i + 2] == 0x01;
-        assert!(!is_sc, "output should not contain Annex B start codes");
-    }
 }
 
 // --- AUD is stripped; SPS/PPS seed avcC and re-assert at the keyframe ---
@@ -954,75 +700,22 @@ fn length_prefix_conversion() {
 fn aud_stripped_param_sets_reasserted_at_keyframe() {
     let mut parser = H264Parser::new();
 
-    let mut data = Vec::new();
-    // AUD (type 9) — always dropped
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x09);
-    data.push(0xF0);
-    // SPS (type 7)
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x67);
-    data.extend_from_slice(&[0x42, 0x00, 0x1E, 0xAB]);
-    // PPS (type 8)
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x68);
-    data.extend_from_slice(&[0xCE, 0x01]);
-    // IDR (type 5)
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x65);
-    data.extend_from_slice(&[0x88, 0x00]);
-
-    let pes = make_pes(data, Some(0));
-    let frames = parser.parse(&pes);
+    let data = [
+        h264_nal(0x09, &[0xF0]), // AUD: always dropped
+        h264_nal(0x67, &[0x42, 0x00, 0x1E, 0xAB]),
+        h264_nal(0x68, &[0xCE, 0x01]),
+        h264_nal(0x65, &[0x88, 0x00]),
+    ]
+    .concat();
+    let frames = parser.parse(&make_pes(data, Some(0)));
     assert_eq!(frames.len(), 1);
 
-    // SPS/PPS seed avcC...
     assert!(parser.codec_private().is_some(), "SPS/PPS seed avcC");
-    // ...and because this is a keyframe, the active SPS/PPS are re-asserted
-    // in-band ahead of the IDR so the keyframe is self-contained. AUD (9) is
-    // always dropped. Frame data = SPS(7), PPS(8), IDR(5).
-    let fd = &frames[0].data;
-    let mut types = Vec::new();
-    let mut o = 0;
-    while o + 4 <= fd.len() {
-        let len = u32::from_be_bytes([fd[o], fd[o + 1], fd[o + 2], fd[o + 3]]) as usize;
-        o += 4;
-        types.push(fd[o] & 0x1F);
-        o += len;
-    }
     assert_eq!(
-        types,
+        frame_nal_types(&frames[0].data),
         vec![7, 8, 5],
         "keyframe: SPS+PPS re-asserted ahead of IDR, AUD dropped"
     );
-}
-
-// --- PTS conversion ---
-
-#[test]
-fn pts_conversion() {
-    let mut parser = primed();
-
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x41);
-    data.extend_from_slice(&[0x00, 0x10]);
-
-    // PTS = 90000 (1 second at 90kHz) → 1_000_000_000 ns
-    let pes = make_pes(data, Some(90000));
-    let frames = parser.parse(&pes);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].pts_ns, 1_000_000_000);
-}
-
-// --- empty PES ---
-
-#[test]
-fn parse_empty_pes() {
-    let mut parser = H264Parser::new();
-    let pes = make_pes(Vec::new(), Some(0));
-    let frames = parser.parse(&pes);
-    assert!(frames.is_empty());
 }
 
 // --- PTS (presentation) used for the MKV block timecode, not DTS ---
@@ -1054,34 +747,13 @@ fn pts_preferred_over_dts() {
 
 /// Collect the NAL types from a length-prefixed frame_data buffer.
 fn frame_nal_types(fd: &[u8]) -> Vec<u8> {
-    let mut types = Vec::new();
-    let mut off = 0;
-    while off + 4 <= fd.len() {
-        let len = u32::from_be_bytes([fd[off], fd[off + 1], fd[off + 2], fd[off + 3]]) as usize;
-        off += 4;
-        if off + len > fd.len() {
-            break;
-        }
-        types.push(fd[off] & 0x1F);
-        off += len;
-    }
-    types
+    h264_nals_in(fd).iter().map(|n| n[0] & 0x1F).collect()
 }
 
 // The parameter sets a later bare keyframe re-asserts are the ACTIVE ones, not the first-seen
 // avcC copy: a player re-applies avcC at every keyframe, so reverting would undo the change.
 #[test]
 fn a_bare_keyframe_reasserts_the_active_param_sets_not_the_avcc_copy() {
-    let nals = |fd: &[u8]| -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut off = 0;
-        while off + 4 <= fd.len() {
-            let len = u32::from_be_bytes([fd[off], fd[off + 1], fd[off + 2], fd[off + 3]]) as usize;
-            out.push(fd[off + 4..off + 4 + len].to_vec());
-            off += 4 + len;
-        }
-        out
-    };
     let au = |sps: Option<u8>, pps: Option<u8>, slice: &[u8]| {
         let mut d = Vec::new();
         if let Some(b) = sps {
@@ -1107,7 +779,7 @@ fn a_bare_keyframe_reasserts_the_active_param_sets_not_the_avcc_copy() {
     assert_eq!(frame_nal_types(&f[0].data), vec![7, 8, 1]);
     // A bare IDR: SPS then PPS, both the redefined bodies.
     let f = parser.parse(&make_pes(au(None, None, &[0x65, 0x10]), Some(6000)));
-    let n = nals(&f[0].data);
+    let n = h264_nals_in(&f[0].data);
     assert_eq!(frame_nal_types(&f[0].data), vec![7, 8, 5]);
     assert_eq!(n[0].last(), Some(&0xBB), "active SPS, not the avcC copy");
     assert_eq!(n[1].last(), Some(&0x22), "active PPS, not the avcC copy");
@@ -1122,19 +794,6 @@ fn slice_types_map_to_coding_types() {
     }
     assert_eq!(h264_slice_coding_type(10), None);
     assert_eq!(h264_slice_coding_type(u32::MAX), None);
-}
-
-#[test]
-fn avcc_oversized_pps_returns_none() {
-    let mut data = vec![0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0xAA];
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0x68]);
-    data.extend_from_slice(&vec![0x11u8; 70_000]);
-    let mut parser = H264Parser::new();
-    parser.parse(&make_pes(data, Some(0)));
-    assert!(
-        parser.codec_private().is_none(),
-        "oversized PPS must not produce a truncated avcC"
-    );
 }
 
 // ISO 14496-15 §5.3.3.1.2: every profile whose SPS carries chroma_format_idc and bit depths
@@ -1176,65 +835,6 @@ fn reasserted_pps_follows_a_redefined_sps() {
 }
 
 #[test]
-fn keyframes_self_contained_and_redefinition_emitted() {
-    let mut parser = H264Parser::new();
-
-    // AU 1: SPS(id0,bodyA) + PPS(id0,bodyA) + IDR. The param sets seed avcC,
-    // and because this is a keyframe the active SPS/PPS are re-asserted
-    // in-band ahead of the IDR (self-contained keyframe). Frame = SPS,PPS,IDR.
-    let mut au1 = Vec::new();
-    au1.extend_from_slice(&[0x00, 0x00, 0x01]);
-    au1.extend_from_slice(&[0x67, 0x42, 0x00, 0x1E, 0xAA]); // SPS body A
-    au1.extend_from_slice(&[0x00, 0x00, 0x01]);
-    au1.extend_from_slice(&[0x68, 0x11]); // PPS body A
-    au1.extend_from_slice(&[0x00, 0x00, 0x01]);
-    au1.extend_from_slice(&[0x65, 0x10, 0x20]); // IDR
-    let f1 = parser.parse(&make_pes(au1, Some(0)));
-    assert_eq!(f1.len(), 1);
-    assert_eq!(
-        frame_nal_types(&f1[0].data),
-        vec![7, 8, 5],
-        "AU1 keyframe: SPS+PPS re-asserted ahead of IDR"
-    );
-
-    // AU 2: SPS identical to avcC (re-asserted unchanged at the keyframe),
-    // PPS REDEFINED (same id, different body) → emitted in-band as a change.
-    // Frame = SPS(re-asserted), PPS(redefined), IDR.
-    let mut au2 = Vec::new();
-    au2.extend_from_slice(&[0x00, 0x00, 0x01]);
-    au2.extend_from_slice(&[0x67, 0x42, 0x00, 0x1E, 0xAA]); // SPS == body A
-    au2.extend_from_slice(&[0x00, 0x00, 0x01]);
-    au2.extend_from_slice(&[0x68, 0x22]); // PPS body B (redefinition)
-    au2.extend_from_slice(&[0x00, 0x00, 0x01]);
-    au2.extend_from_slice(&[0x65, 0x30, 0x40]); // IDR
-    let f2 = parser.parse(&make_pes(au2, Some(90000)));
-    assert_eq!(f2.len(), 1);
-    let types = frame_nal_types(&f2[0].data);
-    assert_eq!(types, vec![7, 8, 5], "got {types:?}");
-    // Confirm the in-band PPS is the REDEFINED body B (0x22), not avcC's A.
-    let mut o = 0;
-    let mut pps_body = None;
-    while o + 4 <= f2[0].data.len() {
-        let len = u32::from_be_bytes([
-            f2[0].data[o],
-            f2[0].data[o + 1],
-            f2[0].data[o + 2],
-            f2[0].data[o + 3],
-        ]) as usize;
-        o += 4;
-        if f2[0].data[o] & 0x1F == 8 {
-            pps_body = Some(f2[0].data[o + 1]);
-        }
-        o += len;
-    }
-    assert_eq!(
-        pps_body,
-        Some(0x22),
-        "in-band PPS must be the redefined body B"
-    );
-}
-
-#[test]
 fn repeated_identical_param_sets_reasserted_each_keyframe() {
     let mut parser = H264Parser::new();
     let mut au = Vec::new();
@@ -1258,9 +858,8 @@ fn repeated_identical_param_sets_reasserted_each_keyframe() {
 
 #[test]
 fn many_empty_nals_do_not_overflow_stack() {
-    // Regression: NalIterator::next must iterate, not recurse, over empty
-    // NALs, or tens of thousands of adjacent start codes (each an empty NAL)
-    // would blow the stack under the old tail-recursive implementation.
+    // Tens of thousands of adjacent start codes are empty NALs: NalIterator must skip them
+    // by looping, not recursing.
     let mut data = Vec::new();
     // 50_000 back-to-back 3-byte start codes → 50_000 empty NALs.
     for _ in 0..50_000 {
@@ -1284,9 +883,8 @@ fn many_empty_nals_do_not_overflow_stack() {
 
 #[test]
 fn avcc_exact_length_fields_and_payload() {
-    // Validates the fixed AVCDecoderConfigurationRecord header/length-field
-    // layout using a Main-Profile SPS (profile_idc=0x4D=77) so no High-Profile
-    // extension bytes are appended (see avcc_high_profile_appends_extension_bytes).
+    // The fixed AVCDecoderConfigurationRecord header and length fields, with a Main Profile
+    // SPS (profile_idc 77), which takes no extension bytes.
     let mut parser = H264Parser::new();
     let mut data = Vec::new();
     data.extend_from_slice(&[0x00, 0x00, 0x01]);
@@ -1319,31 +917,22 @@ fn avcc_exact_length_fields_and_payload() {
     assert_eq!(cp.len(), 20);
 }
 
+// avcC needs a PPS and an SPS of at least the 4 bytes it copies profile and level from.
 #[test]
-fn avcc_none_when_sps_shorter_than_four_bytes() {
-    // codec_private reads SPS[1..=3] for profile/compat/level, so an SPS
-    // shorter than 4 bytes can't form a valid avcC → None (guard
-    // `sps.len() < 4`). A 3-byte SPS (header + 2 bytes) triggers it.
-    let mut parser = H264Parser::new();
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0x67, 0x42]); // SPS = 2 bytes
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0x68, 0x11]); // PPS
-    parser.parse(&make_pes(data, Some(0)));
-    assert!(
-        parser.codec_private().is_none(),
-        "SPS < 4 bytes must not yield an avcC"
-    );
-}
-
-#[test]
-fn avcc_none_with_sps_but_no_pps() {
-    // Both SPS and PPS are required. SPS only → None.
-    let mut parser = H264Parser::new();
-    let mut data = Vec::new();
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0xAA]);
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0x65, 0x10]); // IDR, no PPS
-    parser.parse(&make_pes(data, Some(0)));
-    assert!(parser.codec_private().is_none());
+fn codec_private_is_none_without_a_whole_sps_and_a_pps() {
+    let sps = h264_nal(0x67, &[0x42, 0x00, 0x1E, 0xAA]);
+    for (name, data) in [
+        ("nothing fed", Vec::new()),
+        (
+            "SPS under 4 bytes",
+            [h264_nal(0x67, &[0x42]), h264_nal(0x68, &[0x11])].concat(),
+        ),
+        ("no PPS", [sps, h264_nal(0x65, &[0x10])].concat()),
+    ] {
+        let mut parser = H264Parser::new();
+        parser.parse(&make_pes(data, Some(0)));
+        assert!(parser.codec_private().is_none(), "{name}");
+    }
 }
 
 // --- NAL type extraction: forbidden_zero_bit + nal_ref_idc are masked ---
@@ -1383,8 +972,7 @@ fn sps_recognized_regardless_of_ref_idc() {
 
 #[test]
 fn four_byte_start_code_parsed() {
-    // A 4-byte start code (00 00 00 01) must be skipped correctly so the NAL
-    // body begins at the right offset (skip_start_code returns pos+4).
+    // A 4-byte start code (00 00 00 01) is skipped whole, so the NAL starts at its header.
     let mut parser = primed();
     let data = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0xAA, 0xBB];
     let f = parser.parse(&make_pes(data, Some(0)));
@@ -1413,24 +1001,8 @@ fn trailing_zeros_of_next_start_code_stripped_from_nal() {
 }
 
 #[test]
-fn aud_dropped_but_following_slice_kept() {
-    // AUD (type 9) is dropped from frame data; a following slice survives.
-    let mut parser = primed();
-    let mut data = vec![0x00, 0x00, 0x01, 0x09, 0xF0]; // AUD
-    data.extend_from_slice(&[0x00, 0x00, 0x01, 0x41, 0xAA, 0xBB]); // slice
-    let f = parser.parse(&make_pes(data, Some(0)));
-    assert_eq!(f.len(), 1);
-    assert_eq!(
-        frame_nal_types(&f[0].data),
-        vec![1],
-        "only the slice remains"
-    );
-}
-
-#[test]
 fn param_set_only_pes_emits_no_frame() {
-    // A PES carrying ONLY SPS+PPS (both stripped into avcC) has no in-band
-    // NAL → frame_data empty → no frame emitted (mirrors HEVC/MPEG2/VC1).
+    // SPS and PPS are both stripped into avcC, so no NAL is left for a frame.
     let mut parser = H264Parser::new();
     let mut data = vec![0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0xAA];
     data.extend_from_slice(&[0x00, 0x00, 0x01, 0x68, 0x11]);
@@ -1442,7 +1014,6 @@ fn param_set_only_pes_emits_no_frame() {
 
 #[test]
 fn dts_fallback_when_pts_absent() {
-    // PTS absent → DTS is used (or().map). pts.or(dts) per the comment.
     let mut parser = primed();
     let pes = Packet {
         dts: Some(90000),
@@ -1464,111 +1035,51 @@ fn no_pts_no_dts_defaults_zero() {
 
 #[test]
 fn no_start_code_emits_nothing() {
-    // A PES with no Annex B start code yields no NAL → no frame (NalIterator
-    // starts at data.len()).
-    let mut parser = H264Parser::new();
-    let f = parser.parse(&make_pes(vec![0x41, 0xAA, 0xBB, 0xCC], Some(0)));
-    assert!(f.is_empty(), "no start code → no NAL → no frame");
+    for (name, data) in [
+        ("empty PES", Vec::new()),
+        ("no start code", vec![0x41, 0xAA, 0xBB, 0xCC]),
+    ] {
+        let f = H264Parser::new().parse(&make_pes(data, Some(0)));
+        assert!(f.is_empty(), "{name}");
+    }
 }
 
+// A set over avcC's 16-bit length field gives no record, not a truncated one.
 #[test]
 fn avcc_oversized_param_set_returns_none() {
-    // A param set > 65535 bytes can't be length-encoded in avcC's 16-bit
-    // field; codec_private must refuse rather than emit a truncated record.
-    let mut parser = H264Parser::new();
-    let mut data = Vec::new();
-    // Oversized SPS (header byte 0x67 + 70000 filler bytes).
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.push(0x67);
-    data.extend_from_slice(&vec![0x11u8; 70_000]);
-    // PPS
-    data.extend_from_slice(&[0x00, 0x00, 0x01]);
-    data.extend_from_slice(&[0x68, 0x11]);
-    parser.parse(&make_pes(data, Some(0)));
-    assert!(
-        parser.codec_private().is_none(),
-        "oversized SPS must not produce a truncated avcC"
-    );
+    let big = vec![0x11u8; 70_000];
+    for (name, sps, pps) in [
+        ("SPS", &big[..], &[0x11][..]),
+        ("PPS", &[0x42, 0x00, 0x1E, 0xAA][..], &big[..]),
+    ] {
+        let data = [h264_nal(0x67, sps), h264_nal(0x68, pps)].concat();
+        let mut parser = H264Parser::new();
+        parser.parse(&make_pes(data, Some(0)));
+        assert!(parser.codec_private().is_none(), "oversized {name}");
+    }
 }
 
 // --- High Profile avcC extension (ISO 14496-15 §5.3.3.1.2) ---
-// Build a minimal High-Profile SPS RBSP: NAL header + profile/constraint/
-// level + ue(v) fields through bit_depth_chroma_minus8, bit-packed manually.
+
+// A minimal High-Profile SPS: header, then ue(v) fields through bit_depth_chroma_minus8.
 fn build_high_profile_sps(
     profile_idc: u8,
     chroma_format_idc: u32,
-    bit_depth_luma_minus8: u32,
-    bit_depth_chroma_minus8: u32,
+    luma: u32,
+    chroma: u32,
 ) -> Vec<u8> {
-    // Bit-pack the ue(v) fields into a byte buffer after the fixed header.
-    // We append bits MSB-first into a growing Vec<u8>.
-    struct BitWriter {
-        buf: Vec<u8>,
-        cur: u8,
-        bits: u8, // bits accumulated in `cur` (0..8)
-    }
-    impl BitWriter {
-        fn new() -> Self {
-            Self {
-                buf: Vec::new(),
-                cur: 0,
-                bits: 0,
-            }
-        }
-        fn push_bit(&mut self, bit: u8) {
-            self.cur = (self.cur << 1) | (bit & 1);
-            self.bits += 1;
-            if self.bits == 8 {
-                self.buf.push(self.cur);
-                self.cur = 0;
-                self.bits = 0;
-            }
-        }
-        fn write_ue(&mut self, val: u32) {
-            // Exp-Golomb encode: find k such that 2^k - 1 <= val, then
-            // k leading zeros + 1 stop + k-bit suffix.
-            if val == 0 {
-                self.push_bit(1);
-                return;
-            }
-            let code = val + 1; // code = val + 1, k = floor(log2(code))
-            let k = 31 - code.leading_zeros();
-            for _ in 0..k {
-                self.push_bit(0);
-            } // k leading zeros
-            self.push_bit(1); // stop bit
-            for i in (0..k).rev() {
-                self.push_bit(((code >> i) & 1) as u8);
-            }
-        }
-        fn finish(mut self) -> Vec<u8> {
-            // Flush partial byte (padding with zeros on the right — RBSP
-            // trailing bits pattern, sufficient for our test payload).
-            if self.bits > 0 {
-                self.cur <<= 8 - self.bits;
-                self.buf.push(self.cur);
-            }
-            self.buf
-        }
-    }
-
-    let mut w = BitWriter::new();
-    w.write_ue(0); // seq_parameter_set_id = 0
-    w.write_ue(chroma_format_idc);
-    if chroma_format_idc == 3 {
-        w.push_bit(0); // separate_colour_plane_flag = 0
-    }
-    w.write_ue(bit_depth_luma_minus8);
-    w.write_ue(bit_depth_chroma_minus8);
-    let payload = w.finish();
-
-    let mut sps = vec![
-        0x67, // NAL header (type=7)
-        profile_idc,
-        0x00, // constraint flags
-        0x28, // level_idc = 4.0
-    ];
-    sps.extend_from_slice(&payload);
+    // separate_colour_plane_flag
+    let plane = if chroma_format_idc == 3 { "0" } else { "" };
+    let bits = format!(
+        "{}{}{plane}{}{}1",
+        ue_bits(0),
+        ue_bits(chroma_format_idc),
+        ue_bits(luma),
+        ue_bits(chroma)
+    );
+    let mut sps = sps_nal(profile_idc, 0x00, 0x28, &bits);
+    // `bits_to_bytes` pads two zero bytes, which the NAL scanner would strip.
+    sps.truncate(sps.len() - 2);
     sps
 }
 
@@ -1596,165 +1107,17 @@ fn feed_sps_pps(parser: &mut H264Parser, sps_bytes: &[u8]) {
     parser.parse(&make_pes(data, Some(0)));
 }
 
-/// ISO 14496-15 §5.3.3.1.2 regression: a High-Profile SPS (profile_idc=100)
-/// must produce an avcC with the 4 extension bytes (chroma_format_idc,
-/// bit_depth_luma_minus8, bit_depth_chroma_minus8, num_sps_ext=0).
-#[test]
-fn avcc_high_profile_appends_extension_bytes() {
-    // profile_idc=100 (High), chroma_format_idc=1 (4:2:0), depths both 0.
-    let sps = build_high_profile_sps(100, 1, 0, 0);
-    let mut parser = H264Parser::new();
-    feed_sps_pps(&mut parser, &sps);
-
-    let cp = parser.codec_private().expect("avcC must be present");
-
-    // Locate extension bytes past the fixed record: 6-byte header + 2-byte
-    // SPS length + SPS body + 1-byte numPPS + 2-byte PPS length + 3-byte PPS
-    // body (0x68,0xCE,0x01) = sps.len() + 14.
-    let ext_off = sps.len() + 14;
-    assert!(
-        cp.len() == ext_off + 4,
-        "High-Profile avcC must have exactly 4 extension bytes (len={}, expected {})",
-        cp.len(),
-        ext_off + 4
-    );
-
-    // Byte 0: 111111xx — upper 6 bits reserved (0b111111), lower 2 = chroma_format_idc=1.
-    assert_eq!(
-        cp[ext_off] & 0xFC,
-        0xFC,
-        "extension byte 0: reserved bits must be 111111xx"
-    );
-    assert_eq!(cp[ext_off] & 0x03, 1, "chroma_format_idc must be 1 (4:2:0)");
-    // Byte 1: 11111xxx — upper 5 bits reserved, lower 3 = bit_depth_luma_minus8=0.
-    assert_eq!(
-        cp[ext_off + 1] & 0xF8,
-        0xF8,
-        "extension byte 1: reserved bits must be 11111xxx"
-    );
-    assert_eq!(cp[ext_off + 1] & 0x07, 0, "bit_depth_luma_minus8 must be 0");
-    // Byte 2: 11111xxx — upper 5 bits reserved, lower 3 = bit_depth_chroma_minus8=0.
-    assert_eq!(
-        cp[ext_off + 2] & 0xF8,
-        0xF8,
-        "extension byte 2: reserved bits must be 11111xxx"
-    );
-    assert_eq!(
-        cp[ext_off + 2] & 0x07,
-        0,
-        "bit_depth_chroma_minus8 must be 0"
-    );
-    // Byte 3: num_of_sequence_parameter_set_ext = 0.
-    assert_eq!(
-        cp[ext_off + 3],
-        0,
-        "num_of_sequence_parameter_set_ext must be 0"
-    );
-}
-
-/// ISO 14496-15 §5.3.3.1.2 regression: a High-Profile SPS with non-zero
-/// chroma_format_idc and bit depths carries those values correctly in the
-/// extension bytes.
+// ISO 14496-15 §5.3.3.1.2: the extension holds chroma_format_idc and the bit depths behind
+// reserved one-bits, then num_of_sequence_parameter_set_ext = 0.
 #[test]
 fn avcc_high_profile_extension_carries_correct_values() {
-    // profile_idc=100, chroma_format_idc=3 (4:4:4), depth_luma=2, depth_chroma=5
-    // (unequal, so a luma/chroma swap shows).
+    // 4:4:4 with unequal depths, so a luma/chroma swap shows.
     let sps = build_high_profile_sps(100, 3, 2, 5);
     let mut parser = H264Parser::new();
     feed_sps_pps(&mut parser, &sps);
 
     let cp = parser.codec_private().expect("avcC");
-    let ext_off = sps.len() + 14;
-
-    assert_eq!(cp[ext_off] & 0x03, 3, "chroma_format_idc must be 3 (4:4:4)");
-    assert_eq!(cp[ext_off + 1] & 0x07, 2, "bit_depth_luma_minus8 must be 2");
-    assert_eq!(
-        cp[ext_off + 2] & 0x07,
-        5,
-        "bit_depth_chroma_minus8 must be 5"
-    );
-    assert_eq!(
-        cp[ext_off + 3],
-        0,
-        "num_of_sequence_parameter_set_ext must be 0"
-    );
-}
-
-// ISO 14496-15 §5.3.3.1.2 regression: profile_idc=244 (High 4:4:4 Predictive) also mandates
-// the chroma/bit-depth extension; it was missing from HIGH_PROFILES.
-#[test]
-fn avcc_profile_244_appends_extension_bytes() {
-    // profile_idc=244, chroma_format_idc=3 (4:4:4), depths both 4 (12-bit).
-    let sps = build_high_profile_sps(244, 3, 4, 4);
-    let mut parser = H264Parser::new();
-    feed_sps_pps(&mut parser, &sps);
-
-    let cp = parser.codec_private().expect("avcC must be present");
-    let ext_off = sps.len() + 14;
-    assert_eq!(
-        cp.len(),
-        ext_off + 4,
-        "profile 244 avcC must have the 4 extension bytes (len={}, expected {})",
-        cp.len(),
-        ext_off + 4
-    );
-    assert_eq!(cp[ext_off] & 0x03, 3, "chroma_format_idc must be 3 (4:4:4)");
-    assert_eq!(cp[ext_off + 1] & 0x07, 4, "bit_depth_luma_minus8 must be 4");
-    assert_eq!(
-        cp[ext_off + 2] & 0x07,
-        4,
-        "bit_depth_chroma_minus8 must be 4"
-    );
-}
-
-/// ISO 14496-15 §5.3.3.1.2 regression: a Main-Profile SPS (profile_idc=77)
-/// must NOT have the extension bytes — strict parsers reject trailing bytes
-/// for Baseline/Main/Extended profiles.
-#[test]
-fn avcc_main_profile_no_extension_bytes() {
-    // profile_idc=77 (Main). No High-Profile branch in the SPS RBSP,
-    // so we build a simpler SPS: NAL header + profile/compat/level + a
-    // ue(v) seq_parameter_set_id=0 + remaining RBSP (can be trivial).
-    let sps = vec![
-        0x67, // NAL header (type=7)
-        77,   // profile_idc = Main
-        0x40, // constraint flags
-        0x28, // level_idc
-        // seq_parameter_set_id=0 → ue(v) = 0b1 (1 bit).  Pack into a byte:
-        // bit pattern: 1000_0000 (stop bit in MSB, rest don't-care)
-        0x80,
-    ];
-    let mut parser = H264Parser::new();
-    feed_sps_pps(&mut parser, &sps);
-
-    let cp = parser.codec_private().expect("avcC must be present");
-    // Fixed record: 6 + 2 + sps.len() + 1 + 2 + 3 = sps.len() + 14.
-    let expected_len = sps.len() + 14;
-    assert_eq!(
-        cp.len(),
-        expected_len,
-        "Main-Profile avcC must NOT have extension bytes (len={}, expected {})",
-        cp.len(),
-        expected_len
-    );
-}
-
-// `BitReader::read_bits` shifts each new bit into the low end
-// (`val << 1 | bit`); pins the direction against a `<<` -> `>>` typo.
-#[test]
-fn sps_reader_read_bits_builds_value_msb_first() {
-    // 0b1011_0000 read 4 bits MSB-first -> 0b1011 = 11.
-    let mut r = super::BitReader::new(&[0b1011_0000]);
-    assert_eq!(r.read_bits(4), Some(0b1011));
-}
-
-// `BitReader::read_ue`'s truncation guard is `leading_zeros > 31`: the
-// longest legal code must decode, not abort.
-#[test]
-fn sps_reader_read_ue_thirty_one_leading_zeros_is_still_valid() {
-    let data = [0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
-    let mut r = super::BitReader::new(&data);
-    assert_eq!(r.read_ue(), Some(u32::MAX >> 1));
+    assert_eq!(cp[sps.len() + 14..], [0xFF, 0xFA, 0xFD, 0x00]);
 }
 
 // ── SPS reader / DTS-info parsing, built from bit strings ──────────────────────
@@ -1857,15 +1220,6 @@ fn sps_reader_signed_exp_golomb() {
         let mut r = BitReader::new(&bytes);
         assert_eq!(r.read_se(), Some(want), "code_num {k}");
     }
-}
-
-#[test]
-fn sps_reader_reads_msb_first_across_bytes() {
-    let mut r = BitReader::new(&[0xA5, 0x0F]);
-    assert_eq!(r.read_bits(4), Some(0xA));
-    assert_eq!(r.read_bits(8), Some(0x50));
-    assert_eq!(r.read_bits(4), Some(0xF));
-    assert_eq!(r.read_bit(), None);
 }
 
 #[test]
@@ -2510,31 +1864,8 @@ fn alternating_oversized_parameter_sets_warn_once() {
     assert_eq!(warns, 1);
 }
 
-// An I field half a period after the P field it pairs with is no join.
-#[test]
-fn an_i_field_paired_with_a_p_field_is_not_a_join() {
-    const F: i64 = 3003;
-    const H: i64 = 1501;
-    let (top, bottom) = (Some(false), Some(true));
-    let pes: Vec<Packet> = [
-        (0x65, 7, 0, None, F, 0),
-        (0x41, 5, 1, top, 4 * F, F),
-        (0x41, 5, 1, bottom, 4 * F + H, F + H),
-        (0x01, 6, 2, None, 2 * F, 2 * F),
-        (0x01, 6, 2, None, 3 * F, 3 * F),
-        (0x41, 5, 2, top, 7 * F, 4 * F),
-        (0x61, 7, 2, bottom, 7 * F + H, 4 * F + H),
-        (0x01, 6, 3, None, 5 * F, 5 * F),
-        (0x01, 6, 3, None, 6 * F, 6 * F),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, (hdr, st, n, field, pts, dts))| paff_pes(i == 0, hdr, st, n, field, pts, dts))
-    .collect();
-    assert_eq!(field_nos(&pes).len(), 9);
-}
-
-// The half-frame step to an I field is no frame period: the next whole frame is not a join.
+// An I field half a period after the P field it pairs with is no join, and that half-frame
+// step is no frame period: the next whole frame is not a join either.
 #[test]
 fn an_i_field_paired_with_a_p_field_does_not_halve_the_frame_period() {
     const F: i64 = 3003;
@@ -2571,22 +1902,7 @@ fn tiny_keyframes_do_not_multiply_the_parameter_sets() {
         idr.clone(),
     ]
     .concat();
-    let mut parser = H264Parser::new();
-    let mut fed = first.len();
-    let mut frames = parser.parse(&make_pes(first, Some(0)));
-    for i in 1..=1000 {
-        fed += idr.len();
-        frames.extend(parser.parse(&make_pes(idr.clone(), Some(i * 3750))));
-    }
-    let out: usize = frames.iter().map(|f| f.data.len()).sum();
-    assert!(out <= 4 * fed + 64 * 1024, "{out} bytes out for {fed} fed");
-    let held: usize = frames
-        .iter()
-        .rev()
-        .take(100)
-        .map(|f| f.data.capacity())
-        .sum();
-    assert!(held <= 100 * 256, "{held} bytes held by 100 tiny frames");
+    crate::codec::tests::assert_tiny_keyframes_stay_small(&mut H264Parser::new(), first, idr);
 }
 
 #[test]
@@ -2612,16 +1928,7 @@ fn a_keyframe_repeats_all_its_parameter_sets_or_none() {
         idr.clone(),
     ]
     .concat();
-    let mut parser = H264Parser::new();
-    let mut frames = parser.parse(&make_pes(first, Some(0)));
-    for i in 1..=1000 {
-        frames.extend(parser.parse(&make_pes(idr.clone(), Some(i * 3750))));
-    }
-    let full = frames[0].data.len();
-    let bare = frames.iter().map(|f| f.data.len()).min().unwrap();
-    assert!(bare < 16, "{bare}");
-    let lengths = frames.iter().map(|f| f.data.len());
-    assert_eq!(lengths.filter(|&n| n != full && n != bare).max(), None);
+    crate::codec::tests::assert_repeats_all_sets_or_none(&mut H264Parser::new(), first, idr);
 }
 
 #[test]

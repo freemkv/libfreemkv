@@ -3,10 +3,9 @@
 //! Converts PES fragments to AU-complete access units for program streams, which (unlike
 //! transport streams) do not align PES to AU boundaries.
 //!
-//! [`AuAssembler`] is shared by every program-stream video parser instead of
-//! each hand-rolling the buffer: h264/hevc/vc1 (`Mode::StartCode` /
-//! `Mode::Vc1`) and MPEG-2 (`Mode::Mpeg2`, via [`AuAssembler::mpeg2`]).
-//! Self-framing codecs use `Mode::Passthrough` for a uniform code path.
+//! [`AuAssembler`] serves every program-stream video parser: H.264 and HEVC
+//! (`Mode::StartCode`), VC-1 (`Mode::Vc1`) and MPEG-2 ([`AuAssembler::mpeg2`]).
+//! Self-framing codecs use `Mode::Passthrough`.
 
 use crate::SourcePos;
 use crate::codec::startcode;
@@ -53,11 +52,7 @@ impl SecondFieldMerge {
     // an SPS in the AU is taken first.
     fn field_of(&mut self, data: &[u8]) -> Option<(u32, bool)> {
         use crate::codec::h264::{parse_slice_field_info, parse_sps_dts_info};
-        let mut at = startcode::find_start_code(data, 0);
-        while let Some(p) = at {
-            let start = p + 3;
-            let next = startcode::find_start_code(data, start);
-            let nal = &data[start..next.unwrap_or(data.len())];
+        for nal in crate::decode_ts::AnnexB::new(data) {
             match nal.first().map(|h| h & 0x1F) {
                 Some(7) => self.sps = parse_sps_dts_info(nal).or(self.sps.take()),
                 Some(1 | 5) => {
@@ -66,7 +61,6 @@ impl SecondFieldMerge {
                 }
                 _ => {}
             }
-            at = next;
         }
         None
     }
@@ -109,27 +103,16 @@ const MP2_GOP: u8 = 0xB8; // group_start_code
 /// How a stream's fragments become AU-complete units.
 #[derive(Clone, Copy)]
 enum Mode {
-    /// Split the elementary stream on the codec's single AU-delimiter start code
-    /// `00 00 01 <marker>` (H.264 AUD `0x09`, HEVC AUD `0x46`). Every AU opens with
-    /// exactly that code, so a plain split is correct.
+    /// Every AU opens with the one delimiter `00 00 01 <marker>` (H.264 AUD `0x09`, HEVC AUD
+    /// `0x46`).
     StartCode(u8),
-    /// VC-1 has no single AU delimiter: an access unit is a `[sequence header?]
-    /// [entry point?][frame][slices…]` group. The sequence-header (`0x0F`) and
-    /// entry-point (`0x0E`) BDUs precede the frame (`0x0D`) they belong to, so a
-    /// plain `0x0D` split would glue them onto the *previous* AU and strip every
-    /// I-frame of its headers. The boundary is instead the next `0x0F`/`0x0E`/`0x0D`
-    /// start code that follows a frame already seen in the current AU.
+    /// VC-1: the sequence and entry-point headers precede their frame, so an AU ends at the
+    /// next header or frame start code after a frame.
     Vc1,
-    /// MPEG-2 access unit: `[sequence header?][GOP header?][picture][slices…]`.
-    /// Structurally identical to `Mode::Vc1` — the sequence (`0xB3`) and GOP
-    /// (`0xB8`) headers precede the picture (`0x00`) they introduce, so the
-    /// boundary is the next picture / sequence / GOP start code that follows a
-    /// picture already seen. Slice (`0x01..=0xAF`), extension (`0xB5`),
-    /// user-data (`0xB2`) and sequence-end (`0xB7`) codes are NOT boundaries.
+    /// MPEG-2: as `Mode::Vc1`, with sequence and GOP headers before their picture.
     Mpeg2,
-    /// The codec self-frames (MPEG-2 reassembles in its own parser; audio resyncs
-    /// on syncwords), so each fragment passes straight through as one unit. Lets
-    /// the caller run EVERY stream through an assembler with no per-codec branch.
+    /// The codec self-frames (MPEG-2 in its own parser, audio on syncwords): each fragment is
+    /// one unit.
     Passthrough,
 }
 
@@ -168,27 +151,14 @@ pub struct AuAssembler {
     /// Times data was given up: discarded or cut at a limit, or without an access unit start at
     /// the end.
     lost: u64,
-    /// Incremental boundary-scan cursor: the offset into `buf` up to which the
-    /// current AU has already been searched for its end without finding one. Each
-    /// `push` resumes the boundary search from here instead of rescanning the
-    /// whole buffer, so reassembling one AU split across N PES fragments costs
-    /// O(AU bytes) total, not O(AU bytes²/fragment). Reset to `head` whenever the front of
-    /// the AU moves (an AU drained, or leading bytes dropped).
+    /// How far into `buf` the current AU's end was searched for: a later `push` resumes here,
+    /// so an AU split over many fragments is scanned once. Reset when the AU's front moves.
     scan_pos: usize,
-    /// Whether the current AU has already contained a coded frame/picture — the
-    /// state the VC-1/MPEG-2 boundary rule carries across a resumed scan (their
-    /// boundary is "the next opener after a frame is already seen"). Meaningless
-    /// for `Mode::StartCode`. Reset with `scan_pos`.
+    /// The current AU already holds a frame or picture (VC-1, MPEG-2). Reset with `scan_pos`.
     seen_unit: bool,
-    /// Pre-sync opener-search cursor: the offset up to which the buffer has been
-    /// searched for the FIRST AU opener with none found. Resumes the opener scan
-    /// so a long run of junk with no start code (hostile/corrupt input) costs
-    /// O(bytes) total, not O(buffer) per push. Reset to `head` with `scan_pos`.
+    /// As `scan_pos`, for the search for the first AU opener, so junk is scanned once.
     opener_pos: usize,
-    /// Test-only: how many times `take_front` fell back to the COPY path. The
-    /// handover is the whole point of `take_front`, so "did it actually fire" is a
-    /// property to MEASURE, not to reason about. See
-    /// `handover_survives_a_large_au_instead_of_copying_every_later_one`.
+    /// Test-only: times `take_front` copied instead of handing the buffer over.
     #[cfg(test)]
     copy_path_hits: usize,
     /// Test-only: bytes moved to reclaim the front of `buf`.
@@ -259,8 +229,7 @@ impl AuAssembler {
         source: Option<SourcePos>,
         discontinuity: bool,
     ) -> Vec<AssembledAu> {
-        // Self-framing codecs pass through unchanged — one fragment, one unit,
-        // its own timing. (This is exactly today's behaviour for mpeg2/audio.)
+        // Self-framing codecs pass through: one fragment, one unit, its own timing.
         if matches!(self.mode, Mode::Passthrough) {
             return vec![AssembledAu {
                 data: data.to_vec(),
@@ -272,31 +241,21 @@ impl AuAssembler {
         }
         let off = self.base + self.buf.len() as u64;
         if pts.is_some() || dts.is_some() {
-            self.marks.push_back(Mark {
+            let mark = Mark {
                 off,
                 end: off + data.len() as u64,
                 pts,
                 dts,
-            });
-            // Backstop: zero-length/start-code-free fragments grow no bytes, so the
-            // `buf`-size cap never prunes marks. Bound the deque directly instead.
-            if self.marks.len() > MAX_MARKS {
-                self.marks.pop_front();
-            }
+            };
+            push_capped(&mut self.marks, mark);
         }
         if let Some(s) = source
             && !data.is_empty()
         {
-            self.sources.push_back((off, off + data.len() as u64, s));
-            if self.sources.len() > MAX_MARKS {
-                self.sources.pop_front();
-            }
+            push_capped(&mut self.sources, (off, off + data.len() as u64, s));
         }
         if discontinuity {
-            self.disc_marks.push_back(off);
-            if self.disc_marks.len() > MAX_MARKS {
-                self.disc_marks.pop_front();
-            }
+            push_capped(&mut self.disc_marks, off);
         }
         self.buf.extend_from_slice(data);
         self.drain(false)
@@ -304,16 +263,10 @@ impl AuAssembler {
 
     /// Emit the trailing in-progress AU at end of stream (no following boundary).
     pub fn flush(&mut self) -> Vec<AssembledAu> {
-        if matches!(self.mode, Mode::Passthrough) {
-            return Vec::new();
-        }
         self.drain(true)
     }
 
     fn drain(&mut self, force: bool) -> Vec<AssembledAu> {
-        if matches!(self.mode, Mode::Passthrough) {
-            return Vec::new();
-        }
         let mut out = Vec::new();
         // Size of the last AU emitted, which `compact` shrinks the buffer toward.
         let mut last = 0usize;
@@ -609,6 +562,15 @@ impl AuAssembler {
     fn discard_gap_before(&mut self, off: u64) {
         self.drop_marks_before(off);
         self.pending_gap = true;
+    }
+}
+
+// Queue a mark, forgetting the oldest past `MAX_MARKS`: zero-length or start-code-free
+// fragments grow no bytes, so the `buf` size cap never prunes them.
+fn push_capped<T>(marks: &mut VecDeque<T>, mark: T) {
+    marks.push_back(mark);
+    if marks.len() > MAX_MARKS {
+        marks.pop_front();
     }
 }
 
