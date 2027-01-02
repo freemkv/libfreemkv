@@ -178,6 +178,47 @@ fn mvc_merge_drops_the_dependent_of_a_dropped_base() {
     assert_eq!(m.orphan_deps, 1);
 }
 
+// The disc stores a run of right-eye pictures ahead of their left-eye ones. Runs are sized in
+// bytes, so small pictures make them long: 541 pictures at the start of one real title.
+#[test]
+fn mvc_merge_pairs_a_right_eye_view_that_runs_far_ahead() {
+    let mut m = empty_merge();
+    let mut pts = 0i64;
+    for run in [541, 1_241] {
+        for p in pts..pts + run {
+            let dep = lp(&[&DEP_SLICE, &p.to_be_bytes()]);
+            assert!(m.ingest(mvc_frame(2, p, false, dep)).is_empty());
+        }
+        for p in pts..pts + run {
+            let out = m.ingest(mvc_frame(0, p, false, vec![0x61, 1]));
+            assert_eq!(out.len(), 1, "picture {p} is written at once");
+            let dep = lp(&[&DEP_SLICE, &p.to_be_bytes()]);
+            assert_eq!(out[0].1.as_deref(), Some(dep.as_slice()), "picture {p}");
+        }
+        pts += run;
+    }
+    assert!(m.flush().is_empty());
+    assert_eq!((m.orphan_deps, m.unpaired), (0, 0));
+}
+
+// At the limit the unit that waited longest goes, whatever its time: a clip can start earlier.
+#[test]
+fn mvc_merge_gives_up_only_the_oldest_waiting_right_eye_view() {
+    let third = MAX_PENDING_BYTES / 3;
+    let mut m = empty_merge();
+    for pts in [900, 10, 20, 30] {
+        assert!(
+            m.ingest(mvc_frame(2, pts, false, vec![0; third]))
+                .is_empty()
+        );
+    }
+    assert_eq!(m.orphan_deps, 1);
+    for pts in [10, 20, 30] {
+        let out = m.ingest(mvc_frame(0, pts, false, vec![0x61, 1]));
+        assert!(out[0].1.is_some(), "picture {pts}");
+    }
+}
+
 #[test]
 fn mvc_merge_dep_overflow_drops_old_keeps_newest() {
     let mut m = empty_merge();
