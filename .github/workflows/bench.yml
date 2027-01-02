@@ -1,46 +1,17 @@
 name: Benchmarks
-
-# Runs the benches of two versions in turn on one machine, so a change in speed or memory is
-# measured and not guessed. Started by hand, or by a push to a bench/* branch. Never a gate:
-# a shared runner is noisy, so read the spread over the rounds before believing a difference.
+# Scratch branch, never merged: every case against 1.8.15, and the threads of an encrypted Blu-ray.
 on:
   workflow_dispatch:
-    inputs:
-      base:
-        description: Version to compare with (a tag, branch or commit)
-        default: v1.8.15
-      rounds:
-        description: Rounds of each version
-        default: '3'
-      benches:
-        description: The benches to run, by name, separated by spaces
-        default: decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan
-      musl:
-        description: Build for musl, as the released CLI is
-        type: boolean
-        default: false
-  push:
-    branches: ['bench/**']
-
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  bench:
-    # Always GitHub's: our own machines run several jobs at once.
+  rips:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    env:
-      BASE: ${{ inputs.base || 'v1.8.15' }}
-      ROUNDS: ${{ inputs.rounds || '3' }}
-      # sgio_read needs a drive.
-      BENCHES: ${{ inputs.benches || 'decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan' }}
-      # Function names and inlined calls for the flamegraphs; the code is the same.
-      CARGO_PROFILE_BENCH_DEBUG: 1
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -52,88 +23,184 @@ jobs:
           checkout: freemkv-unlock
           patch: freemkv-unlock
           self: libfreemkv
-      - name: Check out the version to compare with
-        run: |
-          set -euo pipefail
-          sha=$(git -C libfreemkv rev-parse --verify --end-of-options "$BASE^{commit}" 2>/dev/null ||
-            git -C libfreemkv rev-parse --verify --end-of-options "origin/$BASE^{commit}")
-          # A clone, not a worktree: 1.8.15 is built anew on every call where .git is no directory.
-          git clone -q --shared --no-checkout libfreemkv base
-          git -C base checkout -q --detach "$sha"
-          # A release builds against the freemkv-unlock release it names, anything else against dev.
-          if ! git -C libfreemkv show-ref --verify --quiet "refs/tags/$BASE"; then
-            mkdir -p base/.cargo && cp libfreemkv/.cargo/config.toml base/.cargo/
-          fi
-          # Both sides run the same benches, or their numbers could not be compared.
-          cp -R libfreemkv/benches/. base/benches/
-          cp libfreemkv/src/mux/bench_internals.rs base/src/mux/
-          for b in $BENCHES; do
-            grep -q "^name = \"$b\"" base/Cargo.toml ||
-              printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> base/Cargo.toml
-          done
-          # The app's allocator, in the same version on both sides.
-          v=$(grep -A1 '^name = "mimalloc"' libfreemkv/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
-          grep -q '^mimalloc = ' base/Cargo.toml ||
-            sed -i "s/^\[dev-dependencies\]\$/&\nmimalloc = \"=$v\"/" base/Cargo.toml
-      - name: Read the crate's MSRV
-        id: msrv
-        working-directory: libfreemkv
-        run: echo "v=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
-          toolchain: ${{ steps.msrv.outputs.v }}
-      - name: Build for musl
-        if: inputs.musl
-        run: |
-          sudo apt-get -qq update && sudo apt-get -qq install -y musl-tools
-          rustup target add x86_64-unknown-linux-musl
-          echo CARGO_BUILD_TARGET=x86_64-unknown-linux-musl >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: |
-            libfreemkv
-            base
-      - name: Build both
+          toolchain: '1.88'
+          targets: x86_64-unknown-linux-musl
+      - name: The trees
         run: |
           set -euo pipefail
-          args=(); for b in $BENCHES; do args+=(--bench "$b"); done
-          (cd base && cargo bench --no-run "${args[@]}")
-          (cd libfreemkv && cargo bench --no-run "${args[@]}")
-      - name: Run them in turn
+          sudo apt-get -qq update && sudo apt-get -qq install -y musl-tools >/dev/null
+          git clone -q --shared --no-checkout libfreemkv 1815
+          git -C 1815 checkout -q --detach v1.8.15
+          cp -R libfreemkv/benches/. 1815/benches/
+          cp libfreemkv/src/mux/bench_internals.rs 1815/src/mux/
+          v=$(grep -A1 '^name = "mimalloc"' libfreemkv/Cargo.lock | sed -n 's|^version = "\(.*\)"|\1|p')
+          sed -i "s|^\[dev-dependencies\]\$|&\nmimalloc = \"=$v\"|" 1815/Cargo.toml
+          for b in rip; do grep -q "^name = \"$b\"" 1815/Cargo.toml || printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> 1815/Cargo.toml; done
+          cp -R libfreemkv pr; cp -R libfreemkv dev
+          rm -r dev/src dev/crates
+          git -C libfreemkv archive 0996b2626a3fcb23127a0332a35eb2378686355f src crates | tar -x -C dev
+          for d in 1815 dev pr; do
+            (cd "$d" && cargo bench -q --no-run --bench rip && cargo bench -q --no-run --bench rip --target x86_64-unknown-linux-musl)
+          done
+      - name: Run
+        env:
+          FREEMKV_BENCH_MIB: 1024
+          FREEMKV_BENCH_REPEAT: 3
+          FREEMKV_BENCH_DIR: /dev/shm
         run: |
           set -euo pipefail
-          mkdir -p results
-          lscpu | tee results/machine.txt
-          for round in $(seq "$ROUNDS"); do
-            for b in $BENCHES; do
-              # The order swaps each round, so a machine that slows down favours neither.
-              if [ $((round % 2)) -eq 1 ]; then order="base libfreemkv"; else order="libfreemkv base"; fi
-              for side in $order; do
-                name=new; if [ "$side" = base ]; then name=base; fi
-                echo "== $b, round $round, $name"
-                (cd "$side" && cargo bench --bench "$b") 2>&1 | tee "results/$b-$round-$name.txt"
+          lscpu | grep 'Model name'
+          for r in $(seq 5); do
+            case $((r % 2)) in 0) sides=(1815 dev pr) ;; 1) sides=(pr dev 1815) ;; esac
+            for libc in gnu musl; do
+              t=(); if [ "$libc" = musl ]; then t=(--target x86_64-unknown-linux-musl); fi
+              for case in "bluray to mkv" "bluray to null" "bluray to m2ts" "bluray to mp4" "bluray to demux" "aacs to mkv" "aacs to null" "aacs to m2ts" "aacs to mp4" "aacs to demux" "dvd to mkv" "dvd to null" "mpg to mkv" "mpg to null"; do
+                for s in "${sides[@]}"; do
+                  (cd "$s" && timeout 300 cargo bench -q --bench rip "${t[@]}" -- --exact "$case" 2>&1) | sed "s/^/R $libc $s | /"
+                done
               done
             done
           done
-      # Where the CPU goes, by call stack, old against new. After the measured runs, which perf
-      # must not disturb; a failure here is a warning and loses none of their numbers.
-      - name: Flamegraphs
-        continue-on-error: true
-        timeout-minutes: 120
+  small:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          path: libfreemkv
+      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+        with:
+          checkout: freemkv-unlock
+          patch: freemkv-unlock
+          self: libfreemkv
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: '1.88'
+          targets: x86_64-unknown-linux-musl
+      - name: The trees
         run: |
           set -euo pipefail
-          sudo apt-get -qq update
-          # The C library's symbols name its memcpy and malloc.
-          sudo apt-get -qq install -y linux-tools-common "linux-tools-$(uname -r)" libc6-dbg
+          sudo apt-get -qq update && sudo apt-get -qq install -y musl-tools >/dev/null
+          git clone -q --shared --no-checkout libfreemkv 1815
+          git -C 1815 checkout -q --detach v1.8.15
+          cp -R libfreemkv/benches/. 1815/benches/
+          cp libfreemkv/src/mux/bench_internals.rs 1815/src/mux/
+          v=$(grep -A1 '^name = "mimalloc"' libfreemkv/Cargo.lock | sed -n 's|^version = "\(.*\)"|\1|p')
+          sed -i "s|^\[dev-dependencies\]\$|&\nmimalloc = \"=$v\"|" 1815/Cargo.toml
+          for b in decrypt iso_read_path scan mux_mkv_write mux_audio_framers mux_ts_demux mux_video_parsers; do grep -q "^name = \"$b\"" 1815/Cargo.toml || printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> 1815/Cargo.toml; done
+          cp -R libfreemkv pr; cp -R libfreemkv dev
+          rm -r dev/src dev/crates
+          git -C libfreemkv archive 0996b2626a3fcb23127a0332a35eb2378686355f src crates | tar -x -C dev
+          for d in 1815 dev pr; do
+            (cd "$d" && cargo bench -q --no-run --bench decrypt --bench iso_read_path --bench scan --bench mux_mkv_write --bench mux_audio_framers --bench mux_ts_demux --bench mux_video_parsers && cargo bench -q --no-run --bench decrypt --bench iso_read_path --bench scan --bench mux_mkv_write --bench mux_audio_framers --bench mux_ts_demux --bench mux_video_parsers --target x86_64-unknown-linux-musl)
+          done
+      - name: Run
+        env:
+          FREEMKV_BENCH_DIR: /dev/shm
+        run: |
+          set -euo pipefail
+          lscpu | grep 'Model name'
+          for r in $(seq 5); do
+            case $((r % 2)) in 0) sides=(1815 dev pr) ;; 1) sides=(pr dev 1815) ;; esac
+            for libc in gnu musl; do
+              t=(); if [ "$libc" = musl ]; then t=(--target x86_64-unknown-linux-musl); fi
+              for b in decrypt iso_read_path scan; do for s in "${sides[@]}"; do
+                (cd "$s" && cargo bench -q --bench "$b" "${t[@]}" 2>&1) | sed "s/^/R $libc $s | /"
+              done; done
+              for b in mux_mkv_write mux_audio_framers mux_ts_demux mux_video_parsers; do for s in "${sides[@]}"; do
+                (cd "$s" && cargo bench -q --bench "$b" "${t[@]}" -- --warm-up-time 1 --measurement-time 3 2>&1) | grep -v "^ *$\|change\|outlier\|mild\|severe\|regress\|improv\|noise\|detected\|Gnuplot" | sed "s/^/R $libc $s | /"
+              done; done
+            done
+          done
+  threads:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          path: libfreemkv
+      - uses: freemkv/.github/.github/actions/checkout-siblings@v1
+        with:
+          checkout: freemkv-unlock
+          patch: freemkv-unlock
+          self: libfreemkv
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: '1.88'
+          targets: x86_64-unknown-linux-musl
+      - name: The trees
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update && sudo apt-get -qq install -y musl-tools >/dev/null
+          git clone -q --shared --no-checkout libfreemkv 1815
+          git -C 1815 checkout -q --detach v1.8.15
+          cp -R libfreemkv/benches/. 1815/benches/
+          cp libfreemkv/src/mux/bench_internals.rs 1815/src/mux/
+          v=$(grep -A1 '^name = "mimalloc"' libfreemkv/Cargo.lock | sed -n 's|^version = "\(.*\)"|\1|p')
+          sed -i "s|^\[dev-dependencies\]\$|&\nmimalloc = \"=$v\"|" 1815/Cargo.toml
+          for b in rip decrypt; do grep -q "^name = \"$b\"" 1815/Cargo.toml || printf '\n[[bench]]\nname = "%s"\nharness = false\n' "$b" >> 1815/Cargo.toml; done
+          cp -R libfreemkv pr; cp -R libfreemkv dev
+          rm -r dev/src dev/crates
+          git -C libfreemkv archive 0996b2626a3fcb23127a0332a35eb2378686355f src crates | tar -x -C dev
+          for d in 1815 dev; do
+            (cd "$d" && cargo bench -q --no-run --bench rip --bench decrypt && cargo bench -q --no-run --bench rip --bench decrypt --target x86_64-unknown-linux-musl)
+          done
+      - name: CPU and waits of each thread
+        run: |
+          set -uo pipefail
+          sudo apt-get -qq install -y linux-tools-common "linux-tools-$(uname -r)" "linux-headers-$(uname -r)" bpfcc-tools libc6-dbg >/dev/null
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          cargo install --locked inferno --version 0.12.8
-          cargo install --locked addr2line --version 0.27.1 --features bin
-          read -ra benches <<< "$BENCHES"
-          libfreemkv/.github/scripts/flamegraphs.sh base libfreemkv results/flamegraphs "${benches[@]}"
+          cargo install -q --locked inferno --version 0.12.8
+          cargo install -q --locked addr2line --version 0.27.1 --features bin
+          mkdir -p results; lscpu > results/machine.txt; grep 'Model name' results/machine.txt
+          export RUSTFLAGS="-C force-frame-pointers=yes" FREEMKV_BENCH_DIR=/dev/shm
+          for libc in gnu musl; do for s in 1815 dev; do for b in rip decrypt; do
+            t=(); if [ "$libc" = musl ]; then t=(--target x86_64-unknown-linux-musl); fi
+            bin=$(cd "$s" && cargo bench --no-run --bench "$b" "${t[@]}" --message-format=json 2>/dev/null | jq -r 'select(.executable != null) | .executable' | tail -1)
+            mkdir -p "bin/$libc-$s-$b"; cp "$bin" "bin/$libc-$s-$b/main"
+          done; done; done
+          one() { # label binary repeat mib case
+            local o=results/$1 run=(env FREEMKV_BENCH_REPEAT="$3" FREEMKV_BENCH_MIB="$4" "$2" --bench --exact "$5")
+            echo "== $1: plain"; "${run[@]}" 2>&1 | grep 'MiB/s' | tee "$o.plain"
+            # CPU, by thread and stack.
+            perf record -q -e cpu-clock -F 1999 -m 8M -g -o p.data "${run[@]}" 2>&1 | grep 'MiB/s' > "$o.cpu-run"
+            perf report -i p.data --no-children --sort comm --stdio -g none 2>/dev/null | grep '%' | tee "$o.cpu-threads"
+            timeout 600 perf script -i p.data 2>/dev/null | inferno-collapse-perf --kernel -q | c++filt | sed -E 's/::h[0-9a-f]{16}//g' | grep -v '^setup;' > "$o.cpu.folded"
+            inferno-flamegraph --colors rust --title "$1: CPU" "$o.cpu.folded" > "$o.cpu.svg"
+            # How long each thread runs, waits and waits for a core.
+            sudo perf sched record -q -o s.data "${run[@]}" > "$o.sched-run" 2>&1
+            sudo perf sched timehist -i s.data -s 2>/dev/null | grep -i 'comm\|freemkv\|main\|rayon\|mux\|decrypt' | head -40 | tee "$o.sched"
+            # Where it waits.
+            sudo timeout 60 offcputime-bpfcc -u -f --stack-storage-size 131072 20 > "$o.off.all" 2> "$o.off.err" & local tracer=$!
+            sleep 6; "${run[@]}" > "$o.off-run" 2>&1; wait $tracer
+            grep '^freemkv\|^main\|^rayon\|^mux\|^decrypt\|^demux' "$o.off.all" | c++filt | sed -E 's/::h[0-9a-f]{16}//g' > "$o.off.folded"; rm "$o.off.all"
+            inferno-flamegraph --colors io --countname us --title "$1: waiting" "$o.off.folded" > "$o.off.svg" || cat "$o.off.err"
+            awk '{n=$NF; split($0,a,";"); w[a[1]]+=n} END{for(k in w) printf "off %-18s %9.3f s\n",k,w[k]/1e6}' "$o.off.folded"
+          }
+          for libc in gnu musl; do for s in 1815 dev; do
+            one "$libc-$s-aacs-null" "bin/$libc-$s-rip/main" 16 1024 "aacs to null"
+            one "$libc-$s-aacs-mkv" "bin/$libc-$s-rip/main" 8 1024 "aacs to mkv"
+          done; done
+          for s in 1815 dev; do for n in 510 1536 8190; do
+            one "gnu-$s-reader-$n" "bin/gnu-$s-decrypt/main" 16 512 "decrypt/aacs reader batch $n"
+          done; done
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: benchmarks-${{ github.run_id }}-${{ github.run_attempt }}
+          name: threads-${{ matrix.machine }}
           path: results
-          if-no-files-found: warn
           retention-days: 30

@@ -41,13 +41,17 @@ fn main() {
     }
     .expect("bench dir");
     let image = dir.path().join("bench.iso");
+    let out = std::env::var_os("FREEMKV_BENCH_OUT").map(|d| tempfile::tempdir_in(d).expect("out"));
+    let out = out.as_ref().unwrap_or(&dir);
     let to = |ext| {
         format!(
             "{ext}://{}",
-            dir.path().join(format!("bench.{ext}")).display()
+            out.path().join(format!("bench.{ext}")).display()
         )
     };
     let (mkv, m2ts) = (to("mkv"), to("m2ts"));
+    let (mp4, demux, mpg) = (to("mp4"), to("demux"), to("mpg"));
+    std::fs::create_dir_all(out.path().join("bench.demux")).expect("dir");
     type Build = fn(&Path, u64) -> DiscTitle;
     for (name, build) in [
         ("bluray", bluray as Build),
@@ -58,13 +62,24 @@ fn main() {
         let mut cases = vec![("mkv", mkv.as_str()), ("null", "null://")];
         if matches!(name, "bluray" | "aacs") {
             cases.push(("m2ts", &m2ts));
+            cases.push(("mp4", &mp4));
+            cases.push(("demux", &demux));
+        }
+        if name == "dvd" {
+            cases.push(("mpg", &mpg));
         }
         let cases = (cases.into_iter()).map(|(to, dest)| (format!("{name} to {to}"), dest));
         let cases: Vec<_> = cases.filter(|c| common::wanted(&c.0)).collect();
         if cases.is_empty() {
             continue;
         }
-        let title = common::setup(|| build(&image, mib << 20));
+        let title = common::setup(|| {
+ let title = build(&image, mib << 20);
+ let drop = ["sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"];
+ let done = std::process::Command::new("sudo").args(drop).status();
+ assert!(done.expect("sudo").success());
+ title
+ });
         let keys = (name == "aacs").then(|| ring(&image, &title));
         let source = || match name {
             "mpg" => {
@@ -80,11 +95,18 @@ fn main() {
             for _ in 0..common::repeat() {
                 rip(name, source(), &title, keys.as_ref(), dest);
             }
+            if std::env::var_os("SUM").is_some() && !dest.starts_with("null") {
+                let path = dest.split_once("://").expect("url").1;
+                let all = format!("find {path} -type f | sort | xargs cat | sha256sum");
+                let sum = std::process::Command::new("sh").args(["-c", &all]).output().expect("sum");
+                println!("SUM {name} {}", String::from_utf8_lossy(&sum.stdout));
+            }
         }
     }
 }
 
 fn rip(name: &str, source: Source, title: &DiscTitle, keys: Option<&KeyRing>, dest: &str) {
+    std::fs::write("/proc/self/clear_refs", "5").expect("clear_refs");
     let mut done = None;
     let (mut wall, mut cpu) = Default::default();
     let (peak, (allocs, bytes, ())) = alloc::peak(|| {
@@ -106,6 +128,9 @@ fn rip(name: &str, source: Source, title: &DiscTitle, keys: Option<&KeyRing>, de
         "{name}: {done:?}"
     );
     common::report(name, title.size_bytes, wall, cpu);
+    let status = std::fs::read_to_string("/proc/self/status").expect("status");
+    let hwm = status.lines().find(|l| l.starts_with("VmHWM")).expect("VmHWM");
+    println!("{}", hwm.replace(char::is_whitespace, " "));
     let gib = title.size_bytes as f64 / (1u64 << 30) as f64;
     println!(
         "    {:.1} MiB held at most; per GiB: {:.0} allocations of {:.0} MiB",
