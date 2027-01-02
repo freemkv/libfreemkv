@@ -4037,7 +4037,6 @@ impl crate::scsi::ScsiTransport for MemTransport {
 // a stream file no title plays. Reverting either scan() line goes red.
 #[test]
 fn scan_wires_handshake_key_and_stream_map_onto_the_drive() {
-    use crate::sector::SectorSource;
     use crate::udf::fixture::PART_START;
     let rdk = [0x6Du8; 16];
     let mut clear: Vec<u8> = (0..6 * 2048).map(|i| (i * 13 % 251) as u8).collect();
@@ -4133,7 +4132,6 @@ fn bee_cert() -> Vec<u8> {
 /// still run and every locatable stream file is still de-bussed on read.
 #[test]
 fn live_scan_proceeds_with_an_unreadable_stream_file() {
-    use crate::sector::SectorSource;
     use crate::udf::fixture::PART_START;
     let rdk = [0x6Du8; 16];
     let (clear, wire) = m2ts2_clear_and_wire(&rdk);

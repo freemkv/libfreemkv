@@ -965,9 +965,8 @@ fn stop_during_udf_metadata_read_waits_for_inflight_cdb() {
     let log = fake.log();
     let at = log.iter().position(|c| is_read10(&c.cdb)).unwrap();
     assert_eq!(
-        log[at].timeout_ms,
-        crate::scsi::READ_RECOVERY_TIMEOUT_MS,
-        "D5: recovery READ"
+        log[at].timeout_ms, 60_000,
+        "D5: a recovery READ has 60 s, not 10"
     );
     assert_eq!(
         at + 1,

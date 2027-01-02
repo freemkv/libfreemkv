@@ -1,5 +1,4 @@
 use super::*;
-use crate::Result;
 use crate::aacs::cci::CopyControl;
 use crate::disc::{AacsState, ContentFormat, DiscRegion};
 use crate::test_util::{BdFile, MemSource, aacs_state, encrypted_bd_image};
