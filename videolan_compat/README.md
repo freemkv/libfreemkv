@@ -80,8 +80,8 @@ answer is the same. Where that says nothing about a case, the last column names 
 
 ### udfread
 
-The images compared are of UDF 1.02, as on a DVD. UDF 2.50, as on a Blu-ray,
-is covered only by the tests of [`crates/udf`](../crates/udf).
+The images compared are of UDF 1.02, as on a DVD, and of UDF 2.50 with its Metadata
+Partition, as on a Blu-ray. Our own test code writes the second one.
 
 | Function | | Compared | |
 |---|---|---|---|
@@ -89,8 +89,8 @@ is covered only by the tests of [`crates/udf`](../crates/udf).
 | `udfread_select_partition` | Works | The first partition | One of several: tests of `udf` |
 | `udfread_set_log` | Works | No | The texts are our own |
 | `udfread_set_log_level` | Works | No | |
-| `udfread_open` | Works | UDF 1.02 | UDF 2.50: tests of `udf` |
-| `udfread_open_input` | Works | UDF 1.02 | UDF 2.50: tests of `udf` |
+| `udfread_open` | Works | Yes | |
+| `udfread_open_input` | Works | Yes | |
 | `udfread_close` | Works | Yes | |
 | `udfread_get_volume_id` | Works | Yes | |
 | `udfread_get_volume_set_id` | Works | Yes | |
@@ -103,7 +103,7 @@ is covered only by the tests of [`crates/udf`](../crates/udf).
 | `udfread_file_openat` | Works | Yes | |
 | `udfread_file_close` | Works | Yes | |
 | `udfread_file_size` | Works | Yes | |
-| `udfread_file_lba` | Works | UDF 1.02 | UDF 2.50: tests of `udf` |
+| `udfread_file_lba` | Works | Yes | |
 | `udfread_read_blocks` | Works | Yes | |
 | `udfread_file_read` | Works | Yes | |
 | `udfread_file_tell` | Works | Yes | |
