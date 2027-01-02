@@ -117,6 +117,7 @@ fn disc_level_no_key_covers_every_documented_code() {
         Error::AacsNoUsableHostCert,
         Error::AacsCertVerify,
         Error::AacsHostCertRejected,
+        Error::AacsRawReadUnsupported,
         Error::AacsVidUnavailable,
         Error::AacsBusKeyUnavailable,
     ] {

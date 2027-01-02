@@ -223,8 +223,8 @@ fn run(
     ("", Ok(None))
 }
 
-/// Drive-prep: run the FIRMWARE unlockers (freemkv, including Pioneer runtime / LD), which
-/// key off the drive rather than the disc, so `kind` is `Unknown` and they need
+/// Drive-prep: run the FIRMWARE unlockers (freemkv, including the Pioneer runtime hook),
+/// which key off the drive rather than the disc, so `kind` is `Unknown` and they need
 /// no certs. Each removes bus encryption at the drive and reads the OEM Volume
 /// ID best-effort.
 pub(crate) fn run_features(
@@ -239,10 +239,7 @@ pub(crate) fn run_features(
 /// is already unlocked (see `is_drive_unlocker`). Single constructor so both the
 /// dispatch and the name/classification helpers share one source of truth.
 fn firmware_unlockers() -> Vec<Box<dyn fu::Unlocker>> {
-    vec![
-        Box::new(fu::FreemkvUnlocker::new()),
-        Box::new(fu::LdUnlocker::new()),
-    ]
+    vec![Box::new(fu::FreemkvUnlocker::new())]
 }
 
 // The AACS host-certificate unlocker. A unit test's trusts the synthetic authority instead of

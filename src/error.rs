@@ -622,8 +622,8 @@ pub enum Error {
     /// The drive refused the host certificate of every key source that had a valid one,
     /// mostly because its revocation list names them.
     AacsHostCertRejected,
-    /// Reserved: nothing in this crate returns it. It stood for a drive that has no raw-read mode and
-    /// refuses the AACS login; the code stays so the number is not reused.
+    /// This drive cannot be unlocked for a UHD: no firmware unlocker opened it, and it answered
+    /// the AACS login with a certificate that gives no bus key here (mostly an AACS 2.0 one).
     AacsRawReadUnsupported,
     /// Volume ID could not be retrieved from the drive (neither via cert
     /// auth nor via the alternate VID read path). Downstream of step 1
@@ -1567,7 +1567,7 @@ pub fn is_halt(e: &std::io::Error) -> bool {
 /// `E_KEYDB_LOAD`, `E_AACS_NO_KEYS`, `E_CSS_NO_DISC_KEY`, an unreadable key file
 /// (`E_AACS_KEY_FILE_UNREADABLE`), a failed drive handshake (`E_AACS_NO_HOST_CERT`,
 /// `E_AACS_NO_USABLE_HOST_CERT`, `E_AACS_CERT_VERIFY`, `E_AACS_HOST_CERT_REJECTED`,
-/// `E_AACS_VID_UNAVAILABLE`, `E_AACS_BUS_KEY_UNAVAILABLE`) and [`KEY_SERVICE_FAILURES`].
+/// `E_AACS_RAW_READ_UNSUPPORTED`, `E_AACS_VID_UNAVAILABLE`, `E_AACS_BUS_KEY_UNAVAILABLE`) and [`KEY_SERVICE_FAILURES`].
 pub fn is_disc_level_no_key(e: &std::io::Error) -> bool {
     error_code(e).is_some_and(|code| {
         matches!(
@@ -1581,6 +1581,7 @@ pub fn is_disc_level_no_key(e: &std::io::Error) -> bool {
                 | E_AACS_NO_USABLE_HOST_CERT
                 | E_AACS_CERT_VERIFY
                 | E_AACS_HOST_CERT_REJECTED
+                | E_AACS_RAW_READ_UNSUPPORTED
                 | E_AACS_VID_UNAVAILABLE
                 | E_AACS_BUS_KEY_UNAVAILABLE
         ) || is_key_service_failure(code)

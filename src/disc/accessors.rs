@@ -68,7 +68,7 @@ impl Disc {
     /// Registry-driven names so the CLI and autorip render an identical
     /// report. On a drive taken by a firmware route the AACS host-cert unlocker
     /// never runs, so it reports `no`; a *stock* drive on the cert route instead
-    /// reports `LD: no, AACS: yes` — the real diagnostic.
+    /// reports `freemkv: no, AACS: yes` — the real diagnostic.
     pub fn unlocker_matrix(&self, drive: &crate::Drive) -> Vec<(&'static str, bool)> {
         crate::unlock_bridge::unlocker_routes()
             .into_iter()

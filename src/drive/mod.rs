@@ -1309,7 +1309,7 @@ impl Drive {
         let faults_before = self.transport_faults;
         let (mut matched, mut unlock_res) = crate::unlock_bridge::run_features(self, &drive_id);
         // The drive left the bus and came back under the unlock, and no Volume ID shows that the
-        // unlock outlived it (LD goes on after a fault on its last SET CD SPEED): once more.
+        // unlock outlived it: once more.
         if may_repeat && self.returned && matches!(&unlock_res, Ok(Some(u)) if u.vid.is_none()) {
             may_repeat = false;
             self.returned = false;
