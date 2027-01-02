@@ -208,6 +208,8 @@ pub(crate) struct StopFake<T> {
     pub(crate) cancel_after: Option<fn(&[u8]) -> bool>,
     /// Cancel when the next `pause` starts (a Stop during the wait).
     pub(crate) cancel_on_pause: bool,
+    /// When a `pause` was first refused.
+    pub(crate) refused_pause_at: Option<std::time::Instant>,
     pub(crate) log: Vec<Ev>,
 }
 
@@ -226,6 +228,7 @@ impl<T> StopFake<T> {
 
             cancel_after: None,
             cancel_on_pause: false,
+            refused_pause_at: None,
             log: Vec::new(),
         }
     }
@@ -276,6 +279,8 @@ impl<T: ScsiTransport> ScsiTransport for StopFake<T> {
         }
         if self.cancelled {
             self.log.push(Ev::PauseRefused(d));
+            self.refused_pause_at
+                .get_or_insert_with(std::time::Instant::now);
             return Err(refused());
         }
         self.log.push(Ev::Pause(d)); // no real sleep: tests run in microseconds
