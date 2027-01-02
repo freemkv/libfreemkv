@@ -1,54 +1,42 @@
-//! Criterion Collection — `streamproperties.xml` + `playbackconfig.xml`
+//! Criterion Collection: `streamproperties.xml` describes each stream, `playbackconfig.xml`
+//! maps it to its stream number.
 //!
-//! Clean structured XML with Content/Qualifier per stream and
-//! stream number mapping via playbackconfig.
-//!
-//! When `playbackconfig.xml` is absent or maps only some streams,
-//! unmapped streams get 1-based-per-type stream numbers synthesized in
-//! `streamproperties.xml` order, skipping any number already claimed by
-//! the map so synthesized and mapped numbers never collide. See
-//! [`assign_stream_numbers`].
-//!
-//! A file that is there but cannot be read, that a damaged folder list may hide, or whose
-//! entries map no stream of a type, is a lost map for that type: only its labels the language
-//! check can verify are kept, at Medium.
+//! A stream the map does not name gets the next number of its type, in file order, that the map
+//! gives to none. But a map that is there and cannot be read, that a damaged folder list may
+//! hide, or that names no stream of a type, is a lost map for that type: only the labels the
+//! language check can verify are kept, at Medium.
 
 use super::{LabelPurpose, LabelQualifier, ParseResult, StreamLabel, StreamLabelType, xml};
 use std::collections::{HashMap, HashSet};
 use udf::{SectorRead, UdfFs};
 
-// Info id -> stream number, one map per stream type (indexed by `type_tag`): the two lists
-// number their ids separately.
+// Info id -> stream number, per type (see `tag`): the two lists number their ids separately.
 type NumberMap = [HashMap<String, u16>; 2];
 
-/// Cheap signature check: a Criterion disc ships `streamproperties.xml`
-/// inside a `/BDMV/JAR/*` archive.
+// A stream of `streamproperties.xml`; its label has no number yet.
+struct StreamInfo {
+    id: String,
+    label: StreamLabel,
+}
+
 pub fn detect(_reader: &mut dyn SectorRead, udf: &UdfFs) -> bool {
     super::jar_file_exists(udf, "streamproperties.xml")
 }
 
-/// Parse `streamproperties.xml` (+ optional `playbackconfig.xml`) into
-/// per-stream labels. Returns `None` if `streamproperties.xml` is
-/// absent/unparseable or yields no streams. Stream numbering follows
-/// the contract documented at module level (see
-/// [`assign_stream_numbers`]).
 pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     let sp_data = super::read_jar_file(reader, udf, "streamproperties.xml")?;
-    let sp_text = String::from_utf8_lossy(&sp_data);
-
-    let stream_infos = parse_stream_infos(&sp_text);
-    if stream_infos.is_empty() {
+    let infos = parse_stream_infos(&String::from_utf8_lossy(&sp_data));
+    if infos.is_empty() {
         return None;
     }
 
-    // Stream number mapping from playbackconfig.xml
-    let mut stream_map = NumberMap::default();
-    // Per type (audio, subtitle): its numbers are lost, so file order is a guess.
+    let mut map = NumberMap::default();
+    // Per type: its numbers are lost, so file order is a guess.
     let lost = match super::read_jar_file(reader, udf, "playbackconfig.xml") {
         Some(pc_data) => {
             let pc = String::from_utf8_lossy(&pc_data);
-            parse_playback_config(&pc, &mut stream_map);
-            lost_maps(&pc, &stream_infos, &stream_map)
+            parse_playback_config(&pc, &mut map);
+            lost_maps(&pc, &infos, &map)
         }
         None => {
             // A cut list of its folder may hide the file.
@@ -57,7 +45,8 @@ pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
             [hidden || super::jar_file_exists(udf, "playbackconfig.xml"); 2]
         }
     };
-    if lost[0] || lost[1] {
+    let any_lost = lost != [false; 2];
+    if any_lost {
         tracing::warn!(
             audio = lost[0],
             subtitle = lost[1],
@@ -65,24 +54,20 @@ pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
         );
     }
 
-    let stream_nums = assign_stream_numbers(&stream_infos, &stream_map)?;
+    let numbers = assign_stream_numbers(&infos, &map);
+    let mut labels: Vec<StreamLabel> = infos
+        .into_iter()
+        .zip(numbers)
+        .filter(|&(_, n)| n != super::NO_STN_SLOT)
+        .map(|(info, stream_number)| StreamLabel {
+            stream_number,
+            ..info.label
+        })
+        .collect();
 
-    let mut labels = Vec::new();
-    for (info, &stream_num) in stream_infos.iter().zip(stream_nums.iter()) {
-        if stream_num == super::NO_STN_SLOT {
-            continue; // dropped: contradictory stream-number map
-        }
-        labels.push(StreamLabel {
-            purpose: info.purpose,
-            qualifier: info.qualifier,
-            variant: info.variant.clone(),
-            ..StreamLabel::slot(info.stream_type, stream_num, &info.language)
-        });
-    }
-
-    // Numbers are guesses now: the language check can catch a swap only between languages, and
+    // These numbers are guesses: the language check can catch a swap only between languages, and
     // only when every stream of the type states one.
-    if lost[0] || lost[1] {
+    if any_lost {
         let key = |l: &StreamLabel| {
             let code = super::stated(&l.language);
             let code = crate::language::iso639_b_to_t(code).unwrap_or(code);
@@ -94,7 +79,7 @@ pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
             *seen.entry(key(l)).or_default() += 1;
         }
         labels.retain(|l| {
-            !lost[usize::from(super::type_tag(l.stream_type))]
+            !lost[tag(l)]
                 || (!seen.contains_key(&(l.stream_type, String::new()))
                     && seen.get(&key(l)) == Some(&1))
         });
@@ -103,12 +88,16 @@ pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
     if labels.is_empty() {
         return None;
     }
-    // High: streamproperties.xml is fully structured. Medium: its number map was lost.
-    Some(if lost[0] || lost[1] {
+    Some(if any_lost {
         ParseResult::medium(labels)
     } else {
         ParseResult::high(labels)
     })
+}
+
+// The index of a label's type in a per-type pair.
+fn tag(label: &StreamLabel) -> usize {
+    label.stream_type as usize
 }
 
 // Which types have streams but lost their numbers: the map names none of them, and the file
@@ -116,75 +105,39 @@ pub fn parse(reader: &mut dyn SectorRead, udf: &UdfFs) -> Option<ParseResult> {
 fn lost_maps(pc: &str, infos: &[StreamInfo], map: &NumberMap) -> [bool; 2] {
     let (mut listed, mut mapped) = ([false; 2], [false; 2]);
     for info in infos {
-        let t = usize::from(super::type_tag(info.stream_type));
+        let t = tag(&info.label);
         listed[t] = true;
         mapped[t] |= map[t].contains_key(&info.id);
     }
-    let pc = super::AsciiFolded(pc);
+    let has = |needle| super::contains_ci(pc, needle);
     // An element of that name, with or without a namespace prefix.
     let named = [
-        pc.contains("<audiostreams") || pc.contains(":audiostreams"),
-        pc.contains("<subtitlesstreams") || pc.contains(":subtitlesstreams"),
+        has("<audiostreams") || has(":audiostreams"),
+        has("<subtitlesstreams") || has(":subtitlesstreams"),
     ];
     [0, 1].map(|t: usize| listed[t] && !mapped[t] && (named[t] || !(mapped[0] || mapped[1])))
 }
 
-// Assign a 1-based stream number per StreamInfo. Map-assigned numbers win; unmapped streams get
-// the next free per-type number, skipping map claims so the two domains never collide. None if the
-// u16 space runs out, which the cap in `parse_stream_infos` keeps out of reach.
-fn assign_stream_numbers(infos: &[StreamInfo], stream_map: &NumberMap) -> Option<Vec<u16>> {
-    /// One past the last assignable stream number, as a `u32` so the
-    /// counters can step off the end of the `u16` domain without wrapping.
-    const NUMBER_SPACE_END: u32 = u16::MAX as u32 + 1;
-
-    // The number the map gives a stream. A 0 is NOT a claim (apply_labels binds 1-based
-    // numbers, so 0 is unmatchable): the stream is unmapped and gets a real number.
-    let mapped = |info: &StreamInfo| {
-        let map = &stream_map[usize::from(super::type_tag(info.stream_type))];
-        map.get(&info.id).copied().filter(|&n| n != 0)
-    };
-    // Per type: the numbers claimed by the map, and those of them already given out.
+// The 1-based number of each stream: the map's, else the next of its type that the map gives to
+// none. NO_STN_SLOT for a second stream of one number, and when a type has no number left.
+fn assign_stream_numbers(infos: &[StreamInfo], map: &NumberMap) -> Vec<u16> {
+    let mapped = |info: &StreamInfo| map[tag(&info.label)].get(&info.id).copied();
+    // Per type: the numbers the map gives, and those of them already taken.
     let (mut claimed, mut used) = <([HashSet<u16>; 2], [HashSet<u16>; 2])>::default();
     for info in infos {
-        claimed[usize::from(super::type_tag(info.stream_type))].extend(mapped(info));
+        claimed[tag(&info.label)].extend(mapped(info));
     }
 
-    // Per type, the lowest number not yet tried for an unmapped stream.
-    let mut next = [1u32; 2];
+    let mut free = [1..=u16::MAX, 1..=u16::MAX];
     let number = |info: &StreamInfo| {
-        let t = usize::from(super::type_tag(info.stream_type));
-        if let Some(n) = mapped(info) {
-            // Contradictory map (a second stream claims a used number): drop it.
-            return Some(if used[t].insert(n) {
-                n
-            } else {
-                super::NO_STN_SLOT
-            });
+        let t = tag(&info.label);
+        match mapped(info) {
+            Some(n) => used[t].insert(n).then_some(n),
+            None => free[t].find(|n| !claimed[t].contains(n)),
         }
-        // `next` only rises and skips every claim, so no number is given out twice.
-        let free = (next[t]..NUMBER_SPACE_END).find(|&n| !claimed[t].contains(&(n as u16)));
-        let Some(n) = free else {
-            // Backstop: a number past the space would wrap to 0 or repeat another stream's.
-            tracing::warn!(
-                streams = infos.len(),
-                "criterion: 1-based u16 stream-number space exhausted; \
-                 refusing to synthesize a colliding stream number"
-            );
-            return None;
-        };
-        next[t] = n + 1;
-        Some(n as u16)
+        .unwrap_or(super::NO_STN_SLOT)
     };
     infos.iter().map(number).collect()
-}
-
-struct StreamInfo {
-    id: String,
-    stream_type: StreamLabelType,
-    language: String,
-    variant: String,
-    purpose: LabelPurpose,
-    qualifier: LabelQualifier,
 }
 
 // Cap on stream infos, and on number-map entries, kept per type: far above any real disc.
@@ -192,7 +145,6 @@ const MAX_INFOS_PER_TYPE: usize = 4096;
 
 fn parse_stream_infos(text: &str) -> Vec<StreamInfo> {
     let mut infos = Vec::new();
-
     for (tag_name, stream_type) in [
         ("AudioStreamInfos", StreamLabelType::Audio),
         ("SubtitleStreamInfos", StreamLabelType::Subtitle),
@@ -205,33 +157,24 @@ fn parse_stream_infos(text: &str) -> Vec<StreamInfo> {
                 );
                 break;
             }
-            let id = xml::text(block, "ID").unwrap_or_default();
-            let lang_id = xml::text(block, "LangInfoID").unwrap_or_default();
-            let content = xml::text(block, "Content").unwrap_or_default();
-            let qualifier_str = xml::text(block, "Qualifier").unwrap_or_default();
-
+            let field = |name| xml::text(block, name).unwrap_or_default();
+            // `POR_BP`: a language and its region.
+            let lang_id = field("LangInfoID");
             let (language, variant) = lang_id.split_once('_').unwrap_or((lang_id.as_str(), ""));
-            let (language, variant) = (language.to_lowercase(), variant.to_string());
-
-            let purpose = if content.eq_ignore_ascii_case("COMMENTARY") {
-                LabelPurpose::Commentary
-            } else {
-                LabelPurpose::Normal
-            };
-
-            let qualifier = match qualifier_str.to_ascii_uppercase().as_str() {
+            let mut label =
+                StreamLabel::slot(stream_type, super::NO_STN_SLOT, language.to_lowercase());
+            label.variant = variant.to_string();
+            if field("Content").eq_ignore_ascii_case("COMMENTARY") {
+                label.purpose = LabelPurpose::Commentary;
+            }
+            label.qualifier = match field("Qualifier").to_ascii_uppercase().as_str() {
                 "SDH" => LabelQualifier::Sdh,
                 "DS" => LabelQualifier::DescriptiveService,
                 _ => LabelQualifier::None,
             };
-
             infos.push(StreamInfo {
-                id,
-                stream_type,
-                language,
-                variant,
-                purpose,
-                qualifier,
+                id: field("ID"),
+                label,
             });
         }
     }
@@ -244,18 +187,14 @@ fn parse_playback_config(text: &str, map: &mut NumberMap) {
         .zip(map.iter_mut())
     {
         for block in xml::elements(text, tag_name) {
-            if let (Some(stream_id_str), Some(info_id)) = (
-                xml::text(block, "StreamID"),
-                xml::text(block, "StreamInfo_ID"),
-            ) && let Ok(stream_num) = stream_id_str.parse::<u16>()
+            // 0 names no stream: numbers start at 1.
+            if let Some(number) = xml::text(block, "StreamID")
+                && let Some(info_id) = xml::text(block, "StreamInfo_ID")
+                && let Ok(number) = number.parse::<u16>()
+                && number != 0
+                && (map.len() < MAX_INFOS_PER_TYPE || map.contains_key(&info_id))
             {
-                // Stream numbers are 1-based per the apply_labels
-                // contract; a mapped 0 is unmatchable and silently
-                // drops the label. Skip it rather than store it.
-                if stream_num != 0 && (map.len() < MAX_INFOS_PER_TYPE || map.contains_key(&info_id))
-                {
-                    map.insert(info_id, stream_num);
-                }
+                map.insert(info_id, number);
             }
         }
     }

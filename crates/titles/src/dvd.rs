@@ -1,7 +1,7 @@
-//! DVD title scanning — IFO parsing, stream mapping, VOB extent building.
+//! The titles of a DVD: their cells as sectors of the disc, their streams and their chapters.
 
 use crate::bytes::be32;
-use crate::dvd_streams::{dvd_mpeg_audio_extension_pid, dvd_subtitle_pid, format_palette};
+use crate::dvd_streams::{audio_pid, dvd_mpeg_audio_extension_pid, format_palette};
 use crate::error::{Error, Result};
 use crate::selection_partition::{self, Reach};
 use crate::{
@@ -10,16 +10,18 @@ use crate::{
     SampleRate, Stream, SubtitleStream, TitleSelectionEvidence, VideoStream, diag, ifo,
     numbered_chapters,
 };
-use udf::{Fault, SECTOR_BYTES, SectorRead};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use udf::{Fault, SECTOR_BYTES, SectorRead, UdfFs};
 
 // Reads and parses a VMG copy (VIDEO_TS.IFO or .BUP), returning its bytes for the navigation.
 fn load_vmg(
     reader: &mut dyn SectorRead,
-    udf_fs: &udf::UdfFs,
+    udf: &UdfFs,
     path: &str,
 ) -> Result<(Vec<u8>, ifo::DvdInfo)> {
-    let bytes = udf_fs.read_file(reader, path)?;
-    let info = ifo::parse_vmg_with(reader, udf_fs, Some(&bytes))?;
+    let bytes = udf.read_file(reader, path)?;
+    let info = ifo::parse_vmg_with(reader, udf, &bytes)?;
     Ok((bytes, info))
 }
 
@@ -34,7 +36,7 @@ const NO_NEXT_ILVU: u32 = 0x7FFF_FFFF;
 // Most interleaved units one scan reads, and again adds to its titles.
 const MAX_SCAN_UNITS: usize = 1 << 22;
 // A cell's walked units, shared by the titles that name it, or why there are none.
-type UnitChain = std::result::Result<std::rc::Rc<[Extent]>, &'static str>;
+type UnitChain = std::result::Result<Rc<[Extent]>, &'static str>;
 const CHAIN_UNREADABLE: &str = "unit chain unreadable";
 const UNITS_SPENT: &str = "scan's unit budget spent";
 
@@ -98,18 +100,8 @@ fn walk_units(
     Ok((!units.is_empty()).then_some(units))
 }
 
-#[cfg(test)]
-fn interleaved_units(
-    reader: &mut dyn SectorRead,
-    vob_start: u32,
-    cell: &ifo::DvdCell,
-) -> Result<Option<Vec<Extent>>> {
-    let mut room = usize::MAX;
-    walk_units(reader, vob_start, cell, &mut room)
-}
-
 // A cell's VOB-relative sectors `first..=last` as read from the VOB at `vob_start`,
-// saturating: the one rule for extents and reach ranges, which the roster compares.
+// saturating. The roster compares these with the reach's ranges.
 fn cell_extent(vob_start: u32, first: u32, last: u32) -> Extent {
     Extent {
         start_lba: vob_start.saturating_add(first),
@@ -124,30 +116,18 @@ fn cell_range(vob_start: u32, first: u32, last: u32) -> (u64, u64) {
     (start, start + u64::from(e.sector_count))
 }
 
-// Chapter (part of title) names for the title's chapter marks, one each. `None` when the marks
-// are not its parts (one lies in another PGC, or they name no programs in order).
-fn program_names(names: &[Option<String>], title: &ifo::DvdTitle) -> Option<Vec<Option<String>>> {
-    match title.ptt_programs.as_deref() {
-        Some(parts) if parts.len() != names.len() => None,
-        _ => Some(names.to_vec()),
-    }
-}
-
-// Scan DVD titles; a Stop or a dead bus is `Err`, never a short or empty list. Also
-// returns the nav-resolved main feature (or None) and the VMG's region coding.
+/// The disc's titles, the number of the one its First-Play program leads to, and its regions. A Stop
+/// or a dead bus is `Err`, never a short or empty list.
 pub(crate) fn scan_dvd_titles(
     reader: &mut dyn SectorRead,
-    udf_fs: &udf::UdfFs,
+    udf: &UdfFs,
 ) -> Result<(Vec<DiscTitle>, Option<u16>, DiscRegion)> {
-    // Read VIDEO_TS.IFO once and reuse for both the VMG parse and the nav
-    // resolver below; otherwise the VTS reads in parse_vmg evict the single
-    // sector-cache window, forcing a duplicate physical read of the same file.
     let mut from_bup = false;
-    let (mut vmg_bytes, mut dvd_info) = match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.IFO") {
+    let (mut vmg_bytes, mut dvd_info) = match load_vmg(reader, udf, "/VIDEO_TS/VIDEO_TS.IFO") {
         Ok(v) => v,
         // Not this copy's fault, and no empty disc.
         Err(e) if e.ends(reader) => return Err(e),
-        Err(ifo_err) => match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.BUP") {
+        Err(ifo_err) => match load_vmg(reader, udf, "/VIDEO_TS/VIDEO_TS.BUP") {
             Ok(v) => {
                 tracing::warn!(target: "titles", error = %ifo_err, "dvd: VIDEO_TS.IFO bad; using BUP");
                 from_bup = true;
@@ -167,7 +147,7 @@ pub(crate) fn scan_dvd_titles(
 
     // An IFO that reads well but lists no title may still have a whole copy.
     if !from_bup && dvd_info.title_playback.is_empty() {
-        match load_vmg(reader, udf_fs, "/VIDEO_TS/VIDEO_TS.BUP") {
+        match load_vmg(reader, udf, "/VIDEO_TS/VIDEO_TS.BUP") {
             Ok(v) if !v.1.title_playback.is_empty() => {
                 tracing::warn!(target: "titles", "dvd: VIDEO_TS.IFO lists no title; using BUP");
                 (vmg_bytes, dvd_info) = v;
@@ -179,9 +159,8 @@ pub(crate) fn scan_dvd_titles(
         }
     }
 
-    // Follow the disc's First-Play navigation like a player would, to find the
-    // nav-chosen feature title (issue #40); a failure yields `None`, so it only re-ranks.
-    // A title the BUP's table restored is missing from the IFO's.
+    // The title that the disc's First-Play program leads to. A title that the BUP's table restored is
+    // missing from the IFO's.
     let first_play = |vmg: &[u8]| {
         let first = menus::dvd::first_play(vmg)?;
         tracing::debug!(
@@ -207,15 +186,13 @@ pub(crate) fn scan_dvd_titles(
     // Titles share cells: each chain is walked once, and the units are bounded.
     let mut room = MAX_SCAN_UNITS;
     let mut held = MAX_SCAN_UNITS;
-    let mut chains: std::collections::HashMap<(u32, u32, u32), UnitChain> = Default::default();
+    let mut chains: HashMap<(u32, u32, u32), UnitChain> = HashMap::new();
 
     for ts in &dvd_info.title_sets {
-        // Diagnostic dump (--log-level 3): IFO video/audio attrs for this
-        // title set. No-op unless the freemkv::diag target is enabled.
         diag::dump_dvd_attrs(ts);
 
         let video_stream = Stream::Video(VideoStream {
-            pid: 0xE0, // DVD video PID (standard MPEG PS video stream)
+            pid: 0xE0, // Its PES stream id.
             codec: ts.video.codec,
             resolution: ts.video.resolution,
             // The frame rate is the standard's; an MKV corrects it from the measured cadence.
@@ -224,134 +201,88 @@ pub(crate) fn scan_dvd_titles(
                 ifo::TvSystem::Ntsc => FrameRate::F29_97,
             },
             hdr: HdrFormat::Sdr,
-            // DVD is SD, not HD: PAL is BT.470BG, NTSC is SMPTE-170M.
-            // Stamping BT.709 (HD) mis-tags the colour primaries/transfer.
             color_space: match ts.video.standard {
                 ifo::TvSystem::Pal => ColorSpace::Bt470bg,
                 ifo::TvSystem::Ntsc => ColorSpace::Smpte170m,
             },
-            // DVD pixels are anamorphic 720x480/576; real display shape comes from the
-            // IFO aspect flag, not the pixel grid. Carry it so the MKV muxer emits correct
-            // 16:9/4:3 DisplayWidth/Height instead of the wrong square-pixel 3:2/5:4.
+            // The pixel grid is the same for both shapes, so only the IFO tells which it is.
             display_aspect: Some(match ts.video.aspect {
                 ifo::DvdAspect::R16x9 => (16, 9),
                 ifo::DvdAspect::R4x3 => (4, 3),
             }),
             secondary: false,
             label: Default::default(),
-            // TODO(spec): measured colour/TFF await a CodecParser->title channel.
             measured_cicp: None,
         });
 
-        for (vts_title_idx, dvd_title) in ts.titles.iter().enumerate() {
+        for (i, dvd_title) in ts.titles.iter().enumerate() {
             title_number += 1;
-
-            // Match the nav target by VTS number + the REAL vts_title_num, not
-            // by position (a dropped sibling PGC or non-monotonic TT_SRPT
-            // desyncs position from vts_ttn); remember its playlist for ranking.
-            if let Some(rt) = nav_target
-                && rt.vtsn == ts.vts_number
-                && rt.vts_ttn == dvd_title.vts_title_num
-            {
+            let key = (ts.vts_number, dvd_title.vts_title_num);
+            if nav_target.is_some_and(|t| (t.vtsn, t.vts_ttn) == key) {
                 nav_feature = Some(title_number);
             }
-
-            // Diagnostic dump (--log-level 3): per-cell category table +
-            // chapter map for this title, BEFORE lowering drops the
-            // per-cell IFO detail. No-op unless freemkv::diag is enabled.
             diag::dump_dvd_cells(ts.vts_number, title_number, dvd_title);
 
-            let feature_start = dvd_title.feature_start_cell().min(dvd_title.cells.len());
-            let dropped_secs: f64 = dvd_title.cells[..feature_start]
-                .iter()
-                .map(|c| c.duration_secs)
-                .sum();
-            if feature_start > 0 {
-                tracing::debug!(
-                    target: "titles",
-                    vts = ts.vts_number,
-                    title = title_number,
-                    dropped_cells = feature_start,
-                    dropped_secs,
-                    "dvd: dropped leading non-feature cell(s)"
-                );
-            }
-
-            // Extents are cell ranges (vob_start + offset) from the feature-start cell. An angle
-            // block reads its first angle only; an interleaved cell reads its own unit chain,
-            // since its range also holds another program's units.
+            // An interleaved cell reads its own units, as its range also holds another program's.
             let mut extents: Vec<Extent> = Vec::new();
             // A cell read whole for want of its unit chain is a read plan, not exact content.
             let mut exact = true;
-            let feature_cells = &dvd_title.cells[feature_start..];
-            let skip_secondary = feature_cells
-                .iter()
-                .any(|c| !ifo::CellCategory::decode(c.category).is_secondary_block_piece());
-            for cell in feature_cells {
-                let category = ifo::CellCategory::decode(cell.category);
-                if skip_secondary && category.is_secondary_block_piece() {
-                    continue;
-                }
+            for cell in ifo::played_cells(&dvd_title.cells) {
                 let whole = cell_extent(ts.vob_start_sector, cell.first_sector, cell.last_sector);
-                if !category.interleaved {
+                if !ifo::CellCategory::decode(cell.category).interleaved {
                     extents.push(whole);
                     continue;
                 }
-                let key = (ts.vob_start_sector, cell.first_sector, cell.last_sector);
-                let chain = match chains.get(&key) {
+                let range = (ts.vob_start_sector, cell.first_sector, cell.last_sector);
+                let chain = match chains.get(&range) {
                     Some(known) => known.clone(),
                     None => {
-                        let units: UnitChain = match walk_units(reader, key.0, cell, &mut room)? {
+                        let units: UnitChain = match walk_units(reader, range.0, cell, &mut room)? {
                             Some(units) => Ok(units.into()),
                             None if room == 0 => Err(UNITS_SPENT),
                             None => Err(CHAIN_UNREADABLE),
                         };
-                        chains.insert(key, units.clone());
+                        chains.insert(range, units.clone());
                         units
                     }
                 };
-                let fits = |u: &std::rc::Rc<[Extent]>| u.len() <= held;
-                match chain.and_then(|u| Some(u).filter(fits).ok_or(UNITS_SPENT)) {
-                    Ok(units) => {
+                let cause = match chain {
+                    Ok(units) if units.len() <= held => {
                         held -= units.len();
                         extents.extend_from_slice(&units);
+                        continue;
                     }
-                    Err(cause) => {
-                        tracing::warn!(
-                            target: "titles",
-                            vts = ts.vts_number,
-                            title = title_number,
-                            first = cell.first_sector,
-                            cause,
-                            "dvd: interleaved cell's units not followed; reading its whole range"
-                        );
-                        extents.push(whole);
-                        exact = false;
-                    }
-                }
+                    Ok(_) => UNITS_SPENT,
+                    Err(cause) => cause,
+                };
+                tracing::warn!(
+                    target: "titles",
+                    vts = ts.vts_number,
+                    title = title_number,
+                    first = cell.first_sector,
+                    cause,
+                    "dvd: interleaved cell's units not followed; reading its whole range"
+                );
+                extents.push(whole);
+                exact = false;
             }
 
-            let size_bytes = extents_bytes(&extents);
-
-            // Build pre-formatted VobSub `.idx` codec_data. The `size:` line carries the
-            // coded video frame (720x480 NTSC / 720x576 PAL) so players place/scale the
-            // subpicture correctly; format_palette omits it on unresolved (0,0).
             let (vid_w, vid_h) = ts.video.resolution.pixels().unwrap_or((0, 0));
             let codec_data: Option<std::sync::Arc<[u8]>> = dvd_title
                 .palette
                 .as_ref()
                 .map(|pal| format_palette(pal, vid_w, vid_h).into());
 
-            // Logical stream i routes to the physical id this PGC's SPST_CTL names (not
-            // 0x20+i: anamorphic discs interleave wide/letterbox/pan-scan variants).
-            // Absent streams get no track; a repeated physical id keeps the first.
+            // A stream has the id that the PGC's SPST_CTL gives it, which is not its place: a 16:9
+            // disc can store a wide, a letterbox and a pan-scan version of each. An absent one
+            // gets no track, and of a repeated id the first stays.
             let mut subtitle_streams: Vec<Stream> = Vec::new();
             let mut unlisted: Vec<u16> = Vec::new();
             let mut kept_langs: [Option<&str>; 32] = [None; 32];
             let n_subs = ts.subtitle_streams.len().min(dvd_title.spst_ctl.len());
             let resolved_ids =
                 ifo::resolve_subpicture_ids(&dvd_title.spst_ctl[..n_subs], ts.video.aspect);
-            let twins = version_twins(ts, vts_title_idx);
+            let twins = version_twins(ts, i);
             let own = ts.subtitle_streams.iter().zip(resolved_ids);
             let own = own.filter_map(|(s, id)| Some((s, id?, false)));
             for (s, sub_id, borrowed) in own.chain(twin_subtitles(ts, dvd_title, &twins)) {
@@ -372,7 +303,7 @@ pub(crate) fn scan_dvd_titles(
                 }
                 *slot = Some(&s.language);
                 let (forced, qualifier) = subpicture_label(s.code_extension);
-                let pid = dvd_subtitle_pid(sub_id).unwrap_or(sub_id as u16);
+                let pid = u16::from(sub_id);
                 if borrowed {
                     unlisted.push(pid);
                 }
@@ -401,31 +332,29 @@ pub(crate) fn scan_dvd_titles(
             unlisted.extend(unlisted_audio);
             streams.extend(subtitle_streams);
 
-            // The dropped head is angle pieces, which chapter times already leave out (an
-            // angle block plays one angle); marks inside it collapse to one at 0.0.
+            // Programs that start in other angles at the head of the title all have a mark at 0.0:
+            // one of them stays.
             let times = &dvd_title.chapter_times;
             let in_head = times.iter().filter(|&&t| t <= 0.0).count();
             let skipped = in_head.saturating_sub(1);
-            // Disc text names each chapter; names are indexed from before the head was
-            // dropped.
-            let names = dvd_info
-                .chapter_names
-                .get(&(ts.vts_number, dvd_title.vts_title_num))
-                .and_then(|n| program_names(n, dvd_title));
             let mut chapters = numbered_chapters(times.iter().skip(skipped).copied());
-            let names = names.into_iter().flatten().skip(skipped);
-            for (chapter, name) in chapters.iter_mut().zip(names) {
+            // Names fit only when the marks are the parts they name.
+            let marked = dvd_title.ptt_programs;
+            let names = dvd_info.chapter_names.get(&key);
+            let names = names.filter(|n| marked.is_none_or(|parts| parts == n.len()));
+            for (chapter, name) in chapters
+                .iter_mut()
+                .zip(names.into_iter().flatten().skip(skipped))
+            {
                 if let Some(name) = name {
-                    chapter.name = name;
+                    chapter.name.clone_from(name);
                 }
             }
 
             // Cut short, or a damaged cell: some of its content is missing.
             let cut = dvd_title.truncated || dvd_title.has_inverted_cell();
             complete &= !cut;
-            let playback = dvd_info
-                .title_playback
-                .get(&(ts.vts_number, dvd_title.vts_title_num));
+            let playback = dvd_info.title_playback.get(&key);
             let one_sequential_pgc = playback.is_some_and(|t| t & ifo::TT_MULTI_OR_RANDOM_PGC == 0);
             // Highlight buttons that jump can take playback anywhere.
             let buttons_jump = playback.is_none_or(|t| t & ifo::TT_BUTTON_JUMPS != 0);
@@ -459,9 +388,8 @@ pub(crate) fn scan_dvd_titles(
                 selection_evidence,
                 playlist: format!("VTS_{:02}_{}.VOB", ts.vts_number, title_number),
                 playlist_id: title_number,
-                // The dropped head is angle pieces, which the title time already leaves out.
                 duration_secs: dvd_title.duration_secs,
-                size_bytes,
+                size_bytes: extents_bytes(&extents),
                 streams,
                 chapters,
                 extents,
@@ -482,10 +410,9 @@ pub(crate) fn scan_dvd_titles(
     Ok((titles, nav_feature, dvd_region(dvd_info.region_mask)))
 }
 
-/// The region a VMG region mask (VMGI_MAT 0x23) allows: bit n set means region n+1 is
-/// prohibited, so the playable regions are the clear bits. 0x00 is region-free; 0xFF
-/// leaves no region at all, an empty [`DiscRegion::Dvd`].
-pub(crate) fn dvd_region(mask: u8) -> DiscRegion {
+// The regions that a VMG region mask allows, which are its clear bits: bit n is region n + 1. 0xFF
+// leaves none at all, an empty `DiscRegion::Dvd`.
+fn dvd_region(mask: u8) -> DiscRegion {
     if mask == 0 {
         return DiscRegion::Free;
     }
@@ -497,8 +424,7 @@ pub(crate) fn dvd_region(mask: u8) -> DiscRegion {
     )
 }
 
-// An audio stream's purpose from its IFO code extension (libdvdread dvd_audio_code_ext_t):
-// 2 visually impaired is descriptive audio, 3 and 4 are director's comments.
+// An audio stream's purpose from its code extension: see `DvdAudioAttr::code_extension`.
 fn audio_purpose(code_extension: u8) -> LabelPurpose {
     match code_extension {
         2 => LabelPurpose::Descriptive,
@@ -507,10 +433,9 @@ fn audio_purpose(code_extension: u8) -> LabelPurpose {
     }
 }
 
-/// A subpicture stream's `(forced, qualifier)` from its IFO code extension (libdvdread
-/// dvd_subp_code_ext_t). Captions (5-7, any size) are the closed captions BD calls SDH;
-/// 9 is forced. Large (2), children (3) and director's comments (13-15) have no slot in
-/// the subtitle label model and stay unlabelled.
+// A subpicture stream's `(forced, qualifier)` from its code extension: see
+// `DvdSubtitleAttr::code_extension`. Captions of any size are what a Blu-ray calls SDH. Large,
+// children's and director's subtitles have no qualifier of their own.
 fn subpicture_label(code_extension: u8) -> (bool, LabelQualifier) {
     match code_extension {
         5..=7 => (false, LabelQualifier::Sdh),
@@ -526,17 +451,11 @@ fn warn_multi_pgc_titles(vmg: &[u8], info: &ifo::DvdInfo) {
     use std::hash::{Hash, Hasher};
     const MAX_WARNED_DISCS: usize = 256;
     static WARNED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-    let split: Vec<String> = info
-        .title_sets
-        .iter()
-        .flat_map(|ts| {
-            ts.titles.iter().filter(|t| t.pgcs > 1).map(move |t| {
-                format!(
-                    "VTS {} title {} ({} PGCs)",
-                    ts.vts_number, t.vts_title_num, t.pgcs
-                )
-            })
-        })
+    let titles = info.title_sets.iter();
+    let titles = titles.flat_map(|ts| ts.titles.iter().map(move |t| (ts.vts_number, t)));
+    let split: Vec<String> = titles
+        .filter(|(_, t)| t.pgcs > 1)
+        .map(|(vts, t)| format!("VTS {vts} title {} ({} PGCs)", t.vts_title_num, t.pgcs))
         .collect();
     if split.is_empty() {
         return;
@@ -574,7 +493,7 @@ fn version_twins(ts: &ifo::DvdTitleSet, at: usize) -> Vec<&ifo::DvdTitle> {
     others
         .map(|(_, other)| other)
         .filter(|other| {
-            let theirs: std::collections::HashSet<_> = (other.cells.iter())
+            let theirs: HashSet<_> = (other.cells.iter())
                 .map(|c| (c.first_sector, c.last_sector))
                 .collect();
             let shared = cells
@@ -597,100 +516,83 @@ fn twin_subtitles<'a>(
         .map(|twin| ifo::resolve_subpicture_ids(&twin.spst_ctl[..n], ts.video.aspect))
         .collect();
     (ts.subtitle_streams.iter().enumerate().take(n))
-        .filter(|&(i, _)| ifo::subpicture_stream_id(t.spst_ctl[i], ts.video.aspect).is_none())
+        .filter(|&(i, _)| !ifo::subpicture_present(t.spst_ctl[i]))
         .filter_map(|(i, s)| Some((s, ids.iter().find_map(|ids| ids[i])?, true)))
         .collect()
 }
 
-// Logical stream i plays the physical stream its PGC_AST_CTL names (libdvdnav semantics); absent
-// ones get no track, a repeated id keeps the first, none present keeps the positional ids.
-// Streams only `twins` mark follow, their PIDs returned beside the tracks.
+// A title's audio tracks. Stream i plays the physical stream that the PGC's AST_CTL gives it; an
+// absent one gets no track, a repeated one the first only, and when none is present each has its own
+// number. Streams that only `twins` mark follow, and their PIDs are returned beside the tracks.
 fn title_audio_streams(
     ts: &ifo::DvdTitleSet,
     t: &ifo::DvdTitle,
     title: u16,
     twins: &[&ifo::DvdTitle],
 ) -> (Vec<Stream>, Vec<u16>) {
-    let declared = &ts.audio_streams;
-    let any_present = declared
-        .iter()
-        .zip(t.ast_ctl)
-        .any(|(_, c)| ifo::audio_stream_number(c).is_some());
-    if !any_present && !declared.is_empty() {
+    let declared = || ts.audio_streams.iter().enumerate();
+    let marked = |t: &ifo::DvdTitle, i: usize| {
+        let ctl = t.ast_ctl.get(i).copied();
+        ctl.filter(|&ctl| ifo::audio_stream_number(ctl).is_some())
+    };
+    let any_present = declared().any(|(i, _)| marked(t, i).is_some());
+    if !any_present && !ts.audio_streams.is_empty() {
         let outcome = "positional routing (codec base | position)";
-        diag::dvd_ctl_none_present("ast", ts.vts_number, title, declared.len(), outcome);
+        diag::dvd_ctl_none_present("ast", ts.vts_number, title, ts.audio_streams.len(), outcome);
     }
+    let own = declared().zip(t.ast_ctl);
+    let own = own.map(|((i, a), ctl)| (i, a, ctl, false));
+    let borrowed = declared().filter_map(|(i, a)| {
+        if !any_present || marked(t, i).is_some() {
+            return None;
+        }
+        Some((i, a, twins.iter().find_map(|twin| marked(twin, i))?, true))
+    });
     let mut kept: Vec<(u16, &str)> = Vec::new();
     let mut out = Vec::new();
     let mut unlisted = Vec::new();
-    let own = declared.iter().zip(t.ast_ctl).enumerate();
-    let own = own.map(|(i, (a, ctl))| (i, a, ctl, false));
-    let borrowed = declared.iter().enumerate().filter_map(|(i, a)| {
-        let marked = |t: &ifo::DvdTitle| {
-            let ctl = t.ast_ctl.get(i).copied()?;
-            ifo::audio_stream_number(ctl).map(|_| ctl)
-        };
-        if !any_present || marked(t).is_some() {
-            return None;
-        }
-        Some((i, a, twins.iter().find_map(|twin| marked(twin))?, true))
-    });
     for (i, a, ctl, borrowed) in own.chain(borrowed) {
-        let n = if any_present {
-            match ifo::audio_stream_number(ctl) {
-                Some(n) => n,
-                None => {
-                    diag::dvd_audio_route(ts.vts_number, title, i, a, ctl, None);
-                    continue;
-                }
-            }
-        } else {
-            i as u8
-        };
-        // No route (an unknown coding mode): a unique placeholder PID nothing feeds.
-        let pid = ifo::audio_pid(a.codec, n).unwrap_or(0xBD00 + i as u16);
-        diag::dvd_audio_route(ts.vts_number, title, i, a, ctl, Some(pid));
-        if let Some((_, first)) = kept.iter().find(|(p, _)| *p == pid) {
-            if borrowed {
+        let n = match ifo::audio_stream_number(ctl) {
+            Some(n) => n,
+            None if any_present => {
+                diag::dvd_audio_route(ts.vts_number, title, i, a, ctl, None);
                 continue;
             }
-            diag::dvd_ctl_duplicate("ast", ts.vts_number, title, pid, first, &a.language);
+            None => i as u8,
+        };
+        // No route (an unknown coding mode): a unique placeholder PID nothing feeds.
+        let pid = audio_pid(a.codec, n).unwrap_or(0xBD00 + i as u16);
+        diag::dvd_audio_route(ts.vts_number, title, i, a, ctl, Some(pid));
+        if let Some((_, first)) = kept.iter().find(|(p, _)| *p == pid) {
+            if !borrowed {
+                diag::dvd_ctl_duplicate("ast", ts.vts_number, title, pid, first, &a.language);
+            }
             continue;
         }
         kept.push((pid, &a.language));
-        if borrowed {
-            unlisted.push(pid);
-        }
-        out.push(Stream::Audio(AudioStream {
-            pid,
-            codec: a.codec,
-            channels: AudioChannels::from_count(a.channels),
-            language: a.language.as_str().into(),
-            sample_rate: SampleRate::from_hz(a.sample_rate),
-            secondary: false,
-            purpose: audio_purpose(a.code_extension),
-            label: Default::default(),
-        }));
-        // Coding mode 3, "MPEG-2 with extension bitstream" (EP0867877A2): its extension stream
-        // `0xD0|n` becomes a dependent track right after the base (pairing inferred, see
-        // ps::dvd_mpeg_audio_extension_pid).
-        if a.mpeg_ext && a.codec == Codec::Mp2 {
-            let Some(ext_pid) = dvd_mpeg_audio_extension_pid(0xD0 | n) else {
-                continue;
-            };
+        let mut add = |pid, codec, channels, label| {
             if borrowed {
-                unlisted.push(ext_pid);
+                unlisted.push(pid);
             }
             out.push(Stream::Audio(AudioStream {
-                pid: ext_pid,
-                codec: Codec::Mp2,
-                channels: AudioChannels::Unknown,
+                pid,
+                codec,
+                channels,
                 language: a.language.as_str().into(),
                 sample_rate: SampleRate::from_hz(a.sample_rate),
                 secondary: false,
                 purpose: audio_purpose(a.code_extension),
-                label: std::borrow::Cow::Borrowed(MP2_EXTENSION_LABEL),
+                label,
             }));
+        };
+        let channels = AudioChannels::from_count(a.channels);
+        add(pid, a.codec, channels, Default::default());
+        // The extension stream is a track of its own, right after its base.
+        if a.mpeg_ext
+            && let Some(pid) = dvd_mpeg_audio_extension_pid(0xD0 | n)
+        {
+            let label = MP2_EXTENSION_LABEL.into();
+            add(pid, Codec::Mp2, AudioChannels::Unknown, label);
         }
     }
     (out, unlisted)

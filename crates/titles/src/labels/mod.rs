@@ -9,47 +9,41 @@
 //!   4. Add `mod myformat;` below and one line to `PARSERS` array. A parser that wants the
 //!      playlists of the title scan takes `&Playlists` too, as `deluxe` does
 
-#[cfg(any(test, feature = "test-util"))]
-mod analyze;
 mod bdj_feature;
-pub(crate) mod class_reader;
+mod class_reader;
 mod criterion;
 mod ctrm;
 mod dbp;
-pub(crate) mod deluxe;
-pub(crate) mod fox;
+mod deluxe;
+mod fox;
 #[cfg(test)]
 mod harness;
-pub(crate) mod jar;
+mod jar;
 mod mpls_universal;
 mod paramount;
 mod pixelogic;
 mod png_filenames;
-pub(crate) mod text;
-pub mod vocab;
-
-use crate::mpls::Playlists;
-use crate::{AudioChannels, Codec, DiscTitle, Stream};
-use udf::{SectorRead, UdfFs};
+mod text;
+mod vocab;
 
 use crate::language::{same_code, same_language};
+use crate::mpls::Playlists;
 use crate::names::generate_audio_label;
 use crate::text::truncate_str;
-use crate::xml;
-pub use crate::{LabelPurpose, LabelQualifier, audio_codec_label, fill_defaults};
-#[cfg(any(test, feature = "test-util"))]
-#[doc(hidden)]
-pub use analyze::{ChapterSummary, LabelAnalysis, analyze};
+use crate::{AudioChannels, Codec, DiscTitle, Stream, xml};
+use std::collections::{HashMap, HashSet};
+use udf::{SectorRead, UdfFs};
+
+pub use crate::{FeaturePlaylistHint, LabelPurpose, LabelQualifier, audio_codec_label};
 
 /// The one elementary stream a label describes, named the way the disc names
 /// it: a PID inside a clip. A PID is only unique within one clip — two
 /// unrelated `.m2ts` files both open their first audio at 0x1100 — so the clip
 /// is part of the identity, not decoration.
 ///
-/// This is the same key `apply_labels` already binds anchor facts through, so
-/// a label that carries one needs no ordinal, no sequence and no guess.
+/// A label that carries one needs no ordinal, no sequence and no guess.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct StreamId {
+pub(crate) struct StreamId {
     /// Clip filename without extension (e.g. "00294"), matching
     /// [`crate::Clip::clip_id`].
     pub clip_id: String,
@@ -59,7 +53,7 @@ pub struct StreamId {
 
 /// A stream label extracted from disc config files.
 #[derive(Debug, Clone)]
-pub struct StreamLabel {
+pub(crate) struct StreamLabel {
     /// Which elementary stream this label describes, when its source stated it.
     ///
     /// `Some` for MPLS-derived labels, and for Deluxe labels bound to the playlist
@@ -103,8 +97,9 @@ impl StreamLabel {
     }
 }
 
+/// The stream list a label is for. As a number: the index in a pair of lists, and the order of labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StreamLabelType {
+pub(crate) enum StreamLabelType {
     Audio,
     Subtitle,
 }
@@ -123,13 +118,11 @@ type ParseFn = fn(&mut dyn SectorRead, &UdfFs, &Playlists) -> Option<ParseResult
 /// or a Deluxe decode that lost sync. Registry prefers `High > Medium > Low`; ties fall to
 /// array order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Confidence {
+pub(crate) enum Confidence {
     Low,
     Medium,
     High,
 }
-
-pub use crate::FeaturePlaylistHint;
 
 // The hint of a manifest's `<playlist>` element: its authoring id (digits only). The filename is
 // formatted from the one parsed u16, so the two fields cannot disagree.
@@ -140,7 +133,7 @@ fn element_hint(element: &str) -> Option<FeaturePlaylistHint> {
 
 // Words of an identifier, in its own case: letter runs, also split at camelCase boundaries
 // (`MainFeature_A` → Main, Feature, A).
-pub(crate) fn name_words(s: &str) -> impl Iterator<Item = &str> {
+fn name_words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_ascii_alphabetic())
         .flat_map(|part| {
             let mut rest = part;
@@ -163,7 +156,7 @@ fn digits(s: &str) -> String {
 
 // A manifest element's stated running time: the first of `keys` holding a non-zero number of
 // seconds, whole or decimal, with an optional `s`/`sec` unit. Any other form is not a time.
-pub(crate) fn stated_duration_secs(element: &str, keys: &[&str]) -> Option<u64> {
+fn stated_duration_secs(element: &str, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|k| {
         let v = xml::attr(element, k)?;
         let v = v.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
@@ -186,18 +179,14 @@ pub(crate) fn stated_duration_secs(element: &str, keys: &[&str]) -> Option<u64> 
 /// disc format fields (stream tables, codec ids) and form the gap-fill floor;
 /// `Authored` labels are read from authored metadata (menus, manifests, art).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EvidenceKind {
+pub(crate) enum EvidenceKind {
     Structural,
     Authored,
 }
 
-/// Successful parser result. `None` from `parse()` still means "this
-/// isn't my disc" (no labels at all); `Some(ParseResult { labels, .. })`
-/// with `labels.is_empty()` is also a "no labels" case but reachable
-/// via the analyzer.
+/// What a parser read. Without labels it still can name the feature.
 #[derive(Debug, Clone)]
-pub struct ParseResult {
+pub(crate) struct ParseResult {
     pub labels: Vec<StreamLabel>,
     pub confidence: Confidence,
     /// Whether these labels come from disc structure or authored metadata.
@@ -259,7 +248,7 @@ const PARSERS: &[(&str, DetectFn, ParseFn)] = &[
     ("deluxe", deluxe::detect, deluxe::parse),
     // Fox — older discs ship a loose plain-XML `/BDMV/JAR/<id>/dcx.xml` manifest
     // with per-stream language/purpose/qualifier (High confidence). Newer Fox
-    // wraps this in `com/foxbd` bytecode (fox.rs Phase 2); detected, not yet decoded.
+    // wraps this in `com/foxbd` bytecode; detected, not decoded.
     ("fox", fox::detect, |r, u, _| fox::parse(r, u)),
     // Universal MPLS fallback. Returns Confidence::Low so framework parsers
     // always win when they match. Closes the "no framework matched" gap (e.g.
@@ -392,7 +381,7 @@ fn slot_number(n: usize) -> u16 {
 // A stated feature playlist runs at least this long (seconds); a sub-minute
 // stated duration is a decoy (Fox name=feature, Paramount _Start_Angle), never
 // the feature. Inert when no duration is stated. Shared by fox and paramount.
-pub(crate) const MIN_FEATURE_SECS: u64 = 60;
+const MIN_FEATURE_SECS: u64 = 60;
 
 // The language a code states: `und` (ISO 639-2 "undetermined") states none.
 fn stated(code: &str) -> &str {
@@ -424,7 +413,7 @@ fn languages_agree(a: &str, b: &str) -> bool {
 struct VendorSlots<'a> {
     labels: &'a [StreamLabel],
     // (type, slot) -> index into `labels`; the first label of a slot counts.
-    by_slot: std::collections::HashMap<(u8, u16), usize>,
+    by_slot: HashMap<(usize, u16), usize>,
     // Per type, the highest slot named, or 0. A list whose top slot is 9 describes a table
     // with at least nine slots, so a title with six streams cannot be that table.
     extent: [usize; 2],
@@ -432,13 +421,13 @@ struct VendorSlots<'a> {
 
 impl<'a> VendorSlots<'a> {
     fn of(labels: &'a [StreamLabel]) -> Self {
-        let mut by_slot = std::collections::HashMap::new();
+        let mut by_slot = HashMap::new();
         let mut extent = [0usize; 2];
         for (i, l) in labels.iter().enumerate() {
             if l.stream_id.is_none() {
-                let tag = type_tag(l.stream_type);
+                let tag = l.stream_type as usize;
                 by_slot.entry((tag, l.stream_number)).or_insert(i);
-                let top = &mut extent[tag as usize];
+                let top = &mut extent[tag];
                 *top = (*top).max(l.stream_number.into());
             }
         }
@@ -451,7 +440,7 @@ impl<'a> VendorSlots<'a> {
 
     // Index in the label list of the label occupying 1-based STN slot `n` of `stream_type`.
     fn position(&self, stream_type: StreamLabelType, n: u16) -> Option<usize> {
-        self.by_slot.get(&(type_tag(stream_type), n)).copied()
+        self.by_slot.get(&(stream_type as usize, n)).copied()
     }
 
     fn label(&self, stream_type: StreamLabelType, n: u16) -> Option<&'a StreamLabel> {
@@ -482,7 +471,7 @@ fn find_anchor(
     if vendor.by_slot.is_empty() {
         return None;
     }
-    let extent = vendor.extent[type_tag(stream_type) as usize];
+    let extent = vendor.extent[stream_type as usize];
     // (slots confirmed, stream count, title index) — most confirmed wins, then
     // the longest table, then title order (which is duration-descending).
     let mut best: Option<(Confirmed, usize, usize)> = None;
@@ -562,7 +551,7 @@ fn tables_of(
     let Some(longest) = longest.filter(|_| !vendor.by_slot.is_empty()) else {
         return Vec::new();
     };
-    let extent = vendor.extent[type_tag(stream_type) as usize];
+    let extent = vendor.extent[stream_type as usize];
     // How many of the title's streams confirm the list; none for a table too short for it.
     let confirms = |i: usize| {
         let t = &titles[i];
@@ -582,7 +571,7 @@ fn tables_of(
         _ => return Vec::new(),
     };
     let half = titles[base].duration_secs / 2.0;
-    let clips: std::collections::HashSet<&str> = titles[base]
+    let clips: HashSet<&str> = titles[base]
         .clips
         .iter()
         .map(|c| c.clip_id.as_str())
@@ -598,22 +587,16 @@ fn tables_of(
 
 // Apply a pre-extracted set of labels to titles' streams: 4 tiers, most certain first — a title
 // the list describes, a PID such a title proved, StreamId, then language-checked ordinal.
-pub(crate) fn apply_labels(
-    labels: &[StreamLabel],
-    titles: &mut [DiscTitle],
-    playlists: &Playlists,
-) {
-    use std::collections::HashMap;
-
+fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle], playlists: &Playlists) {
     let vendor = VendorSlots::of(labels);
     // Clip id -> PID -> index into `labels`, harvested from the titles the list describes.
     // Keyed by the clip that carries the stream because a PID is only unique
     // within one clip: two unrelated .m2ts files both open their audio at 0x1100.
     let mut pids_by_clip: HashMap<String, HashMap<u16, usize>> = HashMap::new();
-    let mut tables: [std::collections::HashSet<usize>; 2] = Default::default();
+    let mut tables: [HashSet<usize>; 2] = Default::default();
     for stream_type in [StreamLabelType::Audio, StreamLabelType::Subtitle] {
         for idx in tables_of(&vendor, titles, stream_type) {
-            tables[type_tag(stream_type) as usize].insert(idx);
+            tables[stream_type as usize].insert(idx);
             let title = &titles[idx];
             let clips = crate::title_clips(title, playlists);
             for (i, (pid, _)) in slots_of(title, stream_type).enumerate() {
@@ -656,11 +639,11 @@ pub(crate) fn apply_labels(
 
         // Resolve one stream to (label, authoritative). Authoritative means the
         // label is known to belong to THIS stream rather than guessed onto it
-        // (tiers 1-3 of the doc comment above); only tier 4, the bare ordinal, isn't.
+        // (tiers 1-3); only tier 4, the bare ordinal, isn't.
         let resolve = |stream_type: StreamLabelType, nth: usize, pid: u16, lang: &str| {
             let idx = slot_number(nth);
             let clip = clips.as_ref().map(|c| c.clip(pid));
-            if tables[type_tag(stream_type) as usize].contains(&title_idx)
+            if tables[stream_type as usize].contains(&title_idx)
                 && let Some(l) = vendor.label(stream_type, idx)
             {
                 return Some((l, true));
@@ -771,43 +754,35 @@ pub(crate) fn apply_labels(
     }
 }
 
-// A string searched ASCII-case-insensitively for lowercase needles, without a lowercased copy.
-struct AsciiFolded<'a>(&'a str);
-
-impl AsciiFolded<'_> {
-    fn contains(&self, needle: &str) -> bool {
-        self.0
-            .as_bytes()
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
-    }
+// Whether `text` holds `needle`, in any ASCII case.
+fn contains_ci(text: &str, needle: &str) -> bool {
+    text.as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 // Does codec_hint name a codec consistent with the stream's actual codec (matched by family,
 // e.g. Atmos on TrueHD)? Rejects shuffled-label mis-binds.
-fn codec_hint_consistent(hint: &str, codec: &crate::Codec) -> bool {
-    use crate::Codec;
-    let h = AsciiFolded(hint);
-
-    let says_truehd = h.contains("truehd") || h.contains("true hd");
-    let says_ddp = h.contains("ac-3+")
-        || h.contains("ac3+")
-        || h.contains("e-ac-3")
-        || h.contains("eac-3")
-        || h.contains("eac3")
-        || h.contains("digital plus")
-        || h.contains("dd+");
-    let says_ac3 =
-        !says_ddp && (h.contains("ac-3") || h.contains("ac3") || h.contains("dolby digital"));
-    let says_dts_ma = h.contains("master audio") || h.contains("hd ma");
-    let says_dts_hr = h.contains("high resolution") || h.contains("hd hr");
-    let says_dts = !says_dts_ma && !says_dts_hr && h.contains("dts");
-    let says_lpcm = h.contains("pcm");
-    let says_atmos = h.contains("atmos");
+fn codec_hint_consistent(hint: &str, codec: &Codec) -> bool {
+    let says = |needle| contains_ci(hint, needle);
+    let says_truehd = says("truehd") || says("true hd");
+    let says_ddp = says("ac-3+")
+        || says("ac3+")
+        || says("e-ac-3")
+        || says("eac-3")
+        || says("eac3")
+        || says("digital plus")
+        || says("dd+");
+    let says_ac3 = !says_ddp && (says("ac-3") || says("ac3") || says("dolby digital"));
+    let says_dts_ma = says("master audio") || says("hd ma");
+    let says_dts_hr = says("high resolution") || says("hd hr");
+    let says_dts = !says_dts_ma && !says_dts_hr && says("dts");
+    let says_lpcm = says("pcm");
+    let says_atmos = says("atmos");
     // DTS:X is an object-audio extension carried on a DTS-HD MA (or HR) core,
     // as Atmos rides TrueHD/DD+. The spec Codec enum has no DtsX variant, so a correctly
     // authored hint must be judged consistent with its carrier, and with no other DTS stream.
-    let says_dtsx = h.contains("dts:x") || h.contains("dts-x") || h.contains("dtsx");
+    let says_dtsx = says("dts:x") || says("dts-x") || says("dtsx");
 
     let names_family =
         says_truehd || says_ddp || says_ac3 || says_dts_ma || says_dts_hr || says_dts || says_lpcm;
@@ -841,8 +816,9 @@ fn codec_hint_consistent(hint: &str, codec: &crate::Codec) -> bool {
 /// (Atmos / DTS:X)? Such hints are kept verbatim; plain codec/channel hints are
 /// normalized to the stream's own descriptor for uniform styling across tracks.
 fn codec_hint_adds_detail(hint: &str) -> bool {
-    let h = AsciiFolded(hint);
-    h.contains("atmos") || h.contains("dts:x") || h.contains("dts-x") || h.contains("dtsx")
+    ["atmos", "dts:x", "dts-x", "dtsx"]
+        .iter()
+        .any(|needle| contains_ci(hint, needle))
 }
 
 // Longest text kept in one label field, in bytes: a real one is a few words.
@@ -854,7 +830,7 @@ fn cut_label(s: &str) -> &str {
 
 /// Disc-authored label text, bounded and with control characters escaped: it reaches track
 /// names, logs and terminals.
-pub(crate) fn label_text(s: &str) -> String {
+fn label_text(s: &str) -> String {
     let s = cut_label(s);
     if s.chars().any(char::is_control) {
         cut_label(&s.escape_debug().to_string()).to_string()
@@ -886,24 +862,12 @@ fn run_parser(
     Some(result)
 }
 
-// What the whole registry made of a disc.
-struct RegistryRun {
-    labels: Vec<StreamLabel>,
-    hint: Option<FeaturePlaylistHint>,
-    #[cfg(any(test, feature = "test-util"))]
-    seen: analyze::Seen,
-}
-
+// The labels of the best parser, over the floor, and the feature playlist a parser names.
 fn extract(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
     playlists: &Playlists,
 ) -> (Vec<StreamLabel>, Option<FeaturePlaylistHint>) {
-    let run = run_registry(reader, udf, playlists);
-    (run.labels, run.hint)
-}
-
-fn run_registry(reader: &mut dyn SectorRead, udf: &UdfFs, playlists: &Playlists) -> RegistryRun {
     let mut candidates: Vec<(&'static str, ParseResult)> = Vec::new();
     let mut detected: Vec<&'static str> = Vec::new();
     for (name, detect, parse) in PARSERS {
@@ -914,100 +878,76 @@ fn run_registry(reader: &mut dyn SectorRead, udf: &UdfFs, playlists: &Playlists)
         detected.push(name);
         candidates.extend(run_parser(*parse, reader, udf, playlists).map(|result| (*name, result)));
     }
-    // Array order encodes trust (hand-vetted parsers before generic BD-J ones).
-    let Some((name, best)) = select_index(&candidates).map(|i| candidates.remove(i)) else {
+    let Some(won) = best_index(&candidates, |r| !r.labels.is_empty()) else {
         if detected.is_empty() {
             tracing::info!("no label parser matched");
         } else {
             tracing::info!(?detected, "label parsers detected but produced no labels");
         }
-        return RegistryRun {
-            labels: Vec::new(),
-            hint: best_hint(&candidates),
-            #[cfg(any(test, feature = "test-util"))]
-            seen: analyze::Seen {
-                detected,
-                selected: None,
-                gap_fill_added: 0,
-            },
-        };
+        return (Vec::new(), best_hint(&candidates));
     };
+    let (name, best) = candidates.remove(won);
     let mut labels = best.labels;
-    let authored = labels.len();
     tracing::info!(
         parser = name,
         confidence = ?best.confidence,
-        label_count = authored,
+        label_count = labels.len(),
         "label parser selected",
     );
 
     // The MPLS floor: framework parsers under-yield on multi-track discs, only
     // shipping editorial labels for "interesting" streams (Atmos, SDH). MPLS
     // names every stream a playlist references (parsed once, in the loop above).
-    if floors_with_mpls(best.evidence)
-        && let Some(floor) = structural_floor(&candidates)
+    if let Some((_, floor)) = candidates
+        .iter()
+        .find(|(_, r)| r.evidence == EvidenceKind::Structural)
     {
         merge_mpls_floor(&mut labels, &floor.labels);
     }
-
-    RegistryRun {
-        #[cfg(any(test, feature = "test-util"))]
-        seen: analyze::Seen {
-            detected,
-            selected: Some((name, best.confidence)),
-            gap_fill_added: labels.len() - authored,
-        },
-        labels,
-        // The feature hint is separate evidence: a parser that lost on labels may still name it.
-        hint: best
-            .feature_playlist
-            .filter(|h| !h.is_empty())
-            .or_else(|| best_hint(&candidates)),
-    }
+    // The feature hint is separate evidence: a parser that lost on labels may still name it.
+    let hint = best.feature_playlist.filter(|h| !h.is_empty());
+    (labels, hint.or_else(|| best_hint(&candidates)))
 }
 
-// The hint of the most confident candidate that has one, the first on a tie.
-fn best_hint(candidates: &[(&'static str, ParseResult)]) -> Option<FeaturePlaylistHint> {
-    candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, r))| r.feature_playlist.as_ref().is_some_and(|h| !h.is_empty()))
+// The most confident result that `counts`. On a tie the first: the array order encodes trust
+// (hand-vetted parsers before generic BD-J ones).
+fn best_index(
+    results: &[(&'static str, ParseResult)],
+    counts: impl Fn(&ParseResult) -> bool,
+) -> Option<usize> {
+    let counted = results.iter().enumerate().filter(|(_, (_, r))| counts(r));
+    counted
         .max_by_key(|(i, (_, r))| (r.confidence, std::cmp::Reverse(*i)))
-        .and_then(|(_, (_, r))| r.feature_playlist.clone())
+        .map(|(i, _)| i)
 }
 
-// A result that only names the feature. `None` when its playlist is not on the disc: the hint
-// would keep the menu walk from finding the right one.
-fn hint_alone(udf: &UdfFs, hint: Option<FeaturePlaylistHint>) -> Option<ParseResult> {
-    let hint = hint?;
-    let file = hint.filename.as_deref()?;
-    udf.find_dir("/BDMV/PLAYLIST")?
-        .entries
-        .iter()
-        .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(file))?;
-    let mut result = ParseResult::high(Vec::new());
-    result.feature_playlist = Some(hint);
+// The hint of the most confident candidate that has one.
+fn best_hint(candidates: &[(&'static str, ParseResult)]) -> Option<FeaturePlaylistHint> {
+    let hinted = |r: &ParseResult| r.feature_playlist.as_ref().is_some_and(|h| !h.is_empty());
+    let (_, best) = &candidates[best_index(candidates, hinted)?];
+    best.feature_playlist.clone()
+}
+
+// The labels of a manifest's feature element, with its hint. Without labels it only names the
+// feature: `None` when that playlist is not on the disc, as the hint would stop the menu walk.
+fn feature_result(udf: &UdfFs, feature: &str, labels: Vec<StreamLabel>) -> Option<ParseResult> {
+    let hint = element_hint(feature);
+    if labels.is_empty() {
+        let file = hint.as_ref()?.filename.as_deref()?;
+        let on_disc = |e: &udf::DirEntry| !e.is_dir && e.name.eq_ignore_ascii_case(file);
+        udf.find_dir("/BDMV/PLAYLIST")?
+            .entries
+            .iter()
+            .find(|e| on_disc(e))?;
+    }
+    let mut result = ParseResult::high(labels);
+    result.feature_playlist = hint;
     Some(result)
-}
-
-/// Whether a chosen parser's labels get the MPLS floor merged in: every
-/// non-structural result (a structural one IS the floor).
-fn floors_with_mpls(evidence: EvidenceKind) -> bool {
-    evidence != EvidenceKind::Structural
-}
-
-// The structural-evidence result among the parsed candidates, if any.
-fn structural_floor<'a>(results: &'a [(&'static str, ParseResult)]) -> Option<&'a ParseResult> {
-    results
-        .iter()
-        .map(|(_, r)| r)
-        .find(|r| r.evidence == EvidenceKind::Structural)
 }
 
 // Merge the MPLS-derived floor into a framework list. Nothing is merged BY slot (the lists
 // don't share a coordinate system); unnamed MPLS streams are appended by StreamId.
 fn merge_mpls_floor(framework: &mut Vec<StreamLabel>, mpls: &[StreamLabel]) {
-    use std::collections::HashSet;
     let named: HashSet<&StreamId> = framework
         .iter()
         .filter_map(|l| l.stream_id.as_ref())
@@ -1035,10 +975,10 @@ fn merge_mpls_floor(framework: &mut Vec<StreamLabel>, mpls: &[StreamLabel]) {
 /// labels without a stream id in slot order, then those with one by slot, clip and PID.
 /// Ordering is presentation only: nothing binds through it.
 fn sort_labels(labels: &mut [StreamLabel]) {
-    fn key(l: &StreamLabel) -> (u8, bool, u16, Option<(&str, u16)>) {
+    fn key(l: &StreamLabel) -> (usize, bool, u16, Option<(&str, u16)>) {
         let id = l.stream_id.as_ref();
         (
-            type_tag(l.stream_type),
+            l.stream_type as usize,
             id.is_some(),
             l.stream_number,
             id.map(|i| (i.clip_id.as_str(), i.pid)),
@@ -1047,68 +987,21 @@ fn sort_labels(labels: &mut [StreamLabel]) {
     labels.sort_by(|a, b| key(a).cmp(&key(b)));
 }
 
-/// Stable sort key for `StreamLabelType`. Audio < Subtitle so the
-/// merged label list groups audios first then subtitles.
-fn type_tag(t: StreamLabelType) -> u8 {
-    match t {
-        StreamLabelType::Audio => 0,
-        StreamLabelType::Subtitle => 1,
-    }
-}
-
-// The winning parser result: highest Confidence among non-empty results, earliest array
-// position wins ties.
-fn select_index(results: &[(&'static str, ParseResult)]) -> Option<usize> {
-    results
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, r))| !r.labels.is_empty())
-        .max_by_key(|(idx, (_, r))| (r.confidence, std::cmp::Reverse(*idx)))
-        .map(|(idx, _)| idx)
-}
-
-// List filenames under any /BDMV/JAR/<x>/ subdirectory, deduped and sorted (empty if none).
-// pub(crate) so filename parsers can scan menu-asset names without a reader.
-pub(crate) fn jar_inventory(udf: &UdfFs) -> Vec<String> {
-    let Some(jar_dir) = udf.find_dir("/BDMV/JAR") else {
-        return Vec::new();
-    };
-    jar_inventory_from(&jar_dir.entries)
-}
-
-// Body of jar_inventory, unit-testable without a UdfFs. Uses a BTreeSet (not Vec::contains)
-// since entry names are attacker-controlled disc data.
-fn jar_inventory_from(entries: &[udf::DirEntry]) -> Vec<String> {
-    let mut out: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for entry in entries {
-        if entry.is_dir {
-            for child in &entry.entries {
-                if !child.is_dir {
-                    out.insert(child.name.as_str());
-                }
-            }
-        }
-    }
-    out.into_iter().map(str::to_string).collect()
-}
-
-// ── Shared helpers ─────────────────────────────────────────────────────────
-
 // Cap on the bytes one label pass reads of a folder's files: a real disc's playlists, clip
 // infos, BD-J objects or title files are a few hundred KB, 64 MiB at the very most.
 const MAX_PASS_READ_BYTES: u64 = 512 * 1024 * 1024;
 
 /// What one label pass may still read of a folder's files, `None` once that has run out: the
 /// names of a crafted folder can all lead to one large file.
-pub(crate) struct ReadBudget(Option<u64>);
+struct ReadBudget(Option<u64>);
 
 impl ReadBudget {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         ReadBudget(Some(MAX_PASS_READ_BYTES))
     }
 
     /// The file of `entry`, read whole. `None`, logged once, when the budget has run out.
-    pub(crate) fn read(
+    fn read(
         &mut self,
         reader: &mut dyn SectorRead,
         udf: &UdfFs,
@@ -1164,7 +1057,7 @@ fn is_file(e: &udf::DirEntry, ext: &str) -> bool {
 }
 
 /// The `*<ext>` files directly under `dir`, in directory order; none when there is no such folder.
-pub(crate) fn dir_files<'a>(
+fn dir_files<'a>(
     udf: &'a UdfFs,
     dir: &str,
     ext: &'a str,
@@ -1176,7 +1069,7 @@ pub(crate) fn dir_files<'a>(
 }
 
 /// Check if a file exists in any BDMV/JAR subdirectory.
-pub(crate) fn jar_file_exists(udf: &UdfFs, filename: &str) -> bool {
+fn jar_file_exists(udf: &UdfFs, filename: &str) -> bool {
     jar_files(udf, filename).next().is_some()
 }
 
@@ -1195,11 +1088,11 @@ fn jar_files<'a>(
         })
 }
 
-/// The files the labels read from a BDMV/JAR subdirectory (`read_jar_file`, Deluxe's
-/// `config.xml`): the scan's metadata prefetch loads these and none of the subdirectory's
-/// image assets. A name missing here still reads, unprefetched.
+/// The files the labels read from a BDMV/JAR subdirectory: the scan's metadata prefetch loads
+/// these and none of its image assets. A name missing here still reads, unprefetched.
 #[doc(hidden)]
 pub const JAR_DIR_FILES: &[&str] = &[
+    // No label reads it; a test of the scan names it.
     "config.xml",
     "playlists.xml",
     "language_streams.txt",
@@ -1212,11 +1105,7 @@ pub const JAR_DIR_FILES: &[&str] = &[
 
 /// Read a file from any BDMV/JAR subdirectory by filename; the first copy
 /// that reads successfully and is non-empty wins. The copies share one [`ReadBudget`].
-pub(crate) fn read_jar_file(
-    reader: &mut dyn SectorRead,
-    udf: &UdfFs,
-    filename: &str,
-) -> Option<Vec<u8>> {
+fn read_jar_file(reader: &mut dyn SectorRead, udf: &UdfFs, filename: &str) -> Option<Vec<u8>> {
     debug_assert!(
         JAR_DIR_FILES
             .iter()
@@ -1249,28 +1138,20 @@ pub(crate) fn read_jar_file(
 
 /// A manifest's text. One that is not UTF-8 is read as ISO-8859-1, the encoding of Java
 /// `.properties` files: every byte is a character, so no key or language code is lost.
-pub(crate) fn manifest_text(data: Vec<u8>, file: &str) -> String {
+fn manifest_text(data: Vec<u8>, file: &str) -> String {
     String::from_utf8(data).unwrap_or_else(|e| {
         tracing::warn!(file, "label manifest is not UTF-8; read as ISO-8859-1");
         e.into_bytes().into_iter().map(char::from).collect()
     })
 }
 
-// ── Registry-level tests ────────────────────────────────────────────────────
-
 #[cfg(test)]
 #[path = "mod_registry_tests.rs"]
 mod registry_tests;
 
-// ── MPLS floor merge tests ─────────────────────────────────────────────────
-
 #[cfg(test)]
 #[path = "mod_gap_fill_tests.rs"]
 mod gap_fill_tests;
-
-// ── apply() integration tests ──────────────────────────────────────────────
-// End-to-end coverage for apply_labels + fill_defaults without needing a
-// disc. Synthetic DiscTitle + StreamLabel inputs.
 
 #[cfg(test)]
 #[path = "mod_apply_tests.rs"]
@@ -1280,25 +1161,13 @@ mod apply_tests;
 #[path = "mod_scan_tests.rs"]
 mod scan_tests;
 
-// ── merge_mpls_floor and label sorting ────────────────────────────────────
-
-#[cfg(test)]
-#[path = "mod_fill_gaps_sort_tests.rs"]
-mod fill_gaps_sort_tests;
-
-// ── apply(): independent feature-hint pass (issue #45 menu-walk) ─────────────
-
 #[cfg(test)]
 #[path = "mod_feature_hint_pass_tests.rs"]
 mod feature_hint_pass_tests;
 
-// ── Label text tables, ordering, and extraction ───────────────────────────
-
 #[cfg(test)]
 #[path = "mod_label_table_tests.rs"]
 mod label_table_tests;
-
-// ── Read budgets of the label passes ──────────────────────────────────────
 
 #[cfg(test)]
 #[path = "mod_read_budget_tests.rs"]

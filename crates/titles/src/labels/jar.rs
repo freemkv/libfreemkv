@@ -1,11 +1,5 @@
-//! BD-J jar utilities: common scaffolding for parsers that read
-//! `/BDMV/JAR/*.jar`.
-//!
-//! Composes with [`class_reader`](super::class_reader) for structured
-//! `.class` access. Used by `dbp` (string-pool scan via constant pool),
-//! `deluxe` (bytecode pattern matching), `fox` (framework detection only)
-//! and `bdj_feature` (embedded manifests and playlist locators), so none
-//! of them repeats the zip-archive boilerplate.
+//! Opens the jars of `/BDMV/JAR` and walks their entries, within budgets for what a crafted
+//! disc can make a scan read, hold and inflate.
 
 use super::class_reader::ClassFile;
 use std::cell::{Cell, RefCell};
@@ -41,12 +35,11 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
-/// In-memory zip archive over a jar read from UDF. Cloning shares the bytes; callers pass it
-/// to [`has_path_prefix`] and the class sweeps.
+/// A jar in memory.
 #[cfg(test)]
 pub type Jar = ZipArchive<Cursor<SharedBytes>>;
 
-// Cap on the bytes the per-scan jar cache holds; a jar past it is read per use, as before.
+// Cap on the bytes the per-scan jar cache holds; a jar past it is read per use.
 const MAX_CACHED_JAR_BYTES: usize = 128 * 1024 * 1024;
 
 // Cap on the jar bytes one scan reads from disc: real discs hold far less.
@@ -372,19 +365,6 @@ fn open_in_place<'a>(
     open_within(jar, config, 0)
 }
 
-/// Open every top-level `*.jar` in `/BDMV/JAR/` and yield each `(entry_name, jar)` to `f`
-/// until it returns `Some`. Large jars are read in place, as [`visit_jars`] does.
-///
-/// "Top-level" means entries directly under `/BDMV/JAR/`, not nested under a subdir. A jar
-/// that cannot be read or opened is skipped.
-#[cfg(test)]
-pub fn for_each_jar<R, F>(reader: &mut dyn SectorRead, udf: &UdfFs, mut f: F) -> Option<R>
-where
-    F: FnMut(&str, &mut DiscJar<'_>) -> Option<R>,
-{
-    visit_jars(reader, udf, |name, jar| f(name, jar?))
-}
-
 /// Offers each top-level jar that may hold `prefix` (one of [`FRAMEWORKS`]) to `f` until it
 /// returns `Some`; a jar that cannot be read or opened is logged and offered as `None`. Neither
 /// read nor offered: the jars `skip` names, and those this scan already found without `prefix`.
@@ -432,15 +412,12 @@ pub fn visit_jars<R>(
 }
 
 #[cfg(test)]
-pub(crate) fn visit_jars_limited<R, F>(
+pub(crate) fn visit_jars_limited<R>(
     reader: &mut dyn SectorRead,
     udf: &UdfFs,
     in_memory_max: u64,
-    f: F,
-) -> Option<R>
-where
-    F: FnMut(&str, Option<&mut DiscJar<'_>>) -> Option<R>,
-{
+    f: impl FnMut(&str, Option<&mut DiscJar<'_>>) -> Option<R>,
+) -> Option<R> {
     visit_jars_skipping(reader, udf, in_memory_max, &|_| false, f)
 }
 
@@ -759,12 +736,7 @@ impl<R: Read + Seek> Seek for ChunkReader<R> {
     }
 }
 
-/// True if any entry in this jar's central directory starts with
-/// `prefix`. Fast — only reads filenames, never extracts bytes.
-///
-/// Used by parsers as a cheap "is this MY framework's jar?" check
-/// (e.g. `has_path_prefix(archive, "com/dbp/")` for dbp,
-/// `has_path_prefix(archive, "com/bydeluxe/")` for Deluxe).
+/// Whether the name of an entry starts with `prefix`; no entry is read.
 pub fn has_path_prefix<Z: Read + Seek>(archive: &ZipArchive<Z>, prefix: &str) -> bool {
     archive
         .file_names()
@@ -797,16 +769,12 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorRead, udf: &UdfFs, prefix: &str
     if jars().any(|e| known_to_hold(&e.name, prefix) == Some(true)) {
         return true;
     }
-    let cached: HashSet<&str> = jars()
-        .filter(|e| known_to_hold(&e.name, prefix).is_some())
-        .map(|e| e.name.as_str())
-        .collect();
     let mut unopened: HashSet<String> = HashSet::new();
     let hit = visit_jars_skipping(
         reader,
         udf,
         DETECT_IN_MEMORY_JAR_BYTES,
-        &|name| cached.contains(name),
+        &|name| known_to_hold(name, prefix).is_some(),
         |name, jar| match jar {
             Some(j) => has_path_prefix(j, prefix).then_some(()),
             None => {
@@ -843,22 +811,6 @@ pub fn any_jar_has_prefix(reader: &mut dyn SectorRead, udf: &UdfFs, prefix: &str
     false
 }
 
-/// Iterate every `.class` entry, parse it with [`class_reader`](super::class_reader)
-/// and call `f` until it returns `Some`. Entries that fail to read or parse are
-/// skipped. Every inflated byte is charged to `budget`; the walk stops once it is
-/// spent, so a caller sweeping many jars bounds total inflation.
-#[cfg(test)]
-pub fn try_each_class_budgeted<Z: Read + Seek, R, F>(
-    archive: &mut ZipArchive<Z>,
-    budget: &mut u64,
-    mut f: F,
-) -> Option<R>
-where
-    F: FnMut(&str, &ClassFile) -> Option<R>,
-{
-    try_each_class_checked(archive, budget, |name, class| f(name, class?))
-}
-
 /// Parse each `.class` entry, as a sweep charged to `budget`, until `f` returns `Some`. A class
 /// that could not be read comes as `None`, so a caller can tell a complete sweep from a partial
 /// one; a class that reads but does not parse is skipped.
@@ -876,40 +828,20 @@ pub(crate) fn try_each_class_checked<Z: Read + Seek, R>(
         |_, name, bytes, _| match bytes {
             None => f(name, None),
             // Read whole but not a class we parse: skipped, and the sweep is still complete.
-            Some(b) => f(name, Some(&ClassFile::parse(b).ok()?)),
+            Some(b) => f(name, Some(&ClassFile::parse(b)?)),
         },
     )
 }
 
-/// Parse the one `.class` entry named `entry_name` (its full jar path) and call `f` on it.
-/// Every other entry is skipped by name, so it is neither inflated nor charged to `budget`.
+/// Calls `f` on every `.class` entry that parses, as a sweep charged to `budget`.
 #[cfg(test)]
-pub fn try_class_budgeted<Z: Read + Seek, R, F>(
-    archive: &mut ZipArchive<Z>,
-    entry_name: &str,
-    budget: &mut u64,
-    mut f: F,
-) -> Option<R>
-where
-    F: FnMut(&ClassFile) -> Option<R>,
-{
-    let is_target = |n: &str| n == entry_name;
-    try_each_entry(archive, is_target, MAX_CLASS_BYTES, budget, |_, bytes| {
-        f(&ClassFile::parse(bytes).ok()?)
-    })
-}
-
-/// [`try_each_class_budgeted`] visiting every class (no short-circuit).
-#[cfg(test)]
-pub fn for_each_class_budgeted<Z: Read + Seek, F>(
+pub(crate) fn for_each_class_budgeted<Z: Read + Seek>(
     archive: &mut ZipArchive<Z>,
     budget: &mut u64,
-    mut f: F,
-) where
-    F: FnMut(&str, &ClassFile),
-{
-    let _: Option<()> = try_each_class_budgeted(archive, budget, |name, class| {
-        f(name, class);
+    mut f: impl FnMut(&str, &ClassFile),
+) {
+    let _: Option<()> = try_each_class_checked(archive, budget, |name, class| {
+        f(name, class?);
         None
     });
 }
@@ -931,45 +863,15 @@ pub(crate) fn try_each_resource_checked<Z: Read + Seek, R>(
     })
 }
 
-/// [`try_each_resource_checked`] without the entries that could not be read.
-#[cfg(test)]
-pub fn try_each_resource<Z: Read + Seek, R, F>(
-    archive: &mut ZipArchive<Z>,
-    want: impl Fn(&str) -> bool,
-    cap: u64,
-    budget: &mut u64,
-    mut f: F,
-) -> Option<R>
-where
-    F: FnMut(&str, &[u8]) -> Option<R>,
-{
-    try_each_resource_checked(archive, want, cap, budget, |name, bytes| f(name, bytes?))
-}
-
-// Filter by central-directory name, then inflate at most `cap` bytes (declared size is
-// untrusted). An entry the budget cannot cover is not offered and stops the walk (logged
-// once, by the walk that ran it out); one that exactly fits is complete.
-#[cfg(test)]
-fn try_each_entry<Z: Read + Seek, R>(
-    archive: &mut ZipArchive<Z>,
-    want: impl Fn(&str) -> bool,
-    cap: u64,
-    budget: &mut u64,
-    mut f: impl FnMut(&str, &[u8]) -> Option<R>,
-) -> Option<R> {
-    walk_entries(archive, want, cap, budget, |_, name, bytes, _| {
-        f(name, bytes?)
-    })
-}
-
 fn budget_spent(had_budget: bool, entry: usize) {
     if had_budget {
         tracing::warn!(entry, "jar: inflate budget exhausted, sweep truncated");
     }
 }
 
-// Offers each entry `want` names, as `None` when it cannot be opened or read, with its zip
-// index and what it cost. One name and one byte buffer are reused across entries.
+// Offers each entry `want` names, inflated to at most `cap` bytes (its stated size is not
+// trusted), as `None` when it cannot be read, with its zip index and what it cost. The entry the
+// budget cannot cover is not offered and ends the walk; one that fits exactly is complete.
 fn walk_entries<Z: Read + Seek, R>(
     archive: &mut ZipArchive<Z>,
     want: impl Fn(&str) -> bool,
@@ -1071,7 +973,7 @@ impl ClassSweep {
             |i, name, bytes, charge| {
                 let mut class = KeptClass::Unusable;
                 if let Some(b) = bytes
-                    && let Ok(c) = ClassFile::parse(b)
+                    && let Some(c) = ClassFile::parse(b)
                 {
                     f(name, &c);
                     class = match room.checked_sub(c.heap_bytes()) {
@@ -1143,7 +1045,7 @@ impl ClassSweep {
             *budget -= e.charge;
             let r = match &e.class {
                 KeptClass::Parsed(c) => f(&e.name, c),
-                KeptClass::Bytes(b) => ClassFile::parse(b).ok().and_then(|c| f(&e.name, &c)),
+                KeptClass::Bytes(b) => ClassFile::parse(b).and_then(|c| f(&e.name, &c)),
                 KeptClass::Unusable => None,
             };
             if r.is_some() {

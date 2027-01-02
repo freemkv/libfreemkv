@@ -1,4 +1,4 @@
-//! Blu-ray MPLS playlists: clips, in/out timestamps and stream tables.
+//! Blu-ray playlists (`BDMV/PLAYLIST/*.mpls`): clips, in/out times, stream tables and marks.
 //!
 //! The STN table begins at PlayItem offset 32 for single-angle items. Multi-angle
 //! items insert a two-byte header and ten bytes per additional angle before STN,
@@ -8,7 +8,9 @@
 use crate::ClipId;
 use crate::bytes::{be16, be16_at, be32};
 use crate::error::{Error, Result};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 // Cap on the STN entries one playlist holds: a 64 MiB file could name 17 million. 262,144 x 40
 // bytes, doubled by `Vec` growth, plus the languages is about 25 MB; a playlist of 1000 items
@@ -19,26 +21,20 @@ const MAX_STN_ENTRIES: usize = 262_144;
 // Entries above it are dropped, which bounds the streams of one playlist.
 const MAX_STREAM_PID: u16 = 0x1FFE;
 
-// MPLS and CLPI timestamps tick at 45 kHz.
+// MPLS timestamps tick at 45 kHz.
 pub const MPLS_TICKS_PER_SEC: f64 = 45000.0;
 
 /// Parsed MPLS playlist.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Playlist {
-    /// MPLS version (e.g. "0200" or "0300").
-    pub version: String,
     /// Play items in playback order
     pub play_items: Vec<PlayItem>,
-    /// Streams from the primary (longest populated) play item's STN table,
-    /// unioned with any additional streams present in other play items.
+    /// The STN table of the primary play item, then the streams only other items list.
     pub streams: Vec<StreamEntry>,
-    /// Index in `play_items` whose STN table supplied the primary stream list.
+    /// Index in `play_items` of the longest item that lists a usable stream.
     pub primary_play_item: usize,
     /// Index in `play_items` whose STN table supplied each entry of `streams`.
     pub stream_items: Vec<usize>,
-    /// Leading entries of `streams` that stand in the primary play item's own table; the rest
-    /// were added from other items.
-    pub primary_len: usize,
     /// Playlist marks (chapter points, etc.)
     pub marks: Vec<PlaylistMark>,
     /// AppInfoPlayList PlayList_playback_type (byte 45): 1 sequential, 2 random,
@@ -49,32 +45,25 @@ pub struct Playlist {
     pub truncated: bool,
 }
 
-/// A playlist mark entry from the PlayListMark section.
-#[derive(Debug, Clone)]
+/// An entry of the PlayListMark section.
+#[derive(Debug)]
 pub struct PlaylistMark {
-    /// PlayListMark mark_type (BD-ROM PlayListMark spec):
-    ///   0 = reserved, 1 = entry mark (chapter), 2 = link point.
-    /// Chapter filters should test `== 1`, not `<= 1`.
+    /// 0 = reserved, 1 = entry mark (chapter), 2 = link point.
     pub mark_type: u8,
-    /// Which play item this mark belongs to. Carries the per-PlayItem
-    /// timebase needed to place a mark in a multi-PlayItem playlist; the
-    /// chapter builder resolves each mark against that PlayItem.
+    /// The play item whose clock `timestamp` runs on.
     pub play_item_ref: u16,
     /// Timestamp in 45kHz PTS ticks
     pub timestamp: u32,
 }
 
 impl PlaylistMark {
-    // Only mark_type == 1 is a chapter (0 = reserved, 2 = link point).
-    // Route all chapter filters through here; a hand-rolled `<= 1` copy
-    // once drifted and silently counted reserved marks as chapters.
     pub fn is_chapter_mark(&self) -> bool {
         self.mark_type == 1
     }
 }
 
 /// A play item — one clip reference with in/out times.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PlayItem {
     /// Clip filename without extension (e.g. "00001")
     pub clip_id: String,
@@ -82,16 +71,20 @@ pub struct PlayItem {
     pub in_time: u32,
     /// Out-time in 45kHz ticks
     pub out_time: u32,
-    /// Connection condition (1=non-seamless, 5/6=seamless).
-    pub connection_condition: u8,
+}
+
+impl PlayItem {
+    /// Running time; 0 for an item that ends before it starts.
+    pub fn secs(&self) -> f64 {
+        f64::from(self.out_time.saturating_sub(self.in_time)) / MPLS_TICKS_PER_SEC
+    }
 }
 
 /// A stream entry from the STN table.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamEntry {
     /// Stream category: 1=video, 2=audio, 3=PG subtitle, 5=secondary audio,
-    /// 6=secondary video, 7=DV EL. IG (4) is consumed during parsing to keep
-    /// the STN cursor aligned but is never retained as a StreamEntry.
+    /// 6=secondary video, 7=DV EL. IG (4) is parsed only to find the next entry.
     pub stream_type: u8,
     /// MPEG-TS PID
     pub pid: u16,
@@ -116,6 +109,19 @@ pub struct StreamEntry {
     pub hdr_plus: bool,
     /// Whether this is a secondary stream (commentary, PiP, DV EL)
     pub secondary: bool,
+}
+
+impl StreamEntry {
+    /// Whether the entry names a stream: an empty or padding one has no coding type, and one
+    /// without a PID nothing to read.
+    pub fn is_assigned(&self) -> bool {
+        self.coding_type != 0 && self.pid != 0
+    }
+
+    // Whether it is a stream of the feature, which a PiP subtitle is not.
+    fn is_usable(&self) -> bool {
+        self.is_assigned() && !(self.stream_type == STREAM_CATEGORY_PG_SUBTITLE && self.secondary)
+    }
 }
 
 // Play items with one kind of defect: how many, and the first.
@@ -153,7 +159,6 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         return Err(Error::Mpls);
     }
 
-    let version = String::from_utf8_lossy(&data[4..8]).to_string();
     let playlist_start = be32(data, 8) as usize;
     let mark_start = be32(data, 12) as usize;
 
@@ -165,10 +170,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     // AppInfoPlayList sits at byte 40: length(4), reserved(1), playback type(1).
     let playback_type = (playlist_start >= 46 && be32(data, 40) >= 2).then(|| data[45]);
 
-    // num_play_items is an untrusted u16 (max 65535); cap the pre-allocation
-    // so a truncated/fuzz input can't force a large reservation that the
-    // bounds-checked loop never fills. 256 covers any realistic playlist.
-    let mut play_items = Vec::with_capacity(num_play_items.min(256));
+    let mut play_items = Vec::new();
     let mut item_stns: Vec<(usize, u32, Vec<StreamEntry>)> = Vec::new();
     let mut stn_entries = 0usize;
     let mut stn_full = false;
@@ -181,7 +183,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
     // Where each listed play item is in `play_items`; `None` for a dropped one.
     let mut kept: Vec<Option<u16>> = Vec::new();
     // PIDs some play item lists as being in a sub-path clip.
-    let mut subclip = std::collections::BTreeSet::new();
+    let mut subclip = BTreeSet::new();
 
     for item_idx in 0..num_play_items {
         // A truncated item ends the list; the items parsed so far are kept.
@@ -197,24 +199,18 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             continue;
         }
 
-        // As UDF names: no control characters, so the name still finds its file.
+        // clip_id(5), codec_id(4), then is_multi_angle in bit 4 of byte 10, the times at 12 and
+        // 16. As UDF names: no control characters, so the name still finds its file.
         let clip_id: String = String::from_utf8_lossy(&item[0..5])
             .chars()
             .filter(|c| !c.is_control())
             .collect();
-        // After clip_id[0..5] and codec_id[5..9], item[9] is fully reserved;
-        // item[10] holds is_multi_angle (bit 4) plus connection_condition in its
-        // low nibble. stc_id follows at item[11] and in_time at item[12..16].
-        let connection_condition = item[10] & 0x0F;
         let in_time = be32(item, 12);
         let out_time = be32(item, 16);
         if out_time < in_time {
             inverted.note(item_idx);
         }
 
-        // STN table offset: base 32, shifted past the multi-angle angle block when
-        // present (issue #45 — see the module `//!` header for the layout and why a
-        // fixed 32 misparses). is_multi_angle is bit 4 of item[10].
         let is_multi_angle = (item[10] & 0x10) != 0;
         let stn_offset = if is_multi_angle && item.len() > 32 {
             let number_of_angles = item[32] as usize;
@@ -222,8 +218,6 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         } else {
             32
         };
-        // `<`: the 16-byte STN header spans item[stn_offset..stn_offset+16], so a
-        // stream-less STN table ending exactly at the item boundary is still read.
         if item.len() < stn_offset + 16 {
             // 32 bytes hold no STN table; more must hold its whole header.
             if item.len() > 32 {
@@ -265,7 +259,6 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             clip_id,
             in_time,
             out_time,
-            connection_condition,
         });
     }
 
@@ -295,7 +288,7 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
             "stream entries that name no PID (unknown type, too short, or PID 0) are not used"
         );
     }
-    let (streams, stream_items, primary_play_item, primary_len) = merge_play_item_stns(item_stns);
+    let (streams, stream_items, primary_play_item) = merge_play_item_stns(item_stns);
     let listed = streams.iter().filter(|e| subclip.contains(&e.pid)).count();
     if listed > 0 {
         tracing::warn!(
@@ -317,60 +310,60 @@ pub fn parse(data: &[u8]) -> Result<Playlist> {
         );
     }
 
-    // Parse PlayListMark section
+    let damaged = [&short, &cut, &unreadable, &inverted];
+    Ok(Playlist {
+        play_items,
+        streams,
+        primary_play_item,
+        stream_items,
+        marks: parse_marks(data, mark_start, &kept),
+        playback_type,
+        truncated: truncated || stn_full || damaged.iter().any(|d| d.count > 0),
+    })
+}
+
+// The PlayListMark section at `mark_start` (0: there is none): length(4), number of marks(2), the
+// marks. `kept` says where each listed play item went.
+fn parse_marks(data: &[u8], mark_start: usize, kept: &[Option<u16>]) -> Vec<PlaylistMark> {
     let mut marks = Vec::new();
-    // The section needs at least 6 bytes: length(4) + num_marks(2).
-    if let Some(num_marks) = mark_start.checked_add(4).and_then(|o| be16_at(data, o))
-        && mark_start > 0
-    {
-        let entries = &data[mark_start + 6..];
-        for i in 0..usize::from(num_marks) {
-            let Some(m) = entries.get(i * 14..(i + 1) * 14) else {
-                tracing::warn!(
-                    target: "titles",
-                    kept = marks.len(),
-                    declared = num_marks,
-                    "chapter mark table is cut short; the later marks are dropped"
-                );
-                break;
-            };
-            // PlayListMark entry: reserved(1) + mark_type(1) +
-            // ref_to_PlayItem_id(2) + mark_time_stamp(4) +
-            // entry_ES_PID(2) + duration(4). mark_type is at +1, not +0.
-            let listed = be16(m, 2);
-            let play_item_ref = match kept.get(usize::from(listed)) {
-                Some(&Some(i)) => i,
-                // The mark's play item was dropped, and the mark with it.
-                Some(None) => continue,
-                None => listed,
-            };
-            marks.push(PlaylistMark {
-                mark_type: m[1],
-                play_item_ref,
-                timestamp: be32(m, 4),
-            });
-        }
-    } else if mark_start > 0 {
+    if mark_start == 0 {
+        return marks;
+    }
+    let Some(num_marks) = mark_start.checked_add(4).and_then(|o| be16_at(data, o)) else {
         tracing::warn!(
             target: "titles",
             mark_start,
             "chapter mark table lies outside the playlist file; it has no chapters"
         );
+        return marks;
+    };
+    let entries = &data[mark_start + 6..];
+    for i in 0..usize::from(num_marks) {
+        let Some(m) = entries.get(i * 14..(i + 1) * 14) else {
+            tracing::warn!(
+                target: "titles",
+                kept = marks.len(),
+                declared = num_marks,
+                "chapter mark table is cut short; the later marks are dropped"
+            );
+            break;
+        };
+        // reserved(1), mark_type(1), ref_to_PlayItem_id(2), mark_time_stamp(4),
+        // entry_ES_PID(2), duration(4).
+        let listed = be16(m, 2);
+        let play_item_ref = match kept.get(usize::from(listed)) {
+            Some(&Some(i)) => i,
+            // The mark's play item was dropped, and the mark with it.
+            Some(None) => continue,
+            None => listed,
+        };
+        marks.push(PlaylistMark {
+            mark_type: m[1],
+            play_item_ref,
+            timestamp: be32(m, 4),
+        });
     }
-
-    let damaged = [&short, &cut, &unreadable, &inverted];
-    let dropped = stn_full || damaged.iter().any(|d| d.count > 0);
-    Ok(Playlist {
-        version,
-        play_items,
-        streams,
-        primary_play_item,
-        stream_items,
-        primary_len,
-        marks,
-        playback_type,
-        truncated: truncated || dropped,
-    })
+    marks
 }
 
 // The groups of an STN table, in the order their entries follow its header: where in the table the
@@ -401,7 +394,7 @@ const STN_GROUPS: [(usize, u8, u8, bool, usize, &str); 8] = {
 fn parse_stn_table(
     item: &[u8],
     stn_offset: usize,
-    subclip: &mut std::collections::BTreeSet<u16>,
+    subclip: &mut BTreeSet<u16>,
 ) -> (Vec<StreamEntry>, Option<&'static str>) {
     let mut streams = Vec::new();
     // STN header: length(2) + reserved(2) + counts(8) + reserved(4) = 16 bytes
@@ -433,56 +426,42 @@ fn parse_stn_table(
     (streams, None)
 }
 
-fn is_usable_feature_entry(e: &StreamEntry) -> bool {
-    e.coding_type != 0
-        && e.pid != 0
-        && !(e.stream_type == STREAM_CATEGORY_PG_SUBTITLE && e.secondary)
-}
-
-// Primary STN comes from the longest PlayItem with usable streams, unioned by PID
-// with other PlayItems (never adding a second primary video or duplicate PIDs). Returns the
-// streams, the play item each came from, the primary play item and its own table's length.
+// The STN table of the longest play item with a usable stream, and the PIDs only other items
+// list, but never a second primary video. Returns the streams, the play item each came from and
+// the primary play item.
 fn merge_play_item_stns(
     mut item_stns: Vec<(usize, u32, Vec<StreamEntry>)>,
-) -> (Vec<StreamEntry>, Vec<usize>, usize, usize) {
-    use std::collections::hash_map::Entry;
-    if item_stns.is_empty() {
-        return (Vec::new(), Vec::new(), 0, 0);
-    }
-    let best_idx = item_stns
+) -> (Vec<StreamEntry>, Vec<usize>, usize) {
+    let longest = item_stns
         .iter()
         .enumerate()
         .max_by_key(|(idx, (_, dur, entries))| {
-            let usable = entries.iter().any(is_usable_feature_entry);
-            (usable, *dur, std::cmp::Reverse(*idx))
-        })
-        .map_or(0, |(idx, _)| idx);
-    let primary_play_item = item_stns[best_idx].0;
-    let mut out = std::mem::take(&mut item_stns[best_idx].2);
-    let mut items = vec![primary_play_item; out.len()];
-    let primary_len = out.len();
+            let usable = entries.iter().any(StreamEntry::is_usable);
+            (usable, *dur, Reverse(*idx))
+        });
+    let Some((best, &(primary, ..))) = longest else {
+        return Default::default();
+    };
+    let mut out = std::mem::take(&mut item_stns[best].2);
+    let mut items = vec![primary; out.len()];
     // First position of each PID: the tables are disc-controlled, so no scan of `out` per entry.
     let mut at: HashMap<u16, usize> = HashMap::with_capacity(out.len());
     for (pos, e) in out.iter().enumerate() {
         at.entry(e.pid).or_insert(pos);
     }
-    let mut has_video = out
-        .iter()
-        .any(|e| e.stream_type == STREAM_CATEGORY_VIDEO && e.coding_type != 0 && e.pid != 0);
+    let is_video = |e: &StreamEntry| e.stream_type == STREAM_CATEGORY_VIDEO && e.is_assigned();
+    let mut has_video = out.iter().any(is_video);
 
     for (item, _, entries) in item_stns {
         for entry in entries {
-            if entry.coding_type == 0 || entry.pid == 0 {
-                continue;
-            }
-            let is_video = entry.stream_type == STREAM_CATEGORY_VIDEO;
-            if is_video && has_video {
+            let video = is_video(&entry);
+            if !entry.is_assigned() || (video && has_video) {
                 continue;
             }
             match at.entry(entry.pid) {
                 Entry::Occupied(known) => {
                     let pos = *known.get();
-                    if is_usable_feature_entry(&out[pos]) || !is_usable_feature_entry(&entry) {
+                    if out[pos].is_usable() || !entry.is_usable() {
                         continue;
                     }
                     out[pos] = entry;
@@ -494,32 +473,13 @@ fn merge_play_item_stns(
                     items.push(item);
                 }
             }
-            has_video |= is_video;
+            has_video |= video;
         }
     }
-    (out, items, primary_play_item, primary_len)
+    (out, items, primary)
 }
 
 impl Playlist {
-    /// Clip ID of the play item whose STN table supplied the primary stream list.
-    pub fn primary_clip_id(&self) -> Option<&str> {
-        self.play_items
-            .get(self.primary_play_item)
-            .or_else(|| self.play_items.first())
-            .map(|pi| pi.clip_id.as_str())
-    }
-
-    /// Clip ID of the play item whose STN table supplied `streams[index]`: the clip that
-    /// carries that PID. A PID names a stream only within one clip.
-    /// A stream of a sub-path clip (entry type 2) is reported under its play item's clip.
-    pub fn stream_clip_id(&self, index: usize) -> Option<&str> {
-        self.stream_items
-            .get(index)
-            .and_then(|&item| self.play_items.get(item))
-            .map(|pi| pi.clip_id.as_str())
-            .or_else(|| self.primary_clip_id())
-    }
-
     /// The items play once each, in order, with none missing.
     pub fn plays_in_order(&self) -> bool {
         self.playback_type == Some(1) && !self.truncated
@@ -626,8 +586,8 @@ fn decode_bd_lang(raw: &[u8]) -> String {
     }
 }
 
-/// The clip that carries each stream of one playlist: the primary PlayItem's
-/// ([`Playlist::primary_clip_id`]), except for the PIDs only another PlayItem's STN lists.
+/// The clip that carries each stream of one playlist: the one whose STN table lists it, as a PID
+/// names a stream only within one clip. A stream of a sub-path clip counts as its play item's.
 #[derive(Clone, Debug)]
 pub struct StreamClips {
     primary: ClipId,
@@ -637,10 +597,11 @@ pub struct StreamClips {
 impl StreamClips {
     /// `None` for a playlist with no play item.
     pub fn of(playlist: &Playlist) -> Option<Self> {
-        let primary = playlist.primary_clip_id()?;
+        let clip = |item: usize| Some(playlist.play_items.get(item)?.clip_id.as_str());
+        let primary = clip(playlist.primary_play_item)?;
         let mut added = HashMap::new();
-        for (i, s) in playlist.streams.iter().enumerate() {
-            if let Some(clip) = playlist.stream_clip_id(i).filter(|&c| c != primary) {
+        for (s, &item) in playlist.streams.iter().zip(&playlist.stream_items) {
+            if let Some(clip) = clip(item).filter(|&c| c != primary) {
                 added.entry(s.pid).or_insert_with(|| ClipId::from(clip));
             }
         }
@@ -670,6 +631,15 @@ pub struct PlaylistStreams {
     /// `None` for a playlist with no play item.
     pub clips: Option<StreamClips>,
     pub streams: Vec<StreamEntry>,
+}
+
+impl From<Playlist> for PlaylistStreams {
+    fn from(playlist: Playlist) -> Self {
+        PlaylistStreams {
+            clips: StreamClips::of(&playlist),
+            streams: playlist.streams,
+        }
+    }
 }
 
 // Cap on STN entries `Playlists` holds; past it a playlist has to be read again.
@@ -712,7 +682,6 @@ impl Playlists {
 
     /// Keeps which clip carries each stream of a title. Past the cap nothing is kept: the clips
     /// of that title's streams are then not known.
-    #[doc(hidden)]
     pub fn keep_title(&mut self, name: &str, playlist: &Playlist) {
         if let Some(clips) = StreamClips::of(playlist) {
             let pids = self.title_pids.saturating_add(clips.added.len());
@@ -724,7 +693,6 @@ impl Playlists {
     }
 
     /// Keeps the streams of a playlist and their clips.
-    #[doc(hidden)]
     pub fn keep(&mut self, name: &str, playlist: Playlist) {
         if playlist.truncated {
             self.cut.insert(name.to_string());
@@ -734,10 +702,7 @@ impl Playlists {
             return;
         }
         self.entries += n;
-        let clips = StreamClips::of(&playlist);
-        let streams = playlist.streams;
-        self.by_name
-            .insert(name.to_string(), PlaylistStreams { clips, streams });
+        self.by_name.insert(name.to_string(), playlist.into());
     }
 }
 
