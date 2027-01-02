@@ -9,15 +9,17 @@
 
 use super::class_reader::CpInfo;
 use super::{FeaturePlaylistHint, fox, jar, paramount};
-use crate::bdnav::bdjo;
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
 use std::collections::{HashMap, HashSet};
+use titles::bdjo;
 
 /// A playlist's (duration, primary-audio count) as already scanned by the caller.
 pub(crate) struct PlaylistStat {
     pub id: u16,
     pub secs: u64,
+    /// Its file was cut short, so that `secs` is only its least length.
+    pub cut: bool,
     pub audio: usize,
 }
 
@@ -255,8 +257,7 @@ fn tier2_score(
     real: &HashSet<u16>,
     known: &[PlaylistStat],
 ) -> Option<FeaturePlaylistHint> {
-    let stats: HashMap<u16, (u64, usize)> =
-        known.iter().map(|s| (s.id, (s.secs, s.audio))).collect();
+    let stats: HashMap<u16, &PlaylistStat> = known.iter().map(|s| (s.id, s)).collect();
     let mut hits: Vec<u16> = candidates.intersection(real).copied().collect();
     hits.sort_unstable();
     let files = crate::udf::FileIndex::of(udf.find_dir("/BDMV/PLAYLIST"));
@@ -266,12 +267,7 @@ fn tier2_score(
     let mut cut_ids: Vec<u16> = Vec::new();
     for id in hits {
         let (secs, aud, cut) = match stats.get(&id) {
-            Some(&(secs, aud)) => {
-                let cut = files
-                    .get(&format!("{id:05}.mpls"))
-                    .is_some_and(|e| super::mpls_universal::was_cut(&e.name));
-                (secs, aud, cut)
-            }
+            Some(s) => (s.secs, s.audio, s.cut),
             // Past the read budget the field is not resolvable.
             None if reads >= MAX_STAT_READS => return None,
             // The scan may have dropped it for a read failure: confirm by re-reading.

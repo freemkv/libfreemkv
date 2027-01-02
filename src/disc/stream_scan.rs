@@ -138,7 +138,9 @@ fn file_entry_extents(
     // Each try's continuation blocks are charged to the walk, failed tries too.
     let mut extents = |r: &mut dyn SectorSource| {
         let mut aeds = Vec::new();
-        let got = udf_fs.extents_abs_noting(r, icb, &mut aeds);
+        let got = udf_fs
+            .extents_abs_noting(r, icb, &mut aeds)
+            .map_err(Error::from);
         *aed_sectors = aed_sectors.saturating_add(aeds.len() as u32);
         got
     };
@@ -230,7 +232,7 @@ impl Disc {
         // A sector that hangs the drive is damage here as in the rest of a scan.
         let mut reads = ScanReads::buffered(&mut buffered);
         let ranges = udf_fs.non_stream_ranges(&mut reads);
-        let mut ranges = reads.verdict(ranges)?;
+        let mut ranges = reads.verdict(ranges.map_err(Into::into))?;
         for &i in titles {
             let t = self.titles.get(i).ok_or(Error::DiscTitleRange {
                 index: i,

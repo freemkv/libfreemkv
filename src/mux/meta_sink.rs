@@ -149,6 +149,7 @@ pub(crate) fn title_json(title: &DiscTitle) -> serde_json::Value {
         ContentFormat::BdTs => "BdTs",
         ContentFormat::MpegPs => "MpegPs",
         ContentFormat::DvdPs => "DvdPs",
+        _ => "Unknown",
     });
     doc["playlist_id"] = json!(title.playlist_id);
     doc["clips"] = json!(

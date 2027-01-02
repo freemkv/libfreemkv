@@ -420,8 +420,8 @@ fn recorded_start(part: &FileNode) -> std::io::Result<Option<u32>> {
             .and_then(|_| (&f).take((STEP * SECTOR) as u64).read_to_end(&mut head));
         any |= !head.is_empty();
         let packs = head.as_chunks::<SECTOR>().0;
-        if let Some(i) = packs.iter().position(|s| crate::disc::is_nav_pack(s)) {
-            let lbn = crate::disc::nav_pack_lbn(&packs[i]);
+        if let Some(i) = packs.iter().position(|s| titles::dvd::is_nav_pack(s)) {
+            let lbn = titles::dvd::nav_pack_lbn(&packs[i]);
             return Ok(lbn.and_then(|n| n.checked_sub((at + i) as u32)));
         }
         match read {

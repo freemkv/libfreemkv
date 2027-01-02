@@ -15,6 +15,12 @@ pub(crate) use ::aacs::content::{cpi_cleared, encrypt_bus};
 /// An AACS aligned unit spans this many 2048-byte sectors (3).
 pub const ALIGNED_UNIT_SECTORS: u32 = (ALIGNED_UNIT_LEN / SECTOR_BYTES) as u32;
 
+/// Whether AACS keys content of `format` per pack, as on an HD DVD (`.evo`): numbered by the CPI's
+/// TITLE_KEY_PTR and proven on decrypted packs (`[HD]` §4.3.2), not on BD's CPI-flagged units.
+pub(crate) fn per_pack(format: ContentFormat) -> bool {
+    format == ContentFormat::MpegPs
+}
+
 /// Whether `lba` sits on an AACS aligned-unit boundary, measured **relative to
 /// the encrypted region's base LBA** (`unit_base` = the clip/extent `start_lba`,
 /// NOT absolute disc LBA 0). This is the SINGLE source of truth used by the
@@ -40,6 +46,8 @@ pub fn aacs_unit_encrypted(unit: &[u8], format: ContentFormat) -> bool {
     match format {
         ContentFormat::BdTs => ts::is_encrypted(unit),
         ContentFormat::MpegPs | ContentFormat::DvdPs => any_pack_scrambled(unit),
+        // A format nobody can judge is never passed on as clear.
+        _ => true,
     }
 }
 
@@ -59,6 +67,7 @@ pub fn aacs_unit_seed_encrypted(unit: &[u8], format: ContentFormat) -> bool {
     match format {
         ContentFormat::BdTs => ts::seed_encrypted(unit),
         ContentFormat::MpegPs | ContentFormat::DvdPs => any_pack_scrambled(unit),
+        _ => true,
     }
 }
 
@@ -102,6 +111,7 @@ pub fn is_clean(unit: &[u8], format: ContentFormat) -> bool {
     match format {
         ContentFormat::BdTs => ts::is_clean(unit),
         ContentFormat::MpegPs | ContentFormat::DvdPs => is_clean_ps(unit),
+        _ => false,
     }
 }
 

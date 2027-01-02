@@ -398,7 +398,10 @@ fn locate(
         n => n,
     };
     // One read of the File Entry; only an embedded file needs the second.
-    match fs.extents_abs_at(reader, entry.meta_lba) {
+    match fs
+        .extents_abs_at(reader, entry.meta_lba)
+        .map_err(Error::from)
+    {
         Ok(extents) => Ok((size, None, extents)),
         Err(Error::UdfEmbeddedData) => {
             let inline = fs.inline_data_at(reader, entry.meta_lba)?;

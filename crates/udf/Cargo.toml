@@ -1,0 +1,19 @@
+[package]
+name = "freemkv-udf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Read the UDF file system of DVD, HD DVD, Blu-ray and UHD discs and images"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "udf"
+
+[features]
+# `udf::fixture`: discs made in memory for tests, never in a release.
+test-util = []
+
+[dependencies]
+tracing = "0.1"

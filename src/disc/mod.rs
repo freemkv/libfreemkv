@@ -19,18 +19,17 @@ pub(crate) use batch::DEFAULT_BATCH_SECTORS_OPTICAL;
 pub use batch::detect_max_batch_sectors;
 #[cfg(test)]
 use batch::{MAX_BATCH_SECTORS, sysfs_batch_probe_supported};
-mod bluray;
-pub(crate) use bluray::MPLS_TICKS_PER_SEC;
-mod dvd;
-pub(crate) use dvd::{is_nav_pack, nav_pack_lbn};
+#[cfg(test)]
+mod bluray_tests;
 pub(crate) mod dvd_audio_probe;
 pub(crate) mod dvd_forced_probe;
+#[cfg(test)]
+mod dvd_tests;
 mod encrypt;
 pub(crate) use encrypt::handshake_class_error;
 mod extract;
 mod format;
 mod hddvd;
-pub(crate) use hddvd::playlist_name as hddvd_playlist_name;
 mod identify;
 mod layer_map;
 pub use layer_map::{LayerMap, TrackPath, imgburn_dvd_descriptor, parse_bd_di, parse_dvd_pfi};
@@ -41,6 +40,7 @@ pub use locate::{bytes_bad_in_title, chapter_at_offset, locate_ranges};
 mod mapfile_path;
 #[cfg(test)]
 use mapfile_path::mapfile_path_for;
+mod meta_title;
 mod mount;
 pub(crate) mod pgs_forced_probe;
 mod prefetch;
@@ -51,39 +51,17 @@ pub mod profile;
 mod protection;
 pub use protection::ProtectionLabel;
 mod ranking;
-use ranking::NAV_CANDIDATE_MIN_DURATION_FRAC;
-pub use ranking::TitleRank;
-#[cfg(test)]
-use ranking::is_complete_feature_presentation;
 mod read_ahead;
 #[cfg(test)]
 use read_ahead::{FileReadAhead, is_plain_file_name};
 mod scan_reads;
 pub(crate) use scan_reads::ScanReads;
-mod selection;
-mod selection_partition;
-pub(crate) use selection::DeclaredTrack;
-pub use selection::{ContentSegment, EpisodeEvidence, TitleSelectionEvidence};
 mod stream_scan;
 #[cfg(test)]
 use stream_scan::{
     FE_REREAD_PAUSE, FE_REREADS_PER_FILE, FE_REREADS_PER_SCAN, StreamScan, merged_extents,
 };
 use stream_scan::{FeRereads, bus_map};
-mod streams;
-pub use streams::{
-    AudioChannels, AudioStream, Codec, CodecKind, ColorSpace, FrameRate, HdrFormat,
-    MP2_EXTENSION_LABEL, MVC_DEPENDENT_LABEL, MeasuredCicp, Resolution, SampleRate, Stream,
-    SubtitleStream, VideoStream,
-};
-mod text_ids;
-pub(crate) use text_ids::xml_text;
-pub use text_ids::{ClipId, Lang};
-mod title;
-#[cfg(test)]
-use title::chapter_name;
-pub(crate) use title::numbered_chapters;
-pub use title::{Chapter, Clip, DiscTitle, Extent};
 mod truehd;
 pub(crate) use truehd::correct_truehd_stream;
 #[cfg(test)]
@@ -94,6 +72,15 @@ use crate::drive::Drive;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
 use crate::udf;
+
+pub(crate) use titles::mpls::MPLS_TICKS_PER_SEC;
+pub use titles::{
+    AudioChannels, AudioStream, BdRegion, Chapter, Clip, ClipId, Codec, CodecKind, ColorSpace,
+    ContentFormat, ContentSegment, DiscRegion, DiscTitle, EpisodeEvidence, Extent, FrameRate,
+    HdrFormat, Lang, MP2_EXTENSION_LABEL, MVC_DEPENDENT_LABEL, MeasuredCicp, Resolution,
+    SampleRate, Stream, SubtitleStream, TitleRank, TitleSelectionEvidence, VideoStream,
+};
+pub(crate) use titles::{DeclaredTrack, xml_text};
 
 // Re-export label classification enums alongside AudioStream / SubtitleStream
 // so the public surface keeps the structured metadata together. Callers map
@@ -160,33 +147,6 @@ pub struct Disc {
     pub content_format: ContentFormat,
 }
 
-/// Content format — determines how sectors are interpreted downstream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ContentFormat {
-    /// Blu-ray BD Transport Stream (192-byte packets)
-    BdTs,
-    /// MPEG-2 Program Stream: HD-DVD (`.evo`) and plain program-stream files. For AACS
-    /// content this selects the PS-aware encrypted-flag / structural checks.
-    MpegPs,
-    /// The program stream of a DVD-Video title (`.vob`), set only by the DVD scan: the same
-    /// container as [`Self::MpegPs`], plus what is DVD's alone (CSS, DVD navigation packs,
-    /// extents that are IFO cells). No other source gets the DVD-only stages.
-    DvdPs,
-}
-
-impl ContentFormat {
-    /// Whether the sectors hold an MPEG-2 program stream (DVD or not).
-    pub fn is_program_stream(self) -> bool {
-        matches!(self, Self::MpegPs | Self::DvdPs)
-    }
-
-    // HD DVD's AACS (`.evo`): keys numbered per pack by the CPI's TITLE_KEY_PTR and
-    // proven on decrypted packs (`[HD]` §4.3.2), not on BD's CPI-flagged units.
-    pub(crate) fn aacs_per_pack(self) -> bool {
-        self == Self::MpegPs
-    }
-}
-
 /// How a live disc's bus barrier was removed: by the drive's firmware unlocker
 /// at `init()`, the AACS host-certificate handshake, or CSS bus authentication.
 /// See [`Disc::bus_route`]; [`BusRoute::name`] is the registered unlocker's name.
@@ -232,33 +192,6 @@ pub enum DiscFormat {
     Unknown,
 }
 
-/// Disc playback region.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DiscRegion {
-    /// Region-free: every UHD disc, and a DVD whose mask prohibits no region.
-    Free,
-    /// Blu-ray regions (A/B/C or combination). No scan yields it: a Blu-ray records no region,
-    /// so it is [`DiscRegion::Unknown`].
-    BluRay(Vec<BdRegion>),
-    /// DVD regions the disc plays in (1-8 or combination); empty when the disc's
-    /// region mask prohibits every region.
-    Dvd(Vec<u8>),
-    /// Not recorded anywhere a scan can read: a Blu-ray or HD DVD enforces region in
-    /// its own navigation program (BD checks player register PSR20), not a static field.
-    Unknown,
-}
-
-/// Blu-ray region codes.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum BdRegion {
-    /// Region A/1 -- Americas, East Asia (Japan, Korea, Southeast Asia)
-    A,
-    /// Region B/2 -- Europe, Africa, Australia, Middle East
-    B,
-    /// Region C/3 -- Central/South Asia, China, Russia
-    C,
-}
-
 // ─── Encryption ─────────────────────────────────────────────────────────────
 
 /// AACS decryption state for a disc.
@@ -278,7 +211,7 @@ pub struct AacsState {
     /// Volume ID (16 bytes) -- from SCSI handshake
     pub volume_id: [u8; 16],
     /// Raw `Unit_Key_RO.inf` bytes (encrypted unit keys + CPS map). Stashed at
-    /// scan so an external resolver (key-resolver) can derive the unit keys
+    /// scan so an external resolver can derive the unit keys
     /// from a VUK without re-reading the disc. Empty when not captured. Shared:
     /// [`Disc::inputs`] and key acquisition take a refcount, never a copy.
     pub uk_ro: std::sync::Arc<[u8]>,
@@ -511,7 +444,8 @@ impl Disc {
         let streams = reads.verdict(streams)?;
 
         tracing::info!(target: "freemkv::scan", "phase: parsing titles/streams");
-        let mut reads = ScanReads::buffered(&mut buffered);
+        // Most of what follows is prefetched: those reads never reach the drive and its Stop.
+        let mut reads = ScanReads::buffered(&mut buffered).with_halt(op.as_ref());
         let disc = Self::finish(&mut reads, capacity, udf_fs, aacs, opts, op.as_ref());
         let disc = reads.verdict(disc)?;
         tracing::info!(target: "freemkv::scan", titles = disc.titles.len(), format = ?disc.content_format, "phase: titles parsed");
@@ -707,88 +641,52 @@ impl Disc {
             Some((cap, bus)) => encrypt::resolve_aacs(cap, &bus),
             None => (None, None),
         };
-        // The labels pass below binds by the clip that carries each stream, which only the title
-        // scan's playlists say: the record must live until then. Also saves a second parse.
-        let _playlist_stash = crate::labels::stash_scope();
+        let capacity_bytes = capacity as u64 * SECTOR_BYTES_U64;
+        // The same tree as `titles::scan` takes.
+        let hd_dvd = udf_fs.find_dir("/BDMV").is_none() && udf_fs.find_dir("/HVDVD_TS").is_some();
+        // An AACS directory over EVOs whose packs are all unscrambled is a decrypted rip.
+        if hd_dvd
+            && encrypted
+            && hddvd::hddvd_content_scrambled(reader, &udf_fs, capacity)? == Some(false)
+        {
+            tracing::info!(
+                target: "freemkv::scan",
+                "HD DVD carries an AACS directory but its EVO packs are clear: not encrypted"
+            );
+            (encrypted, aacs, aacs_error) = (false, None, None);
+        }
 
-        // 3. Titles + container — dispatched by on-disc tree (HD-DVD/DVD peers,
-        // FMTS shares the BD tree; FORMAT is a separate axis derived below). DVD
-        // resolves its main feature via First-Play nav (issue #40) as `nav_feature`.
-        let mut dvd_nav_feature: Option<u16> = None;
-        let mut dvd_region: Option<DiscRegion> = None;
-        let (mut titles, content_format) = if udf_fs.find_dir("/BDMV").is_some() {
-            (
-                Self::scan_bluray_titles(reader, &udf_fs, halt)?,
-                ContentFormat::BdTs,
-            )
-        } else if udf_fs.find_dir("/HVDVD_TS").is_some() {
-            // An AACS directory over EVOs whose packs are all unscrambled is a decrypted rip.
-            if encrypted
-                && hddvd::hddvd_content_scrambled(reader, &udf_fs, capacity)? == Some(false)
-            {
-                tracing::info!(
-                    target: "freemkv::scan",
-                    "HD DVD carries an AACS directory but its EVO packs are clear: not encrypted"
-                );
-                (encrypted, aacs, aacs_error) = (false, None, None);
-            }
-            (
-                Self::scan_hddvd_titles(reader, &udf_fs, halt)?,
-                ContentFormat::MpegPs,
-            )
-        } else if udf_fs.find_dir("/VIDEO_TS").is_some() {
-            let (dvd_titles, nav, region) = Self::scan_dvd_titles(reader, &udf_fs, halt)?;
-            dvd_nav_feature = nav;
-            dvd_region = Some(region);
-            (dvd_titles, ContentFormat::DvdPs)
-        } else {
-            (Vec::new(), ContentFormat::BdTs)
-        };
+        // 3. Titles and container. A Stop that the last read did not see ends the scan too.
+        let scan = titles::scan(reader, &udf_fs)?;
+        if let Some(h) = halt {
+            h.check()?;
+        }
+        let (mut titles, content_format) = (scan.titles, scan.content_format);
+        if hd_dvd {
+            hddvd::probe_streams(reader, &mut titles)?;
+        }
         // Title ordering: titles[0] should be the canonical main feature. Naive
         // "longest duration first" misranks branching UHDs (see `canonical_title_order`);
         // sort so `-t 1` / autorip / `.first()` converge on the real movie.
-        let capacity_bytes = capacity as u64 * SECTOR_BYTES_U64;
-        titles.sort_by_cached_key(|t| Self::canonical_key(t, capacity_bytes));
+        titles::sort_canonical(&mut titles, capacity_bytes);
 
         // 4. Metadata + labels
         let meta_title = Self::read_meta_title(reader, &udf_fs);
-        let feature_hint = crate::labels::apply(reader, &udf_fs, &mut titles);
+        let feature_hint = crate::labels::apply_with(reader, &udf_fs, &mut titles, &scan.playlists);
+        drop(scan.playlists);
 
-        // Authoritative signal: run the disc's own HDMV First-Play nav (`bdnav` VM)
-        // to see which playlist it plays; BDMV only, `None` on BD-J/non-convergence,
-        // restricted to non-trivial video titles so a logo/pre-roll isn't picked.
+        // Authoritative signal: what the disc's own First-Play navigation plays. A DVD's came
+        // with the titles; a Blu-ray's needs to know which of them have video.
         let nav_feature = if udf_fs.find_dir("/BDMV").is_some() {
-            let longest_video_dur = titles
-                .iter()
-                .filter(|t| t.has_probable_video())
-                .map(|t| t.duration_secs)
-                .fold(0.0_f64, f64::max);
-            // Candidates: real-video titles at least half as long as the longest
-            // probable-video title; the `<= 0.0` arm admits all when no duration
-            // is known, so a bare tree still yields a candidate set for the nav.
-            let candidates: std::collections::HashSet<u16> = titles
-                .iter()
-                .filter(|t| {
-                    t.has_video()
-                        && (longest_video_dur <= 0.0
-                            || t.duration_secs
-                                >= NAV_CANDIDATE_MIN_DURATION_FRAC * longest_video_dur)
-                })
-                .map(|t| t.playlist_id)
-                .collect();
-            crate::bdnav::resolve_feature(reader, &udf_fs, |id| candidates.contains(&id))
+            titles::first_play_bluray(reader, &udf_fs, &titles)
         } else {
-            // DVD: the First-Play nav pick resolved during `scan_dvd_titles`.
-            // Restrict it to a video-bearing title, the same guard the BD path
-            // applies, so a nav result pointing at a streamless entry cannot win.
-            dvd_nav_feature
-                .filter(|id| titles.iter().any(|t| t.playlist_id == *id && t.has_video()))
+            scan.first_play
         };
 
         // Authoritative main-feature ordering, refined once labels have run:
         // `nav_feature` wins outright, else a play-all composite is demoted and
         // `feature_hint` promoted; the sort above runs first for label anchoring.
-        Self::sort_titles_by_main_feature(
+        titles::sort_main_feature(
             &mut titles,
             capacity_bytes,
             feature_hint.as_ref(),
@@ -812,7 +710,7 @@ impl Disc {
         //    region: the DVD's VMG mask, region-free UHD, otherwise not statically recorded.
         let format = Self::detect_disc_format(reader, &udf_fs, &titles)?;
         let layers = format.layers(capacity);
-        let region = dvd_region.unwrap_or_else(|| format.default_region());
+        let region = scan.dvd_region.unwrap_or_else(|| format.default_region());
 
         // 6. CSS: `scan_image` cracks the title key after this returns and `scan_live` only
         // runs bus-auth. The reader-based crack is NOT run here: on a CSS disc it would

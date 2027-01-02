@@ -8,6 +8,10 @@
 //! Stream IDs: 0xE0-0xEF video (usually 0xE0), 0xC0-0xDF MPEG audio, 0xBD
 //! private stream 1 (AC3, DTS, LPCM, subtitles via sub-stream ID)
 
+pub(crate) use titles::dvd_streams::{
+    dvd_audio_pid, dvd_mpeg_audio_extension_pid, dvd_mpeg_audio_pid, dvd_subtitle_pid,
+};
+
 use super::codec::startcode::find_start_code;
 use crate::bytes::{be16_at, be32_at};
 use memchr::memmem::Finder;
@@ -64,40 +68,6 @@ pub struct PsPacket {
 /// the scanner and the muxer use this PID. An HD DVD title's video PID is its main video's
 /// own `stream_id` (0xE0-0xEF), or `0xFD00 | stream_id_extension`.
 pub const DVD_VIDEO_PID: u16 = 0xE0;
-
-/// Canonical PID for a `private_stream_1` audio stream identified by its
-/// on-wire sub-stream id. Returns `None` for sub-ids outside the AC-3 /
-/// DTS / LPCM / HD-DVD E-AC-3 ranges.
-///
-/// The PID is `0xBD00 | sub_stream_id`, unique per sub-stream id (AC-3 / DTS `0x80..=0x8F`,
-/// LPCM `0xA0..=0xA7`, E-AC-3 `0xC0..=0xCF` (G17)) — the single source of truth shared with
-/// `Disc::scan_dvd_titles` (`src/disc/dvd.rs`).
-pub fn dvd_audio_pid(sub_stream_id: u8) -> Option<u16> {
-    match sub_stream_id {
-        0x80..=0x8F | 0xA0..=0xA7 | 0xC0..=0xCF => Some(0xBD00 | sub_stream_id as u16),
-        _ => None,
-    }
-}
-
-/// Canonical PID for a DVD MPEG-audio stream, keyed by its PES `stream_id` (`0xC0|n`, DVD's
-/// eight audio streams): the stream id itself, disjoint from `0xBD00..` (which already holds
-/// HD-DVD E-AC-3 sub-ids `0xC0..`), VobSub `0x20..` and video `0xE0`.
-pub fn dvd_mpeg_audio_pid(stream_id: u8) -> Option<u16> {
-    match stream_id {
-        0xC0..=0xC7 => Some(stream_id as u16),
-        _ => None,
-    }
-}
-
-/// Canonical PID for a DVD MPEG-2 audio extension bit stream (PES `0xD0|n`): the stream id,
-/// paired with its base `0xC0|n` (the same `n`). Inference, not spec: US5987417 gives MPEG audio
-/// packets "stream id ... 1100 0***b or 1101 0***b"; which one carries the extension is ours.
-pub fn dvd_mpeg_audio_extension_pid(stream_id: u8) -> Option<u16> {
-    match stream_id {
-        0xD0..=0xD7 => Some(stream_id as u16),
-        _ => None,
-    }
-}
 
 /// The base MPEG audio PID (`0xC0|n`) an extension PID (`0xD0|n`) belongs to.
 pub fn dvd_mpeg_audio_extension_base(ext_pid: u16) -> Option<u16> {
@@ -517,16 +487,6 @@ impl UnstoredExtensions {
     }
 }
 
-/// Canonical PID for a VobSub subtitle stream identified by its on-wire
-/// sub-stream id (`0x20..=0x3F`). The PID is the sub-id itself (identity),
-/// which never overlaps the `0xBD..` audio PID space.
-pub fn dvd_subtitle_pid(sub_stream_id: u8) -> Option<u16> {
-    match sub_stream_id {
-        0x20..=0x3F => Some(sub_stream_id as u16),
-        _ => None,
-    }
-}
-
 /// Canonical PID for an HD-DVD extended-stream-id (`0xFD`) stream, keyed by its
 /// `stream_id_extension`: `0xFD00 | ext`. Disjoint from the DVD video (`0xE0`) and
 /// `private_stream_1` (`0xBD00..`) PID spaces, so several elementary streams
@@ -540,7 +500,7 @@ pub fn hddvd_extended_pid(stream_id_extension: u8) -> u16 {
 
 impl PsPacket {
     /// Map this packet to the canonical DVD PID assigned by
-    /// `Disc::scan_dvd_titles` (`src/disc/dvd.rs`), so demux output can be
+    /// the title scan (`crates/titles/src/dvd.rs`), so demux output can be
     /// looked up in the title's `pid_to_track` map.
     ///
     /// Routes by the REAL on-wire `(stream_id, sub_stream_id)` via the

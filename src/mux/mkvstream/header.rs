@@ -223,11 +223,10 @@ pub(super) fn parse_mkv_header(r: &mut impl Read, want_chapters: bool) -> io::Re
         timestamp_scale: ts_scale_ns as u64,
         last_cue_secs: None,
     };
+    let mut selection_evidence = TitleSelectionEvidence::default();
+    selection_evidence.declared = declared;
     let disc_title = DiscTitle {
-        selection_evidence: TitleSelectionEvidence {
-            declared,
-            ..Default::default()
-        },
+        selection_evidence,
         playlist: title,
         duration_secs: duration_secs.unwrap_or(0.0),
         streams,

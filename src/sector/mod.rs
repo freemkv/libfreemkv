@@ -8,9 +8,11 @@
 //!   `SectorSource` and applies AACS / CSS in-place decrypt to
 //!   yield plaintext sectors.
 
+pub(crate) mod buffered;
 pub mod bus_removal;
 pub mod decrypting;
 pub(crate) mod deferred;
+pub(crate) mod for_crates;
 pub mod prefetched;
 pub mod read_stage;
 pub(crate) mod stage;

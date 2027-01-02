@@ -6,6 +6,11 @@ use crate::disc::{
 use crate::test_util::parts;
 use crate::test_util::parts::{audio_stream, subtitle_stream, video_stream};
 
+// For titles whose playlists nobody kept.
+fn apply_labels(labels: &[StreamLabel], titles: &mut [DiscTitle]) {
+    super::apply_labels(labels, titles, &Playlists::default());
+}
+
 fn audio(pid: u16, codec: Codec, channels: AudioChannels, language: &str) -> Stream {
     Stream::Audio(AudioStream {
         channels,
@@ -1238,12 +1243,12 @@ fn title_on_clips(playlist: &str, clip_ids: &[&str], streams: Vec<Stream>) -> Di
 }
 
 // Record, as the title scan does, that the STN of `supplier` lists every stream of the title
-// `playlist`, which goes on to play `next`. Needs an open stash scope.
-fn record_supplier(playlist: &str, supplier: &[u8; 5], next: &[u8; 5]) {
+// `playlist`, which goes on to play `next`.
+fn record_supplier(kept: &mut Playlists, playlist: &str, supplier: &[u8; 5], next: &[u8; 5]) {
     let one = [(0x1100, 0x81, "eng")];
     let items = [(supplier, 3600, &one[..]), (next, 3600, &one[..])];
     let mpls = super::clpi_orphan_tests::build_mpls_items(&items);
-    stash_title_clips(playlist, &crate::mpls::parse(&mpls).expect("mpls"));
+    kept.keep_title(playlist, &crate::mpls::parse(&mpls).expect("mpls"));
 }
 
 // Spec: the anchor proves a (clip, PID) fact only for the clip whose STN supplied the
@@ -1254,8 +1259,8 @@ fn an_anchor_proves_pids_only_for_the_clip_its_table_came_from() {
         sub_label(1, "eng", LabelQualifier::Sdh),
         sub_label(2, "fra", LabelQualifier::None),
     ];
-    let _stash = stash_scope();
-    record_supplier("00800.mpls", b"00082", b"00090");
+    let mut kept = Playlists::default();
+    record_supplier(&mut kept, "00800.mpls", b"00082", b"00090");
     let mut titles = vec![
         // The anchor: clip 00082's STN supplied its streams; it merely CONTINUES into 00090.
         title_on_clips(
@@ -1270,7 +1275,7 @@ fn an_anchor_proves_pids_only_for_the_clip_its_table_came_from() {
         // On the supplying clip the fact holds, language stated or not.
         title_on_clips("00452.mpls", &["00082"], vec![subtitle(0x1200, "")]),
     ];
-    apply_labels(&labels, &mut titles);
+    super::apply_labels(&labels, &mut titles, &kept);
 
     assert_eq!(
         sub_state(&titles[0]),
@@ -1301,9 +1306,9 @@ fn an_anchor_pid_fact_does_not_reach_a_title_through_a_later_clip() {
         sub_label(1, "eng", LabelQualifier::Sdh),
         sub_label(2, "fra", LabelQualifier::None),
     ];
-    let _stash = stash_scope();
-    record_supplier("00800.mpls", b"00082", b"00090");
-    record_supplier("00451.mpls", b"00050", b"00082");
+    let mut kept = Playlists::default();
+    record_supplier(&mut kept, "00800.mpls", b"00082", b"00090");
+    record_supplier(&mut kept, "00451.mpls", b"00050", b"00082");
     let mut titles = vec![
         title_on_clips(
             "00800.mpls",
@@ -1318,7 +1323,7 @@ fn an_anchor_pid_fact_does_not_reach_a_title_through_a_later_clip() {
         ),
         title_on_clips("00452.mpls", &["00082"], vec![subtitle(0x1200, "")]),
     ];
-    apply_labels(&labels, &mut titles);
+    super::apply_labels(&labels, &mut titles, &kept);
     assert_eq!(
         sub_state(&titles[1]),
         vec![(0x1200, false, LabelQualifier::None)]

@@ -65,7 +65,10 @@ pub(crate) fn layout(
     fs: &crate::udf::UdfFs,
     reader: &mut dyn SectorSource,
 ) -> Result<Option<Layout>> {
-    let tbl = match fs.read_file(reader, "/AACS/IndividualSegment.tbl") {
+    let tbl = match fs
+        .read_file(reader, "/AACS/IndividualSegment.tbl")
+        .map_err(Error::from)
+    {
         Ok(t) => t,
         Err(Error::UdfNotFound { .. }) => return Ok(None),
         Err(e) => return Err(e),
@@ -469,7 +472,7 @@ pub(crate) fn forensic_clip_extents(
     // extent must stay in place here or every later segment offset shifts.
     let exts: Vec<crate::disc::Extent> = udf
         .file_extents_addressing(reader, &format!("/BDMV/STREAM/{name}"))
-        .map_err(io::Error::from)?
+        .map_err(|e| io::Error::from(Error::from(e)))?
         .into_iter()
         .filter(|&(lba, sectors)| lba > 0 && sectors > 0)
         .map(|(start_lba, sector_count)| crate::disc::Extent {

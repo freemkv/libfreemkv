@@ -1,7 +1,6 @@
 use super::*;
 use crate::labels::{LabelPurpose, LabelQualifier};
 use crate::mpls::{Playlist, StreamEntry};
-use crate::test_util::parts;
 
 fn audio_entry(pid: u16, coding: u8, fmt: u8, rate: u8, lang: &str) -> StreamEntry {
     StreamEntry {
@@ -118,7 +117,7 @@ fn parse_dedups_across_playlists_and_skips_a_bad_one() {
         )],
     );
     let (mut disc, udf) = mount(&root);
-    let got = parse(&mut disc, &udf).expect("labels");
+    let got = parse(&mut disc, &udf, &Playlists::default()).expect("labels");
     assert_eq!(got.labels.len(), 1);
 }
 
@@ -208,7 +207,7 @@ fn mpls_pg_streams_become_subtitle_labels() {
     assert_eq!(labels[2].language, "fra");
 }
 
-// disc::bluray drops coding_type==0 (STN padding) from the stream list that stream_number
+// titles::bluray drops coding_type==0 (STN padding) from the stream list that stream_number
 // binds against, so it must not be counted here.
 #[test]
 fn padding_stn_entry_does_not_consume_a_label_slot() {
@@ -230,7 +229,7 @@ fn padding_stn_entry_does_not_consume_a_label_slot() {
     );
 }
 
-// A PG coding_type in an audio STN slot is a real, documented shape; disc::bluray
+// A PG coding_type in an audio STN slot is a real, documented shape; titles::bluray
 // classifies it Subtitle, so this module must match.
 #[test]
 fn pg_coding_type_in_an_audio_slot_counts_as_a_subtitle() {
@@ -606,10 +605,10 @@ fn normalize_language_lowercases_and_trims() {
     assert_eq!(normalize_language(" XYZ "), "xyz");
 }
 
-// Inside a scan's stash scope `parse` takes the playlists the title scan parsed instead of
-// reading them again: the same tables give the same labels, and a stashed table is used.
+// `parse` takes the playlists the title scan parsed instead of reading them again: the same
+// tables give the same labels, and a kept table is used.
 #[test]
-fn parse_reuses_the_scans_stashed_playlists() {
+fn parse_reuses_the_playlists_the_scan_kept() {
     use crate::udf::fixture::*;
     let files = vec![
         file_with("00800.mpls", 32, 8200, mpls_bytes(b"00001", 0x1100), false),
@@ -628,28 +627,24 @@ fn parse_reuses_the_scans_stashed_playlists() {
         )],
     );
     let (mut disc, udf) = mount(&root);
-    let fresh = format!("{:?}", parse(&mut disc, &udf).expect("labels").labels);
+    let none = Playlists::default();
+    let labels = |r: Option<ParseResult>| r.expect("labels").labels;
+    let fresh = format!("{:?}", labels(parse(&mut disc, &udf, &none)));
     let parsed = |clip: &[u8; 5], pid| crate::mpls::parse(&mpls_bytes(clip, pid)).expect("mpls");
-    {
-        let _scope = stash_scope();
-        stash_playlist("00800.mpls", parsed(b"00001", 0x1100));
-        stash_playlist("00802.mpls", parsed(b"00002", 0x1101));
-        let reused = format!("{:?}", parse(&mut disc, &udf).expect("labels").labels);
-        assert_eq!(reused, fresh, "the stashed tables gave different labels");
-    }
-    {
-        let _scope = stash_scope();
-        stash_playlist("00800.mpls", parsed(b"00777", 0x1500));
-        let got = parse(&mut disc, &udf).expect("labels").labels;
-        assert!(
-            got.iter()
-                .any(|l| l.stream_id.as_ref().is_some_and(|id| id.clip_id == "00777")),
-            "the stashed table was not used: {got:?}"
-        );
-    }
-    stash_playlist("00800.mpls", parsed(b"00777", 0x1500));
-    let after = format!("{:?}", parse(&mut disc, &udf).expect("labels").labels);
-    assert_eq!(after, fresh, "the stash outlived its scope");
+    let mut same = Playlists::default();
+    same.keep("00800.mpls", parsed(b"00001", 0x1100));
+    same.keep("00802.mpls", parsed(b"00002", 0x1101));
+    let reused = format!("{:?}", labels(parse(&mut disc, &udf, &same)));
+    assert_eq!(reused, fresh, "the kept tables gave different labels");
+
+    let mut other = Playlists::default();
+    other.keep("00800.mpls", parsed(b"00777", 0x1500));
+    let got = labels(parse(&mut disc, &udf, &other));
+    assert!(
+        got.iter()
+            .any(|l| l.stream_id.as_ref().is_some_and(|id| id.clip_id == "00777")),
+        "the kept table was not used: {got:?}"
+    );
 }
 
 /// The playlist's stream list is a union over its PlayItems: a stream is named by the clip
@@ -695,44 +690,6 @@ fn more_streams_than_a_slot_number_holds_do_not_overflow() {
     assert_eq!(labels_from_playlists(&[subs]).len(), 1);
 }
 
-/// The record of which clip carries each PID is bounded over the scan, like the stash of
-/// streams: past the cap a title has none, and a title adding no PID is still recorded.
-#[test]
-fn the_recorded_stream_clips_are_capped_per_scan() {
-    let play_item = |clip: &str| crate::mpls::PlayItem {
-        clip_id: clip.to_string(),
-        in_time: 0,
-        out_time: 0,
-        connection_condition: 1,
-    };
-    // Clip 00002 supplies every one of `n` PIDs; the primary clip is 00001.
-    let adding = |n: u16| {
-        let streams = (1..=n).map(|pid| audio_entry(pid, 0x81, 6, 1, "eng"));
-        let mut pl = playlist_on("00001", streams.collect());
-        pl.play_items.push(play_item("00002"));
-        pl.stream_items = vec![1; usize::from(n)];
-        pl
-    };
-    let clip = |id: &str| crate::disc::Clip {
-        duration_secs: 60.0,
-        ..parts::clip(id, 0, 0)
-    };
-    let title = |name: &str| DiscTitle {
-        playlist: name.into(),
-        clips: vec![clip("00001"), clip("00002")],
-        ..DiscTitle::empty()
-    };
-    let _scope = stash_scope();
-    stash_title_clips("00001.mpls", &adding(40_000));
-    stash_title_clips("00002.mpls", &adding(40_000));
-    stash_title_clips("00003.mpls", &adding(0));
-    let first = title_clips(&title("00001.mpls")).expect("within the cap");
-    assert_eq!((first.clip(40_000), first.clip(40_001)), ("00002", "00001"));
-    assert!(title_clips(&title("00002.mpls")).is_none(), "past the cap");
-    let none_added = title_clips(&title("00003.mpls")).expect("costs nothing");
-    assert_eq!(none_added.clip(7), "00001");
-}
-
 #[test]
 fn a_lossless_multichannel_hint_states_no_count() {
     let e = audio_entry(1, 0x86, 6, 1, "eng");
@@ -744,19 +701,5 @@ fn combo_rates_are_named() {
     for (rate, want) in [(14, "TrueHD 96kHz"), (12, "TrueHD 192kHz")] {
         let e = audio_entry(1, 0x83, 6, rate, "eng");
         assert_eq!(build_codec_hint(StreamLabelType::Audio, &e), want);
-    }
-}
-
-#[test]
-fn the_stash_stops_at_its_entry_cap() {
-    let one = || playlist_with(vec![audio_entry(1, 0x83, 6, 1, "eng")]);
-    for (entries, stashed) in [
-        (MAX_STASHED_ENTRIES, false),
-        (MAX_STASHED_ENTRIES - 1, true),
-    ] {
-        let _scope = stash_scope();
-        STASH.with(|s| s.borrow_mut().as_mut().expect("scope").entries = entries);
-        stash_playlist("00800.mpls", one());
-        assert_eq!(take_stashed("00800.mpls").is_some(), stashed, "{entries}");
     }
 }

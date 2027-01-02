@@ -53,6 +53,8 @@ pub(crate) const MUX_APP: &str = concat!("freemkv ", env!("FREEMKV_VERSION"), en
 // Transport-only surface (`--features scsi`, `default-features = false`): `error`
 // = SCSI error variants, `scsi` = passthrough. Rip tree (heavy deps) gated below.
 pub mod error;
+#[cfg(feature = "rip")]
+mod error_from;
 // `halt` is std-only; ungated so the `loom` job (`--features scsi`) can model it.
 pub mod halt;
 pub mod scsi;
@@ -64,11 +66,7 @@ pub mod spec;
 #[cfg(feature = "rip")]
 pub mod aacs;
 #[cfg(feature = "rip")]
-pub(crate) mod bdnav;
-#[cfg(feature = "rip")]
 pub(crate) mod bytes;
-#[cfg(feature = "rip")]
-pub(crate) mod clpi;
 #[cfg(feature = "rip")]
 pub mod consts;
 #[cfg(feature = "rip")]
@@ -86,8 +84,6 @@ pub mod disc;
 #[cfg(feature = "rip")]
 pub mod drive;
 #[cfg(feature = "rip")]
-pub(crate) mod dvdnav;
-#[cfg(feature = "rip")]
 pub mod event;
 #[cfg(all(test, feature = "rip"))]
 mod harness;
@@ -96,8 +92,6 @@ pub mod hex;
 #[cfg(feature = "rip")]
 pub(crate) mod identity;
 #[cfg(feature = "rip")]
-pub(crate) mod ifo;
-#[cfg(feature = "rip")]
 pub mod io;
 #[cfg(feature = "rip")]
 pub mod keys;
@@ -105,8 +99,6 @@ pub mod keys;
 pub mod keysource;
 #[cfg(feature = "rip")]
 pub mod labels;
-#[cfg(feature = "rip")]
-pub(crate) mod mpls;
 #[cfg(feature = "rip")]
 pub mod mux;
 #[cfg(feature = "rip")]
@@ -119,6 +111,8 @@ pub mod progress;
 pub mod sector;
 #[cfg(feature = "rip")]
 pub mod session;
+#[cfg(all(test, feature = "rip"))]
+mod sweep;
 #[cfg(all(feature = "rip", any(test, feature = "test-util")))]
 pub mod test_util;
 #[cfg(all(test, feature = "rip"))]
@@ -129,6 +123,9 @@ pub(crate) mod udf;
 pub(crate) mod unlock_bridge;
 #[cfg(feature = "rip")]
 pub mod whole_disc;
+
+#[cfg(feature = "rip")]
+pub(crate) use titles::{clpi, ifo, mpls};
 
 // ─── Drive lifecycle ────────────────────────────────────────────────────────
 // `Drive::open(path)` → `wait_ready()` → `init()` → `Disc::scan()`. `Drive` owns
@@ -243,6 +240,8 @@ pub use mux::{SchemeInfo, SinkKind, SourceKind, UrlTarget};
 // `ScsiTransport` is the platform trait Drive uses, exposed for out-of-tree
 // backends. `DecryptingSectorSource` wraps any `SectorSource` to decrypt (AACS/CSS).
 #[cfg(feature = "rip")]
+pub use crate::udf::{UdfFs, read_filesystem};
+#[cfg(feature = "rip")]
 pub use mux::select::{PidFilter, StreamSelection};
 #[cfg(feature = "rip")]
 pub use mux::{MuxOptions, MuxOutcome, ScannedTitle, Source, mux_url, mux_with_keys, open_source};
@@ -252,5 +251,3 @@ pub use scsi::{
 };
 #[cfg(feature = "rip")]
 pub use sector::{DecryptingSectorSource, FileSectorSource, SectorSource};
-#[cfg(feature = "rip")]
-pub use udf::{UdfFs, read_filesystem};

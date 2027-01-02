@@ -1,0 +1,124 @@
+//! CLPI clip info parser (BD-ROM Clip Information).
+//!
+//! Each .clpi file in BDMV/CLIPINF/ describes one M2TS clip. This parser reads
+//! two things from it: `source_packet_count` (the clip's total 192-byte packet
+//! count) and the ProgramInfo stream table (PID/coding-type/language), which
+//! cross-validates the MPLS STN view (see `labels/clpi_audit.rs`). The CPI/EP
+//! map is NOT parsed — reading is whole-clip via UDF and trimming is done at the
+//! playlist/timeline (PTS) level, not by EP-map SPN→sector seeking.
+
+use crate::bytes::{be32, be32_at};
+use crate::error::{Error, Result};
+
+/// Parsed CLPI clip info.
+#[derive(Debug)]
+pub struct ClipInfo {
+    /// Total source packets in the m2ts (each 192 bytes). [`packet_count`] reads it
+    /// from a file's head.
+    pub source_packet_count: u32,
+    /// Per-stream metadata from the ProgramInfo section (BD spec).
+    /// Cross-validates the MPLS STN view — see `labels/clpi_audit.rs`.
+    /// Empty when the file has no ProgramInfo section.
+    pub streams: Vec<ClpiStream>,
+}
+
+/// One stream descriptor from the CLPI ProgramInfo / stream_coding_info
+/// table. Mirrors the same fields the MPLS STN table carries — see
+/// `mpls::StreamEntry` for the playlist-side equivalent.
+#[derive(Debug, Clone)]
+pub struct ClpiStream {
+    /// PID of the stream in the MPEG-TS (matches MPLS).
+    pub pid: u16,
+    /// BD stream coding type byte (0x80 LPCM, 0x83 TrueHD, 0x86 DTS-HD MA,
+    /// 0x90 PG, etc.). See `labels::mpls_universal::build_codec_hint`.
+    pub coding_type: u8,
+    /// ISO 639-2 3-char language code. Empty for video streams.
+    pub language: String,
+}
+
+/// Bytes of a CLPI the scan needs: the header through `source_packet_count` (56..60).
+/// The scan reads only this prefix, never the CPI/EP map behind it.
+pub const HEADER_BYTES: usize = 60;
+
+/// `source_packet_count` from a CLPI head (at least [`HEADER_BYTES`] of the file, or all
+/// of it): the same value as [`parse`]'s field. It fails only on a bad magic or a head under 16
+/// bytes, never on ProgramInfo.
+pub fn packet_count(data: &[u8]) -> Result<u32> {
+    // 16 bytes reach the section offsets; below that, nothing usable.
+    if data.len() < 16 || &data[0..4] != b"HDMV" {
+        return Err(Error::Clpi);
+    }
+    // ClipInfo section at offset 40
+    // source_packet_count at offset 40 + 4(len) + 2(reserved) + 1(stream_type) + 1(app_type) + 4(reserved) + 4(ts_rate)
+    // A file cut before [56..60] keeps its streams and reports 0 (unknown) packets.
+    Ok(be32_at(data, 56).unwrap_or(0))
+}
+
+/// Parse a CLPI file from raw bytes. A file too short to hold the packet count still parses
+/// (count 0); a bad magic, a head under 16 bytes or an unreadable ProgramInfo errors.
+pub fn parse(data: &[u8]) -> Result<ClipInfo> {
+    // Also the magic and length check the header offsets below rely on.
+    let source_packet_count = packet_count(data)?;
+
+    // Header offsets
+    let prog_info_start = be32(data, 12) as usize;
+
+    // No ProgramInfo is an empty list; one that cannot be read whole is a damaged file.
+    let streams = if prog_info_start == 0 {
+        Vec::new()
+    } else {
+        data.get(prog_info_start..)
+            .and_then(parse_program_info)
+            .ok_or(Error::Clpi)?
+    };
+
+    Ok(ClipInfo {
+        source_packet_count,
+        streams,
+    })
+}
+
+// Parse the ProgramInfo section: per-stream (pid, coding_type, language). `None` when it is cut.
+fn parse_program_info(data: &[u8]) -> Option<Vec<ClpiStream>> {
+    use crate::coding_type as c;
+    let mut out = Vec::new();
+    // The 4-byte length is not checked: the slice runs to the end of the file. Byte 4 is
+    // reserved, num_programs is at 5.
+    let (&[_, _, _, _, _, num_programs], mut rest) = data.split_first_chunk::<6>()?;
+    for _ in 0..num_programs {
+        // Program header: 4 (spn) + 2 (pmt_pid) + 1 (num_streams) + 1 (num_groups) = 8 bytes
+        let (program, streams) = rest.split_first_chunk::<8>()?;
+        rest = streams;
+        for _ in 0..program[6] {
+            // Stream header: 2 (pid) + 1 (sci_length) + sci bytes
+            let (&[pid_hi, pid_lo, sci_len], after) = rest.split_first_chunk::<3>()?;
+            let (sci, next) = after.split_at_checked(sci_len.into())?;
+            rest = next;
+            let &coding_type = sci.first()?;
+            let lang_at = match coding_type {
+                // Primary audio — LPCM, AC-3, DTS, TrueHD, AC-3+, DTS-HD HR, DTS-HD MA
+                // and secondary audio (AC-3+ secondary, DTS-HD secondary)
+                c::LPCM..=c::DTS_HD_MA | c::AC3_PLUS_SECONDARY | c::DTS_HD_SECONDARY => Some(2),
+                // TextST: coding_type + character_code + 3-byte language
+                c::TEXT_SUBTITLE => Some(2),
+                // PG, IG: coding_type + 3-byte language [+ char_code for PG]
+                c::PG | c::IG => Some(1),
+                // Video has none.
+                _ => None,
+            };
+            let language = lang_at.and_then(|at| sci.get(at..at + 3));
+            out.push(ClpiStream {
+                pid: u16::from_be_bytes([pid_hi, pid_lo]),
+                coding_type,
+                language: language
+                    .map(crate::mpls::decode_bd_lang)
+                    .unwrap_or_default(),
+            });
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+#[path = "clpi_tests.rs"]
+mod tests;

@@ -172,6 +172,10 @@ impl Faulty {
     }
 }
 
+impl ::udf::SectorRead for Faulty {
+    crate::sector::for_crates::as_sector_source!();
+}
+
 impl SectorSource for Faulty {
     fn capacity_sectors(&self) -> u32 {
         self.inner.capacity_sectors()

@@ -167,8 +167,8 @@ pub(crate) fn role_paths(udf: &crate::udf::UdfFs, role: AacsRole) -> Vec<String>
                 names.sort_unstable();
                 // `[HD]` §3.4: "VPLST%%%.XPL" shall be accompanied by "VTKF%%%.AACS", and no two
                 // playlists share one: the file of the playlist the titles come from is first.
-                let playlist = crate::disc::hddvd_playlist_name(udf)
-                    .and_then(|n| name_number(n, "VPLST", ".XPL"));
+                let playlist =
+                    titles::hddvd_playlist_name(udf).and_then(|n| name_number(n, "VPLST", ".XPL"));
                 if let Some(number) = playlist {
                     names.sort_by_key(|n| name_number(n, "VTKF", ".AACS") != Some(number));
                 }

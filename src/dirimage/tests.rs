@@ -137,7 +137,7 @@ fn file_extents_are_absolute_and_readable() {
         .unwrap();
     assert_eq!(exts.len(), 1);
     let (lba, sectors) = exts[0];
-    assert!(lba > 0, "bluray.rs:137 drops any extent at LBA 0");
+    assert!(lba > 0, "the title scan drops any extent at LBA 0");
     assert_eq!(sectors as usize, clip.len().div_ceil(SECTOR));
     assert!(lba + sectors <= img.capacity_sectors());
 
@@ -351,7 +351,7 @@ fn a_directory_spanning_many_blocks_reads_back_whole() {
 
 // ── Rejection gates ─────────────────────────────────────────────────────────
 
-/// A 3D folder must be REFUSED, not planned. `bluray.rs:127` sets `is_3d` the
+/// A 3D folder must be REFUSED, not planned. The title scan sets `is_3d` the
 /// moment an `.ssif` resolves, and this planner has no extent aliasing, so a
 /// planned 3D image would rip the wrong bytes and report success.
 #[test]

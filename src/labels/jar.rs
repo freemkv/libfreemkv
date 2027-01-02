@@ -303,7 +303,10 @@ fn load_jar(
     }
     // No more than the stated size is read or held: that is what both budgets are charged.
     let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
-    let bytes = match udf.read_entry_limited(reader, entry, Some(size)) {
+    let bytes = match udf
+        .read_entry_limited(reader, entry, Some(size))
+        .map_err(crate::error::Error::from)
+    {
         Ok(bytes) => SharedBytes::from(bytes),
         Err(e) => {
             tracing::warn!(jar = ?entry.name, error_code = e.code(), "jar: cannot be read");

@@ -91,7 +91,7 @@ fn list(reader: &mut dyn SectorSource, capacity: u32) -> Result<(UdfFs, Vec<DirE
 // All bytes of a file, or an error.
 fn read_whole(reader: &mut dyn SectorSource, fs: &UdfFs, entry: &DirEntry) -> Result<Vec<u8>> {
     let mut reader = BufferedSectorReader::new(reader, FS_BATCH_SECTORS);
-    fs.read_entry_limited(&mut reader, entry, Some(entry.size as usize))
+    Ok(fs.read_entry_limited(&mut reader, entry, Some(entry.size as usize))?)
 }
 
 /// A file of an image or a folder, read whole at the first read: one at a time is in memory.

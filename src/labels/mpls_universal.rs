@@ -8,11 +8,12 @@
 //! module is the fallback, always Low confidence.
 
 use super::{ParseResult, StreamLabel, StreamLabelType};
-use crate::disc::{ClipId, DiscTitle};
+use crate::disc::DiscTitle;
+use crate::mpls::{Playlists, StreamClips};
 use crate::sector::SectorSource;
 use crate::udf::UdfFs;
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 // Retained-label cap: a crafted image can carry tens of thousands of playlists, each
 // naming distinct clips with a full STN table.
@@ -33,7 +34,11 @@ pub fn detect(_reader: &mut dyn SectorSource, udf: &UdfFs) -> bool {
 /// Returns `None` if no labels could be produced (e.g. no .mpls files
 /// parsed successfully, or every parsed stream was a type we skip
 /// like IG / DV EL).
-pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> {
+pub fn parse(
+    reader: &mut dyn SectorSource,
+    udf: &UdfFs,
+    playlists: &Playlists,
+) -> Option<ParseResult> {
     // Labels are built per playlist and each Playlist dropped, so a crafted
     // directory of huge playlists never holds more than one in memory.
     let mut labels: Vec<StreamLabel> = Vec::new();
@@ -44,14 +49,14 @@ pub fn parse(reader: &mut dyn SectorSource, udf: &UdfFs) -> Option<ParseResult> 
             break;
         }
         // The scan already parsed most playlists: reuse its STN tables, no second read.
-        if let Some(p) = take_stashed(&entry.name) {
+        if let Some(p) = playlists.streams(&entry.name) {
             add_stream_labels(p.clips.as_ref(), &p.streams, &mut labels, &mut seen);
             continue;
         }
         let Some(data) = budget.read(reader, udf, entry) else {
             break;
         };
-        let Ok(playlist) = data.and_then(|d| crate::mpls::parse(&d)) else {
+        let Ok(playlist) = data.and_then(|d| Ok(crate::mpls::parse(&d)?)) else {
             continue;
         };
         add_playlist_labels(&playlist, &mut labels, &mut seen);
@@ -87,147 +92,18 @@ fn add_playlist_labels(
     add_stream_labels(clips.as_ref(), &playlist.streams, labels, seen);
 }
 
-/// The clip that carries each stream of one playlist: the primary PlayItem's
-/// ([`Playlist::primary_clip_id`](crate::mpls::Playlist::primary_clip_id)), except for the
-/// PIDs only another PlayItem's STN lists.
-pub(super) struct StreamClips {
-    primary: ClipId,
-    added: HashMap<u16, ClipId>,
-}
-
-impl StreamClips {
-    // `None` for a playlist with no play item.
-    fn of(playlist: &crate::mpls::Playlist) -> Option<Self> {
-        let primary = playlist.primary_clip_id()?;
-        let mut added = HashMap::new();
-        for (i, s) in playlist.streams.iter().enumerate() {
-            if let Some(clip) = playlist.stream_clip_id(i).filter(|&c| c != primary) {
-                added.entry(s.pid).or_insert_with(|| ClipId::from(clip));
-            }
-        }
-        Some(StreamClips {
-            primary: primary.into(),
-            added,
-        })
-    }
-
-    /// The clip that carries the stream `pid`.
-    pub(super) fn clip(&self, pid: u16) -> &str {
-        self.added.get(&pid).unwrap_or(&self.primary)
-    }
-}
-
 /// The clips carrying `title`'s streams, as the scan of its playlist recorded them. Without a
 /// record only a title on one clip says which clip that is; `None` otherwise.
-pub(super) fn title_clips(title: &DiscTitle) -> Option<Rc<StreamClips>> {
-    let recorded = STASH.with(|s| s.borrow().as_ref()?.titles.get(&title.playlist).cloned());
-    recorded.or_else(|| {
-        let first = &title.clips.first()?.clip_id;
-        let one_clip = title.clips.iter().all(|c| c.clip_id == *first);
-        one_clip.then(|| {
-            Rc::new(StreamClips {
-                primary: first.clone(),
-                added: HashMap::new(),
-            })
-        })
-    })
-}
-
-// What `parse` needs of one playlist the scan parsed: its STN tables' streams and their clips.
-pub(crate) struct PlaylistStreams {
-    clips: Option<StreamClips>,
-    streams: Vec<crate::mpls::StreamEntry>,
-}
-
-// Cap on STN entries the stash holds; past it a playlist is read again, as before.
-const MAX_STASHED_ENTRIES: usize = 65_536;
-
-// Cap on the PIDs the title records name by another clip than their primary one. A real title
-// adds a handful; a crafted one could add 65,535.
-const MAX_TITLE_PIDS: usize = 65_536;
-
-#[derive(Default)]
-struct Stash {
-    by_name: HashMap<String, PlaylistStreams>,
-    entries: usize,
-    // Per title playlist: the clips carrying its streams, for the binding pass.
-    titles: HashMap<String, Rc<StreamClips>>,
-    // PIDs those records name besides their primary clip's.
-    title_pids: usize,
-    // Files whose play item list was cut short.
-    cut: HashSet<String>,
-}
-
-thread_local! {
-    // Active only inside a scan's `stash_scope`.
-    static STASH: std::cell::RefCell<Option<Stash>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Holds the playlist stash open; dropping it clears the stash.
-pub(crate) struct StashScope(bool);
-
-impl Drop for StashScope {
-    fn drop(&mut self) {
-        if self.0 {
-            STASH.with(|s| *s.borrow_mut() = None);
-        }
+pub(super) fn title_clips<'a>(
+    title: &DiscTitle,
+    playlists: &'a Playlists,
+) -> Option<Cow<'a, StreamClips>> {
+    if let Some(recorded) = playlists.title_clips(&title.playlist) {
+        return Some(Cow::Borrowed(recorded));
     }
-}
-
-/// Open the per-scan playlist stash: the BD title scan stashes each playlist it parses
-/// and [`parse`] takes it instead of reading and parsing the `.mpls` again.
-pub(crate) fn stash_scope() -> StashScope {
-    StashScope(STASH.with(|s| {
-        let mut s = s.borrow_mut();
-        let fresh = s.is_none();
-        if fresh {
-            *s = Some(Stash::default());
-        }
-        fresh
-    }))
-}
-
-/// Record which clip carries each stream of the title scanned from the file `name`, when a
-/// scope is open. Past [`MAX_TITLE_PIDS`] none is kept: that title's streams then bind as
-/// those of an unknown clip do.
-pub(crate) fn stash_title_clips(name: &str, playlist: &crate::mpls::Playlist) {
-    STASH.with(|s| {
-        if let Some(stash) = s.borrow_mut().as_mut()
-            && let Some(clips) = StreamClips::of(playlist)
-        {
-            let pids = stash.title_pids.saturating_add(clips.added.len());
-            if pids <= MAX_TITLE_PIDS {
-                stash.title_pids = pids;
-                stash.titles.insert(name.to_string(), Rc::new(clips));
-            }
-        }
-    });
-}
-
-/// Keep `playlist`'s streams and their clips under its file `name`, when a scope is open.
-pub(crate) fn stash_playlist(name: &str, playlist: crate::mpls::Playlist) {
-    STASH.with(|s| {
-        let mut s = s.borrow_mut();
-        let Some(stash) = s.as_mut() else { return };
-        if playlist.truncated {
-            stash.cut.insert(name.to_string());
-        }
-        let n = playlist.streams.len();
-        if stash.entries.saturating_add(n) > MAX_STASHED_ENTRIES {
-            return;
-        }
-        stash.entries += n;
-        let clips = StreamClips::of(&playlist);
-        let streams = playlist.streams;
-        stash
-            .by_name
-            .insert(name.to_string(), PlaylistStreams { clips, streams });
-    });
-}
-
-/// Whether the scan found the playlist file `name` cut short.
-pub(super) fn was_cut(name: &str) -> bool {
-    STASH.with(|s| s.borrow().as_ref().is_some_and(|s| s.cut.contains(name)))
+    let first = &title.clips.first()?.clip_id;
+    let one_clip = title.clips.iter().all(|c| c.clip_id == *first);
+    one_clip.then(|| Cow::Owned(StreamClips::all_in(first.clone())))
 }
 
 /// The STN slots of playlist `{id:05}.mpls` that carry a label type, in table order, each with
@@ -237,6 +113,7 @@ pub(super) fn playlist_slots(
     reader: &mut dyn SectorSource,
     udf: &UdfFs,
     budget: &mut super::ReadBudget,
+    playlists: &Playlists,
     id: u32,
 ) -> Option<Vec<(StreamLabelType, super::StreamId, String)>> {
     let file = format!("{id:05}.mpls");
@@ -246,18 +123,12 @@ pub(super) fn playlist_slots(
         .iter()
         .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&file))?;
     let name = &entry.name;
-    // Read, not taken: `parse` still wants the stashed tables.
-    let stashed = STASH.with(|s| {
-        let stash = s.borrow();
-        let p = stash.as_ref()?.by_name.get(name)?;
-        Some(slots_of(p.clips.as_ref(), &p.streams))
-    });
-    if stashed.is_some() {
-        return stashed;
+    if let Some(p) = playlists.streams(name) {
+        return Some(slots_of(p.clips.as_ref(), &p.streams));
     }
     let parsed = budget
         .read(reader, udf, entry)?
-        .and_then(|data| crate::mpls::parse(&data));
+        .and_then(|data| Ok(crate::mpls::parse(&data)?));
     match parsed {
         Ok(p) => Some(slots_of(StreamClips::of(&p).as_ref(), &p.streams)),
         Err(e) => {
@@ -290,10 +161,6 @@ fn slots_of(
         .collect()
 }
 
-fn take_stashed(name: &str) -> Option<PlaylistStreams> {
-    STASH.with(|s| s.borrow_mut().as_mut()?.by_name.remove(name))
-}
-
 fn add_stream_labels(
     clips: Option<&StreamClips>,
     streams: &[crate::mpls::StreamEntry],
@@ -307,7 +174,7 @@ fn add_stream_labels(
     };
 
     // 1-based STN slot within THIS playlist's table, per type — matches how
-    // `disc::bluray` counts the same entries. Nothing binds through it (labels
+    // `titles::bluray` counts the same entries. Nothing binds through it (labels
     // bind by id); it's stated truthfully so the label list shows real slots.
     let mut slots = [0usize; 2];
 
@@ -344,7 +211,7 @@ fn add_stream_labels(
 }
 
 // Per-type numbering list an STN entry belongs to, or None if unlabellable. MUST agree with
-// disc::bluray's stream list.
+// titles::bluray's stream list.
 fn label_type_for(entry: &crate::mpls::StreamEntry) -> Option<StreamLabelType> {
     use crate::consts::coding_type as c;
     use crate::mpls as m;

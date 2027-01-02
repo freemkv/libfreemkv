@@ -288,7 +288,7 @@ impl KeyEvidence {
         self.hidden_streams = whole_fs.and_then(crate::whole_disc::hidden_streams);
         self.pieces = pieces(disc, &files, sel, whole, Some(halt))?;
         // An HD DVD has no forensic layout.
-        if self.container.aacs_per_pack() {
+        if crate::aacs::content::per_pack(self.container) {
             self.hd_extents = HdExtent::of_split_files(&files);
         } else {
             self.fmts = match &fs {
