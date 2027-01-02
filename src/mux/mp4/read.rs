@@ -15,12 +15,12 @@ use crate::disc::{
     MeasuredCicp, Resolution, SampleRate, Stream as DiscStream, VideoStream,
 };
 use crate::labels::LabelPurpose;
-use crate::mux::mkvstream::{color_space_from_primaries, hdr_from_transfer};
 use crate::pes::{Frame, FrameSource};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Display;
 use std::io::{self, Read, Seek, SeekFrom};
+use titles::cicp::{color_space_from_primaries, hdr_from_transfer};
 
 const NS: i128 = 1_000_000_000;
 
@@ -521,7 +521,7 @@ impl Shared {
                      listed without them",
                 );
                 (self.title.selection_evidence.declared).push(DeclaredTrack {
-                    pid: crate::mux::m2ts::stream_pid(&stream),
+                    pid: stream.pid(),
                     unread: true,
                     ..Default::default()
                 });

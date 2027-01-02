@@ -32,6 +32,17 @@ pub enum Stream {
     Subtitle(SubtitleStream),
 }
 
+impl Stream {
+    /// The stream's PID in the title's numbering.
+    pub fn pid(&self) -> u16 {
+        match self {
+            Stream::Video(v) => v.pid,
+            Stream::Audio(a) => a.pid,
+            Stream::Subtitle(s) => s.pid,
+        }
+    }
+}
+
 /// A video stream.
 #[derive(Debug, Clone)]
 pub struct VideoStream {

@@ -96,14 +96,6 @@ enum Repack {
     Adts([u8; 7]),
 }
 
-pub(super) fn stream_pid(s: &DiscStream) -> u16 {
-    match s {
-        DiscStream::Video(v) => v.pid,
-        DiscStream::Audio(a) => a.pid,
-        DiscStream::Subtitle(s) => s.pid,
-    }
-}
-
 // tsmux picks stream_id and NAL handling by PID, so video must sit in its video range and
 // nothing else may; DVD ids (0xE0, 0xBD80) and the null PID are not carriable at all.
 fn pid_fits(s: &DiscStream, pid: u16) -> bool {
@@ -170,7 +162,7 @@ impl M2tsStream {
             .streams
             .iter()
             .map(|s| {
-                let pid = stream_pid(s);
+                let pid = s.pid();
                 let k = pid_fits(s, pid) && !used[pid as usize];
                 if k {
                     used[pid as usize] = true;
@@ -251,7 +243,7 @@ impl M2tsStream {
         // read-back (read_header → Ok(None) → PMT fallback). Empty array is valid.
         let m = meta::M2tsMeta::from_title(&out);
         meta::write_header(&mut writer, &m)?;
-        let pids: Vec<u16> = out.streams.iter().map(stream_pid).collect();
+        let pids: Vec<u16> = out.streams.iter().map(DiscStream::pid).collect();
         let boxed: Box<dyn Write + Send> = Box::new(writer);
         let mut muxer = super::tsmux::TsMuxer::new(boxed, &pids);
         muxer.set_program(out.streams.iter().map(stream_type).collect())?;

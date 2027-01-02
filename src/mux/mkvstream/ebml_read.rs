@@ -129,7 +129,7 @@ pub(super) fn read_text(r: &mut impl Read, size: u64) -> io::Result<Option<Strin
     // The value ends at the first NUL (RFC 8794 13).
     let text = buf.split(|&b| b == 0).next().unwrap_or_default();
     let text = std::str::from_utf8(text).ok();
-    Ok(text.map(|s| super::super::demux_sink::escape_controls(s, &[])))
+    Ok(text.map(|s| titles::text::escape_controls(s, &[])))
 }
 
 // `read_text` for a header element; text left out is logged.

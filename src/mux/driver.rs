@@ -843,7 +843,7 @@ fn drive_mux_with(
             .filter(|&i| {
                 let declared = &info.selection_evidence.declared;
                 info.streams.get(i).is_some_and(|s| {
-                    let pid = super::m2ts::stream_pid(s);
+                    let pid = s.pid();
                     declared.iter().any(|d| d.unread && d.pid == pid)
                 })
             })

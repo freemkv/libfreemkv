@@ -175,11 +175,7 @@ fn filter_keeps(filter: &PidFilter, pid: u16) -> bool {
 /// The PID of an audio/subtitle stream; `None` for video (which is never
 /// filtered, so its PID is irrelevant to selection).
 fn stream_pid(stream: &Stream) -> Option<u16> {
-    match stream {
-        Stream::Audio(a) => Some(a.pid),
-        Stream::Subtitle(s) => Some(s.pid),
-        Stream::Video(_) => None,
-    }
+    (!matches!(stream, Stream::Video(_))).then(|| stream.pid())
 }
 
 #[cfg(test)]

@@ -91,14 +91,6 @@ fn want(s: &Stream, have_video: bool) -> Result<Want, SkipReason> {
     }
 }
 
-fn pid(s: &Stream) -> u16 {
-    match s {
-        Stream::Video(v) => v.pid,
-        Stream::Audio(a) => a.pid,
-        Stream::Subtitle(s) => s.pid,
-    }
-}
-
 /// Plan `title` for `mpg://`. DVD sources keep their source ids (the IR PID is the id);
 /// other tracks take the lowest free id of their range, in track order; a full range is
 /// [`SkipReason::NoStreamId`]. An extension track follows its base's `n` when the base is
@@ -120,7 +112,7 @@ pub(crate) fn plan(title: &DiscTitle) -> Plan {
     // Pass 2: everything else, lowest free id in track order.
     for keep_source_ids in [true, false] {
         for (i, w) in wants.iter().enumerate() {
-            let p = pid(&title.streams[i]);
+            let p = title.streams[i].pid();
             let (used, mut range, source_id) = match w {
                 _ if carriage[i].is_some() => continue,
                 Ok(Want::MpegAudio) => (&mut used[0], 0xC0..=0xC7, p),
@@ -157,7 +149,7 @@ pub(crate) fn plan(title: &DiscTitle) -> Plan {
         if !matches!(w, Ok(Want::Extension)) {
             continue;
         }
-        let base_pid = crate::mux::select::mp2_base_pid(pid(&title.streams[i]));
+        let base_pid = crate::mux::select::mp2_base_pid(title.streams[i].pid());
         let base = title.streams.iter().position(
             |s| matches!(s, Stream::Audio(a) if !a.is_mp2_extension() && a.pid == base_pid),
         );

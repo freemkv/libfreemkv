@@ -44,13 +44,13 @@ pub struct Colour {
 
 impl Colour {
     /// Derive the FVI CICP code points from a full [`VideoStream`], using the
-    /// SAME precedence as the MKV muxer ([`crate::mux::mkv::cicp_for_video`]):
+    /// SAME precedence as the MKV muxer ([`titles::cicp::cicp_for_video`]):
     /// measured CICP (authoritative) → coarse `color_space` enum + HDR-driven
     /// transfer override. This is what the sidecar must use so it never reports
     /// an SDR transfer (14) for an HDR10 BT.2020 title while the MKV container
     /// reports PQ (16) — the two sinks of one title must agree.
     pub fn from_video(v: &VideoStream) -> Self {
-        let (matrix, transfer, primaries, range) = crate::mux::mkv::cicp_for_video(v);
+        let (matrix, transfer, primaries, range) = titles::cicp::cicp_for_video(v);
         Self {
             primaries,
             transfer,
@@ -65,7 +65,7 @@ impl Colour {
     /// the title path uses [`Colour::from_video`]. Unknown colorimetry maps to
     /// code point 2 ("unspecified"), the CICP convention.
     pub fn from_color_space(cs: ColorSpace) -> Self {
-        let (matrix, transfer, primaries, range) = super::mkv::cicp_for_color_space(cs);
+        let (matrix, transfer, primaries, range) = titles::cicp::cicp_for_color_space(cs);
         Self {
             primaries,
             transfer,

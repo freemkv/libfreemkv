@@ -1159,7 +1159,7 @@ fn build_mdia(t: &Track, timescale: u32, duration: u64, stbl: Vec<u8>) -> Vec<u8
 }
 
 // Colour signalling for `colr` (nclx, ISO/IEC 14496-12 §12.1.5). Must use
-// crate::mux::mkv::cicp_for_video, the one resolver every sink shares.
+// titles::cicp::cicp_for_video, the one resolver every sink shares.
 fn video_colr(stream: &DiscStream) -> Option<(u16, u16, u16, bool)> {
     let DiscStream::Video(v) = stream else {
         return None;
@@ -1169,7 +1169,7 @@ fn video_colr(stream: &DiscStream) -> Option<(u16, u16, u16, bool)> {
     if v.measured_cicp.is_none() && v.color_space == crate::disc::ColorSpace::Unknown {
         return None;
     }
-    let (matrix, transfer, primaries, range) = crate::mux::mkv::cicp_for_video(v);
+    let (matrix, transfer, primaries, range) = titles::cicp::cicp_for_video(v);
     Some((
         primaries as u16,
         transfer as u16,

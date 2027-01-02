@@ -576,7 +576,7 @@ fn colr_transfer_is_bt470bg_for_a_pal_dvd_not_bt601() {
 #[test]
 fn colr_agrees_with_the_shared_cicp_resolver_for_every_color_space() {
     // One resolver, every sink: the `colr` box must carry exactly what
-    // `mkv::cicp_for_video` returns for the same stream, so an mp4:// rip and
+    // `cicp_for_video` returns for the same stream, so an mp4:// rip and
     // an mkv:// rip of one title can never describe different colour.
     for cs in [
         ColorSpace::Bt709,
@@ -594,7 +594,7 @@ fn colr_agrees_with_the_shared_cicp_resolver_for_every_color_space() {
             let mut v = video_stream();
             v.color_space = cs;
             v.hdr = hdr;
-            let (m, t, p, r) = crate::mux::mkv::cicp_for_video(&v);
+            let (m, t, p, r) = titles::cicp::cicp_for_video(&v);
             assert_eq!(
                 colr_of(&v).expect("colr written"),
                 (p as u16, t as u16, m as u16, r == 2),

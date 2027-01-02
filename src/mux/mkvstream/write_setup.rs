@@ -389,7 +389,7 @@ pub(super) fn apply_coded_size(
     v: &VideoStream,
     codec_private: &[u8],
 ) {
-    let pid = super::super::m2ts::stream_pid(s);
+    let pid = s.pid();
     let declared = &title.selection_evidence.declared;
     if declared
         .iter()

@@ -418,7 +418,7 @@ impl M2tsMeta {
 
 // Header text reaches track names, logs and terminals: control characters are escaped.
 fn shown(s: &str) -> String {
-    super::demux_sink::escape_controls(s, &[])
+    titles::text::escape_controls(s, &[])
 }
 
 // Wire ids for the label enums (purpose shares json://'s ids); the neutral value is

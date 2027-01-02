@@ -10,13 +10,11 @@ use super::ebml_read::{
 };
 use super::pcm_infer::{PcmIn, PcmInfer};
 use super::probe::{MkvProbeTrack, MkvTrackKind, parse_freemkv_version};
-use super::video::{
-    VideoMeta, color_space_from_primaries, dolby_vision_bl, frame_rate_from_ns, hdr_from_transfer,
-    mapping_kind, parse_video,
-};
+use super::video::{VideoMeta, dolby_vision_bl, frame_rate_from_ns, mapping_kind, parse_video};
 use crate::disc::*;
 use crate::mux::ebml;
 use std::io::{self, Read};
+use titles::cicp::{color_space_from_primaries, hdr_from_transfer};
 
 // Normalize ISO 639-1 / 639-2/B / 639-2/T / BCP-47 tags to lowercase ISO 639-2/T
 // so `"de"`, `"de-DE"`, `"ger"`, and `"deu"` all match identically. A code more specific
@@ -418,7 +416,7 @@ pub(super) fn parse_track(
     let probe = MkvProbeTrack {
         number: tnum,
         kind: MkvTrackKind::from_track_type(ttype),
-        codec_id: super::super::demux_sink::escape_controls(&codec_id, &[]),
+        codec_id: titles::text::escape_controls(&codec_id, &[]),
         language: lang.clone(),
     };
     let cicp = video.cicp();

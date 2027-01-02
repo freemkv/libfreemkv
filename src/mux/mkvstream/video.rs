@@ -204,26 +204,6 @@ pub(super) fn dolby_vision_bl(mapping: &[u8]) -> Option<bool> {
     record.get(3).map(|b| b & 1 == 1)
 }
 
-// H.273 transfer 16 = PQ (HDR10), 18 = HLG. Dolby Vision is told by its BlockAdditionMapping;
-// HDR10+ is not told apart.
-pub(in crate::mux) fn hdr_from_transfer(transfer: u8) -> HdrFormat {
-    match transfer {
-        16 => HdrFormat::Hdr10,
-        18 => HdrFormat::Hlg,
-        _ => HdrFormat::Sdr,
-    }
-}
-
-pub(in crate::mux) fn color_space_from_primaries(primaries: u8) -> ColorSpace {
-    match primaries {
-        1 => ColorSpace::Bt709,
-        5 => ColorSpace::Bt470bg,
-        6 => ColorSpace::Smpte170m,
-        9 => ColorSpace::Bt2020,
-        _ => ColorSpace::Unknown,
-    }
-}
-
 // Standard rate whose frame period is within 0.01% of DefaultDuration `ns`.
 pub(super) fn frame_rate_from_ns(ns: u64) -> FrameRate {
     use FrameRate::*;

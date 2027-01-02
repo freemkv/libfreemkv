@@ -24,6 +24,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use titles::text::escape_controls;
 
 /// Filename-naming strategy for the per-track files.
 // `allow(dead_code)`: the sink honours all variants, but only the `#[default]` is
@@ -1033,21 +1034,6 @@ fn xml_escape(s: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-// Disc-derived text in a line-oriented or XML file: control chars (and U+FFFE / U+FFFF)
-// outside `allow` are written in their `escape_debug()` form, as `Error::DirNameCollision`
-// does, instead of raw.
-pub(super) fn escape_controls(s: &str, allow: &[char]) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if (c.is_control() && !allow.contains(&c)) || matches!(c, '\u{FFFE}' | '\u{FFFF}') {
-            out.extend(c.escape_debug());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 // Replace path-hostile characters (control chars incl. NUL) in a filename component;

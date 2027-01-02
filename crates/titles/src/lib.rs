@@ -4,6 +4,8 @@
 
 mod bluray;
 mod bytes;
+#[doc(hidden)]
+pub mod cicp;
 pub mod clpi;
 pub mod coding_type;
 #[doc(hidden)]

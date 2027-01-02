@@ -1,8 +1,10 @@
 //! Track definitions built from disc stream metadata, and which codecs Matroska carries.
 
-use super::color::{cicp_for_video, dolby_vision_config, dv_level_2160p};
+use super::color::{dolby_vision_config, dv_level_2160p};
 use super::ebml;
 use crate::disc::{AudioStream, Codec, CodecKind, HdrFormat, SubtitleStream, VideoStream};
+use titles::cicp::cicp_for_video;
+use titles::language::language_or_und;
 
 /// MKV track definition (built from disc stream metadata).
 pub struct MkvTrack {
@@ -51,16 +53,6 @@ pub struct MkvTrack {
     /// `Some`, the per-frame dependent view rides as a `BlockAdditional`. (No
     /// `StereoMode`: RFC 9559 assigns none to MVC-in-BlockAdditional.)
     pub mvc_params: Option<(Vec<u8>, Vec<u8>)>,
-}
-
-// RFC 9559 §12 Language is ISO 639-2; empty means "no language stated" → `und`. Single decision
-// point so every scanner doesn't repeat the default.
-pub(crate) fn language_or_und(lang: &str) -> String {
-    if lang.is_empty() {
-        "und".to_string()
-    } else {
-        lang.to_string()
-    }
 }
 
 /// Matroska CodecID for `codec` carried as a `kind` track, or `None` when Matroska has no ID

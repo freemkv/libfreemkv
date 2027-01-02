@@ -2,6 +2,7 @@ use super::*;
 use crate::test_util::parts;
 use crate::test_util::parts::{pes_frame, pes_packet, video_stream};
 use std::io::Cursor;
+use titles::cicp::*;
 
 // Keyframe flags must survive a write→read round-trip for frames that carry a per-frame
 // DURATION (the BlockGroup path). Regression test.

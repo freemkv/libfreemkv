@@ -289,6 +289,15 @@ pub fn is_specific_language(code: &str) -> bool {
     general_language(code).is_some()
 }
 
+/// The code to store for a track: `und` where the disc states no language.
+pub fn language_or_und(lang: &str) -> String {
+    if lang.is_empty() {
+        "und".to_string()
+    } else {
+        lang.to_string()
+    }
+}
+
 /// The same code, or two spellings of it. Allocation-free, as are the ones below (they run per
 /// slot per title).
 pub fn same_code(a: &str, b: &str) -> bool {

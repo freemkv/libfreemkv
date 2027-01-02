@@ -28,7 +28,6 @@ pub use probe::{
     MkvProbe, MkvProbeTrack, MkvTrackKind, parse_freemkv_version, probe_mkv, probe_mkv_with_cues,
 };
 pub(super) use track::vfw_is_wmv3;
-pub(super) use video::{color_space_from_primaries, hdr_from_transfer};
 
 use ebml_read::{Counted, MAX_REFUSED_INFLATE, cut_short};
 use header::{MkvHeader, parse_mkv_header};
@@ -175,7 +174,7 @@ impl MkvStream {
         let excluded = super::ps::UnstoredExtensions::new(title, "Matroska");
         let mut unmapped = false;
         let declared = |s: &Stream| {
-            let pid = super::m2ts::stream_pid(s);
+            let pid = s.pid();
             title
                 .selection_evidence
                 .declared

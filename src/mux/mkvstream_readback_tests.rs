@@ -92,12 +92,6 @@ fn display_unit_unknown_ignores_the_declared_display_size() {
 }
 
 #[test]
-fn primaries_map_to_their_color_spaces() {
-    assert_eq!(color_space_from_primaries(5), ColorSpace::Bt470bg);
-    assert_eq!(color_space_from_primaries(6), ColorSpace::Smpte170m);
-}
-
-#[test]
 fn default_duration_matches_only_within_a_hundredth_of_a_percent() {
     for (ns, want) in [
         (41_708_333, FrameRate::F23_976),
@@ -236,7 +230,7 @@ fn hdr10_colour_is_read_back_and_rewritten() {
     );
     assert_eq!(v.hdr, HdrFormat::Hdr10);
     assert_eq!(v.color_space, ColorSpace::Bt2020);
-    assert_eq!(super::super::mkv::cicp_for_video(&v), (9, 16, 9, 1));
+    assert_eq!(titles::cicp::cicp_for_video(&v), (9, 16, 9, 1));
 }
 
 #[test]
@@ -251,7 +245,7 @@ fn no_colour_element_measures_nothing() {
     assert_eq!(v.measured_cicp, None);
     assert_eq!(v.hdr, HdrFormat::Sdr);
     assert_eq!(v.color_space, ColorSpace::Unknown);
-    assert_eq!(crate::mux::mkv::cicp_for_video(&v), (2, 2, 2, 1));
+    assert_eq!(titles::cicp::cicp_for_video(&v), (2, 2, 2, 1));
 }
 
 #[test]
