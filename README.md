@@ -18,7 +18,7 @@ Drive prep (`init()`) handles unlocking internally via the `freemkv-unlock` crat
 
 The library outputs structured data and numeric error codes, never English text, so any UI or localization can be built on top.
 
-[Changelog](CHANGELOG.md). Part of the [freemkv](https://github.com/freemkv) project.
+[Changelog](CHANGELOG.md). [Roadmap](ROADMAP.md). Part of the [freemkv](https://github.com/freemkv) project.
 
 ## Install
 
