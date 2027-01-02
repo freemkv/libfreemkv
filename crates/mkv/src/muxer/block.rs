@@ -679,7 +679,6 @@ impl<W: Write + Seek> MkvMuxer<W> {
         Ok(())
     }
 
-    // Apply deferred in-place byte patches in `finish()`; offsets are disjoint
     // A seek point for `track_idx` at `ticks`, in the open cluster.
     fn push_cue(&mut self, track_idx: usize, ticks: i64) {
         if self.cues.len() >= MAX_CUES {

@@ -47,7 +47,12 @@ pub(super) fn mvc_codec_private(avcc: &[u8], record: &[u8]) -> Vec<u8> {
 /// BlockAdditionMapping, with RPU and EL present. `bl_present` is false for a track
 /// carrying only EL + RPU (the disc's dual-PID Profile 7 secondary stream, muxed as its
 /// own track beside the base layer), per Dolby's MPEG-2 TS spec §7.2.2.
-pub fn dolby_vision_config(profile: u8, level: u8, bl_present: bool, bl_compat_id: u8) -> Vec<u8> {
+pub(super) fn dolby_vision_config(
+    profile: u8,
+    level: u8,
+    bl_present: bool,
+    bl_compat_id: u8,
+) -> Vec<u8> {
     let mut v = vec![0u8; 24];
     v[0] = 1; // dv_version_major
     v[1] = 0; // dv_version_minor

@@ -24,6 +24,20 @@ pub(super) struct FrameRateFixup {
 }
 
 impl FrameRateFixup {
+    pub(super) fn new(value_offset: u64, value_len: usize, initial_ns: u64) -> Self {
+        Self {
+            value_offset,
+            value_len,
+            initial_ns,
+            frames: 0,
+            min_pts_ns: i64::MAX,
+            max_pts_ns: i64::MIN,
+            timed: 0,
+            shown_ns: 0,
+            halves: 0,
+        }
+    }
+
     // The frame period to declare instead of the one written, if the kept frames show one.
     // Their own durations are not stretched by lost pictures; the PTS span is, and serves
     // only when some frame had none.
