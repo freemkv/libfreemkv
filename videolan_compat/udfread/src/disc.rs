@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_void};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
-use udf::{DirEntry, FileMap, FileSectorSource, Partition, SectorRead, UdfFs};
+use udf::{DirEntry, Fault, FileMap, FileSectorSource, Partition, SectorRead, UdfFs};
 
 use crate::BLOCK;
 use crate::log::{ERROR, INFO, Log};
@@ -31,16 +31,7 @@ unsafe impl Send for Input {}
 impl Input {
     fn read(&mut self, lba: u32, buf: &mut [u8], flags: c_int) -> io::Result<usize> {
         match *self {
-            Input::File(ref mut file) => file.read_sectors(lba, buf, true).or_else(|e| {
-                // What comes before the bad block, or the end of a cut image, still counts.
-                let blocks = (lba..).zip(buf.as_chunks_mut::<BLOCK>().0);
-                let read =
-                    |(at, block): (u32, &mut [u8; BLOCK])| file.read_sectors(at, block, true).ok();
-                match blocks.map_while(read).sum::<usize>() {
-                    0 => Err(e),
-                    bytes => Ok(bytes),
-                }
-            }),
+            Input::File(ref mut file) => file.read_sectors(lba, buf, true),
             Input::Program(input) => {
                 // SAFETY: the input is valid until `close`.
                 let read = unsafe { (*input).read }.ok_or(io::ErrorKind::Unsupported)?;
@@ -108,6 +99,16 @@ impl SectorRead for Blocks {
 
     fn capacity_sectors(&self) -> u32 {
         0
+    }
+
+    // The blocks before a bad one are asked for again only from a file: a program has read as far
+    // as it can.
+    fn fault(&self, _error: &io::Error) -> Fault {
+        let input = self.0.input.lock().unwrap_or_else(PoisonError::into_inner);
+        match *input {
+            Some(Input::File(_)) => Fault::Sector,
+            _ => Fault::Source,
+        }
     }
 }
 

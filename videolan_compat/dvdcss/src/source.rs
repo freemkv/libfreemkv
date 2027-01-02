@@ -2,8 +2,9 @@
 
 use std::ffi::{c_int, c_void};
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{self, ErrorKind};
 use std::path::Path;
+use udf::{Fault, Image, SectorRead};
 
 use crate::drive::DvdDrive;
 use crate::shared::path_of;
@@ -26,14 +27,14 @@ pub struct IoVec {
 }
 
 pub enum Source {
-    File(File),
-    Stream(*mut c_void, StreamCb),
+    File(Image<File>),
+    Stream(Stream),
     Drive(Box<DvdDrive>),
 }
 
 impl Source {
     /// The image or the drive that `target` names.
-    pub fn open(target: &[u8], log: &Log) -> io::Result<Self> {
+    pub fn open(target: &[u8], log: &mut Log) -> io::Result<Self> {
         let path = path_of(target)?;
         if target.is_empty() || is_drive(&path) {
             match DvdDrive::open(&path, log) {
@@ -42,15 +43,10 @@ impl Source {
                 Err(e) if cfg!(unix) && !target.is_empty() => {
                     log.debug(&format!("no login, the device is read as a file: {e}"));
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(io::Error::other(e)),
             }
         }
-        File::open(&path).map(Source::File)
-    }
-
-    /// Whether it can seek at all.
-    pub fn seeks(&self) -> bool {
-        !matches!(self, Source::Stream(_, StreamCb { seek: None, .. }))
+        Ok(Source::File(Image::new(File::open(&path)?)?))
     }
 
     /// What a drive says about the protection of its disc.
@@ -61,56 +57,120 @@ impl Source {
         }
     }
 
-    /// Goes to `block` for the next read.
+    /// Goes to `block`. Only a program has to do something for it: every other read names its place.
     pub fn seek(&mut self, block: u32) -> bool {
-        let at = u64::from(block) * BLOCK as u64;
         match self {
-            Source::File(file) => file.seek(SeekFrom::Start(at)).is_ok(),
-            // SAFETY: the program gave this function and this handle to be called together, for as
-            // long as the disc is open.
-            Source::Stream(handle, cb) => cb
-                .seek
-                .is_some_and(|seek| unsafe { seek(*handle, at) } == 0),
-            // A read names its place.
-            Source::Drive(_) => true,
-        }
-    }
-
-    /// Reads on from `block`, where the last seek or read ended, if that is known. Returns the
-    /// bytes read: fewer at the end, or before a bad block.
-    pub fn read(&mut self, block: Option<u32>, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Source::File(file) => read_file(file, buf),
-            Source::Stream(handle, cb) => {
-                let read = cb.read.ok_or(ErrorKind::Unsupported)?;
-                // Whole blocks in what the function's `int` can ask for.
-                let len = buf.len().min(c_int::MAX as usize / BLOCK * BLOCK);
-                // SAFETY: as in `seek`; `buf` is writable for `len` bytes.
-                let got = unsafe { read(*handle, buf.as_mut_ptr().cast(), len as c_int) };
-                let got = usize::try_from(got).map_err(io::Error::other)?;
-                Ok(got.min(len))
-            }
-            Source::Drive(drive) => {
-                let block = block.ok_or(ErrorKind::InvalidInput)?;
-                drive.read(block, buf)
-            }
+            Source::Stream(stream) => stream.seek(block),
+            _ => true,
         }
     }
 }
 
-// Reads until `buf` is full or the file ends. An error counts only when no block was read.
-fn read_file(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
-    let mut done = 0;
-    while done < buf.len() {
-        match file.read(&mut buf[done..]) {
-            Ok(0) => break,
-            Ok(n) => done += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if done < BLOCK => return Err(e),
-            Err(_) => break,
+impl SectorRead for Source {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], retry: bool) -> io::Result<usize> {
+        match self {
+            Source::File(image) => image.read_sectors(lba, buf, retry),
+            Source::Stream(stream) => stream.read(lba, buf),
+            Source::Drive(disc) => {
+                let left = disc.blocks.saturating_sub(lba) as usize;
+                let count = (buf.len() / BLOCK).min(left).min(usize::from(u16::MAX));
+                if count == 0 {
+                    return Ok(0);
+                }
+                // A block alone gets every try that the drive has.
+                let part = &mut buf[..count * BLOCK];
+                let read = disc.drive.read(lba, count as u16, part, count == 1);
+                read.map_err(io::Error::other)
+            }
         }
     }
-    Ok(done)
+
+    fn capacity_sectors(&self) -> u32 {
+        0
+    }
+
+    fn fault(&self, error: &io::Error) -> Fault {
+        let drive = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<::drive::Error>());
+        match (self, drive) {
+            (Source::Stream(_), _) => Fault::Ended,
+            (_, Some(e)) if e.is_scsi_transport_failure() => Fault::Ended,
+            _ => Fault::Sector,
+        }
+    }
+}
+
+/// A disc that the program reads itself, and the block it stands at, if that is known.
+pub struct Stream {
+    handle: *mut c_void,
+    cb: StreamCb,
+    at: Option<u32>,
+}
+
+impl Stream {
+    pub fn new(handle: *mut c_void, cb: StreamCb) -> Self {
+        let mut stream = Stream {
+            handle,
+            cb,
+            at: None,
+        };
+        stream.seek(0);
+        // One that cannot seek is read from where it is.
+        stream.at = Some(0);
+        stream
+    }
+
+    fn seek(&mut self, block: u32) -> bool {
+        let Some(seek) = self.cb.seek else {
+            return false;
+        };
+        if self.at != Some(block) {
+            // SAFETY: the program gave this function and this handle to be called together, for as
+            // long as the disc is open.
+            let moved = unsafe { seek(self.handle, u64::from(block) * BLOCK as u64) } == 0;
+            self.at = moved.then_some(block);
+        }
+        self.at.is_some()
+    }
+
+    // Reads on until `buf` is full or the program has no more.
+    fn read(&mut self, block: u32, buf: &mut [u8]) -> io::Result<usize> {
+        if self.at != Some(block) && !self.seek(block) {
+            return Err(ErrorKind::NotSeekable.into());
+        }
+        self.at = None;
+        let mut done = 0;
+        while done < buf.len() {
+            match self.read_some(&mut buf[done..]) {
+                Ok(0) => break,
+                Ok(got) => done += got,
+                Err(e) if done < BLOCK => return Err(e),
+                Err(_) => return Ok(done),
+            }
+        }
+        if done.is_multiple_of(BLOCK) {
+            self.at = block.checked_add((done / BLOCK) as u32);
+        }
+        Ok(done)
+    }
+
+    fn read_some(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = buf.len().min(c_int::MAX as usize / BLOCK * BLOCK);
+        let base = buf.as_mut_ptr().cast();
+        let got = match (self.cb.read, self.cb.readv) {
+            // SAFETY: as in `seek`; `buf` is writable for `len` bytes.
+            (Some(read), _) => unsafe { read(self.handle, base, len as c_int) },
+            (None, Some(readv)) => {
+                let one = IoVec { base, len };
+                // SAFETY: the same, with a list of one.
+                unsafe { readv(self.handle, (&raw const one).cast(), 1) }
+            }
+            (None, None) => return Err(ErrorKind::Unsupported.into()),
+        };
+        let got = usize::try_from(got).map_err(io::Error::other)?;
+        Ok(got.min(len))
+    }
 }
 
 #[cfg(unix)]

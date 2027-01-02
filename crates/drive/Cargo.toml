@@ -16,10 +16,13 @@ name = "drive"
 test-util = []
 # `Halt` can wait on the channels of this crate too, not only on those of `std`.
 crossbeam-channel = ["dep:crossbeam-channel"]
+# The login of `css` takes a `Drive` as it is. That of `aacs` always does.
+css = ["dep:css"]
 
 [dependencies]
 aacs = { workspace = true }
 crossbeam-channel = { version = "0.5", optional = true }
+css = { workspace = true, optional = true }
 tracing = "0.1"
 
 [target.'cfg(unix)'.dependencies]

@@ -34,6 +34,32 @@ impl<R: SectorRead + ?Sized> SectorRead for &mut R {
     }
 }
 
+/// Reads sectors from `lba` on, as many as fit in `buf`, and returns their bytes: fewer where the
+/// source ends, and before a sector that does not read. `Err` when that is the first one.
+pub fn read_up_to_bad<R: SectorRead + ?Sized>(
+    reader: &mut R,
+    lba: u32,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    let want = buf.len() / SECTOR_BYTES;
+    let (mut done, mut most) = (0, want);
+    while done < want
+        && let Some(at) = lba.checked_add(done as u32)
+    {
+        let count = most.min(want - done);
+        let part = &mut buf[done * SECTOR_BYTES..][..count * SECTOR_BYTES];
+        match reader.read_sectors(at, part, true) {
+            Ok(..SECTOR_BYTES) => break,
+            Ok(bytes) => done += bytes / SECTOR_BYTES,
+            // One of them is bad, and those before it are not.
+            Err(e) if count > 1 && reader.fault(&e) == Fault::Sector => most = count / 2,
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(done * SECTOR_BYTES)
+}
+
 /// What a failed read means for the rest of the disc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

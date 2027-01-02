@@ -13,6 +13,8 @@ pub struct DvdDrive {
     image: Vec<u8>,
     /// What [`protection`](super::protection) gets to know; `None`: the drive does not tell.
     pub protection: Option<u8>,
+    /// What the drive says of its region; `None`: nothing.
+    pub region: Option<[u8; 8]>,
     /// Refuse every login.
     pub refuse: bool,
     host_challenge: [u8; 10],
@@ -25,6 +27,7 @@ impl DvdDrive {
         DvdDrive {
             image,
             protection: Some(1),
+            region: None,
             refuse: false,
             host_challenge: [0; 10],
             logged_in: false,
@@ -68,6 +71,10 @@ impl ScsiTransport for DvdDrive {
             (0x28, _) => self.read(cdb, data),
             (scsi::SCSI_READ_DISC_STRUCTURE, _) if cdb[7] == 0x01 => match self.protection {
                 Some(kind) => answer(data, &[0, 6, 0, 0, kind, 0, 0, 0]),
+                None => refused(0x24, 0x00),
+            },
+            (scsi::SCSI_REPORT_KEY, 0x08) => match self.region {
+                Some(region) => answer(data, &region),
                 None => refused(0x24, 0x00),
             },
             (scsi::SCSI_REPORT_KEY | scsi::SCSI_SEND_KEY, 0x01..0x3F) if self.refuse => {
