@@ -1,4 +1,4 @@
-//! Little-endian integers out of a sector. They panic past its end, as an index does.
+//! Integers out of a sector. Those without `_at` panic past its end, as an index does.
 
 #[inline]
 fn take<const N: usize>(b: &[u8], o: usize) -> [u8; N] {
@@ -20,4 +20,8 @@ pub(crate) fn le32(b: &[u8], o: usize) -> u32 {
 #[inline]
 pub(crate) fn le64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(take(b, o))
+}
+
+pub(crate) fn be32_at(b: &[u8], o: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(*b.get(o..)?.first_chunk()?))
 }

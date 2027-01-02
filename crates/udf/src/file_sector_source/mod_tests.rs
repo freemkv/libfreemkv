@@ -2,6 +2,14 @@ use super::*;
 use std::io::{Seek, Write};
 use tempfile::tempdir;
 
+// How the tests read: `count` sectors, and the error of this crate.
+impl FileSectorSource {
+    fn read_sectors(&mut self, lba: u32, count: u16, out: &mut [u8], retry: bool) -> Result<usize> {
+        let out = &mut out[..usize::from(count) * SECTOR_BYTES];
+        SectorRead::read_sectors(self, lba, out, retry).map_err(crate::error::of_read)
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_reads_feed_the_batched_prefetch_window() {
@@ -59,7 +67,6 @@ fn read_past_eof_is_image_truncated_not_io_error() {
     let mut src = FileSectorSource::open(&iso).unwrap();
     let mut out = vec![0u8; 2 * SECTOR_BYTES];
     let err = src.read_sectors(3, 2, &mut out, false).unwrap_err();
-    assert!(!err.is_scsi_transport_failure(), "got {err:?}");
     match err {
         Error::ImageEndsBeforeRead { lba, have, want } => {
             assert_eq!(lba, 3);
@@ -68,33 +75,6 @@ fn read_past_eof_is_image_truncated_not_io_error() {
         }
         other => panic!("expected ImageEndsBeforeRead, got {other:?}"),
     }
-}
-
-// Undersized `out` must error, not panic: `debug_assert!` alone is compiled out in release,
-// letting `out[..bytes]` panic.
-#[test]
-fn read_sectors_with_an_undersized_buffer_errors_rather_than_panicking() {
-    let dir = tempdir().unwrap();
-    let iso = dir.path().join("t.iso");
-    make_iso(&iso, 8);
-    let mut src = FileSectorSource::open(&iso).expect("iso opens");
-
-    // Ask for four sectors but supply room for barely more than one.
-    let mut out = vec![0u8; SECTOR_BYTES + 1];
-    let err = src
-        .read_sectors(0, 4, &mut out, false)
-        .expect_err("an undersized buffer must be an error, not a panic");
-    assert!(
-        matches!(err, Error::DiscRead { .. }),
-        "expected DiscRead, got {err:?}"
-    );
-
-    // Exactly-sized still works, so the guard is not off by one.
-    let mut out = vec![0u8; 4 * SECTOR_BYTES];
-    assert_eq!(
-        src.read_sectors(0, 4, &mut out, false).unwrap(),
-        4 * SECTOR_BYTES
-    );
 }
 
 // Build a deterministic ISO: sector `n` filled with byte `(n & 0xff)`,
@@ -159,7 +139,7 @@ fn multi_sector_read_across_chunk_boundary() {
 
 #[test]
 fn backward_seek_reads_correct_bytes() {
-    // Read forward then jump back: the SectorSource contract is
+    // Read forward then jump back: the SectorRead contract is
     // byte-correctness regardless of access pattern.
     let total = TEST_SPAN_SECTORS * 2 + 5;
     let dir = tempdir().unwrap();
@@ -261,7 +241,7 @@ fn zero_count_returns_zero_no_io() {
 }
 
 // Reading past EOF must ERROR, never a partial/short count — the "never
-// silently truncate" SectorSource contract, backed by read_exact failing.
+// silently truncate" SectorRead contract, backed by read_exact failing.
 #[test]
 fn read_past_eof_errors_not_truncates() {
     let dir = tempdir().unwrap();
@@ -274,9 +254,8 @@ fn read_past_eof_errors_not_truncates() {
     let mut buf = vec![0u8; 2 * SECTOR_BYTES];
     let r = src.read_sectors(3, 2, &mut buf, false);
     let err = r.expect_err("reading past EOF must error, not short-read");
-    assert_eq!(
-        err.code(),
-        crate::error::E_IMAGE_ENDS_BEFORE_READ,
+    assert!(
+        matches!(err, Error::ImageEndsBeforeRead { .. }),
         "partial read at EOF must surface as a truncated image"
     );
 }
@@ -332,7 +311,7 @@ fn empty_file_capacity_zero() {
     assert_eq!(src.capacity_sectors(), 0);
 }
 
-/// Opening a nonexistent path returns an IoError (NotFound), not a
+/// Opening a nonexistent path returns a read error (NotFound), not a
 /// panic. Grounding: `File::open(path).map_err(...)`.
 #[test]
 fn open_missing_file_errors() {

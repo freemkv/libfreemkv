@@ -23,10 +23,10 @@ pub(super) const MAX_AD_BYTES: u64 = 0x3FFF_F800;
 
 // Deepest directory nesting represented: the reader records anything deeper but never
 // descends into it, so refuse rather than silently drop the files under it.
-const MAX_DEPTH: u32 = crate::udf::MAX_DIR_DEPTH;
+const MAX_DEPTH: u32 = crate::image::MAX_DIR_DEPTH;
 
 /// Upper bound on entries in the synthesized tree: the reader's own.
-const MAX_ENTRIES: usize = crate::udf::MAX_TOTAL_DIR_ENTRIES;
+const MAX_ENTRIES: usize = crate::image::MAX_TOTAL_DIR_ENTRIES;
 
 // Longest OSTA CS0 encoding a FID can describe: its name-length field is one byte (ECMA-167
 // 4/14.4).
@@ -150,7 +150,7 @@ fn dir_sectors(dir: &DirNode) -> u64 {
 fn check_footprint(tree: &DirNode) -> Result<()> {
     let meta_bytes = metadata_block_count(tree).saturating_mul(SECTOR as u64);
     if meta_bytes > MAX_META_BYTES
-        || dir_sectors(tree) > u64::from(crate::udf::MAX_TOTAL_DIR_SECTORS)
+        || dir_sectors(tree) > u64::from(crate::image::MAX_TOTAL_DIR_SECTORS)
     {
         return Err(Error::DirImageTooLarge);
     }
@@ -165,16 +165,16 @@ fn is_excluded(name: &str) -> bool {
     name.starts_with('.') || name.ends_with(".partial")
 }
 
-// Logs the host path an I/O error is about: `IoError` carries none.
+// Logs the host path an I/O error is about: the error carries none.
 fn io_at(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| {
         log_io(path, &e);
-        Error::from(e)
+        Error::Read(e)
     }
 }
 
 fn log_io(path: &Path, e: &std::io::Error) {
-    tracing::warn!(target: "freemkv::dirimage", path = ?path, error = %e, "cannot read from the source folder");
+    tracing::warn!(target: "udf", path = ?path, error = %e, "cannot read from the source folder");
 }
 
 fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<DirNode> {
@@ -225,13 +225,13 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
         // Key uniqueness on the name AS THE READER WILL SEE IT (round-trip through
         // the same encoder/parser it uses): `parse_udf_name` trims/drops chars, so
         // distinct hosts (" A.M2TS" vs "A.M2TS") can collapse and `find` mismatches.
-        let as_read = crate::udf::parse_udf_name(&crate::dirimage::encode::encode_cs0(&name));
+        let as_read = crate::parse_udf_name(&crate::dirimage::encode::encode_cs0(&name));
         // Nothing left after the reader drops it (e.g. a name of a single emoji):
         // it would exist in the image but be addressable by nothing. SKIP rather
         // than fail the plan (1.6.0 handled such extras fine); not pushed to `names`.
         if as_read.is_empty() {
             tracing::warn!(
-                target: "freemkv::dirimage",
+                target: "udf",
                 path = %child_path.escape_debug(),
                 "name is unrepresentable in UDF after encoding; entry omitted from the image"
             );
@@ -255,7 +255,7 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
                 // denied) is NOT a missing file, so skipping it would drop it silently.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     tracing::warn!(
-                        target: "freemkv::dirimage",
+                        target: "udf",
                         path = %child_path.escape_debug(),
                         "entry is a dangling link or vanished mid-walk; omitted from the image"
                     );
@@ -268,7 +268,7 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
                 // DIRECTORY, silently vanishing before (clips → no extents, near-empty
                 // MKV at exit 0). Still skipped, not followed, but now SAID.
                 tracing::warn!(
-                    target: "freemkv::dirimage",
+                    target: "udf",
                     path = %child_path.escape_debug(),
                     kind = if meta.is_dir() { "directory link" } else { "special file" },
                     "entry is not a plain file; omitted from the image"
@@ -290,7 +290,7 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
     }
 
     let dir_len = dir_bytes(&dirs, &files);
-    if dir_len.div_ceil(SECTOR) > (crate::udf::MAX_DIR_BYTES as usize) / SECTOR {
+    if dir_len.div_ceil(SECTOR) > (crate::image::MAX_DIR_BYTES as usize) / SECTOR {
         // The UDF reader rejects a larger directory; refuse it here, naming it.
         return Err(fanout());
     }
@@ -300,8 +300,8 @@ fn walk(dir: &Path, disc_path: &str, depth: u32, entries: &mut usize) -> Result<
     names.sort();
     for pair in names.windows(2) {
         if pair[0].0 == pair[1].0 {
-            return Err(Error::DirNameCollision {
-                host: format!("{}/{}", disc_path.trim_end_matches('/'), pair[1].1),
+            return Err(Error::NameCollision {
+                path: format!("{}/{}", disc_path.trim_end_matches('/'), pair[1].1),
             });
         }
     }
@@ -387,7 +387,7 @@ fn read_head(path: &Path, disc_path: &str, n: usize) -> Result<Vec<u8>> {
     // records NO constraint, so the rip reads the wrong sectors at exit 0.
     let mut f = std::fs::File::open(path).map_err(io_at(path))?;
     f.read_exact(&mut buf).map_err(|e| match e.kind() {
-        // A short IFO cannot resolve placement; other errors stay retryable IoError.
+        // A short IFO cannot resolve placement; other errors stay errors of the read.
         std::io::ErrorKind::UnexpectedEof => Error::DirImagePlacement {
             path: disc_path.to_string(),
         },
@@ -406,6 +406,22 @@ const BUP_PAD_SECTORS: u32 = 32;
 // sectors at DVD's top rate.
 const NAV_SEARCH_SECTORS: usize = 1024;
 
+// The first twelve bytes of `VIDEO_TS.IFO` and of `VTS_nn_0.IFO`.
+const VMG_MAGIC: &[u8] = b"DVDVIDEO-VMG";
+const VTS_MAGIC: &[u8] = b"DVDVIDEO-VTS";
+
+/// Whether `sector` is a DVD navigation pack: a pack header, and the DSI packet at 0x400.
+pub fn is_nav_pack(sector: &[u8; SECTOR]) -> bool {
+    sector[..4] == [0, 0, 1, 0xBA]
+        && sector[0x400..0x404] == [0, 0, 1, 0xBF]
+        && sector[0x406] == 0x01
+}
+
+// The sector a navigation pack gives as its own, within its title set's VOBs (`nv_pck_lbn`).
+fn nav_pack_lbn(pack: &[u8; SECTOR]) -> Option<u32> {
+    be32_at(pack, 0x40B)
+}
+
 // The sector a part says it starts at, from its first readable navigation pack. `Err` only
 // when the file does not open or nothing of its head could be read.
 fn recorded_start(part: &FileNode) -> std::io::Result<Option<u32>> {
@@ -420,8 +436,8 @@ fn recorded_start(part: &FileNode) -> std::io::Result<Option<u32>> {
             .and_then(|_| (&f).take((STEP * SECTOR) as u64).read_to_end(&mut head));
         any |= !head.is_empty();
         let packs = head.as_chunks::<SECTOR>().0;
-        if let Some(i) = packs.iter().position(|s| titles::dvd::is_nav_pack(s)) {
-            let lbn = titles::dvd::nav_pack_lbn(&packs[i]);
+        if let Some(i) = packs.iter().position(is_nav_pack) {
+            let lbn = nav_pack_lbn(&packs[i]);
             return Ok(lbn.and_then(|n| n.checked_sub((at + i) as u32)));
         }
         match read {
@@ -447,11 +463,7 @@ fn recorded_start(part: &FileNode) -> std::io::Result<Option<u32>> {
 // no usable BUP is an error.
 fn placement_head(ifo: &FileNode, bup: Option<&FileNode>, group: u32) -> Result<Option<Vec<u8>>> {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
-    let magic = if group == 0 {
-        crate::ifo::VMG_MAGIC
-    } else {
-        crate::ifo::VTS_MAGIC
-    };
+    let magic = if group == 0 { VMG_MAGIC } else { VTS_MAGIC };
     let short = match read_head(&ifo.host, &ifo.disc_path, 0xC8) {
         Ok(head) if head.starts_with(magic) => return Ok(Some(head)),
         Ok(_) => None,
@@ -461,15 +473,13 @@ fn placement_head(ifo: &FileNode, bup: Option<&FileNode>, group: u32) -> Result<
     let backup = match bup.map(|f| read_head(&f.host, &f.disc_path, 0xC8)) {
         Some(Ok(head)) if head.starts_with(magic) => Some(head),
         // The scan may read this BUP later and take offsets the plan never saw.
-        Some(Err(Error::IoError { source }))
-            if !matches!(source.kind(), NotFound | PermissionDenied) =>
-        {
-            return Err(Error::IoError { source });
+        Some(Err(Error::Read(e))) if !matches!(e.kind(), NotFound | PermissionDenied) => {
+            return Err(Error::Read(e));
         }
         _ => None,
     };
     tracing::warn!(
-        target: "freemkv::dirimage",
+        target: "udf",
         path = %ifo.disc_path.escape_debug(),
         backup = backup.is_some(),
         "damaged IFO; VOB offsets come from its backup when that is readable"
@@ -561,7 +571,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
             cursor =
                 u32::try_from(u64::from(cursor) + hole).map_err(|_| Error::DirImageTooLarge)?;
             tracing::warn!(
-                target: "freemkv::dirimage",
+                target: "udf",
                 path = %vts.files[i].disc_path.escape_debug(),
                 "VOB parts are not consecutive; the title set reads as blank from there on"
             );
@@ -597,7 +607,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                         && u64::from(at - cursor) <= MAX_VOB_SECTORS =>
                 {
                     tracing::warn!(
-                        target: "freemkv::dirimage",
+                        target: "udf",
                         path = %vts.files[i].disc_path.escape_debug(),
                         missing_sectors = at - cursor,
                         "the VOB part before this one is cut short; its missing end reads as blank"
@@ -605,7 +615,7 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
                     cursor = at;
                 }
                 _ if short => tracing::warn!(
-                    target: "freemkv::dirimage",
+                    target: "udf",
                     path = %vts.files[i].disc_path.escape_debug(),
                     "VOB parts are missing sectors and this one does not say where it belongs; it may be read at the wrong place"
                 ),
@@ -647,8 +657,8 @@ fn place_video_ts(vts: &mut DirNode, start: u32) -> Result<u32> {
             // the same group, and a second insert would overwrite the first's
             // constraint, placing a VOB where the reader's IFO doesn't point.
             if !seen_ifo.insert(c.group) {
-                return Err(Error::DirNameCollision {
-                    host: vts.files[i].disc_path.clone(),
+                return Err(Error::NameCollision {
+                    path: vts.files[i].disc_path.clone(),
                 });
             }
             if let Some(head) = head {
@@ -690,7 +700,7 @@ fn past_set_end(cursor: u32, set_end: Option<(u32, u32)>) -> u32 {
     }
     if end - cursor > BUP_PAD_SECTORS {
         tracing::warn!(
-            target: "freemkv::dirimage",
+            target: "udf",
             vts = group - 1,
             missing_sectors = end - cursor,
             "title set is shorter than its IFO says; the missing end reads as blank"
@@ -887,7 +897,7 @@ pub(super) fn plan(root: &Path) -> Result<Layout> {
         .collect();
     let mut field = [0u8; 32];
     super::encode::put_dstring(&mut field, &cut);
-    let volume_id = crate::udf::parse_dstring(&field);
+    let volume_id = crate::parse_dstring(&field);
 
     Ok(Layout {
         part_start,

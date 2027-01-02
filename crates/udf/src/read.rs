@@ -91,3 +91,11 @@ pub(crate) fn read_sector(reader: &mut dyn SectorRead, lba: u32, buf: &mut [u8])
         Err(e) => Err(Error::Read(e)),
     }
 }
+
+// What a failed read of a file or folder on this computer means for the rest of the image.
+pub(crate) fn host_fault(error: &io::Error) -> Fault {
+    match error.get_ref().and_then(|e| e.downcast_ref()) {
+        Some(Error::Damaged { .. }) => Fault::NoAnswer,
+        _ => Fault::Source,
+    }
+}

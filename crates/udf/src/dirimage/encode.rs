@@ -21,13 +21,13 @@
 
 use super::layout::{DirNode, Layout};
 use crate::error::{Error, Result};
-use crate::udf::{descriptor_crc16 as crc16, tag_checksum};
+use crate::image::{descriptor_crc16 as crc16, tag_checksum};
 use std::collections::BTreeMap;
 
-// Logical block / sector size; aliases crate::consts::SECTOR_BYTES so the
+// Logical block / sector size; aliases crate::SECTOR_BYTES so the
 // two can't drift apart. Short name kept because it appears in ~25
 // extent/offset expressions across dirimage.
-pub(super) use crate::consts::SECTOR_BYTES as SECTOR;
+pub(super) use crate::SECTOR_BYTES as SECTOR;
 
 /// Descriptor version recorded in every tag. 2 = ECMA-167 2nd edition, which
 /// is what UDF revisions up to and including 2.00 require.
@@ -486,7 +486,7 @@ pub(super) const LVID_START: u32 = 64;
 /// Sectors reserved for the integrity sequence (LVID + TD).
 pub(super) const LVID_SECTORS: u32 = 2;
 /// The mandatory anchor block (ECMA-167 3/10.2).
-pub(super) use crate::udf::ANCHOR_LBA;
+pub(super) use crate::ANCHOR_LBA;
 /// First block a partition may start at. Everything above is volume space.
 pub(super) const MIN_PART_START: u32 = 320;
 

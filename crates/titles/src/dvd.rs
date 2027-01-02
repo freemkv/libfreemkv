@@ -1,6 +1,6 @@
 //! DVD title scanning — IFO parsing, stream mapping, VOB extent building.
 
-use crate::bytes::{be32, be32_at};
+use crate::bytes::be32;
 use crate::dvd_streams::{dvd_mpeg_audio_extension_pid, dvd_subtitle_pid, format_palette};
 use crate::error::{Error, Result};
 use crate::selection_partition::{self, Reach};
@@ -26,24 +26,10 @@ fn load_vmg(
 // Navigation pack layout: the DSI packet starts at byte 0x400 of the pack, its data after the
 // 6-byte PES header and the 0x01 substream byte; SML_PBI follows the 32-byte DSI_GI.
 const DSI_DATA: usize = 0x407;
-const DSI_NV_PCK_LBN: usize = DSI_DATA + 4;
 const DSI_ILVU_EA: usize = DSI_DATA + 32 + 2;
 const DSI_NEXT_ILVU_SA: usize = DSI_DATA + 32 + 6;
 // SML_PBI's "no next unit": 0xFFFFFFFF by the book, and discs also write 0x7FFFFFFF.
 const NO_NEXT_ILVU: u32 = 0x7FFF_FFFF;
-
-/// Whether `sector` is a navigation pack: a pack header, and the DSI packet at 0x400.
-pub fn is_nav_pack(sector: &[u8]) -> bool {
-    sector.len() > DSI_DATA
-        && sector[..4] == [0, 0, 1, 0xBA]
-        && sector[0x400..0x404] == [0, 0, 1, 0xBF]
-        && sector[0x406] == 0x01
-}
-
-/// The sector a navigation pack gives as its own, within its title set's VOBs (`nv_pck_lbn`).
-pub fn nav_pack_lbn(pack: &[u8]) -> Option<u32> {
-    be32_at(pack, DSI_NV_PCK_LBN)
-}
 
 // Most interleaved units one scan reads, and again adds to its titles.
 const MAX_SCAN_UNITS: usize = 1 << 22;
@@ -68,7 +54,7 @@ fn walk_units(
     cell: &ifo::DvdCell,
     room: &mut usize,
 ) -> Result<Option<Vec<Extent>>> {
-    let mut buf = vec![0u8; SECTOR_BYTES];
+    let mut buf = [0u8; SECTOR_BYTES];
     let mut at = cell.first_sector;
     let mut units = Vec::new();
     while at <= cell.last_sector {
@@ -85,7 +71,7 @@ fn walk_units(
             Err(e) if reader.fault(&e) == Fault::Ended => return Err(udf::Error::Read(e).into()),
             read => read.is_ok_and(|n| n >= buf.len()),
         };
-        if !whole || !is_nav_pack(&buf) {
+        if !whole || !udf::is_nav_pack(&buf) {
             return Ok(None);
         }
         let (end_rel, next_rel) = (be32(&buf, DSI_ILVU_EA), be32(&buf, DSI_NEXT_ILVU_SA));

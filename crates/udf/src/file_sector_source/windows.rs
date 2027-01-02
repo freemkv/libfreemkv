@@ -11,7 +11,7 @@ use std::fs::File;
 /// do, so there is no post-open hint to issue here.
 pub(crate) fn hint_sequential(_file: &File) {
     tracing::debug!(
-        target: "mux",
+        target: "udf",
         "FileSectorSource hint_sequential: windows no-op stub"
     );
 }

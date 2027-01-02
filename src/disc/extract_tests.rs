@@ -183,7 +183,7 @@ fn push_fid(buf: &mut Vec<u8>, name: &str, icb_lba: u32, is_dir: bool, is_parent
     fid[2..4].copy_from_slice(&3u16.to_le_bytes());
     let crc_len = (fid.len() - 16) as u16;
     fid[10..12].copy_from_slice(&crc_len.to_le_bytes());
-    let crc = crate::udf::descriptor_crc16(&fid[16..]);
+    let crc = ::udf::image::descriptor_crc16(&fid[16..]);
     fid[8..10].copy_from_slice(&crc.to_le_bytes());
     fid[4] = fid[..16].iter().copied().fold(0u8, u8::wrapping_add);
 }

@@ -15,7 +15,7 @@ fn udf_name_parse_never_panics() {
     // No magic: the compression ID is the first byte and every value is legal
     // input to reject, so the "magic" is a byte the sweep will mutate anyway.
     sweep("udf_name", &[8], |b| {
-        let _ = crate::udf::parse_udf_name(b);
+        let _ = ::udf::parse_udf_name(b);
     });
 }
 

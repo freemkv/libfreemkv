@@ -1,18 +1,20 @@
-//! `dir://` as an image-level SOURCE: a synthetic UDF volume over a folder.
+//! A folder as an image: a synthetic UDF volume over it.
 //!
-//! A user's extracted disc has files but no sectors, and everything above
-//! the sector layer in this crate reads through a [`SectorSource`].
-//! [`DirImage`] supplies one by synthesizing a real, minimal UDF 1.02 volume:
-//! metadata is encoded into RAM by `encode`, data sectors map to on-demand
-//! file reads. 3D/SSIF folders are rejected up front
+//! An extracted disc has files but no sectors, and a program that reads discs
+//! reads through a [`SectorRead`]. [`DirImage`] supplies one by synthesizing a
+//! real, minimal UDF 1.02 volume: metadata is encoded into RAM by `encode`, data
+//! sectors map to on-demand file reads. 3D/SSIF folders are rejected up front
 //! ([`Error::DirImageSsifUnsupported`]).
 
 mod encode;
 mod layout;
 
+pub use layout::is_nav_pack;
+
 use crate::error::{Error, Result};
-use crate::io::file_sector_source::platform::{drop_window, hint_sequential, prefetch};
-use crate::sector::SectorSource;
+use crate::file_sector_source::platform::{drop_window, hint_sequential, prefetch};
+use crate::read::host_fault;
+use crate::{Fault, SectorRead};
 use encode::{MetaSectors, SECTOR};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -133,7 +135,7 @@ impl DirImage {
         );
 
         tracing::info!(
-            target: "freemkv::dirimage",
+            target: "udf",
             volume_id = %plan.volume_id,
             files = files.len(),
             dirs = plan.dir_count,
@@ -165,6 +167,11 @@ impl DirImage {
         &self.volume_id
     }
 
+    /// A second reader of the same folder, `None` when it does not open again.
+    pub fn reopen(&self) -> Option<Self> {
+        Self::open(&self.root).ok()
+    }
+
     /// The range covering `lba`, if any.
     fn range_at(&self, lba: u32) -> Option<&DataRange> {
         let i = self.ranges.partition_point(|r| r.start_lba <= lba);
@@ -186,7 +193,7 @@ impl DirImage {
         let (md, f) = match opened {
             Ok(opened) => opened,
             // A vanished file is a change; name it. With the folder gone, as any other io error,
-            // it stays a retryable IoError.
+            // it stays an error of the read.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.root_gone() => {
                 return Err(self.changed(file));
             }
@@ -261,34 +268,16 @@ impl DirImage {
         let seen = std::mem::replace(&mut f.warned, true);
         let path = f.disc_path.escape_debug();
         if seen {
-            tracing::debug!(target: "freemkv::dirimage", path = %path, error = %e, "{what}");
+            tracing::debug!(target: "udf", path = %path, error = %e, "{what}");
         } else {
-            tracing::warn!(target: "freemkv::dirimage", path = %path, error = %e, "{what}");
+            tracing::warn!(target: "udf", path = %path, error = %e, "{what}");
         }
-        Error::from(e)
-    }
-}
-
-impl SectorSource for DirImage {
-    fn capacity_sectors(&self) -> u32 {
-        self.total_sectors
+        Error::Read(e)
     }
 
-    fn reopen(&self) -> Option<Box<dyn SectorSource>> {
-        Some(Box::new(Self::open(&self.root).ok()?))
-    }
-
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        buf: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        let need = count as usize * SECTOR;
-        if buf.len() < need {
-            return Err(Error::UdfBufferTooSmall);
-        }
+    // Fills `buf`, whole sectors, from `lba` on.
+    fn read(&mut self, lba: u32, buf: &mut [u8]) -> Result<()> {
+        let count = u32::try_from(buf.len() / SECTOR).unwrap_or(u32::MAX);
         // A read that BEGINS at/beyond the image's own capacity addresses a sector
         // that cannot exist (an oversized/crafted offset): refuse it, as a real
         // file/ISO source's read_exact does past EOF, not fabricated zeros+success.
@@ -299,12 +288,12 @@ impl SectorSource for DirImage {
         // writing each sector once. A batch overshooting the end reads its tail past capacity
         // as zeros (gaps), which the mux's final batch and the FS scan's probes expect.
         let mut i = 0u32;
-        while i < count as u32 {
+        while i < count {
             // Checked: callers saturate their LBAs, so a crafted IFO can present a
             // request at the top of the address space. Wrapping here would fold
             // `at` to a LOW sector, handing the muxer a different file's bytes.
             let Some(at) = lba.checked_add(i) else {
-                buf[i as usize * SECTOR..need].fill(0);
+                buf[i as usize * SECTOR..].fill(0);
                 break;
             };
             let off = i as usize * SECTOR;
@@ -317,7 +306,7 @@ impl SectorSource for DirImage {
             // never interrupted by one.
             match self.range_at(at).cloned() {
                 Some(r) => {
-                    let run = (r.start_lba + r.sectors - at).min(count as u32 - i);
+                    let run = (r.start_lba + r.sectors - at).min(count - i);
                     let end = off + run as usize * SECTOR;
                     self.fill(&r, at, &mut buf[off..end])?;
                     i += run;
@@ -330,9 +319,25 @@ impl SectorSource for DirImage {
                 }
             }
         }
-        Ok(need)
+        Ok(())
+    }
+}
+
+impl SectorRead for DirImage {
+    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], _retry: bool) -> std::io::Result<usize> {
+        let whole = buf.len() / SECTOR * SECTOR;
+        self.read(lba, &mut buf[..whole])?;
+        Ok(whole)
+    }
+
+    fn capacity_sectors(&self) -> u32 {
+        self.total_sectors
+    }
+
+    fn fault(&self, error: &std::io::Error) -> Fault {
+        host_fault(error)
     }
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

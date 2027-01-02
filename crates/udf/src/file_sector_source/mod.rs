@@ -34,9 +34,8 @@ use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::sector::SectorSource;
-
-use crate::consts::{SECTOR_BYTES, SECTOR_BYTES_U64};
+use crate::read::host_fault;
+use crate::{Fault, SECTOR_BYTES, SECTOR_BYTES_U64, SectorRead};
 
 // Bytes-read threshold per `posix_fadvise(DONTNEED)` drop; mirrors WRITEBACK_CHUNK_BYTES_DEFAULT.
 // 32 MiB is empirically tuned (7200rpm HDD/SATA).
@@ -62,14 +61,14 @@ fn resolve_read_drop_chunk(mib: Option<u64>) -> u64 {
         .unwrap_or(READ_DROP_CHUNK_BYTES_DEFAULT)
 }
 
-/// SectorSource backed by a file (ISO image). Every `read_sectors` call is one positioned
+/// Reads sectors from a file (ISO image). Every `read_sectors` call is one positioned
 /// read (`pread`) against the underlying file: kernel readahead handles prefetch. After each
 /// 32 MiB of consumed data (or `FREEMKV_READ_DROP_CHUNK_MIB`) the platform's `DONTNEED` hook
 /// drops the consumed window from the page cache to bound memory pressure.
 pub struct FileSectorSource {
     file: File,
     /// Total file size in sectors. Constant after construction;
-    /// surfaced via [`SectorSource::capacity_sectors`].
+    /// surfaced via [`SectorRead::capacity_sectors`].
     capacity: u32,
     /// `(start, end)` file range read contiguously and not yet dropped.
     drop_window: (u64, u64),
@@ -102,11 +101,8 @@ impl FileSectorSource {
     /// fd (Linux `posix_fadvise(SEQUENTIAL)`, other platforms no-op).
     /// macOS read advice is deferred until a stream has been observed.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).map_err(|e| Error::IoError { source: e })?;
-        let stated = file
-            .metadata()
-            .map_err(|e| Error::IoError { source: e })?
-            .len();
+        let file = File::open(path).map_err(Error::Read)?;
+        let stated = file.metadata().map_err(Error::Read)?.len();
         let len = source_len(stated, &mut &file);
         let sectors = len / SECTOR_BYTES_U64;
         if sectors > u32::MAX as u64 {
@@ -135,13 +131,10 @@ impl FileSectorSource {
     /// Like [`open`](Self::open), but a file whose size is not a multiple of 2048 keeps its
     /// tail: the last sector is zero-padded, synthetic and not counted as loss (an `mpg://`
     /// source, mpg-output-design v5 §4 step 2, J13).
-    pub(crate) fn open_padded(path: &Path) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn open_padded(path: &Path) -> Result<Self> {
         let mut s = Self::open(path)?;
-        let stated = s
-            .file
-            .metadata()
-            .map_err(|e| Error::IoError { source: e })?
-            .len();
+        let stated = s.file.metadata().map_err(Error::Read)?.len();
         let len = source_len(stated, &mut s.file);
         let sectors = len.div_ceil(SECTOR_BYTES_U64);
         if sectors > u32::MAX as u64 {
@@ -153,20 +146,14 @@ impl FileSectorSource {
         s.padded_len = Some(len);
         Ok(s)
     }
-}
 
-impl SectorSource for FileSectorSource {
-    fn capacity_sectors(&self) -> u32 {
-        self.capacity
-    }
-
-    // Reads are positioned, so the two do not disturb each other.
-    fn reopen(&self) -> Option<Box<dyn SectorSource>> {
-        // A device node may be a live drive.
+    /// A second reader of the same file. Reads are positioned, so the two do not disturb each
+    /// other. `None` for a device node, which may be a live drive.
+    pub fn reopen(&self) -> Option<Self> {
         if !self.file.metadata().is_ok_and(|m| m.is_file()) {
             return None;
         }
-        Some(Box::new(Self {
+        Some(Self {
             file: self.file.try_clone().ok()?,
             capacity: self.capacity,
             drop_window: (0, 0),
@@ -174,25 +161,22 @@ impl SectorSource for FileSectorSource {
             padded_len: self.padded_len,
             #[cfg(target_os = "macos")]
             prefetch_window: macos::PrefetchWindow::default(),
-        }))
+        })
+    }
+}
+
+impl SectorRead for FileSectorSource {
+    fn capacity_sectors(&self) -> u32 {
+        self.capacity
     }
 
-    fn read_sectors(
-        &mut self,
-        lba: u32,
-        count: u16,
-        out: &mut [u8],
-        _recovery: bool,
-    ) -> Result<usize> {
-        let count = count as u32;
-        let bytes = count as usize * SECTOR_BYTES;
-        // A real check, not debug_assert: `out` is caller input to a public
-        // `SectorSource` impl, and `out[..bytes]` below would panic in release
-        // where the assert is compiled away. `Drive::read_fua` carries this guard.
-        if out.len() < bytes {
-            return Err(Error::unread(lba));
-        }
-        if count == 0 {
+    fn fault(&self, error: &std::io::Error) -> Fault {
+        host_fault(error)
+    }
+
+    fn read_sectors(&mut self, lba: u32, out: &mut [u8], _retry: bool) -> std::io::Result<usize> {
+        let bytes = out.len() / SECTOR_BYTES * SECTOR_BYTES;
+        if bytes == 0 {
             return Ok(0);
         }
         let offset = lba as u64 * SECTOR_BYTES_U64;
@@ -203,7 +187,7 @@ impl SectorSource for FileSectorSource {
             None => bytes,
         };
         if let Err(e) = read_exact_at(&mut self.file, &mut out[..real], offset) {
-            return Err(self.read_error(e, lba, offset + bytes as u64));
+            return Err(self.read_error(e, lba, offset + bytes as u64).into());
         }
         out[real..bytes].fill(0);
 
@@ -244,7 +228,7 @@ impl FileSectorSource {
     // A short read means the image ends before `want` (a truncated rip), not a dead bus.
     fn read_error(&self, e: std::io::Error, lba: u32, want: u64) -> Error {
         if e.kind() != std::io::ErrorKind::UnexpectedEof {
-            return Error::IoError { source: e };
+            return Error::Read(e);
         }
         let have = self
             .file

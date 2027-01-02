@@ -40,7 +40,7 @@ fn cs0_picks_the_encoding_the_parser_can_decode() {
     let e = encode_cs0("Ä");
     assert_eq!(e[0], 16);
     assert_eq!(&e[1..], &[0x00, 0xC4]);
-    assert_eq!(crate::udf::parse_udf_name(&e), "Ä");
+    assert_eq!(crate::parse_udf_name(&e), "Ä");
 }
 
 /// A d-string records its used length in the field's LAST byte, and the
@@ -50,7 +50,7 @@ fn dstring_round_trips_through_the_production_parser() {
     let mut field = [0u8; 32];
     put_dstring(&mut field, "FREEMKV");
     assert_eq!(field[31], 8, "compid byte + 7 characters");
-    assert_eq!(crate::udf::parse_dstring(&field), "FREEMKV");
+    assert_eq!(crate::parse_dstring(&field), "FREEMKV");
 }
 
 /// UDF 2.2.2.1: interchange level 2 for a single-volume set, maximum 3.

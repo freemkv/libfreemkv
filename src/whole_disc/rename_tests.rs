@@ -4,8 +4,9 @@ use crate::consts::SECTOR_BYTES;
 use crate::dirimage::DirImage;
 use crate::error::{Error, Result};
 use crate::sector::SectorSource;
-use crate::udf::{NameRule, SectorBytePatch, UdfFs, parse_udf_name};
+use crate::udf::{NameRule, SectorBytePatch, UdfFs};
 use ::udf::image::NamePlan;
+use ::udf::parse_udf_name;
 
 /// `UdfFs` over any reader of this crate, with its errors.
 pub(crate) trait OverSectorSource {

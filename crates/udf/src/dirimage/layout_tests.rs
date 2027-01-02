@@ -130,14 +130,14 @@ fn two_names_the_reader_cannot_tell_apart_are_refused() {
 
     // Precondition — if this stops holding the fixture is wrong, not the code.
     assert_eq!(
-        crate::udf::parse_udf_name(&crate::dirimage::encode::encode_cs0(" 00000.m2ts")),
-        crate::udf::parse_udf_name(&crate::dirimage::encode::encode_cs0("00000.m2ts")),
+        crate::parse_udf_name(&crate::dirimage::encode::encode_cs0(" 00000.m2ts")),
+        crate::parse_udf_name(&crate::dirimage::encode::encode_cs0("00000.m2ts")),
         "fixture: these two host names must read back identically"
     );
 
     let got = plan(&dir);
     let _ = std::fs::remove_dir_all(&dir);
-    let Err(Error::DirNameCollision { host }) = &got else {
+    let Err(Error::NameCollision { path: host }) = &got else {
         panic!("a name the reader cannot distinguish must be refused, got {got:?}");
     };
     assert!(
@@ -344,10 +344,7 @@ fn two_names_that_differ_only_by_case_are_refused() {
     std::fs::write(stream.join("A.M2TS"), b"b").unwrap();
     let got = plan(&dir);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(
-        matches!(got, Err(Error::DirNameCollision { .. })),
-        "{got:?}"
-    );
+    assert!(matches!(got, Err(Error::NameCollision { .. })), "{got:?}");
 }
 
 // Reading a directory fails with neither "not found" nor "permission denied".
@@ -381,14 +378,14 @@ fn a_backup_that_fails_to_read_is_reported() {
         ],
     };
     let got = place_video_ts(&mut dir, 0);
-    assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
+    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
 }
 
 #[test]
 fn an_unreadable_folder_is_named_in_the_log() {
     let missing = std::env::temp_dir().join(format!("fmkv-missing-{}", std::process::id()));
     let (got, events) = crate::testlog::capture(|| walk(&missing, "", 0, &mut 0));
-    assert!(matches!(got, Err(Error::IoError { .. })));
+    assert!(matches!(got, Err(Error::Read(_))));
     assert!(
         events.iter().any(|e| e.level == tracing::Level::WARN
             && e.field("path").is_some_and(|p| p.contains("fmkv-missing"))),
@@ -478,5 +475,5 @@ fn a_part_that_fails_to_read_is_reported() {
         ],
     };
     let got = place_video_ts(&mut dir, 0);
-    assert!(matches!(got, Err(Error::IoError { .. })), "{got:?}");
+    assert!(matches!(got, Err(Error::Read(_))), "{got:?}");
 }

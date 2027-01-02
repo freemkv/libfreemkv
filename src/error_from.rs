@@ -13,6 +13,17 @@ impl From<udf::Error> for Error {
             U::Unrecorded { path } => Error::UdfUnrecordedExtent { path },
             U::NameCollision { path } => Error::DirNameCollision { host: path },
             U::Damaged { lba } => Error::unread(lba),
+            U::IsoTooLarge { path } => Error::IsoTooLarge { path },
+            U::ImageEndsBeforeRead { lba, have, want } => {
+                Error::ImageEndsBeforeRead { lba, have, want }
+            }
+            U::DirImageUnsupportedTree => Error::DirImageUnsupportedTree,
+            U::DirImageSsifUnsupported => Error::DirImageSsifUnsupported,
+            U::DirImagePlacement { path } => Error::DirImagePlacement { path },
+            U::DirImageFanout { path } => Error::DirImageFanout { path },
+            U::DirImageTooLarge => Error::DirImageTooLarge,
+            U::DirNameTooLong { path } => Error::DirNameTooLong { path },
+            U::DirImageFileChanged { path } => Error::DirImageFileChanged { path },
             U::Read(e) => Error::from(e),
             // `udf::Error` can grow. Without a sector to name, 0 stands for it.
             _ => Error::unread(0u32),
@@ -31,6 +42,14 @@ impl From<titles::Error> for Error {
             // `titles::Error` can grow.
             _ => Error::unread(0u32),
         }
+    }
+}
+
+/// The error of a failed read of an image file or folder, which has one of `udf` in it.
+pub(crate) fn of_image(e: std::io::Error) -> Error {
+    match e.downcast::<udf::Error>() {
+        Ok(e) => Error::from(e),
+        Err(e) => Error::from(e),
     }
 }
 
