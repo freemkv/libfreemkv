@@ -1,8 +1,8 @@
 //! The structural key guard (keys-upfront design v3.4 §2.2, LK20, KU-X2).
 //!
 //! §2.2: "One test per repo; any match outside the allow-path fails." Every Rust file under
-//! `src/` (`#[cfg(test)]` included) and `tests/` is scanned, comments skipped, for the
-//! libfreemkv banned list. The allow-path is §2.2's "`src/keys/**`, `src/decrypt.rs`,
+//! `src/` and `crates/` (`#[cfg(test)]` included) and `tests/` is scanned, comments skipped,
+//! for the libfreemkv banned list. The allow-path is §2.2's "`src/keys/**`, `src/decrypt.rs`,
 //! `src/sector/decrypting.rs`, `src/aacs/**` (definitions and internal use)".
 //!
 //! The sanctioned test helper `test_util::decrypt_unit` (§2.2: "Both move to
@@ -204,6 +204,9 @@ fn no_legacy_key_api_outside_the_allow_path() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rs_files(&root.join("src"), &mut files);
+    rs_files(&root.join("crates"), &mut files);
+    let crates = files.iter().filter(|f| f.starts_with(root.join("crates")));
+    assert!(crates.count() > 5, "the walk lost the crates");
     rs_files(&root.join("tests"), &mut files);
     assert!(files.len() > 50, "the walk lost files: {}", files.len());
     let mut found = Vec::new();

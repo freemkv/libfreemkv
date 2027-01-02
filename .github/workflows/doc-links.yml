@@ -23,3 +23,4 @@ jobs:
       self: libfreemkv
       checkout: freemkv-unlock
       patch: freemkv-unlock
+      doc-args: --workspace --no-deps --document-private-items --lib --bins

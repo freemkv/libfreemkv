@@ -5,6 +5,7 @@
 ### Added
 
 - **FreeBSD: optical drives work through CAM (freemkv#144).** Drives are listed, opened by `/dev/cdN` or `/dev/passN`, and found again after they left the bus, and the library builds and passes its tests on FreeBSD 15. New, and not yet tried on a real drive. A normal user needs a devfs rule for `/dev/pass*`; `/dev/xpt0` is not used.
+- **CSS as a library of its own.** `crates/css` (library name `css`) recognises, cracks and descrambles CSS in memory, with no drive, disc or key code. This repository is a Cargo workspace now. Everything under `libfreemkv::css` stays where it was.
 
 ### Fixed
 
@@ -855,6 +856,7 @@
 ### Changed
 
 - **DVD: in a whole-disc copy, packs that no key opens are blanked (zero-filled) and counted as lost, as HD DVD packs already are.** They were counted but left scrambled. The log names the file, the place and the number of packs.
+- Debug log lines of the CSS cipher carry the target `css`, not `freemkv::css`. Add `css=debug` to a log filter that names `freemkv`.
 
 ### Removed
 

@@ -1,0 +1,19 @@
+[package]
+name = "freemkv-css"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Recognise, crack and descramble CSS, the encryption of DVD-Video"
+repository = "https://github.com/freemkv/libfreemkv"
+publish = false
+
+[lib]
+name = "css"
+
+[features]
+# `css::test_util` and `lfsr::scramble_sector`: synthetic packs for tests, never in a release.
+test-util = []
+
+[dependencies]
+tracing = "0.1"

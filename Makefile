@@ -4,16 +4,16 @@
 .PHONY: test build check loom ci clean
 
 test:
-	cargo test --tests
-	cargo test --doc
+	cargo test --workspace --tests
+	cargo test --workspace --doc
 	cargo test --lib --features keyproof aacs::content
 
 build:
 	cargo build --release
 
 check:
-	cargo fmt --check
-	cargo clippy --all-targets -- -D warnings
+	cargo fmt --all --check
+	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --all-targets --features keyproof -- -D warnings
 
 # Model-check the scsi::fd_handoff and halt atomics. `cargo test` cannot fail on those

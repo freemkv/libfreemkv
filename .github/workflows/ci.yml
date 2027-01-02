@@ -116,9 +116,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: libfreemkv
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
         working-directory: libfreemkv
-      - run: cargo +stable clippy --all-targets -- -D warnings
+      - run: cargo +stable clippy --workspace --all-targets -- -D warnings
         working-directory: libfreemkv
       - run: cargo +stable clippy --all-targets --features keyproof -- -D warnings
         working-directory: libfreemkv
@@ -147,7 +147,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: libfreemkv
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
         working-directory: libfreemkv
 
   lint-windows:
@@ -184,10 +184,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: libfreemkv
-      - run: cargo test --tests --no-fail-fast
+      - run: cargo test --workspace --tests --no-fail-fast
         working-directory: libfreemkv
       # `--tests` skips doctests; the keys compile_fail doctests enforce spec LK19.
-      - run: cargo test --doc
+      - run: cargo test --workspace --doc
         working-directory: libfreemkv
       # `keyproof` is off by default, so its oracle compiles and is tested only here.
       - run: cargo test --lib --features keyproof aacs::content

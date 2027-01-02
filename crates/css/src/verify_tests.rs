@@ -1,5 +1,5 @@
 use super::*;
-use crate::css::{checkable_sectors, dvd_pack_header};
+use crate::test_util::{checkable_sectors, dvd_pack_header};
 
 const KEY: [u8; 5] = [0x42, 0x13, 0x37, 0xBE, 0xEF];
 

@@ -444,7 +444,7 @@ fn idle_only_ignores_a_busy_span_between_polls() {
 }
 
 /// LT5c grep: `StallTimer::idle_only` is the T29 probe's alone (freemkv GUI), so no
-/// libfreemkv source outside `halt` constructs one; T7 and T12 stay plain.
+/// source of this repo outside `halt` constructs one; T7 and T12 stay plain.
 #[test]
 fn idle_only_is_constructed_only_at_the_t29_site() {
     fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
@@ -460,9 +460,11 @@ fn idle_only_is_constructed_only_at_the_t29_site() {
             }
         }
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = repo.join("src");
     let mut hits = Vec::new();
     walk(&root, &mut hits);
+    walk(&repo.join("crates"), &mut hits);
     let halt = root.join("halt");
     hits.retain(|h| h != &root.join("halt.rs").display().to_string());
     hits.retain(|h| !h.starts_with(&halt.display().to_string()));

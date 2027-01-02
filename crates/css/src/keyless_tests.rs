@@ -10,7 +10,7 @@ fn recover_title_key(sector: &[u8], plain: &[u8]) -> Option<[u8; 5]> {
 
 // Synthesize a scrambled sector for a title key/seed with `plain` at byte 0x80.
 fn synth_sector(title_key: &[u8; 5], seed: &[u8; 5], plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut plaintext = vec![0u8; SECTOR_BYTES];
+    let mut plaintext = vec![0u8; SECTOR_LEN];
     plaintext[0..4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
     plaintext[4] = 0x44; // '01': a 13818-1 pack
     plaintext[FLAG_BYTE] = 0x10;
@@ -28,7 +28,7 @@ fn synth_sector(title_key: &[u8; 5], seed: &[u8; 5], plain: &[u8]) -> (Vec<u8>, 
 // Synthesize a sector whose cleartext ends in a periodic run continuing into the encrypted
 // region.
 fn synth_periodic_sector(title_key: &[u8; 5], seed: &[u8; 5], period: usize) -> (Vec<u8>, Vec<u8>) {
-    let mut plaintext = vec![0u8; SECTOR_BYTES];
+    let mut plaintext = vec![0u8; SECTOR_LEN];
     plaintext[FLAG_BYTE] = 0x10;
 
     // Periodic run over the cleartext header tail (RUN_START..0x80) into
@@ -52,7 +52,7 @@ fn synth_periodic_sector(title_key: &[u8; 5], seed: &[u8; 5], period: usize) -> 
 
 #[test]
 fn crack_unscrambled_returns_none() {
-    let sector = vec![0u8; SECTOR_BYTES];
+    let sector = vec![0u8; SECTOR_LEN];
     assert!(crack_title_key(&sector).is_none());
 }
 
@@ -97,8 +97,8 @@ fn recover_round_trips_known_keys() {
         let recovered = recover_title_key(&sector, &PES).expect("recover_title_key returned None");
         descramble_sector(&recovered, &mut sector);
         assert_eq!(
-            &sector[ENCRYPTED_START..SECTOR_BYTES],
-            &body[ENCRYPTED_START..SECTOR_BYTES],
+            &sector[ENCRYPTED_START..SECTOR_LEN],
+            &body[ENCRYPTED_START..SECTOR_LEN],
             "recovered key did not descramble the full body for \
                  title={title_key:02x?} seed={seed:02x?}"
         );
@@ -164,8 +164,8 @@ fn crack_title_key_recovers_via_attack_pattern() {
         let mut test = sector.clone();
         descramble_sector(&cracked, &mut test);
         assert_eq!(
-            &test[ENCRYPTED_START..SECTOR_BYTES],
-            &body[ENCRYPTED_START..SECTOR_BYTES],
+            &test[ENCRYPTED_START..SECTOR_LEN],
+            &body[ENCRYPTED_START..SECTOR_LEN],
             "crack_title_key key did not round-trip the body (period {period})"
         );
     }
@@ -176,7 +176,7 @@ fn crack_title_key_recovers_via_attack_pattern() {
 #[test]
 fn crack_high_flag_bits_are_not_scramble() {
     for &flag in &[0x40u8, 0x80, 0xC0] {
-        let mut sector = vec![0x11u8; SECTOR_BYTES];
+        let mut sector = vec![0x11u8; SECTOR_LEN];
         sector[FLAG_BYTE] = flag;
         assert!(
             crack_title_key(&sector).is_none(),
@@ -187,7 +187,7 @@ fn crack_high_flag_bits_are_not_scramble() {
 
 #[test]
 fn crack_rejects_sector_one_byte_short() {
-    let mut sector = vec![0u8; SECTOR_BYTES - 1];
+    let mut sector = vec![0u8; SECTOR_LEN - 1];
     if sector.len() > FLAG_BYTE {
         sector[FLAG_BYTE] = 0x30;
     }
@@ -199,7 +199,7 @@ fn crack_rejects_sector_one_byte_short() {
 #[test]
 fn crack_full_path_never_panics() {
     for seed in 0u32..3 {
-        let mut sector = vec![0u8; SECTOR_BYTES];
+        let mut sector = vec![0u8; SECTOR_LEN];
         sector[FLAG_BYTE] = 0x30;
         let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(7);
         for b in sector.iter_mut().skip(0x80) {
@@ -330,7 +330,7 @@ fn descramble_matches_compares_all_of_the_plaintext_and_no_more_than_the_sector(
 
     // A crib LONGER than the encrypted region: the comparison is clamped to
     // the sector, not run off the end of it.
-    let plain_len = SECTOR_BYTES - ENCRYPTED_START;
+    let plain_len = SECTOR_LEN - ENCRYPTED_START;
     let mut over_long = vec![0u8; plain_len + 10];
     let (full_sector, full_body) = synth_sector(&title_key, &seed, &[0x00u8; 10]);
     over_long[..plain_len].copy_from_slice(&full_body[ENCRYPTED_START..]);
@@ -348,7 +348,7 @@ fn sector_with_trailing_run(period: usize, run_len: usize) -> Vec<u8> {
         run_len < ENCRYPTED_START,
         "the run lives in the clear header"
     );
-    let mut sector = vec![0u8; SECTOR_BYTES];
+    let mut sector = vec![0u8; SECTOR_LEN];
     sector[FLAG_BYTE] = 0x10;
     for b in sector[ENCRYPTED_START..].iter_mut() {
         *b = 0xFF;
@@ -425,7 +425,7 @@ fn attack_crib_refuses_a_run_shorter_than_two_cycles() {
 /// length in 2..0x2F can match even one byte.
 #[test]
 fn attack_crib_refuses_a_header_with_no_periodic_tail() {
-    let mut sector = vec![0u8; SECTOR_BYTES];
+    let mut sector = vec![0u8; SECTOR_LEN];
     sector[FLAG_BYTE] = 0x10;
     // 0x00..0x80 strictly increasing: sec[a] == sec[b] iff a == b, so the
     // detector's `sec[0x7f - (j % i)] == sec[0x7f - j]` needs j % i == j,
@@ -442,7 +442,7 @@ fn attack_crib_refuses_a_header_with_no_periodic_tail() {
 // stopping an out-of-bounds read.
 #[test]
 fn attack_crib_refuses_a_buffer_shorter_than_a_sector() {
-    for len in [0x15usize, 0x40, 0x7F, SECTOR_BYTES - 1] {
+    for len in [0x15usize, 0x40, 0x7F, SECTOR_LEN - 1] {
         let mut sector = vec![0x11u8; len];
         sector[FLAG_BYTE] = 0x30; // scrambled, so the flag half cannot fire
         assert_eq!(
@@ -457,7 +457,7 @@ fn attack_crib_refuses_a_buffer_shorter_than_a_sector() {
 // of the sector.
 #[test]
 fn attack_crib_survives_a_header_that_is_periodic_to_offset_zero() {
-    let mut sector = vec![0u8; SECTOR_BYTES];
+    let mut sector = vec![0u8; SECTOR_LEN];
     sector[FLAG_BYTE] = 0x30;
     let period = 5usize;
     let pat: Vec<u8> = (0..period).map(|k| 0xD0u8 + k as u8).collect();
