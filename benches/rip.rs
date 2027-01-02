@@ -3,7 +3,7 @@
 //! program stream with MPEG-2 and one AC-3 track, its key cracked as on a disc.
 //!
 //! `cargo bench --bench rip` (`FREEMKV_BENCH_MIB`, `FREEMKV_BENCH_DIR` as in `iso_read_path`).
-//! `FREEMKV_BENCH_ONLY=bluray|dvd` runs one of them.
+//! `-- --exact 'bluray to mkv'` runs one of them.
 //! Each line reports MiB/s, CPU seconds per GiB, the most heap held, and allocations per GiB.
 
 use libfreemkv::css::lfsr::descramble_sector;
@@ -39,23 +39,19 @@ fn main() {
     .expect("bench dir");
     let image = dir.path().join("bench.iso");
     let mkv = format!("mkv://{}", dir.path().join("bench.mkv").display());
-    let only = std::env::var("FREEMKV_BENCH_ONLY").ok();
     type Build = fn(&Path, u64) -> DiscTitle;
     for (name, build) in [("bluray", bluray as Build), ("dvd", dvd)] {
-        if only.as_deref().is_some_and(|o| o != name) {
+        let cases = [("mkv", mkv.as_str()), ("null", "null://")]
+            .map(|(to, dest)| (format!("{name} to {to}"), dest));
+        let cases: Vec<_> = cases.iter().filter(|c| common::wanted(&c.0)).collect();
+        if cases.is_empty() {
             continue;
         }
-        // On a thread of its own name, so a profile tells it from the rip.
-        let title = std::thread::scope(|s| {
-            std::thread::Builder::new()
-                .name("image".into())
-                .spawn_scoped(s, || build(&image, mib << 20))
-                .expect("thread")
-                .join()
-                .expect("image")
-        });
-        for (to, dest) in [("mkv", mkv.as_str()), ("null", "null://")] {
-            rip(&format!("{name} to {to}"), &image, &title, dest);
+        let title = common::setup(|| build(&image, mib << 20));
+        for (name, dest) in cases {
+            for _ in 0..common::repeat() {
+                rip(name, &image, &title, dest);
+            }
         }
     }
 }

@@ -139,15 +139,15 @@ impl DtsParser {
         au_pts: i64,
         dur_ns: i64,
         src: Option<crate::pes::SourcePos>,
+        fault: Option<DropReason>,
         out: &mut Vec<Frame>,
     ) {
-        let verdict = if self.tally.is_poisoned() {
-            Err(DropReason::TrackPoisoned)
-        } else {
-            core_header_drop_reason(&au).map_or(Ok(()), Err)
+        let fault = match self.tally.is_poisoned() {
+            true => Some(DropReason::TrackPoisoned),
+            false => fault,
         };
-        match verdict {
-            Ok(()) => {
+        match fault {
+            None => {
                 self.tally.record_kept();
                 self.good_dur_ns = Some(dur_ns);
                 out.push(Frame {
@@ -161,18 +161,18 @@ impl DtsParser {
                     ..Frame::default()
                 });
             }
-            Err(reason) => {
+            Some(reason) => {
                 self.tally
                     .record_drop(au_pts, dur_ns, au.len(), reason.as_str());
             }
         }
     }
 
-    // Duration of the core at the front of `core`. A header that fails its check is not
-    // believed: the last kept core's duration stands in.
-    fn core_dur_ns(&self, core: &[u8]) -> i64 {
+    // Duration of the core at the front of `core`. A header with a `fault` is not believed: the
+    // last kept core's duration stands in.
+    fn core_dur_ns(&self, core: &[u8], fault: Option<DropReason>) -> i64 {
         let own = dts_core_duration_ns(core) as i64;
-        match core_header_drop_reason(core) {
+        match fault {
             Some(_) => self.good_dur_ns.unwrap_or(own),
             None => own,
         }
@@ -378,13 +378,14 @@ impl DtsParser {
         let lost_ext = emit_end == core_size
             && (has_exss || self.core_only_bytes().is_none())
             && is_lost_extension(behind);
-        let dur_ns = self.core_dur_ns(&au);
+        let fault = core_header_drop_reason(&au);
+        let dur_ns = self.core_dur_ns(&au, fault);
         // Advance the clock BEFORE the decodability gate: a dropped AU is a gap, not a shift.
         let pts = self.stamp_pts(self.front_pts(), dur_ns);
         // Read BEFORE draining: afterwards the front is the NEXT unit's packet.
         let src = self.front_source();
         let kept = out.len();
-        self.emit_or_drop(au, pts, dur_ns, src, out);
+        self.emit_or_drop(au, pts, dur_ns, src, fault, out);
         self.has_exss |= has_exss;
         self.skip_lost(emit_end, next, dur_ns);
         if out.len() > kept && lost_ext {
@@ -644,12 +645,16 @@ const PTS_UNSET: i64 = -1;
 
 impl CodecParser for DtsParser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
-        let mut frames = Vec::new();
+        super::parse_cloned(self, pes)
+    }
+
+    fn parse_into(&mut self, pes: PesPacket, frames: &mut Vec<Frame>) {
+        let most = frames.len() + MAX_UNITS_PER_CALL;
         let mut gap_carry = 0;
         // B1: packets were lost before this PES. A complete unit still held is emitted; a
         // truncated one is dropped, never joined to post-gap bytes.
         if pes.discontinuity {
-            frames = self.flush_tail();
+            self.flush_tail(frames);
             self.behind_gap = true;
             // A PTS-less PES after a gap continues from the pre-gap projection, not 0: early by
             // the gap's length, which is unknown.
@@ -663,12 +668,12 @@ impl CodecParser for DtsParser {
             self.last_front_pts = PTS_UNSET;
         }
         if pes.data.is_empty() {
-            return frames;
+            return;
         }
         self.fed = true;
         // A PES with no PTS (rare for audio, but legal) must NOT reset the
         // timeline to 0 — continue from the most recent known base.
-        let pts_ns = super::pesbuf::PesFacts::of(pes)
+        let pts_ns = super::pesbuf::PesFacts::of(&pes)
             .presentation_ns()
             .unwrap_or_else(|| {
                 if pes.discontinuity {
@@ -694,7 +699,7 @@ impl CodecParser for DtsParser {
         let held = self.acc.len();
         let evicted = self.acc.push_with(
             &pes.data,
-            super::pesbuf::PesFacts::of(pes).with_pts_ns(pts_ns),
+            super::pesbuf::PesFacts::of(&pes).with_pts_ns(pts_ns),
         );
         // `PesBuf` dropped its oldest bytes: the offset no longer fits.
         if evicted > 0 {
@@ -719,11 +724,11 @@ impl CodecParser for DtsParser {
 
         loop {
             // The rest stays buffered (bounded by PesBuf) for the next call.
-            if frames.len() >= MAX_UNITS_PER_CALL {
+            if frames.len() >= most {
                 break;
             }
             if self.exss_only {
-                match self.frame_exss(false, &mut frames) {
+                match self.frame_exss(false, frames) {
                     Step::Continue => continue,
                     _ => break,
                 }
@@ -828,7 +833,7 @@ impl CodecParser for DtsParser {
             } else {
                 core_size
             };
-            self.emit_front(core_size, emit_end, au_end, &mut frames);
+            self.emit_front(core_size, emit_end, au_end, frames);
             if forced {
                 // Safety-valve flush: the next AU's real core PES hasn't arrived,
                 // so invalidate the PTS rather than inherit this non-core PES's.
@@ -842,12 +847,11 @@ impl CodecParser for DtsParser {
         if self.acc.is_empty() {
             self.clear_acc();
         }
-
-        frames
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        let out = self.flush_tail();
+        let mut out = Vec::new();
+        self.flush_tail(&mut out);
         // Data came, and never a frame or a fault: say so rather than end silently.
         if self.fed && self.tally.is_untouched() {
             let pts = self.continuation_base_ns();
@@ -876,14 +880,14 @@ impl CodecParser for DtsParser {
 impl DtsParser {
     // Emits the buffered access units at end of stream or before a gap. Usually one; more when
     // a damaged extension size had the parser waiting over later cores.
-    fn flush_tail(&mut self) -> Vec<Frame> {
+    fn flush_tail(&mut self, out: &mut Vec<Frame>) {
+        let most = out.len() + MAX_UNITS_PER_CALL;
         self.settle_stray();
-        let mut out = Vec::new();
-        while out.len() < MAX_UNITS_PER_CALL
+        while out.len() < most
             && self.exss_only
-            && matches!(self.frame_exss(true, &mut out), Step::Continue)
+            && matches!(self.frame_exss(true, out), Step::Continue)
         {}
-        while out.len() < MAX_UNITS_PER_CALL && self.acc.as_slice().starts_with(&DTS_CORE_SYNC) {
+        while out.len() < most && self.acc.as_slice().starts_with(&DTS_CORE_SYNC) {
             // 0 for a header that is not fully buffered; a truncated core is never emitted.
             let core_size = dts_core_frame_size(self.acc.as_slice());
             if core_size < MIN_CORE_FRAME_BYTES {
@@ -907,26 +911,26 @@ impl DtsParser {
             // With nothing behind it, the gap or the end cut this unit's extension.
             let last = next == self.acc.len();
             let before = self.core_only;
-            self.emit_front(core_size, emit_end, next, &mut out);
+            self.emit_front(core_size, emit_end, next, out);
             if last {
                 self.core_only_edge += self.core_only - before;
             }
         }
-        if out.len() >= MAX_UNITS_PER_CALL && !self.acc.is_empty() {
+        if out.len() >= most && !self.acc.is_empty() {
             let bytes = self.acc.len();
             tracing::warn!(target: "mux", bytes, "dts: too many access units at once; the rest is discarded");
             let pts = self.front_pts();
             self.tally
                 .record_collateral_drop(pts, 0, bytes, "unit-limit");
             self.clear_acc();
-            return out;
+            return;
         }
         // What is left starts with a core that is cut, or whose size is false with no good
         // core behind it: whole units of it were lost.
         let left = self.acc.as_slice();
         if left.starts_with(&DTS_CORE_SYNC) {
             let bytes = left.len();
-            let dur_ns = self.core_dur_ns(left);
+            let dur_ns = self.core_dur_ns(left, core_header_drop_reason(left));
             let lost = self
                 .core_only_bytes()
                 .map_or_else(|| first_exss_count(left), |n| bytes / n);
@@ -941,7 +945,6 @@ impl DtsParser {
             self.tally.record_edge_drop(pts, 0, bytes, "truncated");
         }
         self.clear_acc();
-        out
     }
 }
 

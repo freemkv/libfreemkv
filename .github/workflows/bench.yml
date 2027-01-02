@@ -29,12 +29,14 @@ jobs:
   bench:
     # Always GitHub's: our own machines run several jobs at once.
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 240
     env:
       BASE: ${{ inputs.base || 'v1.8.15' }}
       ROUNDS: ${{ inputs.rounds || '3' }}
       # sgio_read needs a drive.
       BENCHES: ${{ inputs.benches || 'decrypt iso_read_path rip mux_ts_demux mux_mkv_write mux_audio_framers mux_video_parsers scan' }}
+      # Function names and inlined calls for the flamegraphs; the code is the same.
+      CARGO_PROFILE_BENCH_DEBUG: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -51,7 +53,9 @@ jobs:
           set -euo pipefail
           sha=$(git -C libfreemkv rev-parse --verify --end-of-options "$BASE^{commit}" 2>/dev/null ||
             git -C libfreemkv rev-parse --verify --end-of-options "origin/$BASE^{commit}")
-          git -C libfreemkv worktree add --detach "$PWD/base" "$sha"
+          # A clone, not a worktree: 1.8.15 is built anew on every call where .git is no directory.
+          git clone -q --shared --no-checkout libfreemkv base
+          git -C base checkout -q --detach "$sha"
           # A release builds against the freemkv-unlock release it names, anything else against dev.
           if ! git -C libfreemkv show-ref --verify --quiet "refs/tags/$BASE"; then
             mkdir -p base/.cargo && cp libfreemkv/.cargo/config.toml base/.cargo/
@@ -76,9 +80,6 @@ jobs:
             libfreemkv
             base
       - name: Build both
-        env:
-          # Function names and inlined calls for the profile below; the code is the same.
-          CARGO_PROFILE_BENCH_DEBUG: 1
         run: |
           set -euo pipefail
           args=(); for b in $BENCHES; do args+=(--bench "$b"); done
@@ -100,22 +101,21 @@ jobs:
               done
             done
           done
-      # Where the CPU of a whole rip goes, by function, for the new version only.
-      - name: Profile a rip
+      # Where the CPU goes, by call stack, old against new. After the measured runs, which perf
+      # must not disturb; a failure here is a warning and loses none of their numbers.
+      - name: Flamegraphs
         continue-on-error: true
-        env:
-          CARGO_PROFILE_BENCH_DEBUG: 1
+        timeout-minutes: 120
         run: |
           set -euo pipefail
-          sudo apt-get -qq update && sudo apt-get -qq install -y linux-tools-common "linux-tools-$(uname -r)"
+          sudo apt-get -qq update
+          # The C library's symbols name its memcpy and malloc.
+          sudo apt-get -qq install -y linux-tools-common "linux-tools-$(uname -r)" libc6-dbg
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          cd libfreemkv
-          bin=$(cargo bench --no-run --bench rip --message-format=json | jq -r 'select(.executable != null) | .executable')
-          for only in bluray dvd; do
-            FREEMKV_BENCH_ONLY=$only perf record -q -e cpu-clock -F 2000 -o "/tmp/$only.data" "$bin"
-            perf report -i "/tmp/$only.data" --stdio --percent-limit 0.5 --sort comm,dso,symbol 2>/dev/null |
-              tee "../results/profile-$only.txt"
-          done
+          cargo install --locked inferno --version 0.12.8
+          cargo install --locked addr2line --version 0.27.1 --features bin
+          read -ra benches <<< "$BENCHES"
+          libfreemkv/.github/scripts/flamegraphs.sh base libfreemkv results/flamegraphs "${benches[@]}"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
