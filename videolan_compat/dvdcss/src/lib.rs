@@ -7,8 +7,6 @@
 mod drive;
 #[path = "../../shared.rs"]
 mod shared;
-#[path = "../../shared_drive.rs"]
-mod shared_drive;
 mod source;
 #[cfg(test)]
 mod tests;

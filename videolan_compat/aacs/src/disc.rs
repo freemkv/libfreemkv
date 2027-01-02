@@ -391,8 +391,9 @@ impl Disc {
     // The drive that has the disc, and the MKB of the disc.
     fn drive(&mut self) -> Result<(Drive, Vec<u8>), c_int> {
         self.keys().ok_or(NO_CONFIG)?;
-        let drive = Drive::of(self.path.as_deref(), self.kind())?;
-        Ok((drive, self.mkb().unwrap_or_default()))
+        // Before the drive: macOS unmounts the disc for it.
+        let mkb = self.mkb().unwrap_or_default();
+        Ok((Drive::of(self.path.as_deref(), self.kind())?, mkb))
     }
 
     fn certs<'a>(&'a mut self, mkb: &'a [u8]) -> Result<Certs<'a>, c_int> {

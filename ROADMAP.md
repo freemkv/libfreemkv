@@ -62,7 +62,7 @@ the functions of theirs, in [`videolan_compat`](videolan_compat), and stands on 
 
 | In place of | State |
 |---|---|
-| libdvdcss, libudfread, libaacs | Exist, for images, folders and drives. No login was tried on a real drive yet, and libaacs on macOS has none |
+| libdvdcss, libudfread, libaacs | Exist, for images, folders and drives. No login was tried on a real drive yet |
 | libbluray, libdvdread | Further on, titles only: no menus |
 | libdvdnav | Far off: it needs DVD menus |
 | libbdplus | Far off: it needs BD+ decryption |

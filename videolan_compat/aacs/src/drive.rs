@@ -7,14 +7,13 @@ use aacs::login::{
 use aacs::mkb;
 use aacs::types::HostCert;
 use std::ffi::c_int;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::disc::{CERT_REVOKED, MMC_FAILURE, MMC_OPEN, NO_CERT};
 use crate::log;
-use crate::shared_drive::open_optical;
 
-/// The drive that a disc is in. The system goes on using it: nothing here locks the disc, lets it
-/// go or takes it from a player.
+/// The drive that a disc is in. The system goes on using it: nothing here locks the disc or lets
+/// it go. Only macOS has to unmount it for as long as this is there.
 pub struct Drive {
     device: Box<dyn scsi::ScsiTransport>,
     disc: DiscKind,
@@ -132,76 +131,7 @@ fn open(path: &Path) -> Option<Box<dyn scsi::ScsiTransport>> {
             return device;
         }
     }
-    let opened = open_optical(&device_of(path)?);
+    let opened = scsi::open_mounted(path);
     let opened = opened.inspect_err(|e| log::error(format_args!("cannot open the drive: {e}")));
     opened.ok()
-}
-
-// The optical drive that `path` is, or where the disc is that is mounted there.
-#[cfg(target_os = "linux")]
-fn device_of(path: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let meta = std::fs::metadata(path).ok()?;
-    let number = match meta.file_type().is_block_device() {
-        true => meta.rdev(),
-        false => meta.dev(),
-    };
-    let (major, minor) = (libc::major(number), libc::minor(number));
-    let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
-    let name = link.file_name()?;
-    let optical = name.as_encoded_bytes().starts_with(b"sr");
-    optical.then(|| Path::new("/dev").join(name))
-}
-
-#[cfg(target_os = "freebsd")]
-fn device_of(path: &Path) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::FileTypeExt;
-    let path = path.canonicalize().ok()?;
-    let device = if path.metadata().ok()?.file_type().is_char_device() {
-        path
-    } else {
-        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-        // SAFETY: a structure of numbers, for which zeros are a value.
-        let mut mount: libc::statfs = unsafe { std::mem::zeroed() };
-        // SAFETY: a C string, and a structure to fill in.
-        if unsafe { libc::statfs(name.as_ptr(), &mut mount) } != 0 {
-            return None;
-        }
-        // SAFETY: the system ends the name with a zero.
-        let from = unsafe { std::ffi::CStr::from_ptr(mount.f_mntfromname.as_ptr()) };
-        std::ffi::OsStr::from_bytes(from.to_bytes()).into()
-    };
-    let optical = device.file_name()?.as_bytes().starts_with(b"cd");
-    optical.then_some(device)
-}
-
-#[cfg(windows)]
-fn device_of(path: &Path) -> Option<PathBuf> {
-    use std::path::{Component, Prefix};
-    let Component::Prefix(start) = path.components().next()? else {
-        return None;
-    };
-    match start.kind() {
-        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-            Some(format!("{}:", char::from(letter)).into())
-        }
-        _ => None,
-    }
-}
-
-// macOS has no way to send the commands while the disc is mounted, as the program needs it.
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", windows)))]
-fn device_of(_path: &Path) -> Option<PathBuf> {
-    None
-}
-
-// The folders of a test are on no disc.
-#[cfg(all(test, unix))]
-#[test]
-fn a_folder_that_is_on_no_disc_has_no_drive() {
-    let here = tempfile::tempdir().expect("folder");
-    assert_eq!(device_of(here.path()), None);
-    assert_eq!(device_of(Path::new("/dev/null")), None);
-    assert_eq!(device_of(&here.path().join("nothing")), None);
 }

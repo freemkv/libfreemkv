@@ -10,8 +10,6 @@ mod file;
 mod log;
 #[path = "../../shared.rs"]
 mod shared;
-#[path = "../../shared_drive.rs"]
-mod shared_drive;
 mod store;
 #[cfg(test)]
 mod tests;

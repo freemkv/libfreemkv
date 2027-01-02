@@ -21,6 +21,8 @@
 #include <mach/mach_error.h>
 #include <libproc.h>
 #include <sys/xattr.h>
+#include <sys/param.h>
+#include <sys/mount.h>
 
 extern void freemkv_macos_diagnostic(const char *message);
 
@@ -185,6 +187,31 @@ static int run_and_reap(const char *path, char *const argv[], uint32_t budget_ms
         usleep(SHIM_WAIT_SLICE_MS * 1000);
     }
     return outcome;
+}
+
+// ── Mounts ─────────────────────────────────────────────────────────────────
+
+// Runs `diskutil <verb> <bsd_name>`. What came of it says shim_is_mounted.
+void shim_diskutil(const char *verb, const char *bsd_name) {
+    char *const argv[] = { "diskutil", (char *)verb, (char *)bsd_name, NULL };
+    int result = run_and_reap("/usr/sbin/diskutil", argv, SHIM_DISKUTIL_BUDGET_MS, NULL, NULL);
+    diagnostic("stage=diskutil verb=%s result=%d", verb, result);
+}
+
+// 1 while the disk `bsd_name` or a part of it is mounted, else 0.
+int shim_is_mounted(const char *bsd_name) {
+    struct statfs *mounts = NULL;
+    int count = getmntinfo_r_np(&mounts, MNT_NOWAIT);
+    size_t len = strlen(bsd_name);
+    int found = 0;
+    for (int i = 0; i < count && !found; i++) {
+        const char *from = mounts[i].f_mntfromname;
+        if (strncmp(from, "/dev/", 5) != 0 || strncmp(from + 5, bsd_name, len) != 0) continue;
+        // `disk4` or `disk4s1`, not `disk40`.
+        found = from[5 + len] == 0 || from[5 + len] == 's';
+    }
+    free(mounts);
+    return found;
 }
 
 // ── Types ──────────────────────────────────────────────────────────────────

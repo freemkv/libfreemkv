@@ -1195,3 +1195,25 @@ fn a_held_drive_keeps_its_disk_name_after_a_reopen() {
         "{r:?}"
     );
 }
+
+#[test]
+fn a_disk_is_known_by_its_number_alone() {
+    let of = |device| super::whole_disk(Path::new(device));
+    assert_eq!(of("/dev/disk4"), Some("disk4"));
+    assert_eq!(of("/dev/rdisk12s1"), Some("disk12"));
+    assert_eq!(of("/dev/disk"), None);
+    assert_eq!(of("devfs"), None);
+}
+
+// Both the check before an unmount and the one after it ask this.
+#[test]
+fn the_disk_of_the_system_is_mounted_and_in_no_optical_drive() {
+    let volumes = std::process::Command::new("/bin/df").arg("/").output();
+    let volumes = String::from_utf8(volumes.expect("df").stdout).expect("text");
+    let volume = volumes.lines().nth(1).and_then(|l| l.split(' ').next());
+    let volume = Path::new(volume.expect("the volume of /"));
+    let disk = super::whole_disk(volume).expect("a disk");
+    assert!(super::is_mounted(disk));
+    assert!(!super::is_mounted("disk98765"));
+    assert_eq!(super::drive_of_disk(volume), None);
+}

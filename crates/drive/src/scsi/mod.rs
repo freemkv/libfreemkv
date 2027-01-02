@@ -83,6 +83,9 @@ mod reopen;
 #[cfg(any(target_os = "macos", test))]
 mod hold_mark;
 
+mod mounted;
+pub use mounted::{open_mounted, open_optical};
+
 /// What a command to a drive can fail with.
 pub use crate::error::{Error, Result};
 use std::path::Path;

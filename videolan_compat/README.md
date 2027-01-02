@@ -10,7 +10,7 @@ nothing of VideoLAN's code is in them.
 |---|---|---|---|---|
 | libdvdcss 1.6 | [`dvdcss`](dvdcss) | [`css`](../crates/css), [`udf`](../crates/udf) | Images, discs in a drive, and discs that the program reads itself | DVD-Audio, recorders |
 | libudfread 1.3 | [`udfread`](udfread) | [`udf`](../crates/udf) | Images, devices, and discs that the program reads itself | |
-| libaacs 0.13 | [`aacs`](aacs) | [`aacs`](../crates/aacs), [`udf`](../crates/udf) | Folders, images, discs in a drive, and files that the program opens, with a key file of yours | Logging in to a drive on macOS |
+| libaacs 0.13 | [`aacs`](aacs) | [`aacs`](../crates/aacs), [`udf`](../crates/udf) | Folders, images, discs in a drive, and files that the program opens, with a key file of yours | |
 
 The README in each folder lists what differs from theirs. The crates in `crates/` do not depend on
 anything here.
@@ -86,7 +86,8 @@ Nobody has tried these yet, and an imitated drive cannot answer them:
 - whether the drives that people have accept the logins: DVD, Blu-ray, UHD and HD DVD;
 - whether the bus encryption of a UHD drive comes off right;
 - what a user without more rights may do on each system;
-- that the disc is released on macOS, and mounted again after `dvdcss_close`;
+- that the disc is released on macOS, and mounted again after `dvdcss_close` and after a login of
+  libaacs;
 - that VideoLAN's libraries give the same bytes from the same drive.
 
 ### dvdcss
@@ -139,8 +140,6 @@ Partition, as on a Blu-ray. Our own test code writes the second one.
 
 libaacs accepts only certificates with a valid signature, which a disc made for a test has not. What
 comes from one is covered by our own tests only.
-
-On macOS these functions log in to no drive, see [aacs](aacs/README.md).
 
 | Function | | Compared | |
 |---|---|---|---|

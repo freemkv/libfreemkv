@@ -27,10 +27,10 @@ undo that.
 
 - **Linux, FreeBSD:** the user needs the right to send commands to the drive, on Linux as a rule as a
   member of the group `cdrom`.
-- **macOS:** the library does not log in. The system hands a drive over only when its disc is
-  unmounted, and the program reads the mounted disc. A key file with the volume ID, or with a key that
-  needs none, still opens it. Commands that macOS has for a mounted Blu-ray may be a way; that is not
-  tried.
+- **macOS:** the system hands a drive over only when its disc is unmounted. The library unmounts the
+  disc for the login and mounts it again before the function returns, also when the login failed. That
+  takes some seconds. It never unmounts by force: while a program has a file of the disc open, there is
+  no login, and what the key file says of the disc is used.
 - **Windows:** the drive letter.
 
 This is tested with an imitated drive. Nobody has confirmed it with a real one yet, HD DVD least of
@@ -66,7 +66,8 @@ newest revocation lists.
 
 ## What differs from libaacs
 
-- On macOS it logs in to no drive, see above. libaacs unmounts the disc for it and mounts it again.
+- On macOS a disc in use is not unmounted for a login, see above. libaacs unmounts it by force, which
+  takes it from the program that reads it.
 - At most three host certificates are sent to a drive for one disc, as more can hang it: those first that
   know the encryption of the bus, and one that the disc names as revoked only when there is no other. A
   login that failed is not tried again until the disc is opened anew. libaacs sends all of them each time.

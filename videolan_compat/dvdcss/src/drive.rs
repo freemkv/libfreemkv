@@ -48,7 +48,7 @@ fn find(path: &Path) -> Result<Drive, Error> {
     }
     // macOS lets only an optical drive be opened, and takes the disc from the system for it.
     if cfg!(not(target_vendor = "apple")) {
-        crate::shared_drive::open_optical(path)?;
+        scsi::open_optical(path)?;
     }
     Drive::open(path)
 }

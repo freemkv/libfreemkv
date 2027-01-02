@@ -12,7 +12,7 @@ use super::reopen::{ReopenTarget, SeenDrive, reopen_budget, reopen_within};
 use super::{DataDirection, ScsiResult, ScsiTransport};
 use crate::error::{Error, Result};
 use crate::halt::Halt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -99,6 +99,8 @@ unsafe extern "C" {
     fn shim_media_present(bsd_name: *const u8) -> i32;
     fn shim_drive_serial(selector: *const u8, out: *mut u8, out_len: usize) -> i32;
     fn shim_drive_port(selector: *const u8, out: *mut u32) -> i32;
+    fn shim_diskutil(verb: *const std::ffi::c_char, bsd_name: *const std::ffi::c_char);
+    fn shim_is_mounted(bsd_name: *const std::ffi::c_char) -> i32;
 }
 
 // Strip the /dev/ (or raw-device /dev/r) prefix off a device path,
@@ -641,6 +643,82 @@ fn drive_info_from_shim(info: &ShimDriveInfo) -> Option<super::DriveInfo> {
 fn cstr_to_str(bytes: &[u8]) -> &str {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     std::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+// ── A disc that the system has mounted ───────────────────────────────────
+
+// How long a disc may take to be mounted again after its drive was let go.
+const MOUNT_WAIT: Duration = Duration::from_secs(30);
+
+// `disk4` of `/dev/disk4s1` or `/dev/rdisk4`.
+fn whole_disk(device: &Path) -> Option<&str> {
+    let name = bsd_name_of(device).ok()?;
+    let digits = name.strip_prefix("disk")?;
+    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    (len > 0).then(|| &name[.."disk".len() + len])
+}
+
+// The drive with the disc that is `device`, by its name in the registry; `None` for another disk.
+pub(super) fn drive_of_disk(device: &Path) -> Option<PathBuf> {
+    let disk = whole_disk(device)?;
+    let mut drives = list_drives().into_iter();
+    drives
+        .find(|drive| drive.display_name == disk)
+        .map(|drive| drive.path.into())
+}
+
+// The disk of the disc in `drive`, if it is mounted.
+pub(super) fn mounted_disk(drive: &Path) -> Option<String> {
+    disk_in(drive).filter(|disk| is_mounted(disk))
+}
+
+// `None` while the system does not show the disc.
+fn disk_in(drive: &Path) -> Option<String> {
+    let mut drives = list_drives().into_iter();
+    let name = drives.find(|d| Path::new(&d.path) == drive)?.display_name;
+    name.starts_with("disk").then_some(name)
+}
+
+fn is_mounted(disk: &str) -> bool {
+    let disk = std::ffi::CString::new(disk).unwrap_or_default();
+    // SAFETY: a C string that outlives the call.
+    unsafe { shim_is_mounted(disk.as_ptr()) == 1 }
+}
+
+fn diskutil(verb: &std::ffi::CStr, disk: &str) {
+    let disk = std::ffi::CString::new(disk).unwrap_or_default();
+    // SAFETY: two C strings that outlive the call.
+    unsafe { shim_diskutil(verb.as_ptr(), disk.as_ptr()) }
+}
+
+// Unmounts all of `disk`, unless a program uses it.
+pub(super) fn unmount(disk: &str) -> Result<()> {
+    diskutil(c"unmountDisk", disk);
+    if is_mounted(disk) {
+        let path = disk.to_string();
+        return Err(Error::DeviceLocked { path, kr: 0 });
+    }
+    Ok(())
+}
+
+// Mounts the disc in `drive` when the system shows it again, unless it was taken out.
+pub(super) fn mount_again(drive: &Path) {
+    let end = Instant::now() + MOUNT_WAIT;
+    while Instant::now() < end
+        && disc_presence(drive).is_ok_and(|seen| seen != super::DiscPresence::Absent)
+    {
+        if let Some(disk) = disk_in(drive) {
+            // The system may have mounted it by itself.
+            if !is_mounted(&disk) {
+                diskutil(c"mountDisk", &disk);
+            }
+            if is_mounted(&disk) {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    tracing::warn!(target: "drive::scsi::macos", "the disc is not mounted again");
 }
 
 // IOKit reports no medium change.
