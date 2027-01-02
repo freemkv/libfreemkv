@@ -37,6 +37,8 @@ Without them nothing is printed until the program calls `udfread_set_log` or
 - `UDFREAD_PARTITION_FIRST` takes the partition that the volume names as its own, which is the first
   on every disc we know of.
 - Less is required of an image: a wrong checksum in a descriptor is no reason to refuse it.
+- The volume set identifier is that of the main descriptors. libudfread can give the one of their
+  second copy, which is another only in images that some programs make.
 - A file or folder that is still open when the image is closed fails from then on, and is not an
   invalid pointer.
 - Errors are not printed unless a variable above or the program asks for it. libudfread prints them

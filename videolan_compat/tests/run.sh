@@ -47,9 +47,12 @@ exported aacs "$include"/libaacs/{aacs,filesystem}.h
 
 "$ours/compat-discs" "$work/discs"
 cd "$work/discs"
+# genisoimage numbers a volume by the clock, anew for the second copy of its descriptors. With a
+# clock that stands still both are the same, as on a disc.
+echo "long clock(void) { return 0; }" | cc -shared -fPIC -o "$work/clock.so" -x c -
 for disc in dvd bd; do
-    genisoimage -quiet -udf -allow-limited-size -input-charset utf-8 -V "Disc $disc" \
-        -volset "Set of $disc" -o "$disc.iso" "$disc"
+    LD_PRELOAD="$work/clock.so" genisoimage -quiet -udf -allow-limited-size -input-charset utf-8 \
+        -V "Disc $disc" -o "$disc.iso" "$disc"
 done
 
 # ---- The programs ----
@@ -78,7 +81,8 @@ compare() { # NAME SOURCE LIBRARY ARGUMENTS...  (OUT stands for the file to writ
     local name=$1 source=$2 library=$3 which
     shift 3
     local flags=(-std=gnu11 -O1 -Wall -Wextra -Werror "$here/$source.c")
-    cc -isystem "$include" "${flags[@]}" -o "$work/$source.theirs" -L"$theirs/lib" -l"$library"
+    cc -isystem "$include" "${flags[@]}" -o "$work/$source.theirs" -L"$theirs/lib" \
+        -Wl,-rpath-link,"$theirs/lib" -l"$library"
     for which in theirs swapped; do
         local libraries=$work/lib
         [ $which = theirs ] && libraries=$theirs/lib

@@ -57,6 +57,7 @@ newest revocation lists.
   opens it when they cannot be read, and then fails to decrypt.
 - `aacs_get_basic_cci` reads the usage file of the title's own CPS unit, and `digital_only` from the
   bit that the specification gives.
+- A media key block may end with its last record. libaacs needs the zeros that follow it on a disc.
 - `aacs_decrypt_unit` may be called from several threads at once.
 - Nothing is printed unless a variable above asks for it. libaacs prints errors by default. Messages
   never have a key or a number of the disc in them.

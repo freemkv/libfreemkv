@@ -127,7 +127,9 @@ fn blu_ray(out: &Out) -> io::Result<String> {
 fn hd_dvd(out: &Out) -> io::Result<String> {
     let titles = made::vtkf(PLAYLIST, &derive_vuk(&MEDIA, &VOLUME_ID), &TITLES);
     out.put("hd/AACS/VTKF000.AACS", &titles)?;
-    let mkb = made::mkb(9, &PROCESSING, &MEDIA);
+    let mut mkb = made::mkb(9, &PROCESSING, &MEDIA);
+    // libaacs reads on after the last record, where a disc has zeros.
+    mkb.resize(1 << 16, 0);
     out.put("hd/AACS/MKBROM.AACS", &mkb)?;
     let (mut stream, mut plain) = (Vec::new(), Vec::new());
     for (number, key) in [(1, TITLES[0].1), (5, TITLES[1].1)] {
