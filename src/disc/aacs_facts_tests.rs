@@ -26,9 +26,10 @@ fn disc(aacs: Option<AacsState>) -> Disc {
     }
 }
 
-/// An image holding `files`, each of at most 6144 bytes.
+/// An image holding `files`, each of at most 6144 bytes (one aligned unit), and a clip.
 fn image(files: &[(&str, Vec<u8>)]) -> MemSource {
-    let specs: Vec<BdFile> = files.iter().map(|f| BdFile::new(f.0, 3, None)).collect();
+    let mut specs: Vec<BdFile> = files.iter().map(|f| BdFile::new(f.0, 3, None)).collect();
+    specs.push(BdFile::new("BDMV/STREAM/00001.m2ts", 3, None)); // no disc image without BDMV
     let mut img = encrypted_bd_image(&specs, &[0xAB; 64]);
     for ((_, bytes), (lba, _)) in files.iter().zip(&img.files) {
         let at = *lba as usize * 2048;
