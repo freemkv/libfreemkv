@@ -83,7 +83,8 @@ fn a_folder_s_list_counts_as_far_as_its_extents_go() {
     }
 }
 
-// It starts at sector 0, and its parts are shorter than the 16 sectors that ECMA-167 asks for.
+// It starts at sector 0 with nothing at the usual place, and its parts are shorter than the 16
+// sectors that ECMA-167 asks for.
 #[test]
 fn a_descriptor_sequence_goes_on_where_a_pointer_says() {
     let mut disc = disc();

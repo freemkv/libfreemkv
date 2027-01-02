@@ -170,7 +170,7 @@ fn entry_points(starts: &[(u32, u32)]) -> Vec<u8> {
     // A map for one stream, the picture. Its counts have 16 and 18 bits, behind 10 that are not used
     // and the kind of the stream in 4.
     let mut map = vec![0, 1, 0, 1, 0x10, 0x11];
-    let counts = 1 << 34 | (coarse.len() as u64 / 8) << 18 | fine.len() as u64 / 4;
+    let counts = (1 << 34) | ((coarse.len() as u64 / 8) << 18) | (fine.len() as u64 / 4);
     map.extend(&counts.to_be_bytes()[2..]);
     map.extend(14u32.to_be_bytes());
     map.extend((4 + coarse.len() as u32).to_be_bytes());

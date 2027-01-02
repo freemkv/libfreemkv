@@ -1000,7 +1000,7 @@ fn read_filesystem_stops_the_volume_descriptor_sweep_at_the_terminating_descript
     assert_one_file(&mut disc);
 }
 
-// No descriptor sequence starts at sector 0.
+// A descriptor sequence said to start at sector 0 does not stand before the usual place.
 #[test]
 fn read_filesystem_ignores_an_anchor_whose_main_vds_extent_starts_at_block_zero() {
     let mut disc = one_file_disc();
