@@ -6,7 +6,7 @@
 //! are emitted complete.
 
 use super::startcode::BitReader;
-use super::{CodecParser, Frame, PesPacket};
+use super::{AccessUnit, CodecParser, Packet};
 
 const DTS_CORE_SYNC: [u8; 4] = [0x7F, 0xFE, 0x80, 0x01];
 // DTS-HD extension syncword.
@@ -140,7 +140,7 @@ impl DtsParser {
         dur_ns: i64,
         src: Option<crate::pes::SourcePos>,
         fault: Option<DropReason>,
-        out: &mut Vec<Frame>,
+        out: &mut Vec<AccessUnit>,
     ) {
         let fault = match self.tally.is_poisoned() {
             true => Some(DropReason::TrackPoisoned),
@@ -150,7 +150,7 @@ impl DtsParser {
             None => {
                 self.tally.record_kept();
                 self.good_dur_ns = Some(dur_ns);
-                out.push(Frame {
+                out.push(AccessUnit {
                     // From the SAME packet as `au_pts` — both are the facts of
                     // the PES covering this unit's first byte.
                     source: src,
@@ -158,7 +158,7 @@ impl DtsParser {
                     keyframe: true,
                     data: au,
                     duration_ns: Some(dur_ns as u64),
-                    ..Frame::default()
+                    ..AccessUnit::default()
                 });
             }
             Some(reason) => {
@@ -288,7 +288,7 @@ impl DtsParser {
 
     /// Emit one frame per EXSS substream (core-less DTS Express).
     /// A valid core sync at or before the next EXSS leaves EXSS-only mode for good.
-    fn frame_exss(&mut self, eos: bool, out: &mut Vec<Frame>) -> Step {
+    fn frame_exss(&mut self, eos: bool, out: &mut Vec<AccessUnit>) -> Step {
         let exss = find_sync(self.acc.as_slice(), &DTS_HD_EXT_SYNC);
         let core = self.next_core();
         if let Some(q) = core.filter(|&q| exss.is_none_or(|p| q <= p)) {
@@ -326,13 +326,13 @@ impl DtsParser {
         let pts = self.stamp_pts(self.front_pts(), dur_ns);
         let src = self.front_source();
         self.tally.record_kept();
-        out.push(Frame {
+        out.push(AccessUnit {
             source: src,
             pts_ns: pts,
             keyframe: true,
             data: au,
             duration_ns: Some(dur_ns as u64),
-            ..Frame::default()
+            ..AccessUnit::default()
         });
         self.advance_to(sz);
         Step::Continue
@@ -371,7 +371,13 @@ impl DtsParser {
     }
 
     // Emit `acc[..emit_end]` as one access unit, then drain to `next`, where the next one starts.
-    fn emit_front(&mut self, core_size: usize, emit_end: usize, next: usize, out: &mut Vec<Frame>) {
+    fn emit_front(
+        &mut self,
+        core_size: usize,
+        emit_end: usize,
+        next: usize,
+        out: &mut Vec<AccessUnit>,
+    ) {
         let au = self.acc.as_slice()[..emit_end].to_vec();
         let behind = &self.acc.as_slice()[core_size..next];
         let has_exss = find_sync(behind, &DTS_HD_EXT_SYNC).is_some();
@@ -644,11 +650,11 @@ const MIN_CORE_FRAME_BYTES: usize = 96;
 const PTS_UNSET: i64 = -1;
 
 impl CodecParser for DtsParser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         super::parse_cloned(self, pes)
     }
 
-    fn parse_into(&mut self, pes: PesPacket, frames: &mut Vec<Frame>) {
+    fn parse_into(&mut self, pes: Packet, frames: &mut Vec<AccessUnit>) {
         let most = frames.len() + MAX_UNITS_PER_CALL;
         let mut gap_carry = 0;
         // B1: packets were lost before this PES. A complete unit still held is emitted; a
@@ -849,7 +855,7 @@ impl CodecParser for DtsParser {
         }
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         let mut out = Vec::new();
         self.flush_tail(&mut out);
         // Data came, and never a frame or a fault: say so rather than end silently.
@@ -880,7 +886,7 @@ impl CodecParser for DtsParser {
 impl DtsParser {
     // Emits the buffered access units at end of stream or before a gap. Usually one; more when
     // a damaged extension size had the parser waiting over later cores.
-    fn flush_tail(&mut self, out: &mut Vec<Frame>) {
+    fn flush_tail(&mut self, out: &mut Vec<AccessUnit>) {
         let most = out.len() + MAX_UNITS_PER_CALL;
         self.settle_stray();
         while out.len() < most

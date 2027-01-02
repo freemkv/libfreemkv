@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_util::parts::pes_packet;
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
 }
 

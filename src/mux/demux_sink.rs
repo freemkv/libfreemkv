@@ -2,8 +2,8 @@
 //! stream file (per-codec ES, PGS `.sup`, VobSub `.idx`/`.sub`, LPCM raw PCM),
 //! plus a chapters file and per-audio-track delay metadata.
 //!
-//! This is a write-only [`crate::pes::PesSink`] that routes each frame's payload to the file for
-//! `frame.track`, post-processing where the codec's internal `Frame` form differs from the
+//! This is a write-only [`crate::pes::FrameSink`] that routes each frame's payload to the file for
+//! `frame.track`, post-processing where the codec's internal `AccessUnit` form differs from the
 //! on-disk ES form (HEVC/H.264 Annex-B, PGS `.sup`, VobSub `.idx`).
 
 use crate::disc::{Chapter, Codec, DiscTitle, Stream as DiscStream};
@@ -19,7 +19,7 @@ use crate::mux::mpg::pack::{
     padding_pes, pes_header, stuff_pes_header,
 };
 use crate::mux::timeline::TimelineContinuity;
-use crate::pes::{PesFrame, PesSink};
+use crate::pes::{Frame, FrameSink};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -168,7 +168,7 @@ fn write_text(path: &Path, text: &str, share: Option<&Share>) -> io::Result<()> 
 trait EsWriter: Send {
     /// Write one frame's payload to `w`. Returns the number of bytes written to
     /// the main file.
-    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize>;
+    fn write_frame(&mut self, w: &mut dyn Write, f: &Frame, pts_ns: i64) -> io::Result<usize>;
 
     /// The export's shared time zero (ns on the timeline), set once before `finish`.
     fn set_zero(&mut self, _zero_ns: i64) {}
@@ -212,7 +212,7 @@ trait EsWriter: Send {
 struct PassthroughWriter;
 
 impl EsWriter for PassthroughWriter {
-    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &Frame, _pts: i64) -> io::Result<usize> {
         w.write_all(&f.data)?;
         Ok(f.data.len())
     }
@@ -236,7 +236,7 @@ impl AdtsWriter {
 }
 
 impl EsWriter for AdtsWriter {
-    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &Frame, _pts: i64) -> io::Result<usize> {
         let Some(template) = self.template else {
             if !self.unframed {
                 tracing::warn!(
@@ -292,7 +292,7 @@ struct RawWriter {
 }
 
 impl EsWriter for RawWriter {
-    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &Frame, _pts: i64) -> io::Result<usize> {
         if !self.warned {
             tracing::warn!(
                 target: "mux",
@@ -316,7 +316,7 @@ struct PrefixedWriter {
 }
 
 impl EsWriter for PrefixedWriter {
-    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, _pts: i64) -> io::Result<usize> {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &Frame, _pts: i64) -> io::Result<usize> {
         let prefix = std::mem::take(&mut self.prefix);
         w.write_all(&prefix)?;
         w.write_all(&f.data)?;
@@ -399,7 +399,7 @@ impl EsWriter for AnnexBWriter {
         true
     }
 
-    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts: i64) -> io::Result<usize> {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &Frame, pts: i64) -> io::Result<usize> {
         // No whole NAL: left out, and after a lost keyframe so is what predicts from it. The
         // converter (`crate::mux::hevc`) skips zero-length NALs and a truncated trailing NAL.
         let n = self.length_size;
@@ -653,7 +653,7 @@ impl EsWriter for PgsSupWriter {
         self.cut_sets
     }
 
-    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize> {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &Frame, pts_ns: i64) -> io::Result<usize> {
         let (lo, hi) = sup_stamp(pts_ns);
         let is_pcs = f.data.first() == Some(&SEG_PCS) && f.data.len() > PCS_OBJECT_COUNT_OFFSET;
         let mut written = 0;
@@ -811,7 +811,7 @@ impl EsWriter for VobSubWriter {
         self.zero_ns = zero_ns;
     }
 
-    fn write_frame(&mut self, w: &mut dyn Write, f: &PesFrame, pts_ns: i64) -> io::Result<usize> {
+    fn write_frame(&mut self, w: &mut dyn Write, f: &Frame, pts_ns: i64) -> io::Result<usize> {
         if f.data.is_empty() {
             return Ok(0);
         }
@@ -1531,7 +1531,7 @@ impl Drop for DemuxSink {
     }
 }
 
-impl PesSink for DemuxSink {
+impl FrameSink for DemuxSink {
     fn undelivered_streams(&self) -> Vec<usize> {
         // A sound or video track the clip marks emptied; an empty subtitle file is a normal result.
         let emptied = |i: usize, t: &TrackOut| {
@@ -1561,7 +1561,7 @@ impl PesSink for DemuxSink {
             .is_some_and(|t| t.writer.set_codec_private(data)))
     }
 
-    fn write(&mut self, frame: &PesFrame) -> io::Result<()> {
+    fn write(&mut self, frame: &Frame) -> io::Result<()> {
         if self.excluded.drop_frame(frame.track) {
             return Ok(());
         }

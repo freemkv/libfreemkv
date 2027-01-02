@@ -8,7 +8,7 @@
 
 use crate::disc::{Chapter, ContentFormat, DiscTitle, TitleProfile};
 use crate::mux::pes_output::TextFile;
-use crate::pes::{PesFrame, PesSink};
+use crate::pes::{Frame, FrameSink};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -111,8 +111,8 @@ impl MetaSink {
     }
 }
 
-impl PesSink for MetaSink {
-    fn write(&mut self, _frame: &PesFrame) -> io::Result<()> {
+impl FrameSink for MetaSink {
+    fn write(&mut self, _frame: &Frame) -> io::Result<()> {
         Ok(()) // whole file written at create()
     }
 

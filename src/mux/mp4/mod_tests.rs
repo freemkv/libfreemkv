@@ -134,7 +134,7 @@ fn no_video_track_is_an_error() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
 
-fn frame(track: usize, pts_ns: i64, key: bool, data: Vec<u8>) -> PesFrame {
+fn frame(track: usize, pts_ns: i64, key: bool, data: Vec<u8>) -> Frame {
     pes_frame(track, pts_ns, key, data)
 }
 
@@ -1579,7 +1579,7 @@ fn a_seam_plan_that_drops_most_of_the_mux_fails() {
 
 #[test]
 fn a_moov_larger_than_the_hole_goes_to_the_end() {
-    use crate::pes::PesSource as _;
+    use crate::pes::FrameSource as _;
     let t = title(vec![hevc_video()], vec![Some(vec![1, 2, 3, 4])]);
     let mut s = Mp4Sink::create(std::io::Cursor::new(Vec::new()), &t).unwrap();
     s.reserve = 16; // the `free` header on disk keeps its size

@@ -3,7 +3,7 @@
 //! A `V_MS/VFW/FOURCC` track stores decode-order timestamps, the AVI convention: FFmpeg
 //! (`matroskadec` `ms_compat`, `matroskaenc` `write_dts`), VLC (`b_dts_only`), GStreamer
 //! and mkvmerge (`m_use_dts` for VC-1) all write and read DTS there, and so does
-//! [`super::mkv::MkvMuxer`]. A [`PesFrame`] carries a PTS, so the reader rebuilds it.
+//! [`super::mkv::MkvMuxer`]. A [`Frame`] carries a PTS, so the reader rebuilds it.
 //!
 //! VC-1 reorders by one anchor: B and BI pictures are never referenced (SMPTE 421M
 //! §7.1.1.4), so a B picture is presented as it is decoded (PTS = DTS) and an I or P
@@ -12,7 +12,7 @@
 //! frame read after a waiting anchor waits with it.
 
 use crate::mux::codec::vc1;
-use crate::pes::PesFrame;
+use crate::pes::Frame;
 use std::collections::VecDeque;
 
 // Frames held behind one waiting anchor before it is placed from the frame period: high
@@ -34,7 +34,7 @@ pub(crate) struct VfwPts {
     /// Per track index: `Some` for a VC-1 VfW track.
     tracks: Vec<Option<Track>>,
     /// Frames in read order, with whether their PTS is final.
-    queue: VecDeque<(PesFrame, bool)>,
+    queue: VecDeque<(Frame, bool)>,
     /// Payload bytes in `queue`.
     held_bytes: usize,
     /// Read-order index of `queue[0]`.
@@ -96,7 +96,7 @@ impl VfwPts {
     }
 
     /// Take one frame in read order (its `pts` is the block timestamp).
-    pub(crate) fn push(&mut self, frame: PesFrame) {
+    pub(crate) fn push(&mut self, frame: Frame) {
         let Self {
             tracks,
             queue,
@@ -148,7 +148,7 @@ impl VfwPts {
     }
 
     /// The next frame whose PTS is final, in read order.
-    pub(crate) fn pop(&mut self) -> Option<PesFrame> {
+    pub(crate) fn pop(&mut self) -> Option<Frame> {
         // Another VC-1 track's anchor may wait next in line with the run still too long.
         if !self.queue.front()?.1 && self.over_bound() {
             self.place_front();
@@ -196,7 +196,7 @@ impl VfwPts {
 }
 
 // Give the waiting anchor at read-order index `i` its PTS. Never before its own DTS.
-fn place(queue: &mut VecDeque<(PesFrame, bool)>, base: u64, i: u64, pts: i64) {
+fn place(queue: &mut VecDeque<(Frame, bool)>, base: u64, i: u64, pts: i64) {
     if let Some((f, done)) = usize::try_from(i - base)
         .ok()
         .and_then(|k| queue.get_mut(k))

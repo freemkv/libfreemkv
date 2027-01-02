@@ -1,6 +1,6 @@
 use super::*;
 use crate::disc::{Codec, ContentFormat, DiscTitle, FrameRate, Stream as DiscStream, VideoStream};
-use crate::pes::{PesFrame, PesSink as _};
+use crate::pes::{Frame, FrameSink as _};
 use crate::test_util::parts;
 use crate::test_util::parts::{audio_stream, pes_frame, subtitle_stream, video_stream};
 
@@ -435,12 +435,12 @@ fn pes_times(ts: &[u8], pid: u16) -> Vec<(u64, Option<u64>)> {
         .collect()
 }
 
-fn frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> PesFrame {
+fn frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> Frame {
     pes_frame(track, pts, keyframe, data)
 }
 
 // Design §7 (MPG3-3): field pairs detected from the ES bytes across a network:// hop,
-// where `PesFrame::coding` does not survive.
+// where `Frame::coding` does not survive.
 #[test]
 fn mpeg2_field_pairs_get_dts_from_es_bytes_after_a_network_hop() {
     use crate::mux::decode_ts::test_es as es;
@@ -470,8 +470,8 @@ fn mpeg2_field_pairs_get_dts_from_es_bytes_after_a_network_hop() {
         let sent = frame(0, 1_000_000_000 + f * 20_000_000, coding == 1, data);
         let mut wire = Vec::new();
         sent.serialize(&mut wire).unwrap();
-        let got = PesFrame::deserialize(&mut &wire[..]).unwrap().unwrap();
-        assert!(got.coding.is_none(), "the hop drops PesFrame::coding");
+        let got = Frame::deserialize(&mut &wire[..]).unwrap().unwrap();
+        assert!(got.coding.is_none(), "the hop drops Frame::coding");
         stream.write(&got).unwrap();
     }
     stream.finish().unwrap();
@@ -974,7 +974,7 @@ fn pmt_stream_types_follow_the_hdmv_table() {
 }
 
 // Mux `frames` through `write` or `write_owned` and return the whole file.
-fn mux_frames(title: &DiscTitle, frames: &[PesFrame], owned: bool) -> Vec<u8> {
+fn mux_frames(title: &DiscTitle, frames: &[Frame], owned: bool) -> Vec<u8> {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let mut stream = M2tsStream::create(SharedSink(shared.clone()), title).unwrap();
     for f in frames {

@@ -7,7 +7,7 @@
 use super::audio_frames::{AudioFrames, Header, SyncSpec};
 #[cfg(test)]
 use super::pts_to_ns;
-use super::{CodecParser, Frame, PesPacket};
+use super::{AccessUnit, CodecParser, Packet};
 
 // Length of an MPEG audio frame header.
 const MPA_HEADER_BYTES: usize = 4;
@@ -248,7 +248,7 @@ impl MpegAudioParser {
     }
 }
 impl CodecParser for MpegAudioParser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         let mut out = Vec::new();
         if pes.discontinuity {
             // Emit the complete frame still awaiting its successor before the gap clears it.
@@ -265,7 +265,7 @@ impl CodecParser for MpegAudioParser {
         );
         out
     }
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         let free_size = &mut self.free_size;
         self.frames
             .flush_with(MPA_HEADER_BYTES, |d| frame_header(d, free_size, true))

@@ -71,17 +71,17 @@ fn keyframe_survives_roundtrip_for_duration_bearing_frames() {
     }
 
     let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
-    let f0 = crate::pes::PesSource::read(&mut s).unwrap().unwrap();
+    let f0 = crate::pes::FrameSource::read(&mut s).unwrap().unwrap();
     assert!(
         f0.keyframe,
         "BlockGroup I-frame must read back keyframe=true"
     );
-    let f1 = crate::pes::PesSource::read(&mut s).unwrap().unwrap();
+    let f1 = crate::pes::FrameSource::read(&mut s).unwrap().unwrap();
     assert!(
         !f1.keyframe,
         "BlockGroup P-frame must read back keyframe=false"
     );
-    let f2 = crate::pes::PesSource::read(&mut s).unwrap().unwrap();
+    let f2 = crate::pes::FrameSource::read(&mut s).unwrap().unwrap();
     assert!(
         !f2.keyframe,
         "BlockGroup B-frame must read back keyframe=false"
@@ -109,12 +109,12 @@ fn keyframe_survives_roundtrip_for_simple_blocks() {
     let data = muxer.writer.into_inner();
 
     let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
-    let f0 = crate::pes::PesSource::read(&mut s).unwrap().unwrap();
+    let f0 = crate::pes::FrameSource::read(&mut s).unwrap().unwrap();
     assert!(
         f0.keyframe,
         "SimpleBlock keyframe must read back keyframe=true"
     );
-    let f1 = crate::pes::PesSource::read(&mut s).unwrap().unwrap();
+    let f1 = crate::pes::FrameSource::read(&mut s).unwrap().unwrap();
     assert!(
         !f1.keyframe,
         "SimpleBlock non-keyframe must read back keyframe=false"
@@ -151,28 +151,28 @@ fn mkvstream_preserves_video_keyframe_after_audio_preroll() {
     // 5 audio frames arrive first (realistic pre-video buffering).
     for i in 0..5u32 {
         let f = pes_frame(1, i as i64 * 32_000_000, false, vec![0xCC; 768]);
-        crate::pes::PesSink::write(&mut s, &f).unwrap();
+        crate::pes::FrameSink::write(&mut s, &f).unwrap();
     }
     // Then the true video keyframe — duration-bearing, as MPEG-2 always is,
     // so it is written as a BlockGroup (where the keyframe bit is reserved).
-    let vf = crate::pes::PesFrame {
+    let vf = crate::pes::Frame {
         duration_ns: Some(33_366_667),
         ..pes_frame(0, 0, true, vec![0xAA; 188_459])
     };
-    crate::pes::PesSink::write(&mut s, &vf).unwrap();
-    crate::pes::PesSink::finish(&mut s).unwrap();
+    crate::pes::FrameSink::write(&mut s, &vf).unwrap();
+    crate::pes::FrameSink::finish(&mut s).unwrap();
     drop(s);
 
     let f = std::fs::File::open(&path).unwrap();
     let mut r = crate::mux::mkvstream::MkvStream::open(f).unwrap();
-    let f0 = crate::pes::PesSource::read(&mut r).unwrap().unwrap();
+    let f0 = crate::pes::FrameSource::read(&mut r).unwrap().unwrap();
     assert_eq!(f0.track, 0, "first readback frame must be track 0 (video)");
     assert!(
         f0.keyframe,
         "video keyframe written with 5 audio frames ahead of it must read back keyframe=true"
     );
     for i in 0..5 {
-        let audio = crate::pes::PesSource::read(&mut r)
+        let audio = crate::pes::FrameSource::read(&mut r)
             .unwrap()
             .expect("buffered audio must survive");
         assert_eq!(audio.track, 1);
@@ -180,7 +180,7 @@ fn mkvstream_preserves_video_keyframe_after_audio_preroll() {
         assert_eq!(audio.data, vec![0xCC; 768]);
     }
     assert!(
-        crate::pes::PesSource::read(&mut r).unwrap().is_none(),
+        crate::pes::FrameSource::read(&mut r).unwrap().is_none(),
         "trigger frame must not be duplicated"
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -2067,7 +2067,7 @@ fn cue_count_equals_cluster_count_blockgroup_vfr() {
     let mut parser = Mpeg2Parser::new();
     let field_ns = 1_000_000_000i64 * 1001 / 30000 / 2;
     let frame_ns = 2 * field_ns;
-    let mut frames: Vec<crate::mux::codec::Frame> = Vec::new();
+    let mut frames: Vec<crate::mux::codec::AccessUnit> = Vec::new();
     // 80 GOPs × 12 frames ≈ 32 s of video — well past the 2 s cluster span,
     // so many clusters open and every one must carry a cue.
     let gop_len = 12u16;
@@ -2354,11 +2354,15 @@ fn application_stamp_width_preserves_frames_and_seek_offsets() {
         }
         let mut source = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
         for (_, keyframe, expected) in frames {
-            let frame = crate::pes::PesSource::read(&mut source).unwrap().unwrap();
+            let frame = crate::pes::FrameSource::read(&mut source).unwrap().unwrap();
             assert_eq!(frame.keyframe, keyframe);
             assert_eq!(frame.data, expected);
         }
-        assert!(crate::pes::PesSource::read(&mut source).unwrap().is_none());
+        assert!(
+            crate::pes::FrameSource::read(&mut source)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -2456,7 +2460,7 @@ fn no_tags_voids_their_seekhead_entry() {
             .all(|(id, _)| *id != ebml::TAGS)
     );
     let mut source = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
-    let frame = crate::pes::PesSource::read(&mut source).unwrap().unwrap();
+    let frame = crate::pes::FrameSource::read(&mut source).unwrap().unwrap();
     assert_eq!(frame.data, vec![0xAAu8; 16]);
 }
 
@@ -3402,7 +3406,7 @@ fn dolby_vision_config_high_level_sets_byte2_low_bit() {
 
 #[test]
 fn muxed_frames_round_trip_through_reader() {
-    use crate::pes::PesSource as _;
+    use crate::pes::FrameSource as _;
     let tracks = [make_video_track(), make_audio_track()];
     // Two video keyframes + interleaved audio, all within one cluster.
     let frames = vec![
@@ -5233,7 +5237,7 @@ impl Seek for SharedBuf {
 // declared A_AC3 / S_HDMV/PGS / V_MPEG2; the mappable tracks keep their frames.
 #[test]
 fn mkv_stream_leaves_out_unmappable_codecs() {
-    use crate::pes::{PesSink as _, PesSource as _};
+    use crate::pes::{FrameSink as _, FrameSource as _};
     let audio = |codec| crate::disc::Stream::Audio(parts::audio_stream(0x1100, codec));
     let sub = |codec| crate::disc::Stream::Subtitle(parts::subtitle_stream(0x1200, codec));
     let mut v = uhd_video(HdrFormat::Sdr, ColorSpace::Bt709);
@@ -5643,7 +5647,7 @@ fn cluster_sizes_are_unknown_until_finish_then_exact_and_seekable() {
     assert!(fields.iter().all(|(_, f)| *f == UNKNOWN_SIZE));
     let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(cut.clone())).unwrap();
     let mut read = 0u64;
-    while crate::pes::PesSource::read(&mut s).unwrap().is_some() {
+    while crate::pes::FrameSource::read(&mut s).unwrap().is_some() {
         read += 1;
     }
     assert_eq!(read, written, "a cut-short file reads back whole");
@@ -5745,7 +5749,7 @@ fn vc1_vfw_blocks_carry_decode_order_timestamps_and_read_back_their_pts() {
 
     let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data)).unwrap();
     let mut back = Vec::new();
-    while let Some(f) = crate::pes::PesSource::read(&mut s).unwrap() {
+    while let Some(f) = crate::pes::FrameSource::read(&mut s).unwrap() {
         back.push(f.pts);
     }
     assert_eq!(back.len(), slots.len());
@@ -5800,7 +5804,7 @@ fn mux_stamped(
 fn read_back_pts(data: &[u8], track: usize) -> Vec<i64> {
     let mut s = crate::mux::mkvstream::MkvStream::open(Cursor::new(data.to_vec())).unwrap();
     let mut out = Vec::new();
-    while let Some(f) = crate::pes::PesSource::read(&mut s).unwrap() {
+    while let Some(f) = crate::pes::FrameSource::read(&mut s).unwrap() {
         if f.track == track {
             out.push(f.pts);
         }
@@ -6033,10 +6037,10 @@ fn the_default_audio_language_option_reaches_the_output_file() {
     for i in 0..10i64 {
         for track in 0..2 {
             let frame = pes_frame(track, i * 32_000_000, true, AC3_2_0.to_vec());
-            crate::pes::PesSink::write(&mut s, &frame).unwrap();
+            crate::pes::FrameSink::write(&mut s, &frame).unwrap();
         }
     }
-    crate::pes::PesSink::finish(&mut s).unwrap();
+    crate::pes::FrameSink::finish(&mut s).unwrap();
     drop(s);
 
     let defaults = |lang: Option<&str>| -> Vec<bool> {

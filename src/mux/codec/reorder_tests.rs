@@ -1,8 +1,8 @@
 use super::*;
 use crate::mux::codec::coding::PictureInfo;
 
-fn frame(ctype: CodingType, keyframe: bool) -> Frame {
-    Frame {
+fn frame(ctype: CodingType, keyframe: bool) -> AccessUnit {
+    AccessUnit {
         keyframe,
         coding: Some(PictureInfo::coding_type_only(ctype)),
         ..Default::default()
@@ -231,7 +231,7 @@ fn held_frames_do_not_keep_oversized_buffers() {
 }
 
 // GOPs of one I and `len - 1` P pictures, each anchored at its I, flushed at the end.
-fn run_anchored(gops: &[(usize, i64)]) -> Vec<Frame> {
+fn run_anchored(gops: &[(usize, i64)]) -> Vec<AccessUnit> {
     use CodingType::*;
     let mut r = SparsePtsReorder::new();
     let mut out = Vec::new();

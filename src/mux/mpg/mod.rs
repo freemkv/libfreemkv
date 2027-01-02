@@ -1,5 +1,5 @@
 //! `mpg://`: an ISO/IEC 13818-1 program stream written from the PES IR (mpg-output-design
-//! v5 §2, L2), one more `PesSink`.
+//! v5 §2, L2), one more `FrameSink`.
 //!
 //! The pack layer is regenerated: packs, SCR, mux rate, system header, PSM, PES headers
 //! and DTS. ES bytes are kept (DVD LPCM is re-packed losslessly, G8); PTS is kept exactly,
@@ -24,7 +24,7 @@ use pstd::{Au, BufferSpec, Mux, Payload, PstdCounters, StreamSpec};
 use crate::disc::{Codec, DiscTitle, Stream as DiscStream};
 use crate::mux::codec::ns_to_ticks;
 use crate::mux::decode_ts::{DtsCounters, DtsDeriver};
-use crate::pes::{PesFrame, PesSink};
+use crate::pes::{Frame, FrameSink};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 
@@ -699,12 +699,12 @@ impl<W: Write + Send> MpgSink<W> {
     }
 }
 
-impl<W: Write + Send> PesSink for MpgSink<W> {
-    fn write(&mut self, frame: &PesFrame) -> io::Result<()> {
+impl<W: Write + Send> FrameSink for MpgSink<W> {
+    fn write(&mut self, frame: &Frame) -> io::Result<()> {
         self.write_frame(frame, None)
     }
 
-    fn write_owned(&mut self, mut frame: PesFrame) -> io::Result<()> {
+    fn write_owned(&mut self, mut frame: Frame) -> io::Result<()> {
         let data = std::mem::take(&mut frame.data);
         self.write_frame(&frame, Some(data))
     }
@@ -738,7 +738,7 @@ impl<W: Write + Send> PesSink for MpgSink<W> {
 impl<W: Write + Send> MpgSink<W> {
     // One frame; `owned` is its payload when the caller gave it up (then `frame.data` is
     // empty and is not read), so a kept frame is moved, not cloned.
-    fn write_frame(&mut self, frame: &PesFrame, mut owned: Option<Vec<u8>>) -> io::Result<()> {
+    fn write_frame(&mut self, frame: &Frame, mut owned: Option<Vec<u8>>) -> io::Result<()> {
         if self.ended.is_some() {
             return Err(crate::error::Error::StreamClosed.into());
         }

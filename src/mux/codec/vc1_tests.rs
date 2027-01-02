@@ -1,8 +1,8 @@
 use super::*;
-use crate::mux::ts::PesPacket;
+use crate::mux::ts::Packet;
 use crate::test_util::parts::pes_packet;
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1011, pts, data)
 }
 
@@ -81,7 +81,7 @@ fn vc1_ps_reorder_is_installed_and_flush_drains_its_frames() {
             (pic(0x80), None),                                 // B
         ]
     };
-    let feed = |reorder: bool| -> (Vec<Frame>, Vec<Frame>) {
+    let feed = |reorder: bool| -> (Vec<AccessUnit>, Vec<AccessUnit>) {
         let mut p = Vc1Parser::new().with_ps_reorder(reorder);
         let mut during = Vec::new();
         // Two GOPs; the second anchor is 5 frames later (90 kHz: 5 x 3750).
@@ -530,7 +530,7 @@ fn pts_preferred_over_dts() {
     data.extend_from_slice(&[0x00, 0x00, 0x01, SC_FRAME]);
     data.extend_from_slice(&[0x55, 0x66]);
 
-    let pes = PesPacket {
+    let pes = Packet {
         source: None,
         pid: 0x1011,
         pts: Some(180000), // presentation
@@ -767,7 +767,7 @@ fn entry_point_without_frame_or_seq_header_emits_no_frame() {
 fn vc1_dts_fallback_and_zero_default() {
     // PTS absent → DTS used; both absent → 0.
     let mut parser = Vc1Parser::new();
-    let pes = PesPacket {
+    let pes = Packet {
         dts: Some(90000),
         ..pes_packet(0x1011, None, vec![0x00, 0x00, 0x01, SC_FRAME, 0x55])
     };
@@ -1075,7 +1075,7 @@ fn au_is_reference_does_not_guess_without_a_picture_or_a_sequence_header() {
 }
 
 // One PS-reordered GOP of `pictures` after a sequence and entry-point header, PTS on the first.
-fn reorder_gop(seq: [u8; 10], pictures: [u8; 4], pts: i64) -> Vec<PesPacket> {
+fn reorder_gop(seq: [u8; 10], pictures: [u8; 4], pts: i64) -> Vec<Packet> {
     let ep = [0x00, 0x00, 0x01, SC_ENTRY_POINT, 0x40, 0x00];
     pictures
         .into_iter()
@@ -1091,9 +1091,9 @@ fn reorder_gop(seq: [u8; 10], pictures: [u8; 4], pts: i64) -> Vec<PesPacket> {
         .collect()
 }
 
-fn ps_reordered(pes: &[PesPacket]) -> Vec<Frame> {
+fn ps_reordered(pes: &[Packet]) -> Vec<AccessUnit> {
     let mut p = Vc1Parser::new().with_ps_reorder(true);
-    let mut out: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let mut out: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     out.extend(p.flush());
     out
 }
@@ -1189,7 +1189,7 @@ fn a_gap_on_a_pes_without_a_frame_marks_the_next_frame() {
         make_pes(vec![0x00, 0x00, 0x01, SC_FRAME, 0x00], Some(3750)),
     ];
     let mut p = Vc1Parser::new();
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(f.len(), 2);
     assert!(f[1].discontinuity);
 }
@@ -1208,7 +1208,7 @@ fn a_frame_without_a_timestamp_repeats_the_last_one() {
 #[test]
 fn ps_reorder_still_drops_undecodable_leading_pictures() {
     use super::super::coding::CodingType;
-    let pes: Vec<PesPacket> = entry_gop(false, false)
+    let pes: Vec<Packet> = entry_gop(false, false)
         .into_iter()
         .enumerate()
         .map(|(i, au)| make_pes(au, (i == 0).then_some(0)))
@@ -1239,7 +1239,7 @@ fn headers_in_their_own_pes_open_the_next_picture() {
             last,
         ];
         let mut p = Vc1Parser::new();
-        let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+        let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
         assert_eq!(f.len(), 3, "gap {gap}");
         assert_eq!(f[2].data, want, "gap {gap}");
         assert_eq!(f[2].keyframe, !gap, "gap {gap}");

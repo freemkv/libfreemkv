@@ -393,8 +393,8 @@ impl MkvStream {
     }
 }
 
-impl crate::pes::PesSource for MkvStream {
-    fn read(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+impl crate::pes::FrameSource for MkvStream {
+    fn read(&mut self) -> io::Result<Option<crate::pes::Frame>> {
         let read = self.read_ordered()?;
         // A damaged file that gave no frame must not pass for an empty title.
         if read.is_none()
@@ -458,12 +458,12 @@ impl crate::pes::PesSource for MkvStream {
     }
 }
 
-impl crate::pes::PesSink for MkvStream {
-    fn write(&mut self, frame: &crate::pes::PesFrame) -> io::Result<()> {
+impl crate::pes::FrameSink for MkvStream {
+    fn write(&mut self, frame: &crate::pes::Frame) -> io::Result<()> {
         self.write_frame(Cow::Borrowed(frame))
     }
 
-    fn write_owned(&mut self, frame: crate::pes::PesFrame) -> io::Result<()> {
+    fn write_owned(&mut self, frame: crate::pes::Frame) -> io::Result<()> {
         self.write_frame(Cow::Owned(frame))
     }
 

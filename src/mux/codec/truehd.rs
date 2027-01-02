@@ -12,7 +12,7 @@
 
 use super::crc::crc16_mlp;
 use super::dropgate::DropTally;
-use super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use super::{AccessUnit, CodecParser, Packet, pts_to_ns};
 use crate::bytes::{be16, be32, le16};
 use crate::mux::timeline::DISCONTINUITY_BACKSTEP_NS;
 
@@ -245,7 +245,7 @@ impl TrueHdParser {
     }
 
     // Emit or drop every unit at the buffer front. `eos`: no more data is coming for it.
-    fn take_units(&mut self, eos: bool, frames: &mut Vec<Frame>) {
+    fn take_units(&mut self, eos: bool, frames: &mut Vec<AccessUnit>) {
         let most = frames.len() + MAX_UNITS_PER_CALL;
         loop {
             if self.acc.len() < 4 {
@@ -474,12 +474,12 @@ impl TrueHdParser {
             match verdict {
                 Ok(keyframe) => {
                     self.tally.record_kept();
-                    frames.push(Frame {
+                    frames.push(AccessUnit {
                         source: au_src,
                         pts_ns: pts,
                         keyframe,
                         data: au,
-                        ..Frame::default()
+                        ..AccessUnit::default()
                     });
                 }
                 Err(DropReason::Resync) => self.record_resync_drop(pts, bytes),
@@ -641,11 +641,11 @@ fn mlp_parity_ok(au: &[u8], header_size: usize, substr_header_size: usize) -> bo
 }
 
 impl CodecParser for TrueHdParser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         super::parse_cloned(self, pes)
     }
 
-    fn parse_into(&mut self, pes: PesPacket, frames: &mut Vec<Frame>) {
+    fn parse_into(&mut self, pes: Packet, frames: &mut Vec<AccessUnit>) {
         // B1: a concealed/lost gap means the buffered TrueHD AU is TRUNCATED.
         // Splicing post-gap bytes onto it corrupts framing; drop the partial so
         // PTS re-seeds from the post-gap PES. Handled before the empty-data guard (defensive).
@@ -710,7 +710,7 @@ impl CodecParser for TrueHdParser {
         self.take_units(false, frames);
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         let mut frames = Vec::new();
         self.take_units(true, &mut frames);
         // A unit that never completed: cut short, or with a false length over others.

@@ -11,7 +11,7 @@
 use super::crc::crc16_ansi;
 use super::pesbuf::{MAX_BUFFERED_BYTES, PesBuf};
 use super::startcode::BitReader;
-use super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use super::{AccessUnit, CodecParser, Packet, pts_to_ns};
 
 // Sample rates by fscod (0=48kHz, 1=44.1kHz, 2=32kHz). fscod=3 is reserved in AC-3 / signals
 // E-AC-3 "fscod2".
@@ -248,7 +248,7 @@ impl Ac3Parser {
     }
 
     // `behind`: bytes no unit owns follow this one.
-    fn close(&mut self, acc: &PesBuf, au: &PendingAu, behind: bool, out: &mut Vec<Frame>) {
+    fn close(&mut self, acc: &PesBuf, au: &PendingAu, behind: bool, out: &mut Vec<AccessUnit>) {
         // A unit cut short by lost bytes does not replace the measure.
         let short = behind && self.last_good.is_some_and(|g| au.exts < g.exts);
         if !short {
@@ -292,7 +292,7 @@ impl Ac3Parser {
         acc: &PesBuf,
         own: Option<PtsAnchor>,
         at_eos: bool,
-    ) -> (Vec<Frame>, usize) {
+    ) -> (Vec<AccessUnit>, usize) {
         let data = acc.as_slice();
         let mut frames = Vec::new();
         let mut pos = 0usize;
@@ -586,7 +586,7 @@ impl Ac3Parser {
 
     // Emit what the carry-over holds complete (at EOS, or before a gap) and discard the rest: a
     // partial frame there is never spliced onto later bytes.
-    fn drain_tail(&mut self) -> Vec<Frame> {
+    fn drain_tail(&mut self) -> Vec<AccessUnit> {
         let acc = std::mem::replace(&mut self.acc, PesBuf::with_capacity(4096));
         let cut_before = self.core_only;
         let (frames, keep_from) = self.scan_access_units(&acc, None, true);
@@ -680,7 +680,7 @@ fn close_access_unit(
     tally: &mut super::dropgate::DropTally,
     acc: &PesBuf,
     au: &PendingAu,
-    out: &mut Vec<Frame>,
+    out: &mut Vec<AccessUnit>,
 ) {
     let data = acc.as_slice();
     if let Some(reason) = au.drop_reason {
@@ -693,7 +693,7 @@ fn close_access_unit(
         return;
     }
     tally.record_kept();
-    out.push(Frame {
+    out.push(AccessUnit {
         // The packet covering this unit's FIRST byte — which is the packet its
         // PTS came from too, when the unit began in an earlier PES.
         source: acc.facts_at(au.start).source,
@@ -701,7 +701,7 @@ fn close_access_unit(
         keyframe: true,
         data: data[au.start..au.end].to_vec(),
         duration_ns: Some(au.duration_ns),
-        ..Frame::default()
+        ..AccessUnit::default()
     });
 }
 
@@ -762,7 +762,7 @@ fn ac3_drop_reason(
 }
 
 impl CodecParser for Ac3Parser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         // B1: packets were lost before this PES. A complete unit still held is emitted; a
         // truncated one is dropped, never joined to post-gap bytes.
         let mut frames = if pes.discontinuity {
@@ -832,7 +832,7 @@ impl CodecParser for Ac3Parser {
         frames
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         let out = self.drain_tail();
         if self.core_only > 0 {
             tracing::warn!(target: "mux", "ac3: {} access unit(s) kept without their extension substreams: the data was damaged", self.core_only);

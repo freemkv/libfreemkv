@@ -59,7 +59,7 @@ fn ns_to_ticks_rounds_to_nearest_signed() {
     );
 }
 
-fn pes(pts: Option<i64>, data: Vec<u8>) -> PesPacket {
+fn pes(pts: Option<i64>, data: Vec<u8>) -> Packet {
     pes_packet(0x1011, pts, data)
 }
 

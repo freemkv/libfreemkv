@@ -3,7 +3,7 @@
 //! The inverse of the writer in [`super`]: parse `moov`/`trak`/`stbl`, rebuild a
 //! [`DiscTitle`] and each track's sample tables (offset/size/timing/sync from
 //! `stsc`+`stco`/`co64`+`stsz`, `stts`+`ctts`, `stss`), then stream each sample
-//! out as a [`PesFrame`] in decode order. Video NALs are length-prefixed in MP4,
+//! out as a [`Frame`] in decode order. Video NALs are length-prefixed in MP4,
 //! so `mp4://` → any sink needs no reframing.
 //!
 //! Scope: progressive MP4 (`moov` + `mdat`); fragmented MP4 (`moof`, samples in
@@ -16,7 +16,7 @@ use crate::disc::{
 };
 use crate::labels::LabelPurpose;
 use crate::mux::mkvstream::{color_space_from_primaries, hdr_from_transfer};
-use crate::pes::{PesFrame, PesSource};
+use crate::pes::{Frame, FrameSource};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Display;
@@ -237,7 +237,7 @@ impl Plan {
 }
 
 // Tracks and tables the reader could not take as written, surfaced through
-// `PesSource::errors` / `lost_bytes`.
+// `FrameSource::errors` / `lost_bytes`.
 #[derive(Default)]
 struct Damage {
     errors: u64,
@@ -251,7 +251,7 @@ impl Damage {
     }
 }
 
-/// MP4 reader: a [`PesSource`] that emits a file's samples as PES frames.
+/// MP4 reader: a [`FrameSource`] that emits a file's samples as PES frames.
 /// Generic over the backing reader so it works over a `File` (the `mp4://`
 /// source) or an in-memory `Cursor` (round-trip tests).
 pub struct Mp4Reader<R: Read + Seek> {
@@ -787,8 +787,8 @@ fn declared_bytes(stbl: &[u8], file_len: u64) -> u64 {
     total.min(file_len)
 }
 
-impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
-    fn read(&mut self) -> io::Result<Option<PesFrame>> {
+impl<R: Read + Seek + Send> FrameSource for Mp4Reader<R> {
+    fn read(&mut self) -> io::Result<Option<Frame>> {
         let s = loop {
             match self.plan.pop(&self.tracks) {
                 Some(s) if s.readable(self.file_len) => break s,
@@ -803,7 +803,7 @@ impl<R: Read + Seek + Send> PesSource for Mp4Reader<R> {
         self.file.seek(SeekFrom::Start(s.offset))?;
         let mut data = vec![0u8; s.size as usize];
         self.file.read_exact(&mut data)?;
-        Ok(Some(PesFrame {
+        Ok(Some(Frame {
             discard_padding_ns: 0,
             track: s.track,
             pts: s.pts_ns,

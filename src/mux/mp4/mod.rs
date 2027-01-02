@@ -14,7 +14,7 @@ use crate::mux::hevc::{KeyLoss, cut_tail, nal_length_size};
 use crate::mux::timeline::{
     DISCONTINUITY_BACKSTEP_NS, FORWARD_JUMP_NS, JUMP_PICTURES, JUMP_RETURN_NS,
 };
-use crate::pes::{PesFrame, PesSink};
+use crate::pes::{Frame, FrameSink};
 use std::io::{self, Seek, SeekFrom, Write};
 
 mod audio;
@@ -572,8 +572,8 @@ impl<W: Write + Seek> Mp4Sink<W> {
     }
 }
 
-impl<W: Write + Seek + Send> PesSink for Mp4Sink<W> {
-    fn write(&mut self, frame: &PesFrame) -> io::Result<()> {
+impl<W: Write + Seek + Send> FrameSink for Mp4Sink<W> {
+    fn write(&mut self, frame: &Frame) -> io::Result<()> {
         if self.ended.is_some() {
             return Err(crate::error::Error::StreamClosed.into());
         }

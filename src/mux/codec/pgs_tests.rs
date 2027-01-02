@@ -6,7 +6,7 @@ use super::*;
 use crate::disc::Codec;
 use crate::mux::mkv::{MkvMuxer, MkvTrack};
 use crate::mux::mkvstream::MkvStream;
-use crate::pes::{PesFrame, PesSource, SourcePos};
+use crate::pes::{Frame, FrameSource, SourcePos};
 use crate::test_util::parts::{pes_frame, pes_packet, subtitle_stream};
 use std::io::Cursor;
 use std::path::Path;
@@ -57,7 +57,7 @@ fn clear(number: u16) -> Vec<u8> {
     [pcs(0, false, number), window(), end()].concat()
 }
 
-fn packet(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn packet(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1200, pts, data)
 }
 
@@ -65,7 +65,7 @@ fn subtitle_track() -> MkvTrack {
     MkvTrack::subtitle(&subtitle_stream(0x1200, Codec::Pgs))
 }
 
-fn mux(frames: &[Frame]) -> Vec<u8> {
+fn mux(frames: &[AccessUnit]) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
     let mut muxer = MkvMuxer::new(&mut bytes, &[subtitle_track()], None, 0.0, &[]).unwrap();
     for frame in frames {
@@ -84,7 +84,7 @@ fn mux(frames: &[Frame]) -> Vec<u8> {
     bytes.into_inner()
 }
 
-fn read_mkv(bytes: Vec<u8>) -> Vec<PesFrame> {
+fn read_mkv(bytes: Vec<u8>) -> Vec<Frame> {
     let mut reader = MkvStream::open(Cursor::new(bytes)).unwrap();
     let mut frames = Vec::new();
     while let Some(frame) = reader.read().unwrap() {
@@ -93,7 +93,7 @@ fn read_mkv(bytes: Vec<u8>) -> Vec<PesFrame> {
     frames
 }
 
-fn sparse_sequence() -> Vec<Frame> {
+fn sparse_sequence() -> Vec<AccessUnit> {
     let mut parser = PgsParser::new();
     let mut frames = Vec::new();
     for (start, number) in [(180, 0), (3780, 2)] {
@@ -515,15 +515,13 @@ fn two_subtitle_tracks_keep_independent_clear_times_and_forced_flags_in_mkv() {
 fn pes_wire_roundtrip_preserves_clear_payload_and_zero_duration() {
     let original = sparse_sequence();
     for frame in original {
-        let pes = PesFrame {
+        let pes = Frame {
             duration_ns: frame.duration_ns,
             ..pes_frame(2, frame.pts_ns, true, frame.data.clone())
         };
         let mut wire = Vec::new();
         pes.serialize(&mut wire).unwrap();
-        let result = PesFrame::deserialize(&mut wire.as_slice())
-            .unwrap()
-            .unwrap();
+        let result = Frame::deserialize(&mut wire.as_slice()).unwrap().unwrap();
         assert_eq!(result.track, 2);
         assert_eq!(result.pts, frame.pts_ns);
         assert_eq!(result.data, frame.data);

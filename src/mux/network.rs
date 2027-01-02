@@ -382,11 +382,11 @@ fn ensure_header_written(
     Ok(())
 }
 
-impl crate::pes::PesSource for NetworkStream {
-    fn read(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+impl crate::pes::FrameSource for NetworkStream {
+    fn read(&mut self) -> io::Result<Option<crate::pes::Frame>> {
         match &mut self.mode {
             Mode::Read { reader, meta } => {
-                crate::pes::PesFrame::deserialize_ext(reader, meta.frame_padding)
+                crate::pes::Frame::deserialize_ext(reader, meta.frame_padding)
                     .map_err(|e| reader.get_ref().get_ref().halted_or(e))
             }
             _ => Err(crate::error::Error::StreamWriteOnly.into()),
@@ -410,8 +410,8 @@ impl crate::pes::PesSource for NetworkStream {
     }
 }
 
-impl crate::pes::PesSink for NetworkStream {
-    fn write(&mut self, frame: &crate::pes::PesFrame) -> io::Result<()> {
+impl crate::pes::FrameSink for NetworkStream {
+    fn write(&mut self, frame: &crate::pes::Frame) -> io::Result<()> {
         match &mut self.mode {
             Mode::Write {
                 writer,

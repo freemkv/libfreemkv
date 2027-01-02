@@ -1,8 +1,8 @@
 //! `PipelinedPesStream` — the read-side of the freemkv mux highway.
 //!
 //! Given the demux thread's batches and a set of codec
-//! parsers, this struct implements [`crate::pes::PesSource`] by running codec
-//! parse on the caller's thread and emitting `PesFrame`s one at a time.
+//! parsers, this struct implements [`crate::pes::FrameSource`] by running codec
+//! parse on the caller's thread and emitting `Frame`s one at a time.
 //!
 //! ```text
 //! Thread A: read + decrypt    (sector::prefetched)
@@ -12,9 +12,9 @@
 
 use super::codec::CodecParser;
 use super::demux_thread::DemuxBatch;
-use super::ts::PesPacket;
+use super::ts::Packet;
 use crate::disc::DiscTitle;
-use crate::pes::{PesFrame, PesSource};
+use crate::pes::{Frame, FrameSource};
 use crate::sector::prefetched::PrefetchShell;
 use crossbeam_channel::Receiver;
 use std::io;
@@ -22,7 +22,7 @@ use std::io;
 // Most video bytes on another `stream_id`, with none on the routed one, before it is followed.
 const OTHER_VIDEO_RUN: usize = 1024 * 1024;
 
-/// [`PesSource`] over the demuxed transport or program stream batches of the read thread,
+/// [`FrameSource`] over the demuxed transport or program stream batches of the read thread,
 /// running codec parse on the caller's thread.
 pub struct PipelinedPesStream {
     title: DiscTitle,
@@ -35,9 +35,9 @@ pub struct PipelinedPesStream {
     /// Dropping this stream joins the read thread.
     _read_thread: PrefetchShell,
 
-    pending_frames: std::collections::VecDeque<PesFrame>,
+    pending_frames: std::collections::VecDeque<Frame>,
     /// One PES's parsed frames, reused for every PES (`CodecParser::parse_into`).
-    parsed: Vec<super::codec::Frame>,
+    parsed: Vec<super::codec::AccessUnit>,
     eof: bool,
     // The terminal read error (kind, rendered code), repeated by every later read.
     failed: Option<(io::ErrorKind, String)>,
@@ -121,8 +121,8 @@ pub(super) fn stream_codec(s: &crate::disc::Stream) -> crate::disc::Codec {
     }
 }
 
-fn au_to_pes(pid: u16, au: super::au_assembly::AssembledAu) -> PesPacket {
-    PesPacket {
+fn au_to_pes(pid: u16, au: super::au_assembly::AssembledAu) -> Packet {
+    Packet {
         source: au.source,
         pid,
         pts: au.pts,
@@ -133,8 +133,8 @@ fn au_to_pes(pid: u16, au: super::au_assembly::AssembledAu) -> PesPacket {
 }
 
 // `ctx.diag.skip_parse`: one PES as one frame, past the codec parser.
-fn unparsed_frame(track: usize, pts: Option<i64>, data: Vec<u8>) -> PesFrame {
-    PesFrame {
+fn unparsed_frame(track: usize, pts: Option<i64>, data: Vec<u8>) -> Frame {
+    Frame {
         discard_padding_ns: 0,
         coding: None,
         source: None,
@@ -154,7 +154,7 @@ fn gate_admits(
     pid: u16,
     is_video: bool,
     anchor: bool,
-    frame: &super::codec::Frame,
+    frame: &super::codec::AccessUnit,
 ) -> bool {
     let Some(gate) = gate else { return true };
     let (was_armed, dropped) = (gate.is_armed(), gate.dropped_in_run());
@@ -354,7 +354,7 @@ impl PipelinedPesStream {
         Some(*track)
     }
 
-    fn consume_ts(&mut self, packets: Vec<PesPacket>) {
+    fn consume_ts(&mut self, packets: Vec<Packet>) {
         for pes in packets {
             let Some(track) = self.track_of(pes.pid) else {
                 continue;
@@ -369,7 +369,7 @@ impl PipelinedPesStream {
     }
 
     // Parse one PES and queue its frames, past the B1 gate when `gated`.
-    fn parse_pes(&mut self, track: usize, gated: bool, pes: PesPacket) {
+    fn parse_pes(&mut self, track: usize, gated: bool, pes: Packet) {
         let pid = pes.pid;
         if let Some((_, parser)) = self.parsers.iter_mut().find(|(p, _)| *p == pid) {
             parser.parse_into(pes, &mut self.parsed);
@@ -388,7 +388,7 @@ impl PipelinedPesStream {
             let anchor = is_mvc && super::resync::mvc_anchor(&frame.data);
             if gate_admits(gate, track, pid, is_video, anchor, &frame) {
                 self.pending_frames
-                    .push_back(PesFrame::from_codec_frame(track, frame));
+                    .push_back(Frame::from_codec_frame(track, frame));
             }
         }
     }
@@ -476,9 +476,9 @@ impl PipelinedPesStream {
                 continue;
             }
             // Carry the PS demuxer's byte-exact source stamp through to the codec parser
-            // as the TS path does — provenance must survive the PsPacket → PesPacket seam
+            // as the TS path does — provenance must survive the PsPacket → Packet seam
             // so the frame's `source` reaches the mux/index (FVI `src`), never rebuilt.
-            let mut pes = PesPacket {
+            let mut pes = Packet {
                 source: ps.source,
                 pid,
                 pts: ps.pts.map(|p| p as i64),
@@ -533,7 +533,7 @@ impl PipelinedPesStream {
 }
 
 impl PipelinedPesStream {
-    fn read_frame(&mut self) -> io::Result<Option<PesFrame>> {
+    fn read_frame(&mut self) -> io::Result<Option<Frame>> {
         if let Some(frame) = self.pending_frames.pop_front() {
             return Ok(Some(frame));
         }
@@ -582,7 +582,7 @@ impl PipelinedPesStream {
                         // final fragment (last AU has no following boundary); THEN drain
                         // the parser's own buffer (MPEG-2 final GOP, DTS-HD tail).
                         let tail = self.au_asm.get_mut(track).map(|a| a.flush());
-                        let mut tail: Vec<PesPacket> = (tail.into_iter().flatten())
+                        let mut tail: Vec<Packet> = (tail.into_iter().flatten())
                             .map(|au| au_to_pes(pid, au))
                             .collect();
                         if let Some(m) = self.field_merge.get_mut(track).and_then(Option::as_mut) {
@@ -616,8 +616,8 @@ impl PipelinedPesStream {
     }
 }
 
-impl PesSource for PipelinedPesStream {
-    fn read(&mut self) -> io::Result<Option<PesFrame>> {
+impl FrameSource for PipelinedPesStream {
+    fn read(&mut self) -> io::Result<Option<Frame>> {
         if let Some((kind, code)) = &self.failed {
             return Err(io::Error::new(*kind, code.clone()));
         }

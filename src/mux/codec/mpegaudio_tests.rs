@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_util::parts::pes_packet;
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
 }
 
@@ -234,7 +234,7 @@ fn free_format_size_is_relearned() {
         !p.parse(&make_pes(free_frame().repeat(3), Some(0)))
             .is_empty()
     );
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes(short(200).repeat(3), Some(900_000))
     };
@@ -285,7 +285,7 @@ fn high_rate_layer2_free_format_frames() {
 fn pending_free_format_frame_survives_a_discontinuity() {
     let mut p = MpegAudioParser::new();
     let mut f = p.parse(&make_pes(free_frame().repeat(2), Some(0)));
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes(free_frame().repeat(2), Some(900_000))
     };

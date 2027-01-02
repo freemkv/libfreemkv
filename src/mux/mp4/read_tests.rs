@@ -1,5 +1,5 @@
 use super::*;
-use crate::pes::PesSink as _;
+use crate::pes::FrameSink as _;
 use crate::test_util::parts::{audio_stream, pes_frame, video_stream};
 
 // A `len`-byte unit holding one whole length-prefixed NAL of `fill` bytes.
@@ -3073,7 +3073,7 @@ fn a_pcm_track_is_listed_without_indexing_its_frames() {
     let rd = open_moov(&[audio_trak(48_000), pcm].concat()).unwrap();
     assert_eq!(rd.info().streams.len(), 2);
     assert_eq!(rd.all_samples().len(), 1);
-    assert_eq!(crate::pes::PesSource::errors(&rd), 0);
+    assert_eq!(crate::pes::FrameSource::errors(&rd), 0);
 }
 
 #[test]
@@ -3091,7 +3091,7 @@ fn a_compact_size_table_is_bounded_by_the_file_size() {
     let file_len = mp4_box(b"moov", &trak).len();
     let rd = open_moov(&trak).unwrap();
     assert_eq!(rd.all_samples().len(), file_len / 4);
-    assert_eq!(crate::pes::PesSource::errors(&rd), 1);
+    assert_eq!(crate::pes::FrameSource::errors(&rd), 1);
 }
 
 #[test]
@@ -3605,7 +3605,7 @@ fn an_unreadable_first_sample_is_reported() {
 // The MKV reader's CodecPrivate caps apply: 16 MiB a track, 32 MiB in all.
 #[test]
 fn an_oversized_codec_configuration_is_left_out() {
-    use crate::pes::PesSource as _;
+    use crate::pes::FrameSource as _;
     let entry = |n: usize| visual_entry(1920, 1080, &mp4_box(b"avcC", &vec![0u8; n]));
     let stsd = |n: usize| stsd_with(b"avc1", &entry(n));
     let over = parse_stsd(&stsd((16 << 20) + 1)).unwrap();
@@ -3819,7 +3819,7 @@ fn a_damaged_box_ahead_of_colr_is_counted() {
         let children = [&mp4_box(b"hvcC", &[1; 23])[..], damaged, &colr].concat();
         let stsd = stsd_with(b"hvc1", &visual_entry(3840, 2160, &children));
         let trak = table_trak(b"vide", &stsd, &[10], &[0], &[(1, 1, 1)], &[(1, 1000)]);
-        crate::pes::PesSource::errors(&open_moov(&trak).unwrap())
+        crate::pes::FrameSource::errors(&open_moov(&trak).unwrap())
     };
     assert_eq!(errors(b"\x7F\xFF\xFF\xFFbtrt"), 1);
     assert_eq!(errors(b""), 0);

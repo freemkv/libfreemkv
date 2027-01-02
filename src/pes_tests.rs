@@ -2,7 +2,7 @@ use super::*;
 use crate::disc::DiscTitle;
 use crate::test_util::parts::pes_frame;
 
-fn make_frame(track: usize, pts: i64) -> PesFrame {
+fn make_frame(track: usize, pts: i64) -> Frame {
     pes_frame(
         track,
         pts,
@@ -14,13 +14,13 @@ fn make_frame(track: usize, pts: i64) -> PesFrame {
 /// Minimal in-memory `Stream` for trait-shape tests. `read` replays
 /// pre-seeded frames; `write` collects them.
 struct MockStream {
-    read_queue: std::vec::IntoIter<PesFrame>,
-    written: Vec<PesFrame>,
+    read_queue: std::vec::IntoIter<Frame>,
+    written: Vec<Frame>,
     title: DiscTitle,
 }
 
 impl MockStream {
-    fn new(read_frames: Vec<PesFrame>) -> Self {
+    fn new(read_frames: Vec<Frame>) -> Self {
         Self {
             read_queue: read_frames.into_iter(),
             written: Vec::new(),
@@ -29,8 +29,8 @@ impl MockStream {
     }
 }
 
-impl crate::pes::PesSource for MockStream {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for MockStream {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Ok(self.read_queue.next())
     }
 
@@ -39,8 +39,8 @@ impl crate::pes::PesSource for MockStream {
     }
 }
 
-impl crate::pes::PesSink for MockStream {
-    fn write(&mut self, frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for MockStream {
+    fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
         self.written.push(frame.clone());
         Ok(())
     }
@@ -89,13 +89,12 @@ fn frame_size_ceiling_enforced_on_write_and_read() {
     let mut header = vec![0u8; 22];
     header[18..22].copy_from_slice(&((MAX_FRAME_SIZE + 1) as u32).to_le_bytes());
     let err =
-        PesFrame::deserialize(&mut std::io::Cursor::new(header.clone())).expect_err("over ceiling");
+        Frame::deserialize(&mut std::io::Cursor::new(header.clone())).expect_err("over ceiling");
     assert!(err.to_string().contains(&code), "got: {err}");
 
     // Exactly at the ceiling passes the check and then hits the missing payload.
     header[18..22].copy_from_slice(&(MAX_FRAME_SIZE as u32).to_le_bytes());
-    let err =
-        PesFrame::deserialize(&mut std::io::Cursor::new(header)).expect_err("payload missing");
+    let err = Frame::deserialize(&mut std::io::Cursor::new(header)).expect_err("payload missing");
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
@@ -105,7 +104,7 @@ fn frame_roundtrips_through_bytes() {
     let mut buf = Vec::new();
     frame.serialize(&mut buf).expect("serialize");
     let mut cursor = std::io::Cursor::new(buf);
-    let got = PesFrame::deserialize(&mut cursor)
+    let got = Frame::deserialize(&mut cursor)
         .expect("deserialize")
         .expect("frame present");
     assert_eq!(got.track, frame.track);
@@ -113,13 +112,13 @@ fn frame_roundtrips_through_bytes() {
     assert_eq!(got.keyframe, frame.keyframe);
     assert_eq!(got.data, frame.data);
     // Next read is a clean EOF.
-    assert!(PesFrame::deserialize(&mut cursor).unwrap().is_none());
+    assert!(Frame::deserialize(&mut cursor).unwrap().is_none());
 }
 
 #[test]
 fn empty_input_is_clean_eof() {
     let mut cursor = std::io::Cursor::new(Vec::new());
-    assert!(PesFrame::deserialize(&mut cursor).unwrap().is_none());
+    assert!(Frame::deserialize(&mut cursor).unwrap().is_none());
 }
 
 #[test]
@@ -127,7 +126,7 @@ fn truncated_header_is_error_not_eof() {
     // A partial 22-byte header (here 5 bytes) must surface as an error,
     // not be swallowed as a graceful end of stream.
     let mut cursor = std::io::Cursor::new(vec![1u8, 2, 3, 4, 5]);
-    let err = PesFrame::deserialize(&mut cursor).expect_err("partial header must error");
+    let err = Frame::deserialize(&mut cursor).expect_err("partial header must error");
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
@@ -147,8 +146,8 @@ struct FailingWriteStream {
     title: DiscTitle,
 }
 
-impl crate::pes::PesSource for FailingWriteStream {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for FailingWriteStream {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Ok(None)
     }
 
@@ -157,8 +156,8 @@ impl crate::pes::PesSource for FailingWriteStream {
     }
 }
 
-impl crate::pes::PesSink for FailingWriteStream {
-    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for FailingWriteStream {
+    fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
     }
 
@@ -189,13 +188,13 @@ fn counting_stream_counts_successful_writes() {
 
 // ── New comprehensive tests ────────────────────────────────────────────────
 
-/// PesFrame serialize layout:
+/// Frame serialize layout:
 /// track(1) | pts(8 LE) | keyframe(1) | duration_ns(8 LE) | len(4 LE) | data.
 /// Mutation: using big-endian for pts changes bytes [1..9] and deserialization fails.
 #[test]
 fn serialize_wire_format_matches_spec() {
     // Wire format: [track(1)][pts_le(8)][keyframe(1)][duration_le(8)][len_le(4)][data...]
-    let frame = PesFrame {
+    let frame = Frame {
         duration_ns: Some(0xDEADBEEF_u64),
         ..pes_frame(2, 0x0102030405060708_i64, true, vec![0xAA, 0xBB, 0xCC])
     };
@@ -275,7 +274,7 @@ fn deserialize_round_trips_pts_boundaries() {
         let mut buf = Vec::new();
         frame.serialize(&mut buf).unwrap();
         let mut cursor = std::io::Cursor::new(buf);
-        let got = PesFrame::deserialize(&mut cursor).unwrap().unwrap();
+        let got = Frame::deserialize(&mut cursor).unwrap().unwrap();
         assert_eq!(got.pts, pts, "pts={pts} must survive round-trip");
     }
 }
@@ -289,7 +288,7 @@ fn deserialize_accepts_zero_length_data() {
     let mut buf = Vec::new();
     frame.serialize(&mut buf).unwrap();
     let mut cursor = std::io::Cursor::new(buf);
-    let got = PesFrame::deserialize(&mut cursor).unwrap().unwrap();
+    let got = Frame::deserialize(&mut cursor).unwrap().unwrap();
     assert_eq!(got.track, 3);
     assert!(
         got.data.is_empty(),
@@ -307,21 +306,21 @@ fn deserialize_duration_ns_roundtrips() {
     let mut buf = Vec::new();
     frame_none.serialize(&mut buf).unwrap();
     let mut cursor = std::io::Cursor::new(buf);
-    let got = PesFrame::deserialize(&mut cursor).unwrap().unwrap();
+    let got = Frame::deserialize(&mut cursor).unwrap().unwrap();
     assert!(
         got.duration_ns.is_none(),
         "None duration_ns must round-trip as None"
     );
 
     // Some(0) must survive — 0 is a valid zero-length duration, not the sentinel.
-    let frame_zero = PesFrame {
+    let frame_zero = Frame {
         duration_ns: Some(0),
         ..pes_frame(1, 1000, false, vec![4, 5])
     };
     let mut buf2 = Vec::new();
     frame_zero.serialize(&mut buf2).unwrap();
     let mut cursor2 = std::io::Cursor::new(buf2);
-    let got2 = PesFrame::deserialize(&mut cursor2).unwrap().unwrap();
+    let got2 = Frame::deserialize(&mut cursor2).unwrap().unwrap();
     assert_eq!(
         got2.duration_ns,
         Some(0),
@@ -329,14 +328,14 @@ fn deserialize_duration_ns_roundtrips() {
     );
 
     // Some(N) for a typical PGS duration (~3 seconds).
-    let frame_n = PesFrame {
+    let frame_n = Frame {
         duration_ns: Some(3_000_000_000),
         ..pes_frame(2, 5_000_000_000, false, vec![6])
     };
     let mut buf3 = Vec::new();
     frame_n.serialize(&mut buf3).unwrap();
     let mut cursor3 = std::io::Cursor::new(buf3);
-    let got3 = PesFrame::deserialize(&mut cursor3).unwrap().unwrap();
+    let got3 = Frame::deserialize(&mut cursor3).unwrap().unwrap();
     assert_eq!(
         got3.duration_ns,
         Some(3_000_000_000),
@@ -356,8 +355,8 @@ fn deserialize_two_sequential_frames() {
     f2.serialize(&mut buf).unwrap();
 
     let mut cursor = std::io::Cursor::new(buf);
-    let got1 = PesFrame::deserialize(&mut cursor).unwrap().unwrap();
-    let got2 = PesFrame::deserialize(&mut cursor).unwrap().unwrap();
+    let got1 = Frame::deserialize(&mut cursor).unwrap().unwrap();
+    let got2 = Frame::deserialize(&mut cursor).unwrap().unwrap();
     assert_eq!(got1.track, 0);
     assert_eq!(got1.pts, 100);
     assert_eq!(got1.data, vec![1, 2]);
@@ -365,7 +364,7 @@ fn deserialize_two_sequential_frames() {
     assert_eq!(got2.pts, 200);
     assert_eq!(got2.data, vec![3, 4, 5]);
     // Confirm clean EOF after both frames.
-    assert!(PesFrame::deserialize(&mut cursor).unwrap().is_none());
+    assert!(Frame::deserialize(&mut cursor).unwrap().is_none());
 }
 
 /// CountingStream accumulates bytes across multiple successful writes.
@@ -389,19 +388,19 @@ fn large_multi_chunk_frame_assembles_correctly() {
     // 2 MiB + a tail, so at least three read chunks are exercised.
     let size = 2 * 1024 * 1024 + 12_345;
     let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-    let frame = PesFrame {
+    let frame = Frame {
         duration_ns: Some(5),
         ..pes_frame(7, 42, true, payload.clone())
     };
     let mut buf = Vec::new();
     frame.serialize(&mut buf).expect("serialize large frame");
     let mut cursor = std::io::Cursor::new(buf);
-    let got = PesFrame::deserialize(&mut cursor)
+    let got = Frame::deserialize(&mut cursor)
         .expect("deserialize")
         .expect("frame present");
     assert_eq!(got.data.len(), payload.len(), "length must survive");
     assert_eq!(got.data, payload, "every byte must survive across chunks");
-    assert!(PesFrame::deserialize(&mut cursor).unwrap().is_none());
+    assert!(Frame::deserialize(&mut cursor).unwrap().is_none());
 }
 
 /// A header claiming a large frame with the data truncated must surface as
@@ -428,7 +427,7 @@ fn truncated_large_frame_body_errors() {
         }
     }
     let mut src = MaxAsk(std::io::Cursor::new(buf), 0);
-    let err = PesFrame::deserialize(&mut src).expect_err("truncated body must error");
+    let err = Frame::deserialize(&mut src).expect_err("truncated body must error");
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     assert!(src.1 <= 1024 * 1024, "asked for {} bytes at once", src.1);
 }

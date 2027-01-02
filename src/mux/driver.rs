@@ -16,7 +16,7 @@ use crate::event::Event;
 use crate::halt::{Halt, WAIT_SLICE};
 use crate::io::FlushProgress;
 use crate::io::pipeline::{Flow, Pipeline, Sink, WRITE_PIPELINE_DEPTH};
-use crate::pes::{CountingStream, PesFrame, PesSink, PesSource};
+use crate::pes::{CountingStream, Frame, FrameSink, FrameSource};
 use crate::sector::{FileSectorSource, SectorSource};
 use crate::session::DiscSession;
 
@@ -100,14 +100,14 @@ pub struct MuxOutcome {
     /// `CountingStream::bytes_written`).
     pub bytes_written: u64,
     /// Cumulative damage events: read errors skipped, blanked units, and frames or units left
-    /// out by the source (`PesSource::errors`) or, where they cannot be framed, by the output.
+    /// out by the source (`FrameSource::errors`) or, where they cannot be framed, by the output.
     pub errors: u64,
-    /// Cumulative bytes zero-filled past read errors (`PesSource::lost_bytes`).
+    /// Cumulative bytes zero-filled past read errors (`FrameSource::lost_bytes`).
     pub lost_bytes: u64,
     /// Number of streams in the muxed title.
     pub streams: usize,
     /// `title.streams` indices the output planned to carry but could not, or wrote unplayable
-    /// (`PesSink::undelivered_streams`), a late LPCM track whose layout did not match its header,
+    /// (`FrameSink::undelivered_streams`), a late LPCM track whose layout did not match its header,
     /// a track whose decoder configuration came too late or changed mid-track,
     /// a track its reader lists but does not read. What the plan leaves out beforehand is in
     /// [`crate::fit_report`].
@@ -173,7 +173,7 @@ pub fn mux_url(
 }
 
 // `ctx.halt` ended the run before any frame of `stream` reached a sink.
-fn stopped_early(stream: &dyn PesSource) -> std::io::Result<MuxOutcome> {
+fn stopped_early(stream: &dyn FrameSource) -> std::io::Result<MuxOutcome> {
     Ok(MuxOutcome::stopped_before_output(
         stream.errors(),
         stream.lost_bytes(),
@@ -223,7 +223,7 @@ pub(crate) fn open_pes(
     keys: Option<&crate::keys::KeyRing>,
     opts: &MuxOptions,
     ctx: &Ctx,
-) -> std::io::Result<Box<dyn PesSource>> {
+) -> std::io::Result<Box<dyn FrameSource>> {
     // 0 = pick one: an image reads in the image batch, a bare live reader in the optical
     // default.
     let default_batch = match &source.origin {
@@ -347,7 +347,7 @@ fn session_pes(
     set: Option<&crate::keys::KeyRing>,
     opts: &MuxOptions,
     ctx: &Ctx,
-) -> std::io::Result<Box<dyn PesSource>> {
+) -> std::io::Result<Box<dyn FrameSource>> {
     let idx = opts.title_index;
     let path = session.device_path().to_string();
     let not_ready = || Error::DeviceNotReady { path: path.clone() };
@@ -423,7 +423,7 @@ fn live_unkeyed(
     keys: DecryptKeys,
     opts: &MuxOptions,
     ctx: &Ctx,
-) -> std::io::Result<Box<dyn PesSource>> {
+) -> std::io::Result<Box<dyn FrameSource>> {
     let keys = if opts.raw { DecryptKeys::None } else { keys };
     Ok(Box::new(super::resolve::build_sector_pipeline(
         reader,
@@ -471,7 +471,7 @@ fn live_keyed(
     set: &crate::keys::KeyRing,
     opts: &MuxOptions,
     ctx: &Ctx,
-) -> std::io::Result<Box<dyn PesSource>> {
+) -> std::io::Result<Box<dyn FrameSource>> {
     Ok(Box::new(super::resolve::build_keyed_pipeline(
         reader,
         title,
@@ -604,7 +604,7 @@ struct LateLpcm {
 
 impl LateLpcm {
     // False drops the frame: its layout is not the one the track header declares.
-    fn admit(&mut self, stream: &dyn PesSource, title: &DiscTitle, frame: &mut PesFrame) -> bool {
+    fn admit(&mut self, stream: &dyn FrameSource, title: &DiscTitle, frame: &mut Frame) -> bool {
         use super::codec::lpcm;
         let track = frame.track;
         if let Some(pos) = self.waiting.iter().position(|&t| t == track)
@@ -645,7 +645,7 @@ fn mux_run_completed(interrupted: bool, finalize_failed: bool, halt_cancelled: b
 // `drive_mux_with` with no source default audio language.
 #[cfg(test)]
 fn drive_mux(
-    stream: Box<dyn PesSource>,
+    stream: Box<dyn FrameSource>,
     dest_url: &str,
     ctx: &Ctx,
     playlist_name: Option<&str>,
@@ -658,7 +658,7 @@ fn drive_mux(
 // Split out so it can be unit-tested against a synthetic Stream (the
 // injection seam), independent of which constructor built `stream`.
 fn drive_mux_with(
-    mut stream: Box<dyn PesSource>,
+    mut stream: Box<dyn FrameSource>,
     dest_url: &str,
     ctx: &Ctx,
     playlist_name: Option<&str>,
@@ -678,7 +678,7 @@ fn drive_mux_with(
     let caps = dest
         .as_ref()
         .map_or(super::pes_output::FULL, PesOutput::caps);
-    let mut buffered: Vec<PesFrame> = Vec::new();
+    let mut buffered: Vec<Frame> = Vec::new();
 
     // ── Metadata sinks (`needs_frames = false`) — BEFORE the header pump/gate ──
     // They write their whole file at `output()` and take no frames, so the header gate
@@ -999,7 +999,7 @@ fn drive_mux_with(
             && pipe.send_with_halt(pack(group), halt, deadline).is_ok()
     };
     // These outputs have no field for a codec delay: it comes off the timestamps.
-    let shifted = |mut frame: PesFrame| {
+    let shifted = |mut frame: Frame| {
         if let Some(&delay) = delays.get(frame.track) {
             frame.pts = frame.pts.saturating_sub(delay);
         }
@@ -1212,7 +1212,7 @@ fn lock_late(q: &LateQueue) -> std::sync::MutexGuard<'_, Vec<(usize, Vec<u8>)>> 
 }
 
 // Move tracks whose codec_private has now resolved from `pending` to the queue.
-fn collect_late_configs(stream: &dyn PesSource, pending: &mut Vec<usize>, out: &LateConfigs) {
+fn collect_late_configs(stream: &dyn FrameSource, pending: &mut Vec<usize>, out: &LateConfigs) {
     pending.retain(|&track| match stream.codec_private(track) {
         Some(cp) => {
             lock_late(out).push((track, cp));
@@ -1231,8 +1231,8 @@ const TRUEHD_PROBE_TRACK_BYTES: usize = 1024 * 1024;
 
 // What a buffered frame costs: the memory its payload holds, and never less than its record,
 // so empty frames cannot queue without bound.
-pub(crate) fn buffered_cost(f: &PesFrame) -> usize {
-    f.data.capacity().max(std::mem::size_of::<PesFrame>())
+pub(crate) fn buffered_cost(f: &Frame) -> usize {
+    f.data.capacity().max(std::mem::size_of::<Frame>())
 }
 
 /// Header completion (BUG-6): a playlist labels a 7.1/Atmos TrueHD track 5.1, so read on into
@@ -1240,8 +1240,8 @@ pub(crate) fn buffered_cost(f: &PesFrame) -> usize {
 /// label it from that. `Ok(false)` when a Stop ended the read. A title that opens with a
 /// bumper gets the bumper's layout here; the MKV writer corrects it when it finishes.
 fn complete_truehd(
-    stream: &mut dyn PesSource,
-    buffered: &mut Vec<PesFrame>,
+    stream: &mut dyn FrameSource,
+    buffered: &mut Vec<Frame>,
     streams: &mut [crate::disc::Stream],
     halt: &Halt,
 ) -> std::io::Result<bool> {
@@ -1281,7 +1281,7 @@ fn complete_truehd(
         }
         match stream.read() {
             Ok(Some(f)) => {
-                probed = probed.saturating_add(f.data.len().max(std::mem::size_of::<PesFrame>()));
+                probed = probed.saturating_add(f.data.len().max(std::mem::size_of::<Frame>()));
                 buffered.push(f);
             }
             Ok(None) => break,
@@ -1310,14 +1310,14 @@ fn open_output(
 // The frames to send next, and what they cost.
 #[derive(Default)]
 struct FrameGroup {
-    frames: [Option<PesFrame>; GROUP_FRAMES],
+    frames: [Option<Frame>; GROUP_FRAMES],
     len: usize,
     cost: u64,
 }
 
 impl FrameGroup {
     // Not on a full group.
-    fn push(&mut self, frame: PesFrame) {
+    fn push(&mut self, frame: Frame) {
         self.cost += buffered_cost(&frame) as u64;
         self.frames[self.len] = Some(frame);
         self.len += 1;
@@ -1331,7 +1331,7 @@ impl FrameGroup {
 // Frames on their way to the write consumer. Their bytes count as queued until they are dropped,
 // whether they were written, or discarded by a consumer that failed.
 struct Queued {
-    frames: [Option<PesFrame>; GROUP_FRAMES],
+    frames: [Option<Frame>; GROUP_FRAMES],
     _held: HeldBytes,
 }
 

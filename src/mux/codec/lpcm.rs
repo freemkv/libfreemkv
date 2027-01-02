@@ -9,7 +9,7 @@
 //! remap) and pcm-dvd.c (20/24-bit sample groups and blocks).
 
 use super::pesbuf::PesFacts;
-use super::{CodecParser, Frame, PesPacket};
+use super::{AccessUnit, CodecParser, Packet};
 
 /// BD LPCM header: payload_size(2), channel_assignment|rate, bits|start_flag.
 const BD_LPCM_HEADER_SIZE: usize = 4;
@@ -224,7 +224,7 @@ pub struct LpcmParser {
     /// Channels and rate the disc's tables give a DVD track; 0 is unknown.
     declared: Option<(usize, u32)>,
     /// DVD packets ahead of the first trusted layout, in order: their tails place the blocks.
-    early: Vec<PesPacket>,
+    early: Vec<Packet>,
     /// The one in `early` whose own layout contradicts the tables.
     held: Option<usize>,
     /// Two packets in a row disagreed: where the blocks stand is not known.
@@ -300,7 +300,7 @@ impl LpcmParser {
 
     // Keep a packet until the layout is known. Past the bound the newest makes room, and the
     // block phase is taken as lost there.
-    fn keep_early(&mut self, pes: &PesPacket) {
+    fn keep_early(&mut self, pes: &Packet) {
         if self.bd || self.format.is_some() {
             return;
         }
@@ -313,7 +313,7 @@ impl LpcmParser {
     }
 
     // The stream's own layout stands: play the held packet, with the others only placing blocks.
-    fn replay_held(&mut self, held: usize) -> Vec<Frame> {
+    fn replay_held(&mut self, held: usize) -> Vec<AccessUnit> {
         let early = std::mem::take(&mut self.early);
         self.held = None;
         let from = if std::mem::take(&mut self.held_cut) {
@@ -338,7 +338,7 @@ impl LpcmParser {
     }
 
     // The stream's own layout stands, not the tables'.
-    fn latch_own_layout(&mut self, pes: &PesPacket) {
+    fn latch_own_layout(&mut self, pes: &Packet) {
         let Some(format) = Format::dvd(&pes.data) else {
             return;
         };
@@ -349,7 +349,7 @@ impl LpcmParser {
     }
 
     // The held packet stood alone with its layout: its header is damaged.
-    fn drop_held(&mut self, pes: &PesPacket) {
+    fn drop_held(&mut self, pes: &Packet) {
         self.changes += 1;
         let pts = PesFacts::of(pes).presentation_ns().unwrap_or(0);
         self.tally
@@ -364,7 +364,7 @@ impl LpcmParser {
 
     // A dropped packet still sets the clock. A DVD one also holds sample blocks: keep the tail that
     // opens the next one, so later packets stay on the block boundary.
-    fn skip_payload(&mut self, pes: &PesPacket) {
+    fn skip_payload(&mut self, pes: &Packet) {
         let own = PesFacts::of(pes).presentation_ns();
         if let Some(p) = own {
             (self.anchor_ns, self.samples_since_anchor) = (p, 0);
@@ -390,7 +390,7 @@ impl LpcmParser {
 }
 
 impl CodecParser for LpcmParser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         let facts = PesFacts::of(pes);
         let own = facts.presentation_ns();
         let hdr = if self.bd {
@@ -539,17 +539,17 @@ impl CodecParser for LpcmParser {
             return Vec::new();
         }
         self.tally.record_kept();
-        vec![Frame {
+        vec![AccessUnit {
             discontinuity: pes.discontinuity,
             source: facts.source,
             pts_ns,
             keyframe: true,
             data,
-            ..Frame::default()
+            ..AccessUnit::default()
         }]
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         // A lone packet has only its own word for its layout.
         let out = match self.held {
             Some(h) => self.replay_held(h),

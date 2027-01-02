@@ -937,7 +937,7 @@ impl TimelineContinuity {
         drives_epoch: bool,
         track: usize,
         has_reorder: bool,
-        // Byte offset this frame was read from (`PesFrame::source`), when the
+        // Byte offset this frame was read from (`Frame::source`), when the
         // source stamps it. Under a seam plan this identifies the clip
         // directly; without it the mark heuristics are used instead.
         src_byte: Option<u64>,
@@ -949,7 +949,7 @@ impl TimelineContinuity {
     /// track, else whether the picture is an entry point.
     pub(crate) fn map_frame(
         &mut self,
-        frame: &crate::pes::PesFrame,
+        frame: &crate::pes::Frame,
         drives_epoch: bool,
         video: Option<bool>,
     ) -> Option<i64> {

@@ -176,9 +176,9 @@ fn network_pes_roundtrip() {
     let handle = std::thread::spawn(move || {
         addr_tx.send(addr).unwrap();
         let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
-        let info = pes::PesSource::info(&ns).clone();
+        let info = pes::FrameSource::info(&ns).clone();
         let mut frames = Vec::new();
-        while let Ok(Some(f)) = pes::PesSource::read(&mut ns) {
+        while let Ok(Some(f)) = pes::FrameSource::read(&mut ns) {
             frames.push(f);
         }
         (info, frames)
@@ -190,8 +190,8 @@ fn network_pes_roundtrip() {
         .unwrap()
         .meta(&dt);
     let frame = pes_frame(0, 90000, true, vec![0x47; 192]);
-    pes::PesSink::write(&mut writer, &frame).unwrap();
-    pes::PesSink::finish(&mut writer).unwrap();
+    pes::FrameSink::write(&mut writer, &frame).unwrap();
+    pes::FrameSink::finish(&mut writer).unwrap();
 
     let (info, frames) = handle.join().unwrap();
     assert_eq!(info.playlist, "NetworkTest");
@@ -204,7 +204,7 @@ fn network_pes_roundtrip() {
 // Accept one sender and read to the end: the frame count and the terminal read
 // (Ok(None) = a clean end, Err = a failed sender). It signals once the header is
 // read; a reset before that fails the accept (macOS: EINVAL on a reset socket).
-type ReadEnd = (usize, io::Result<Option<crate::pes::PesFrame>>);
+type ReadEnd = (usize, io::Result<Option<crate::pes::Frame>>);
 type Reader = (
     std::net::SocketAddr,
     std::thread::JoinHandle<ReadEnd>,
@@ -221,7 +221,7 @@ fn spawn_ending_reader() -> Reader {
         let mut ns = ns.unwrap();
         let mut n = 0;
         loop {
-            match crate::pes::PesSource::read(&mut ns) {
+            match crate::pes::FrameSource::read(&mut ns) {
                 Ok(Some(_)) => n += 1,
                 end => return (n, end),
             }
@@ -240,7 +240,7 @@ fn flush_to_accepted(writer: &mut NetworkStream, accepted: &std::sync::mpsc::Rec
         .expect("the receiver accepted");
 }
 
-fn one_frame() -> crate::pes::PesFrame {
+fn one_frame() -> crate::pes::Frame {
     pes_frame(0, 0, true, vec![0x47; 192])
 }
 
@@ -248,7 +248,7 @@ fn one_frame() -> crate::pes::PesFrame {
 // reach the receiver as an error, never as the clean end of a short title.
 #[test]
 fn a_sender_that_fails_mid_title_is_an_error_at_the_receiver() {
-    use crate::pes::PesSink as _;
+    use crate::pes::FrameSink as _;
     for incomplete in [false, true] {
         let (addr, handle, accepted) = spawn_ending_reader();
         let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
@@ -280,7 +280,7 @@ fn a_sender_that_fails_mid_title_is_an_error_at_the_receiver() {
 // receiver waiting on the close) still sees the abort mark.
 #[test]
 fn finish_incomplete_resets_the_connection_at_once() {
-    use crate::pes::PesSink as _;
+    use crate::pes::FrameSink as _;
     let (addr, handle, accepted) = spawn_ending_reader();
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
@@ -320,7 +320,7 @@ fn finish_incomplete_resets_the_connection_at_once() {
 // index; one set after the header is on the wire is refused, not silently dropped.
 #[test]
 fn track_timing_is_range_and_header_checked() {
-    use crate::pes::PesSink as _;
+    use crate::pes::FrameSink as _;
     let timing = crate::pes::TrackTiming {
         codec_delay_ns: 1,
         seek_preroll_ns: 2,
@@ -379,7 +379,7 @@ fn network_zero_frame_finish_still_sends_header() {
         addr_tx.send(addr).unwrap();
         // listen()'s read_header must succeed (header present), not error.
         let ns = NetworkStream::accept_from(listener, None, false).unwrap();
-        pes::PesSource::info(&ns).playlist.clone()
+        pes::FrameSource::info(&ns).playlist.clone()
     });
 
     let addr = addr_rx.recv().unwrap();
@@ -388,7 +388,7 @@ fn network_zero_frame_finish_still_sends_header() {
         .unwrap()
         .meta(&dt);
     // No write() at all — straight to finish().
-    pes::PesSink::finish(&mut writer).unwrap();
+    pes::FrameSink::finish(&mut writer).unwrap();
 
     let playlist = handle.join().unwrap();
     assert_eq!(
@@ -413,7 +413,7 @@ fn network_no_port_errors() {
 /// yields all frames read after the FMKV header).
 fn spawn_reader() -> (
     std::net::SocketAddr,
-    std::thread::JoinHandle<(DiscTitle, Vec<crate::pes::PesFrame>)>,
+    std::thread::JoinHandle<(DiscTitle, Vec<crate::pes::Frame>)>,
 ) {
     use crate::pes;
     // Bind BEFORE spawning so the port is live when connect() runs — no
@@ -422,9 +422,9 @@ fn spawn_reader() -> (
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
         let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
-        let info = pes::PesSource::info(&ns).clone();
+        let info = pes::FrameSource::info(&ns).clone();
         let mut frames = Vec::new();
-        while let Ok(Some(f)) = pes::PesSource::read(&mut ns) {
+        while let Ok(Some(f)) = pes::FrameSource::read(&mut ns) {
             frames.push(f);
         }
         (info, frames)
@@ -446,7 +446,7 @@ fn write_on_read_side_is_read_only_error() {
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&dt);
-    pes::PesSink::finish(&mut writer).unwrap();
+    pes::FrameSink::finish(&mut writer).unwrap();
     let (_info, _frames) = handle.join().unwrap();
 
     // Now build a fresh read-side stream and confirm its write() errors.
@@ -457,14 +457,14 @@ fn write_on_read_side_is_read_only_error() {
         let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
         let frame = pes_frame(0, 0, true, vec![0u8; 8]);
         // Read side: writing must be a typed StreamReadOnly error.
-        let err = pes::PesSink::write(&mut ns, &frame).expect_err("read side write must error");
+        let err = pes::FrameSink::write(&mut ns, &frame).expect_err("read side write must error");
         err.kind()
     });
     // Drive the accept: connect + send header so accept_from completes.
     let mut w2 = NetworkStream::connect_unvetted(&addr2.to_string())
         .unwrap()
         .meta(&dt);
-    pes::PesSink::finish(&mut w2).unwrap();
+    pes::FrameSink::finish(&mut w2).unwrap();
     let kind = h.join().unwrap();
     // E_STREAM_READ_ONLY (9000) maps to Unsupported.
     assert_eq!(kind, io::ErrorKind::Unsupported);
@@ -481,16 +481,16 @@ fn read_on_write_side_is_write_only_error() {
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&dt);
-    let err = pes::PesSource::read(&mut writer).expect_err("write side read must error");
+    let err = pes::FrameSource::read(&mut writer).expect_err("write side read must error");
     // E_STREAM_WRITE_ONLY (9001) maps to Unsupported.
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-    pes::PesSink::finish(&mut writer).unwrap();
+    pes::FrameSink::finish(&mut writer).unwrap();
     let _ = handle.join().unwrap();
 }
 
 // FMKV header must be written exactly once, before the first frame, even
 // across many frames — a re-emitted header mid-stream would desync
-// PesFrame::deserialize and corrupt frame N.
+// Frame::deserialize and corrupt frame N.
 #[test]
 fn header_written_once_then_all_frames_roundtrip() {
     use crate::pes;
@@ -506,9 +506,9 @@ fn header_written_once_then_all_frames_roundtrip() {
             i == 0,
             vec![i; 100 + i as usize],
         );
-        pes::PesSink::write(&mut writer, &frame).unwrap();
+        pes::FrameSink::write(&mut writer, &frame).unwrap();
     }
-    pes::PesSink::finish(&mut writer).unwrap();
+    pes::FrameSink::finish(&mut writer).unwrap();
     let (info, frames) = handle.join().unwrap();
     // Title parsed once and intact.
     assert_eq!(info.streams.len(), 2);
@@ -538,7 +538,7 @@ fn receiver_title_comes_from_sender_header() {
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&dt);
-    pes::PesSink::finish(&mut writer).unwrap();
+    pes::FrameSink::finish(&mut writer).unwrap();
     let (info, _frames) = handle.join().unwrap();
     // The receiver default title is empty (playlist ""); it must have
     // been replaced by the sender's header-carried title.
@@ -611,7 +611,7 @@ fn a_halt_interrupts_a_stalled_read() {
     std::thread::spawn(move || {
         let r = NetworkStream::accept_from(listener, Some(h), false);
         let _ = ready_tx.send(());
-        let _ = tx.send(r.and_then(|mut ns| pes::PesSource::read(&mut ns).map(|_| ())));
+        let _ = tx.send(r.and_then(|mut ns| pes::FrameSource::read(&mut ns).map(|_| ())));
     });
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
@@ -707,7 +707,7 @@ fn a_halt_aware_receiver_sets_no_read_timeout() {
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
-    crate::pes::PesSink::finish(&mut writer).unwrap();
+    crate::pes::FrameSink::finish(&mut writer).unwrap();
     assert_eq!(handle.join().unwrap(), None);
 }
 
@@ -792,7 +792,7 @@ fn a_halt_aware_receiver_uses_keepalive_not_an_idle_limit() {
         };
         (
             keepalive,
-            pes::PesSource::read(&mut ns).map(|f| f.map(|f| f.data)),
+            pes::FrameSource::read(&mut ns).map(|f| f.map(|f| f.data)),
         )
     });
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
@@ -810,8 +810,8 @@ fn a_halt_aware_receiver_uses_keepalive_not_an_idle_limit() {
     }
     std::thread::sleep(std::time::Duration::from_millis(700));
     let frame = pes_frame(0, 0, true, vec![7; 4]);
-    pes::PesSink::write(&mut writer, &frame).unwrap();
-    pes::PesSink::finish(&mut writer).unwrap();
+    pes::FrameSink::write(&mut writer, &frame).unwrap();
+    pes::FrameSink::finish(&mut writer).unwrap();
     let (keepalive, read) = handle.join().unwrap();
     assert!(keepalive, "keepalive must be armed");
     assert_eq!(read.unwrap(), Some(vec![7; 4]));
@@ -828,7 +828,7 @@ fn the_receiver_exposes_the_header_codec_privates() {
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&title);
-    pes::PesSink::finish(&mut writer).unwrap();
+    pes::FrameSink::finish(&mut writer).unwrap();
     let cps = handle.join().unwrap();
     assert_eq!(cps, title.codec_privates);
 }
@@ -837,7 +837,7 @@ fn spawn_codec_private_reader() -> (
     std::net::SocketAddr,
     std::thread::JoinHandle<Vec<Option<Vec<u8>>>>,
 ) {
-    use crate::pes::PesSource as _;
+    use crate::pes::FrameSource as _;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
@@ -851,7 +851,7 @@ fn spawn_codec_private_reader() -> (
 // survive the PES wire hop.
 #[test]
 fn opus_track_timing_and_padding_survive_network_to_mkv() {
-    use crate::pes::{self, PesSink as _, PesSource as _};
+    use crate::pes::{self, FrameSink as _, FrameSource as _};
     let mut title = sample_title();
     title.streams.truncate(1);
     title.streams[0] = Stream::Audio(audio_stream(0x1100, Codec::Opus));
@@ -860,7 +860,7 @@ fn opus_track_timing_and_padding_survive_network_to_mkv() {
         codec_delay_ns: 6_500_000,
         seek_preroll_ns: 80_000_000,
     };
-    let frame = pes::PesFrame {
+    let frame = pes::Frame {
         discard_padding_ns: -2_500_000,
         duration_ns: Some(20_000_000),
         ..pes_frame(0, 0, true, vec![0xFC, 1, 2, 3])
@@ -901,7 +901,7 @@ fn opus_track_timing_and_padding_survive_network_to_mkv() {
 // frames a receiver reads back (public `connect` refuses loopback, so this seam).
 #[test]
 fn parity_network_fmkv_wire() {
-    use crate::pes::{PesSink as _, PesSource as _};
+    use crate::pes::{FrameSink as _, FrameSource as _};
     use std::io::Read as _;
     let clip = crate::test_util::synthetic_bd_clip(6);
     let dir = tempfile::tempdir().unwrap();
@@ -1053,22 +1053,22 @@ fn a_stop_ends_a_blocked_name_lookup() {
 // A sender that is killed runs no drop of ours: the socket's close must still be a reset.
 #[test]
 fn a_sender_that_dies_mid_title_is_an_error_at_the_receiver() {
-    use crate::pes::PesSink as _;
+    use crate::pes::FrameSink as _;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (read_tx, read_one) = std::sync::mpsc::channel();
     let receiver = std::thread::spawn(move || {
         let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
-        let first = crate::pes::PesSource::read(&mut ns);
+        let first = crate::pes::FrameSource::read(&mut ns);
         assert!(matches!(first, Ok(Some(_))), "got {first:?}");
         read_tx.send(()).unwrap();
-        crate::pes::PesSource::read(&mut ns)
+        crate::pes::FrameSource::read(&mut ns)
     });
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
     writer
-        .write(&crate::pes::PesFrame {
+        .write(&crate::pes::Frame {
             data: vec![0x47; 300 * 1024],
             ..one_frame()
         })
@@ -1096,7 +1096,7 @@ fn a_sender_that_dies_mid_title_is_an_error_at_the_receiver() {
 // A finished sender delivers what the kernel still holds.
 #[test]
 fn a_finished_sender_delivers_a_large_tail() {
-    use crate::pes::PesSink as _;
+    use crate::pes::FrameSink as _;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let receiver = std::thread::spawn(move || {
@@ -1104,7 +1104,7 @@ fn a_finished_sender_delivers_a_large_tail() {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let mut n = 0;
         loop {
-            match crate::pes::PesSource::read(&mut ns) {
+            match crate::pes::FrameSource::read(&mut ns) {
                 Ok(Some(_)) => n += 1,
                 end => return (n, end),
             }
@@ -1113,7 +1113,7 @@ fn a_finished_sender_delivers_a_large_tail() {
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&sample_title());
-    let frame = crate::pes::PesFrame {
+    let frame = crate::pes::Frame {
         data: vec![0x47; 300 * 1024],
         ..one_frame()
     };

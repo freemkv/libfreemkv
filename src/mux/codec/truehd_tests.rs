@@ -1,8 +1,8 @@
 use super::*;
-use crate::mux::ts::PesPacket;
+use crate::mux::ts::Packet;
 use crate::test_util::parts::pes_packet;
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
 }
 
@@ -166,7 +166,7 @@ fn discontinuity_resyncs_forward_to_next_major_sync() {
     post.extend_from_slice(&valid_normal_au());
     post.extend_from_slice(&valid_major_sync());
     post.extend_from_slice(&valid_normal_au());
-    let post_pes = PesPacket {
+    let post_pes = Packet {
         discontinuity: true,
         ..pes_packet(0x1100, Some(90000 + 4 * 900), post)
     };
@@ -543,7 +543,7 @@ fn discontinuity_drops_truncated_partial() {
 
     // Concealed gap: a fresh 200-byte unit at a forward PTS jump.
     let fresh = make_truehd_unit(200);
-    let pes2 = PesPacket {
+    let pes2 = Packet {
         discontinuity: true,
         ..pes_packet(0x1100, Some(180000), fresh.clone())
     };
@@ -1580,7 +1580,7 @@ fn damaged_major_syncs_behind_a_gap_are_counted() {
     let mut ms_bad = valid_major_sync();
     ms_bad[10] ^= 0xFF;
     let post = [ms_bad.repeat(5), valid_major_sync()].concat();
-    parser.parse(&PesPacket {
+    parser.parse(&Packet {
         discontinuity: true,
         ..make_pes(post, Some(180_000))
     });
@@ -1725,7 +1725,7 @@ fn units_are_added_to_the_callers_list_byte_for_byte() {
     let mut out = Vec::new();
     parser.parse_into(make_pes(head.to_vec(), Some(90_000)), &mut out);
     parser.parse_into(make_pes(rest.to_vec(), Some(90_075)), &mut out);
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes(units[3..].concat(), Some(180_000))
     };

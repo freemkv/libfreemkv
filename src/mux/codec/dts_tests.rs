@@ -1,9 +1,9 @@
 use super::*;
 use crate::mux::codec::pts_to_ns;
-use crate::mux::ts::PesPacket;
+use crate::mux::ts::Packet;
 use crate::test_util::parts::pes_packet;
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
 }
 
@@ -288,7 +288,7 @@ fn pts_less_pes_after_gap_continues_the_timeline() {
     let mut first = make_dts_core(512);
     first.extend_from_slice(&make_dts_core(512));
     assert_eq!(parser.parse(&make_pes(first, Some(90_000))).len(), 1);
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes(make_dts_core(512), None)
     };
@@ -400,7 +400,7 @@ fn discontinuity_drops_truncated_partial() {
 
     // Concealed gap: a fresh whole core, marked discontinuity.
     let fresh = make_dts_core(512);
-    let pes2 = PesPacket {
+    let pes2 = Packet {
         discontinuity: true,
         ..pes_packet(0x1100, Some(99000), fresh.clone())
     };
@@ -2201,7 +2201,7 @@ fn a_complete_unit_before_a_gap_is_emitted() {
     let mut first = make_dts_core(512);
     first.extend_from_slice(&make_exss(64, None));
     assert!(parser.parse(&make_pes(first, Some(90_000))).is_empty());
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes(make_dts_core(512), Some(180_000))
     };
@@ -2341,7 +2341,7 @@ fn lost_sync_core() -> Vec<u8> {
     core
 }
 
-fn assert_slots(frames: &[Frame], slots: &[i64]) {
+fn assert_slots(frames: &[AccessUnit], slots: &[i64]) {
     let lens: Vec<usize> = frames.iter().map(|f| f.data.len()).collect();
     assert_eq!(lens, vec![1006; slots.len()]);
     let pts: Vec<i64> = frames.iter().map(|f| f.pts_ns).collect();
@@ -2585,8 +2585,8 @@ fn discarded_leading_extensions_are_reported() {
 }
 
 // An empty packet that only says a gap came.
-fn gap_pes() -> PesPacket {
-    PesPacket {
+fn gap_pes() -> Packet {
+    Packet {
         discontinuity: true,
         ..make_pes(Vec::new(), None)
     }

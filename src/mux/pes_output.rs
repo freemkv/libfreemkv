@@ -18,13 +18,13 @@ use super::videomap::SourceInfo;
 use super::{M2tsStream, MkvStream};
 use crate::disc::DiscTitle;
 use crate::error::Error;
-use crate::pes::PesSink;
+use crate::pes::FrameSink;
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// An opened sink and the identity of the file it writes (`None` for a non-file sink, or
 /// when the handle's fstat failed).
-pub(crate) type Opened = (Box<dyn PesSink>, Option<(u64, u64)>);
+pub(crate) type Opened = (Box<dyn FrameSink>, Option<(u64, u64)>);
 
 // Every caps flag set: what a sink with no restriction (or a non-PES URL) reports.
 pub(crate) const FULL: SinkCaps = SinkCaps {
@@ -185,7 +185,7 @@ impl<'u> PesOutput<'u> {
             let url = format!("{scheme}://{}", out.display());
             return Err(Error::StreamUrlInvalid { url }.into());
         }
-        let unfiled = |sink: io::Result<Box<dyn PesSink>>| sink.map(|sink| (sink, None));
+        let unfiled = |sink: io::Result<Box<dyn FrameSink>>| sink.map(|sink| (sink, None));
         match self {
             PesOutput::Mkv(path) => {
                 validate_file_path(path, "mkv")?;
@@ -607,7 +607,7 @@ fn demux_sink_output(
     title: &DiscTitle,
     mut opts: DemuxOptions,
     flush: Option<&OutputFlush>,
-) -> io::Result<Box<dyn PesSink>> {
+) -> io::Result<Box<dyn FrameSink>> {
     if !title.playlist.is_empty() {
         opts.base = title.playlist.clone();
     }

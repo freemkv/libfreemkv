@@ -184,7 +184,7 @@ fn zero_length_nal_midframe_does_not_truncate_access_unit() {
     // just the empty NAL and keeps going. Frame: NAL(2) | NAL(0) | NAL(3).
     let mut w = AnnexBWriter::new(Codec::H264, None);
     let mut out = Vec::new();
-    let f = PesFrame {
+    let f = Frame {
         discard_padding_ns: 0,
         coding: None,
         source: None,
@@ -220,7 +220,7 @@ fn annexb_writer_honours_the_records_declared_nal_length_size() {
     assert_eq!(nal_length_size(Codec::H264, Some(&rec)), 2);
     let mut w = AnnexBWriter::new(Codec::H264, Some(&rec));
     let mut out = Vec::new();
-    let f = PesFrame {
+    let f = Frame {
         discard_padding_ns: 0,
         coding: None,
         source: None,
@@ -338,7 +338,7 @@ fn pgs_frame_with_duration_emits_clear_segment() {
     let mut pcs = vec![SEG_PCS, 0x00, 0x0B];
     pcs.extend_from_slice(&[0x07, 0x80, 0x04, 0x38]); // 1920x1080
     pcs.extend_from_slice(&[0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x01]); // 1 object
-    let f = PesFrame {
+    let f = Frame {
         discard_padding_ns: 0,
         coding: None,
         source: None,
@@ -382,7 +382,7 @@ fn pgs_frame_with_duration_emits_clear_segment() {
     );
     // The clear composes onto the same 1920x1080 plane.
     assert_eq!(pcs_at(&out, clear90)[..4], [0x07, 0x80, 0x04, 0x38]);
-    let open = PesFrame {
+    let open = Frame {
         duration_ns: None,
         ..f
     };
@@ -426,14 +426,14 @@ fn pcs_at(bytes: &[u8], pts: u32) -> &[u8] {
     panic!("no composition at {pts}");
 }
 
-fn sup_frame(pts: i64, duration_ns: Option<u64>, visible: bool) -> PesFrame {
+fn sup_frame(pts: i64, duration_ns: Option<u64>, visible: bool) -> Frame {
     let mut data = PgsSupWriter::synthetic_clear_display_set(1920, 1080);
     if visible {
         data[13] = 1;
         data[2] += 8;
         data.splice(14..14, [0, 0, 0, 0x40, 0, 0, 0, 0]);
     }
-    PesFrame {
+    Frame {
         duration_ns,
         ..pes_frame(0, pts, true, data)
     }
@@ -850,7 +850,7 @@ fn epoch_driver_follows_ref_video_not_track_zero() {
         "video reference must be the first VIDEO stream (index 1), not 0"
     );
 
-    let vid = |pts: i64, data: u8| PesFrame {
+    let vid = |pts: i64, data: u8| Frame {
         discard_padding_ns: 0,
         coding: None,
         source: None,
@@ -925,7 +925,7 @@ fn sink_keys_files_by_track_and_writes_all() {
     // Video frame (track 0) and audio frame (track 1).
     sink.write(&pes_frame(0, 0, true, vec![0x00, 0x00, 0x01, 0xB3, 0xDE]))
         .unwrap();
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         discard_padding_ns: 0,
         coding: None,
         source: None,
@@ -995,10 +995,10 @@ fn a_demux_export_the_seam_plan_emptied_fails() {
             true,
             vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10, i as u8],
         );
-        let _ = PesSink::write(&mut sink, &f);
+        let _ = FrameSink::write(&mut sink, &f);
     }
 
-    let err = PesSink::finish(&mut sink).expect_err("an emptied export must fail");
+    let err = FrameSink::finish(&mut sink).expect_err("an emptied export must fail");
     assert_eq!(
         crate::error::error_code(&err),
         Some(crate::error::E_SINK_WROTE_NOTHING),
@@ -1029,7 +1029,7 @@ fn a_demux_export_the_seam_plan_mostly_emptied_fails() {
             true,
             vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10, i as u8],
         );
-        let _ = PesSink::write(&mut sink, &f);
+        let _ = FrameSink::write(&mut sink, &f);
     }
     // … and one frame inside the first clip (150 s, in ns) that DOES persist,
     // so frames_mapped > 0 while seam_dropped (2) still exceeds it (1).
@@ -1039,9 +1039,9 @@ fn a_demux_export_the_seam_plan_mostly_emptied_fails() {
         true,
         vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x42],
     );
-    PesSink::write(&mut sink, &inside).unwrap();
+    FrameSink::write(&mut sink, &inside).unwrap();
 
-    let err = PesSink::finish(&mut sink).expect_err("a mostly-emptied export must fail");
+    let err = FrameSink::finish(&mut sink).expect_err("a mostly-emptied export must fail");
     assert_eq!(
         crate::error::error_code(&err),
         Some(crate::error::E_SEAM_PLAN_DROPPED_MOST),
@@ -1089,17 +1089,17 @@ fn a_filtered_export_ignores_drops_on_non_persisted_tracks() {
             true,
             vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10, i as u8],
         );
-        let _ = PesSink::write(&mut sink, &f);
+        let _ = FrameSink::write(&mut sink, &f);
     }
     // One AUDIO frame inside the first clip (150 s): placed and persisted.
-    PesSink::write(
+    FrameSink::write(
         &mut sink,
         &pes_frame(1, 150_000_000_000, true, vec![0x0B, 0x77]),
     )
     .unwrap();
 
     // Gate must PASS: the only drops were on the filtered-out video track.
-    PesSink::finish(&mut sink)
+    FrameSink::finish(&mut sink)
         .expect("a filtered export must not fail on drops it never persisted");
     // And the audio file was actually written with its payload.
     let wrote_audio = std::fs::read_dir(&dir)
@@ -1146,12 +1146,12 @@ fn a_filtered_export_whose_persisted_track_was_emptied_fails() {
     let mut sink = DemuxSink::create(&dir, &title, &opts).unwrap();
     let frame = |track: usize, pts: i64| pes_frame(track, pts, true, vec![0x0B, 0x77]);
     for s in [150i64, 151, 152] {
-        let _ = PesSink::write(&mut sink, &frame(0, s * 1_000_000_000));
+        let _ = FrameSink::write(&mut sink, &frame(0, s * 1_000_000_000));
     }
     for s in [0i64, 1] {
-        let _ = PesSink::write(&mut sink, &frame(1, s * 1_000_000_000));
+        let _ = FrameSink::write(&mut sink, &frame(1, s * 1_000_000_000));
     }
-    let err = PesSink::finish(&mut sink).expect_err("no audio was written");
+    let err = FrameSink::finish(&mut sink).expect_err("no audio was written");
     assert_eq!(
         crate::error::error_code(&err),
         Some(crate::error::E_SINK_WROTE_NOTHING)
@@ -1312,7 +1312,7 @@ fn a_disc_label_with_a_separator_cannot_write_outside_the_output_directory() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn plain_frame(data: Vec<u8>) -> PesFrame {
+fn plain_frame(data: Vec<u8>) -> Frame {
     pes_frame(0, 0, true, data)
 }
 
@@ -1420,7 +1420,7 @@ fn aac_is_written_as_adts() {
 #[test]
 fn aac_config_that_arrives_late_frames_the_track() {
     let (bytes, _) = demux_one_audio(Codec::Aac, None, |s| {
-        assert!(PesSink::set_codec_private(s, 0, &[0x11, 0x90]).unwrap());
+        assert!(FrameSink::set_codec_private(s, 0, &[0x11, 0x90]).unwrap());
         s.write(&plain_frame(vec![1, 2, 3])).unwrap();
     });
     assert_eq!(bytes, ADTS_123);
@@ -1568,7 +1568,7 @@ fn vobsub_sub_is_a_program_stream() {
 }
 
 // Demux `frames` into a fresh directory, no chapters, and return the directory.
-fn demux_dir(streams: Vec<DiscStream>, kind: Option<TrackKind>, frames: &[PesFrame]) -> PathBuf {
+fn demux_dir(streams: Vec<DiscStream>, kind: Option<TrackKind>, frames: &[Frame]) -> PathBuf {
     let dir = tempdir();
     let privates = vec![None; streams.len()];
     let title = title_with(streams, privates);
@@ -1597,13 +1597,13 @@ fn bytes_of(dir: &Path, ext: &str) -> Vec<u8> {
 
 // A subtitle set on track 1, then the reference video's two pictures at 600 s (the later
 // one first, as a leading picture decodes after it), then a second set.
-fn subtitles_around_video(set: impl Fn(i64) -> PesFrame) -> Vec<PesFrame> {
+fn subtitles_around_video(set: impl Fn(i64) -> Frame) -> Vec<Frame> {
     let s = 1_000_000_000;
-    let video = |pts| PesFrame {
+    let video = |pts| Frame {
         pts,
         ..plain_frame(vec![0, 0, 1, 0xB3])
     };
-    let sub = |pts| PesFrame {
+    let sub = |pts| Frame {
         track: 1,
         ..set(pts)
     };
@@ -1641,7 +1641,7 @@ fn idx_times_count_from_the_first_picture() {
         video_stream(Codec::Mpeg2),
         subtitle_stream(Codec::DvdSub, "eng"),
     ];
-    let frames = subtitles_around_video(|pts| PesFrame {
+    let frames = subtitles_around_video(|pts| Frame {
         pts,
         ..plain_frame(vec![0x11; 10])
     });
@@ -1837,12 +1837,12 @@ fn a_stop_on_one_slow_track_still_settles_the_others() {
     t.w.write_all(&[7; 4096]).unwrap();
     // Room to spare, but draining it takes the slow drive's 30 seconds.
     put_on_slow_storage(&mut sink, &halt, 1, 1 << 20, 30, default_stall());
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         pts: 600_000_000_000,
         ..plain_frame(vec![7; 100])
     })
     .unwrap();
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         track: 1,
         ..sup_frame(610_000_000_000, None, true)
     })
@@ -1889,7 +1889,7 @@ fn sub_pack_times_count_from_the_first_picture() {
         video_stream(Codec::Mpeg2),
         subtitle_stream(Codec::DvdSub, "eng"),
     ];
-    let frames = subtitles_around_video(|pts| PesFrame {
+    let frames = subtitles_around_video(|pts| Frame {
         pts,
         ..plain_frame(vec![0x11; 3000])
     });
@@ -1970,18 +1970,18 @@ fn a_failed_track_still_settles_the_others() {
     let stem = DemuxSink::stem_for(&opts, 1, 0x1200, "eng", codec_names(Codec::DvdSub).1);
     std::fs::create_dir(dir.path().join(format!("{stem}.idx"))).unwrap();
 
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         pts: 600_000_000_000,
         ..plain_frame(vec![7; 100])
     })
     .unwrap();
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         track: 1,
         pts: 605_000_000_000,
         ..plain_frame(vec![7; 100])
     })
     .unwrap();
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         track: 2,
         ..sup_frame(610_000_000_000, None, true)
     })
@@ -2109,7 +2109,7 @@ fn a_given_up_storage_gets_nothing_from_the_drop() {
     let stall = std::time::Duration::from_millis(200);
     put_on_slow_storage(&mut sink, &halt, 0, 1024, 30, stall);
     sink.write(&plain_frame(vec![7; 100])).unwrap();
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         track: 1,
         ..sup_frame(1_000_000_000, None, true)
     })
@@ -2145,12 +2145,12 @@ fn a_give_up_behind_a_failed_sidecar_stops_the_rest() {
     std::fs::create_dir(dir.path().join(format!("{stem}.idx"))).unwrap();
     let stall = std::time::Duration::from_millis(200);
     put_on_slow_storage(&mut sink, &halt, 1, 1024, 30, stall);
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         track: 1,
         ..plain_frame(vec![7; 100])
     })
     .unwrap();
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         track: 2,
         ..sup_frame(1_000_000_000, None, true)
     })
@@ -2178,12 +2178,12 @@ fn a_stop_before_finish_waits_for_no_flush() {
     // Room to spare on both, but a flush takes 30 seconds.
     put_on_slow_storage(&mut sink, &halt, 0, 1 << 20, 30, default_stall());
     put_on_slow_storage(&mut sink, &halt, 1, 1 << 20, 30, default_stall());
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         pts: 600_000_000_000,
         ..plain_frame(vec![7; 100])
     })
     .unwrap();
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         track: 1,
         ..sup_frame(610_000_000_000, None, true)
     })
@@ -2274,13 +2274,13 @@ fn exported_chapters(title: &DiscTitle, pts_ns: &[i64]) -> (String, String) {
     };
     let mut sink = DemuxSink::create(&dir, title, &opts).unwrap();
     for &pts in pts_ns {
-        let f = PesFrame {
+        let f = Frame {
             pts,
             ..plain_frame(vec![0, 0, 1, 0xB3])
         };
-        PesSink::write(&mut sink, &f).unwrap();
+        FrameSink::write(&mut sink, &f).unwrap();
     }
-    PesSink::finish(&mut sink).unwrap();
+    FrameSink::finish(&mut sink).unwrap();
     let read = |ext: &str| std::fs::read_to_string(dir.join(format!("ChapTime chapters.{ext}")));
     let files = (read("xml").unwrap(), read("txt").unwrap());
     let _ = std::fs::remove_dir_all(&dir);
@@ -2348,9 +2348,9 @@ fn a_half_shown_clip_finishes() {
             true,
             vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10],
         );
-        PesSink::write(&mut sink, &f).unwrap();
+        FrameSink::write(&mut sink, &f).unwrap();
     }
-    PesSink::finish(&mut sink).expect("finishes");
+    FrameSink::finish(&mut sink).expect("finishes");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2365,7 +2365,7 @@ fn half_shown_title(other: DiscStream) -> DiscTitle {
 fn export_half_shown(
     other: DiscStream,
     kind: TrackKind,
-    frames: &[PesFrame],
+    frames: &[Frame],
 ) -> (io::Result<()>, Vec<usize>, usize) {
     let dir = tempdir();
     let opts = DemuxOptions {
@@ -2376,7 +2376,7 @@ fn export_half_shown(
     let mut sink = DemuxSink::create(&dir, &half_shown_title(other), &opts).unwrap();
     let (result, events) = crate::testlog::capture(|| {
         for i in 0..=200i64 {
-            let video = PesFrame {
+            let video = Frame {
                 pts: i * 1_000_000_000,
                 ..plain_frame(vec![0x00, 0x00, 0x00, 0x01, 0x09, 0x10])
             };
@@ -2397,18 +2397,18 @@ fn export_half_shown(
     (result, undelivered, warns)
 }
 
-fn subtitle_sets(secs: &[i64]) -> Vec<PesFrame> {
+fn subtitle_sets(secs: &[i64]) -> Vec<Frame> {
     secs.iter()
-        .map(|&s| PesFrame {
+        .map(|&s| Frame {
             track: 1,
             ..sup_frame(s * 1_000_000_000, None, true)
         })
         .collect()
 }
 
-fn sound_at(secs: impl IntoIterator<Item = i64>) -> Vec<PesFrame> {
+fn sound_at(secs: impl IntoIterator<Item = i64>) -> Vec<Frame> {
     secs.into_iter()
-        .map(|s| PesFrame {
+        .map(|s| Frame {
             track: 1,
             pts: s * 1_000_000_000,
             ..plain_frame(vec![0x0B, 0x77])
@@ -2450,7 +2450,7 @@ fn sound_wholly_outside_right_marks_is_undelivered() {
 }
 
 // A length-prefixed H.264 frame of one NAL.
-fn h264_unit(nal: [u8; 2]) -> PesFrame {
+fn h264_unit(nal: [u8; 2]) -> Frame {
     plain_frame(vec![0, 0, 0, 2, nal[0], nal[1]])
 }
 
@@ -2470,7 +2470,7 @@ fn a_video_unit_with_no_whole_nal_is_left_out() {
 }
 
 // The names of the tracks `demux://` could not use, for one H.264 track of `frame`.
-fn undelivered_h264(frame: PesFrame) -> Vec<usize> {
+fn undelivered_h264(frame: Frame) -> Vec<usize> {
     let dir = tempdir();
     let title = title_with(vec![video_stream(Codec::H264)], vec![None]);
     let mut sink = DemuxSink::create(&dir, &title, &DemuxOptions::default()).unwrap();
@@ -2573,7 +2573,7 @@ fn export_h264(frames: &[(i64, bool, &[u8])]) -> (u64, Vec<u8>) {
     let dir = tempfile::tempdir().unwrap();
     let mut sink = shared_sink(dir.path(), &h264_record_title(), &flush, &halt);
     for &(ms, keyframe, data) in frames {
-        sink.write(&PesFrame {
+        sink.write(&Frame {
             pts: ms * 1_000_000,
             keyframe,
             ..plain_frame(data.to_vec())
@@ -2644,7 +2644,7 @@ fn a_lost_first_keyframe_is_not_the_delay_reference() {
     };
     let mut sink = DemuxSink::create(&dir, &title, &opts).unwrap();
     sink.write(&plain_frame(vec![0; 64])).unwrap();
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         pts: 1_000_000_000,
         ..h264_unit([0x65, 0x88])
     })
@@ -2672,14 +2672,14 @@ fn video_wholly_outside_right_marks_is_undelivered() {
     };
     let mut sink = DemuxSink::create(&dir, &title, &opts).unwrap();
     for i in 0..=90i64 {
-        let video = PesFrame {
+        let video = Frame {
             pts: i * 1_000_000_000,
             ..h264_unit([0x65, 0x88])
         };
         sink.write(&video).unwrap();
     }
     for i in 0..200i64 {
-        let sound = PesFrame {
+        let sound = Frame {
             track: 1,
             pts: 100_000_000_000 + i * 150_000_000,
             ..plain_frame(vec![0x0B, 0x77])
@@ -2707,7 +2707,7 @@ fn an_audio_unit_left_out_is_not_the_delay_reference() {
     sink.write(&h264_unit([0x65, 0x88])).unwrap();
     // Too long for an ADTS header, so nothing of it is written.
     for (pts, data) in [(0, vec![0; 8185]), (21_333_333, vec![1, 2, 3])] {
-        sink.write(&PesFrame {
+        sink.write(&Frame {
             track: 1,
             pts,
             ..plain_frame(data)

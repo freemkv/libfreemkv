@@ -21,7 +21,7 @@ pub(super) struct PendingMux {
     /// Frames received before activation, replayed in order once built. Each
     /// carries an optional MVC dependent-view `BlockAdditional` (present only
     /// for a 3D base-view frame that was already paired before activation).
-    pub(super) buffered: Vec<(crate::pes::PesFrame, Option<Vec<u8>>)>,
+    pub(super) buffered: Vec<(crate::pes::Frame, Option<Vec<u8>>)>,
     /// Running payload total of `buffered`, so the cap can bound bytes and not
     /// only frame count. Maintained on push; `buffered` is drained exactly once,
     /// at activation, after which neither field is consulted again.
@@ -56,7 +56,7 @@ impl PendingMux {
         if !self.tracks.get(track).is_some_and(sound) {
             return;
         }
-        let is_stray = |f: &crate::pes::PesFrame| f.track == track && ns_to_ticks(f.pts) <= last;
+        let is_stray = |f: &crate::pes::Frame| f.track == track && ns_to_ticks(f.pts) <= last;
         let Some(at) = self.buffered.iter().rposition(|(f, _)| is_stray(f)) else {
             return;
         };
@@ -112,7 +112,7 @@ pub(super) const MVC_PAIR_WINDOW: usize = 32;
 /// A base-view frame (track already remapped to the muxer's base track index)
 /// awaiting — or already carrying — its dependent-view `BlockAdditional`.
 pub(super) struct PendingBase {
-    pub(super) frame: crate::pes::PesFrame,
+    pub(super) frame: crate::pes::Frame,
     pub(super) additional: Option<Vec<u8>>,
 }
 
@@ -173,8 +173,8 @@ impl MvcMerge {
     // dependent produces no frame of its own (folds into `BlockAdditional`).
     pub(super) fn ingest(
         &mut self,
-        mut frame: crate::pes::PesFrame,
-    ) -> Vec<(crate::pes::PesFrame, Option<Vec<u8>>)> {
+        mut frame: crate::pes::Frame,
+    ) -> Vec<(crate::pes::Frame, Option<Vec<u8>>)> {
         let mut out = Vec::new();
         if frame.track == self.dep_stream_idx {
             self.deps_seen += 1;
@@ -218,7 +218,7 @@ impl MvcMerge {
 
     /// Emit base frames from the FIFO front once each has its dependent attached,
     /// or flush the oldest unpaired base as a plain Block when the window is full.
-    fn drain_ready(&mut self, out: &mut Vec<(crate::pes::PesFrame, Option<Vec<u8>>)>) {
+    fn drain_ready(&mut self, out: &mut Vec<(crate::pes::Frame, Option<Vec<u8>>)>) {
         loop {
             let front_ready = self
                 .pending_base
@@ -243,7 +243,7 @@ impl MvcMerge {
     }
 
     /// Flush every remaining buffered base frame (unpaired → plain Block) at EOF.
-    pub(super) fn flush(&mut self) -> Vec<(crate::pes::PesFrame, Option<Vec<u8>>)> {
+    pub(super) fn flush(&mut self) -> Vec<(crate::pes::Frame, Option<Vec<u8>>)> {
         let mut out = Vec::new();
         for pb in self.pending_base.drain(..) {
             if pb.additional.is_some() {
@@ -265,7 +265,7 @@ impl MvcMerge {
 pub(super) fn emit_to_muxer(
     m: &mut MkvMuxer<Box<dyn WriteSeek + Send>>,
     track: usize,
-    frame: &crate::pes::PesFrame,
+    frame: &crate::pes::Frame,
     additional: Option<&[u8]>,
 ) -> io::Result<()> {
     m.write_frame_at_with_padding(

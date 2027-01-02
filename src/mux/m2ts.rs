@@ -308,12 +308,12 @@ impl M2tsStream {
     }
 }
 
-impl crate::pes::PesSink for M2tsStream {
-    fn write(&mut self, frame: &crate::pes::PesFrame) -> io::Result<()> {
+impl crate::pes::FrameSink for M2tsStream {
+    fn write(&mut self, frame: &crate::pes::Frame) -> io::Result<()> {
         self.write_frame(frame, None)
     }
 
-    fn write_owned(&mut self, mut frame: crate::pes::PesFrame) -> io::Result<()> {
+    fn write_owned(&mut self, mut frame: crate::pes::Frame) -> io::Result<()> {
         let data = std::mem::take(&mut frame.data);
         self.write_frame(&frame, Some(data))
     }
@@ -358,11 +358,7 @@ impl crate::pes::PesSink for M2tsStream {
 impl M2tsStream {
     // One frame; `owned` is its payload when the caller gave it up (then `frame.data` is
     // empty and unread), so a frame the muxer's start-up hold keeps is moved, not copied.
-    fn write_frame(
-        &mut self,
-        frame: &crate::pes::PesFrame,
-        owned: Option<Vec<u8>>,
-    ) -> io::Result<()> {
+    fn write_frame(&mut self, frame: &crate::pes::Frame, owned: Option<Vec<u8>>) -> io::Result<()> {
         let data: &[u8] = owned.as_deref().unwrap_or(&frame.data);
         if self.excluded.drop_frame(frame.track) {
             return Ok(());

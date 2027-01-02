@@ -19,7 +19,7 @@ use super::dropgate::DropTally;
 #[cfg(test)]
 use super::mpegaudio::FREE_SEARCHED;
 use super::pesbuf::{PesBuf, PesFacts};
-use super::{Frame, PesPacket};
+use super::{AccessUnit, Packet};
 use crate::mux::timeline::DISCONTINUITY_BACKSTEP_NS;
 
 // Most bytes held after a lock while waiting for the next timestamp (see place_lock).
@@ -174,10 +174,10 @@ impl AudioFrames {
 
     pub fn parse(
         &mut self,
-        pes: &PesPacket,
+        pes: &Packet,
         min_header: usize,
         header: impl FnMut(&[u8]) -> Option<Header>,
-    ) -> Vec<Frame> {
+    ) -> Vec<AccessUnit> {
         let facts = PesFacts::of(pes);
         if pes.discontinuity {
             // Bytes cleared at a gap are a fragment of an AU cut by the loss, not counted as one;
@@ -215,13 +215,13 @@ impl AudioFrames {
             self.tally.record_kept();
             let pts_ns = facts.presentation_ns().unwrap_or(self.next_pts);
             self.next_pts = pts_ns;
-            return vec![Frame {
+            return vec![AccessUnit {
                 pts_ns,
                 keyframe: true,
                 data: pes.data.clone(),
                 source: facts.source,
                 discontinuity: facts.discontinuity,
-                ..Frame::default()
+                ..AccessUnit::default()
             }];
         }
         if !self.framed && self.raw_packets > 0 {
@@ -289,7 +289,7 @@ impl AudioFrames {
         min_header: usize,
         eos: bool,
         mut header: impl FnMut(&[u8]) -> Option<Header>,
-    ) -> Vec<Frame> {
+    ) -> Vec<AccessUnit> {
         self.hold = false;
         let mut frames = Vec::new();
         let mut consumed = 0;
@@ -345,7 +345,7 @@ impl AudioFrames {
                 self.tally
                     .record_collateral_drop(self.next_pts, 0, h.bytes, "track-poisoned");
             } else {
-                frames.push(Frame {
+                frames.push(AccessUnit {
                     pts_ns: self.next_pts,
                     keyframe: true,
                     data,
@@ -828,7 +828,7 @@ impl AudioFrames {
         &mut self,
         min_header: usize,
         header: impl FnMut(&[u8]) -> Option<Header>,
-    ) -> Vec<Frame> {
+    ) -> Vec<AccessUnit> {
         let frames = self.frame_buffered(min_header, true, header);
         self.clear_buf();
         frames
@@ -846,7 +846,7 @@ impl AudioFrames {
         &mut self,
         min_header: usize,
         header: impl FnMut(&[u8]) -> Option<Header>,
-    ) -> Vec<Frame> {
+    ) -> Vec<AccessUnit> {
         let frames = self.frame_buffered(min_header, true, header);
         self.settle_run();
         // Data came, and never a frame or a fault: say so rather than end silently.

@@ -1,8 +1,8 @@
 use super::*;
-use crate::mux::ts::PesPacket;
+use crate::mux::ts::Packet;
 use crate::test_util::parts::pes_packet;
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1011, pts, data)
 }
 
@@ -40,14 +40,14 @@ fn primed() -> H264Parser {
 
 /// One non-IDR picture AU: `hdr` = NAL header byte, `body` = slice-header byte
 /// (0x88 I, 0x98 P, 0x9C B), at `frame` 24 fps frame periods (90 kHz).
-fn pic_au(hdr: u8, body: u8, frame: i64) -> PesPacket {
+fn pic_au(hdr: u8, body: u8, frame: i64) -> Packet {
     make_pes(vec![0x00, 0x00, 0x01, hdr, body, 0x00], Some(frame * 3750))
 }
 
 /// An open GOP in decode order `I3 B1 B2 P6 B4 B5` (display frame numbers),
 /// offset by `base` frames. B1/B2 precede the I in display order: leading
 /// pictures predicted from the anchor BEFORE this GOP.
-fn open_gop(base: i64) -> Vec<PesPacket> {
+fn open_gop(base: i64) -> Vec<Packet> {
     vec![
         pic_au(0x61, 0x88, base + 3),
         pic_au(0x01, 0x9C, base + 1),
@@ -59,7 +59,7 @@ fn open_gop(base: i64) -> Vec<PesPacket> {
 }
 
 /// Emitted frames' display frame numbers.
-fn frame_nos(frames: &[Frame]) -> Vec<i64> {
+fn frame_nos(frames: &[AccessUnit]) -> Vec<i64> {
     frames
         .iter()
         .map(|f| (f.pts_ns * 24 + 500_000_000) / 1_000_000_000)
@@ -69,7 +69,7 @@ fn frame_nos(frames: &[Frame]) -> Vec<i64> {
 #[test]
 fn an_open_gop_at_the_stream_start_drops_its_leading_b_pictures() {
     let mut p = H264Parser::new();
-    let f: Vec<Frame> = open_gop(0).iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = open_gop(0).iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(
         frame_nos(&f),
         [3, 6, 4, 5],
@@ -85,7 +85,7 @@ fn a_join_onto_an_open_gop_drops_its_leading_b_pictures() {
     let mut pes = vec![make_pes(vec![0x00, 0x00, 0x01, 0x65, 0x88, 0x00], Some(0))];
     pes.extend(open_gop(0).into_iter().skip(3));
     pes.extend(open_gop(10_000));
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(
         frame_nos(&f)[4..],
         [10_003, 10_006, 10_004, 10_005],
@@ -101,7 +101,7 @@ fn pictures_before_the_first_random_access_picture_are_dropped() {
         vec![0x00, 0x00, 0x01, 0x65, 0x88, 0x00],
         Some(2 * 3750),
     ));
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert!(f[0].keyframe, "the first emitted picture is the IDR");
 }
 
@@ -120,7 +120,7 @@ fn a_gap_resync_onto_an_open_gop_emits_no_leading_b_pictures() {
     pes.push(pic_au(0x01, 0x9C, 8));
     pes.extend(open_gop(10));
     let mut gate = crate::mux::resync::ResyncGate::new();
-    let f: Vec<Frame> = pes
+    let f: Vec<AccessUnit> = pes
         .iter()
         .flat_map(|x| p.parse(x))
         .filter(|f| gate.admit(true, f.discontinuity, f.keyframe))
@@ -144,7 +144,7 @@ fn a_gap_leaves_its_loss_to_the_gate() {
         lost,
         pic_au(0x01, 0x9C, 8),
     ];
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(frame_nos(&f), [7, 9, 8]);
     let mut gate = crate::mux::resync::ResyncGate::new();
     for x in &f {
@@ -160,12 +160,12 @@ fn a_continuous_open_gop_keeps_its_leading_b_pictures() {
     let mut pes = vec![make_pes(vec![0x00, 0x00, 0x01, 0x65, 0x88, 0x00], Some(0))];
     pes.extend(open_gop(0).into_iter().skip(3));
     pes.extend(open_gop(6));
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(frame_nos(&f), [0, 6, 4, 5, 9, 7, 8, 12, 10, 11]);
 }
 
 /// `pic_au` carrying a DTS (`dts` frames) when it differs from its PTS.
-fn pic_au_dts(hdr: u8, body: u8, frame: i64, dts: i64) -> PesPacket {
+fn pic_au_dts(hdr: u8, body: u8, frame: i64, dts: i64) -> Packet {
     let mut p = pic_au(hdr, body, frame);
     p.dts = (dts != frame).then_some(dts * 3750);
     p
@@ -209,7 +209,7 @@ fn a_closed_gop_title_keeps_every_picture() {
         pic_au(0x01, 0x9C, 6),
     ];
     let mut p = H264Parser::new();
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(frame_nos(&f), [0, 3, 1, 2, 4, 7, 5, 6]);
 }
 
@@ -585,7 +585,7 @@ fn mvc_passthrough_keeps_param_sets_inband() {
         d
     };
     let nal_types =
-        |f: &Frame| -> Vec<u8> { h264_nals_in(&f.data).iter().map(|n| n[0] & 0x1F).collect() };
+        |f: &AccessUnit| -> Vec<u8> { h264_nals_in(&f.data).iter().map(|n| n[0] & 0x1F).collect() };
 
     // Normal parser strips the PPS from a non-keyframe AU (it is captured for
     // the avcC and, without an IDR, never re-asserted in-band).
@@ -724,7 +724,7 @@ fn h264_ps_reorder_reconstructs_distinct_display_pts() {
         ]
     };
 
-    let feed = |reorder: bool| -> Vec<super::super::Frame> {
+    let feed = |reorder: bool| -> Vec<super::super::AccessUnit> {
         let mut p = H264Parser::new().with_ps_reorder(reorder);
         let mut out = Vec::new();
         // Two GOPs; the second I carries an anchor 5 frames later (90 kHz:
@@ -1036,7 +1036,7 @@ fn pts_preferred_over_dts() {
     data.push(0x41);
     data.extend_from_slice(&[0x00, 0x10]);
 
-    let pes = PesPacket {
+    let pes = Packet {
         source: None,
         pid: 0x1011,
         pts: Some(180000), // 2 seconds (presentation)
@@ -1444,7 +1444,7 @@ fn param_set_only_pes_emits_no_frame() {
 fn dts_fallback_when_pts_absent() {
     // PTS absent → DTS is used (or().map). pts.or(dts) per the comment.
     let mut parser = primed();
-    let pes = PesPacket {
+    let pes = Packet {
         dts: Some(90000),
         ..pes_packet(0x1011, None, vec![0x00, 0x00, 0x01, 0x41, 0x10])
     };
@@ -2074,7 +2074,7 @@ fn dts_info_vui_reorder_survives_hrd_and_low_delay_fields() {
 
 #[test]
 fn a_slower_clip_after_a_faster_one_keeps_its_leading_b_pictures() {
-    let mut pes: Vec<PesPacket> = (0..=5)
+    let mut pes: Vec<Packet> = (0..=5)
         .map(|k| {
             let (hdr, body) = if k == 0 { (0x65, 0x88) } else { (0x41, 0x98) };
             make_pes(vec![0, 0, 1, hdr, body, 0], Some(k * 1875))
@@ -2092,7 +2092,7 @@ fn a_slower_clip_after_a_faster_one_keeps_its_leading_b_pictures() {
     ];
     pes.extend(clip2.map(|(h, b, frame, dts)| pic_au_dts(h, b, frame, dts)));
     let mut p = H264Parser::new();
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(frame_nos(&f[6..]), [4, 7, 5, 6, 10, 8, 9, 13]);
 }
 
@@ -2105,7 +2105,7 @@ fn leading_pictures_from_before_a_pts_wrap_are_still_leading() {
         pic_au(0x41, 0x98, 5),
     ];
     let mut p = H264Parser::new();
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(frame_nos(&f), [2, 5]);
 }
 
@@ -2136,7 +2136,7 @@ fn poc_slice(hdr: u8, slice_type: u32, lsb: u32) -> Vec<u8> {
 }
 
 // A B-pyramid GOP `I P Bref B B` with order counts `p, 4, 2, 6` after the I.
-fn pyramid_gop(p_lsb: u32, pts: i64) -> Vec<PesPacket> {
+fn pyramid_gop(p_lsb: u32, pts: i64) -> Vec<Packet> {
     use crate::mux::decode_ts::test_es::H264Sps;
     let mut first = vec![0, 0, 1];
     first.extend(H264Sps::default().nal());
@@ -2147,9 +2147,9 @@ fn pyramid_gop(p_lsb: u32, pts: i64) -> Vec<PesPacket> {
     pes
 }
 
-fn ps_reordered(pes: &[PesPacket]) -> Vec<Frame> {
+fn ps_reordered(pes: &[Packet]) -> Vec<AccessUnit> {
     let mut p = H264Parser::new().with_ps_reorder(true);
-    let mut out: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let mut out: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     out.extend(p.flush());
     out
 }
@@ -2173,7 +2173,7 @@ fn a_b_picture_with_an_intra_first_slice_is_a_b_picture() {
         pic_au(0x41, 0x98, 6),
     ];
     let mut p = H264Parser::new();
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(frame_nos(&f), [3, 6]);
 }
 
@@ -2213,7 +2213,7 @@ fn a_gap_on_a_pes_without_a_frame_marks_the_next_frame() {
         pic_au(0x41, 0x98, 1),
     ];
     let mut p = H264Parser::new();
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(f.len(), 2);
     assert!(f[1].discontinuity);
 }
@@ -2315,7 +2315,7 @@ fn field_pes(
     frame_num: u32,
     bottom: bool,
     pts: i64,
-) -> PesPacket {
+) -> Packet {
     use crate::mux::decode_ts::test_es::H264Sps;
     let mut d = Vec::new();
     if sps {
@@ -2336,7 +2336,7 @@ fn field_pes(
 }
 
 // An open GOP of field pictures: the I/second field, two leading B pairs, then a P pair.
-fn field_open_gop(second_type: u32) -> Vec<PesPacket> {
+fn field_open_gop(second_type: u32) -> Vec<Packet> {
     vec![
         field_pes(true, 0x61, 7, 0, false, 4),
         field_pes(false, 0x61, second_type, 0, true, 5),
@@ -2349,7 +2349,7 @@ fn field_open_gop(second_type: u32) -> Vec<PesPacket> {
     ]
 }
 
-fn field_nos(pes: &[PesPacket]) -> Vec<i64> {
+fn field_nos(pes: &[Packet]) -> Vec<i64> {
     let mut p = H264Parser::new();
     pes.iter()
         .flat_map(|x| p.parse(x))
@@ -2430,7 +2430,7 @@ fn a_gap_between_two_fields_breaks_the_pair() {
     let mut pes = field_open_gop(5);
     pes[1].discontinuity = true;
     let mut p = H264Parser::new();
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     let second = f.iter().find(|f| f.pts_ns == 100_000_000).expect("kept");
     assert!(second.discontinuity);
 }
@@ -2444,7 +2444,7 @@ fn paff_pes(
     field: Option<bool>,
     pts: i64,
     dts: i64,
-) -> PesPacket {
+) -> Packet {
     use crate::mux::decode_ts::test_es::H264Sps;
     let mut d = Vec::new();
     if sps {
@@ -2461,7 +2461,7 @@ fn paff_pes(
     };
     let bits = format!("1{}1{frame_num:04b}{structure}1", ue_bits(slice_type));
     d.extend(h264_nal(hdr, &bits_to_bytes(&bits)));
-    PesPacket {
+    Packet {
         dts: (dts != pts).then_some(dts),
         ..make_pes(d, Some(pts))
     }
@@ -2471,7 +2471,7 @@ fn paff_pes(
 #[test]
 fn a_frame_picture_before_an_open_gop_in_a_paff_stream_is_not_a_join() {
     let (top, bottom) = (Some(false), Some(true));
-    let pes: Vec<PesPacket> = [
+    let pes: Vec<Packet> = [
         (0x65, 7, 0, None, 2, 0),
         (0x41, 5, 1, top, 8, 2),
         (0x41, 5, 1, bottom, 9, 3),
@@ -2516,7 +2516,7 @@ fn an_i_field_paired_with_a_p_field_is_not_a_join() {
     const F: i64 = 3003;
     const H: i64 = 1501;
     let (top, bottom) = (Some(false), Some(true));
-    let pes: Vec<PesPacket> = [
+    let pes: Vec<Packet> = [
         (0x65, 7, 0, None, F, 0),
         (0x41, 5, 1, top, 4 * F, F),
         (0x41, 5, 1, bottom, 4 * F + H, F + H),
@@ -2540,7 +2540,7 @@ fn an_i_field_paired_with_a_p_field_does_not_halve_the_frame_period() {
     const F: i64 = 3003;
     const H: i64 = 1501;
     let (top, bottom) = (Some(false), Some(true));
-    let pes: Vec<PesPacket> = [
+    let pes: Vec<Packet> = [
         (0x65, 7, 0, None, F, 0),
         (0x41, 5, 1, top, 4 * F, F),
         (0x41, 5, 1, bottom, 4 * F + H, F + H),

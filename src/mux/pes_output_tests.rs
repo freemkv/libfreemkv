@@ -155,7 +155,7 @@ fn mpeg2_video() -> crate::disc::Stream {
     })
 }
 
-fn keyframe(track: usize, data: Vec<u8>) -> crate::pes::PesFrame {
+fn keyframe(track: usize, data: Vec<u8>) -> crate::pes::Frame {
     pes_frame(track, 0, true, data)
 }
 

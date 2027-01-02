@@ -7,7 +7,7 @@
 use super::audio_frames::{AudioFrames, Header, SyncSpec};
 #[cfg(test)]
 use super::pts_to_ns;
-use super::{CodecParser, Frame, PesPacket};
+use super::{AccessUnit, CodecParser, Packet};
 
 /// [13818-7 §8.1.1.2 Table 35] `sampling_frequency_index` 0x0-0xb in Hz, "0xc reserved" to
 /// "0xf reserved"; 0xc is 7350 Hz for MPEG-4 (14496-3). Zero marks a reserved index.
@@ -331,7 +331,7 @@ fn adts_pce(block: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl CodecParser for AdtsParser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         let (config, changes) = (&mut self.config, &mut self.config_changes);
         let warned = &mut self.unsupported_warned;
         let pid = pes.pid;
@@ -349,7 +349,7 @@ impl CodecParser for AdtsParser {
         out
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         let (config, changes, pid) = (&mut self.config, &mut self.config_changes, self.pid);
         let warned = &mut self.unsupported_warned;
         let out = self.frames.flush_with(ADTS_HEADER_BYTES, |d| {

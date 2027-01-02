@@ -14,7 +14,7 @@
 
 use super::super::adts::{AdtsParser, adts_frame_len};
 use super::super::mpegaudio::{MpegAudioParser, mpa_frame_len};
-use super::super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use super::super::{AccessUnit, CodecParser, Packet, pts_to_ns};
 use crate::test_util::parts::pes_packet;
 
 struct Rng(u64);
@@ -134,13 +134,13 @@ enum Parser {
     Mpeg(MpegAudioParser),
 }
 impl Parser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         match self {
             Parser::Adts(p) => p.parse(pes),
             Parser::Mpeg(p) => p.parse(pes),
         }
     }
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         match self {
             Parser::Adts(p) => p.flush(),
             Parser::Mpeg(p) => p.flush(),
@@ -277,7 +277,7 @@ pub(super) fn case(seed: u64) -> Outcome {
         if let Some(i) = pts {
             named.push((i, from));
         }
-        let pes = PesPacket {
+        let pes = Packet {
             discontinuity: gap,
             ..pes_packet(0x1100, pts.map(|i| times[i]), stream[from..to].to_vec())
         };
@@ -303,7 +303,7 @@ fn check(
     header: usize,
     codec: Codec,
     stream: &[u8],
-    out: &[Frame],
+    out: &[AccessUnit],
     p: &Parser,
 ) -> Outcome {
     let n = frames.len();

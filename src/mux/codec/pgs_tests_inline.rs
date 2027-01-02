@@ -1,5 +1,5 @@
 use super::*;
-use crate::mux::ts::PesPacket;
+use crate::mux::ts::Packet;
 
 /// A PCS display-set block with one composition object; `forced` sets the
 /// forced_on_flag (0x40) in its flags byte at offset 17.
@@ -79,8 +79,8 @@ fn observed_stays_false_until_a_real_display_set_is_seen() {
     assert!(t.is_forced(), "the only display set seen was forced");
 }
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
+    Packet {
         source: None,
         pid: 0x1200,
         pts,
@@ -804,7 +804,7 @@ fn a_gap_drops_the_held_set_whatever_the_next_pcs() {
 }
 
 // The WARNs `flush` raises after `pes`, as their `dropped` fields.
-fn dropped_at_flush(pes: Vec<PesPacket>) -> Vec<Option<String>> {
+fn dropped_at_flush(pes: Vec<Packet>) -> Vec<Option<String>> {
     let mut parser = PgsParser::new();
     for p in &pes {
         parser.parse(p);

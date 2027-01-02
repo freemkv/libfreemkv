@@ -53,12 +53,12 @@ pub mod vc1;
 
 pub use coding::{FieldOrder, Hdr10Metadata, PictureInfo};
 
-use super::ts::PesPacket;
+use super::ts::Packet;
 use crate::disc::Codec;
 
 /// A single frame ready for MKV muxing.
 #[derive(Default)]
-pub struct Frame {
+pub struct AccessUnit {
     /// Presentation timestamp in nanoseconds.
     pub pts_ns: i64,
     /// Whether this is a keyframe (used for cue points).
@@ -81,14 +81,14 @@ pub struct Frame {
     /// Codec-agnostic per-picture coding info, set by the video parsers that
     /// decode it (MPEG-2 fully; H.264/HEVC/VC-1 coding-type only); `None` for
     /// audio/subtitle frames. Carried additively through the highway and
-    /// forwarded onto [`crate::pes::PesFrame::coding`] so the muxer can read
+    /// forwarded onto [`crate::pes::Frame::coding`] so the muxer can read
     /// field order / pulldown off the frame instead of assuming it. Default
     /// `None` keeps non-video frames paying nothing.
     pub coding: Option<PictureInfo>,
     /// Source position of this frame's first byte, carried from the demux seam
     /// (where each PES is stamped) through the parser. `None` for synthetic
     /// sources / parsers that don't track it. Forwarded onto
-    /// [`crate::pes::PesFrame::source`].
+    /// [`crate::pes::Frame::source`].
     pub source: Option<crate::pes::SourcePos>,
 }
 
@@ -301,17 +301,17 @@ pub trait CodecParser: Send {
     /// Parse a PES packet into zero or more frames.
     /// Most codecs: one PES = one frame.
     /// Some (TrueHD): multiple access units per PES.
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame>;
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit>;
 
     /// [`parse`](Self::parse) for a PES the caller gives up, appending its frames to `out`
     /// (a list the caller reuses). Parsers whose frame is the PES payload override it to
     /// move the payload rather than copy it. Same frames as `parse`.
-    fn parse_into(&mut self, pes: PesPacket, out: &mut Vec<Frame>) {
+    fn parse_into(&mut self, pes: Packet, out: &mut Vec<AccessUnit>) {
         out.extend(self.parse(&pes));
     }
 
     /// [`flush`](Self::flush), appending to `out`.
-    fn flush_into(&mut self, out: &mut Vec<Frame>) {
+    fn flush_into(&mut self, out: &mut Vec<AccessUnit>) {
         out.extend(self.flush());
     }
 
@@ -323,7 +323,7 @@ pub trait CodecParser: Send {
     /// complete. At end-of-stream there is no following packet to prove it,
     /// so the demuxer calls `flush()` once after the last PES to emit it.
     /// Default: nothing buffered, no tail.
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         Vec::new()
     }
 
@@ -345,7 +345,7 @@ pub trait CodecParser: Send {
 }
 
 /// `parse` for a parser whose real work is its owned `parse_into`: on a copy of `pes`.
-pub(crate) fn parse_cloned(parser: &mut impl CodecParser, pes: &PesPacket) -> Vec<Frame> {
+pub(crate) fn parse_cloned(parser: &mut impl CodecParser, pes: &Packet) -> Vec<AccessUnit> {
     let mut out = Vec::new();
     parser.parse_into(pes.clone(), &mut out);
     out
@@ -377,22 +377,22 @@ impl PassthroughParser {
 }
 
 impl CodecParser for PassthroughParser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         parse_cloned(self, pes)
     }
 
-    fn parse_into(&mut self, pes: PesPacket, out: &mut Vec<Frame>) {
+    fn parse_into(&mut self, pes: Packet, out: &mut Vec<AccessUnit>) {
         let pts_ns = pts_or_last(pes.pts.or(pes.dts).map(pts_to_ns), &mut self.last_pts_ns);
         // Passthrough emits exactly one frame per PES with no cross-PES buffering,
         // so the PES's discontinuity maps directly onto this frame. (Buffering
         // parsers must instead defer the flag to the next emitted frame.)
-        out.push(Frame {
+        out.push(AccessUnit {
             source: pesbuf::PesFacts::of(&pes).source,
             pts_ns,
             keyframe: self.keyframe,
             discontinuity: pes.discontinuity,
             data: pes.data,
-            ..Frame::default()
+            ..AccessUnit::default()
         });
     }
 

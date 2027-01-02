@@ -250,7 +250,7 @@ fn display_aspect_ratio(v: &VideoStream, w: u32, h: u32) -> (u32, u32) {
     }
 }
 
-/// One per-picture index record, distilled from a video [`PesFrame`](crate::pes::PesFrame).
+/// One per-picture index record, distilled from a video [`Frame`](crate::pes::Frame).
 ///
 /// `coding` is the codec-agnostic per-picture truth ([`PictureInfo`], set by
 /// EVERY video parser that decodes coding — MPEG-2 fully, H.264/HEVC/VC-1 as
@@ -266,7 +266,7 @@ pub struct PictureRecord {
     /// coding-type only); `None` for audio/subtitle/synthetic frames.
     pub coding: Option<PictureInfo>,
     /// Random-access / keyframe flag carried for EVERY codec on the frame
-    /// (`PesFrame::keyframe`): IDR/IRAP for HEVC/H.264, the I-picture flag for
+    /// (`Frame::keyframe`): IDR/IRAP for HEVC/H.264, the I-picture flag for
     /// MPEG-2/VC-1. Drives the codec-agnostic `key` member.
     pub keyframe: bool,
     /// Presentation timestamp in `timescale` ticks (nanoseconds).

@@ -5,7 +5,7 @@ use crate::test_util::parts::{extent, pes_frame, pes_packet, video_stream};
 
 thread_local! {
     // A sink `drive_mux` opens instead of its URL's, once (see `open_output`).
-    pub(super) static TEST_SINK: std::cell::RefCell<Option<Box<dyn PesSink>>> =
+    pub(super) static TEST_SINK: std::cell::RefCell<Option<Box<dyn FrameSink>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -18,8 +18,8 @@ struct EndSpy {
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
-impl crate::pes::PesSource for EndSpy {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for EndSpy {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Ok(None)
     }
 
@@ -28,8 +28,8 @@ impl crate::pes::PesSource for EndSpy {
     }
 }
 
-impl crate::pes::PesSink for EndSpy {
-    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for EndSpy {
+    fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         self.writes += 1;
         if self.fail_at.is_some_and(|n| self.writes >= n) {
             return Err(Error::StreamReadOnly.into());
@@ -155,7 +155,7 @@ fn only_a_clean_drain_finishes_the_output() {
 /// after `cancel_after` reads (to drive the mid-pump interrupt path).
 struct FakeStream {
     info: DiscTitle,
-    frames: std::collections::VecDeque<PesFrame>,
+    frames: std::collections::VecDeque<Frame>,
     /// Number of successful `read()`s after which `headers_ready` flips to
     /// true. `usize::MAX` means "never ready".
     headers_ready_after: usize,
@@ -226,8 +226,8 @@ impl FakeStream {
     }
 }
 
-impl crate::pes::PesSource for FakeStream {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for FakeStream {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         if let Some((halt, after)) = &self.cancel_halt
             && self.reads >= *after
         {
@@ -270,8 +270,8 @@ impl crate::pes::PesSource for FakeStream {
     }
 }
 
-impl crate::pes::PesSink for FakeStream {
-    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for FakeStream {
+    fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -466,8 +466,8 @@ fn mp2_ext_title() -> DiscTitle {
     t
 }
 
-fn ext_frame() -> PesFrame {
-    PesFrame {
+fn ext_frame() -> Frame {
+    Frame {
         discard_padding_ns: 0,
         coding: None,
         source: None,
@@ -502,7 +502,7 @@ fn declared_only_mp2_extension_gives_no_warning_at_finish() {
     ] {
         let mut sink = crate::mux::resolve::output(&url, &title, None).expect("sink opens");
         // A base MP2 frame, so the sink has something to finish.
-        sink.write(&PesFrame {
+        sink.write(&Frame {
             track: 0,
             data: vec![0xFF, 0xFD, 0x84, 0x00],
             ..ext_frame()
@@ -1173,7 +1173,7 @@ fn mux_session_out_of_range_title_is_clean_error_not_panic() {
 // 10 s, long after headers were finalised.
 struct LateAacStream {
     info: DiscTitle,
-    frames: std::collections::VecDeque<PesFrame>,
+    frames: std::collections::VecDeque<Frame>,
     aac_seen: bool,
 }
 
@@ -1212,8 +1212,8 @@ impl LateAacStream {
     }
 }
 
-impl crate::pes::PesSource for LateAacStream {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for LateAacStream {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         let f = self.frames.pop_front();
         self.aac_seen |= f.as_ref().is_some_and(|f| f.track == 1);
         Ok(f)
@@ -1231,8 +1231,8 @@ impl crate::pes::PesSource for LateAacStream {
     }
 }
 
-impl crate::pes::PesSink for LateAacStream {
-    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for LateAacStream {
+    fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -1367,8 +1367,8 @@ struct UndeliveringSink {
     info: DiscTitle,
 }
 
-impl crate::pes::PesSource for UndeliveringSink {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for UndeliveringSink {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Ok(None)
     }
 
@@ -1377,8 +1377,8 @@ impl crate::pes::PesSource for UndeliveringSink {
     }
 }
 
-impl crate::pes::PesSink for UndeliveringSink {
-    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for UndeliveringSink {
+    fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -1419,8 +1419,8 @@ impl LpcmSource {
         }
     }
 }
-impl crate::pes::PesSource for LpcmSource {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for LpcmSource {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         if self.frames == 0 {
             return Ok(None);
         }
@@ -1437,8 +1437,8 @@ impl crate::pes::PesSource for LpcmSource {
     }
 }
 
-impl crate::pes::PesSink for LpcmSource {
-    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for LpcmSource {
+    fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -1542,8 +1542,8 @@ impl GatedLpcm {
         self.info.streams.len() - 1
     }
 }
-impl crate::pes::PesSource for GatedLpcm {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for GatedLpcm {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         use crate::mux::codec::CodecParser as _;
         let Some(data) = self.pes.pop_front() else {
             self.gate.expire();
@@ -1574,8 +1574,8 @@ impl crate::pes::PesSource for GatedLpcm {
     }
 }
 
-impl crate::pes::PesSink for GatedLpcm {
-    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for GatedLpcm {
+    fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -2738,8 +2738,8 @@ fn a_wedged_sink_at_stop_forces_an_incomplete_outcome() {
         info: DiscTitle,
         halt: Halt,
     }
-    impl crate::pes::PesSource for WedgedFinish {
-        fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+    impl crate::pes::FrameSource for WedgedFinish {
+        fn read(&mut self) -> std::io::Result<Option<Frame>> {
             Ok(None)
         }
 
@@ -2748,8 +2748,8 @@ fn a_wedged_sink_at_stop_forces_an_incomplete_outcome() {
         }
     }
 
-    impl crate::pes::PesSink for WedgedFinish {
-        fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+    impl crate::pes::FrameSink for WedgedFinish {
+        fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
             self.halt.cancel();
             std::thread::sleep(Duration::from_secs(9));
             Ok(())
@@ -2919,8 +2919,8 @@ fn default_options_read_an_image_and_a_live_reader() {
 #[test]
 fn the_last_bytes_written_is_the_final_count() {
     struct SlowSink;
-    impl crate::pes::PesSink for SlowSink {
-        fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+    impl crate::pes::FrameSink for SlowSink {
+        fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_millis(20));
             Ok(())
         }
@@ -2973,9 +2973,9 @@ impl LateLpcmStream {
     }
 }
 
-impl crate::pes::PesSource for LateLpcmStream {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
-        crate::pes::PesSource::read(&mut self.inner)
+impl crate::pes::FrameSource for LateLpcmStream {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
+        crate::pes::FrameSource::read(&mut self.inner)
     }
 
     fn info(&self) -> &DiscTitle {
@@ -2984,7 +2984,7 @@ impl crate::pes::PesSource for LateLpcmStream {
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
         match track {
-            0 => crate::pes::PesSource::codec_private(&self.inner, 0),
+            0 => crate::pes::FrameSource::codec_private(&self.inner, 0),
             _ => self.inner.aac_seen.then(|| self.cp.clone()),
         }
     }
@@ -3100,8 +3100,8 @@ fn a_late_16_bit_lpcm_track_is_demuxed_unchanged() {
 // A source whose drive is gone at the first read.
 struct LostSource(FakeStream);
 
-impl crate::pes::PesSource for LostSource {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for LostSource {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         Err(crate::error::Error::SourceTerminated.into())
     }
 
@@ -3263,8 +3263,8 @@ fn keyless_mux_file_list_read_obeys_a_stop_and_survives_damage() {
 // A source that panics once `FakeStream` has returned this many frames.
 struct PanicsAt(FakeStream, usize);
 
-impl crate::pes::PesSource for PanicsAt {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for PanicsAt {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         if self.0.reads >= self.1 {
             panic!("source");
         }
@@ -3319,8 +3319,8 @@ fn a_panic_in_the_source_ends_the_output_incomplete() {
 // A source that holds its frames in bursts of eleven, as a demuxed batch leaves them.
 struct Bursts(FakeStream);
 
-impl crate::pes::PesSource for Bursts {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for Bursts {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         self.0.read()
     }
 
@@ -3344,8 +3344,8 @@ impl crate::pes::PesSource for Bursts {
 // The timestamps written, in order.
 struct PtsLog(Arc<std::sync::Mutex<Vec<i64>>>);
 
-impl crate::pes::PesSink for PtsLog {
-    fn write(&mut self, frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for PtsLog {
+    fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
         self.0.lock().unwrap().push(frame.pts);
         Ok(())
     }
@@ -3382,7 +3382,7 @@ fn a_buffered_frame_costs_the_memory_it_holds() {
 // An H.264 main video and a secondary one whose frames, and so config, start at 10 s.
 struct LateVideoStream {
     info: DiscTitle,
-    frames: std::collections::VecDeque<PesFrame>,
+    frames: std::collections::VecDeque<Frame>,
     late_seen: bool,
 }
 
@@ -3420,8 +3420,8 @@ impl LateVideoStream {
     }
 }
 
-impl crate::pes::PesSource for LateVideoStream {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl crate::pes::FrameSource for LateVideoStream {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         let f = self.frames.pop_front();
         self.late_seen |= f.as_ref().is_some_and(|f| f.track == 1);
         Ok(f)
@@ -3447,7 +3447,7 @@ impl crate::pes::PesSource for LateVideoStream {
     }
 }
 
-fn mux_to(src: impl PesSource + 'static, url: &str) -> MuxOutcome {
+fn mux_to(src: impl FrameSource + 'static, url: &str) -> MuxOutcome {
     drive_mux(Box::new(src), url, &Ctx::default(), None, None).expect("muxes")
 }
 
@@ -3491,9 +3491,9 @@ fn a_late_config_the_sink_refuses_is_reported() {
 // `LateAacStream` whose audio changed its in-band config partway through.
 struct ChangingStream(LateAacStream);
 
-impl crate::pes::PesSource for ChangingStream {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
-        crate::pes::PesSource::read(&mut self.0)
+impl crate::pes::FrameSource for ChangingStream {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
+        crate::pes::FrameSource::read(&mut self.0)
     }
 
     fn info(&self) -> &DiscTitle {
@@ -3501,7 +3501,7 @@ impl crate::pes::PesSource for ChangingStream {
     }
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
-        crate::pes::PesSource::codec_private(&self.0, track)
+        crate::pes::FrameSource::codec_private(&self.0, track)
     }
 
     fn config_changes(&self) -> Vec<(usize, u64)> {
@@ -3544,8 +3544,8 @@ struct IndexSink {
     w: crate::io::WritebackFile,
 }
 
-impl crate::pes::PesSink for IndexSink {
-    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for IndexSink {
+    fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -3602,8 +3602,8 @@ struct GatedSink {
     gate: Option<std::sync::mpsc::Receiver<()>>,
 }
 
-impl crate::pes::PesSink for GatedSink {
-    fn write(&mut self, _frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for GatedSink {
+    fn write(&mut self, _frame: &Frame) -> std::io::Result<()> {
         if let Some(gate) = self.gate.take() {
             let _ = gate.recv();
         }
@@ -3714,9 +3714,9 @@ struct DelayedStream {
     delay_ns: u64,
 }
 
-impl crate::pes::PesSource for DelayedStream {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
-        crate::pes::PesSource::read(&mut self.inner)
+impl crate::pes::FrameSource for DelayedStream {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
+        crate::pes::FrameSource::read(&mut self.inner)
     }
 
     fn info(&self) -> &DiscTitle {
@@ -3731,7 +3731,7 @@ impl crate::pes::PesSource for DelayedStream {
     }
 
     fn codec_private(&self, track: usize) -> Option<Vec<u8>> {
-        crate::pes::PesSource::codec_private(&self.inner, track)
+        crate::pes::FrameSource::codec_private(&self.inner, track)
     }
 }
 
@@ -3742,8 +3742,8 @@ struct Recorder {
     seen: SeenTimes,
 }
 
-impl crate::pes::PesSink for Recorder {
-    fn write(&mut self, frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for Recorder {
+    fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
         self.seen.lock().unwrap().push((frame.track, frame.pts));
         Ok(())
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::pes::PesSource as _;
+use crate::pes::FrameSource as _;
 use std::io::Cursor;
 
 const DISPLAY_UNIT: u32 = 0x54B2;
@@ -628,7 +628,7 @@ fn a_cropped_square_pixel_frame_declares_no_display_aspect() {
     assert_eq!(video_with(&video, &[]).display_aspect, None);
 }
 
-fn drain_all(s: &mut MkvStream) -> Vec<crate::pes::PesFrame> {
+fn drain_all(s: &mut MkvStream) -> Vec<crate::pes::Frame> {
     let mut out = Vec::new();
     while let Some(f) = s.read().expect("no read error") {
         out.push(f);
@@ -1638,7 +1638,7 @@ fn ac3_clusters(clusters: &[Vec<u8>]) -> MkvStream {
     ))
 }
 
-fn pts_ms(frames: &[crate::pes::PesFrame]) -> Vec<i64> {
+fn pts_ms(frames: &[crate::pes::Frame]) -> Vec<i64> {
     frames.iter().map(|f| f.pts / 1_000_000).collect()
 }
 

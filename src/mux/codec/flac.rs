@@ -9,7 +9,7 @@
 
 use super::crc::crc16_ansi;
 use super::dropgate::DropTally;
-use super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use super::{AccessUnit, CodecParser, Packet, pts_to_ns};
 
 /// FLAC frame sync: 14-bit code `0x3FFE` + a mandatory-0 reserved bit; the next
 /// bit (blocking strategy) is masked off. Test the top 15 bits of the first two
@@ -78,11 +78,11 @@ impl FlacParser {
 }
 
 impl CodecParser for FlacParser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         super::parse_cloned(self, pes)
     }
 
-    fn parse_into(&mut self, pes: PesPacket, out: &mut Vec<Frame>) {
+    fn parse_into(&mut self, pes: Packet, out: &mut Vec<AccessUnit>) {
         if pes.data.is_empty() {
             return;
         }
@@ -109,17 +109,17 @@ impl CodecParser for FlacParser {
         }
 
         self.tally.record_kept();
-        out.push(Frame {
+        out.push(AccessUnit {
             discontinuity: pes.discontinuity,
             source: super::pesbuf::PesFacts::of(&pes).source,
             pts_ns,
             keyframe: true,
             data: pes.data,
-            ..Frame::default()
+            ..AccessUnit::default()
         });
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         self.tally.log_summary();
         Vec::new()
     }

@@ -916,7 +916,7 @@ fn a_merged_second_field_keeps_its_gap_flag() {
             data.extend_from_slice(&[0, 0, 1]);
             data.extend(n);
         }
-        crate::mux::ts::PesPacket {
+        crate::mux::ts::Packet {
             discontinuity,
             ..pes_packet(0x1011, pts, data)
         }

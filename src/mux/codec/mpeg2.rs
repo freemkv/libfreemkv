@@ -4,14 +4,14 @@
 //! extracts sequence headers for MKV codecPrivate. One PES is NOT one frame:
 //! on a DVD a coded picture can span many ~2 KB Program-Stream PES packets
 //! with only the first carrying a PTS, so this parser buffers ES bytes across
-//! PES packets and emits exactly one Frame per coded picture (never one per
+//! PES packets and emits exactly one access unit per coded picture (never one per
 //! PES, which would write truncated fragments).
 
 use super::coding::{CodingType, Mpeg2Coding, PictureInfo};
 use super::decodable::{DropCount, WRAP_NS};
 use super::startcode::{find_code, find_start_code};
-use super::{CodecParser, Frame, pts_to_ns};
-use crate::mux::ts::PesPacket;
+use super::{AccessUnit, CodecParser, pts_to_ns};
+use crate::mux::ts::Packet;
 
 /// Sequence header start code suffix.
 const SEQ_HEADER_CODE: u8 = 0xB3;
@@ -94,7 +94,7 @@ pub struct Mpeg2Parser {
     last_unrated_pts: Option<i64>,
     /// Pictures of the GOPs before the first timestamp, timed from display field 0, and
     /// whether each is kept.
-    untimed: Vec<(Frame, bool)>,
+    untimed: Vec<(AccessUnit, bool)>,
     /// `data` bytes held in `untimed`.
     untimed_bytes: usize,
     /// Pictures without a timestamp have been reported.
@@ -140,7 +140,7 @@ struct BufferedPicture {
     tr: i64,
     /// Codec-agnostic per-picture coding info. The single source of this
     /// picture's field count (`nb_fields()`), field order, and coding type;
-    /// also stamped onto the emitted [`Frame::coding`].
+    /// also stamped onto the emitted [`AccessUnit::coding`].
     info: PictureInfo,
     /// This picture's own PES PTS (ns), if its access unit carried one.
     explicit_pts: Option<i64>,
@@ -149,7 +149,7 @@ struct BufferedPicture {
     /// The second field of a field pair; decodable exactly when its first field is.
     second_field: bool,
     /// The emitted frame (PTS + duration filled in at GOP flush).
-    frame: Frame,
+    frame: AccessUnit,
 }
 
 impl Default for Mpeg2Parser {
@@ -189,7 +189,7 @@ impl Mpeg2Parser {
     }
 
     // Decode + buffer one reassembled AU into the current GOP.
-    fn process_au(&mut self, au: crate::mux::au_assembly::AssembledAu, out: &mut Vec<Frame>) {
+    fn process_au(&mut self, au: crate::mux::au_assembly::AssembledAu, out: &mut Vec<AccessUnit>) {
         let data = au.data;
         // An access unit must contain a coded picture; a fragment that assembled
         // without one (only headers, or truncated at EOF) yields nothing.
@@ -342,7 +342,7 @@ impl Mpeg2Parser {
             explicit_pts: au.pts,
             gop,
             second_field,
-            frame: Frame {
+            frame: AccessUnit {
                 pts_ns: 0,
                 keyframe,
                 // Set on the picture a gap cut and on the first one after it; it rides through
@@ -400,7 +400,7 @@ impl Mpeg2Parser {
     }
 
     // Emit the buffered GOP in decode order with display-order PTS/duration.
-    fn flush_gop(&mut self, out: &mut Vec<Frame>) {
+    fn flush_gop(&mut self, out: &mut Vec<AccessUnit>) {
         let n = self.gop_buf.len();
         if n == 0 {
             return;
@@ -488,7 +488,7 @@ impl Mpeg2Parser {
     }
 
     // Emit the pictures held for a clock, now that display field 0 is at `origin`.
-    fn release_untimed(&mut self, origin: i64, out: &mut Vec<Frame>) {
+    fn release_untimed(&mut self, origin: i64, out: &mut Vec<AccessUnit>) {
         self.untimed_bytes = 0;
         for (mut f, keep) in std::mem::take(&mut self.untimed) {
             f.pts_ns += origin;
@@ -497,7 +497,7 @@ impl Mpeg2Parser {
     }
 
     // No clock came for the held pictures: they are placed from time 0.
-    fn release_untimed_at_zero(&mut self, out: &mut Vec<Frame>) {
+    fn release_untimed_at_zero(&mut self, out: &mut Vec<AccessUnit>) {
         if !self.untimed.is_empty() {
             if !std::mem::replace(&mut self.untimed_warned, true) {
                 tracing::warn!(target: "mux", "MPEG-2: pictures without any timestamp are placed from time 0");
@@ -573,7 +573,7 @@ impl Mpeg2Parser {
     }
 
     // Emit a kept frame; a dropped one passes its discontinuity flag on.
-    fn emit(&mut self, mut frame: Frame, keep: bool, out: &mut Vec<Frame>) {
+    fn emit(&mut self, mut frame: AccessUnit, keep: bool, out: &mut Vec<AccessUnit>) {
         if keep {
             frame.discontinuity |= std::mem::take(&mut self.carry_discontinuity);
             out.push(frame);
@@ -584,7 +584,7 @@ impl Mpeg2Parser {
 }
 
 impl CodecParser for Mpeg2Parser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         if pes.data.is_empty() && !pes.discontinuity {
             return Vec::new();
         }
@@ -603,7 +603,7 @@ impl CodecParser for Mpeg2Parser {
         out
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         // Force-complete the trailing access unit, then flush the final GOP so
         // nothing is left buffered at EOF.
         let mut out = Vec::new();

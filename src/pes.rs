@@ -1,12 +1,14 @@
 //! PES frames — the unit that moves between an input and an output.
 //!
-//! A [`PesSource`] yields frames with `read()`; a [`PesSink`] takes them with `write()`.
+//! A [`FrameSource`] yields frames with `read()`; a [`FrameSink`] takes them with `write()`.
 //! Each handles its own format internally.
 //!
 //! source.read()     → PES frame (sectors → decrypt → demux internally)
 //! sink.write(frame) → output file or wire (mux internally)
 
 use crate::bytes::{le32, le64};
+
+pub use self::{Frame as PesFrame, FrameSink as PesSink, FrameSource as PesSource};
 
 // Shared by `serialize`/`deserialize` so the wire format round-trips.
 // Oversized frames are rejected on write rather than hard-erroring
@@ -44,7 +46,7 @@ impl SourcePos {
 
 /// One frame of elementary stream data.
 #[derive(Debug, Clone)]
-pub struct PesFrame {
+pub struct Frame {
     /// Track index (0-based, matches stream info track order).
     pub track: usize,
     /// Presentation timestamp in nanoseconds.
@@ -76,7 +78,7 @@ pub struct PesFrame {
 /// Valid durations are always much smaller (u64::MAX ns ≈ 584 years).
 const DURATION_NONE_SENTINEL: u64 = u64::MAX;
 
-impl PesFrame {
+impl Frame {
     /// Serialize to bytes:
     /// track(1) | pts(8 LE) | keyframe(1) | duration_ns(8 LE) | len(4 LE) | data
     ///
@@ -191,9 +193,9 @@ impl PesFrame {
         }))
     }
 
-    // Create from a codec::Frame with a track index. `pub(crate)`: takes
-    // the internal `mux::codec::Frame` type, so it can't be public API.
-    pub(crate) fn from_codec_frame(track: usize, frame: crate::mux::codec::Frame) -> Self {
+    // Create from a codec::AccessUnit with a track index. `pub(crate)`: takes
+    // the internal `mux::codec::AccessUnit` type, so it can't be public API.
+    pub(crate) fn from_codec_frame(track: usize, frame: crate::mux::codec::AccessUnit) -> Self {
         Self {
             discard_padding_ns: 0,
             track,
@@ -221,9 +223,9 @@ pub struct TrackTiming {
 /// [`crate::input`] / [`crate::open_source`] for every input scheme.
 ///
 /// `Send` so a source can move to the mux's producer thread.
-pub trait PesSource: Send {
+pub trait FrameSource: Send {
     /// Read the next frame, or `Ok(None)` at end of stream.
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>>;
+    fn read(&mut self) -> std::io::Result<Option<Frame>>;
 
     /// Whether the next [`read`](Self::read) returns a frame it already holds, so it cannot wait,
     /// fail or end. The default, `false`, is always right.
@@ -282,14 +284,14 @@ pub trait PesSource: Send {
 /// [`crate::output`] for every output scheme with the title it writes.
 ///
 /// `Send` so a sink can move to the mux's write consumer thread.
-pub trait PesSink: Send {
+pub trait FrameSink: Send {
     /// Write a frame.
-    fn write(&mut self, frame: &PesFrame) -> std::io::Result<()>;
+    fn write(&mut self, frame: &Frame) -> std::io::Result<()>;
 
     /// Write a frame the caller no longer needs. Same output as [`write`](Self::write);
     /// sinks that keep or transform frame data override it to move the payload instead
     /// of copying it. Default: `write(&frame)`.
-    fn write_owned(&mut self, frame: PesFrame) -> std::io::Result<()> {
+    fn write_owned(&mut self, frame: Frame) -> std::io::Result<()> {
         self.write(&frame)
     }
 
@@ -353,12 +355,12 @@ pub(crate) fn finish_once<S>(
 /// The mux driver wraps every sink in it: `MuxOutcome::bytes_written` and
 /// `Event::BytesWritten` come from this count.
 pub struct CountingStream {
-    inner: Box<dyn PesSink>,
+    inner: Box<dyn FrameSink>,
     written: u64,
 }
 
 impl CountingStream {
-    pub fn new(inner: Box<dyn PesSink>) -> Self {
+    pub fn new(inner: Box<dyn FrameSink>) -> Self {
         Self { inner, written: 0 }
     }
 
@@ -368,8 +370,8 @@ impl CountingStream {
     }
 }
 
-impl crate::pes::PesSink for CountingStream {
-    fn write(&mut self, frame: &PesFrame) -> std::io::Result<()> {
+impl crate::pes::FrameSink for CountingStream {
+    fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
         // Only count bytes that actually made it to the inner sink, so a
         // failed write doesn't permanently inflate bytes_written().
         self.inner.write(frame)?;
@@ -377,7 +379,7 @@ impl crate::pes::PesSink for CountingStream {
         Ok(())
     }
 
-    fn write_owned(&mut self, frame: PesFrame) -> std::io::Result<()> {
+    fn write_owned(&mut self, frame: Frame) -> std::io::Result<()> {
         let len = frame.data.len() as u64;
         self.inner.write_owned(frame)?;
         self.written += len;

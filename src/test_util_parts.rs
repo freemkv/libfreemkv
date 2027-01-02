@@ -3,11 +3,11 @@
 
 pub(crate) use titles::test_util::*;
 
-use crate::mux::ts::PesPacket;
-use crate::pes::PesFrame;
+use crate::mux::ts::Packet;
+use crate::pes::Frame;
 
-pub(crate) fn pes_frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> PesFrame {
-    PesFrame {
+pub(crate) fn pes_frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> Frame {
+    Frame {
         track,
         pts,
         keyframe,
@@ -19,8 +19,8 @@ pub(crate) fn pes_frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -
     }
 }
 
-pub(crate) fn pes_packet(pid: u16, pts: Option<i64>, data: Vec<u8>) -> PesPacket {
-    PesPacket {
+pub(crate) fn pes_packet(pid: u16, pts: Option<i64>, data: Vec<u8>) -> Packet {
+    Packet {
         pid,
         pts,
         dts: None,

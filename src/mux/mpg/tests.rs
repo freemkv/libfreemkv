@@ -76,7 +76,7 @@ impl Default for Opts {
 
 struct Fx {
     title: DiscTitle,
-    frames: Vec<PesFrame>,
+    frames: Vec<Frame>,
     /// Input ES per track, frame by frame.
     input: BTreeMap<usize, Vec<(i64, Vec<u8>)>>,
     aus: Aus,
@@ -127,10 +127,10 @@ fn fixture(o: &Opts) -> Fx {
         streams,
         ..DiscTitle::empty()
     };
-    let mut ev: Vec<(i64, usize, PesFrame)> = Vec::new();
+    let mut ev: Vec<(i64, usize, Frame)> = Vec::new();
     let mut input: BTreeMap<usize, Vec<(i64, Vec<u8>)>> = BTreeMap::new();
     let mut aus: Aus = BTreeMap::new();
-    let mut add = |ev: &mut Vec<(i64, usize, PesFrame)>,
+    let mut add = |ev: &mut Vec<(i64, usize, Frame)>,
                    key_ns: i64,
                    track: usize,
                    pts: i64,
@@ -932,7 +932,7 @@ fn a_slideshow_is_counted_not_refused() {
         spu_tracks: 0,
         ..Opts::default()
     });
-    let mut frames: Vec<PesFrame> = base
+    let mut frames: Vec<Frame> = base
         .frames
         .iter()
         .filter(|f| f.track != 0)
@@ -1056,7 +1056,7 @@ fn a_lagging_audio_interleave_is_waited_for() {
         ..Opts::default()
     });
     let mut frames = base.frames.clone();
-    let key = |f: &PesFrame| {
+    let key = |f: &Frame| {
         if f.track == 0 {
             f.pts
         } else {
@@ -1090,7 +1090,7 @@ fn skipped_tracks_are_dropped_and_an_orphan_extension_is_reported() {
     for f in &fx.frames {
         sink.write(f).unwrap();
     }
-    sink.write(&PesFrame {
+    sink.write(&Frame {
         track: 5,
         ..fx.frames[0].clone()
     })
@@ -1150,7 +1150,7 @@ fn a_declared_only_extension_is_neither_waited_for_nor_described() {
         spu_tracks: 0,
         ..Opts::default()
     });
-    let frames: Vec<PesFrame> = late
+    let frames: Vec<Frame> = late
         .frames
         .iter()
         .filter(|f| f.track != 2 || f.pts > VIDEO_START_NS + 3_000 * MS)
@@ -1229,7 +1229,7 @@ fn temp_path(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("fmkv-mpg-{tag}-{}-{n}.mpg", std::process::id()))
 }
 
-fn read_all(path: &std::path::Path) -> std::io::Result<(DiscTitle, Vec<PesFrame>)> {
+fn read_all(path: &std::path::Path) -> std::io::Result<(DiscTitle, Vec<Frame>)> {
     // The sector pipeline spawns a prefetcher (a Drive holder).
     let _g = crate::sector::prefetched::holder_test_lock();
     let url = format!("mpg://{}", path.display());
@@ -1254,19 +1254,15 @@ fn native_depth(ir: Vec<u8>) -> Vec<u8> {
         .collect()
 }
 
-fn by_track(frames: &[PesFrame]) -> BTreeMap<usize, Vec<&PesFrame>> {
-    let mut m: BTreeMap<usize, Vec<&PesFrame>> = BTreeMap::new();
+fn by_track(frames: &[Frame]) -> BTreeMap<usize, Vec<&Frame>> {
+    let mut m: BTreeMap<usize, Vec<&Frame>> = BTreeMap::new();
     for f in frames {
         m.entry(f.track).or_default().push(f);
     }
     m
 }
 
-fn tracks_match(
-    fx_frames: &BTreeMap<usize, Vec<(i64, Vec<u8>)>>,
-    got: &[PesFrame],
-    lpcm: &[usize],
-) {
+fn tracks_match(fx_frames: &BTreeMap<usize, Vec<(i64, Vec<u8>)>>, got: &[Frame], lpcm: &[usize]) {
     let got = by_track(got);
     let mut offset = None;
     for (t, want) in fx_frames {
@@ -1280,7 +1276,7 @@ fn tracks_match(
             continue;
         }
         let mut w: Vec<&(i64, Vec<u8>)> = want.iter().collect();
-        let mut g: Vec<&&PesFrame> = g.iter().collect();
+        let mut g: Vec<&&Frame> = g.iter().collect();
         w.sort_by_key(|f| f.0);
         g.sort_by_key(|f| f.pts);
         assert_eq!(g.len(), w.len(), "track {t} frame count");
@@ -1364,7 +1360,7 @@ fn ps_to_ir_to_mpg_to_ir_is_exact() {
         let fb = &b[t];
         if matches!(&t1.streams[*t], DiscStream::Audio(x) if x.codec == Codec::Lpcm) {
             // LPCM IR frames follow the PES they came in; the samples are what round-trips.
-            let cat = |f: &Vec<&PesFrame>| {
+            let cat = |f: &Vec<&Frame>| {
                 f.iter()
                     .flat_map(|x| x.data.iter().copied())
                     .collect::<Vec<u8>>()
@@ -2106,7 +2102,7 @@ fn an_mpg_source_remuxes_to_mkv() {
         DiscStream::Subtitle(s) => s.codec,
     };
     let mkv_title = input.info().clone();
-    let pick = |frames: &[PesFrame], title: &DiscTitle, c: Codec| -> Vec<(i64, Vec<u8>)> {
+    let pick = |frames: &[Frame], title: &DiscTitle, c: Codec| -> Vec<(i64, Vec<u8>)> {
         frames
             .iter()
             .filter(|f| codec_of(title, f.track) == c)
@@ -2396,7 +2392,7 @@ fn a_partial_lpcm_unit_at_eof_is_padded_not_lost() {
     });
     let last = fx.frames.iter().rfind(|f| f.track == 6).unwrap();
     // Three stereo 24-bit sample frames: under any packing unit.
-    let tail = PesFrame {
+    let tail = Frame {
         pts: last.pts + 10 * MS,
         data: vec![0x21; 3 * 6],
         ..last.clone()
@@ -2906,8 +2902,8 @@ fn a_run_of_early_timestamps_is_not_the_start() {
             f.pts += 199_500 * MS;
         }
         let sound = fx.frames.iter().find(|f| f.track == 1).unwrap().clone();
-        let stamped: Vec<PesFrame> = (0..n)
-            .map(|k| PesFrame {
+        let stamped: Vec<Frame> = (0..n)
+            .map(|k| Frame {
                 pts: from + k * 24 * MS,
                 ..sound.clone()
             })

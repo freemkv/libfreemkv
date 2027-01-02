@@ -12,7 +12,7 @@ use super::startcode::{
     BitReader, NalIterator, RbspBytes, cropped_size, read_vui_period, skip_vui_head, unescape_ebsp,
 };
 use super::{
-    CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
+    AccessUnit, CodecParser, PARAM_REASSERT_HEADROOM, Packet, ParamSet, ReassertCredit,
     lead_with_param_sets, push_length_prefixed, push_u16_prefixed,
 };
 use crate::bytes::{be16, be32};
@@ -281,7 +281,7 @@ fn length_prefix_tiles(data: &[u8]) -> bool {
 }
 
 impl CodecParser for HevcParser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         let Some((explicit_pts, dts)) = self.pictures.begin(pes) else {
             return Vec::new();
         };
@@ -461,7 +461,7 @@ impl CodecParser for HevcParser {
         // from the first coded picture before the track header). `None` for SDR tracks.
         let hdr10 = self.hdr10();
         let closed = matches!(need, Need::Rap { closed: true, .. });
-        let frame = Frame {
+        let frame = AccessUnit {
             // Coding-type only: HEVC field order (pic_struct, from a pic_timing
             // SEI) is not decoded here, so field_order() stays None — honestly
             // absent, never guessed. HDR10 metadata is attached when measured.
@@ -471,12 +471,12 @@ impl CodecParser for HevcParser {
             source: pes.source,
             keyframe,
             data: frame_data,
-            ..Frame::default()
+            ..AccessUnit::default()
         };
         self.pictures.finish(explicit_pts, dts, None, frame, need)
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         self.pictures.flush("hevc")
     }
 

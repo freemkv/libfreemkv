@@ -5,7 +5,7 @@
 //! always come from the PES that carried its first byte, never taken from two different
 //! packets.
 
-use super::PesPacket;
+use super::Packet;
 use super::pts_to_ns;
 use crate::pes::SourcePos;
 
@@ -28,8 +28,8 @@ pub(crate) struct PesFacts {
 impl PesFacts {
     // The facts a PES packet carries, read straight off it. A parser that buffers through
     // `PesBuf` takes a unit's facts from here, so they never mix two packets. Parsers that
-    // read `PesPacket` themselves (all video, some PTS anchors) keep their own derivation.
-    pub(crate) fn of(pes: &PesPacket) -> Self {
+    // read `Packet` themselves (all video, some PTS anchors) keep their own derivation.
+    pub(crate) fn of(pes: &Packet) -> Self {
         Self {
             pts_ns: pes.pts.or(pes.dts).map(pts_to_ns),
             source: pes.source,
@@ -108,7 +108,7 @@ impl PesBuf {
     /// Append a PES's payload, recording where its bytes begin. A PES with no payload records
     /// nothing, so a zero-length mark can never shadow the packet that actually carried the
     /// byte at a given offset. Returns the oldest bytes discarded to stay under the cap.
-    pub(crate) fn push(&mut self, pes: &PesPacket) -> usize {
+    pub(crate) fn push(&mut self, pes: &Packet) -> usize {
         if pes.data.is_empty() {
             return 0;
         }

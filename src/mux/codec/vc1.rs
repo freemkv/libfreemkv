@@ -10,7 +10,7 @@
 use super::coding::{CodingType, PictureInfo};
 use super::decodable::{Need, PictureOut};
 use super::startcode::{BitReader, RbspBytes, find_code, find_start_code};
-use super::{CodecParser, Frame, ParamSet, PesPacket, ReassertCredit};
+use super::{AccessUnit, CodecParser, Packet, ParamSet, ReassertCredit};
 
 const SC_SEQUENCE_HEADER: u8 = 0x0F;
 const SC_ENTRY_POINT: u8 = 0x0E;
@@ -201,12 +201,12 @@ fn has_resolution(sh: &[u8]) -> bool {
 }
 
 impl CodecParser for Vc1Parser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         super::parse_cloned(self, pes)
     }
 
     // A frame with no header prefix keeps the PES payload rather than copying it.
-    fn parse_into(&mut self, mut pes: PesPacket, out: &mut Vec<Frame>) {
+    fn parse_into(&mut self, mut pes: Packet, out: &mut Vec<AccessUnit>) {
         let Some((mut explicit_pts, mut dts)) = self.pictures.begin(&pes) else {
             return;
         };
@@ -343,19 +343,19 @@ impl CodecParser for Vc1Parser {
         };
 
         let closed = matches!(need, Need::Rap { closed: true, .. });
-        let frame = Frame {
+        let frame = AccessUnit {
             // Coding type only: VC-1 field order is not decoded, so field_order() stays None.
             coding: picture
                 .map(|p| PictureInfo::coding_type_only(p.coding_type()).with_closed_gop(closed)),
             source: pes.source,
             keyframe,
             data: frame_data,
-            ..Frame::default()
+            ..AccessUnit::default()
         };
         out.extend(self.pictures.finish(explicit_pts, dts, None, frame, need));
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         self.pictures.flush("vc1")
     }
 

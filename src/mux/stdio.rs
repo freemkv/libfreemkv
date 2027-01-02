@@ -246,11 +246,11 @@ impl StdioStream {
     }
 }
 
-impl crate::pes::PesSource for StdioStream {
-    fn read(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+impl crate::pes::FrameSource for StdioStream {
+    fn read(&mut self) -> io::Result<Option<crate::pes::Frame>> {
         self.ensure_header_read()?;
         let frame = match &mut self.reader {
-            Some(r) => crate::pes::PesFrame::deserialize_ext(r, self.padded),
+            Some(r) => crate::pes::Frame::deserialize_ext(r, self.padded),
             None => Err(crate::error::Error::StreamWriteOnly.into()),
         };
         frame.map_err(|e| self.halted_or(e))
@@ -280,8 +280,8 @@ impl crate::pes::PesSource for StdioStream {
     }
 }
 
-impl crate::pes::PesSink for StdioStream {
-    fn write(&mut self, frame: &crate::pes::PesFrame) -> io::Result<()> {
+impl crate::pes::FrameSink for StdioStream {
+    fn write(&mut self, frame: &crate::pes::Frame) -> io::Result<()> {
         if self.writer.is_none() {
             return Err(crate::error::Error::StreamReadOnly.into());
         }
@@ -338,7 +338,7 @@ impl crate::pes::PesSink for StdioStream {
 impl Drop for StdioStream {
     fn drop(&mut self) {
         if self.header_written {
-            let _ = crate::pes::PesSink::finish_incomplete(self);
+            let _ = crate::pes::FrameSink::finish_incomplete(self);
         }
     }
 }

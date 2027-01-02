@@ -1,5 +1,5 @@
-//! The PES half of the pipeline: inputs implement [`crate::pes::PesSource`] (read a format →
-//! PES frames), outputs [`crate::pes::PesSink`] (write PES frames → a format). Every input
+//! The PES half of the pipeline: inputs implement [`crate::pes::FrameSource`] (read a format →
+//! PES frames), outputs [`crate::pes::FrameSink`] (write PES frames → a format). Every input
 //! scheme opens through [`open_source`] / [`input`], every output through [`output`].
 //!
 //! ```no_run

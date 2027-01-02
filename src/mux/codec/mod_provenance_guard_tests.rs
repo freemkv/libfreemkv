@@ -4,7 +4,7 @@
 //! from timestamps — which made branched titles run minutes long. This is a brace-balanced
 //! scan of the tree, as a test.
 
-/// Every parser module's source, checked for a `Frame` built without a
+/// Every parser module's source, checked for an `AccessUnit` built without a
 /// source. Paired with `every_codec_module_is_covered` below, which fails
 /// if a module is added and not listed here.
 const PARSER_SOURCES: &[(&str, &str)] = &[
@@ -25,7 +25,7 @@ const PARSER_SOURCES: &[(&str, &str)] = &[
     ("vc1.rs", include_str!("vc1.rs")),
 ];
 
-/// Modules that declare no `Frame` and so need no entry above.
+/// Modules that declare no `AccessUnit` and so need no entry above.
 const NON_PARSER_MODULES: &[&str] = &[
     "coding",
     "crc",
@@ -42,7 +42,7 @@ const NON_PARSER_MODULES: &[&str] = &[
 // Strip line comments before scanning: a comment merely mentioning `source: None` isn't a
 // construction.
 fn code_only(src: &str) -> String {
-    // The guard itself constructs no Frame; it only talks about them, in
+    // The guard itself constructs no AccessUnit; it only talks about them, in
     // prose and in string literals. Scanning its own body matches both.
     let src = match src.find("mod provenance_guard") {
         Some(i) => &src[..i],
@@ -62,11 +62,11 @@ fn frame_literals(src: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let b = src.as_bytes();
     let mut i = 0;
-    while let Some(p) = src[i..].find("Frame {") {
+    while let Some(p) = src[i..].find("AccessUnit {") {
         let start = i + p;
-        // Skip longer names ending in `Frame {` (e.g. `PesFrame {`).
+        // Skip longer names ending in `AccessUnit {`.
         if start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
-            i = start + "Frame {".len();
+            i = start + "AccessUnit {".len();
             continue;
         }
         let open = start + src[start..].find('{').unwrap();
@@ -96,9 +96,9 @@ fn no_parser_emits_a_frame_without_provenance() {
     for (name, src) in PARSER_SOURCES {
         let src = &code_only(src);
         for blk in frame_literals(src) {
-            // Only codec `Frame` literals are scanned (not `PesFrame`, whose
+            // Only codec `AccessUnit` literals are scanned (not the numbered `Frame`, whose
             // `source: None` fixtures are fine). Two loss spellings: explicit
-            // `source: None`, or omitting it (Frame derives Default, so `..` yields None).
+            // `source: None`, or omitting it (AccessUnit derives Default, so `..` yields None).
             let explicit_none = blk.contains("source: None");
             let no_source_field = !blk.contains("source:") && !blk.contains("source,");
             if explicit_none || no_source_field {
@@ -114,7 +114,7 @@ fn no_parser_emits_a_frame_without_provenance() {
     }
     assert!(
         offenders.is_empty(),
-        "these parsers build a Frame with no source byte offset, so a \
+        "these parsers build an AccessUnit with no source byte offset, so a \
              multi-clip title cannot place their tracks by provenance and \
              falls back to inferring the clip from timestamps: {offenders:?}"
     );
@@ -145,7 +145,7 @@ fn every_codec_module_is_covered() {
     assert!(
         unchecked.is_empty(),
         "codec module(s) not covered by the provenance guard — add them to \
-             PARSER_SOURCES (or to NON_PARSER_MODULES if they emit no Frame): \
+             PARSER_SOURCES (or to NON_PARSER_MODULES if they emit no AccessUnit): \
              {unchecked:?}"
     );
 }

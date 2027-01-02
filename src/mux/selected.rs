@@ -4,10 +4,10 @@
 //! title pruned before its demux is built. Video is always kept.
 
 use crate::disc::DiscTitle;
-use crate::pes::{PesFrame, PesSource, TrackTiming};
+use crate::pes::{Frame, FrameSource, TrackTiming};
 
 pub(crate) struct SelectedSource {
-    inner: Box<dyn PesSource>,
+    inner: Box<dyn FrameSource>,
     // Inner track index of each kept track, in order.
     kept: Vec<usize>,
     // Inner track index → kept index.
@@ -18,9 +18,9 @@ pub(crate) struct SelectedSource {
 impl SelectedSource {
     // `inner` restricted to what `selection` keeps; an All selection returns `inner`.
     pub(crate) fn wrap(
-        inner: Box<dyn PesSource>,
+        inner: Box<dyn FrameSource>,
         selection: &crate::StreamSelection,
-    ) -> crate::error::Result<Box<dyn PesSource>> {
+    ) -> crate::error::Result<Box<dyn FrameSource>> {
         if selection.is_all() {
             return Ok(inner);
         }
@@ -41,8 +41,8 @@ impl SelectedSource {
     }
 }
 
-impl PesSource for SelectedSource {
-    fn read(&mut self) -> std::io::Result<Option<PesFrame>> {
+impl FrameSource for SelectedSource {
+    fn read(&mut self) -> std::io::Result<Option<Frame>> {
         loop {
             let Some(mut f) = self.inner.read()? else {
                 return Ok(None);

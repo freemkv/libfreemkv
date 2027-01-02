@@ -14,7 +14,7 @@ use super::startcode::{
     BitReader, NalIterator, cropped_size, read_vui_period, skip_vui_head, unescape_ebsp,
 };
 use super::{
-    CodecParser, Frame, PARAM_REASSERT_HEADROOM, ParamSet, PesPacket, ReassertCredit,
+    AccessUnit, CodecParser, PARAM_REASSERT_HEADROOM, Packet, ParamSet, ReassertCredit,
     lead_with_param_sets, push_length_prefixed, push_u16_prefixed,
 };
 
@@ -126,7 +126,7 @@ fn pps_usable(n: &[u8]) -> bool {
 }
 
 impl CodecParser for H264Parser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         let Some((explicit_pts, dts)) = self.pictures.begin(pes) else {
             return Vec::new();
         };
@@ -301,19 +301,19 @@ impl CodecParser for H264Parser {
             &mut self.reassert,
         );
 
-        let frame = Frame {
+        let frame = AccessUnit {
             // Coding-type only: H.264 field order is not decoded here, so
             // `field_order()` stays `None` — honestly absent, never guessed.
             coding: coding_type.map(PictureInfo::coding_type_only),
             source: pes.source,
             keyframe,
             data: frame_data,
-            ..Frame::default()
+            ..AccessUnit::default()
         };
         self.pictures.finish(explicit_pts, dts, order, frame, need)
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         self.pictures.flush("h264")
     }
 

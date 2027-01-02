@@ -13,7 +13,7 @@ use std::io::{self, Read};
 
 impl MkvStream {
     // `read_parsed` for a read-ahead at open: a fault is held for `read`, a Stop is not.
-    pub(super) fn read_ahead(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+    pub(super) fn read_ahead(&mut self) -> io::Result<Option<crate::pes::Frame>> {
         match self.read_parsed() {
             Err(e) if !crate::error::is_halt(&e) => {
                 tracing::warn!(
@@ -32,7 +32,7 @@ impl MkvStream {
     }
 
     // One parsed frame. A source cut short inside an element ends here, counted.
-    fn read_parsed(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+    fn read_parsed(&mut self) -> io::Result<Option<crate::pes::Frame>> {
         if let Mode::Read(rs) = &mut self.mode
             && rs.pending.is_empty()
             && let Some(e) = rs.held_fault.take()
@@ -68,7 +68,7 @@ impl MkvStream {
     }
 
     // The next frame of the input (PCM samples already converted where the layout is known).
-    fn read_next(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+    fn read_next(&mut self) -> io::Result<Option<crate::pes::Frame>> {
         let rs = match self.mode {
             Mode::Read(ref mut rs) => rs,
             Mode::Write(_) => return Err(crate::error::Error::StreamWriteOnly.into()),
@@ -253,7 +253,7 @@ impl MkvStream {
                         );
                     }
                     if counted && additions.0 > 0 {
-                        // Carries the MVC dependent-view AU for 3D titles; `PesFrame` has no
+                        // Carries the MVC dependent-view AU for 3D titles; `Frame` has no
                         // side-payload field, so a 3D re-mux becomes 2D. Never silent: counted.
                         if first_time(&mut rs.warned.additions) {
                             tracing::warn!(
@@ -323,7 +323,7 @@ impl MkvStream {
 
 impl MkvStream {
     // The next frame, in PTS order where the source's blocks are not.
-    pub(super) fn read_ordered(&mut self) -> io::Result<Option<crate::pes::PesFrame>> {
+    pub(super) fn read_ordered(&mut self) -> io::Result<Option<crate::pes::Frame>> {
         if self.vfw_pts().is_none() {
             return self.read_parsed();
         }

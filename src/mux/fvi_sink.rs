@@ -1,6 +1,6 @@
 //! `fvi://` sink — freemkv's own native video-index output.
 //!
-//! A [`crate::pes::PesSink`] that emits one machine-readable
+//! A [`crate::pes::FrameSink`] that emits one machine-readable
 //! *video-index* record per coded picture of the title's primary video
 //! track, instead of muxing frames into a container.
 //!
@@ -13,7 +13,7 @@ use crate::mux::videomap::{
     FVI_FORMAT, FVI_GENERATOR, FVI_SECTOR_SIZE, FVI_TIMESCALE, FVI_VERSION, MapHeader,
     PictureRecord, SourceInfo, field_order_label, is_random_access, type_label,
 };
-use crate::pes::{PesFrame, PesSink};
+use crate::pes::{Frame, FrameSink};
 use std::io::{self, BufWriter, Write};
 
 /// Write the FVI header row into `w`.
@@ -160,8 +160,8 @@ impl FviSink {
     }
 }
 
-impl PesSink for FviSink {
-    fn write(&mut self, frame: &PesFrame) -> io::Result<()> {
+impl FrameSink for FviSink {
+    fn write(&mut self, frame: &Frame) -> io::Result<()> {
         // Only index pictures of the primary video track. Audio / subtitle /
         // secondary-video frames carry no PictureInfo and are not part of the
         // video index.

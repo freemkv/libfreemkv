@@ -1,5 +1,5 @@
 use super::*;
-use crate::pes::{PesSink as _, PesSource as _};
+use crate::pes::{FrameSink as _, FrameSource as _};
 use crate::test_util::parts::{pes_frame, video_stream};
 
 // The pub type keeps the auto traits it had when it held Stdin/Stdout.
@@ -91,7 +91,7 @@ fn input_default_title_is_empty() {
     assert_eq!(s.codec_private(0), None);
 }
 
-fn frame(data: &[u8]) -> crate::pes::PesFrame {
+fn frame(data: &[u8]) -> crate::pes::Frame {
     pes_frame(0, 7, true, data.to_vec())
 }
 

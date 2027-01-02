@@ -5,7 +5,7 @@ use super::validate_network_addr;
 use super::{build_demux_state, build_iso_pipeline, input, output};
 use crate::decrypt::DecryptKeys;
 use crate::disc::{ContentFormat, DiscTitle};
-use crate::pes::PesSource as _;
+use crate::pes::FrameSource as _;
 use crate::sector::SectorSource;
 use crate::test_util::parts::{audio_stream, extent, subtitle_stream, video_stream};
 use std::path::PathBuf;
@@ -601,7 +601,7 @@ fn build_iso_pipeline_empty_extents_clean_eof() {
     assert!(stream.read().unwrap().is_none());
 }
 
-// End-to-end: one BD-TS packet flows read -> decrypt -> demux -> parse -> one PesFrame,
+// End-to-end: one BD-TS packet flows read -> decrypt -> demux -> parse -> one Frame,
 // then clean EOF.
 #[test]
 fn build_iso_pipeline_delivers_one_frame_then_eof() {

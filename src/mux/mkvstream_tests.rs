@@ -19,7 +19,7 @@ fn fixed_lacing_splits_an_evenly_divisible_body() {
     assert_eq!(laced, vec![&[1u8, 2][..], &[3, 4][..], &[5, 6][..]]);
 }
 use super::*;
-use crate::pes::{PesSink as _, PesSource as _};
+use crate::pes::{FrameSink as _, FrameSource as _};
 use crate::test_util::parts::{audio_stream, clip, pes_frame, subtitle_stream, video_stream};
 use std::io::Cursor;
 
@@ -33,7 +33,7 @@ fn lp(nals: &[&[u8]]) -> Vec<u8> {
     v
 }
 
-fn mvc_frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> crate::pes::PesFrame {
+fn mvc_frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> crate::pes::Frame {
     pes_frame(track, pts, keyframe, data)
 }
 
@@ -930,7 +930,7 @@ fn block_group_frame_round_trips_with_duration() {
 }
 
 // A BlockGroup's `BlockAdditions` subtree (MVC dependent view) can't be carried by
-// `PesFrame`, so read-back drops it — a LOSSY outcome that must be counted, never silent.
+// `Frame`, so read-back drops it — a LOSSY outcome that must be counted, never silent.
 #[test]
 fn block_additions_dropped_on_read_back_is_counted_not_silent() {
     // The dependent-view payload: big enough that a byte count is unambiguous.
@@ -1000,7 +1000,7 @@ fn block_additions_dropped_on_read_back_is_counted_not_silent() {
     );
     assert!(
         !frame.data.contains(&0x5A),
-        "PesFrame has no side-payload field, so the dependent AU is NOT in the frame"
+        "Frame has no side-payload field, so the dependent AU is NOT in the frame"
     );
 
     // The loss is now reported.
@@ -1272,7 +1272,7 @@ fn block_vint_unsupported_and_truncated_forms() {
 }
 
 // ============================================================
-// parse_block — Block payload into PesFrames; guards len<4, track 0, unknown track.
+// parse_block — Block payload into Frames; guards len<4, track 0, unknown track.
 // ============================================================
 
 /// `parse_block` for an UNLACED block on a file whose TrackNumbers are
@@ -1284,7 +1284,7 @@ fn parse_block_one(
     ts_scale_ns: i64,
     streams_len: usize,
     duration_ns: Option<u64>,
-) -> Option<crate::pes::PesFrame> {
+) -> Option<crate::pes::Frame> {
     let frames = parse_block(
         block,
         cluster_ts_ticks,
@@ -1820,7 +1820,7 @@ fn cluster_with_simple_block(cluster_ts: u64, block: &[u8]) -> Vec<u8> {
 }
 
 /// Drain every frame a reader will yield.
-fn drain(stream: &mut MkvStream) -> Vec<crate::pes::PesFrame> {
+fn drain(stream: &mut MkvStream) -> Vec<crate::pes::Frame> {
     let mut out = Vec::new();
     while let Some(f) = stream.read().expect("no read error") {
         out.push(f);
@@ -2828,7 +2828,7 @@ fn a_progressive_picture_on_a_declared_interlaced_disc_ships_as_progressive() {
     };
     let out = SharedOut::new();
     let mut s = MkvStream::create(Box::new(out.clone()), &title, None).unwrap();
-    s.write(&crate::pes::PesFrame {
+    s.write(&crate::pes::Frame {
         discard_padding_ns: 0,
         coding: Some(PictureInfo::mpeg2(
             CodingType::I,
@@ -2899,14 +2899,14 @@ fn a_progressive_first_picture_on_a_mostly_interlaced_title_ships_interlaced() {
     let out = SharedOut::new();
     let mut s = MkvStream::create(Box::new(out.clone()), &title, None).unwrap();
     // First picture: a lone progressive leader.
-    s.write(&crate::pes::PesFrame {
+    s.write(&crate::pes::Frame {
         coding: pic(true, CodingType::I),
         ..pes_frame(0, 0, true, vec![0xBB; 16])
     })
     .unwrap();
     // The feature itself: genuinely interlaced pictures dominate.
     for i in 1..6 {
-        s.write(&crate::pes::PesFrame {
+        s.write(&crate::pes::Frame {
             coding: pic(false, CodingType::P),
             ..pes_frame(0, i * 40_000_000, false, vec![0xCC; 16])
         })
@@ -2957,14 +2957,14 @@ fn an_interlaced_first_picture_on_a_mostly_progressive_title_ships_progressive()
     let out = SharedOut::new();
     let mut s = MkvStream::create(Box::new(out.clone()), &title, None).unwrap();
     // First picture: interlaced (TFF) → provisional interlaced + FieldOrder written.
-    s.write(&crate::pes::PesFrame {
+    s.write(&crate::pes::Frame {
         coding: pic(false, CodingType::I),
         ..pes_frame(0, 0, true, vec![0xBB; 16])
     })
     .unwrap();
     // The feature itself: progressive pictures dominate.
     for i in 1..6 {
-        s.write(&crate::pes::PesFrame {
+        s.write(&crate::pes::Frame {
             coding: pic(true, CodingType::P),
             ..pes_frame(0, i * 40_000_000, false, vec![0xCC; 16])
         })
@@ -3018,7 +3018,7 @@ fn an_even_split_of_scan_types_ships_progressive_not_interlaced() {
     // split → a tie.
     let scans = [true, true, false, false];
     for (i, prog) in scans.iter().enumerate() {
-        s.write(&crate::pes::PesFrame {
+        s.write(&crate::pes::Frame {
             coding: pic(*prog, if i == 0 { CodingType::I } else { CodingType::P }),
             ..pes_frame(0, i as i64 * 40_000_000, i == 0, vec![0xBB; 16])
         })
@@ -3064,7 +3064,7 @@ fn the_measured_field_order_reaches_the_written_file() {
     // used to build the header.
     s.write(&pes_frame(0, 0, true, vec![0xAA; 16])).unwrap();
     // The first coded picture on the VIDEO track measures top-field-first.
-    s.write(&crate::pes::PesFrame {
+    s.write(&crate::pes::Frame {
         coding: Some(PictureInfo::mpeg2(
             CodingType::I,
             Mpeg2Coding {
@@ -3599,7 +3599,7 @@ fn malformed_discard_padding_size_is_rejected() {
     assert!(is_mkv_source_invalid(&e), "{e:?}");
 }
 
-fn av_frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> crate::pes::PesFrame {
+fn av_frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> crate::pes::Frame {
     pes_frame(track, pts, keyframe, data)
 }
 
@@ -3618,7 +3618,7 @@ fn a_zero_length_discard_padding_is_value_zero_not_malformed() {
     assert_eq!(frames[0].discard_padding_ns, 0);
 }
 
-fn pts_of(frames: &[crate::pes::PesFrame], track: usize) -> Vec<i64> {
+fn pts_of(frames: &[crate::pes::Frame], track: usize) -> Vec<i64> {
     frames
         .iter()
         .filter(|f| f.track == track)
@@ -4288,7 +4288,7 @@ fn read_back_keeps_chapters() {
     chapters.extend_from_slice(&edition);
 
     let stream = MkvStream::open(Cursor::new(synthetic_mkv("V_MPEG2", &chapters, &[]))).unwrap();
-    let got: Vec<(f64, String)> = crate::pes::PesSource::info(&stream)
+    let got: Vec<(f64, String)> = crate::pes::FrameSource::info(&stream)
         .chapters
         .iter()
         .map(|c| (c.time_secs, c.name.clone()))
@@ -4318,7 +4318,7 @@ fn atom(t: u64, name: &str, flags: &[(u32, u64)]) -> Vec<u8> {
 
 fn chapter_names(chapters: &[u8]) -> Vec<String> {
     let s = MkvStream::open(Cursor::new(synthetic_mkv("V_MPEG2", chapters, &[]))).unwrap();
-    crate::pes::PesSource::info(&s)
+    crate::pes::FrameSource::info(&s)
         .chapters
         .iter()
         .map(|c| c.name.clone())
@@ -4371,7 +4371,7 @@ fn malformed_chapters_still_open_and_mux() {
         assert_eq!(chapter_names(&c), names);
         assert!(probe_mkv(Cursor::new(bytes.clone())).is_ok());
         let mut s = MkvStream::open(Cursor::new(bytes)).unwrap();
-        assert!(crate::pes::PesSource::read(&mut s).unwrap().is_none());
+        assert!(crate::pes::FrameSource::read(&mut s).unwrap().is_none());
     }
 }
 
@@ -4388,14 +4388,14 @@ fn truncated_tags_before_cluster_still_opens() {
     bytes.extend_from_slice(&tags);
     assert!(probe_mkv(Cursor::new(bytes.clone())).is_ok());
     let s = MkvStream::open(Cursor::new(bytes)).unwrap();
-    assert_eq!(crate::pes::PesSource::info(&s).streams.len(), 1);
+    assert_eq!(crate::pes::FrameSource::info(&s).streams.len(), 1);
 }
 
 #[test]
 fn read_back_maps_mpeg1_and_av1_codec_ids() {
     for (id, want) in [("V_MPEG1", Codec::Mpeg1), ("V_AV1", Codec::Av1)] {
         let stream = MkvStream::open(Cursor::new(synthetic_mkv(id, &[], &[]))).unwrap();
-        match &crate::pes::PesSource::info(&stream).streams[0] {
+        match &crate::pes::FrameSource::info(&stream).streams[0] {
             crate::disc::Stream::Video(v) => assert_eq!(v.codec, want, "{id}"),
             _ => panic!("expected a video stream"),
         }
@@ -4411,9 +4411,13 @@ fn blockless_block_group_is_counted_not_silent() {
     ebml::write_size(&mut cluster, body.len() as u64).unwrap();
     cluster.extend_from_slice(&body);
     let mut stream = MkvStream::open(Cursor::new(synthetic_mkv("V_MPEG2", &[], &cluster))).unwrap();
-    assert!(crate::pes::PesSource::read(&mut stream).unwrap().is_none());
-    assert_eq!(crate::pes::PesSource::errors(&stream), 1);
-    assert!(crate::pes::PesSource::lost_bytes(&stream) > 0);
+    assert!(
+        crate::pes::FrameSource::read(&mut stream)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(crate::pes::FrameSource::errors(&stream), 1);
+    assert!(crate::pes::FrameSource::lost_bytes(&stream) > 0);
 }
 
 #[test]

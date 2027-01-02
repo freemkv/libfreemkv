@@ -1,6 +1,6 @@
 use super::*;
 use crate::mux::au_assembly::MAX_AU_BUFFER;
-use crate::mux::ts::PesPacket;
+use crate::mux::ts::Packet;
 use crate::test_util::parts::pes_packet;
 
 /// Build a picture coding extension (`00 00 01 B5`, ext-id 1000) carrying the
@@ -144,7 +144,7 @@ fn parser_populates_full_pictureinfo_and_source() {
     // Drive the REAL parser over I/P/B pictures exercising every PictureInfo
     // facet, each in its OWN PES with its OWN source stamp (realistic DVD
     // shape), asserting byte-exact provenance rides every frame.
-    let mk_pes = |data: Vec<u8>, byte: u64| PesPacket {
+    let mk_pes = |data: Vec<u8>, byte: u64| Packet {
         source: Some(crate::pes::SourcePos::at_byte(byte)),
         ..pes_packet(0x1011, None, data)
     };
@@ -255,7 +255,7 @@ fn progressive_sequence_parsed_from_seq_ext() {
     ]));
 }
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1011, pts, data)
 }
 
@@ -293,7 +293,7 @@ fn make_picture_header_tr(coding_type: u8, tr: u16) -> Vec<u8> {
 
 /// Collect every frame from a single PES followed by an EOF flush — the
 /// common single-picture test shape (the final AU emits on flush()).
-fn parse_then_flush(parser: &mut Mpeg2Parser, pes: &PesPacket) -> Vec<Frame> {
+fn parse_then_flush(parser: &mut Mpeg2Parser, pes: &Packet) -> Vec<AccessUnit> {
     let mut frames = parser.parse(pes);
     frames.extend(parser.flush());
     frames
@@ -301,7 +301,7 @@ fn parse_then_flush(parser: &mut Mpeg2Parser, pes: &PesPacket) -> Vec<Frame> {
 
 /// Parse an opening I-picture, then `pes`; returns only `pes`'s frames. A
 /// stream emits nothing before its first I-picture.
-fn parse_after_i(parser: &mut Mpeg2Parser, pes: &PesPacket) -> Vec<Frame> {
+fn parse_after_i(parser: &mut Mpeg2Parser, pes: &Packet) -> Vec<AccessUnit> {
     let mut i = make_picture_header(PICTURE_TYPE_I);
     i.extend_from_slice(&[0xEE; 8]);
     let mut frames = parser.parse(&make_pes(i, None));
@@ -320,7 +320,7 @@ fn gop_flags(closed: bool, broken_link: bool) -> Vec<u8> {
 
 /// One frame picture as its own PES: `prefix` headers, a picture header,
 /// a payload.
-fn pic_pes(prefix: Vec<u8>, ct: u8, tr: u16, pts: Option<i64>) -> PesPacket {
+fn pic_pes(prefix: Vec<u8>, ct: u8, tr: u16, pts: Option<i64>) -> Packet {
     let mut au = prefix;
     au.extend_from_slice(&make_picture_header_tr(ct, tr));
     au.extend_from_slice(&[0xA5; 12]);
@@ -328,7 +328,7 @@ fn pic_pes(prefix: Vec<u8>, ct: u8, tr: u16, pts: Option<i64>) -> PesPacket {
 }
 
 /// A 25 fps GOP in decode order `I2 B0 B1 P5 B3 B4`, the I at `pts` (90 kHz).
-fn gop_ibbp(head: Vec<u8>, pts: Option<i64>) -> Vec<PesPacket> {
+fn gop_ibbp(head: Vec<u8>, pts: Option<i64>) -> Vec<Packet> {
     vec![
         pic_pes(head, 1, 2, pts),
         pic_pes(Vec::new(), 3, 0, None),
@@ -339,14 +339,14 @@ fn gop_ibbp(head: Vec<u8>, pts: Option<i64>) -> Vec<PesPacket> {
     ]
 }
 
-fn run(pes: impl IntoIterator<Item = PesPacket>) -> Vec<Frame> {
+fn run(pes: impl IntoIterator<Item = Packet>) -> Vec<AccessUnit> {
     let mut p = Mpeg2Parser::new();
-    let mut frames: Vec<Frame> = pes.into_iter().flat_map(|x| p.parse(&x)).collect();
+    let mut frames: Vec<AccessUnit> = pes.into_iter().flat_map(|x| p.parse(&x)).collect();
     frames.extend(p.flush());
     frames
 }
 
-fn pts_ms(frames: &[Frame]) -> Vec<i64> {
+fn pts_ms(frames: &[AccessUnit]) -> Vec<i64> {
     frames.iter().map(|f| f.pts_ns / 1_000_000).collect()
 }
 
@@ -464,7 +464,7 @@ fn a_dropped_picture_passes_its_discontinuity_to_the_next_emitted_frame() {
 }
 
 // One field picture as its own PES; `e2` carries picture_structure.
-fn field_pes(head: Vec<u8>, ct: u8, tr: u16, e2: u8, pts: Option<i64>) -> PesPacket {
+fn field_pes(head: Vec<u8>, ct: u8, tr: u16, e2: u8, pts: Option<i64>) -> Packet {
     let mut au = head;
     au.extend_from_slice(&make_picture_header_tr(ct, tr));
     let mut ext = pic_coding_ext(0, 0, 0, false);
@@ -498,7 +498,7 @@ fn a_gap_resync_onto_an_open_gop_emits_no_leading_b_pictures() {
     pes[3].discontinuity = true;
     pes.extend(gop_ibbp(gop_flags(false, false), None));
     let mut gate = crate::mux::resync::ResyncGate::new();
-    let out: Vec<Frame> = run(pes)
+    let out: Vec<AccessUnit> = run(pes)
         .into_iter()
         .filter(|f| gate.admit(true, f.discontinuity, f.keyframe))
         .collect();
@@ -643,7 +643,7 @@ fn discontinuity_offset_mark_stamps_post_gap_picture_not_previous() {
     // pic2 on a PES flagged discontinuity (a concealed gap preceded it).
     // parse() of this PES completes pic1's AU (the PREVIOUS picture) — which
     // must stay clean — while pic2 keeps buffering.
-    let pes2 = PesPacket {
+    let pes2 = Packet {
         discontinuity: true,
         ..pes_packet(0x1011, Some(90000), pic2.clone())
     };
@@ -1073,7 +1073,7 @@ fn mpeg2_dts_fallback_and_zero() {
     let mut parser = Mpeg2Parser::new();
     let mut data = make_picture_header(PICTURE_TYPE_I);
     data.extend_from_slice(&[0xFF; 4]);
-    let pes = PesPacket {
+    let pes = Packet {
         dts: Some(90000),
         ..pes_packet(0x1011, None, data)
     };
@@ -1205,7 +1205,7 @@ fn a_field_pair_is_one_frame_of_two_fields() {
 }
 
 // Picture start codes in a frame's data.
-fn picture_count(f: &Frame) -> usize {
+fn picture_count(f: &AccessUnit) -> usize {
     f.data
         .windows(4)
         .filter(|w| *w == [0x00, 0x00, 0x01, PICTURE_CODE])
@@ -1451,7 +1451,7 @@ const GOP15: [(u8, u16); 15] = [
 
 // GOP15 behind `head`, from picture `skip` on; its first picture is timed for display slot
 // `base + tr`.
-fn gop15(head: Vec<u8>, skip: usize, base: i64) -> Vec<PesPacket> {
+fn gop15(head: Vec<u8>, skip: usize, base: i64) -> Vec<Packet> {
     let mut head = Some(head);
     GOP15[skip..]
         .iter()
@@ -1591,7 +1591,7 @@ fn codec_private_ends_before_a_slice() {
 
 #[test]
 fn untimed_pictures_are_reported_once() {
-    let pes: Vec<PesPacket> = (0..6)
+    let pes: Vec<Packet> = (0..6)
         .map(|i| {
             let rate = if i % 2 == 0 { 3 } else { 4 };
             pic_pes(make_seq_header(720, 576, 3, rate), 1, 0, None)

@@ -9,7 +9,7 @@
 //! slots, so every kept frame keeps its PTS.
 
 use super::reorder::{PicOrder, SparsePtsReorder};
-use super::{Frame, PesPacket, pts_or_last, pts_to_ns};
+use super::{AccessUnit, Packet, pts_or_last, pts_to_ns};
 use std::collections::VecDeque;
 
 /// What a picture needs from the pictures before it in decode order.
@@ -239,11 +239,11 @@ impl Decodable {
     /// as carried.
     pub(crate) fn admit(
         &mut self,
-        mut frame: Frame,
+        mut frame: AccessUnit,
         need: Need,
         pts: Option<i64>,
         dts: Option<i64>,
-    ) -> Option<Frame> {
+    ) -> Option<AccessUnit> {
         let rap = matches!(need, Need::Rap { .. });
         let joined = rap && self.joined(pts, dts);
         let field_step = rap && !joined && self.is_field_step(pts, dts);
@@ -371,7 +371,7 @@ impl PictureOut {
     /// A frame carries its presentation time whatever the output: MKV block timecodes are that, and
     /// a DTS there would show B-frames in decode order (visible judder) and break PTS-based
     /// seeking. The DTS stands in only where the PTS is absent.
-    pub(crate) fn begin(&mut self, pes: &PesPacket) -> Option<(Option<i64>, Option<i64>)> {
+    pub(crate) fn begin(&mut self, pes: &Packet) -> Option<(Option<i64>, Option<i64>)> {
         self.gap |= pes.discontinuity;
         (!pes.data.is_empty()).then(|| {
             let pts = pes.pts.or(pes.dts).map(pts_to_ns);
@@ -386,9 +386,9 @@ impl PictureOut {
         explicit: Option<i64>,
         dts: Option<i64>,
         order: Option<PicOrder>,
-        mut frame: Frame,
+        mut frame: AccessUnit,
         need: Need,
-    ) -> Vec<Frame> {
+    ) -> Vec<AccessUnit> {
         frame.discontinuity = std::mem::take(&mut self.gap);
         // Reordering assigns its own times; without it a missing one must not read as 0.
         frame.pts_ns = if self.reorders() {
@@ -411,7 +411,7 @@ impl PictureOut {
     }
 
     // Decide frames the reorderer released (decode order, display PTS assigned).
-    fn decide(&mut self, frames: Vec<Frame>) -> Vec<Frame> {
+    fn decide(&mut self, frames: Vec<AccessUnit>) -> Vec<AccessUnit> {
         frames
             .into_iter()
             .filter_map(|f| {
@@ -423,7 +423,7 @@ impl PictureOut {
     }
 
     /// Drain the frames still held at end of stream and report the pictures left out.
-    pub(crate) fn flush(&mut self, codec: &'static str) -> Vec<Frame> {
+    pub(crate) fn flush(&mut self, codec: &'static str) -> Vec<AccessUnit> {
         let out = match self.reorder.as_mut() {
             Some(r) => {
                 let out = r.flush();
@@ -458,9 +458,9 @@ mod tests {
         const F: i64 = 40_000_000;
         let mut d = Decodable::new(false);
         let mut admit = |need: Need, pts: Option<i64>, dts: Option<i64>| {
-            let frame = Frame {
+            let frame = AccessUnit {
                 keyframe: matches!(need, Need::Rap { .. }),
-                ..Frame::default()
+                ..AccessUnit::default()
             };
             d.admit(frame, need, pts, dts)
         };

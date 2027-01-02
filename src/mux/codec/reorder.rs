@@ -8,7 +8,7 @@
 //! reconstructs a display-order PTS per frame from picture type (I/P/B) and
 //! sparse anchor PTS, applied only to program-stream sources.
 
-use super::Frame;
+use super::AccessUnit;
 use super::coding::CodingType;
 
 // Fallback per-frame duration (ns) when anchor spacing can't calibrate one: 24000/1001 fps
@@ -44,7 +44,7 @@ struct Pending {
     /// so an unknown frame is never mis-placed as a bi-predicted B.
     ctype: CodingType,
     order: Option<PicOrder>,
-    frame: Frame,
+    frame: AccessUnit,
 }
 
 /// A completed GOP, buffered until the NEXT GOP's anchor is known so a per-frame
@@ -99,7 +99,7 @@ impl SparsePtsReorder {
 
     // Test-only: `push_ordered` without an order count.
     #[cfg(test)]
-    pub(crate) fn push(&mut self, explicit: Option<i64>, frame: Frame) -> Vec<Frame> {
+    pub(crate) fn push(&mut self, explicit: Option<i64>, frame: AccessUnit) -> Vec<AccessUnit> {
         self.push_ordered(explicit, None, frame)
     }
 
@@ -110,8 +110,8 @@ impl SparsePtsReorder {
         &mut self,
         explicit: Option<i64>,
         order: Option<PicOrder>,
-        mut frame: Frame,
-    ) -> Vec<Frame> {
+        mut frame: AccessUnit,
+    ) -> Vec<AccessUnit> {
         let ctype = frame
             .coding
             .map(|c| c.coding_type())
@@ -139,7 +139,7 @@ impl SparsePtsReorder {
     }
 
     /// Flush all buffered frames at end of stream.
-    pub(crate) fn flush(&mut self) -> Vec<Frame> {
+    pub(crate) fn flush(&mut self) -> Vec<AccessUnit> {
         let mut out = self.complete_current_gop();
         if let Some(gop) = self.held.take() {
             out.extend(self.emit_gop(gop));
@@ -149,7 +149,7 @@ impl SparsePtsReorder {
 
     /// Move `cur` into a completed [`Gop`]; if a GOP was already held, calibrate
     /// the duration from the two anchors and emit the held one.
-    fn complete_current_gop(&mut self) -> Vec<Frame> {
+    fn complete_current_gop(&mut self) -> Vec<AccessUnit> {
         if self.cur.is_empty() {
             return Vec::new();
         }
@@ -245,7 +245,7 @@ impl SparsePtsReorder {
     }
 
     /// Assign each frame in `gop` its display PTS and return them in decode order.
-    fn emit_gop(&mut self, gop: Gop) -> Vec<Frame> {
+    fn emit_gop(&mut self, gop: Gop) -> Vec<AccessUnit> {
         // No second GOP to measure against: use the timestamps inside this one.
         if self.dur_ns == 0 {
             let stamped = || {

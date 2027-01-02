@@ -1,9 +1,9 @@
 use super::*;
 use crate::mux::codec::pts_to_ns;
-use crate::mux::ts::PesPacket;
+use crate::mux::ts::Packet;
 use crate::test_util::parts::pes_packet;
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1011, pts, data)
 }
 
@@ -1225,7 +1225,7 @@ fn cra_after_a_seamless_join_is_left_a_cra() {
 
 /// Whether `frames` hand a decoder a RASL picture it must decode: one that
 /// follows a CRA (not a BLA, whose RASL a decoder discards) in decode order.
-fn emits_decodable_rasl_after_cra(frames: &[Frame]) -> bool {
+fn emits_decodable_rasl_after_cra(frames: &[AccessUnit]) -> bool {
     let mut last_irap = None;
     for f in frames {
         let t = nal_type_of(&nals_of(&f.data)[0]);
@@ -1291,7 +1291,7 @@ fn a_gap_resync_onto_a_cra_does_not_hand_its_rasl_to_the_decoder() {
         make_pes(nal_bytes(8, &[0xE0]), Some(3 * 3750)),
     ];
     let mut gate = crate::mux::resync::ResyncGate::new();
-    let frames: Vec<Frame> = pes
+    let frames: Vec<AccessUnit> = pes
         .iter()
         .flat_map(|x| p.parse(x))
         .filter(|f| gate.admit(true, f.discontinuity, f.keyframe))
@@ -1836,7 +1836,7 @@ fn pts_preferred_over_dts() {
     data.extend_from_slice(&hevc_nal_header(1)); // TRAIL_R slice
     data.extend_from_slice(&[0x10, 0x20]);
 
-    let pes = PesPacket {
+    let pes = Packet {
         source: None,
         pid: 0x1011,
         pts: Some(180000), // 2 s (presentation)
@@ -2823,7 +2823,7 @@ fn hevc_nal_type_extraction_masks_correctly() {
 #[test]
 fn hevc_dts_fallback_when_pts_absent() {
     let mut parser = primed();
-    let pes = PesPacket {
+    let pes = Packet {
         dts: Some(90000),
         ..pes_packet(0x1011, None, {
             let mut d = vec![0x00, 0x00, 0x01];
@@ -2987,7 +2987,7 @@ fn hevc_ps_reorder_is_installed_and_flush_drains_its_real_frames() {
         ]
     };
 
-    let feed = |reorder: bool| -> (Vec<Frame>, Vec<Frame>) {
+    let feed = |reorder: bool| -> (Vec<AccessUnit>, Vec<AccessUnit>) {
         let mut p = HevcParser::new().with_ps_reorder(reorder);
         let mut during = Vec::new();
         // Two GOPs; the second anchor is 5 frames later (90 kHz: 5 × 3750).
@@ -3009,7 +3009,7 @@ fn hevc_ps_reorder_is_installed_and_flush_drains_its_real_frames() {
             "a flushed frame carries real coded bytes, never a manufactured empty one"
         );
     }
-    let all: Vec<&Frame> = during.iter().chain(tail.iter()).collect();
+    let all: Vec<&AccessUnit> = during.iter().chain(tail.iter()).collect();
     assert_eq!(all.len(), 10, "every access unit is emitted exactly once");
     let mut pts: Vec<i64> = all.iter().map(|f| f.pts_ns).collect();
     let n = pts.len();
@@ -3080,7 +3080,7 @@ fn a_gap_on_a_pes_without_a_frame_marks_the_next_frame() {
         make_pes(nal_bytes(1, &[0xD0]), Some(3750)),
     ];
     let mut p = HevcParser::new();
-    let f: Vec<Frame> = pes.iter().flat_map(|x| p.parse(x)).collect();
+    let f: Vec<AccessUnit> = pes.iter().flat_map(|x| p.parse(x)).collect();
     assert_eq!(f.len(), 2);
     assert!(f[1].discontinuity);
 }

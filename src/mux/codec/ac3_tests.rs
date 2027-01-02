@@ -76,7 +76,7 @@ fn discontinuity_drops_truncated_partial() {
 
     // Concealed gap: a fresh whole frame, marked discontinuity.
     let fresh = make_ac3_frame(0, 2);
-    let pes2 = PesPacket {
+    let pes2 = Packet {
         discontinuity: true,
         ..pes_packet(0, Some(99000), fresh.clone())
     };
@@ -101,7 +101,7 @@ fn empty_discontinuity_pes_still_drops_partial() {
     assert!(parser.parse(&pes1).is_empty());
 
     // Empty-payload discontinuity PES: must still clear the partial.
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..pes_packet(0, None, vec![])
     };
@@ -979,7 +979,7 @@ fn eac3_access_unit_split_across_pes_is_grouped() {
 
     let mut d2 = dep[40..].to_vec();
     d2.extend_from_slice(&indep2);
-    let pes2 = PesPacket {
+    let pes2 = Packet {
         source: None,
         pid: 0,
         pts: Some(92880), // base + 32 ms in 90 kHz ticks
@@ -1304,7 +1304,7 @@ fn an_oversized_held_access_unit_is_dropped_with_its_held_state() {
 }
 
 // helper: PES with a generic pts for E-AC-3 tests
-fn make_eac3_pes(data: Vec<u8>) -> PesPacket {
+fn make_eac3_pes(data: Vec<u8>) -> Packet {
     pes_packet(0, Some(90000), data)
 }
 
@@ -1316,7 +1316,7 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
     let mut parser = Ac3Parser::new();
     let frame = make_ac3_frame(0, 4);
 
-    let mut p1 = PesPacket {
+    let mut p1 = Packet {
         source: Some(crate::pes::SourcePos::at_byte(1_000)),
         ..pes_packet(0x1100, Some(90_000), frame[..frame.len() / 2].to_vec())
     };
@@ -1325,7 +1325,7 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
 
     let mut rest = frame[frame.len() / 2..].to_vec();
     rest.extend_from_slice(&make_ac3_frame(0, 4));
-    let p2 = PesPacket {
+    let p2 = Packet {
         source: Some(crate::pes::SourcePos::at_byte(9_000)),
         ..pes_packet(0x1100, Some(180_000), rest)
     };
@@ -1413,14 +1413,14 @@ fn an_access_unit_in_a_later_pes_adopts_its_pts_over_the_cadence() {
     assert_eq!(f2[0].pts_ns, pts_to_ns(180_000));
 }
 
-fn ac3_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
+fn ac3_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
+    Packet {
         pts,
         ..make_eac3_pes(data)
     }
 }
 
-fn parse_all(packets: Vec<PesPacket>) -> (Ac3Parser, Vec<Frame>) {
+fn parse_all(packets: Vec<Packet>) -> (Ac3Parser, Vec<AccessUnit>) {
     let mut parser = Ac3Parser::new();
     let mut frames = Vec::new();
     for p in packets {
@@ -1611,7 +1611,7 @@ fn a_damaged_size_near_the_end_keeps_the_frames_behind_it() {
         let mut parser = Ac3Parser::new();
         let mut f = parser.parse(&ac3_pes(data.clone(), Some(90_000)));
         f.extend(if gap {
-            parser.parse(&PesPacket {
+            parser.parse(&Packet {
                 discontinuity: true,
                 ..ac3_pes(Vec::new(), None)
             })
@@ -1670,7 +1670,7 @@ fn a_unit_whose_first_bytes_end_a_pes_takes_that_pes_pts() {
         second.extend_from_slice(&frame[..head]);
         let (_, f) = parse_all(vec![
             ac3_pes(frame.clone(), Some(90_000)),
-            PesPacket {
+            Packet {
                 discontinuity: true,
                 ..ac3_pes(second, Some(180_000))
             },
@@ -1697,7 +1697,7 @@ fn a_damaged_run_at_the_end_is_counted() {
         let f = parser.parse(&ac3_pes(data.clone(), Some(90_000)));
         assert_eq!(f.len(), 3);
         if gap {
-            parser.parse(&PesPacket {
+            parser.parse(&Packet {
                 discontinuity: true,
                 ..ac3_pes(Vec::new(), None)
             });
@@ -1850,7 +1850,7 @@ fn a_damaged_dependent_cut_by_a_gap_is_not_a_lost_unit() {
     let mut bad = d.clone();
     bad[2] &= 0x07;
     let head = [&i[..], &d, &i, &bad[..200]].concat();
-    let after = PesPacket {
+    let after = Packet {
         discontinuity: true,
         ..ac3_pes([&i[..], &d].concat(), None)
     };

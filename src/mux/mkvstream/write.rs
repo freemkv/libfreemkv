@@ -135,9 +135,9 @@ impl MkvStream {
         }
     }
 
-    // `PesSink::write` / `write_owned`: an owned frame is moved through the MVC merge and
+    // `FrameSink::write` / `write_owned`: an owned frame is moved through the MVC merge and
     // the pre-activation buffer; a borrowed one is cloned only where it must be kept.
-    pub(super) fn write_frame(&mut self, frame: Cow<'_, crate::pes::PesFrame>) -> io::Result<()> {
+    pub(super) fn write_frame(&mut self, frame: Cow<'_, crate::pes::Frame>) -> io::Result<()> {
         if matches!(self.mode, Mode::Read(_)) {
             return Err(crate::error::Error::StreamReadOnly.into());
         }
@@ -186,7 +186,7 @@ impl MkvStream {
     pub(super) fn emit(
         &mut self,
         track: usize,
-        frame: Cow<'_, crate::pes::PesFrame>,
+        frame: Cow<'_, crate::pes::Frame>,
         additional: Option<Cow<'_, [u8]>>,
     ) -> io::Result<()> {
         if let Some(arrived) = self.arrived.get_mut(track) {

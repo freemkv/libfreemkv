@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_util::parts::pes_packet;
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
 }
 
@@ -622,7 +622,7 @@ fn a_false_sync_after_a_discontinuity_does_not_delay_the_next_frame() {
     frag[10..17].copy_from_slice(&adts_frame(0)[..7]);
     corrupt(&mut frag[10..]);
     let (g1, g2) = (noisy_frame(&mut seed, 300), noisy_frame(&mut seed, 300));
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes([&frag[..], &g1, &g2].concat(), Some(900_000))
     };
@@ -639,7 +639,7 @@ fn a_fragment_after_a_gap_is_not_a_drop() {
     let mut p = AdtsParser::new();
     p.parse(&make_pes(noisy_frame(&mut seed, 300), Some(0)));
     let (g1, g2) = (noisy_frame(&mut seed, 300), noisy_frame(&mut seed, 300));
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes(
             [&noise(&mut seed, 40)[..], &g1, &g2].concat(),
@@ -673,7 +673,7 @@ fn a_run_cut_by_a_gap_reports_every_lost_slot() {
     let mut p = AdtsParser::new();
     p.parse(&make_pes(noisy_frame(&mut seed, 200), Some(0)));
     p.parse(&make_pes(bad.repeat(600), None));
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes(noisy_frame(&mut seed, 200), Some(900_000))
     };
@@ -692,7 +692,7 @@ fn a_discontinuity_ends_a_resync_run() {
     let mut p = AdtsParser::new();
     p.parse(&make_pes(noisy_frame(&mut seed, 200), Some(0)));
     p.parse(&make_pes(bad, None));
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes(noisy_frame(&mut seed, 200), Some(900_000))
     };
@@ -891,7 +891,7 @@ fn a_garbage_run_after_a_gap_reports_every_lost_slot() {
     let mut p = AdtsParser::new();
     p.parse(&make_pes(frame48(&mut seed, 193), Some(0)));
     let (g1, g2) = (frame48(&mut seed, 193), frame48(&mut seed, 193));
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes([&bad.repeat(5)[..], &g1, &g2].concat(), Some(100 * SLOT48))
     };
@@ -934,7 +934,7 @@ fn a_pending_resync_frame_survives_a_discontinuity() {
         p.parse(&make_pes([&bad[..], &g1].concat(), None))
             .is_empty()
     );
-    let gap = PesPacket {
+    let gap = Packet {
         discontinuity: true,
         ..make_pes(g2.clone(), Some(900_000))
     };
@@ -1332,7 +1332,7 @@ fn bad48(seed: &mut u64, payload: usize) -> Vec<u8> {
     corrupt(&mut f);
     f
 }
-fn pts(f: &[Frame]) -> Vec<i64> {
+fn pts(f: &[AccessUnit]) -> Vec<i64> {
     f.iter().map(|f| f.pts_ns).collect()
 }
 
@@ -1807,7 +1807,7 @@ fn a_capped_lock_never_goes_behind_the_run_start() {
 
 // Stamps within a few ns of the given slots (the clock adds whole frame durations; the
 // PTS ticks round to ns).
-fn assert_slots(f: &[Frame], slots: &[i64]) {
+fn assert_slots(f: &[AccessUnit], slots: &[i64]) {
     let got = pts(f);
     let ok = got.len() == slots.len()
         && got
@@ -2107,7 +2107,7 @@ fn fuzz_case(seed: u64) -> FuzzOutcome {
         if let Some(t) = pts {
             named.push(t / SLOT48);
         }
-        let pes = PesPacket {
+        let pes = Packet {
             discontinuity: gap,
             ..make_pes(stream[from..to].to_vec(), pts)
         };
@@ -2504,7 +2504,7 @@ fn a_fault_after_frames_without_a_clock_is_counted() {
     let mut p = AdtsParser::new();
     p.parse(&make_pes(frame48(&mut seed, 300), Some(0)));
     let three: Vec<u8> = (0..3).flat_map(|_| frame48(&mut seed, 300)).collect();
-    p.parse(&PesPacket {
+    p.parse(&Packet {
         discontinuity: true,
         ..make_pes(three, None)
     });

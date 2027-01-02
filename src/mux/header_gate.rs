@@ -1,7 +1,7 @@
 //! Shared `headers_ready` rule for the PES read streams.
 
 use crate::disc::{Codec, DiscTitle, Stream};
-use crate::pes::PesFrame;
+use crate::pes::Frame;
 
 // Source time an AAC (ASC) or BD LPCM (layout byte) track may take to deliver its
 // first frame, the only source of that config, before headers finalise without it.
@@ -33,7 +33,7 @@ pub(crate) struct HeaderGate {
 
 impl HeaderGate {
     /// Account for a frame handed to the caller.
-    pub(crate) fn observe(&mut self, frame: &PesFrame) {
+    pub(crate) fn observe(&mut self, frame: &Frame) {
         self.account(frame.track, frame.pts, super::driver::buffered_cost(frame));
     }
 

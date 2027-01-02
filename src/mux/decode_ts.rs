@@ -7,7 +7,7 @@
 //! The IR carries PTS only, so a sink derives DTS online: [`DtsDeriver::for_codec`], then
 //! [`DtsDeriver::push`] per IR frame in decode order, with the exact tick value its PES header
 //! will carry. Units, R and field pairs come from the ES bytes and codec_private, never from
-//! `PesFrame::coding`. With R the parsed reorder depth and S the sorted unit PTS so far,
+//! `Frame::coding`. With R the parsed reorder depth and S the sorted unit PTS so far,
 //! `DTS_k = min(S[k−R], PTS_k)`; units 0..R−1 resolve together once unit R arrives (the sink
 //! holds its output meanwhile), and one order guard keeps written DTS strictly increasing.
 //! Every anomaly is counted in [`DtsCounters`].

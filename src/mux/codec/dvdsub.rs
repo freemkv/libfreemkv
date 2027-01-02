@@ -4,12 +4,12 @@
 //! A single subpicture unit (SPU — one displayed bitmap) may span multiple PES
 //! packets: only the first PES carries a PTS; continuation packets have none.
 //! The SPU begins with a 2-byte big-endian `SPU_size` giving the unit's total byte length
-//! (HD DVD: zero, then a 4-byte size). We reassemble across PES boundaries into one Frame so
+//! (HD DVD: zero, then a 4-byte size). We reassemble across PES boundaries into one access unit so
 //! large subtitles aren't split/garbled, inheriting the head PES's PTS.
 //!
 //! For MKV: codec ID "S_VOBSUB". All frames are keyframes.
 
-use super::{CodecParser, Frame, PesPacket};
+use super::{AccessUnit, CodecParser, Packet};
 
 /// The largest DVD unit (its SPU_size is 16 bits), and the least any unit may buffer. An
 /// HD DVD unit may be larger, up to `MAX_HD_SPU_BYTES` (see `cap`).
@@ -86,10 +86,10 @@ impl DvdSubParser {
         }
     }
 
-    /// Emit `pending` as a Frame if it is complete, or `force` (no more of it is coming).
+    /// Emit `pending` as an access unit if it is complete, or `force` (no more of it is coming).
     /// Clears the buffer. Returns None if there is nothing to write: a unit cut short of
     /// its control sequence sets `cut` instead.
-    fn take_if_complete(&mut self, force: bool) -> Option<Frame> {
+    fn take_if_complete(&mut self, force: bool) -> Option<AccessUnit> {
         let complete = self
             .pending
             .as_ref()
@@ -124,12 +124,12 @@ impl DvdSubParser {
         // `pts.is_some()` (L054 dropped the no-PTS orphan path), so this
         // never takes the fallback; kept as unwrap_or, never a prod unwrap.
         let pts_ns = facts.presentation_ns().unwrap_or(0);
-        Some(Frame {
+        Some(AccessUnit {
             source: facts.source,
             pts_ns,
             keyframe: true,
             data,
-            ..Frame::default()
+            ..AccessUnit::default()
         })
     }
 
@@ -143,12 +143,12 @@ impl DvdSubParser {
 }
 
 impl CodecParser for DvdSubParser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         super::parse_cloned(self, pes)
     }
 
     // The SPU's first PES is moved into the open unit.
-    fn parse_into(&mut self, pes: PesPacket, out: &mut Vec<Frame>) {
+    fn parse_into(&mut self, pes: Packet, out: &mut Vec<AccessUnit>) {
         if pes.data.is_empty() {
             // A join on an empty packet still ends the open unit; cut there, it is no loss.
             if pes.discontinuity {
@@ -229,7 +229,7 @@ impl CodecParser for DvdSubParser {
         }
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         // A unit short of its declared size is written if its control sequence is there. One cut
         // by the end of the title is left out and is no loss.
         let last = self.take_if_complete(true);

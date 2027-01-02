@@ -14,7 +14,7 @@
 //! after its video, and players showed it late.
 
 use super::pesbuf::PesFacts;
-use super::{CodecParser, Frame, PesPacket, pts_to_ns};
+use super::{AccessUnit, CodecParser, Packet, pts_to_ns};
 
 const SEGMENT_PCS: u8 = 0x16;
 const SEGMENT_END: u8 = 0x80;
@@ -278,7 +278,7 @@ impl PgsParser {
     }
 
     // The pending set, complete: a visible one lasts until the next set.
-    fn emit_complete(&mut self) -> Option<Frame> {
+    fn emit_complete(&mut self) -> Option<AccessUnit> {
         let mut frame = self.emit_pending(None)?;
         if !Self::is_clear(&frame.data) {
             frame.duration_ns = None;
@@ -288,7 +288,7 @@ impl PgsParser {
 
     // One emission path for replacement, malformed input and EOF.
     // Missing end times use the existing fallback only for visible sets.
-    fn emit_pending(&mut self, end_pts_ns: Option<i64>) -> Option<Frame> {
+    fn emit_pending(&mut self, end_pts_ns: Option<i64>) -> Option<AccessUnit> {
         let (facts, data) = self.pending.take()?;
         self.scan_offset = 0;
         let start_pts = facts.presentation_ns().unwrap_or(0);
@@ -307,24 +307,24 @@ impl PgsParser {
         } else {
             computed
         };
-        Some(Frame {
+        Some(AccessUnit {
             source: facts.source,
             pts_ns: start_pts,
             keyframe: true,
             data,
             duration_ns: Some(duration),
-            ..Frame::default()
+            ..AccessUnit::default()
         })
     }
 }
 
 impl CodecParser for PgsParser {
-    fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+    fn parse(&mut self, pes: &Packet) -> Vec<AccessUnit> {
         super::parse_cloned(self, pes)
     }
 
     // A PCS opening a display set, or a lone segment, is moved into the set or frame.
-    fn parse_into(&mut self, mut pes: PesPacket, out: &mut Vec<Frame>) {
+    fn parse_into(&mut self, mut pes: Packet, out: &mut Vec<AccessUnit>) {
         if pes.data.is_empty() {
             return;
         }
@@ -388,13 +388,13 @@ impl CodecParser for PgsParser {
                 // A lone non-PCS segment with a real PTS — pass it through.
                 // (A missing PTS falls through to the drop path below: a
                 // bitmap with no timing reference would land at 00:00:00.)
-                out.push(Frame {
+                out.push(AccessUnit {
                     source: pes.source,
                     pts_ns,
                     keyframe: true,
                     data: std::mem::take(&mut pes.data),
                     duration_ns: Some(DEFAULT_PGS_DURATION_NS),
-                    ..Frame::default()
+                    ..AccessUnit::default()
                 });
             } else {
                 self.note_drop("no timestamp");
@@ -408,7 +408,7 @@ impl CodecParser for PgsParser {
         }
     }
 
-    fn flush(&mut self) -> Vec<Frame> {
+    fn flush(&mut self) -> Vec<AccessUnit> {
         let dropped = self.dropped;
         if dropped > 0 {
             tracing::warn!(target: "mux", dropped, "PGS: subtitle display sets left out: cut by lost data, over the size cap, cut short, or without a timestamp");

@@ -1,11 +1,11 @@
 use super::*;
-use crate::pes::PesSink;
+use crate::pes::FrameSink;
 use crate::test_util::parts::pes_frame;
 
 /// Verify NullStream routes through the `Stream` trait object cleanly.
 #[test]
 fn stream_via_dyn_object_writes_and_finishes() {
-    let mut sink: Box<dyn PesSink> = Box::new(NullStream);
+    let mut sink: Box<dyn FrameSink> = Box::new(NullStream);
 
     let frame = pes_frame(0, 0, true, vec![0x01, 0x02, 0x03]);
     sink.write(&frame).unwrap();
@@ -20,7 +20,7 @@ fn finish_is_idempotent_and_write_after_finish_ok() {
     let mut sink = NullStream;
     sink.finish().unwrap();
     sink.finish().unwrap();
-    let frame = crate::pes::PesFrame {
+    let frame = crate::pes::Frame {
         duration_ns: Some(1000),
         ..pes_frame(3, 42, false, vec![0xFF; 4096])
     };

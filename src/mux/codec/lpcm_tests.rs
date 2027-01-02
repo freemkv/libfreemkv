@@ -1,8 +1,8 @@
 use super::*;
-use crate::mux::ts::PesPacket;
+use crate::mux::ts::Packet;
 use crate::test_util::parts::{audio_stream, pes_packet};
 
-fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn make_pes(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
 }
 
@@ -25,7 +25,7 @@ fn frame16(order: &[u8]) -> Vec<u8> {
     order.iter().flat_map(|&c| [c, c]).collect()
 }
 
-fn all(frames: &[Frame]) -> Vec<u8> {
+fn all(frames: &[AccessUnit]) -> Vec<u8> {
     frames.iter().flat_map(|f| f.data.clone()).collect()
 }
 
@@ -871,7 +871,7 @@ fn a_damaged_first_dvd_packet_keeps_the_block_phase() {
         make_pes(dvd(0x81, &src[40..]), None),
     ];
     let feed = |p: &mut dyn CodecParser| {
-        let frames: Vec<Frame> = later.iter().flat_map(|pes| p.parse(pes)).collect();
+        let frames: Vec<AccessUnit> = later.iter().flat_map(|pes| p.parse(pes)).collect();
         all(&frames)
     };
     let (_, mut p) = dvd_title_and_parser();

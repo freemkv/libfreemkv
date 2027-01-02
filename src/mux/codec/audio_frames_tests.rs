@@ -46,7 +46,7 @@ fn a_veto_does_not_outlive_its_buffer() {
     let mut frame = [0u8; 16];
     frame[..4].copy_from_slice(&[0xFF, 0xF1, 0x10, 0x00]);
     af.veto_end = Some(16);
-    let pes = PesPacket {
+    let pes = Packet {
         discontinuity: true,
         ..pes_packet(0x1100, Some(0), frame.repeat(2))
     };
@@ -93,7 +93,7 @@ fn adts(len: usize, rate: u8) -> Vec<u8> {
     f
 }
 
-fn packet(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
+fn packet(data: Vec<u8>, pts: Option<i64>) -> Packet {
     pes_packet(0x1100, pts, data)
 }
 
