@@ -681,29 +681,32 @@ fn a_kept_sweep_bounds_the_parsed_classes_it_holds() {
     assert_eq!(budget, PARSE_INFLATE_BUDGET - 10 * class.len() as u64);
 }
 
-// Serves an image from memory; sectors past its end read as zeros.
-struct Flat(Vec<u8>);
+// The archive offset the in-place check finds for `file`.
+fn tail_offset(file: Vec<u8>) -> Option<u64> {
+    let size = file.len() as u64;
+    ChunkReader::new(Cursor::new(file), size).zip_tail_offset()
+}
 
-impl SectorRead for Flat {
-    fn read_sectors(&mut self, lba: u32, buf: &mut [u8], _retry: bool) -> std::io::Result<usize> {
-        let len = buf.len();
-        buf.fill(0);
-        let at = (lba as usize * 2048).min(self.0.len());
-        let n = len.min(self.0.len() - at);
-        buf[..n].copy_from_slice(&self.0[at..at + n]);
-        Ok(len)
-    }
+// A file in two pieces, the second one from `split` on: no read crosses it.
+struct TwoPieces {
+    file: Cursor<Vec<u8>>,
+    split: u64,
+}
 
-    fn capacity_sectors(&self) -> u32 {
-        0
+impl Read for TwoPieces {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let most = match self.split.checked_sub(self.file.position()) {
+            Some(left) if left > 0 => out.len().min(left as usize),
+            _ => out.len(),
+        };
+        self.file.read(&mut out[..most])
     }
 }
 
-// The archive offset the in-place check finds for `file`, held in one extent.
-fn tail_offset(file: Vec<u8>) -> Option<u64> {
-    let size = file.len() as u64;
-    let mut src = Flat(file);
-    ExtentReader::new(&mut src, vec![(0, size)], size).zip_tail_offset()
+impl Seek for TwoPieces {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
 }
 
 #[test]
@@ -711,10 +714,30 @@ fn a_tail_split_over_two_extents_opens() {
     let payload = vec![0x5Au8; 4096];
     let jar = build_stored_zip("a.bin", &payload, payload.len() as u32);
     let size = jar.len() as u64;
-    let mut src = Flat(jar);
-    let extents = vec![(0, 2048), (1, size - 2048)];
-    let offset = ExtentReader::new(&mut src, extents, size).zip_tail_offset();
+    let pieces = TwoPieces {
+        file: Cursor::new(jar),
+        split: 2048,
+    };
+    let offset = ChunkReader::new(pieces, size).zip_tail_offset();
     assert_eq!(offset, Some(0));
+}
+
+// A chunk read backwards may end at the border between two pieces, before the byte it is for.
+#[test]
+fn a_backward_read_over_the_border_of_two_pieces_gives_the_right_bytes() {
+    let body: Vec<u8> = (0..40 * 2048u32).map(|n| (n / 2048) as u8).collect();
+    let size = body.len() as u64;
+    let pieces = TwoPieces {
+        file: Cursor::new(body),
+        split: 20 * 2048,
+    };
+    let mut reader = ChunkReader::new(pieces, size);
+    for sector in [39u64, 25, 19, 0] {
+        let mut byte = [0u8];
+        reader.seek(SeekFrom::Start(sector * 2048)).expect("seek");
+        reader.read_exact(&mut byte).expect("read");
+        assert_eq!(u64::from(byte[0]), sector);
+    }
 }
 
 // An end-of-central-directory record.
@@ -780,23 +803,10 @@ fn an_oversized_central_directory_is_refused() {
     );
 }
 
-// Answers every read one sector short.
-struct Short;
-
-impl SectorRead for Short {
-    fn read_sectors(&mut self, _lba: u32, buf: &mut [u8], _retry: bool) -> std::io::Result<usize> {
-        Ok(buf.len().saturating_sub(2048))
-    }
-
-    fn capacity_sectors(&self) -> u32 {
-        0
-    }
-}
-
+// The file states more than it gives.
 #[test]
 fn a_short_read_is_not_file_data() {
-    let mut src = Short;
-    let mut file = ExtentReader::new(&mut src, vec![(0, 4096)], 4096);
+    let mut file = ChunkReader::new(Cursor::new(Vec::<u8>::new()), 4096);
     let mut out = [0u8; 16];
     let err = std::io::Read::read(&mut file, &mut out).expect_err("short read");
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
@@ -977,6 +987,23 @@ fn a_jar_that_is_no_zip_is_reported() {
         };
         assert!(events.iter().any(told), "{size}");
     }
+}
+
+// On a drive every request costs time: the directory at the end of a jar is read with one.
+#[test]
+fn a_detect_in_place_reads_the_end_of_the_jar_with_one_request() {
+    use udf::Fault;
+    use udf::fixture::{FaultyDisc, PART_START};
+    let jar = stored_zip_of(&[
+        ("assets/bg.png".to_string(), vec![0x5A; 200 * 1024]),
+        ("com/dbp/B.class".to_string(), MINIMAL_CLASS.to_vec()),
+    ]);
+    assert_ne!(jar.len() % 2048, 0);
+    let (disc, udf) = disc_with_jar(jar);
+    let mut disc = FaultyDisc::new(disc, &[], Fault::Sector, 0);
+    assert!(any_jar_has_prefix(&mut disc, &udf, "com/dbp/"));
+    let data = disc.reads.iter().filter(|&&l| l >= PART_START + 4000);
+    assert_eq!(data.count(), 1);
 }
 
 #[test]

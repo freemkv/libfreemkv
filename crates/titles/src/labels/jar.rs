@@ -362,12 +362,8 @@ fn open_in_place<'a>(
     udf: &UdfFs,
     entry: &udf::DirEntry,
 ) -> Option<DiscJar<'a>> {
-    let extents = udf.extents_abs_at(reader, entry.meta_lba).ok()?;
-    if !extents.iter().all(|e| e.recorded || e.len == 0) {
-        return None;
-    }
-    let extents = extents.iter().map(|e| (e.lba, e.len as u64)).collect();
-    let mut jar = ExtentReader::new(reader, extents, entry.size);
+    let path = format!("/BDMV/JAR/{}", entry.name);
+    let mut jar = ChunkReader::new(udf.open(reader, &path).ok()?, entry.size);
     // zip 9's offset detection reads the whole file: given the offset its EOCD already gave,
     // it reads only the central directory.
     let config = zip::read::Config {
@@ -513,28 +509,25 @@ const MAX_JAR_READ_FAULTS: u8 = 4;
 // ZIP64 end-of-central-directory locator: 20 bytes, directly before the EOCD.
 const ZIP64_LOCATOR_SIG: &[u8; 4] = b"PK\x06\x07";
 
-/// `Read + Seek` over a UDF file's absolute `(lba, byte length)` extents, fetching
-/// sectors on demand (one cached chunk, aligned to the read direction). Reads end at
-/// the file's byte `size`.
-pub struct ExtentReader<'a> {
-    reader: &'a mut dyn SectorRead,
-    extents: Vec<(u32, u64)>,
+/// A jar read on demand: one chunk of `file` is held, aligned to the read direction. Reads end at
+/// the byte `size`. A bad sector costs a few reads and not the jar.
+struct ChunkReader<R> {
+    file: R,
     size: u64,
     pos: u64,
     buf: Vec<u8>,
     buf_start: u64,
-    // Failed reads of `reader`: past `MAX_JAR_READ_FAULTS` no more is asked of it.
+    // Failed reads of `file`: past `MAX_JAR_READ_FAULTS` no more is asked of it.
     faults: u8,
-    // Disc sectors of a chunk that failed: read one at a time. A single one is bad itself and is
-    // not asked for again.
+    // Sectors of a chunk that failed: read one at a time. A single one is bad itself and is not
+    // asked for again.
     rough: Option<(u64, u64)>,
 }
 
-impl<'a> ExtentReader<'a> {
-    pub fn new(reader: &'a mut dyn SectorRead, extents: Vec<(u32, u64)>, size: u64) -> Self {
+impl<R: Read + Seek> ChunkReader<R> {
+    fn new(file: R, size: u64) -> Self {
         Self {
-            reader,
-            extents,
+            file,
             size,
             pos: 0,
             buf: Vec::new(),
@@ -550,7 +543,7 @@ impl<'a> ExtentReader<'a> {
     /// so a damaged jar costs a few bounded reads. Leaves the tail cached. `Some` is
     /// where the archive starts (the prepended bytes): given it, a zip reader reads
     /// only the central directory.
-    pub fn zip_tail_offset(&mut self) -> Option<u64> {
+    fn zip_tail_offset(&mut self) -> Option<u64> {
         let offset = self.find_eocd()?;
         self.seek(SeekFrom::Start(0)).ok()?;
         Some(offset)
@@ -658,7 +651,7 @@ impl<'a> ExtentReader<'a> {
             && self.buf_start + self.buf.len() as u64 >= self.size
             && !self.buf.is_empty();
         if !covered {
-            self.fill_sectors(from, self.size).ok()?;
+            self.load(from / 2048, self.size.div_ceil(2048)).ok()?;
         }
         if self.buf_start <= from && self.buf_start + self.buf.len() as u64 >= self.size {
             return self
@@ -666,108 +659,76 @@ impl<'a> ExtentReader<'a> {
                 .get((from - self.buf_start) as usize..)
                 .map(<[u8]>::to_vec);
         }
-        // Tail straddles extents: read it through the chunked path.
+        // The tail is not in one piece: read it through the chunked path.
         let mut tail = vec![0u8; (self.size - from) as usize];
         self.seek(SeekFrom::Start(from)).ok()?;
         self.read_exact(&mut tail).ok()?;
         Some(tail)
     }
 
-    // The extent holding the file offset `at`: its disc sector, its file offset and its length.
-    fn extent_at(&self, at: u64) -> std::io::Result<(u32, u64, u64)> {
-        let mut base = 0u64;
-        for &(lba, len) in &self.extents {
-            if at < base + len {
-                return Ok((lba, base, len));
-            }
-            base += len;
-        }
-        Err(std::io::ErrorKind::UnexpectedEof.into())
-    }
-
-    // Load the sectors covering [from, to) when they lie in one extent; otherwise a
-    // regular forward chunk at `from`.
-    fn fill_sectors(&mut self, from: u64, to: u64) -> std::io::Result<()> {
-        let (lba, base, len) = self.extent_at(from)?;
-        if to > base + len {
-            self.pos = from;
-            return self.fill(false);
-        }
-        let (first, end) = ((from - base) / 2048, (to - base).div_ceil(2048));
-        self.load(lba, base, len, first, end)
+    fn holds(&self, at: u64) -> bool {
+        at >= self.buf_start && at - self.buf_start < self.buf.len() as u64
     }
 
     // Load a chunk holding `self.pos`: ending at it when reading backwards, else
-    // starting at it. Only the extent's own bytes are exposed.
+    // starting at it.
     fn fill(&mut self, backward: bool) -> std::io::Result<()> {
-        let (lba, base, len) = self.extent_at(self.pos)?;
-        let sec = (self.pos - base) / 2048;
-        let at = u64::from(lba) + sec;
-        if let Some((s, e)) = self.rough.filter(|r| (r.0..r.1).contains(&at)) {
+        let sec = self.pos / 2048;
+        if let Some((s, e)) = self.rough.filter(|r| (r.0..r.1).contains(&sec)) {
             if e - s == 1 {
                 return Err(std::io::ErrorKind::Other.into());
             }
-            return self.load_one(lba, base, len, sec);
+            return self.load_one(sec);
         }
         let first = if backward {
             sec.saturating_sub(CHUNK_SECTORS - 1)
         } else {
             sec
         };
-        let end = (first + CHUNK_SECTORS).min(len.div_ceil(2048));
-        let got = self.load(lba, base, len, first, end);
-        if got.is_ok() || end - first == 1 {
-            return got;
+        let end = (first + CHUNK_SECTORS).min(self.size.div_ceil(2048));
+        match self.load(first, end) {
+            Err(_) if end - first > 1 => {
+                self.rough = Some((first, end));
+                self.load_one(sec)
+            }
+            // The file is in pieces, and this one ends before `self.pos`.
+            Ok(()) if !self.holds(self.pos) => self.fill(false),
+            got => got,
         }
-        self.rough = Some((u64::from(lba) + first, u64::from(lba) + end));
-        self.load_one(lba, base, len, sec)
     }
 
-    // The one sector `sec` of the extent at `lba`, beside a chunk that failed.
-    fn load_one(&mut self, lba: u32, base: u64, len: u64, sec: u64) -> std::io::Result<()> {
-        let at = u64::from(lba) + sec;
-        self.load(lba, base, len, sec, sec + 1)
-            .inspect_err(|_| self.rough = Some((at, at + 1)))
+    // The one sector `sec`, beside a chunk that failed.
+    fn load_one(&mut self, sec: u64) -> std::io::Result<()> {
+        self.load(sec, sec + 1)
+            .inspect_err(|_| self.rough = Some((sec, sec + 1)))
     }
 
-    // Read sectors [first, end) of the extent at `lba` (file offset `base`, `len`
-    // bytes) into the cache, exposing only the extent's own bytes.
-    fn load(&mut self, lba: u32, base: u64, len: u64, first: u64, end: u64) -> std::io::Result<()> {
-        let count = u16::try_from(end - first).map_err(|_| std::io::ErrorKind::InvalidData)?;
-        let start = u32::try_from(first)
-            .ok()
-            .and_then(|f| lba.checked_add(f))
-            .ok_or(std::io::ErrorKind::InvalidData)?;
+    // Read sectors [first, end) of the file into the cache with one read, which may give fewer.
+    fn load(&mut self, first: u64, end: u64) -> std::io::Result<()> {
         // A bad sector costs the entries on it; a jar with several stops here.
-        if self.faults >= MAX_JAR_READ_FAULTS {
+        if self.faults >= MAX_JAR_READ_FAULTS || !charge_read((end - first) * 2048) {
             return Err(std::io::ErrorKind::Other.into());
         }
-        if !charge_read(u64::from(count) * 2048) {
-            return Err(std::io::ErrorKind::Other.into());
-        }
-        let mut buf = vec![0u8; count as usize * 2048];
-        let got = self
-            .reader
-            .read_sectors(start, &mut buf, true)
-            .inspect_err(|_| self.faults += 1)?;
-        if got < buf.len() {
+        let from = first * 2048;
+        let mut buf = vec![0u8; ((end - first) * 2048) as usize];
+        self.file.seek(SeekFrom::Start(from))?;
+        let got = self.file.read(&mut buf).inspect_err(|_| self.faults += 1)?;
+        if got == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
-        buf.truncate((len - first * 2048).min(buf.len() as u64) as usize);
+        buf.truncate(got);
         self.buf = buf;
-        self.buf_start = base + first * 2048;
+        self.buf_start = from;
         Ok(())
     }
 }
 
-impl Read for ExtentReader<'_> {
+impl<R: Read + Seek> Read for ChunkReader<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.pos >= self.size || out.is_empty() {
             return Ok(0);
         }
-        let cached =
-            self.pos >= self.buf_start && self.pos < self.buf_start + self.buf.len() as u64;
-        if !cached {
+        if !self.holds(self.pos) {
             // Fill backwards only for a seek just below the cached chunk (a backward
             // scan); any other jump fills forward from the target.
             let backward = !self.buf.is_empty()
@@ -786,7 +747,7 @@ impl Read for ExtentReader<'_> {
     }
 }
 
-impl Seek for ExtentReader<'_> {
+impl<R: Read + Seek> Seek for ChunkReader<R> {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         let pos = match to {
             SeekFrom::Start(p) => Some(p),

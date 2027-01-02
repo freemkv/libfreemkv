@@ -43,16 +43,18 @@ impl<R: SectorRead + ?Sized> Read for File<'_, R> {
         if want == 0 {
             return Ok(0);
         }
-        let buf = &mut buf[..want];
         let sector = self.pos / SECTOR_BYTES_U64;
         let at = (self.pos % SECTOR_BYTES_U64) as usize;
         let n = match &self.data {
             Data::Inline(bytes) => {
-                buf.copy_from_slice(&bytes[self.pos as usize..][..want]);
+                buf[..want].copy_from_slice(&bytes[self.pos as usize..][..want]);
                 want
             }
-            Data::Runs(runs) if at == 0 && want >= SECTOR_BYTES => {
-                load(&mut self.reader, runs, sector, buf)?
+            // With room for it, the file's last sector comes whole in the same read.
+            Data::Runs(runs) if at == 0 && buf.len() >= SECTOR_BYTES => {
+                let whole = left.div_ceil(SECTOR_BYTES).saturating_mul(SECTOR_BYTES);
+                let most = buf.len().min(whole);
+                load(&mut self.reader, runs, sector, &mut buf[..most])?.min(want)
             }
             Data::Runs(runs) => {
                 if self.held != Some(sector) {
