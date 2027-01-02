@@ -1,44 +1,23 @@
 use super::*;
-use crate::disc::{
-    AudioChannels, AudioStream, ColorSpace, FrameRate, HdrFormat, LabelPurpose, LabelQualifier,
-    Resolution, SampleRate, SubtitleStream, VideoStream,
-};
+use crate::disc::{AudioStream, FrameRate, Resolution, SampleRate, VideoStream};
+use crate::test_util::parts::{audio_stream, subtitle_stream, video_stream};
 
 fn video(codec: Codec) -> Stream {
     Stream::Video(VideoStream {
-        pid: 0xE0,
-        codec,
         resolution: Resolution::R480i,
         frame_rate: FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, codec)
     })
 }
 fn audio(pid: u16, codec: Codec, rate: SampleRate, label: &str) -> Stream {
     Stream::Audio(AudioStream {
-        pid,
-        codec,
-        channels: AudioChannels::Stereo,
-        language: "eng".into(),
         sample_rate: rate,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
         label: label.to_string().into(),
+        ..audio_stream(pid, codec)
     })
 }
 fn sub(pid: u16, codec: Codec) -> Stream {
-    Stream::Subtitle(SubtitleStream {
-        pid,
-        codec,
-        language: "eng".into(),
-        forced: false,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
-    })
+    Stream::Subtitle(subtitle_stream(pid, codec))
 }
 fn title(streams: Vec<Stream>) -> DiscTitle {
     DiscTitle {

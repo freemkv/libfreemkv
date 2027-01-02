@@ -5,11 +5,14 @@
 use super::replay::{self, Aus, Key, Parsed};
 use super::*;
 use crate::disc::{
-    AudioChannels, AudioStream, ColorSpace, FrameRate, HdrFormat, LabelPurpose, LabelQualifier,
-    Resolution, SampleRate, SubtitleStream, VideoStream,
+    AudioChannels, AudioStream, ColorSpace, FrameRate, LabelQualifier, Resolution, SubtitleStream,
+    VideoStream,
 };
 use crate::mux::codec::CodecParser;
 use crate::mux::decode_ts::test_es;
+use crate::test_util::parts::{
+    audio_stream, clip, pes_frame, pes_packet, subtitle_stream, video_stream,
+};
 use std::collections::BTreeMap;
 
 const MS: i64 = 1_000_000;
@@ -83,27 +86,16 @@ const VIDEO_START_NS: i64 = 500 * MS;
 
 fn fixture(o: &Opts) -> Fx {
     let mut streams = vec![DiscStream::Video(VideoStream {
-        pid: 0xE0,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R576i,
         frame_rate: FrameRate::F25,
-        hdr: HdrFormat::Sdr,
         color_space: ColorSpace::Bt470bg,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0xE0, Codec::Mpeg2)
     })];
     let audio = |pid: u16, codec: Codec, lang: &str, label: &str| {
         DiscStream::Audio(AudioStream {
-            pid,
-            codec,
-            channels: AudioChannels::Stereo,
             language: lang.into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
             label: label.to_string().into(),
+            ..audio_stream(pid, codec)
         })
     };
     streams.push(audio(0x00C0, Codec::Mp2, "eng", ""));
@@ -151,20 +143,7 @@ fn fixture(o: &Opts) -> Fx {
         }
         let seq = ev.len();
         let _ = seq;
-        ev.push((
-            key_ns,
-            track,
-            PesFrame {
-                track,
-                pts,
-                keyframe: key,
-                data,
-                duration_ns: None,
-                discard_padding_ns: 0,
-                source: None,
-                coding: None,
-            },
-        ));
+        ev.push((key_ns, track, pes_frame(track, pts, key, data)));
     };
     // Video: closed GOPs of 10, decode I0 P3 B1 B2 P6 B4 B5 P9 B7 B8, 25 fps.
     let order: [(usize, u8); 10] = [
@@ -505,14 +484,7 @@ fn es_bytes_and_pts_round_trip_exactly() {
         for x in r.parsed.pes.iter().filter(|x| x.key == (0xBD, Some(sub))) {
             let mut data = x.sub_hdr[4..7].to_vec();
             data.extend_from_slice(&x.es);
-            let pes = crate::mux::ts::PesPacket {
-                source: None,
-                pid: 0,
-                pts: x.pts.map(|p| p as i64),
-                dts: None,
-                data,
-                discontinuity: false,
-            };
+            let pes = pes_packet(0, x.pts.map(|p| p as i64), data);
             for f in parser.parse(&pes) {
                 ir.extend(f.data);
             }
@@ -976,16 +948,7 @@ fn a_slideshow_is_counted_not_refused() {
         d.resize(20_000, 0x55);
         d
     };
-    let v = |pts: i64, key: bool, data: Vec<u8>| PesFrame {
-        track: 0,
-        pts,
-        keyframe: key,
-        data,
-        duration_ns: None,
-        discard_padding_ns: 0,
-        source: None,
-        coding: None,
-    };
+    let v = |pts: i64, key: bool, data: Vec<u8>| pes_frame(0, pts, key, data);
     frames.push(v(VIDEO_START_NS, true, pic(1, true)));
     frames.push(v(VIDEO_START_NS + 5_000 * MS, false, pic(2, false)));
     frames.sort_by_key(|f| f.pts);
@@ -1116,14 +1079,9 @@ fn skipped_tracks_are_dropped_and_an_orphan_extension_is_reported() {
         spu_tracks: 0,
         ..Opts::default()
     });
-    fx.title.streams.push(DiscStream::Subtitle(SubtitleStream {
-        pid: 0x1200,
-        codec: Codec::Pgs,
-        language: "eng".into(),
-        forced: false,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
-    }));
+    fx.title
+        .streams
+        .push(DiscStream::Subtitle(subtitle_stream(0x1200, Codec::Pgs)));
     fx.title.codec_privates.push(None);
     if let DiscStream::Audio(a) = &mut fx.title.streams[1] {
         a.codec = Codec::TrueHd; // the base is not carried, so neither is 0xD0
@@ -2208,16 +2166,7 @@ fn the_origin_window_is_byte_capped() {
         ..Opts::default()
     });
     let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
-    let f = PesFrame {
-        track: 1,
-        pts: VIDEO_START_NS,
-        keyframe: true,
-        data: vec![0x55; 1 << 20],
-        duration_ns: None,
-        discard_padding_ns: 0,
-        source: None,
-        coding: None,
-    };
+    let f = pes_frame(1, VIDEO_START_NS, true, vec![0x55; 1 << 20]);
     for _ in 0..(HOLD_CAP_BYTES >> 20) + 2 {
         sink.write(&f).unwrap();
     }
@@ -2347,16 +2296,7 @@ fn a_timestamp_below_the_origin_is_clamped_and_counted() {
         ..Opts::default()
     });
     let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
-    let mut f = PesFrame {
-        track: 1,
-        pts: VIDEO_START_NS,
-        keyframe: true,
-        data: vec![0x55; 1 << 20],
-        duration_ns: None,
-        discard_padding_ns: 0,
-        source: None,
-        coding: None,
-    };
+    let mut f = pes_frame(1, VIDEO_START_NS, true, vec![0x55; 1 << 20]);
     for _ in 0..(HOLD_CAP_BYTES >> 20) + 2 {
         sink.write(&f).unwrap();
     }
@@ -2474,14 +2414,7 @@ fn a_partial_lpcm_unit_at_eof_is_padded_not_lost() {
     for x in r.parsed.pes.iter().filter(|x| x.key == (0xBD, Some(0xA1))) {
         let mut data = x.sub_hdr[4..7].to_vec();
         data.extend_from_slice(&x.es);
-        let pes = crate::mux::ts::PesPacket {
-            source: None,
-            pid: 0,
-            pts: x.pts.map(|p| p as i64),
-            dts: None,
-            data,
-            discontinuity: false,
-        };
+        let pes = pes_packet(0, x.pts.map(|p| p as i64), data);
         got += parser
             .parse(&pes)
             .iter()
@@ -2610,16 +2543,7 @@ fn the_origin_window_charges_tiny_frames() {
         ..Opts::default()
     });
     let mut sink = MpgSink::create(Vec::new(), &fx.title).unwrap();
-    let f = PesFrame {
-        track: 1,
-        pts: VIDEO_START_NS,
-        keyframe: true,
-        data: vec![0x55],
-        duration_ns: None,
-        discard_padding_ns: 0,
-        source: None,
-        coding: None,
-    };
+    let f = pes_frame(1, VIDEO_START_NS, true, vec![0x55]);
     for _ in 0..1000 {
         sink.write(&f).unwrap();
     }
@@ -2912,15 +2836,7 @@ fn a_half_shown_clip_finishes() {
         spu_tracks: 0,
         ..Opts::default()
     });
-    fx.title.clips = vec![crate::disc::Clip {
-        marks_on_pes_clock: true,
-        feed_span: None,
-        clip_id: "00001".into(),
-        in_time: 202_500,
-        out_time: 382_500,
-        duration_secs: 4.0,
-        source_packets: 0,
-    }];
+    fx.title.clips = vec![clip("00001", 202_500, 382_500)];
     let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
     for f in &fx.frames {
         sink.write(f).expect("write");
@@ -3031,15 +2947,7 @@ fn a_track_emptied_by_the_marks_is_named() {
             spu_tracks: 0,
             ..Opts::default()
         });
-        fx.title.clips = vec![crate::disc::Clip {
-            marks_on_pes_clock: true,
-            feed_span: None,
-            clip_id: "00001".into(),
-            in_time: 0,
-            out_time: 13 * 45_000,
-            duration_secs: 13.0,
-            source_packets: 0,
-        }];
+        fx.title.clips = vec![clip("00001", 0, 13 * 45_000)];
         let mut sink = MpgSink::create(Vec::new(), &fx.title).expect("create");
         for f in &mut fx.frames {
             if f.track == 4 {

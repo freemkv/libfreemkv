@@ -1,5 +1,6 @@
 use super::*;
 use crate::sector::SectorSource;
+use crate::test_util::parts::extent;
 use std::collections::HashMap;
 
 // In-memory disc + minimal UDF image (single physical partition,
@@ -3656,10 +3657,7 @@ fn scan_dvd_titles_sums_the_kept_cells_when_the_pgc_time_is_short() {
 
 #[test]
 fn a_dvd_title_size_saturates() {
-    let e = Extent {
-        start_lba: 0,
-        sector_count: u32::MAX,
-    };
+    let e = extent(0, u32::MAX);
     assert_eq!(super::extents_bytes(&vec![e; (1 << 21) + 2]), u64::MAX);
 }
 

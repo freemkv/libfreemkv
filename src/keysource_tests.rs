@@ -1,5 +1,6 @@
 use super::*;
 use crate::aacs::types::UnitKey;
+use crate::test_util::parts::{clip, extent};
 
 // Test helper: the flagged units of bare extents.
 fn encrypted_units_in(
@@ -204,10 +205,10 @@ fn title_at(start_lba: u32, units: u32) -> crate::disc::DiscTitle {
         clips: Vec::new(),
         streams: Vec::new(),
         chapters: Vec::new(),
-        extents: vec![crate::disc::Extent {
+        extents: vec![extent(
             start_lba,
-            sector_count: units * crate::aacs::content::ALIGNED_UNIT_SECTORS,
-        }],
+            units * crate::aacs::content::ALIGNED_UNIT_SECTORS,
+        )],
         content_format: crate::disc::ContentFormat::BdTs,
         codec_privates: Vec::new(),
     }
@@ -343,10 +344,7 @@ fn read_encrypted_units_finds_scrambled_content_off_the_midpoint() {
         clips: Vec::new(),
         streams: Vec::new(),
         chapters: Vec::new(),
-        extents: vec![crate::disc::Extent {
-            start_lba: ext_start,
-            sector_count: total_units * ALIGNED_UNIT_SECTORS,
-        }],
+        extents: vec![extent(ext_start, total_units * ALIGNED_UNIT_SECTORS)],
         content_format: crate::disc::ContentFormat::BdTs,
         codec_privates: Vec::new(),
     };
@@ -423,10 +421,7 @@ fn read_encrypted_units_selects_by_cpi_not_ts_sync() {
         clips: Vec::new(),
         streams: Vec::new(),
         chapters: Vec::new(),
-        extents: vec![crate::disc::Extent {
-            start_lba: ext_start,
-            sector_count: total_units * ALIGNED_UNIT_SECTORS,
-        }],
+        extents: vec![extent(ext_start, total_units * ALIGNED_UNIT_SECTORS)],
         content_format: crate::disc::ContentFormat::BdTs,
         codec_privates: Vec::new(),
     };
@@ -591,10 +586,7 @@ fn read_encrypted_units_returns_at_most_n() {
     let mut src = AllEncryptedSource {
         cap: ext_start + total_units * ALIGNED_UNIT_SECTORS + 64,
     };
-    let title = title_with_extents(vec![crate::disc::Extent {
-        start_lba: ext_start,
-        sector_count: total_units * ALIGNED_UNIT_SECTORS,
-    }]);
+    let title = title_with_extents(vec![extent(ext_start, total_units * ALIGNED_UNIT_SECTORS)]);
 
     for n in [1usize, 3, 8] {
         let samples = read_encrypted_units(&mut src, &title, n);
@@ -619,14 +611,8 @@ fn read_encrypted_units_skips_a_zero_unit_extent_and_samples_the_next() {
     // Extent 0: only 2 sectors — fewer than one 3-sector aligned unit → 0 units.
     // Extent 1: a normal, sampleable extent.
     let title = title_with_extents(vec![
-        crate::disc::Extent {
-            start_lba: 10,
-            sector_count: ALIGNED_UNIT_SECTORS - 1,
-        },
-        crate::disc::Extent {
-            start_lba: good_start,
-            sector_count: good_units * ALIGNED_UNIT_SECTORS,
-        },
+        extent(10, ALIGNED_UNIT_SECTORS - 1),
+        extent(good_start, good_units * ALIGNED_UNIT_SECTORS),
     ]);
 
     let samples = read_encrypted_units(&mut src, &title, 4);
@@ -686,10 +672,7 @@ fn read_encrypted_units_never_returns_the_same_unit_twice() {
         }
     }
     let units = 30u32;
-    let title = title_with_extents(vec![crate::disc::Extent {
-        start_lba: 900,
-        sector_count: units * ALIGNED_UNIT_SECTORS,
-    }]);
+    let title = title_with_extents(vec![extent(900, units * ALIGNED_UNIT_SECTORS)]);
     let got = read_encrypted_units(&mut Stamped, &title, 1000);
     let mut lbas: Vec<u32> = got
         .iter()
@@ -706,10 +689,7 @@ fn read_encrypted_units_never_returns_the_same_unit_twice() {
 }
 
 fn sampling_extent(sectors: u32) -> Vec<crate::disc::Extent> {
-    vec![crate::disc::Extent {
-        start_lba: 500,
-        sector_count: sectors,
-    }]
+    vec![extent(500, sectors)]
 }
 
 /// A gone source ends sampling at the first failed probe: later probes would only hit the
@@ -808,10 +788,7 @@ impl crate::sector::SectorSource for LoggedSource {
 }
 
 fn bd_extent(start_lba: u32, units: u32) -> crate::disc::Extent {
-    crate::disc::Extent {
-        start_lba,
-        sector_count: units * 3,
-    }
+    extent(start_lba, units * 3)
 }
 
 #[test]
@@ -1000,13 +977,9 @@ fn samples_start_on_each_clips_own_unit_grid() {
         .to_vec();
     title.clips = [(0, 31 * 2048), (31 * 2048, 121 * 2048)]
         .map(|span| crate::disc::Clip {
-            marks_on_pes_clock: true,
             feed_span: Some(span),
-            clip_id: "00001".into(),
-            in_time: 0,
-            out_time: 1,
             duration_secs: 1.0,
-            source_packets: 0,
+            ..clip("00001", 0, 1)
         })
         .to_vec();
     let got = read_encrypted_units(&mut SecondClipGrid, &title, 8);

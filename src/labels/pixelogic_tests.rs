@@ -836,22 +836,13 @@ fn notice_clip_token_is_recorded_unlabelled_and_takes_a_slot() {
 // Lay `bluray_project.bin` into /BDMV/JAR/00000 and run the real `parse`.
 fn parse_blob(blob: &[u8]) -> Option<ParseResult> {
     use crate::udf::fixture::*;
-    let dir = |name: &str, icb, data, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: data,
-        files,
-        subdirs,
-    };
+    let dir = |name: &str, icb, data, files, subdirs| dir_at(name, icb, data, files, subdirs);
     let file = file_with("bluray_project.bin", 100, 2000, blob.to_vec(), true);
     let sub = dir("00000", 54, 55, vec![file], vec![]);
     let jar = dir("JAR", 52, 53, vec![], vec![sub]);
     let bdmv = dir("BDMV", 12, 13, vec![], vec![jar]);
     let root = dir("", 10, 11, vec![], vec![bdmv]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (mut disc, udf) = mount(&root);
     parse(&mut disc, &udf)
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts;
 use crate::udf::fixture::*;
 
 /// Build a UDF with an `HVDVD_TS/` tree holding the listed `.evo` clips
@@ -19,19 +20,7 @@ fn make_hddvd_fs(disc: &mut MemDisc, evos: &[(&str, u32, u32)]) -> crate::udf::U
             )
         })
         .collect();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
     crate::udf::read_filesystem(disc).expect("fs")
@@ -160,29 +149,14 @@ fn is_feature_clip_matches_the_feature_naming_variants() {
 // saturate a disc-declared size near u64::MAX rather than overflow.
 #[test]
 fn scan_hddvd_feature_composition_saturates_absurd_disc_declared_sizes() {
-    let mut disc = MemDisc::new();
     let vti = synthetic_vti(&["FEATURE_1.EVO", "FEATURE_2.EVO"]);
     let files = vec![
         file("FEATURE_1.EVO", 100, 5000, u64::MAX, true),
         file("FEATURE_2.EVO", 101, 8000, u64::MAX, true),
         file_with("HVA00001.VTI", 103, 15000, vti, true),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
+    let (mut disc, udf) = mount(&root);
 
     let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None)
         .expect("a hostile size field must not fail the scan");
@@ -202,7 +176,6 @@ fn scan_hddvd_composes_split_feature_into_one_title() {
     // FEATURE_1 + FEATURE_2 (a layer-break split) plus a TRAILER extra;
     // the scan must JOIN the feature parts into one title and keep the
     // trailer separate.
-    let mut disc = MemDisc::new();
     let vti = synthetic_vti(&["FEATURE_1.EVO", "FEATURE_2.EVO", "TRAILER.EVO"]);
     let files = vec![
         file("FEATURE_1.EVO", 100, 5000, 10 * 2048, true),
@@ -210,22 +183,8 @@ fn scan_hddvd_composes_split_feature_into_one_title() {
         file("TRAILER.EVO", 102, 12000, 2 * 2048, true),
         file_with("HVA00001.VTI", 103, 15000, vti, true),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
+    let (mut disc, udf) = mount(&root);
 
     let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
     // One composed FEATURE title + the trailer.
@@ -253,7 +212,6 @@ fn scan_hddvd_composes_split_feature_into_one_title() {
 // FEATURE title (would silently play short); other clips stay available on their own.
 #[test]
 fn scan_hddvd_does_not_compose_a_feature_over_an_unrecorded_part() {
-    let mut disc = MemDisc::new();
     let vti = synthetic_vti(&["FEATURE_1.EVO", "FEATURE_2.EVO", "TRAILER.EVO"]);
     let files = vec![
         file("FEATURE_1.EVO", 100, 5000, 10 * 2048, true),
@@ -261,21 +219,8 @@ fn scan_hddvd_does_not_compose_a_feature_over_an_unrecorded_part() {
         file("TRAILER.EVO", 102, 12000, 2 * 2048, true),
         file_with("HVA00001.VTI", 103, 15000, vti, true),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
+    let mut disc = volume(&root);
     // FEATURE_2's ICB (laid at PART_START + 101): an unrecorded 2048-byte
     // extent at LBA 7999, then its real content at 8000.
     let mut icb = build_file_icb(6 * 2048, 8000, false);
@@ -314,28 +259,14 @@ fn scan_hddvd_does_not_compose_a_feature_over_an_unrecorded_part() {
 // E_UDF_UNRECORDED_EXTENT code (not a hardcoded/neighbouring literal).
 #[test]
 fn scan_hddvd_logs_an_unrecorded_feature_part_with_its_own_code() {
-    let mut disc = MemDisc::new();
     let vti = synthetic_vti(&["FEATURE_1.EVO", "FEATURE_2.EVO"]);
     let files = vec![
         file("FEATURE_1.EVO", 100, 5000, 10 * 2048, true),
         file("FEATURE_2.EVO", 101, 8000, 6 * 2048, true),
         file_with("HVA00001.VTI", 103, 15000, vti, true),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
+    let mut disc = volume(&root);
     // Same crafted ICB as the test above: an unrecorded (type 1) extent
     // ahead of FEATURE_2's real content.
     let mut icb = build_file_icb(6 * 2048, 8000, false);
@@ -366,7 +297,6 @@ fn scan_hddvd_logs_an_unrecorded_feature_part_with_its_own_code() {
 // yields nothing usable must also refuse the composition and log it.
 #[test]
 fn scan_hddvd_does_not_compose_a_feature_over_a_part_with_no_usable_extent() {
-    let mut disc = MemDisc::new();
     let vti = synthetic_vti(&["FEATURE_1.EVO", "FEATURE_2.EVO", "TRAILER.EVO"]);
     let files = vec![
         file("FEATURE_1.EVO", 100, 5000, 10 * 2048, true),
@@ -377,22 +307,8 @@ fn scan_hddvd_does_not_compose_a_feature_over_a_part_with_no_usable_extent() {
         file("TRAILER.EVO", 102, 12000, 2 * 2048, true),
         file_with("HVA00001.VTI", 103, 15000, vti, true),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
+    let (mut disc, udf) = mount(&root);
 
     let (titles, events) =
         crate::testlog::capture(|| Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan"));
@@ -431,7 +347,6 @@ fn scan_hddvd_does_not_compose_a_feature_over_a_part_with_no_usable_extent() {
 // a short clip: the scan wiring (`|| truncated`) has to refuse it, with its own code.
 #[test]
 fn scan_hddvd_does_not_compose_a_feature_over_a_part_with_a_dropped_lba0_extent() {
-    let mut disc = MemDisc::new();
     let vti = synthetic_vti(&["FEATURE_1.EVO", "FEATURE_2.EVO", "TRAILER.EVO"]);
     let files = vec![
         file("FEATURE_1.EVO", 100, 5000, 10 * 2048, false),
@@ -439,21 +354,8 @@ fn scan_hddvd_does_not_compose_a_feature_over_a_part_with_a_dropped_lba0_extent(
         file("TRAILER.EVO", 102, 12000, 2 * 2048, false),
         file_with("HVA00001.VTI", 103, 15000, vti, false),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
+    let mut disc = volume(&root);
     // Two short ADs: 10 sectors at rel LBA 0, then 4 at 8000.
     let mut icb = build_file_icb(14 * 2048, 0, false);
     icb[212..216].copy_from_slice(&16u32.to_le_bytes());
@@ -607,19 +509,17 @@ fn synthetic_evo() -> Vec<u8> {
 
 /// Build a UDF whose `HVDVD_TS/FEATURE.EVO` holds the given raw bytes.
 fn make_hddvd_fs_with_evo(disc: &mut MemDisc, evo: &[u8]) -> crate::udf::UdfFs {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![file_with("FEATURE.EVO", 100, 5000, evo.to_vec(), true)],
-            subdirs: vec![],
-        }],
-    };
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "HVDVD_TS",
+            20,
+            vec![file_with("FEATURE.EVO", 100, 5000, evo.to_vec(), true)],
+            vec![],
+        )],
+    );
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
     crate::udf::read_filesystem(disc).expect("fs")
@@ -1212,28 +1112,20 @@ fn make_hddvd_fs_xpl(
             )
         })
         .collect();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![
-            DirSpec {
-                name: "HVDVD_TS".to_string(),
-                icb_lba: 20,
-                dir_data_lba: 21,
-                files: hv_files,
-                subdirs: vec![],
-            },
-            DirSpec {
-                name: "ADV_OBJ".to_string(),
-                icb_lba: 30,
-                dir_data_lba: 31,
-                files: vec![file_with("VPLST000.XPL", 40, 4000, xpl.to_vec(), true)],
-                subdirs: vec![],
-            },
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![
+            dir("HVDVD_TS", 20, hv_files, vec![]),
+            dir(
+                "ADV_OBJ",
+                30,
+                vec![file_with("VPLST000.XPL", 40, 4000, xpl.to_vec(), true)],
+                vec![],
+            ),
         ],
-    };
+    );
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
     crate::udf::read_filesystem(disc).expect("fs")
@@ -1495,14 +1387,7 @@ fn usable_extents_flags_a_dropped_lba0_data_extent() {
 fn compose_xpl_titles_drops_a_title_naming_an_absent_clip() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [(
         "a.evo".to_string(),
-        (
-            "A.EVO".to_string(),
-            1000u64,
-            vec![Extent {
-                start_lba: 1,
-                sector_count: 1,
-            }],
-        ),
+        ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
     )]
     .into_iter()
     .collect();
@@ -1537,10 +1422,7 @@ fn compose_xpl_titles_drops_a_title_naming_an_absent_clip() {
 
 #[test]
 fn probe_cache_shares_titles_with_the_same_probed_head() {
-    let ext = |l, n| Extent {
-        start_lba: l,
-        sector_count: n,
-    };
+    let ext = |l, n| parts::extent(l, n);
     let mut counter = ProbeCounter::new(MemDisc::new(), vec![1000]);
     let mut cache = EvoProbeCache::default();
     // Both extent lists are identical over the first EVO_PROBE_SECTORS.
@@ -1553,24 +1435,18 @@ fn probe_cache_shares_titles_with_the_same_probed_head() {
 
 // A disc with `ADV_OBJ/VPLST000.XPL` of `len` spaces.
 fn xpl_disc(len: usize) -> (MemDisc, crate::udf::UdfFs) {
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "ADV_OBJ".to_string(),
-            icb_lba: 30,
-            dir_data_lba: 31,
-            files: vec![file_with("VPLST000.XPL", 40, 4000, vec![b' '; len], true)],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
-    (disc, udf)
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "ADV_OBJ",
+            30,
+            vec![file_with("VPLST000.XPL", 40, 4000, vec![b' '; len], true)],
+            vec![],
+        )],
+    );
+    mount(&root)
 }
 
 // Fails every read with the error `mk` builds.
@@ -1654,10 +1530,7 @@ fn read_adv_obj_xpl_propagates_halted() {
 #[test]
 fn probe_evo_streams_logs_a_read_failure_and_keeps_going_without_streams() {
     let mut bad = FailReader(disc_read_err);
-    let ext = Extent {
-        start_lba: 777,
-        sector_count: 4,
-    };
+    let ext = parts::extent(777, 4);
     let (streams, events) = crate::testlog::capture(|| {
         probe_evo_streams(&mut bad, std::slice::from_ref(&ext), None).expect("probe")
     });
@@ -1678,10 +1551,7 @@ fn probe_evo_streams_logs_a_read_failure_and_keeps_going_without_streams() {
 // token is already raised.
 #[test]
 fn probe_evo_streams_surfaces_a_stop() {
-    let ext = Extent {
-        start_lba: 777,
-        sector_count: 4,
-    };
+    let ext = parts::extent(777, 4);
     let mut halted = FailReader(|| crate::error::Error::Halted);
     assert!(matches!(
         probe_evo_streams(&mut halted, std::slice::from_ref(&ext), None),
@@ -1701,10 +1571,7 @@ fn probe_evo_streams_surfaces_a_stop() {
 // extents probes again.
 #[test]
 fn probe_cache_does_not_memoise_a_stop() {
-    let ext = [Extent {
-        start_lba: 777,
-        sector_count: 4,
-    }];
+    let ext = [parts::extent(777, 4)];
     let mut cache = EvoProbeCache::default();
     let mut halted = FailReader(|| crate::error::Error::Halted);
     assert!(matches!(
@@ -1753,14 +1620,7 @@ fn scan_hddvd_titles_surfaces_a_stop_resolving_extents() {
 fn compose_xpl_titles_clamps_a_reversed_clip_duration_and_names_by_number() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [(
         "a.evo".to_string(),
-        (
-            "A.EVO".to_string(),
-            1000u64,
-            vec![Extent {
-                start_lba: 1,
-                sector_count: 1,
-            }],
-        ),
+        ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
     )]
     .into_iter()
     .collect();
@@ -1811,29 +1671,24 @@ fn parse_xpl_titles_falls_back_to_the_id_attribute_for_the_name() {
 /// required, one must not be short-circuited away by the other.
 #[test]
 fn read_adv_obj_xpl_requires_both_vplst_prefix_and_xpl_suffix() {
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "ADV_OBJ".to_string(),
-            icb_lba: 30,
-            dir_data_lba: 31,
-            files: vec![file_with(
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "ADV_OBJ",
+            30,
+            vec![file_with(
                 "VPLST_NOTES.TXT",
                 40,
                 4000,
                 b"not a playlist".to_vec(),
                 true,
             )],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+            vec![],
+        )],
+    );
+    let (mut disc, udf) = mount(&root);
     assert!(
         read_adv_obj_xpl(&mut disc, &udf).expect("read").is_none(),
         "prefix match alone (not ending .xpl) must not select a file"
@@ -1847,14 +1702,7 @@ fn read_adv_obj_xpl_requires_both_vplst_prefix_and_xpl_suffix() {
 fn compose_xpl_titles_drops_a_title_naming_an_unusable_clip() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [(
         "a.evo".to_string(),
-        (
-            "A.EVO".to_string(),
-            1000u64,
-            vec![Extent {
-                start_lba: 1,
-                sector_count: 1,
-            }],
-        ),
+        ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
     )]
     .into_iter()
     .collect();
@@ -1904,25 +1752,11 @@ fn compose_xpl_titles_sums_sizes_and_computes_in_out_times() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [
         (
             "a.evo".to_string(),
-            (
-                "A.EVO".to_string(),
-                1000u64,
-                vec![Extent {
-                    start_lba: 1,
-                    sector_count: 1,
-                }],
-            ),
+            ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
         ),
         (
             "b.evo".to_string(),
-            (
-                "B.EVO".to_string(),
-                2000u64,
-                vec![Extent {
-                    start_lba: 2,
-                    sector_count: 1,
-                }],
-            ),
+            ("B.EVO".to_string(), 2000u64, vec![parts::extent(2, 1)]),
         ),
     ]
     .into_iter()
@@ -1999,14 +1833,7 @@ fn compose_xpl_titles_sums_sizes_and_computes_in_out_times() {
 fn compose_xpl_titles_leaves_segments_empty_without_clip_time_begin() {
     let clip_extents: std::collections::BTreeMap<String, (String, u64, Vec<Extent>)> = [(
         "a.evo".to_string(),
-        (
-            "A.EVO".to_string(),
-            1000u64,
-            vec![Extent {
-                start_lba: 1,
-                sector_count: 1,
-            }],
-        ),
+        ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
     )]
     .into_iter()
     .collect();
@@ -2055,25 +1882,11 @@ fn compose_xpl_titles_saturates_absurd_disc_declared_clip_sizes() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [
         (
             "a.evo".to_string(),
-            (
-                "A.EVO".to_string(),
-                u64::MAX,
-                vec![Extent {
-                    start_lba: 1,
-                    sector_count: 1,
-                }],
-            ),
+            ("A.EVO".to_string(), u64::MAX, vec![parts::extent(1, 1)]),
         ),
         (
             "b.evo".to_string(),
-            (
-                "B.EVO".to_string(),
-                u64::MAX,
-                vec![Extent {
-                    start_lba: 2,
-                    sector_count: 1,
-                }],
-            ),
+            ("B.EVO".to_string(), u64::MAX, vec![parts::extent(2, 1)]),
         ),
     ]
     .into_iter()
@@ -2127,18 +1940,9 @@ fn compose_xpl_titles_dedups_repeated_clip_references_by_evo() {
             "A.EVO".to_string(),
             1000u64,
             vec![
-                Extent {
-                    start_lba: 1,
-                    sector_count: 1,
-                },
-                Extent {
-                    start_lba: 2,
-                    sector_count: 1,
-                },
-                Extent {
-                    start_lba: 3,
-                    sector_count: 1,
-                },
+                parts::extent(1, 1),
+                parts::extent(2, 1),
+                parts::extent(3, 1),
             ],
         ),
     )]
@@ -2188,36 +1992,15 @@ fn compose_xpl_titles_resolves_all_distinct_clips_despite_dedup() {
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = [
         (
             "a.evo".to_string(),
-            (
-                "A.EVO".to_string(),
-                1000u64,
-                vec![Extent {
-                    start_lba: 1,
-                    sector_count: 1,
-                }],
-            ),
+            ("A.EVO".to_string(), 1000u64, vec![parts::extent(1, 1)]),
         ),
         (
             "b.evo".to_string(),
-            (
-                "B.EVO".to_string(),
-                2000u64,
-                vec![Extent {
-                    start_lba: 2,
-                    sector_count: 1,
-                }],
-            ),
+            ("B.EVO".to_string(), 2000u64, vec![parts::extent(2, 1)]),
         ),
         (
             "c.evo".to_string(),
-            (
-                "C.EVO".to_string(),
-                3000u64,
-                vec![Extent {
-                    start_lba: 3,
-                    sector_count: 1,
-                }],
-            ),
+            ("C.EVO".to_string(), 3000u64, vec![parts::extent(3, 1)]),
         ),
     ]
     .into_iter()
@@ -2276,29 +2059,14 @@ fn compose_xpl_titles_resolves_all_distinct_clips_despite_dedup() {
 // falls back to one title per clip, not a same-content impostor by magic.
 #[test]
 fn scan_hddvd_titles_ignores_a_vti_look_alike_with_the_wrong_extension() {
-    let mut disc = MemDisc::new();
     let vti_bytes = synthetic_vti(&["FEATURE_1.EVO", "FEATURE_2.EVO"]);
     let files = vec![
         file_with("IMPOSTER.DAT", 90, 20000, vti_bytes, true),
         file("FEATURE_1.EVO", 100, 5000, 10 * 2048, true),
         file("FEATURE_2.EVO", 101, 8000, 6 * 2048, true),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
+    let (mut disc, udf) = mount(&root);
 
     let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
     assert_eq!(
@@ -2312,7 +2080,6 @@ fn scan_hddvd_titles_ignores_a_vti_look_alike_with_the_wrong_extension() {
 // the remaining part as if whole).
 #[test]
 fn scan_hddvd_titles_drops_a_split_feature_whose_part_cannot_be_read() {
-    let mut disc = MemDisc::new();
     // The VTI clip table is the ONLY source of authored order, and the
     // composed feature title exists only for clips it names. Without it
     // this test cannot distinguish the fix from its absence.
@@ -2322,21 +2089,8 @@ fn scan_hddvd_titles_drops_a_split_feature_whose_part_cannot_be_read() {
         file("FEATURE_1.EVO", 100, 5000, 4 * 2048, true),
         file("FEATURE_2.EVO", 101, 9000, 4 * 2048, true),
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
+    let mut disc = volume(&root);
     // Blank FEATURE_2's ICB: descriptor tag becomes 0 (neither 261 nor
     // 266), what the parser sees when an ICB sector can't be read back
     // intact. Deliberately not an unrecorded extent — that's covered elsewhere.
@@ -2377,27 +2131,12 @@ fn scan_hddvd_titles_drops_a_split_feature_whose_part_cannot_be_read() {
 // zero-sector guard.
 #[test]
 fn scan_hddvd_titles_excludes_a_clip_with_zero_sectors() {
-    let mut disc = MemDisc::new();
     let files = vec![
         file("REAL.EVO", 100, 5000, 4 * 2048, true), // ordinary, valid clip
         file("BOGUS.EVO", 101, 9000, 0, true),       // size 0 -> zero-sector extent
     ];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, files, vec![])]);
+    let (mut disc, udf) = mount(&root);
 
     let titles = Disc::scan_hddvd_titles(&mut disc, &udf, None).expect("scan");
     assert_eq!(
@@ -2414,10 +2153,7 @@ fn scan_hddvd_titles_excludes_a_clip_with_zero_sectors() {
 // loop (a `left >= 0` tautology would spin forever: nothing would advance).
 #[test]
 fn probe_evo_streams_skips_a_zero_sector_extent_without_reading() {
-    let extent = Extent {
-        start_lba: 500_000,
-        sector_count: 0,
-    };
+    let extent = parts::extent(500_000, 0);
     let mut src = ProbeCounter::new(MemDisc::new(), vec![500_000]);
     let streams = probe_evo_streams(&mut src, std::slice::from_ref(&extent), None).expect("probe");
     assert!(streams.is_empty(), "a zero-sector extent yields no streams");
@@ -2436,10 +2172,7 @@ fn probe_evo_streams_advances_lba_forward_across_chunk_reads() {
     // Second chunk: the real EVO content (H.264 video PES).
     let evo = synthetic_evo();
     disc.put_bytes(start_lba + 512, &evo);
-    let extent = Extent {
-        start_lba,
-        sector_count: 512 + (evo.len() as u32).div_ceil(2048),
-    };
+    let extent = parts::extent(start_lba, 512 + (evo.len() as u32).div_ceil(2048));
 
     let streams = probe_evo_streams(&mut disc, std::slice::from_ref(&extent), None).expect("probe");
     let has_h264 = streams
@@ -2464,10 +2197,7 @@ fn probe_evo_streams_stops_reading_at_the_extents_declared_sector_count() {
     // never be read.
     let evo = synthetic_evo();
     disc.put_bytes(start_lba + declared_sectors, &evo);
-    let extent = Extent {
-        start_lba,
-        sector_count: declared_sectors,
-    };
+    let extent = parts::extent(start_lba, declared_sectors);
 
     let streams = probe_evo_streams(&mut disc, std::slice::from_ref(&extent), None).expect("probe");
     let has_h264 = streams
@@ -2495,14 +2225,8 @@ fn probe_evo_streams_caps_total_reads_across_extents_at_evo_probe_sectors() {
     disc.put_bytes(second_lba, &evo);
 
     let extents = vec![
-        Extent {
-            start_lba: first_lba,
-            sector_count: EVO_PROBE_SECTORS,
-        },
-        Extent {
-            start_lba: second_lba,
-            sector_count: 10,
-        },
+        parts::extent(first_lba, EVO_PROBE_SECTORS),
+        parts::extent(second_lba, 10),
     ];
     let streams = probe_evo_streams(&mut disc, &extents, None).expect("probe");
     let has_h264 = streams
@@ -2556,19 +2280,7 @@ impl SectorSource for ProbeCounter {
 /// size)` clips — unlike `make_hddvd_fs`, the caller chooses each entry's
 /// ICB, so many names can be pointed at ONE File Entry.
 fn lay_hddvd_clips(disc: &mut MemDisc, specs: Vec<crate::udf::fixture::FileSpec>) {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "HVDVD_TS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: specs,
-            subdirs: vec![],
-        }],
-    };
+    let root = dir("", 10, vec![], vec![dir("HVDVD_TS", 20, specs, vec![])]);
     build_udf_skeleton(disc, 10);
     lay_dir(disc, &root);
 }
@@ -2765,10 +2477,7 @@ fn two_clip_extents() -> BTreeMap<String, (String, u64, Vec<Extent>)> {
     [("a.evo", "A.EVO", 1), ("b.evo", "B.EVO", 2)]
         .into_iter()
         .map(|(key, name, lba)| {
-            let extent = Extent {
-                start_lba: lba,
-                sector_count: 1,
-            };
+            let extent = parts::extent(lba, 1);
             (key.to_string(), (name.to_string(), 1000u64, vec![extent]))
         })
         .collect()
@@ -3006,28 +2715,13 @@ fn an_xpl_title_name_loses_its_control_characters() {
 
 #[test]
 fn the_highest_numbered_playlist_is_used() {
-    let mut disc = MemDisc::new();
     let files = ["VPLST090.XPL", "VPLST100.XPL", "VPLST.XPL"]
         .iter()
         .enumerate()
         .map(|(i, n)| file_with(n, 40 + i as u32, 4000 + i as u32 * 10, b"x".to_vec(), true))
         .collect();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "ADV_OBJ".to_string(),
-            icb_lba: 30,
-            dir_data_lba: 31,
-            files,
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir("", 10, vec![], vec![dir("ADV_OBJ", 30, files, vec![])]);
+    let (_, udf) = mount(&root);
     assert_eq!(playlist_name(&udf), Some("VPLST100.XPL"));
 }
 
@@ -3093,12 +2787,7 @@ fn a_feature_part_named_twice_is_used_once() {
 
 #[test]
 fn composed_titles_hold_a_bounded_number_of_extents() {
-    let extents: Vec<Extent> = (0..1000)
-        .map(|i| Extent {
-            start_lba: i + 1,
-            sector_count: 1,
-        })
-        .collect();
+    let extents: Vec<Extent> = (0..1000).map(|i| parts::extent(i + 1, 1)).collect();
     let clip_extents: BTreeMap<String, (String, u64, Vec<Extent>)> = BTreeMap::from([(
         "a.evo".to_string(),
         ("A.EVO".to_string(), 1000u64 * 2048, extents),
@@ -3127,10 +2816,7 @@ fn an_unreadable_chunk_does_not_end_the_evo_probe() {
     let mut disc = MemDisc::new();
     disc.put_bytes(100_000 + 512, &synthetic_evo());
     let mut src = FaultyDisc::new(disc, &[100_000], bad_sector, 0);
-    let ext = [Extent {
-        start_lba: 100_000,
-        sector_count: 1024,
-    }];
+    let ext = [parts::extent(100_000, 1024)];
     let streams = probe_evo_streams(&mut src, &ext, None).expect("probe");
     assert!(
         streams
@@ -3148,10 +2834,7 @@ fn an_unsupported_audio_stream_is_reported() {
     evo.extend_from_slice(&end);
     let mut disc = MemDisc::new();
     disc.put_bytes(100_000, &evo);
-    let ext = [Extent {
-        start_lba: 100_000,
-        sector_count: 1,
-    }];
+    let ext = [parts::extent(100_000, 1)];
     let (streams, events) =
         crate::testlog::capture(|| probe_evo_streams(&mut disc, &ext, None).expect("probe"));
     assert_eq!(streams.len(), 3, "{streams:?}");
@@ -3296,10 +2979,7 @@ fn streams_before_a_failing_chunk_are_kept() {
     disc.put_bytes(100_000, &synthetic_evo());
     let bad = [100_512, 101_024, 101_536];
     let mut src = FaultyDisc::new(disc, &bad, bad_sector, 0);
-    let ext = [Extent {
-        start_lba: 100_000,
-        sector_count: 2048,
-    }];
+    let ext = [parts::extent(100_000, 2048)];
     let streams = probe_evo_streams(&mut src, &ext, None).expect("probe");
     assert!(
         streams
@@ -3346,10 +3026,7 @@ fn a_video_header_after_an_unreadable_head_is_found() {
     let mut disc = MemDisc::new();
     disc.put_bytes(100_000 + 512, &evo);
     let mut src = FaultyDisc::new(disc, &[100_000], bad_sector, 0);
-    let ext = [Extent {
-        start_lba: 100_000,
-        sector_count: 1024,
-    }];
+    let ext = [parts::extent(100_000, 1024)];
     let streams = probe_evo_streams(&mut src, &ext, None).expect("probe");
     assert!(
         streams
@@ -3386,10 +3063,7 @@ fn the_video_with_the_most_data_is_the_main_one() {
         evo.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]);
         let mut disc = MemDisc::new();
         disc.put_bytes(100_000, &evo);
-        let ext = [Extent {
-            start_lba: 100_000,
-            sector_count: evo.len().div_ceil(2048) as u32,
-        }];
+        let ext = [parts::extent(100_000, evo.len().div_ceil(2048) as u32)];
         let (streams, events) =
             crate::testlog::capture(|| probe_evo_streams(&mut disc, &ext, None).expect("probe"));
         let videos: Vec<_> = streams
@@ -3551,10 +3225,7 @@ fn a_short_read_of_a_clip_head_skips_nothing() {
     let mut disc = MemDisc::new();
     disc.put_bytes(0, &vec![0x55; 4 * 2048]);
     disc.put_bytes(4, &synthetic_evo());
-    let ext = [Extent {
-        start_lba: 0,
-        sector_count: 8,
-    }];
+    let ext = [parts::extent(0, 8)];
     let streams = probe_evo_streams(&mut AtMostThree(disc), &ext, None).expect("probe");
     assert!(
         streams
@@ -3593,10 +3264,7 @@ fn an_unsupported_subpicture_is_reported() {
     evo.extend_from_slice(&end);
     let mut disc = MemDisc::new();
     disc.put_bytes(100_000, &evo);
-    let ext = [Extent {
-        start_lba: 100_000,
-        sector_count: 1,
-    }];
+    let ext = [parts::extent(100_000, 1)];
     let (_, events) =
         crate::testlog::capture(|| probe_evo_streams(&mut disc, &ext, None).expect("probe"));
     assert!(
@@ -3630,25 +3298,18 @@ fn head_only_verdict(count: u32, scrambled: bool) -> Option<bool> {
 #[test]
 fn a_damaged_key_folder_does_not_pass_a_scrambled_hd_dvd_as_clear() {
     let scan = |scrambled: bool| {
-        let mut disc = MemDisc::new();
-        let dir = |name: &str, icb_lba: u32, files| DirSpec {
-            name: name.to_string(),
-            icb_lba,
-            dir_data_lba: icb_lba + 1,
-            files,
-            subdirs: vec![],
+        let dir = |name: &str, icb_lba: u32, files| {
+            crate::udf::fixture::dir(name, icb_lba, files, vec![])
         };
         let evo = file("FEATURE_1.EVO", 100, 5000, 300 * 2048, true);
         let keys = file_with("MKBROM.AACS", 101, 6000, vec![1; 2048], true);
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![dir("HVDVD_TS", 20, vec![evo]), dir("ANY!", 30, vec![keys])],
-        };
-        build_udf_skeleton(&mut disc, 10);
-        lay_dir(&mut disc, &root);
+        let root = crate::udf::fixture::dir(
+            "",
+            10,
+            vec![],
+            vec![dir("HVDVD_TS", 20, vec![evo]), dir("ANY!", 30, vec![keys])],
+        );
+        let mut disc = volume(&root);
         put_video_packs(&mut disc, PART_START + 5000, 100, scrambled);
         let mut src = FaultyDisc::new(disc, &[PART_START + 30], bad_sector, 0);
         Disc::scan_image(&mut src, 500_000, &crate::disc::ScanOptions::default()).expect("scan")
@@ -3661,28 +3322,21 @@ fn a_damaged_key_folder_does_not_pass_a_scrambled_hd_dvd_as_clear() {
 #[test]
 fn a_clear_trailer_does_not_speak_for_a_feature_that_cannot_be_read() {
     let scan = |bad: &[u32], scrambled: bool| {
-        let mut disc = MemDisc::new();
-        let dir = |name: &str, icb_lba: u32, files| DirSpec {
-            name: name.to_string(),
-            icb_lba,
-            dir_data_lba: icb_lba + 1,
-            files,
-            subdirs: vec![],
+        let dir = |name: &str, icb_lba: u32, files| {
+            crate::udf::fixture::dir(name, icb_lba, files, vec![])
         };
         let evos = vec![
             file("FEATURE_1.EVO", 100, 5000, 300 * 2048, true),
             file("TRAILER.EVO", 102, 8000, 300 * 2048, true),
         ];
         let keys = file_with("MKBROM.AACS", 101, 6000, vec![1; 2048], true);
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![dir("HVDVD_TS", 20, evos), dir("ANY!", 30, vec![keys])],
-        };
-        build_udf_skeleton(&mut disc, 10);
-        lay_dir(&mut disc, &root);
+        let root = crate::udf::fixture::dir(
+            "",
+            10,
+            vec![],
+            vec![dir("HVDVD_TS", 20, evos), dir("ANY!", 30, vec![keys])],
+        );
+        let mut disc = volume(&root);
         put_video_packs(&mut disc, PART_START + 5000, 100, scrambled);
         put_video_packs(&mut disc, PART_START + 8000, 100, false);
         let mut src = FaultyDisc::new(disc, bad, bad_sector, 0);
@@ -3755,29 +3409,20 @@ fn blank_evos_are_tried_only_up_to_the_clip_cap() {
 // A ripped HD DVD that kept its (renamed) AACS folder: `evos` as (name, File Entry block, data
 // block, sectors), no packs laid.
 fn ripped_hd_dvd(evos: &[(&str, u32, u32, u32)]) -> MemDisc {
-    let dir = |name: &str, icb_lba: u32, files| DirSpec {
-        name: name.to_string(),
-        icb_lba,
-        dir_data_lba: icb_lba + 1,
-        files,
-        subdirs: vec![],
-    };
+    let dir =
+        |name: &str, icb_lba: u32, files| crate::udf::fixture::dir(name, icb_lba, files, vec![]);
     let evos = evos
         .iter()
         .map(|&(name, icb, data, sectors)| file(name, icb, data, u64::from(sectors) * 2048, true))
         .collect();
     let keys = file_with("MKBROM.AACS", 60, 4000, vec![1; 2048], true);
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![dir("HVDVD_TS", 20, evos), dir("ANY!", 30, vec![keys])],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    disc
+    let root = crate::udf::fixture::dir(
+        "",
+        10,
+        vec![],
+        vec![dir("HVDVD_TS", 20, evos), dir("ANY!", 30, vec![keys])],
+    );
+    volume(&root)
 }
 
 // The File Entry of the feature fails at the mount and reads later: its size is learnt only
@@ -3854,25 +3499,18 @@ fn a_cut_evo_list_is_searched_for_scrambled_packs() {
 #[test]
 fn a_cut_root_list_does_not_pass_a_scrambled_hd_dvd_as_clear() {
     let scan = |scrambled: bool| {
-        let dir = |name: &str, icb_lba: u32, files| DirSpec {
-            name: name.to_string(),
-            icb_lba,
-            dir_data_lba: icb_lba + 1,
-            files,
-            subdirs: vec![],
+        let dir = |name: &str, icb_lba: u32, files| {
+            crate::udf::fixture::dir(name, icb_lba, files, vec![])
         };
         let evo = file("FEATURE_1.EVO", 100, 5000, 300 * 2048, true);
         let keys = file_with("MKBROM.AACS", 101, 6000, vec![1; 2048], true);
-        let root = DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![dir("HVDVD_TS", 20, vec![evo]), dir("\u{1}", 30, vec![keys])],
-        };
-        let mut disc = MemDisc::new();
-        build_udf_skeleton(&mut disc, 10);
-        lay_dir(&mut disc, &root);
+        let root = crate::udf::fixture::dir(
+            "",
+            10,
+            vec![],
+            vec![dir("HVDVD_TS", 20, vec![evo]), dir("\u{1}", 30, vec![keys])],
+        );
+        let mut disc = volume(&root);
         put_video_packs(&mut disc, PART_START + 5000, 300, scrambled);
         let opts = crate::disc::ScanOptions::default();
         Disc::scan_image(&mut disc, 500_000, &opts).expect("scan")

@@ -3,6 +3,7 @@
 //! Fixtures are generated locally and never downloaded from a media corpus.
 
 use super::driver::MuxOptions;
+use crate::test_util::parts::{audio_stream, pes_packet};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -387,8 +388,7 @@ fn ffmpeg_eac3_parser_preserves_audio_packet_boundaries() {
 fn validate_audio_parser(encoder: &str, format: &str, codec: crate::disc::Codec) {
     use super::codec::{CodecParser, ac3::Ac3Parser, adts::AdtsParser, mpegaudio::MpegAudioParser};
     use super::mkv::{MkvMuxer, MkvTrack};
-    use super::ts::PesPacket;
-    use crate::disc::{AudioChannels, AudioStream, LabelPurpose, SampleRate};
+    use crate::disc::{AudioChannels, AudioStream};
     let dir = fixture_dir(&format!("{encoder}-parser"));
     let input = dir.path().join(format!("input.{format}"));
     run(
@@ -425,14 +425,11 @@ fn validate_audio_parser(encoder: &str, format: &str, codec: crate::disc::Codec)
     // Deliberately split headers and bodies across PES boundaries. Only the
     // first chunk has PTS; subsequent frame times must come from codec cadence.
     for (index, data) in std::fs::read(&input).unwrap().chunks(137).enumerate() {
-        frames.extend(parser.parse(&PesPacket {
-            pid: 0x1100,
-            pts: (index == 0).then_some(0),
-            dts: None,
-            data: data.to_vec(),
-            source: None,
-            discontinuity: false,
-        }));
+        frames.extend(parser.parse(&pes_packet(
+            0x1100,
+            (index == 0).then_some(0),
+            data.to_vec(),
+        )));
         // Snapshot when the first frame appears, as the header pump does.
         if codec_private.is_none() && !frames.is_empty() {
             codec_private = Some(parser.codec_private());
@@ -440,14 +437,8 @@ fn validate_audio_parser(encoder: &str, format: &str, codec: crate::disc::Codec)
     }
     frames.extend(parser.flush());
     let mut track = MkvTrack::audio(&AudioStream {
-        pid: 0x1100,
-        codec,
         channels: AudioChannels::Mono,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1100, codec)
     });
     track.codec_private = codec_private.flatten();
     let output = dir.path().join("output.mkv");

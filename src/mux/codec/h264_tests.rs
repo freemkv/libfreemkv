@@ -1,15 +1,9 @@
 use super::*;
 use crate::mux::ts::PesPacket;
+use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1011, pts, data)
 }
 
 // Open-GOP resync fix: a non-IDR intra access unit must be flagged a keyframe so the B1
@@ -1451,12 +1445,8 @@ fn dts_fallback_when_pts_absent() {
     // PTS absent → DTS is used (or().map). pts.or(dts) per the comment.
     let mut parser = primed();
     let pes = PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts: None,
         dts: Some(90000),
-        data: vec![0x00, 0x00, 0x01, 0x41, 0x10],
-        discontinuity: false,
+        ..pes_packet(0x1011, None, vec![0x00, 0x00, 0x01, 0x41, 0x10])
     };
     let f = parser.parse(&pes);
     assert_eq!(f.len(), 1);
@@ -1466,14 +1456,7 @@ fn dts_fallback_when_pts_absent() {
 #[test]
 fn no_pts_no_dts_defaults_zero() {
     let mut parser = primed();
-    let pes = PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts: None,
-        dts: None,
-        data: vec![0x00, 0x00, 0x01, 0x41, 0x10],
-        discontinuity: false,
-    };
+    let pes = pes_packet(0x1011, None, vec![0x00, 0x00, 0x01, 0x41, 0x10]);
     let f = parser.parse(&pes);
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].pts_ns, 0);

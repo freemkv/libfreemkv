@@ -304,8 +304,7 @@ fn ascii_field_boundary_len_one_past_start_extracts_one_byte() {
     assert_eq!(ascii_field(&buf, 8, 16), "X");
 }
 
-// `Display` renders the four trimmed identity fields space-separated — the human-readable
-// counterpart of `match_key`'s pipe-separated form.
+// `Display` renders the four trimmed identity fields space-separated.
 #[test]
 fn display_formats_trimmed_fields_space_separated() {
     let mut inquiry = vec![0u8; 96];

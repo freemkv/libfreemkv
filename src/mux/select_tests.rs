@@ -1,43 +1,27 @@
 use super::*;
 use crate::disc::{
-    AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose,
-    LabelQualifier, Resolution, SampleRate, SubtitleStream, VideoStream,
+    AudioStream, Codec, ColorSpace, HdrFormat, Resolution, SubtitleStream, VideoStream,
 };
+use crate::test_util::parts::{audio_stream, subtitle_stream, video_stream};
 
 fn video(pid: u16) -> Stream {
     Stream::Video(VideoStream {
-        pid,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
-        frame_rate: FrameRate::F23_976,
         hdr: HdrFormat::Hdr10,
         color_space: ColorSpace::Bt2020,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(pid, Codec::Hevc)
     })
 }
 fn audio(pid: u16, lang: &str) -> Stream {
     Stream::Audio(AudioStream {
-        pid,
-        codec: Codec::TrueHd,
-        channels: AudioChannels::Stereo,
         language: lang.into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(pid, Codec::TrueHd)
     })
 }
 fn subtitle(pid: u16, lang: &str) -> Stream {
     Stream::Subtitle(SubtitleStream {
-        pid,
-        codec: Codec::Pgs,
         language: lang.into(),
-        forced: false,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
+        ..subtitle_stream(pid, Codec::Pgs)
     })
 }
 
@@ -237,14 +221,8 @@ fn a_pid_listed_in_the_wrong_class_filter_is_rejected() {
 fn mp2_ext_title() -> DiscTitle {
     let mp2 = |pid: u16, label: &str| {
         Stream::Audio(AudioStream {
-            pid,
-            codec: Codec::Mp2,
-            channels: AudioChannels::Stereo,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
             label: label.to_string().into(),
+            ..audio_stream(pid, Codec::Mp2)
         })
     };
     let mut t = DiscTitle::empty();
@@ -305,14 +283,8 @@ fn an_mp2_extension_listed_alone_pulls_its_base_in() {
 fn an_mp2_extension_pairs_with_the_base_of_its_own_index() {
     let mp2 = |pid: u16, label: &str| {
         Stream::Audio(AudioStream {
-            pid,
-            codec: Codec::Mp2,
-            channels: AudioChannels::Stereo,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
             label: label.to_string().into(),
+            ..audio_stream(pid, Codec::Mp2)
         })
     };
     let keep = |audio: Vec<u16>| {

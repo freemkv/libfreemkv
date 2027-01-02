@@ -1,15 +1,11 @@
 use super::*;
 use crate::disc::{Clip, Extent};
+use crate::test_util::parts;
 
 fn clip(id: &str, in_time: u32, out_time: u32) -> Clip {
     Clip {
-        marks_on_pes_clock: true,
-        clip_id: id.into(),
-        in_time,
-        out_time,
         duration_secs: 0.0,
-        source_packets: 0,
-        feed_span: None,
+        ..parts::clip(id, in_time, out_time)
     }
 }
 

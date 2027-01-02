@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::clip;
 // Needed only by the tests: the production code in this file no longer names
 // these types directly, since the local channel/sample-rate duplicates were
 // deleted in favour of the canonical accessors.
@@ -8,20 +9,12 @@ use crate::disc::{AudioChannels, SampleRate};
 // (driftable) copy.
 #[test]
 fn main_feature_reason_names_the_comparators_real_keys() {
-    use crate::disc::{Clip, Disc, DiscTitle};
+    use crate::disc::{Disc, DiscTitle};
 
     let sized = |size_bytes: u64, n_clips: usize| DiscTitle {
         size_bytes,
         clips: (0..n_clips)
-            .map(|i| Clip {
-                marks_on_pes_clock: true,
-                feed_span: None,
-                clip_id: format!("{i:05}").into(),
-                in_time: 0,
-                out_time: 0,
-                duration_secs: 0.0,
-                source_packets: 0,
-            })
+            .map(|i| clip(&format!("{i:05}"), 0, 0))
             .collect(),
         ..DiscTitle::empty()
     };

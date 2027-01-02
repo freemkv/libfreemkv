@@ -523,6 +523,10 @@ pub use mirror::{
     MetadataMirrorLayout, add_metadata_mirror, mirrored_aacs_image, rename_key_file_like_1_8_6,
 };
 
+#[cfg(test)]
+#[path = "test_util_parts.rs"]
+pub(crate) mod parts;
+
 #[path = "test_util_fake.rs"]
 mod fake;
 pub use fake::{FakeCdb, FakeHandle, FakeMode, FakeTransport};

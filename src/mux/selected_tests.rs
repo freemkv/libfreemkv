@@ -1,6 +1,7 @@
 use super::*;
-use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+use crate::disc::{Codec, Stream};
 use crate::mux::select::{PidFilter, StreamSelection};
+use crate::test_util::parts::{audio_stream, pes_frame};
 
 struct Frames(DiscTitle, std::collections::VecDeque<PesFrame>);
 
@@ -17,29 +18,11 @@ impl PesSource for Frames {
 }
 
 fn audio(pid: u16) -> Stream {
-    Stream::Audio(AudioStream {
-        pid,
-        codec: Codec::Ac3,
-        channels: AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
-    })
+    Stream::Audio(audio_stream(pid, Codec::Ac3))
 }
 
 fn frame(track: usize) -> PesFrame {
-    PesFrame {
-        discard_padding_ns: 0,
-        track,
-        pts: 0,
-        keyframe: true,
-        data: vec![track as u8],
-        duration_ns: None,
-        source: None,
-        coding: None,
-    }
+    pes_frame(track, 0, true, vec![track as u8])
 }
 
 // A container source keeps only the selected tracks, renumbered in order.

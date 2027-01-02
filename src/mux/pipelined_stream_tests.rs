@@ -1,12 +1,15 @@
 use super::*;
 use crate::disc::{
-    AudioChannels, AudioStream, Codec, ColorSpace, DiscTitle, FrameRate, HdrFormat, LabelPurpose,
-    Resolution, SampleRate, VideoStream,
+    AudioChannels, AudioStream, Codec, ColorSpace, DiscTitle, FrameRate, HdrFormat, Resolution,
+    SampleRate, VideoStream,
 };
 use crate::mux::demux_thread::DemuxBatch;
 use crate::mux::demux_thread::tests::spawn_over;
 use crate::mux::ps::PsPacket;
 use crate::mux::ts::PesPacket;
+use crate::test_util::parts::{
+    audio_stream, clip, extent, pes_packet, subtitle_stream, video_stream,
+};
 use crossbeam_channel::{Sender, bounded};
 
 // A real, cleanly exiting read thread whose own receiver is discarded — it
@@ -74,14 +77,7 @@ impl CodecParser for CountingParser {
 }
 
 fn ts_pes(pid: u16, data: Vec<u8>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid,
-        pts: Some(90_000),
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(pid, Some(90_000), data)
 }
 
 // Three VOBUs of three different cells (VOB 1 cells 1 and 2, VOB 2 cell 1) in one
@@ -96,16 +92,9 @@ fn three_cell_feed(
     title.clips = clips;
     title.extents = extents;
     title.streams.push(crate::disc::Stream::Video(VideoStream {
-        pid: crate::mux::ps::DVD_VIDEO_PID,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(crate::mux::ps::DVD_VIDEO_PID, Codec::Mpeg2)
     }));
     let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(
         crate::mux::ps::DVD_VIDEO_PID,
@@ -163,32 +152,18 @@ fn three_cell_feed(
 // and an HD DVD title (its `.evo` clips) are program streams too, and lose no VOBU to it.
 #[test]
 fn dvd_navigation_runs_only_on_dvd_titles() {
-    let whole = |sectors| crate::disc::Extent {
-        start_lba: 0,
-        sector_count: sectors,
-    };
+    let whole = |sectors| extent(0, sectors);
     let all: Vec<Vec<u8>> = (0..3).map(|i| vec![0x00, 0x00, 0x01, 0xB3, i]).collect();
     let mpg = three_cell_feed(crate::disc::ContentFormat::MpegPs, vec![], vec![whole(12)]);
     assert_eq!(mpg, all, "an mpg:// file keeps every cell");
     let evo = crate::disc::Clip {
         marks_on_pes_clock: false,
-        clip_id: "FEATURE_1".into(),
-        in_time: 0,
-        out_time: 0,
-        duration_secs: 0.0,
-        source_packets: 0,
-        feed_span: None,
+        ..clip("FEATURE_1", 0, 0)
     };
     let hddvd = three_cell_feed(
         crate::disc::ContentFormat::MpegPs,
         vec![evo],
-        vec![
-            whole(6),
-            crate::disc::Extent {
-                start_lba: 6,
-                sector_count: 6,
-            },
-        ],
+        vec![whole(6), extent(6, 6)],
     );
     assert_eq!(hddvd, all, "an HD DVD title keeps every VOBU");
     // The control: a DVD title read as this one extent keeps the cell it opens with.
@@ -395,12 +370,8 @@ impl CodecParser for KeyframeParser {
 
 fn ts_pes_disc(pid: u16, data: Vec<u8>, discontinuity: bool) -> PesPacket {
     PesPacket {
-        source: None,
-        pid,
-        pts: Some(90_000),
-        dts: None,
-        data,
         discontinuity,
+        ..pes_packet(pid, Some(90_000), data)
     }
 }
 
@@ -493,14 +464,8 @@ fn b1_gate_applies_to_the_frame_flushed_at_eof() {
 fn b1_audio_does_not_drop_on_discontinuity() {
     let mut title = DiscTitle::empty();
     title.streams.push(crate::disc::Stream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::Ac3,
         channels: AudioChannels::Surround51,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1100, Codec::Ac3)
     }));
     let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(0x1100, Box::new(KeyframeParser))];
     let pid_to_track = vec![(0x1100u16, 0usize)];
@@ -624,14 +589,9 @@ fn undeclared_extension_packets_are_reported_once_at_eof() {
 fn declared_extension_track_carries_each_pes_whole() {
     let mut title = DiscTitle::empty();
     let ext = crate::disc::AudioStream {
-        pid: 0x00D1,
-        codec: Codec::Mp2,
         channels: crate::disc::AudioChannels::Unknown,
-        language: "eng".into(),
-        sample_rate: crate::disc::SampleRate::S48,
-        secondary: false,
-        purpose: crate::disc::LabelPurpose::Normal,
         label: std::borrow::Cow::Borrowed(crate::disc::MP2_EXTENSION_LABEL),
+        ..audio_stream(0x00D1, Codec::Mp2)
     };
     title.streams.push(crate::disc::Stream::Audio(ext));
     // The canonical builder both read paths use picks the parser.
@@ -832,16 +792,9 @@ fn a_pts_less_second_field_merges_into_its_first() {
     };
     let mut title = DiscTitle::empty();
     title.streams.push(crate::disc::Stream::Video(VideoStream {
-        pid: crate::mux::ps::DVD_VIDEO_PID,
-        codec: Codec::H264,
         resolution: Resolution::R1080i,
         frame_rate: FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(crate::mux::ps::DVD_VIDEO_PID, Codec::H264)
     }));
     let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(
         crate::mux::ps::DVD_VIDEO_PID,
@@ -912,18 +865,10 @@ fn a_pts_less_second_field_merges_into_its_first() {
 // Returns every emitted frame.
 fn run_ps_fragments(codec: Codec) -> Vec<crate::pes::PesFrame> {
     let mut title = DiscTitle::empty();
-    title.streams.push(crate::disc::Stream::Video(VideoStream {
-        pid: crate::mux::ps::DVD_VIDEO_PID,
+    title.streams.push(crate::disc::Stream::Video(video_stream(
+        crate::mux::ps::DVD_VIDEO_PID,
         codec,
-        resolution: Resolution::R1080p,
-        frame_rate: FrameRate::F23_976,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
-    }));
+    )));
     let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(
         crate::mux::ps::DVD_VIDEO_PID,
         Box::new(CountingParser {
@@ -1037,16 +982,11 @@ fn empty_batch_does_not_end_stream_early() {
 fn video_title(secondary: bool) -> DiscTitle {
     let mut t = DiscTitle::empty();
     t.streams.push(crate::disc::Stream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
-        frame_rate: FrameRate::F23_976,
         hdr: HdrFormat::Hdr10,
         color_space: ColorSpace::Bt2020,
-        display_aspect: None,
         secondary,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     }));
     t
 }
@@ -1150,14 +1090,8 @@ fn codec_private_none_for_unmapped_track() {
 fn headers_ready_true_for_audio_only_title() {
     let mut title = DiscTitle::empty();
     title.streams.push(crate::disc::Stream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::Ac3,
         channels: AudioChannels::Surround51,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1100, Codec::Ac3)
     }));
     let (stream, _tx) = make_stream(title, vec![], vec![]);
     assert!(stream.headers_ready(), "no video → always ready");
@@ -1167,14 +1101,8 @@ fn headers_ready_true_for_audio_only_title() {
 
 fn aac_audio(pid: u16) -> crate::disc::Stream {
     crate::disc::Stream::Audio(AudioStream {
-        pid,
-        codec: Codec::Aac,
-        channels: AudioChannels::Stereo,
-        language: "eng".into(),
         sample_rate: SampleRate::S44_1,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(pid, Codec::Aac)
     })
 }
 
@@ -1344,16 +1272,10 @@ fn dvd_highway_preserves_video_keyframe_and_duration() {
 
     let mut title = DiscTitle::empty();
     title.streams.push(crate::disc::Stream::Video(VideoStream {
-        pid: crate::mux::ps::DVD_VIDEO_PID,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
         display_aspect: Some((4, 3)),
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(crate::mux::ps::DVD_VIDEO_PID, Codec::Mpeg2)
     }));
     let parsers: Vec<(u16, Box<dyn CodecParser>)> =
         vec![(crate::mux::ps::DVD_VIDEO_PID, Box::new(Mpeg2Parser::new()))];
@@ -1514,16 +1436,9 @@ fn dvd_join_types(
         })
         .to_vec();
     title.streams.push(crate::disc::Stream::Video(VideoStream {
-        pid: crate::mux::ps::DVD_VIDEO_PID,
-        codec: Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(crate::mux::ps::DVD_VIDEO_PID, Codec::Mpeg2)
     }));
     let parsers: Vec<(u16, Box<dyn CodecParser>)> =
         vec![(crate::mux::ps::DVD_VIDEO_PID, Box::new(Mpeg2Parser::new()))];
@@ -1650,18 +1565,9 @@ fn hd_dvd_stream(
 ) -> PipelinedPesStream {
     let mut title = DiscTitle::empty();
     title.content_format = crate::disc::ContentFormat::MpegPs;
-    title.streams.push(crate::disc::Stream::Video(VideoStream {
-        pid,
-        codec: Codec::Mpeg2,
-        resolution: Resolution::R1080p,
-        frame_rate: FrameRate::F23_976,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
-    }));
+    title
+        .streams
+        .push(crate::disc::Stream::Video(video_stream(pid, Codec::Mpeg2)));
     let (stream, tx) = make_stream(title, vec![(pid, parser)], vec![(pid, 0usize)]);
     tx.send(DemuxBatch::Ps(packets)).unwrap();
     tx.send(DemuxBatch::Eof).unwrap();
@@ -1950,16 +1856,9 @@ fn an_audio_frame_cut_where_a_dvd_title_skips_a_cell_is_not_an_error() {
             sector_count,
         })
         .to_vec();
-    title.streams.push(crate::disc::Stream::Audio(AudioStream {
-        pid,
-        codec: Codec::Ac3,
-        channels: AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
-    }));
+    title
+        .streams
+        .push(crate::disc::Stream::Audio(audio_stream(pid, Codec::Ac3)));
     let parsers: Vec<(u16, Box<dyn CodecParser>)> =
         vec![(pid, Box::new(crate::mux::codec::ac3::Ac3Parser::new()))];
     let (mut stream, tx) = make_stream(title, parsers, vec![(pid, 0)]);
@@ -2015,14 +1914,10 @@ fn a_subtitle_cut_where_a_dvd_title_skips_a_cell_is_not_an_error() {
         .to_vec();
     title
         .streams
-        .push(crate::disc::Stream::Subtitle(crate::disc::SubtitleStream {
+        .push(crate::disc::Stream::Subtitle(subtitle_stream(
             pid,
-            codec: Codec::DvdSub,
-            language: "eng".into(),
-            forced: false,
-            qualifier: crate::labels::LabelQualifier::None,
-            codec_data: None,
-        }));
+            Codec::DvdSub,
+        )));
     let parsers: Vec<(u16, Box<dyn CodecParser>)> = vec![(
         pid,
         Box::new(crate::mux::codec::dvdsub::DvdSubParser::new(None)),
@@ -2073,18 +1968,10 @@ fn video_the_assembler_gives_up_is_an_error() {
     use crate::pes::PesSource as _;
     let errors = |data: Vec<u8>| {
         let mut title = DiscTitle::empty();
-        title.streams.push(crate::disc::Stream::Video(VideoStream {
-            pid: crate::mux::ps::DVD_VIDEO_PID,
-            codec: Codec::H264,
-            resolution: Resolution::R1080p,
-            frame_rate: FrameRate::F23_976,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt709,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
-        }));
+        title.streams.push(crate::disc::Stream::Video(video_stream(
+            crate::mux::ps::DVD_VIDEO_PID,
+            Codec::H264,
+        )));
         let parser: Box<dyn CodecParser> = Box::new(CountingParser {
             per_pes: 1,
             flush_n: 0,
@@ -2112,13 +1999,8 @@ fn a_clip_shown_again_counts_as_a_loss() {
         title.clips = list
             .iter()
             .map(|&(id, from, to)| crate::disc::Clip {
-                marks_on_pes_clock: true,
-                feed_span: None,
-                clip_id: id.into(),
-                in_time: from * 45_000,
-                out_time: to * 45_000,
                 duration_secs: f64::from(to - from),
-                source_packets: 0,
+                ..clip(id, from * 45_000, to * 45_000)
             })
             .collect();
         make_stream(title, vec![], vec![]).0.errors()

@@ -1,5 +1,7 @@
 use super::super::LabelQualifier;
 use super::*;
+use crate::test_util::parts;
+use crate::test_util::parts::audio_stream;
 
 // A budget no test fixture can exhaust.
 fn unbounded() -> u64 {
@@ -1745,7 +1747,7 @@ fn deluxe_disc_plus(
     binds: &[(&[u8], usize)],
     extra: &[(&str, &[u8])],
 ) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+    use crate::udf::fixture::{MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
     let mut values = vec!["English", "French", "Spanish", "Dutch"];
     let rest: Vec<String> = (4..70).map(|i| format!("L{i}")).collect();
     values.extend(rest.iter().map(String::as_str));
@@ -1815,13 +1817,6 @@ fn deluxe_disc_plus(
         .map(|(n, b)| (n.as_str(), b.clone()))
         .collect();
     let jar = build_zip(&entries);
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let jar_dir = dir(
         "JAR",
         30,
@@ -2859,14 +2854,7 @@ fn bd_disc_jars(
     jars: &[&[(&str, Vec<u8>)]],
     playlists: &[(&str, Vec<u8>)],
 ) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
+    use crate::udf::fixture::{MemDisc, build_udf_skeleton, dir, file_with, lay_dir};
     let files = (0u32..)
         .zip(jars)
         .map(|(n, jar)| {
@@ -3116,26 +3104,16 @@ fn bd_title(
     title.playlist_id = playlist_id;
     title.duration_secs = 7200.0;
     title.clips = vec![crate::disc::Clip {
-        marks_on_pes_clock: true,
-        feed_span: None,
-        clip_id: clip.into(),
-        in_time: 0,
-        out_time: 0,
         duration_secs: 7200.0,
-        source_packets: 0,
+        ..parts::clip(clip, 0, 0)
     }];
     title.streams = audio
         .iter()
         .map(|&(pid, codec, language)| {
             crate::disc::Stream::Audio(crate::disc::AudioStream {
-                pid,
-                codec,
                 channels: crate::disc::AudioChannels::Surround51,
                 language: language.into(),
-                sample_rate: crate::disc::SampleRate::S48,
-                secondary: false,
-                purpose: LabelPurpose::Normal,
-                label: Default::default(),
+                ..audio_stream(pid, codec)
             })
         })
         .collect();
@@ -3506,14 +3484,7 @@ fn a_later_jar_labels_only_the_playlists_it_names() {
 
 // `/BDMV/JAR/<n>/config.xml`, each of `body`, for `n` below `dirs`; data at `5000 + n`.
 fn config_disc(dirs: u32, body: &[u8]) -> (crate::udf::fixture::MemDisc, crate::udf::UdfFs) {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
+    use crate::udf::fixture::{dir, file_with, mount};
     let subdirs = (0..dirs)
         .map(|n| {
             let config = file_with("config.xml", 102 + 4 * n, 5000 + n, body.to_vec(), true);
@@ -3523,11 +3494,7 @@ fn config_disc(dirs: u32, body: &[u8]) -> (crate::udf::fixture::MemDisc, crate::
     let jar_dir = dir("JAR", 30, vec![], subdirs);
     let bdmv = dir("BDMV", 20, vec![], vec![jar_dir]);
     let root = dir("", 10, vec![], vec![bdmv]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
-    (disc, udf)
+    mount(&root)
 }
 
 #[test]
@@ -3991,13 +3958,6 @@ fn the_title_playlists_are_read_within_a_budget() {
     use crate::udf::fixture::*;
     let titles: Vec<(u16, usize)> = (800..812).map(|p| (p, 0)).collect();
     let jar = build_zip(&title_jar(title_class(&[MAIN], &titles, false), false));
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
     let jars = dir(
         "JAR",
         30,
@@ -4011,10 +3971,7 @@ fn the_title_playlists_are_read_within_a_budget() {
         .collect();
     let playlist_dir = dir("PLAYLIST", 40, lists, vec![]);
     let bdmv = dir("BDMV", 20, vec![], vec![jars, playlist_dir]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &dir("", 10, vec![], vec![bdmv]));
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (disc, udf) = mount(&dir("", 10, vec![], vec![bdmv]));
     let mut disc = FaultyDisc::new(disc, &[], bad_sector, 0);
     let r = parse(&mut disc, &udf).expect("deluxe labels");
     assert!(!r.labels.is_empty());

@@ -1,16 +1,10 @@
 use super::*;
 use crate::mux::codec::pts_to_ns;
 use crate::mux::ts::PesPacket;
+use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1011, pts, data)
 }
 
 /// Build an HEVC NAL header (2 bytes). Type is bits 1-6 of first byte.
@@ -2830,17 +2824,13 @@ fn hevc_nal_type_extraction_masks_correctly() {
 fn hevc_dts_fallback_when_pts_absent() {
     let mut parser = primed();
     let pes = PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts: None,
         dts: Some(90000),
-        data: {
+        ..pes_packet(0x1011, None, {
             let mut d = vec![0x00, 0x00, 0x01];
             d.extend_from_slice(&hevc_nal_header(1));
             d.extend_from_slice(&[0x10, 0x20]);
             d
-        },
-        discontinuity: false,
+        })
     };
     let f = parser.parse(&pes);
     assert_eq!(f.len(), 1);

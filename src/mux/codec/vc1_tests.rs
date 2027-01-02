@@ -1,15 +1,9 @@
 use super::*;
 use crate::mux::ts::PesPacket;
+use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1011, pts, data)
 }
 
 #[test]
@@ -774,25 +768,14 @@ fn vc1_dts_fallback_and_zero_default() {
     // PTS absent → DTS used; both absent → 0.
     let mut parser = Vc1Parser::new();
     let pes = PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts: None,
         dts: Some(90000),
-        data: vec![0x00, 0x00, 0x01, SC_FRAME, 0x55],
-        discontinuity: false,
+        ..pes_packet(0x1011, None, vec![0x00, 0x00, 0x01, SC_FRAME, 0x55])
     };
     let f = parser.parse(&pes);
     assert_eq!(f[0].pts_ns, 1_000_000_000, "DTS fallback");
 
     let mut parser2 = Vc1Parser::new();
-    let pes2 = PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts: None,
-        dts: None,
-        data: vec![0x00, 0x00, 0x01, SC_FRAME, 0x55],
-        discontinuity: false,
-    };
+    let pes2 = pes_packet(0x1011, None, vec![0x00, 0x00, 0x01, SC_FRAME, 0x55]);
     let f2 = parser2.parse(&pes2);
     assert_eq!(f2[0].pts_ns, 0, "no PTS/DTS → 0");
 }

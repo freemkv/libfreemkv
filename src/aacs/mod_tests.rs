@@ -151,7 +151,6 @@ fn role_paths_discovers_hddvd_dir_and_globs_all_vtkf_variants() {
     // Freedom-shaped: an `AAC!` dir (NOT `ANY!`) holding MKBROM + two VTKF
     // variants (090/100, NOT 000) + a VTUF usage file (must be excluded),
     // plus the `AAC!_BAK` mirror (must NOT be picked as the AACS dir).
-    let mut disc = MemDisc::new();
     let aacs_files = vec![
         file("MKBROM.AACS", 100, 5000, 4096, true),
         file("CONTENT_CERT.AACS", 101, 5100, 2048, true),
@@ -160,31 +159,16 @@ fn role_paths_discovers_hddvd_dir_and_globs_all_vtkf_variants() {
         file("VTUF090.AACS", 104, 5400, 2048, true),
     ];
     let bak_files = vec![file("MKBROM.AACS", 110, 6000, 4096, true)];
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![
-            DirSpec {
-                name: "AAC!".to_string(),
-                icb_lba: 20,
-                dir_data_lba: 21,
-                files: aacs_files,
-                subdirs: vec![],
-            },
-            DirSpec {
-                name: "AAC!_BAK".to_string(),
-                icb_lba: 30,
-                dir_data_lba: 31,
-                files: bak_files,
-                subdirs: vec![],
-            },
+    let root = crate::udf::fixture::dir(
+        "",
+        10,
+        vec![],
+        vec![
+            crate::udf::fixture::dir("AAC!", 20, aacs_files, vec![]),
+            crate::udf::fixture::dir("AAC!_BAK", 30, bak_files, vec![]),
         ],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    );
+    let (_, udf) = mount(&root);
 
     // Discovered structurally (holds MKBROM.AACS) — the real
     // AACS dir, never the `_BAK` mirror.
@@ -220,24 +204,16 @@ fn role_paths_discovers_hddvd_dir_and_globs_all_vtkf_variants() {
 #[test]
 fn a_plain_aacs_directory_holding_mkbrom_is_the_hddvd_aacs_directory() {
     use crate::udf::fixture::*;
-    let mut disc = MemDisc::new();
-    let dir = |name: &str, lba: u32, files| DirSpec {
-        name: name.to_string(),
-        icb_lba: lba,
-        dir_data_lba: lba + 1,
-        files,
-        subdirs: vec![],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![
             dir(
                 "AACS_BAK",
                 30,
                 vec![file("MKBROM.AACS", 110, 6000, 4096, true)],
+                vec![],
             ),
             dir(
                 "AACS",
@@ -247,12 +223,11 @@ fn a_plain_aacs_directory_holding_mkbrom_is_the_hddvd_aacs_directory() {
                     file("CONTENT_CERT.AACS", 101, 5100, 2048, true),
                     file("VTKF000.AACS", 102, 5200, 2048, true),
                 ],
+                vec![],
             ),
         ],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    );
+    let (_, udf) = mount(&root);
     assert_eq!(super::find_hddvd_aacs_dir(&udf).expect("dir").name, "AACS");
     let mkb = super::role_paths(&udf, super::AacsRole::Mkb);
     assert!(mkb.ends_with(&[
@@ -267,23 +242,18 @@ fn a_plain_aacs_directory_holding_mkbrom_is_the_hddvd_aacs_directory() {
 #[test]
 fn a_lone_bak_mirror_is_used_when_no_primary_exists() {
     use crate::udf::fixture::*;
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "ANY!_BAK".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![file("MKBROM.AACS", 100, 5000, 4096, true)],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "ANY!_BAK",
+            20,
+            vec![file("MKBROM.AACS", 100, 5000, 4096, true)],
+            vec![],
+        )],
+    );
+    let (_, udf) = mount(&root);
     assert_eq!(
         super::find_hddvd_aacs_dir(&udf).expect("dir").name,
         "ANY!_BAK"
@@ -339,26 +309,21 @@ fn role_paths_bd_uhd_disc_yields_no_hddvd_candidates() {
     use crate::udf::fixture::*;
     // A `/AACS/` tree (BD/UHD) has no '!' directory → discovery finds none
     // and the candidate list is exactly the static BD/UHD paths.
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "AACS".to_string(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![dir(
+            "AACS",
+            20,
+            vec![
                 file("Unit_Key_RO.inf", 100, 5000, 2048, true),
                 file("MKB_RO.inf", 101, 5100, 2048, true),
             ],
-            subdirs: vec![],
-        }],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+            vec![],
+        )],
+    );
+    let (_, udf) = mount(&root);
 
     assert!(super::find_hddvd_aacs_dir(&udf).is_none());
     assert_eq!(
@@ -418,29 +383,18 @@ fn hddvd_unit_key_paths_sized(vtkf: &[(&str, u64)], vplst: &[&str]) -> Vec<Strin
             .collect()
     };
     let vplst: Vec<_> = vplst.iter().map(|&n| (n, 2048)).collect();
-    let dir = |name: &str, lba: u32, files| DirSpec {
-        name: name.to_string(),
-        icb_lba: lba,
-        dir_data_lba: lba + 1,
-        files,
-        subdirs: vec![],
-    };
     let mut aacs = vec![file("MKBROM.AACS", 100, 5000, 4096, true)];
     aacs.extend(files(vtkf, 101, 5100));
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![
-            dir("AACS", 20, aacs),
-            dir("ADV_OBJ", 30, files(&vplst, 120, 6000)),
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![
+            dir("AACS", 20, aacs, vec![]),
+            dir("ADV_OBJ", 30, files(&vplst, 120, 6000), vec![]),
         ],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    );
+    let (_, udf) = mount(&root);
     super::role_paths(&udf, super::AacsRole::UnitKey).split_off(3)
 }
 
@@ -473,17 +427,8 @@ fn the_title_key_file_of_the_playlist_in_use_is_tried_first() {
 #[test]
 fn the_content_certificate_falls_back_to_its_duplicate() {
     use crate::udf::fixture::*;
-    let mut disc = MemDisc::new();
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let root = dir("", 10, vec![], vec![]);
+    let (_, udf) = mount(&root);
     assert_eq!(
         super::role_paths(&udf, super::AacsRole::ContentCert),
         [
@@ -698,13 +643,6 @@ fn a_key_file_that_lost_its_last_sector_gives_way_to_its_copy() {
 fn a_damaged_hddvd_key_file_is_read_from_its_mirror() {
     use crate::error::Error;
     use crate::udf::fixture::*;
-    let dir = |name: &str, icb: u32, files| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs: vec![],
-    };
     let keys = |base: u32, vtkf: &str| {
         vec![
             file("MKBROM.AACS", base, base * 50, 4096, true),
@@ -714,20 +652,16 @@ fn a_damaged_hddvd_key_file_is_read_from_its_mirror() {
     };
     let mut primary = keys(100, "VTKF000.AACS");
     primary.push(file("VTKF001.AACS", 103, 5030, 2048, true));
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![
-            dir("ANY!", 20, primary),
-            dir("any!_bak", 30, keys(110, "vtkf000.aacs")),
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![
+            dir("ANY!", 20, primary, vec![]),
+            dir("any!_bak", 30, keys(110, "vtkf000.aacs"), vec![]),
         ],
-    };
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    );
+    let (_, udf) = mount(&root);
 
     let paths = super::role_paths(&udf, super::AacsRole::UnitKey);
     assert_eq!(

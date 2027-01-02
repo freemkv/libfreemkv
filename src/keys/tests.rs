@@ -7,6 +7,8 @@ use crate::aacs::mkb::AacsVersion;
 use crate::aacs::types::UnitKey;
 use crate::disc::{DiscRegion, DiscTitle, Extent};
 use crate::keysource::{KeySource, ResolveCtx};
+use crate::test_util::parts;
+use crate::test_util::parts::video_stream;
 use crate::test_util::{
     BdFile, CountingSource, EncryptedBdImage, MemSource, ReadLog, aacs_state, encrypted_bd_image,
     unit_key_ro,
@@ -101,10 +103,7 @@ fn disc_over(
         .map(|(t, files)| {
             let extents: Vec<Extent> = files
                 .iter()
-                .map(|&f| Extent {
-                    start_lba: img.files[f].0,
-                    sector_count: img.files[f].1,
-                })
+                .map(|&f| parts::extent(img.files[f].0, img.files[f].1))
                 .collect();
             DiscTitle {
                 selection_evidence: Default::default(),
@@ -1138,10 +1137,7 @@ fn hddvd_clear_title_reads_a_sub_unit_extent_tail() {
     let img = encrypted_bd_image(&files, &uk_ro);
     let mut disc = disc_over(&img, &uk_ro, &[&[0]], DiscFormat::HdDvd);
     let start = img.files[0].0;
-    disc.titles[0].extents = vec![Extent {
-        start_lba: start,
-        sector_count: 31,
-    }];
+    disc.titles[0].extents = vec![parts::extent(start, 31)];
     let fx = Fx { img, disc };
     let calls = Calls::default();
     let set = resolve(&fx, KeyScope::Titles(vec![0]), &[Spec::keydb(&[], &calls)]).unwrap();
@@ -2126,10 +2122,7 @@ fn main_samples_skip_forensic_segment_units() {
     let segments: Vec<(u32, u32)> = layout.ranges.iter().map(|&(s, e, _)| (s, e)).collect();
     let (c, n) = fx.file(1);
     let main = super::evidence::MainTitle {
-        extents: vec![Extent {
-            start_lba: c,
-            sector_count: n,
-        }],
+        extents: vec![parts::extent(c, n)],
         format: ContentFormat::BdTs,
         starts: Vec::new(),
     };
@@ -2499,20 +2492,10 @@ fn resolve_retains_no_source_and_nothing_asks_after() {
     }
     // The mux needs a stream to run at all; with none it returns E6009 before reading.
     let mut title = fx.disc.titles[0].clone();
-    title
-        .streams
-        .push(crate::disc::Stream::Video(crate::disc::VideoStream {
-            pid: 0x1011,
-            codec: crate::disc::Codec::Mpeg2,
-            resolution: crate::disc::Resolution::R1080p,
-            frame_rate: crate::disc::FrameRate::F23_976,
-            hdr: crate::disc::HdrFormat::Sdr,
-            color_space: crate::disc::ColorSpace::Bt709,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
-        }));
+    title.streams.push(crate::disc::Stream::Video(video_stream(
+        0x1011,
+        crate::disc::Codec::Mpeg2,
+    )));
     let r = crate::mux::mux_with_keys(
         crate::mux::Source::from_reader(
             Box::new(src.clone()),
@@ -2799,16 +2782,7 @@ fn keyless_set_over_overlapping_extents_stops_e7022() {
     let fx = fixture(&[stream(1, 10, Some(K1))], 1, &[&[0]]);
     let a = fx.file(0).0;
     let mut title = fx.disc.titles[0].clone();
-    title.extents = vec![
-        Extent {
-            start_lba: a,
-            sector_count: 30,
-        },
-        Extent {
-            start_lba: a + 3,
-            sector_count: 6,
-        },
-    ];
+    title.extents = vec![parts::extent(a, 30), parts::extent(a + 3, 6)];
     let set = KeyRing::keyless_for(&title, ContentFormat::BdTs);
     for skip in [false, true] {
         let recovery = Arc::new(Mutex::new(0u32));
@@ -3515,10 +3489,7 @@ fn pieces_survive_extents_near_the_lba_limit() {
 #[test]
 fn uncovered_title_extent_near_the_lba_limit_survives() {
     let mut fx = two_units();
-    fx.disc.titles[0].extents = vec![Extent {
-        start_lba: u32::MAX - 4,
-        sector_count: 10,
-    }];
+    fx.disc.titles[0].extents = vec![parts::extent(u32::MAX - 4, 10)];
     let spans = crate::keys::resolve::whole_disc_pieces(&fx.disc, &[]);
     assert!(!spans.is_empty());
 }
@@ -4121,10 +4092,7 @@ fn damaged_main_samples_still_reach_the_online_source_after_a_keydb_miss() {
         src.kill(lba, lba + 3);
     }
     let (start, sectors) = fx.file(0);
-    let extent = Extent {
-        start_lba: start,
-        sector_count: sectors,
-    };
+    let extent = parts::extent(start, sectors);
     let min = crate::keysource::MIN_SAMPLE_UNITS;
     let sampled = crate::keysource::encrypted_units_until(
         &mut src,

@@ -1,5 +1,7 @@
 use super::*;
 use crate::disc::{Clip, ContentFormat, ContentSegment};
+use crate::test_util::parts;
+use crate::test_util::parts::extent;
 
 const TICKS: u32 = 45_000;
 
@@ -11,13 +13,8 @@ fn title(id: u16, clips: &[(&str, u32, u32)]) -> DiscTitle {
     let clips: Vec<_> = clips
         .iter()
         .map(|&(clip, in_time, out_time)| Clip {
-            marks_on_pes_clock: true,
-            clip_id: clip.into(),
-            in_time,
-            out_time,
             duration_secs: f64::from(out_time.saturating_sub(in_time)) / f64::from(TICKS),
-            source_packets: 0,
-            feed_span: None,
+            ..parts::clip(clip, in_time, out_time)
         })
         .collect();
     // As the Blu-ray scanner describes a playlist.
@@ -404,10 +401,7 @@ fn run_dvd(mut titles: Vec<DiscTitle>) -> Vec<DiscTitle> {
 fn dvd(id: u16, cells: &[(u32, u32)]) -> DiscTitle {
     let extents: Vec<_> = cells
         .iter()
-        .map(|&(first, last)| crate::disc::Extent {
-            start_lba: first,
-            sector_count: last - first + 1,
-        })
+        .map(|&(first, last)| extent(first, last - first + 1))
         .collect();
     DiscTitle {
         selection_evidence: crate::disc::TitleSelectionEvidence {

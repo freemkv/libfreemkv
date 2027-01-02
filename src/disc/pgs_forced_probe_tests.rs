@@ -1,5 +1,7 @@
 use super::*;
 use crate::disc::{ContentFormat, Extent, LabelQualifier, SubtitleStream};
+use crate::test_util::parts;
+use crate::test_util::parts::audio_stream;
 
 /// A reader that yields all-zeros (an encrypted / unreadable clip) for a
 /// bounded span, then EOF.
@@ -36,18 +38,11 @@ fn pgs_title(pid: u16, vendor_forced: bool) -> DiscTitle {
         size_bytes: 0,
         clips: vec![],
         streams: vec![Stream::Subtitle(SubtitleStream {
-            pid,
-            codec: Codec::Pgs,
-            language: "eng".into(),
             forced: vendor_forced,
-            qualifier: LabelQualifier::None,
-            codec_data: None,
+            ..parts::subtitle_stream(pid, Codec::Pgs)
         })],
         chapters: vec![],
-        extents: vec![Extent {
-            start_lba: 0,
-            sector_count: 4,
-        }],
+        extents: vec![parts::extent(0, 4)],
         content_format: ContentFormat::BdTs,
         codec_privates: vec![None],
     }
@@ -83,10 +78,7 @@ fn probe_stops_at_the_sector_budget() {
     // loop reads the whole title — tens of GB off an optical drive.
     let mut reader = EndlessReader { served: 0 };
     let mut title = pgs_title(0x1200, true);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: u32::MAX,
-    }];
+    title.extents = vec![parts::extent(0, u32::MAX)];
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
     assert!(
         reader.served <= PROBE_BUDGET_SECTORS,
@@ -109,10 +101,7 @@ fn probe_honours_halt() {
     // sectors are read at all.
     let mut reader = EndlessReader { served: 0 };
     let mut title = pgs_title(0x1200, true);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: u32::MAX,
-    }];
+    title.extents = vec![parts::extent(0, u32::MAX)];
     let halt = crate::halt::Halt::new();
     halt.cancel();
     probe_and_set_forced(
@@ -136,19 +125,13 @@ fn identical_extents_are_served_from_cache_not_reread() {
     let mut cache = ForcedProbeCache::new();
 
     let mut first = pgs_title(0x1200, true);
-    first.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: u32::MAX,
-    }];
+    first.extents = vec![parts::extent(0, u32::MAX)];
     probe_and_set_forced(&mut reader, &mut first, &mut cache, None);
     let after_first = reader.served;
     assert!(after_first > 0, "the first title must actually read");
 
     let mut second = pgs_title(0x1200, true);
-    second.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: u32::MAX,
-    }];
+    second.extents = vec![parts::extent(0, u32::MAX)];
     probe_and_set_forced(&mut reader, &mut second, &mut cache, None);
     assert_eq!(
         reader.served, after_first,
@@ -157,10 +140,7 @@ fn identical_extents_are_served_from_cache_not_reread() {
 
     // A DIFFERENT extent list is a cache miss and must still be probed.
     let mut third = pgs_title(0x1200, true);
-    third.extents = vec![Extent {
-        start_lba: 9_000,
-        sector_count: u32::MAX,
-    }];
+    third.extents = vec![parts::extent(9_000, u32::MAX)];
     probe_and_set_forced(&mut reader, &mut third, &mut cache, None);
     assert!(
         reader.served > after_first,
@@ -297,10 +277,7 @@ fn forced_display_sets_apply_forced_verdict() {
     let mut title = pgs_title(pid, false); // vendor label says NOT forced
     // One sector, exactly what the reader serves: an extent claiming more
     // sectors than the source yields is a SHORT read, correctly inconclusive.
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 1,
-    }];
+    title.extents = vec![parts::extent(0, 1)];
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
     let Stream::Subtitle(s) = &title.streams[0] else {
         panic!()
@@ -381,16 +358,7 @@ impl SectorSource for PartialTsReader<'_> {
 /// content on the first call and stop (error / budget) on a later one.
 fn multi_read_pgs_title(pid: u16, vendor_forced: bool) -> DiscTitle {
     let mut t = pgs_title(pid, vendor_forced);
-    t.extents = vec![
-        Extent {
-            start_lba: 0,
-            sector_count: 4,
-        },
-        Extent {
-            start_lba: 100,
-            sector_count: u32::MAX,
-        },
-    ];
+    t.extents = vec![parts::extent(0, 4), parts::extent(100, u32::MAX)];
     t
 }
 
@@ -509,16 +477,7 @@ fn no_pgs_streams_is_noop() {
     let mut reader = EndlessReader { served: 0 };
     let mut title = pgs_title(0x1200, false);
     // Swap the PGS sub for an audio stream so there are no PGS PIDs.
-    title.streams = vec![Stream::Audio(crate::disc::AudioStream {
-        pid: 0x1200,
-        codec: Codec::TrueHd,
-        channels: crate::disc::AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: crate::disc::SampleRate::S48,
-        secondary: false,
-        purpose: crate::disc::LabelPurpose::Normal,
-        label: Default::default(),
-    })];
+    title.streams = vec![Stream::Audio(audio_stream(0x1200, Codec::TrueHd))];
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
     assert_eq!(reader.served, 0, "no PGS PIDs → no reads");
 }
@@ -528,14 +487,8 @@ fn no_pgs_streams_is_noop() {
 #[test]
 fn overlapping_extent_lists_read_each_clip_once() {
     let pid = 0x1200u16;
-    let x = Extent {
-        start_lba: 0,
-        sector_count: 600,
-    };
-    let y = Extent {
-        start_lba: 10_000,
-        sector_count: 900,
-    };
+    let x = parts::extent(0, 600);
+    let y = parts::extent(10_000, 900);
     let mut reader = EndlessReader { served: 0 };
     let mut cache = ForcedProbeCache::new();
 
@@ -564,10 +517,7 @@ fn overlapping_extent_lists_read_each_clip_once() {
 
     // And a list that mixes a known extent with a NEW one reads only the new
     // one.
-    let z = Extent {
-        start_lba: 50_000,
-        sector_count: 300,
-    };
+    let z = parts::extent(50_000, 300);
     let mut mixed = pgs_title(pid, true);
     mixed.extents = vec![x, z];
     probe_and_set_forced(&mut reader, &mut mixed, &mut cache, None);
@@ -582,10 +532,7 @@ fn overlapping_extent_lists_read_each_clip_once() {
 // extra track, not silently keep its vendor flag.
 #[test]
 fn extra_pgs_track_over_known_extents_is_still_probed() {
-    let ext = Extent {
-        start_lba: 0,
-        sector_count: 600,
-    };
+    let ext = parts::extent(0, 600);
     let mut reader = EndlessReader { served: 0 };
     let mut cache = ForcedProbeCache::new();
 
@@ -599,12 +546,9 @@ fn extra_pgs_track_over_known_extents_is_still_probed() {
     let mut two_tracks = pgs_title(0x1200, true);
     two_tracks.extents = vec![ext];
     two_tracks.streams.push(Stream::Subtitle(SubtitleStream {
-        pid: 0x1201,
-        codec: Codec::Pgs,
         language: "fra".into(),
         forced: true,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
+        ..parts::subtitle_stream(0x1201, Codec::Pgs)
     }));
     probe_and_set_forced(&mut reader, &mut two_tracks, &mut cache, None);
     assert!(
@@ -657,10 +601,7 @@ fn probe_reads_stay_on_aacs_unit_boundaries() {
         bases: Vec::new(),
     };
     let mut title = pgs_title(pid, true);
-    title.extents = vec![Extent {
-        start_lba: base,
-        sector_count: CHUNK_SECTORS as u32 * 3,
-    }];
+    title.extents = vec![parts::extent(base, CHUNK_SECTORS as u32 * 3)];
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
 
     assert_eq!(
@@ -713,10 +654,7 @@ fn short_reads_do_not_skip_sectors() {
         served: Vec::new(),
     };
     let mut title = pgs_title(pid, true);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: count,
-    }];
+    title.extents = vec![parts::extent(0, count)];
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
 
     // The served ranges must cover the extent with NO GAP. A residue re-read
@@ -750,10 +688,7 @@ fn short_reads_stay_on_aacs_unit_boundaries() {
         served: Vec::new(),
     };
     let mut title = pgs_title(pid, true);
-    title.extents = vec![Extent {
-        start_lba: base,
-        sector_count: count,
-    }];
+    title.extents = vec![parts::extent(base, count)];
     let mut cache = ForcedProbeCache::new();
     probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
 
@@ -788,10 +723,7 @@ fn a_source_below_one_aligned_unit_stops_instead_of_spinning() {
         served: Vec::new(),
     };
     let mut title = pgs_title(pid, true);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: CHUNK_SECTORS as u32,
-    }];
+    title.extents = vec![parts::extent(0, CHUNK_SECTORS as u32)];
     let mut cache = ForcedProbeCache::new();
     probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
 
@@ -817,17 +749,10 @@ fn non_pgs_subtitle_codec_is_excluded_from_the_probe() {
     let mut reader = EndlessReader { served: 0 };
     let mut title = pgs_title(0x1200, true);
     title.streams = vec![Stream::Subtitle(SubtitleStream {
-        pid: 0x1200,
-        codec: Codec::DvdSub,
-        language: "eng".into(),
         forced: true,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
+        ..parts::subtitle_stream(0x1200, Codec::DvdSub)
     })];
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: u32::MAX,
-    }];
+    title.extents = vec![parts::extent(0, u32::MAX)];
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
     assert_eq!(
         reader.served, 0,
@@ -845,10 +770,7 @@ fn stalled_retries_stop_at_exactly_the_limit() {
         served: Vec::new(),
     };
     let mut title = pgs_title(pid, true);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: CHUNK_SECTORS as u32,
-    }];
+    title.extents = vec![parts::extent(0, CHUNK_SECTORS as u32)];
     let mut cache = ForcedProbeCache::new();
     probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
 
@@ -1078,20 +1000,13 @@ impl SectorSource for SyntheticClipReader {
 
 /// A feature-length clip: ~4 GB, one extent.
 fn feature_extent() -> Extent {
-    Extent {
-        start_lba: 0,
-        sector_count: 2_000_000,
-    }
+    parts::extent(0, 2_000_000)
 }
 
 fn subtitle_stream(pid: u16, forced: bool) -> Stream {
     Stream::Subtitle(SubtitleStream {
-        pid,
-        codec: Codec::Pgs,
-        language: "eng".into(),
         forced,
-        qualifier: LabelQualifier::None,
-        codec_data: None,
+        ..parts::subtitle_stream(pid, Codec::Pgs)
     })
 }
 
@@ -1206,10 +1121,7 @@ fn the_budget_is_spread_across_the_extent() {
 #[test]
 fn a_settled_track_buys_no_further_reads() {
     let pid = 0x1200u16;
-    let known = Extent {
-        start_lba: 0,
-        sector_count: 1,
-    };
+    let known = parts::extent(0, 1);
     let mut cache = ForcedProbeCache::new();
     let mut reader = TsReader {
         data: ts_stream(pid, &pcs_display(false)),
@@ -1228,13 +1140,7 @@ fn a_settled_track_buys_no_further_reads() {
     // the new clip could teach: not one sector of it may be read.
     let mut endless = EndlessReader { served: 0 };
     let mut second = pgs_title(pid, false);
-    second.extents = vec![
-        known,
-        Extent {
-            start_lba: 500_000,
-            sector_count: u32::MAX,
-        },
-    ];
+    second.extents = vec![known, parts::extent(500_000, u32::MAX)];
     probe_and_set_forced(&mut endless, &mut second, &mut cache, None);
     assert_eq!(
         endless.served, 0,
@@ -1248,14 +1154,8 @@ fn a_settled_track_buys_no_further_reads() {
 #[test]
 fn a_thin_sample_is_not_replayed_to_a_playlist_that_would_read_more() {
     let pid = 0x1200u16;
-    let clip = Extent {
-        start_lba: 0,
-        sector_count: 1_200_000,
-    };
-    let filler = Extent {
-        start_lba: 2_000_000,
-        sector_count: 3_600_000,
-    };
+    let clip = parts::extent(0, 1_200_000);
+    let filler = parts::extent(2_000_000, 3_600_000);
     // What each playlist's plan covers of `clip`: the four-extent playlist
     // gets a quarter of the budget for it, the single-extent one gets all of
     // it — so the second reads far more of the same clip.
@@ -1573,10 +1473,7 @@ fn cached_evidence_answers_only_what_its_coverage_supports() {
 #[test]
 fn re_reading_one_extent_merges_its_memo_instead_of_doubling_it() {
     let pid = 0x1200u16;
-    let ext = Extent {
-        start_lba: 0,
-        sector_count: 1,
-    };
+    let ext = parts::extent(0, 1);
     // One display set; the track never settles, so the second entry is read too.
     let mut reader = SyntheticClipReader::new(vec![TrackShape {
         pid,
@@ -1617,10 +1514,7 @@ fn the_last_display_set_of_a_run_is_not_thrown_away() {
         forced: true,
     }]);
     let mut title = pgs_title(pid, false);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 6,
-    }];
+    title.extents = vec![parts::extent(0, 6)];
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
     assert!(
         forced_flag(&title, pid),
@@ -1687,10 +1581,7 @@ fn a_window_past_the_top_of_the_lba_space_is_not_wrapped() {
     }
     let start = u32::MAX - 10;
     let mut title = pgs_title(0x1200, false);
-    title.extents = vec![Extent {
-        start_lba: start,
-        sector_count: 2_000_000,
-    }];
+    title.extents = vec![parts::extent(start, 2_000_000)];
     let mut reader = LbaLog(Vec::new());
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
     assert!(
@@ -1718,10 +1609,7 @@ fn a_complete_read_may_still_promote_from_one_display_set() {
         forced: true,
     }]);
     let mut title = pgs_title(pid, false);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 6,
-    }];
+    title.extents = vec![parts::extent(0, 6)];
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
     assert!(forced_flag(&title, pid), "nothing was left unread");
 }
@@ -1732,14 +1620,8 @@ fn a_complete_read_may_still_promote_from_one_display_set() {
 fn exhausted_on_one_extent_does_not_skip_a_later_extent_owing_another_track() {
     let (x, y) = (0x1200u16, 0x1201u16);
     // A spans several read chunks so X settles mid-extent.
-    let a = Extent {
-        start_lba: 0,
-        sector_count: 3000,
-    };
-    let b = Extent {
-        start_lba: 4002,
-        sector_count: 30,
-    };
+    let a = parts::extent(0, 3000);
+    let b = parts::extent(4002, 30);
     let shape = |pid, first_sector, count, forced| TrackShape {
         pid,
         first_sector,
@@ -1774,10 +1656,7 @@ fn exhausted_on_one_extent_does_not_skip_a_later_extent_owing_another_track() {
 #[test]
 fn a_cancelled_probe_asserts_nothing_from_its_cache() {
     let pid = 0x1200u16;
-    let one_sector = vec![Extent {
-        start_lba: 0,
-        sector_count: 1,
-    }];
+    let one_sector = vec![parts::extent(0, 1)];
     let mut reader = TsReader {
         data: ts_stream(pid, &pcs_display(true)),
         pos: 0,
@@ -1806,12 +1685,7 @@ fn a_cancelled_probe_asserts_nothing_from_its_cache() {
 #[test]
 fn extents_that_need_the_same_tracks_share_one_list() {
     let pids: Vec<u16> = (0x1200..0x1300).collect();
-    let extents: Vec<Extent> = (0..1000)
-        .map(|i| Extent {
-            start_lba: i * 10,
-            sector_count: 1,
-        })
-        .collect();
+    let extents: Vec<Extent> = (0..1000).map(|i| parts::extent(i * 10, 1)).collect();
     let mut cache = ForcedProbeCache::new();
     // Track 0x1200 is known for extent 500 already.
     let known = CachedEvidence {
@@ -1912,12 +1786,7 @@ fn a_title_of_many_extents_is_sampled_to_its_end() {
     };
     let mut reader = SyntheticClipReader::new(vec![shape(0, true), shape(200, false)]);
     let mut title = pgs_title(pid, false);
-    title.extents = (0..300)
-        .map(|i| Extent {
-            start_lba: i * 3000,
-            sector_count: 3000,
-        })
-        .collect();
+    title.extents = (0..300).map(|i| parts::extent(i * 3000, 3000)).collect();
     probe_and_set_forced(&mut reader, &mut title, &mut ForcedProbeCache::new(), None);
     assert!(reader.reads.iter().any(|&(lba, _)| lba >= 200 * 3000));
     assert!(!forced_flag(&title, pid));
@@ -1942,10 +1811,7 @@ fn a_and_b_title(sector_count: u32) -> DiscTitle {
     let mut title = pgs_title(0x1200, true);
     title.streams.push(subtitle_stream(0x1201, false));
     title.codec_privates.push(None);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count,
-    }];
+    title.extents = vec![parts::extent(0, sector_count)];
     title
 }
 
@@ -2021,10 +1887,7 @@ fn a_run_cut_inside_an_extent_is_not_memoised() {
             halt: halt.clone(),
         };
         let mut title = pgs_title(0x1201, false);
-        title.extents = vec![Extent {
-            start_lba: 0,
-            sector_count: 4000,
-        }];
+        title.extents = vec![parts::extent(0, 4000)];
         let mut cache = ForcedProbeCache::new();
         probe_and_set_forced(&mut reader, &mut title, &mut cache, halt.as_ref());
         assert!(!forced_flag(&title, 0x1201));
@@ -2059,10 +1922,7 @@ fn occasional_empty_reads_do_not_end_the_probe() {
         calls: 0,
     };
     let mut title = pgs_title(0x1201, false);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 6 * 1023,
-    }];
+    title.extents = vec![parts::extent(0, 6 * 1023)];
     let mut cache = ForcedProbeCache::new();
     probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
     assert!(forced_flag(&title, 0x1201));
@@ -2071,14 +1931,8 @@ fn occasional_empty_reads_do_not_end_the_probe() {
 
 #[test]
 fn a_smaller_playlist_over_a_probed_clip_does_not_read_it_again() {
-    let clip = Extent {
-        start_lba: 0,
-        sector_count: 1_200_000,
-    };
-    let extra = Extent {
-        start_lba: 2_000_000,
-        sector_count: 100_000,
-    };
+    let clip = parts::extent(0, 1_200_000);
+    let extra = parts::extent(2_000_000, 100_000);
     let mut reader = EndlessReader { served: 0 };
     let mut cache = ForcedProbeCache::new();
     let mut both = pgs_title(0x1200, true);
@@ -2123,10 +1977,7 @@ impl SectorSource for BadSector {
 
 fn over_one_extent(pid: u16, sector_count: u32) -> DiscTitle {
     let mut title = pgs_title(pid, false);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count,
-    }];
+    title.extents = vec![parts::extent(0, sector_count)];
     title
 }
 
@@ -2153,10 +2004,7 @@ fn a_damaged_clip_is_not_read_again_for_every_playlist() {
 // Two 1.2 M-sector extents halve the first's budget: its windows move off `bad`.
 #[test]
 fn a_title_whose_windows_miss_the_bad_run_still_gets_its_verdict() {
-    let clip = Extent {
-        start_lba: 0,
-        sector_count: 1_200_000,
-    };
+    let clip = parts::extent(0, 1_200_000);
     let long = plan_windows(clip.sector_count, PROBE_BUDGET_SECTORS);
     let short = plan_windows(clip.sector_count, PROBE_BUDGET_SECTORS / 2);
     let bad = long[1].offset + 2_000;
@@ -2182,10 +2030,9 @@ fn a_title_whose_windows_miss_the_bad_run_still_gets_its_verdict() {
         probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
     }
     let mut longer = over_one_extent(0x1200, clip.sector_count);
-    longer.extents.push(Extent {
-        start_lba: 2_000_000,
-        sector_count: clip.sector_count,
-    });
+    longer
+        .extents
+        .push(parts::extent(2_000_000, clip.sector_count));
     probe_and_set_forced(&mut reader, &mut longer, &mut cache, None);
     assert!(forced_flag(&longer, 0x1200));
 }
@@ -2223,10 +2070,7 @@ fn a_thin_entry_does_not_keep_a_wrong_forced_label() {
     let mut reader = SyntheticClipReader::new(tracks);
     let mut cache = ForcedProbeCache::new();
     let mut first = pgs_title(0x1200, false);
-    first.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 12_000,
-    }];
+    first.extents = vec![parts::extent(0, 12_000)];
     probe_and_set_forced(&mut reader, &mut first, &mut cache, None);
     assert!(cache[&(0, 12_000, 0x1200)].evidence.displays < 8);
 
@@ -2259,10 +2103,7 @@ fn labelled_title(label: u16, others: &[u16], extents: u32) -> DiscTitle {
         t.codec_privates.push(None);
     }
     t.extents = (0..extents)
-        .map(|i| Extent {
-            start_lba: i * 1_000_000,
-            sector_count: 1_000_000,
-        })
+        .map(|i| parts::extent(i * 1_000_000, 1_000_000))
         .collect();
     t
 }
@@ -2449,12 +2290,7 @@ fn a_stalled_read_counts_its_display_sets_once() {
 #[test]
 fn the_lists_of_a_plan_are_bounded() {
     let pids: Vec<u16> = (0x1200..0x1A00).collect();
-    let extents: Vec<Extent> = (0..1500)
-        .map(|i| Extent {
-            start_lba: i * 10,
-            sector_count: 1,
-        })
-        .collect();
+    let extents: Vec<Extent> = (0..1500).map(|i| parts::extent(i * 10, 1)).collect();
     let mut cache = ForcedProbeCache::new();
     // Every other extent knows one track of its own, so neighbours need different lists.
     for i in (0..extents.len()).step_by(2) {
@@ -2492,10 +2328,7 @@ fn decoy_titles_over_one_clip_share_a_budget() {
     let mut cache = ForcedProbeCache::new();
     for i in 0..40 {
         let mut title = pgs_title(0x1200, false);
-        title.extents = vec![Extent {
-            start_lba: 3 * i,
-            sector_count: 20_000,
-        }];
+        title.extents = vec![parts::extent(3 * i, 20_000)];
         probe_and_set_forced(&mut reader, &mut title, &mut cache, None);
     }
     assert!(reader.served <= 400_000, "{}", reader.served);
@@ -2508,10 +2341,7 @@ fn a_play_all_title_does_not_spend_the_repeat_budget() {
     set.forced = true;
     let mut reader = SyntheticClipReader::new(vec![set]);
     // Whole aligned units, so the sets of every clip lie on its packet grid.
-    let clip = |i: u32| Extent {
-        start_lba: i * 999_999,
-        sector_count: 999_999,
-    };
+    let clip = |i: u32| parts::extent(i * 999_999, 999_999);
     let mut cache = ForcedProbeCache::new();
     let mut play_all = pgs_title(0x1200, false);
     play_all.extents = (0..4).map(clip).collect();
@@ -2584,10 +2414,7 @@ fn the_pair_cap_counts_every_title_of_a_scan() {
     let title = |first: u32| {
         let mut t = labelled_title(LABELLED, &others, 150);
         for (i, e) in (0u32..).zip(&mut t.extents) {
-            *e = Extent {
-                start_lba: first + 3 * i,
-                sector_count: 3,
-            };
+            *e = parts::extent(first + 3 * i, 3);
         }
         t
     };

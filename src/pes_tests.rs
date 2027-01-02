@@ -1,17 +1,14 @@
 use super::*;
 use crate::disc::DiscTitle;
+use crate::test_util::parts::pes_frame;
 
 fn make_frame(track: usize, pts: i64) -> PesFrame {
-    PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
+    pes_frame(
         track,
         pts,
-        keyframe: track == 0 && pts == 0,
-        data: vec![track as u8, (pts & 0xff) as u8, 0xAA],
-        duration_ns: None,
-    }
+        track == 0 && pts == 0,
+        vec![track as u8, (pts & 0xff) as u8, 0xAA],
+    )
 }
 
 /// Minimal in-memory `Stream` for trait-shape tests. `read` replays
@@ -199,14 +196,8 @@ fn counting_stream_counts_successful_writes() {
 fn serialize_wire_format_matches_spec() {
     // Wire format: [track(1)][pts_le(8)][keyframe(1)][duration_le(8)][len_le(4)][data...]
     let frame = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 2,
-        pts: 0x0102030405060708_i64,
-        keyframe: true,
-        data: vec![0xAA, 0xBB, 0xCC],
         duration_ns: Some(0xDEADBEEF_u64),
+        ..pes_frame(2, 0x0102030405060708_i64, true, vec![0xAA, 0xBB, 0xCC])
     };
     let mut buf = Vec::new();
     frame.serialize(&mut buf).unwrap();
@@ -247,16 +238,7 @@ fn serialize_wire_format_matches_spec() {
 /// Mutation: encoding keyframe as `!self.keyframe` flips the flag on the wire.
 #[test]
 fn serialize_keyframe_false_encodes_as_zero() {
-    let frame = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: false,
-        data: vec![1],
-        duration_ns: None,
-    };
+    let frame = pes_frame(0, 0, false, vec![1]);
     let mut buf = Vec::new();
     frame.serialize(&mut buf).unwrap();
     // Byte 9 is the keyframe byte.
@@ -271,30 +253,12 @@ fn serialize_keyframe_false_encodes_as_zero() {
 /// Mutation: casting track to u8 with truncation silently drops the high bit.
 #[test]
 fn serialize_track_255_is_ok_track_256_is_err() {
-    let ok_frame = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 255,
-        pts: 0,
-        keyframe: false,
-        data: vec![],
-        duration_ns: None,
-    };
+    let ok_frame = pes_frame(255, 0, false, vec![]);
     let mut buf = Vec::new();
     ok_frame.serialize(&mut buf).unwrap();
     assert_eq!(buf[0], 255, "track 255 must serialize to 0xFF");
 
-    let too_large = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 256,
-        pts: 0,
-        keyframe: false,
-        data: vec![],
-        duration_ns: None,
-    };
+    let too_large = pes_frame(256, 0, false, vec![]);
     let mut buf2 = Vec::new();
     assert!(
         too_large.serialize(&mut buf2).is_err(),
@@ -307,16 +271,7 @@ fn serialize_track_255_is_ok_track_256_is_err() {
 #[test]
 fn deserialize_round_trips_pts_boundaries() {
     for pts in [0_i64, i64::MAX, i64::MIN] {
-        let frame = PesFrame {
-            discard_padding_ns: 0,
-            coding: None,
-            source: None,
-            track: 0,
-            pts,
-            keyframe: false,
-            data: vec![1],
-            duration_ns: None,
-        };
+        let frame = pes_frame(0, pts, false, vec![1]);
         let mut buf = Vec::new();
         frame.serialize(&mut buf).unwrap();
         let mut cursor = std::io::Cursor::new(buf);
@@ -330,16 +285,7 @@ fn deserialize_round_trips_pts_boundaries() {
 /// Mutation: treating len=0 as EOF condition instead of a valid frame drops them.
 #[test]
 fn deserialize_accepts_zero_length_data() {
-    let frame = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 3,
-        pts: 99,
-        keyframe: false,
-        data: vec![],
-        duration_ns: None,
-    };
+    let frame = pes_frame(3, 99, false, vec![]);
     let mut buf = Vec::new();
     frame.serialize(&mut buf).unwrap();
     let mut cursor = std::io::Cursor::new(buf);
@@ -357,16 +303,7 @@ fn deserialize_accepts_zero_length_data() {
 #[test]
 fn deserialize_duration_ns_roundtrips() {
     // None encodes as u64::MAX sentinel and decodes back to None.
-    let frame_none = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: false,
-        data: vec![1, 2, 3],
-        duration_ns: None,
-    };
+    let frame_none = pes_frame(0, 0, false, vec![1, 2, 3]);
     let mut buf = Vec::new();
     frame_none.serialize(&mut buf).unwrap();
     let mut cursor = std::io::Cursor::new(buf);
@@ -378,14 +315,8 @@ fn deserialize_duration_ns_roundtrips() {
 
     // Some(0) must survive — 0 is a valid zero-length duration, not the sentinel.
     let frame_zero = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 1,
-        pts: 1000,
-        keyframe: false,
-        data: vec![4, 5],
         duration_ns: Some(0),
+        ..pes_frame(1, 1000, false, vec![4, 5])
     };
     let mut buf2 = Vec::new();
     frame_zero.serialize(&mut buf2).unwrap();
@@ -399,14 +330,8 @@ fn deserialize_duration_ns_roundtrips() {
 
     // Some(N) for a typical PGS duration (~3 seconds).
     let frame_n = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 2,
-        pts: 5_000_000_000,
-        keyframe: false,
-        data: vec![6],
         duration_ns: Some(3_000_000_000),
+        ..pes_frame(2, 5_000_000_000, false, vec![6])
     };
     let mut buf3 = Vec::new();
     frame_n.serialize(&mut buf3).unwrap();
@@ -424,26 +349,8 @@ fn deserialize_duration_ns_roundtrips() {
 ///           the second frame's header offset.
 #[test]
 fn deserialize_two_sequential_frames() {
-    let f1 = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 100,
-        keyframe: true,
-        data: vec![1, 2],
-        duration_ns: None,
-    };
-    let f2 = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 1,
-        pts: 200,
-        keyframe: false,
-        data: vec![3, 4, 5],
-        duration_ns: None,
-    };
+    let f1 = pes_frame(0, 100, true, vec![1, 2]);
+    let f2 = pes_frame(1, 200, false, vec![3, 4, 5]);
     let mut buf = Vec::new();
     f1.serialize(&mut buf).unwrap();
     f2.serialize(&mut buf).unwrap();
@@ -465,26 +372,8 @@ fn deserialize_two_sequential_frames() {
 /// Mutation: resetting written to 0 on each write loses the running total.
 #[test]
 fn counting_stream_accumulates_across_multiple_writes() {
-    let f1 = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: false,
-        data: vec![1, 2, 3],
-        duration_ns: None,
-    };
-    let f2 = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 1,
-        keyframe: false,
-        data: vec![4, 5],
-        duration_ns: None,
-    };
+    let f1 = pes_frame(0, 0, false, vec![1, 2, 3]);
+    let f2 = pes_frame(0, 1, false, vec![4, 5]);
     let mut cs = CountingStream::new(Box::new(MockStream::new(Vec::new())));
     cs.write(&f1).unwrap();
     cs.write(&f2).unwrap();
@@ -501,14 +390,8 @@ fn large_multi_chunk_frame_assembles_correctly() {
     let size = 2 * 1024 * 1024 + 12_345;
     let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
     let frame = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 7,
-        pts: 42,
-        keyframe: true,
-        data: payload.clone(),
         duration_ns: Some(5),
+        ..pes_frame(7, 42, true, payload.clone())
     };
     let mut buf = Vec::new();
     frame.serialize(&mut buf).expect("serialize large frame");

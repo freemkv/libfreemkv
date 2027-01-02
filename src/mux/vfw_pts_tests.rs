@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::pes_frame;
 
 // 1/24 s in ns: the frame period of the fixtures.
 const T: i64 = 41_666_667;
@@ -13,16 +14,7 @@ const P: u8 = 0x00;
 const B: u8 = 0x80;
 
 fn frame(track: usize, pts: i64, data: Vec<u8>) -> PesFrame {
-    PesFrame {
-        track,
-        pts,
-        keyframe: false,
-        data,
-        duration_ns: None,
-        discard_padding_ns: 0,
-        source: None,
-        coding: None,
-    }
+    pes_frame(track, pts, false, data)
 }
 
 fn drain(v: &mut VfwPts) -> Vec<(usize, i64)> {

@@ -2,20 +2,15 @@ use super::*;
 use crate::disc::{
     Codec, ColorSpace, ContentFormat, FrameRate, HdrFormat, Resolution, VideoStream,
 };
+use crate::test_util::parts::video_stream;
 
 fn video_title(codec: Codec, res: Resolution, fr: FrameRate, cs: ColorSpace) -> DiscTitle {
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStream::Video(VideoStream {
-        pid: 0x1011,
-        codec,
         resolution: res,
         frame_rate: fr,
-        hdr: HdrFormat::Sdr,
         color_space: cs,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, codec)
     })];
     t.content_format = ContentFormat::BdTs;
     t
@@ -101,16 +96,11 @@ fn colour_maps_cicp_code_points() {
 fn fvi_colour_follows_hdr_and_measured_cicp() {
     use crate::disc::MeasuredCicp;
     let mk = |hdr: HdrFormat, cs: ColorSpace, cicp: Option<MeasuredCicp>| VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
-        frame_rate: FrameRate::F23_976,
         hdr,
         color_space: cs,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
         measured_cicp: cicp,
+        ..video_stream(0x1011, Codec::Hevc)
     };
 
     // HDR10 BT.2020 with NO measured CICP → PQ transfer (16), NOT SDR 14.

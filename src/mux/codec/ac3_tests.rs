@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::pes_packet;
 
 fn make_ac3_frame(fscod: u8, frmsizecod: u8) -> Vec<u8> {
     let size = AC3_FRAME_SIZES[frmsizecod as usize][fscod as usize] * 2;
@@ -26,14 +27,7 @@ fn finalize_ac3_crc(frame: &mut [u8]) {
 #[test]
 fn parse_empty_pes() {
     let mut parser = Ac3Parser::new();
-    let pes = PesPacket {
-        source: None,
-        pid: 0,
-        pts: None,
-        dts: None,
-        data: vec![],
-        discontinuity: false,
-    };
+    let pes = pes_packet(0, None, vec![]);
     assert!(parser.parse(&pes).is_empty());
 }
 
@@ -41,14 +35,7 @@ fn parse_empty_pes() {
 fn parse_single_frame() {
     let mut parser = Ac3Parser::new();
     let frame_data = make_ac3_frame(0, 2); // 48kHz, 80 words = 160 bytes
-    let pes = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data: frame_data.clone(),
-        discontinuity: false,
-    };
+    let pes = pes_packet(0, Some(90000), frame_data.clone());
     let frames = parser.parse(&pes);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].data.len(), 160);
@@ -61,26 +48,12 @@ fn parse_frame_spanning_two_pes() {
     let mid = 80;
 
     // First PES: first half of frame
-    let pes1 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data: frame_data[..mid].to_vec(),
-        discontinuity: false,
-    };
+    let pes1 = pes_packet(0, Some(90000), frame_data[..mid].to_vec());
     let frames1 = parser.parse(&pes1);
     assert!(frames1.is_empty(), "partial frame should not emit");
 
     // Second PES: second half
-    let pes2 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(93000),
-        dts: None,
-        data: frame_data[mid..].to_vec(),
-        discontinuity: false,
-    };
+    let pes2 = pes_packet(0, Some(93000), frame_data[mid..].to_vec());
     let frames2 = parser.parse(&pes2);
     assert_eq!(frames2.len(), 1);
     assert_eq!(frames2[0].data.len(), 160);
@@ -95,14 +68,7 @@ fn discontinuity_drops_truncated_partial() {
     let frame_data = make_ac3_frame(0, 2); // 160 bytes, starts with 0x0B77
 
     // First PES: only the first half of a frame (no boundary marker).
-    let pes1 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data: frame_data[..80].to_vec(),
-        discontinuity: false,
-    };
+    let pes1 = pes_packet(0, Some(90000), frame_data[..80].to_vec());
     assert!(
         parser.parse(&pes1).is_empty(),
         "partial frame should not emit"
@@ -111,12 +77,8 @@ fn discontinuity_drops_truncated_partial() {
     // Concealed gap: a fresh whole frame, marked discontinuity.
     let fresh = make_ac3_frame(0, 2);
     let pes2 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(99000),
-        dts: None,
-        data: fresh.clone(),
         discontinuity: true,
+        ..pes_packet(0, Some(99000), fresh.clone())
     };
     let frames = parser.parse(&pes2);
     assert_eq!(frames.len(), 1, "exactly one clean frame across the gap");
@@ -135,38 +97,20 @@ fn empty_discontinuity_pes_still_drops_partial() {
     let frame_data = make_ac3_frame(0, 2); // 160 bytes
 
     // Partial first half buffered.
-    let pes1 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data: frame_data[..80].to_vec(),
-        discontinuity: false,
-    };
+    let pes1 = pes_packet(0, Some(90000), frame_data[..80].to_vec());
     assert!(parser.parse(&pes1).is_empty());
 
     // Empty-payload discontinuity PES: must still clear the partial.
     let gap = PesPacket {
-        source: None,
-        pid: 0,
-        pts: None,
-        dts: None,
-        data: vec![],
         discontinuity: true,
+        ..pes_packet(0, None, vec![])
     };
     assert!(parser.parse(&gap).is_empty(), "empty PES emits nothing");
 
     // A fresh whole frame (no discontinuity now): if the partial had leaked,
     // this would splice into a frankenstein; instead it emits cleanly.
     let fresh = make_ac3_frame(0, 2);
-    let pes2 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(99000),
-        dts: None,
-        data: fresh.clone(),
-        discontinuity: false,
-    };
+    let pes2 = pes_packet(0, Some(99000), fresh.clone());
     let frames = parser.parse(&pes2);
     assert_eq!(frames.len(), 1, "one clean frame, partial was dropped");
     assert_eq!(
@@ -181,14 +125,7 @@ fn skip_garbage_before_sync() {
     let frame_data = make_ac3_frame(0, 2);
     let mut data = vec![0xDE, 0xAD, 0xBE, 0xEF]; // garbage
     data.extend_from_slice(&frame_data);
-    let pes = PesPacket {
-        source: None,
-        pid: 0,
-        pts: None,
-        dts: None,
-        data,
-        discontinuity: false,
-    };
+    let pes = pes_packet(0, None, data);
     let frames = parser.parse(&pes);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].data.len(), 160);
@@ -205,28 +142,14 @@ fn sync_word_split_across_pes_is_preserved() {
     // PES 1: a complete frame, then a single 0x0B (first half of next sync).
     let mut pes1_data = frame_data.clone();
     pes1_data.push(0x0B);
-    let pes1 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data: pes1_data,
-        discontinuity: false,
-    };
+    let pes1 = pes_packet(0, Some(90000), pes1_data);
     let frames1 = parser.parse(&pes1);
     assert_eq!(frames1.len(), 1, "first complete frame emitted");
 
     // PES 2: 0x77 (second half of sync) + rest of the second frame.
     let mut pes2_data = vec![0x77];
     pes2_data.extend_from_slice(&frame_data[2..]);
-    let pes2 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(93000),
-        dts: None,
-        data: pes2_data,
-        discontinuity: false,
-    };
+    let pes2 = pes_packet(0, Some(93000), pes2_data);
     let frames2 = parser.parse(&pes2);
     assert_eq!(frames2.len(), 1, "split-sync frame must be recovered");
     assert_eq!(frames2[0].data.len(), 160);
@@ -244,14 +167,7 @@ fn buffer_stays_bounded_across_many_garbage_pes() {
         if i % 3 == 0 {
             *data.last_mut().unwrap() = 0x0B;
         }
-        let pes = PesPacket {
-            source: None,
-            pid: 0,
-            pts: None,
-            dts: None,
-            data,
-            discontinuity: false,
-        };
+        let pes = pes_packet(0, None, data);
         let frames = parser.parse(&pes);
         assert!(frames.is_empty());
         assert!(
@@ -273,14 +189,7 @@ fn split_sync_below_cap_is_still_retained() {
     // complete the syncword.
     let mut parser = Ac3Parser::new();
     let data = vec![0x00, 0x00, 0x0B];
-    let pes = PesPacket {
-        source: None,
-        pid: 0,
-        pts: None,
-        dts: None,
-        data,
-        discontinuity: false,
-    };
+    let pes = pes_packet(0, None, data);
     assert!(parser.parse(&pes).is_empty());
     assert_eq!(
         parser.acc.as_slice(),
@@ -315,14 +224,7 @@ fn flush_carries_running_pts_from_partial_tail() {
     let frame_data = make_ac3_frame(0, 2);
     let mut data = frame_data.clone();
     data.extend_from_slice(&frame_data[..40]); // partial frame 2 held
-    let pes = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data,
-        discontinuity: false,
-    };
+    let pes = pes_packet(0, Some(90000), data);
     let f = parser.parse(&pes);
     assert_eq!(f.len(), 1, "frame 1 emitted in parse");
     let dur = f[0].duration_ns.unwrap() as i64;
@@ -348,14 +250,7 @@ fn per_frame_pts_increments_within_one_pes() {
     let frame_data = make_ac3_frame(0, 2); // 48kHz, 1536 samples
     let mut data = frame_data.clone();
     data.extend_from_slice(&frame_data);
-    let pes = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data,
-        discontinuity: false,
-    };
+    let pes = pes_packet(0, Some(90000), data);
     let f = parser.parse(&pes);
     assert_eq!(f.len(), 2);
     assert_eq!(f[0].pts_ns, pts_to_ns(90000), "frame 0 uses PES base PTS");
@@ -392,14 +287,7 @@ fn eac3_subheader_sized_frame_is_rejected() {
     // resyncs past the junk and still emits the valid frame.
     let good = make_ac3_frame(0, 2);
     data.extend_from_slice(&good);
-    let pes = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data,
-        discontinuity: false,
-    };
+    let pes = pes_packet(0, Some(90000), data);
     let frames = parser.parse(&pes);
     assert_eq!(frames.len(), 1, "only the real AC-3 frame is emitted");
     assert_eq!(frames[0].data.len(), 160);
@@ -1083,14 +971,7 @@ fn eac3_access_unit_split_across_pes_is_grouped() {
 
     let mut d1 = indep.clone();
     d1.extend_from_slice(&dep[..40]); // dependent substream split mid-frame
-    let pes1 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data: d1,
-        discontinuity: false,
-    };
+    let pes1 = pes_packet(0, Some(90000), d1);
     assert!(
         parser.parse(&pes1).is_empty(),
         "AU held: its dependent substream may continue in the next PES"
@@ -1128,14 +1009,7 @@ fn eac3_dependent_syncword_split_across_pes_still_groups() {
 
     let mut d1 = indep.clone();
     d1.push(0x0B);
-    let pes1 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data: d1,
-        discontinuity: false,
-    };
+    let pes1 = pes_packet(0, Some(90000), d1);
     assert!(
         parser.parse(&pes1).is_empty(),
         "AU held, lone 0x0B retained"
@@ -1143,14 +1017,7 @@ fn eac3_dependent_syncword_split_across_pes_still_groups() {
 
     let mut d2 = vec![0x77];
     d2.extend_from_slice(&dep[2..]);
-    let pes2 = PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(92880),
-        dts: None,
-        data: d2,
-        discontinuity: false,
-    };
+    let pes2 = pes_packet(0, Some(92880), d2);
     assert!(
         parser.parse(&pes2).is_empty(),
         "still held: no next independent substream yet"
@@ -1438,14 +1305,7 @@ fn an_oversized_held_access_unit_is_dropped_with_its_held_state() {
 
 // helper: PES with a generic pts for E-AC-3 tests
 fn make_eac3_pes(data: Vec<u8>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(90000),
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0, Some(90000), data)
 }
 
 /// An access unit that began in an earlier packet keeps THAT packet's
@@ -1457,12 +1317,8 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
     let frame = make_ac3_frame(0, 4);
 
     let mut p1 = PesPacket {
-        pid: 0x1100,
-        pts: Some(90_000),
-        dts: None,
-        data: frame[..frame.len() / 2].to_vec(),
         source: Some(crate::pes::SourcePos::at_byte(1_000)),
-        discontinuity: false,
+        ..pes_packet(0x1100, Some(90_000), frame[..frame.len() / 2].to_vec())
     };
     p1.data.truncate(frame.len() / 2);
     assert!(parser.parse(&p1).is_empty(), "partial frame held");
@@ -1470,12 +1326,8 @@ fn an_access_unit_carries_the_source_of_the_packet_it_began_in() {
     let mut rest = frame[frame.len() / 2..].to_vec();
     rest.extend_from_slice(&make_ac3_frame(0, 4));
     let p2 = PesPacket {
-        pid: 0x1100,
-        pts: Some(180_000),
-        dts: None,
-        data: rest,
         source: Some(crate::pes::SourcePos::at_byte(9_000)),
-        discontinuity: false,
+        ..pes_packet(0x1100, Some(180_000), rest)
     };
     let frames = parser.parse(&p2);
     assert!(!frames.is_empty(), "the completed unit is emitted");
@@ -1552,14 +1404,7 @@ fn a_held_access_unit_is_dropped_when_the_track_poisons_before_it_resumes() {
 fn an_access_unit_in_a_later_pes_adopts_its_pts_over_the_cadence() {
     let mut parser = Ac3Parser::new();
     let frame = make_ac3_frame(0, 4);
-    let pes = |pts: i64| PesPacket {
-        source: None,
-        pid: 0,
-        pts: Some(pts),
-        dts: None,
-        data: frame.clone(),
-        discontinuity: false,
-    };
+    let pes = |pts: i64| pes_packet(0, Some(pts), frame.clone());
     let f1 = parser.parse(&pes(90_000));
     assert_eq!(f1[0].pts_ns, pts_to_ns(90_000));
     // Cadence would put this one at 90_000 + 32 ms; the PES says 180_000.

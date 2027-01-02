@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::extent;
 
 // HD DVD: a buffer of `n` packs, an NV_PCK (CPI naming Title Key 2) every 4th from pack
 // `nav_at`, the rest audio packs encrypted per pack under `kt` (`[HD]` §4.3.2).
@@ -141,10 +142,7 @@ fn scrambled_region(len: usize) -> Vec<u8> {
 // the mux's provenance guard's precondition.
 #[test]
 fn a_forensic_read_plan_drops_units_the_full_extents_include() {
-    let full = vec![crate::disc::Extent {
-        start_lba: 1000,
-        sector_count: 60,
-    }];
+    let full = vec![extent(1000, 60)];
 
     // No forensic segment: the plan IS the extents, byte for byte, so
     // provenance stays trustworthy on an ordinary disc.
@@ -746,18 +744,8 @@ fn aacskeymap_phase_entry_for() {
 /// returns the extents unchanged, so nothing but FMTS is affected.
 #[test]
 fn read_plan_non_forensic_is_unchanged() {
-    use crate::disc::Extent;
     let us = (aacs::content::ALIGNED_UNIT_LEN / 2048) as u32; // 3
-    let ext = vec![
-        Extent {
-            start_lba: 1000,
-            sector_count: 300,
-        },
-        Extent {
-            start_lba: 5000,
-            sector_count: 60,
-        },
-    ];
+    let ext = vec![extent(1000, 300), extent(5000, 60)];
     // A non-forensic map (empty, or multi-CPS All) leaves the plan untouched.
     assert_eq!(AacsKeyMap::from_ranges(vec![]).read_plan(&ext, us), ext);
     let multi = AacsKeyMap::from_ranges(vec![(1000, 1150, 2)]);
@@ -768,42 +756,20 @@ fn read_plan_non_forensic_is_unchanged() {
 // while default content stays one coalesced sequential run.
 #[test]
 fn read_plan_forensic_reads_only_our_phase_units() {
-    use crate::disc::Extent;
     let us = (aacs::content::ALIGNED_UNIT_LEN / 2048) as u32; // 3
     // One extent, 100 units [1000, 1300). A 10-unit Even forensic segment at
     // LBA [1030, 1060): kept even units are ix 0,2,4,6,8 → LBA 1030,1036,1042,
     // 1048,1054; dropped odd units → 1033,1039,1045,1051,1057.
-    let ext = vec![Extent {
-        start_lba: 1000,
-        sector_count: 300,
-    }];
+    let ext = vec![extent(1000, 300)];
     let map = AacsKeyMap::from_ranges_phased(vec![(1030, 1060, 5, Phase::Even)]);
     let plan = map.read_plan(&ext, us);
     let expected = vec![
-        Extent {
-            start_lba: 1000,
-            sector_count: 33,
-        }, // 1000..1030 default + the ix-0 even unit at 1030
-        Extent {
-            start_lba: 1036,
-            sector_count: 3,
-        },
-        Extent {
-            start_lba: 1042,
-            sector_count: 3,
-        },
-        Extent {
-            start_lba: 1048,
-            sector_count: 3,
-        },
-        Extent {
-            start_lba: 1054,
-            sector_count: 3,
-        },
-        Extent {
-            start_lba: 1060,
-            sector_count: 240,
-        }, // default resumes, coalesced to the extent end
+        extent(1000, 33), // 1000..1030 default + the ix-0 even unit at 1030
+        extent(1036, 3),
+        extent(1042, 3),
+        extent(1048, 3),
+        extent(1054, 3),
+        extent(1060, 240), // default resumes, coalesced to the extent end
     ];
     assert_eq!(plan, expected);
     // Exactly the 5 odd units (15 sectors) are omitted; nothing else.
@@ -835,28 +801,18 @@ fn read_plan_forensic_reads_only_our_phase_units() {
 // range_start) / us` must still get the parity right for an unaligned `range_start`.
 #[test]
 fn read_plan_phase_parity_is_measured_from_an_unaligned_range_start() {
-    use crate::disc::Extent;
     let us = (aacs::content::ALIGNED_UNIT_LEN / 2048) as u32; // 3
 
     // Case A — range_start is itself unaligned (1001 % 3 == 2), so unit offsets
     // are 0, 3, 6, ... Under this shape `(lba + range_start) / us` shifts every
     // index by an ODD amount and inverts the kept half.
-    let ext = vec![Extent {
-        start_lba: 1001,
-        sector_count: 12,
-    }];
+    let ext = vec![extent(1001, 12)];
     let map = AacsKeyMap::from_ranges_phased(vec![(1001, 1013, 5, Phase::Even)]);
     assert_eq!(
         map.read_plan(&ext, us),
         vec![
-            Extent {
-                start_lba: 1001,
-                sector_count: 3
-            }, // ix 0, even
-            Extent {
-                start_lba: 1007,
-                sector_count: 3
-            }, // ix 2, even
+            extent(1001, 3), // ix 0, even
+            extent(1007, 3), // ix 2, even
         ],
         "unit index must be measured as (lba - range_start), so the kept \
              units are the even-indexed ones counting from the range start"
@@ -865,22 +821,13 @@ fn read_plan_phase_parity_is_measured_from_an_unaligned_range_start() {
     // Case B — the extent begins one unit-remainder from the range start (1001 -
     // 1000 = 1), so offsets are 1, 4, 7, 10. Here `(lba - range_start) * us`
     // inverts the halves: multiplying only preserves parity for aligned offsets.
-    let ext = vec![Extent {
-        start_lba: 1001,
-        sector_count: 12,
-    }];
+    let ext = vec![extent(1001, 12)];
     let map = AacsKeyMap::from_ranges_phased(vec![(1000, 1013, 5, Phase::Even)]);
     assert_eq!(
         map.read_plan(&ext, us),
         vec![
-            Extent {
-                start_lba: 1001,
-                sector_count: 3
-            }, // (1001-1000)/3 = 0, even
-            Extent {
-                start_lba: 1007,
-                sector_count: 3
-            }, // (1007-1000)/3 = 2, even
+            extent(1001, 3), // (1001-1000)/3 = 0, even
+            extent(1007, 3), // (1007-1000)/3 = 2, even
         ],
         "the offset must be DIVIDED by the unit size to become a unit index"
     );
@@ -890,22 +837,15 @@ fn read_plan_phase_parity_is_measured_from_an_unaligned_range_start() {
 // guard is only for a REMNANT shorter than a unit.
 #[test]
 fn read_plan_gates_the_last_whole_unit_of_an_extent_not_just_the_remnant() {
-    use crate::disc::Extent;
     let us = (aacs::content::ALIGNED_UNIT_LEN / 2048) as u32; // 3
 
     // Two whole units, no remnant. ix 0 is even (kept), ix 1 is odd (dropped)
     // and it is the LAST thing in the extent.
-    let ext = vec![Extent {
-        start_lba: 1000,
-        sector_count: 6,
-    }];
+    let ext = vec![extent(1000, 6)];
     let map = AacsKeyMap::from_ranges_phased(vec![(1000, 1006, 5, Phase::Even)]);
     assert_eq!(
         map.read_plan(&ext, us),
-        vec![Extent {
-            start_lba: 1000,
-            sector_count: 3
-        }],
+        vec![extent(1000, 3)],
         "the trailing odd-phase unit is a whole unit and must be dropped; the \
              short-tail guard is for a remnant SMALLER than a unit"
     );
@@ -913,17 +853,11 @@ fn read_plan_gates_the_last_whole_unit_of_an_extent_not_just_the_remnant() {
     // And the remnant case the guard is actually for: 4 sectors = one whole
     // unit plus a 1-sector tail. The tail is ordinary content and is kept
     // even though the unit before it was dropped.
-    let ext = vec![Extent {
-        start_lba: 1000,
-        sector_count: 4,
-    }];
+    let ext = vec![extent(1000, 4)];
     let map = AacsKeyMap::from_ranges_phased(vec![(1000, 1004, 5, Phase::Odd)]);
     assert_eq!(
         map.read_plan(&ext, us),
-        vec![Extent {
-            start_lba: 1003,
-            sector_count: 1
-        }],
+        vec![extent(1003, 1)],
         "a sub-unit remnant is ordinary content and is always read"
     );
 }

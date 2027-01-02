@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::{clip, extent};
 
 #[test]
 fn sorted_ranges_merge_overlapping_and_touching_runs() {
@@ -212,10 +213,7 @@ fn many_titles_over_many_files_keep_a_bounded_piece_list() {
     let titles: Vec<crate::disc::DiscTitle> = (0..3000u64)
         .map(|t| crate::disc::DiscTitle {
             size_bytes: t,
-            extents: vec![Extent {
-                start_lba: 0,
-                sector_count: 9000,
-            }],
+            extents: vec![extent(0, 9000)],
             ..crate::disc::DiscTitle::empty()
         })
         .collect();
@@ -241,12 +239,7 @@ fn steps_in<T>(f: impl FnOnce() -> T) -> (T, u64) {
 #[test]
 fn a_piece_holds_one_slot_per_title() {
     let titles = [crate::disc::DiscTitle {
-        extents: (0..5000)
-            .map(|i| Extent {
-                start_lba: 0,
-                sector_count: 3 + i,
-            })
-            .collect(),
+        extents: (0..5000).map(|i| extent(0, 3 + i)).collect(),
         ..crate::disc::DiscTitle::empty()
     }];
     let pieces = pieces_of(&titles, &[vec![(0, 3)]], &[0], true, None).unwrap();
@@ -259,12 +252,7 @@ fn a_piece_holds_one_slot_per_title() {
 fn nested_title_extents_cost_no_scan_per_file() {
     let titles: Vec<crate::disc::DiscTitle> = (0..400u32)
         .map(|t| crate::disc::DiscTitle {
-            extents: (0..500)
-                .map(|i| Extent {
-                    start_lba: i,
-                    sector_count: 1_000_000 - t - i,
-                })
-                .collect(),
+            extents: (0..500).map(|i| extent(i, 1_000_000 - t - i)).collect(),
             ..crate::disc::DiscTitle::empty()
         })
         .collect();
@@ -307,13 +295,9 @@ fn title_spans(extents: &[(u32, u32)], clips: &[(u64, u64)]) -> Vec<UnitSpan> {
         clips: clips
             .iter()
             .map(|&span| crate::disc::Clip {
-                marks_on_pes_clock: true,
                 feed_span: Some(span),
-                clip_id: "00001".into(),
-                in_time: 0,
-                out_time: 1,
                 duration_secs: 1.0,
-                source_packets: 0,
+                ..clip("00001", 0, 1)
             })
             .collect(),
         ..crate::disc::DiscTitle::empty()

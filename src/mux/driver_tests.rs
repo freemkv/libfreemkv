@@ -1,5 +1,7 @@
 use super::*;
 use crate::disc::DiscTitle;
+use crate::test_util::parts;
+use crate::test_util::parts::{extent, pes_frame, pes_packet, video_stream};
 
 thread_local! {
     // A sink `drive_mux` opens instead of its URL's, once (see `open_output`).
@@ -177,17 +179,8 @@ struct FakeStream {
 }
 
 fn audio_stream() -> crate::disc::Stream {
-    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
-    Stream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::Aac,
-        channels: AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
-    })
+    use crate::disc::{Codec, Stream};
+    Stream::Audio(parts::audio_stream(0x1100, Codec::Aac))
 }
 
 impl FakeStream {
@@ -217,16 +210,8 @@ impl FakeStream {
     }
     fn with_frames(mut self, n: usize) -> Self {
         for i in 0..n {
-            self.frames.push_back(PesFrame {
-                discard_padding_ns: 0,
-                track: 0,
-                pts: i as i64,
-                keyframe: true,
-                data: vec![0xAB; 100],
-                duration_ns: None,
-                source: None,
-                coding: None,
-            });
+            self.frames
+                .push_back(pes_frame(0, i as i64, true, vec![0xAB; 100]));
         }
         self
     }
@@ -319,7 +304,7 @@ impl crate::event::Events for SpyEvents {
 // metadata sink (no frames) still gets the completed title.
 #[test]
 fn truehd_labels_complete_from_the_stream_for_every_sink() {
-    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    use crate::disc::{AudioChannels, AudioStream, Codec, SampleRate, Stream};
     // format_info: top nibble 0x1 -> 96 kHz; low 13 bits 0x1F -> 7.1 (8ch); 4 substreams.
     let mut es = vec![0u8; 24];
     es[0] = 0xAA;
@@ -330,30 +315,16 @@ fn truehd_labels_complete_from_the_stream_for_every_sink() {
     let opened_with = |dest: &str| {
         let mut s = FakeStream::new(0);
         s.info.streams = vec![Stream::Audio(AudioStream {
-            pid: 0x1100,
-            codec: Codec::TrueHd,
             channels: AudioChannels::Surround51,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
             label: crate::labels::generate_audio_label(
                 &Codec::TrueHd,
                 &AudioChannels::Surround51,
                 false,
             ),
+            ..parts::audio_stream(0x1100, Codec::TrueHd)
         })];
         for pts in 0..3 {
-            s.frames.push_back(PesFrame {
-                discard_padding_ns: 0,
-                track: 0,
-                pts,
-                keyframe: true,
-                data: es.clone(),
-                duration_ns: None,
-                source: None,
-                coding: None,
-            });
+            s.frames.push_back(pes_frame(0, pts, true, es.clone()));
         }
         let seen: Arc<std::sync::Mutex<Option<DiscTitle>>> = Arc::default();
         let got = seen.clone();
@@ -389,7 +360,7 @@ fn truehd_labels_complete_from_the_stream_for_every_sink() {
 // the finished file states the feature's layout in Channels and in the track name.
 #[test]
 fn a_truehd_track_name_describes_the_feature_not_the_bumper() {
-    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    use crate::disc::{AudioChannels, AudioStream, Codec, Stream};
     let au = |format_info: u32| {
         let mut au = vec![0u8; 32];
         au[4..8].copy_from_slice(&0xF872_6FBAu32.to_be_bytes());
@@ -398,30 +369,21 @@ fn a_truehd_track_name_describes_the_feature_not_the_bumper() {
     };
     let mut s = FakeStream::new(0);
     s.info.streams = vec![Stream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::TrueHd,
         channels: AudioChannels::Surround51,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
         label: crate::labels::generate_audio_label(
             &Codec::TrueHd,
             &AudioChannels::Surround51,
             false,
         ),
+        ..parts::audio_stream(0x1100, Codec::TrueHd)
     })];
     for i in 0..80 {
-        s.frames.push_back(PesFrame {
-            discard_padding_ns: 0,
-            track: 0,
-            pts: i * 10_000_000,
-            keyframe: true,
-            data: au(if i < 20 { 1 << 15 } else { 0x1F }),
-            duration_ns: None,
-            source: None,
-            coding: None,
-        });
+        s.frames.push_back(pes_frame(
+            0,
+            i * 10_000_000,
+            true,
+            au(if i < 20 { 1 << 15 } else { 0x1F }),
+        ));
     }
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("o.mkv");
@@ -438,29 +400,14 @@ fn a_truehd_track_name_describes_the_feature_not_the_bumper() {
 
 // A never-syncing TrueHD title with `n` non-sync frames of `size` bytes each.
 fn unsynced_truehd_stream(n: usize, size: usize) -> FakeStream {
-    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    use crate::disc::{AudioChannels, AudioStream, Codec, Stream};
     let mut s = FakeStream::new(0);
     s.info.streams = vec![Stream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::TrueHd,
         channels: AudioChannels::Surround51,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..parts::audio_stream(0x1100, Codec::TrueHd)
     })];
     for pts in 0..n as i64 {
-        s.frames.push_back(PesFrame {
-            discard_padding_ns: 0,
-            track: 0,
-            pts,
-            keyframe: true,
-            data: vec![0u8; size],
-            duration_ns: None,
-            source: None,
-            coding: None,
-        });
+        s.frames.push_back(pes_frame(0, pts, true, vec![0u8; size]));
     }
     s
 }
@@ -503,17 +450,11 @@ fn the_truehd_probe_is_byte_capped() {
 }
 
 fn mp2_ext_title() -> DiscTitle {
-    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    use crate::disc::{AudioStream, Codec, Stream};
     let audio = |pid, label: &str| {
         Stream::Audio(AudioStream {
-            pid,
-            codec: Codec::Mp2,
-            channels: AudioChannels::Stereo,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
             label: label.to_string().into(),
+            ..parts::audio_stream(pid, Codec::Mp2)
         })
     };
     let mut t = DiscTitle::empty();
@@ -769,10 +710,7 @@ fn a_stop_during_the_open_is_a_halted_outcome_not_an_error() {
     let ctx = Ctx::default();
     ctx.halt.cancel();
     let title = DiscTitle {
-        extents: vec![crate::disc::Extent {
-            start_lba: 0,
-            sector_count: 16,
-        }],
+        extents: vec![extent(0, 16)],
         ..DiscTitle::empty()
     };
     let reader = crate::test_util::MemSource::new(vec![0u8; 16 * 2048]);
@@ -984,18 +922,10 @@ fn audio_pes(es: &[u8]) -> Vec<u8> {
 }
 
 fn aac_audio_title(pid: u16) -> DiscTitle {
-    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    use crate::disc::{Codec, Stream};
     let mut t = DiscTitle::empty();
-    t.streams.push(Stream::Audio(AudioStream {
-        pid,
-        codec: Codec::Aac,
-        channels: AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
-    }));
+    t.streams
+        .push(Stream::Audio(parts::audio_stream(pid, Codec::Aac)));
     t
 }
 
@@ -1015,10 +945,7 @@ fn mux_iso_reports_reader_progress_to_the_ctx() {
     std::fs::write(&iso_path, &data).expect("write iso");
 
     let mut title = aac_audio_title(0x1100);
-    title.extents = vec![crate::disc::Extent {
-        start_lba: 0,
-        sector_count: 3,
-    }];
+    title.extents = vec![extent(0, 3)];
 
     let events = CountingEvents::new(3 * 2048);
     let opts = MuxOptions {
@@ -1140,14 +1067,10 @@ fn aacs_session_disc(title: DiscTitle) -> crate::disc::Disc {
 fn mux_session_missing_reader_is_clean_error_not_panic() {
     // A live mux spawns the prefetch producer, a Drive holder.
     let _serial = crate::sector::prefetched::holder_test_lock();
-    use crate::disc::Extent;
     use crate::session::DiscSession;
 
     let mut title = aac_audio_title(0x1100);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 3,
-    }];
+    title.extents = vec![extent(0, 3)];
     let disc = aacs_session_disc(title);
     // reader: None — never staged.
     let mut session = DiscSession::from_parts_for_test(Some(disc), None);
@@ -1209,7 +1132,6 @@ fn finalize_failed_forces_incomplete_outcome() {
 fn mux_session_out_of_range_title_is_clean_error_not_panic() {
     // A live mux spawns the prefetch producer, a Drive holder.
     let _serial = crate::sector::prefetched::holder_test_lock();
-    use crate::disc::Extent;
     use crate::session::DiscSession;
 
     let unit_key = [0x5Au8; 16];
@@ -1218,10 +1140,7 @@ fn mux_session_out_of_range_title_is_clean_error_not_panic() {
         capacity: 2048,
     });
     let mut title = aac_audio_title(0x1100);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 3,
-    }];
+    title.extents = vec![extent(0, 3)];
     let disc = aacs_session_disc(title);
     let num_titles = disc.titles.len();
     let mut session = DiscSession::from_parts_for_test(Some(disc), Some(reader));
@@ -1261,44 +1180,22 @@ struct LateAacStream {
 impl LateAacStream {
     fn new() -> Self {
         use crate::disc::{
-            AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose,
-            Resolution, SampleRate, Stream as S, VideoStream,
+            AudioStream, Codec, FrameRate, LabelPurpose, SampleRate, Stream as S, VideoStream,
         };
         let mut info = DiscTitle::empty();
         info.streams = vec![
             S::Video(VideoStream {
-                pid: 0x1011,
-                codec: Codec::H264,
-                resolution: Resolution::R1080p,
                 frame_rate: FrameRate::F25,
-                hdr: HdrFormat::Sdr,
-                color_space: ColorSpace::Bt709,
-                display_aspect: None,
-                secondary: false,
-                label: Default::default(),
-                measured_cicp: None,
+                ..video_stream(0x1011, Codec::H264)
             }),
             S::Audio(AudioStream {
-                pid: 0x1100,
-                codec: Codec::Aac,
-                channels: AudioChannels::Stereo,
-                language: "eng".into(),
                 sample_rate: SampleRate::S44_1,
                 secondary: true,
                 purpose: LabelPurpose::Commentary,
-                label: Default::default(),
+                ..parts::audio_stream(0x1100, Codec::Aac)
             }),
         ];
-        let frame = |track: usize, pts: i64| PesFrame {
-            discard_padding_ns: 0,
-            track,
-            pts,
-            keyframe: true,
-            data: vec![0x11; 32],
-            duration_ns: None,
-            source: None,
-            coding: None,
-        };
+        let frame = |track: usize, pts: i64| pes_frame(track, pts, true, vec![0x11; 32]);
         let mut frames = std::collections::VecDeque::new();
         for i in 0..300i64 {
             let pts = i * 40_000_000;
@@ -1384,16 +1281,7 @@ fn mkv_late_codec_private_fills_every_reserve_shape() {
     let file = std::fs::File::create(&path).expect("create");
     let mut mkv =
         crate::mux::mkvstream::MkvStream::create(Box::new(file), &title, None).expect("create mkv");
-    let frame = |track: usize| PesFrame {
-        discard_padding_ns: 0,
-        track,
-        pts: 0,
-        keyframe: true,
-        data: vec![0x11; 32],
-        duration_ns: None,
-        source: None,
-        coding: None,
-    };
+    let frame = |track: usize| pes_frame(track, 0, true, vec![0x11; 32]);
     // Before activation the config lands in the pending track header.
     assert!(mkv.set_codec_private(5, &[0x11, 0x90]).expect("pending"));
     mkv.write(&frame(0)).expect("video activates the muxer");
@@ -1447,17 +1335,8 @@ fn mkv_late_codec_private_follows_the_mvc_track_remap() {
             .expect("dependent has no track")
     );
     assert!(mkv.set_codec_private(2, &[0x12, 0x10]).expect("aac"));
-    mkv.write(&PesFrame {
-        discard_padding_ns: 0,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data: vec![0x11; 32],
-        duration_ns: None,
-        source: None,
-        coding: None,
-    })
-    .expect("video");
+    mkv.write(&pes_frame(0, 0, true, vec![0x11; 32]))
+        .expect("video");
     mkv.finish().expect("finish");
     let back = crate::mux::mkvstream::MkvStream::open(std::fs::File::open(&path).unwrap())
         .expect("parses");
@@ -1528,14 +1407,10 @@ impl LpcmSource {
         let lpcm = crate::disc::Codec::Lpcm;
         let mut info = DiscTitle::empty();
         info.streams = vec![crate::disc::Stream::Audio(crate::disc::AudioStream {
-            pid: 0x1100,
-            codec: lpcm,
             channels,
-            language: "eng".into(),
             sample_rate: rate,
-            secondary: false,
-            purpose: crate::disc::LabelPurpose::Normal,
             label: crate::labels::generate_audio_label(&lpcm, &channels, false),
+            ..parts::audio_stream(0x1100, lpcm)
         })];
         LpcmSource {
             info,
@@ -1550,16 +1425,7 @@ impl crate::pes::PesSource for LpcmSource {
             return Ok(None);
         }
         self.frames -= 1;
-        Ok(Some(PesFrame {
-            discard_padding_ns: 0,
-            track: 0,
-            pts: 0,
-            keyframe: true,
-            data: vec![0; 240 * 8 * 3],
-            duration_ns: None,
-            source: None,
-            coding: None,
-        }))
+        Ok(Some(pes_frame(0, 0, true, vec![0; 240 * 8 * 3])))
     }
 
     fn info(&self) -> &DiscTitle {
@@ -1683,25 +1549,9 @@ impl crate::pes::PesSource for GatedLpcm {
             self.gate.expire();
             return Ok(None);
         };
-        let pkt = crate::mux::ts::PesPacket {
-            source: None,
-            pid: 0x1100,
-            pts: Some(0),
-            dts: None,
-            data,
-            discontinuity: false,
-        };
+        let pkt = pes_packet(0x1100, Some(0), data);
         let f = self.parser.parse(&pkt).remove(0);
-        let frame = PesFrame {
-            discard_padding_ns: 0,
-            track: self.lpcm_track(),
-            pts: f.pts_ns,
-            keyframe: true,
-            data: f.data,
-            duration_ns: None,
-            source: None,
-            coding: None,
-        };
+        let frame = pes_frame(self.lpcm_track(), f.pts_ns, true, f.data);
         self.gate.observe(&frame);
         Ok(Some(frame))
     }
@@ -1783,19 +1633,14 @@ fn m2ts_dropped_lpcm_is_undelivered_and_not_in_the_opened_title() {
 /// (CLI and GUI list the same streams), and with no `0xD0|n` packet nothing is reported lost.
 #[test]
 fn mkv_opened_title_omits_a_declared_mp2_extension_without_warning() {
-    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    use crate::disc::{AudioChannels, AudioStream, Codec, SampleRate, Stream};
     let dir = tempfile::tempdir().unwrap();
     let url = format!("mkv://{}", dir.path().join("o.mkv").display());
     let mut src = LpcmSource::new(AudioChannels::Stereo, SampleRate::S48, None);
     src.info.streams.push(Stream::Audio(AudioStream {
-        pid: 0x00D0,
-        codec: Codec::Mp2,
         channels: AudioChannels::Unknown,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
         label: std::borrow::Cow::Borrowed(crate::disc::MP2_EXTENSION_LABEL),
+        ..parts::audio_stream(0x00D0, Codec::Mp2)
     }));
     let spy = Arc::new(TitleSpy::default());
     let (out, ev) = crate::testlog::capture(|| run(src, &url, &spy));
@@ -1873,16 +1718,8 @@ fn header_buffer_cap_fails_fast_instead_of_oom() {
     let mut fs = FakeStream::new(1).never_ready();
     fs.read_observer = Some(reads_seen.clone());
     for i in 0..many {
-        fs.frames.push_back(PesFrame {
-            discard_padding_ns: 0,
-            track: 0,
-            pts: i as i64,
-            keyframe: true,
-            data: vec![0u8; FRAME],
-            duration_ns: None,
-            source: None,
-            coding: None,
-        });
+        fs.frames
+            .push_back(pes_frame(0, i as i64, true, vec![0u8; FRAME]));
     }
     let halt = Halt::new();
     let err = drive_mux(
@@ -2165,23 +2002,15 @@ fn a_send_timeout_bounds_the_final_join() {
 // mkv:// output through the driver (the sink's set_track_timing wiring).
 #[test]
 fn track_timing_propagates_from_source_to_mkv_output() {
-    use crate::disc::{Codec, ColorSpace, FrameRate, HdrFormat, Resolution, VideoStream};
+    use crate::disc::{Codec, FrameRate, VideoStream};
     use crate::mux::mkvstream::MkvStream;
     let dir = tempfile::tempdir().expect("tempdir");
     let src = dir.path().join("src.mkv");
     let dst = dir.path().join("dst.mkv");
     let mut title = DiscTitle {
         streams: vec![crate::disc::Stream::Video(VideoStream {
-            pid: 0x1011,
-            codec: Codec::H264,
-            resolution: Resolution::R1080p,
             frame_rate: FrameRate::F24,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt709,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(0x1011, Codec::H264)
         })],
         ..DiscTitle::empty()
     };
@@ -2193,17 +2022,7 @@ fn track_timing_propagates_from_source_to_mkv_output() {
     let mut w =
         MkvStream::create(Box::new(std::fs::File::create(&src).unwrap()), &title, None).unwrap();
     w.set_track_timing(0, timing).unwrap();
-    w.write(&PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data: vec![0xA1; 16],
-        duration_ns: None,
-    })
-    .unwrap();
+    w.write(&pes_frame(0, 0, true, vec![0xA1; 16])).unwrap();
     w.finish().unwrap();
 
     let stream = Box::new(MkvStream::open(std::fs::File::open(&src).unwrap()).unwrap());
@@ -2324,10 +2143,7 @@ fn keyed_live(key: [u8; 16]) -> (Box<AacsUnitReader>, DiscTitle, crate::keys::Ke
         capacity: 16,
     });
     let mut title = aac_audio_title(0x1100);
-    title.extents = vec![crate::disc::Extent {
-        start_lba: 0,
-        sector_count: 3,
-    }];
+    title.extents = vec![extent(0, 3)];
     let mut disc = aacs_session_disc(title.clone());
     disc.capacity_sectors = 16;
     let set = crate::keys::KeyRing::keyed_for_test(&disc, key, &[(0, 3)]);
@@ -2603,10 +2419,7 @@ fn damaged_uhd_image(
 ) {
     let (_, mut title, _) = keyed_live(key);
     let sectors = units * 3;
-    title.extents = vec![crate::disc::Extent {
-        start_lba: 0,
-        sector_count: sectors,
-    }];
+    title.extents = vec![extent(0, sectors)];
     let mut disc = aacs_session_disc(title.clone());
     disc.aacs.as_mut().unwrap().bus_encryption = true;
     disc.capacity_sectors = sectors + 16;
@@ -2894,10 +2707,7 @@ impl SectorSource for BadSectorImage {
 fn clear_title(units: usize) -> DiscTitle {
     let mut title = aac_audio_title(0x1100);
     title.streams.extend(aac_audio_title(0x1101).streams);
-    title.extents = vec![crate::disc::Extent {
-        start_lba: 0,
-        sector_count: units as u32 * 3,
-    }];
+    title.extents = vec![extent(0, units as u32 * 3)];
     title
 }
 
@@ -3217,28 +3027,16 @@ fn a_late_lpcm_layout_mismatch_is_left_out_and_reported() {
 
 // A title read with no key: 64 HD DVD audio packs, as written by `pack`.
 fn keyless_hddvd_mux(pack: impl Fn(u8) -> Vec<u8>) -> std::io::Result<MuxOutcome> {
-    use crate::disc::{
-        ColorSpace, ContentFormat, FrameRate, HdrFormat, Resolution, Stream, VideoStream,
-    };
+    use crate::disc::{ContentFormat, FrameRate, Resolution, Stream, VideoStream};
     let data: Vec<u8> = (0..64u8).flat_map(pack).collect();
     let mut title = DiscTitle::empty();
     title.content_format = ContentFormat::MpegPs;
     title.streams = vec![Stream::Video(VideoStream {
-        pid: crate::mux::ps::DVD_VIDEO_PID,
-        codec: crate::disc::Codec::Mpeg2,
         resolution: Resolution::R1080i,
         frame_rate: FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(crate::mux::ps::DVD_VIDEO_PID, crate::disc::Codec::Mpeg2)
     })];
-    title.extents = vec![crate::disc::Extent {
-        start_lba: 0,
-        sector_count: 64,
-    }];
+    title.extents = vec![extent(0, 64)];
     let src = Source::from_reader(
         Box::new(BadSectorImage { data, bad: None }),
         ScannedTitle::new(title, ContentFormat::MpegPs),
@@ -3577,16 +3375,7 @@ fn grouped_frames_all_arrive_in_order() {
 fn a_buffered_frame_costs_the_memory_it_holds() {
     let mut data = Vec::with_capacity(1 << 20);
     data.extend_from_slice(&[0; 10]);
-    let frame = PesFrame {
-        discard_padding_ns: 0,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data,
-        duration_ns: None,
-        source: None,
-        coding: None,
-    };
+    let frame = pes_frame(0, 0, true, data);
     assert!(buffered_cost(&frame) >= 1 << 20);
 }
 
@@ -3613,16 +3402,8 @@ impl LateVideoStream {
             secondary: true,
             ..main
         });
-        let frame = |track: usize, pts: i64| PesFrame {
-            discard_padding_ns: 0,
-            track,
-            pts,
-            keyframe: true,
-            data: vec![0, 0, 0, 2, 0x65, 0x88],
-            duration_ns: None,
-            source: None,
-            coding: None,
-        };
+        let frame =
+            |track: usize, pts: i64| pes_frame(track, pts, true, vec![0, 0, 0, 2, 0x65, 0x88]);
         let mut frames = std::collections::VecDeque::new();
         for i in 0..300i64 {
             let pts = i * 40_000_000;
@@ -3842,16 +3623,7 @@ fn the_write_queue_is_bounded_in_bytes() {
         // Capacity only, so no memory is touched.
         let mut data = Vec::with_capacity(64 * 1024 * 1024);
         data.push(0);
-        fs.frames.push_back(PesFrame {
-            discard_padding_ns: 0,
-            track: 0,
-            pts: i,
-            keyframe: true,
-            data,
-            duration_ns: None,
-            source: None,
-            coding: None,
-        });
+        fs.frames.push_back(pes_frame(0, i, true, data));
     }
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     fs.read_observer = Some(reads.clone());
@@ -3883,14 +3655,10 @@ fn the_write_queue_is_bounded_in_bytes() {
 #[test]
 fn a_live_dvd_with_an_aacs_folder_opens_without_a_key_set() {
     let _serial = crate::sector::prefetched::holder_test_lock();
-    use crate::disc::Extent;
     use crate::session::DiscSession;
 
     let mut title = aac_audio_title(0x1100);
-    title.extents = vec![Extent {
-        start_lba: 0,
-        sector_count: 3,
-    }];
+    title.extents = vec![extent(0, 3)];
     let mut disc = aacs_session_disc(title);
     disc.format = crate::DiscFormat::Dvd;
     disc.content_format = crate::ContentFormat::DvdPs;

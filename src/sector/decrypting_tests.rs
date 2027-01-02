@@ -1,5 +1,6 @@
 use super::*;
 use crate::error::Result;
+use crate::test_util::parts::extent;
 
 /// Synthetic SectorSource that yields a deterministic byte
 /// pattern keyed by LBA. Used to verify the decorator's
@@ -1602,10 +1603,7 @@ fn a_scan_that_found_no_key_is_repeated_past_what_it_tried() {
     );
     let mut reader = crate::whole_disc::prepare_title(
         src,
-        &[crate::disc::Extent {
-            start_lba: 0,
-            sector_count: 200_000,
-        }],
+        &[extent(0, 200_000)],
         DecryptKeys::None,
         crate::sector::read_stage::ReadPolicy::Image { batch: 64 },
         crate::disc::ContentFormat::DvdPs,
@@ -1684,7 +1682,7 @@ fn the_short_tail_of_a_slipped_file_is_not_blanked() {
 
 #[test]
 fn packs_of_a_hidden_vob_no_key_opens_are_blanked_and_counted() {
-    use crate::udf::fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    use crate::udf::fixture::{PART_START, dir_at, file, volume};
     let files = (1..=45)
         .map(|n| {
             file(
@@ -1696,18 +1694,7 @@ fn packs_of_a_hidden_vob_no_key_opens_are_blanked_and_counted() {
             )
         })
         .collect();
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 20,
-            files,
-            subdirs: vec![],
-        },
-    );
+    let mut disc = volume(&dir_at("", 10, 20, files, vec![]));
     // The list's second sector is lost: the VOBs it names get no group.
     disc.put_bytes(PART_START + 21, &[0; 2048]);
     let at = PART_START + 50_000;
@@ -1747,10 +1734,7 @@ fn packs_of_a_hidden_vob_no_key_opens_are_blanked_and_counted() {
 fn dvd_title_reader(src: SparseSource) -> crate::whole_disc::PreparedReader<SparseSource> {
     crate::whole_disc::prepare_title(
         src,
-        &[crate::disc::Extent {
-            start_lba: 0,
-            sector_count: 200_000,
-        }],
+        &[extent(0, 200_000)],
         DecryptKeys::None,
         crate::sector::read_stage::ReadPolicy::Image { batch: 64 },
         crate::disc::ContentFormat::DvdPs,
@@ -2212,7 +2196,7 @@ fn unjudged_packs_alone_pass_and_are_reported_once() {
 
 #[test]
 fn a_plain_pack_with_stray_bits_in_a_hidden_vob_is_kept() {
-    use crate::udf::fixture::{DirSpec, MemDisc, PART_START, build_udf_skeleton, file, lay_dir};
+    use crate::udf::fixture::{PART_START, dir_at, file, volume};
     let files = (1..=45)
         .map(|n| {
             file(
@@ -2224,18 +2208,7 @@ fn a_plain_pack_with_stray_bits_in_a_hidden_vob_is_kept() {
             )
         })
         .collect();
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(
-        &mut disc,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 20,
-            files,
-            subdirs: vec![],
-        },
-    );
+    let mut disc = volume(&dir_at("", 10, 20, files, vec![]));
     // The list's second sector is lost: the VOBs it names get no group.
     disc.put_bytes(PART_START + 21, &[0; 2048]);
     let at = PART_START + 50_000;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::disc::{AudioChannels, Codec, HdrFormat, Stream, SubtitleStream};
+use crate::test_util::parts::subtitle_stream;
 use crate::udf::fixture::*;
 
 fn vendor(t: StreamLabelType, n: u16) -> StreamLabel {
@@ -197,12 +198,8 @@ fn ordinal_binding_needs_a_stated_subtitle_language() {
         size_bytes: 0,
         clips: Vec::new(),
         streams: vec![Stream::Subtitle(SubtitleStream {
-            pid: 0x12A0,
-            codec: Codec::Pgs,
             language: Default::default(),
-            forced: false,
-            qualifier: LabelQualifier::None,
-            codec_data: None,
+            ..subtitle_stream(0x12A0, Codec::Pgs)
         })],
         chapters: Vec::new(),
         extents: Vec::new(),
@@ -247,16 +244,6 @@ fn mpls_bytes(clip: &[u8; 5], pid: u16) -> Vec<u8> {
     buf.extend_from_slice(&[0u8; 28]);
     buf.extend_from_slice(&pl);
     buf
-}
-
-fn dir(name: &str, icb: u32, files: Vec<FileSpec>, subdirs: Vec<DirSpec>) -> DirSpec {
-    DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    }
 }
 
 fn open(root: DirSpec) -> (MemDisc, UdfFs) {

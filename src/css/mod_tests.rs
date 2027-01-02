@@ -1,5 +1,6 @@
 use super::*;
 use crate::error::{Error, Result};
+use crate::test_util::parts;
 
 // The key a scan with no halt gives, if any.
 fn crack_key(
@@ -493,10 +494,7 @@ impl SectorSource for MockSource {
 fn a_short_read_resumes_from_where_it_stopped() {
     let mut src = MockSource::new(0x00);
     src.short_read = Some(1);
-    let ext = [crate::disc::Extent {
-        start_lba: 100,
-        sector_count: 4,
-    }];
+    let ext = [parts::extent(100, 4)];
     let _ = crack_key_outcome(&mut src, &ext, 4, None);
     let reads = src.reads.borrow().clone();
     assert_eq!(
@@ -514,10 +512,7 @@ fn a_short_read_resumes_from_where_it_stopped() {
 fn a_source_that_returns_zero_sectors_terminates() {
     let mut src = MockSource::new(0x00);
     src.short_read = Some(0);
-    let ext = [crate::disc::Extent {
-        start_lba: 0,
-        sector_count: 8,
-    }];
+    let ext = [parts::extent(0, 8)];
     let outcome = crack_key_outcome(&mut src, &ext, 4, None);
     assert!(
         outcome.is_scrambled_uncracked(),
@@ -541,10 +536,7 @@ fn a_source_that_returns_zero_sectors_still_obeys_the_scan_budget() {
     src.short_read = Some(0);
     // Deliberately LARGER than the budget: if the budget is what stops the
     // scan, the extent's own length is never reached.
-    let ext = [crate::disc::Extent {
-        start_lba: 0,
-        sector_count: 60_000,
-    }];
+    let ext = [parts::extent(0, 60_000)];
     let _ = crack_key_outcome(&mut src, &ext, 4, None);
     let reads = src.reads.borrow().len();
     assert!(
@@ -559,10 +551,7 @@ fn a_source_that_returns_zero_sectors_still_obeys_the_scan_budget() {
 #[test]
 fn crack_key_caps_total_tries_at_50000() {
     let mut src = MockSource::new(0x00); // clear sectors, never a hit
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 200_000,
-    }];
+    let extents = [parts::extent(0, 200_000)];
     let res = crack_key(&mut src, &extents, 1);
     assert!(res.is_none(), "clear sectors yield no key");
     assert_eq!(
@@ -580,10 +569,7 @@ fn crack_key_caps_total_tries_at_50000() {
 #[test]
 fn crack_outcome_clear_sectors_is_unencrypted() {
     let mut src = MockSource::new(0x00); // never scrambled
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 100,
-    }];
+    let extents = [parts::extent(0, 100)];
     let outcome = crack_key_outcome(&mut src, &extents, 1, None);
     assert!(
         matches!(outcome, CrackOutcome::Unencrypted),
@@ -599,10 +585,7 @@ fn crack_outcome_clear_sectors_is_unencrypted() {
 #[test]
 fn crack_outcome_scrambled_uncracked_is_hard_failure() {
     let mut src = MockSource::new(0x30); // scrambled flag set, no crackable crib
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 100,
-    }];
+    let extents = [parts::extent(0, 100)];
     let outcome = crack_key_outcome(&mut src, &extents, 1, None);
     assert!(
         outcome.is_scrambled_uncracked(),
@@ -699,10 +682,7 @@ fn descramble_region_still_descrambles_a_real_scrambled_pack() {
 fn crack_outcome_all_reads_fail_is_not_unencrypted() {
     let mut src = MockSource::new(0x30);
     src.fail_all = true; // no sector is ever inspected
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 10,
-    }];
+    let extents = [parts::extent(0, 10)];
     let outcome = crack_key_outcome(&mut src, &extents, 1, None);
     assert!(
         matches!(&outcome, CrackOutcome::Unreadable(e) if e.code() == Error::DecryptFailed.code()),
@@ -717,10 +697,7 @@ fn crack_outcome_all_reads_fail_is_not_unencrypted() {
 fn crack_outcome_css_locked_initial_is_scrambled_uncracked() {
     let mut src = MockSource::new(0x30);
     src.lock_all = true; // every read → 05/6F/03
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 100,
-    }];
+    let extents = [parts::extent(0, 100)];
     let outcome = crack_key_outcome(&mut src, &extents, 1, None);
     assert!(
         outcome.is_scrambled_uncracked(),
@@ -734,10 +711,7 @@ fn crack_outcome_css_locked_initial_is_scrambled_uncracked() {
 fn crack_key_all_locked_collapses_to_none() {
     let mut src = MockSource::new(0x30);
     src.lock_all = true;
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 100,
-    }];
+    let extents = [parts::extent(0, 100)];
     assert!(crack_key(&mut src, &extents, 1).is_none());
 }
 
@@ -748,10 +722,7 @@ fn crack_key_all_locked_collapses_to_none() {
 fn crack_css_locked_scan_early_bails() {
     let mut src = MockSource::new(0x30);
     src.lock_all = true;
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 10_000,
-    }];
+    let extents = [parts::extent(0, 10_000)];
     let _ = crack_key_outcome(&mut src, &extents, 1, None);
     let n = src.reads.borrow().len();
     assert_eq!(
@@ -768,10 +739,7 @@ fn a_short_locked_run_before_an_open_gate_still_cracks() {
     let mut src = MockSource::new(0x00);
     src.locked.push(0..last);
     src.crackable = Some((last, crackable_sector(&key, &[1, 2, 3, 4, 5], 8)));
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 10_000,
-    }];
+    let extents = [parts::extent(0, 10_000)];
     let outcome = crack_key_outcome(&mut src, &extents, 1, None);
     assert!(
         matches!(outcome, CrackOutcome::Cracked(_)),
@@ -787,10 +755,7 @@ fn a_readable_batch_resets_the_locked_run() {
     let mut src = MockSource::new(0x00);
     src.locked = vec![0..run, run + 1..2 * run + 1];
     src.crackable = Some((2 * run + 1, crackable_sector(&key, &[1, 2, 3, 4, 5], 8)));
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 10_000,
-    }];
+    let extents = [parts::extent(0, 10_000)];
     let outcome = crack_key_outcome(&mut src, &extents, 1, None);
     assert!(
         matches!(outcome, CrackOutcome::Cracked(_)),
@@ -803,16 +768,7 @@ fn a_readable_batch_resets_the_locked_run() {
 #[test]
 fn crack_key_budget_is_shared_across_extents() {
     let mut src = MockSource::new(0x00);
-    let extents = [
-        Extent {
-            start_lba: 0,
-            sector_count: 40_000,
-        },
-        Extent {
-            start_lba: 100_000,
-            sector_count: 40_000,
-        },
-    ];
+    let extents = [parts::extent(0, 40_000), parts::extent(100_000, 40_000)];
     let res = crack_key(&mut src, &extents, 1);
     assert!(res.is_none());
     assert_eq!(
@@ -827,10 +783,7 @@ fn crack_key_budget_is_shared_across_extents() {
 #[test]
 fn crack_key_scans_from_extent_start_lba() {
     let mut src = MockSource::new(0x00);
-    let extents = [Extent {
-        start_lba: 5_000,
-        sector_count: 4,
-    }];
+    let extents = [parts::extent(5_000, 4)];
     let _ = crack_key(&mut src, &extents, 1);
     let reads = src.reads.borrow();
     assert_eq!(
@@ -847,10 +800,7 @@ fn crack_key_scans_from_extent_start_lba() {
 fn crack_key_continues_past_read_errors() {
     let mut src = MockSource::new(0x30);
     src.fail_all = true;
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 10,
-    }];
+    let extents = [parts::extent(0, 10)];
     let res = crack_key(&mut src, &extents, 1);
     assert!(res.is_none());
     assert_eq!(
@@ -865,10 +815,7 @@ fn crack_key_continues_past_read_errors() {
 #[test]
 fn crack_key_empty_extent_reads_nothing() {
     let mut src = MockSource::new(0x30);
-    let extents = [Extent {
-        start_lba: 42,
-        sector_count: 0,
-    }];
+    let extents = [parts::extent(42, 0)];
     let res = crack_key(&mut src, &extents, 1);
     assert!(res.is_none());
     assert_eq!(
@@ -899,10 +846,7 @@ fn crack_outcome_reaches_cracked_with_span() {
     // The crackable sector sits a few sectors into the extent.
     let mut src = MockSource::new(0x00); // surrounding sectors: clear
     src.crackable = Some((1003, crackable.clone()));
-    let extents = [Extent {
-        start_lba: 1000,
-        sector_count: 50,
-    }];
+    let extents = [parts::extent(1000, 50)];
     let outcome = crack_key_outcome(&mut src, &extents, 4, None);
     let state = match outcome {
         CrackOutcome::Cracked(s) => s,
@@ -930,10 +874,7 @@ fn crack_outcome_reaches_cracked_with_span() {
 // ScrambledUncracked, else clear/cracked discs alike get routed to a hard error.
 #[test]
 fn is_scrambled_uncracked_is_true_for_that_case_and_false_for_the_other_two() {
-    let extents = [Extent {
-        start_lba: 1000,
-        sector_count: 50,
-    }];
+    let extents = [parts::extent(1000, 50)];
 
     // Cracked: a real crackable sector in an otherwise clear scan.
     let title_key = [0x42, 0x13, 0x37, 0xBE, 0xEF];
@@ -987,10 +928,7 @@ fn resolve_dvd_title_key_cracks_none_mpegps() {
     let crackable = crackable_sector(&title_key, &seed, 8);
     let mut src = MockSource::new(0x00);
     src.crackable = Some((1003, crackable));
-    let extents = [Extent {
-        start_lba: 1000,
-        sector_count: 50,
-    }];
+    let extents = [parts::extent(1000, 50)];
     let mut keys = crate::decrypt::DecryptKeys::None;
     resolve_dvd_title_key(
         &mut src,
@@ -1017,10 +955,7 @@ fn resolve_dvd_title_key_cracks_none_mpegps() {
 fn resolve_dvd_title_key_scrambled_uncrackable_hard_fails() {
     let mut src = MockSource::new(0x00);
     src.lock_all = true; // every read CSS-locked → ScrambledUncracked
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 4,
-    }];
+    let extents = [parts::extent(0, 4)];
     let mut keys = crate::decrypt::DecryptKeys::None;
     let err = resolve_dvd_title_key(
         &mut src,
@@ -1053,10 +988,7 @@ fn resolve_dvd_title_key_scrambled_uncrackable_hard_fails() {
 fn resolve_dvd_title_key_decrypted_hddvd_rdi_packs_scan_clean_no_e7023() {
     let mut src = MockSource::new(0x30); // 0x14 bits set…
     src.stream_id = crate::consts::pes_stream_id::PRIVATE_STREAM_2; // …but a 0xBF nav pack
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 64,
-    }];
+    let extents = [parts::extent(0, 64)];
     let mut keys = crate::decrypt::DecryptKeys::None;
     resolve_dvd_title_key(
         &mut src,
@@ -1083,10 +1015,7 @@ fn resolve_dvd_title_key_decrypted_hddvd_rdi_packs_scan_clean_no_e7023() {
 fn resolve_dvd_title_key_dvd_nav_packs_scan_clean() {
     let mut src = MockSource::new(0x30);
     src.stream_id = crate::consts::pes_stream_id::PRIVATE_STREAM_2;
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 64,
-    }];
+    let extents = [parts::extent(0, 64)];
     let mut keys = crate::decrypt::DecryptKeys::None;
     resolve_dvd_title_key(
         &mut src,
@@ -1109,10 +1038,7 @@ fn resolve_dvd_title_key_dvd_nav_packs_scan_clean() {
 fn resolve_dvd_title_key_raw_skips_crack_and_never_fails() {
     let mut src = MockSource::new(0x00);
     src.lock_all = true;
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 4,
-    }];
+    let extents = [parts::extent(0, 4)];
     let mut keys = crate::decrypt::DecryptKeys::None;
     resolve_dvd_title_key(
         &mut src,
@@ -1141,10 +1067,7 @@ fn resolve_dvd_title_key_raw_skips_crack_and_never_fails() {
 fn resolve_dvd_title_key_leaves_aacs_untouched() {
     let mut src = MockSource::new(0x00);
     src.lock_all = true; // would hard-fail IF it ran the crack
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 4,
-    }];
+    let extents = [parts::extent(0, 4)];
     let aacs = crate::decrypt::DecryptKeys::Aacs {
         unit_keys: vec![(0, [0u8; 16])],
         format: crate::disc::ContentFormat::MpegPs,
@@ -1179,10 +1102,7 @@ fn resolve_dvd_title_key_leaves_aacs_untouched() {
 #[test]
 fn resolve_dvd_title_key_clear_dvd_stays_none() {
     let mut src = MockSource::new(0x00); // all-clear sectors
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 4,
-    }];
+    let extents = [parts::extent(0, 4)];
     let mut keys = crate::decrypt::DecryptKeys::None;
     resolve_dvd_title_key(
         &mut src,
@@ -1206,10 +1126,7 @@ fn resolve_dvd_title_key_clear_dvd_stays_none() {
 fn resolve_dvd_title_key_halt_surfaces_as_halted_not_a_verdict() {
     let mut src = MockSource::new(0x00);
     src.lock_all = true; // without the halt guard this would be ScrambledUncracked
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 4,
-    }];
+    let extents = [parts::extent(0, 4)];
     let halt = crate::halt::Halt::new();
     halt.cancel(); // Stop already pressed
     let mut keys = crate::decrypt::DecryptKeys::None;
@@ -1237,16 +1154,7 @@ fn resolve_dvd_title_key_halt_surfaces_as_halted_not_a_verdict() {
 fn all_locked_synthetic_iso_yields_css_key_missing_signal() {
     let mut src = MockSource::new(0x30);
     src.lock_all = true; // every read → 05/6F/03 across the whole "ISO"
-    let extents = [
-        Extent {
-            start_lba: 0,
-            sector_count: 30,
-        },
-        Extent {
-            start_lba: 5_000,
-            sector_count: 30,
-        },
-    ];
+    let extents = [parts::extent(0, 30), parts::extent(5_000, 30)];
     let outcome = crack_key_outcome(&mut src, &extents, 16, None);
     assert!(
         outcome.is_scrambled_uncracked(),
@@ -1271,10 +1179,7 @@ fn recrack_succeeds_on_other_vts_extents() {
     // The second VTS lives at a disjoint LBA range; its crackable sector is
     // the first one in the extent.
     src.crackable = Some((9000, crackable));
-    let other_vts = [Extent {
-        start_lba: 9000,
-        sector_count: 20,
-    }];
+    let other_vts = [parts::extent(9000, 20)];
     let state = crack_key(&mut src, &other_vts, 4).expect("re-crack must recover a key");
     assert_eq!(
         state.crack_span,
@@ -1309,10 +1214,7 @@ fn a_halted_scan_is_not_unencrypted() {
         }
     }
     let halt = crate::halt::Halt::new();
-    let ext = [Extent {
-        start_lba: 100,
-        sector_count: 64,
-    }];
+    let ext = [parts::extent(100, 64)];
     let mut src = ClearThenStop(halt.clone());
     let out = crack_key_outcome(&mut src, &ext, 16, Some(&halt));
     assert!(matches!(out, CrackOutcome::Halted), "got {out:?}");
@@ -1329,10 +1231,7 @@ fn a_halted_read_stops_the_scan_and_reports_halted() {
             Err(Error::Halted)
         }
     }
-    let ext = [Extent {
-        start_lba: 100,
-        sector_count: 64,
-    }];
+    let ext = [parts::extent(100, 64)];
     let mut src = StopsDrive(0);
     let out = crack_key_outcome(&mut src, &ext, 16, None);
     assert!(matches!(out, CrackOutcome::Halted), "got {out:?}");
@@ -1342,10 +1241,7 @@ fn a_halted_read_stops_the_scan_and_reports_halted() {
 // A crafted extent near u32::MAX must not overflow `start_lba + i`.
 #[test]
 fn crack_scan_does_not_overflow_an_extent_near_u32_max() {
-    let ext = [Extent {
-        start_lba: u32::MAX - 1,
-        sector_count: 8,
-    }];
+    let ext = [parts::extent(u32::MAX - 1, 8)];
     let _ = crack_key_outcome(&mut AlwaysFails, &ext, 1, None);
 }
 
@@ -1368,10 +1264,7 @@ fn a_clear_head_then_unreadable_tail_is_not_unencrypted() {
             Ok(n)
         }
     }
-    let ext = [Extent {
-        start_lba: 0,
-        sector_count: 200,
-    }];
+    let ext = [parts::extent(0, 200)];
     let out = crack_key_outcome(&mut ClearThenDamaged, &ext, 2, None);
     assert!(matches!(out, CrackOutcome::Unreadable(_)), "got {out:?}");
 }
@@ -1461,10 +1354,7 @@ fn a_dead_bus_ends_the_crack_scan_at_once() {
         },
         || Error::SourceTerminated,
     ];
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 10_000,
-    }];
+    let extents = [parts::extent(0, 10_000)];
     for fault in faults {
         for (dies_at, reads) in [(0, 1), (32, 3)] {
             let mut src = Dies {
@@ -1570,10 +1460,7 @@ fn a_scan_that_finds_a_key_still_says_what_it_missed() {
         5,
     );
     src.crackable = Some((1, sector));
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 4,
-    }];
+    let extents = [parts::extent(0, 4)];
     let got = crack_rest(&mut src, &extents, 1, None).unwrap();
     assert!(got.key.is_some());
     assert!(got.missed, "the locked sector was never inspected");
@@ -1597,10 +1484,7 @@ fn a_mostly_unread_title_says_so() {
         }
     }
     let mut src = Head(checkable_sectors(&[1, 2, 3, 4, 5], 4, 1).0);
-    let extents = [Extent {
-        start_lba: 0,
-        sector_count: 100,
-    }];
+    let extents = [parts::extent(0, 100)];
     let (got, events) =
         crate::testlog::capture(|| crack_title_key(&mut src, &extents, 1, None).map(|_| ()));
     let err = got.expect_err("no key");

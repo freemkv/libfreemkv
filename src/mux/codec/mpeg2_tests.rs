@@ -1,6 +1,7 @@
 use super::*;
 use crate::mux::au_assembly::MAX_AU_BUFFER;
 use crate::mux::ts::PesPacket;
+use crate::test_util::parts::pes_packet;
 
 /// Build a picture coding extension (`00 00 01 B5`, ext-id 1000) carrying the
 /// given pulldown flags, for parser tests.
@@ -52,14 +53,7 @@ fn field_pair_second_field_inherits_first_order() {
         let mut ext = pic_coding_ext(0, 0, 0, false);
         ext[6] = e2;
         au.extend_from_slice(&ext);
-        frames.extend(p.parse(&PesPacket {
-            source: None,
-            pid: 0x1011,
-            pts: None,
-            dts: None,
-            data: au,
-            discontinuity: false,
-        }));
+        frames.extend(p.parse(&pes_packet(0x1011, None, au)));
     }
     frames.extend(p.flush());
     assert_eq!(frames.len(), 2);
@@ -128,14 +122,7 @@ fn gop_header_resets_stale_lone_field() {
         let mut ext = pic_coding_ext(0, 0, 0, false);
         ext[6] = e2;
         au.extend_from_slice(&ext);
-        p.parse(&PesPacket {
-            source: None,
-            pid: 0x1011,
-            pts: None,
-            dts: None,
-            data: au,
-            discontinuity: false,
-        })
+        p.parse(&pes_packet(0x1011, None, au))
     };
     // Stray lone top field, then a new GOP coded BFF (bottom, top) x2.
     frames.extend(feed(&mut p, make_seq_header(720, 576, 3, 3), 1, 0x01));
@@ -159,11 +146,7 @@ fn parser_populates_full_pictureinfo_and_source() {
     // shape), asserting byte-exact provenance rides every frame.
     let mk_pes = |data: Vec<u8>, byte: u64| PesPacket {
         source: Some(crate::pes::SourcePos::at_byte(byte)),
-        pid: 0x1011,
-        pts: None,
-        dts: None,
-        data,
-        discontinuity: false,
+        ..pes_packet(0x1011, None, data)
     };
     let mut p = Mpeg2Parser::new();
     let mut frames = Vec::new();
@@ -273,14 +256,7 @@ fn progressive_sequence_parsed_from_seq_ext() {
 }
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1011, pts, data)
 }
 
 /// Build a minimal MPEG-2 sequence header.
@@ -668,12 +644,8 @@ fn discontinuity_offset_mark_stamps_post_gap_picture_not_previous() {
     // parse() of this PES completes pic1's AU (the PREVIOUS picture) — which
     // must stay clean — while pic2 keeps buffering.
     let pes2 = PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts: Some(90000),
-        dts: None,
-        data: pic2.clone(),
         discontinuity: true,
+        ..pes_packet(0x1011, Some(90000), pic2.clone())
     };
     assert!(parser.parse(&pes2).is_empty(), "same GOP — still buffered");
 
@@ -1102,12 +1074,8 @@ fn mpeg2_dts_fallback_and_zero() {
     let mut data = make_picture_header(PICTURE_TYPE_I);
     data.extend_from_slice(&[0xFF; 4]);
     let pes = PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts: None,
         dts: Some(90000),
-        data,
-        discontinuity: false,
+        ..pes_packet(0x1011, None, data)
     };
     let f = parse_then_flush(&mut parser, &pes);
     assert_eq!(f[0].pts_ns, 1_000_000_000, "DTS fallback");
@@ -1115,14 +1083,7 @@ fn mpeg2_dts_fallback_and_zero() {
     let mut parser2 = Mpeg2Parser::new();
     let mut data2 = make_picture_header(PICTURE_TYPE_I);
     data2.extend_from_slice(&[0xFF; 4]);
-    let pes2 = PesPacket {
-        source: None,
-        pid: 0x1011,
-        pts: None,
-        dts: None,
-        data: data2,
-        discontinuity: false,
-    };
+    let pes2 = pes_packet(0x1011, None, data2);
     let f2 = parse_then_flush(&mut parser2, &pes2);
     assert_eq!(f2[0].pts_ns, 0, "no PTS/DTS → 0");
 }

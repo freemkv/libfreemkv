@@ -1,13 +1,10 @@
 use super::*;
+use crate::test_util::parts::pes_packet;
 
 fn pes(data: &[u8], pts: Option<i64>, byte: Option<u64>) -> PesPacket {
     PesPacket {
-        pid: 0x1100,
-        pts,
-        dts: None,
-        data: data.to_vec(),
         source: byte.map(SourcePos::at_byte),
-        discontinuity: false,
+        ..pes_packet(0x1100, pts, data.to_vec())
     }
 }
 

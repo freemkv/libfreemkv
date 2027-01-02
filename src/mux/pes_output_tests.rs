@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::{audio_stream, clip, pes_frame, subtitle_stream, video_stream};
 use std::io::Write as _;
 
 /// Round-4 (engine): a sink that created its file and then failed to open removes that
@@ -107,41 +108,20 @@ fn a_refused_title_leaves_the_existing_file_alone() {
 #[test]
 fn a_track_the_container_cannot_carry_is_logged() {
     use crate::disc::{
-        AudioChannels, AudioStream, Codec, ColorSpace, FrameRate, HdrFormat, LabelPurpose,
-        Resolution, SampleRate, Stream, SubtitleStream, VideoStream,
+        AudioChannels, AudioStream, Codec, FrameRate, Resolution, Stream, VideoStream,
     };
     let mut title = DiscTitle::empty();
     title.streams = vec![
         Stream::Video(VideoStream {
-            pid: 0x1011,
-            codec: Codec::Mpeg2,
             resolution: Resolution::R480i,
             frame_rate: FrameRate::F29_97,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt709,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(0x1011, Codec::Mpeg2)
         }),
         Stream::Audio(AudioStream {
-            pid: 0x1100,
-            codec: Codec::TrueHd,
             channels: AudioChannels::Surround51,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
-            label: Default::default(),
+            ..audio_stream(0x1100, Codec::TrueHd)
         }),
-        Stream::Subtitle(SubtitleStream {
-            pid: 0x1200,
-            codec: Codec::Pgs,
-            language: "eng".into(),
-            forced: false,
-            qualifier: crate::disc::LabelQualifier::None,
-            codec_data: None,
-        }),
+        Stream::Subtitle(subtitle_stream(0x1200, Codec::Pgs)),
     ];
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.mpg");
@@ -167,32 +147,16 @@ fn a_folder_sink_named_by_dot_dot_opens() {
 }
 
 fn mpeg2_video() -> crate::disc::Stream {
-    use crate::disc::{ColorSpace, FrameRate, HdrFormat, Resolution};
+    use crate::disc::{FrameRate, Resolution};
     crate::disc::Stream::Video(crate::disc::VideoStream {
-        pid: 0x1011,
-        codec: crate::disc::Codec::Mpeg2,
         resolution: Resolution::R480i,
         frame_rate: FrameRate::F29_97,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, crate::disc::Codec::Mpeg2)
     })
 }
 
 fn keyframe(track: usize, data: Vec<u8>) -> crate::pes::PesFrame {
-    crate::pes::PesFrame {
-        discard_padding_ns: 0,
-        track,
-        pts: 0,
-        keyframe: true,
-        data,
-        duration_ns: None,
-        source: None,
-        coding: None,
-    }
+    pes_frame(track, 0, true, data)
 }
 
 #[test]
@@ -219,24 +183,13 @@ fn demux_tracks_report_their_flush_as_progress() {
 // The title is container text with no bound of its own; file names have one (255 bytes).
 #[test]
 fn a_long_title_still_demuxes() {
-    use crate::disc::{
-        AudioChannels, AudioStream, Chapter, Codec, LabelPurpose, SampleRate, Stream,
-    };
+    use crate::disc::{Chapter, Codec, Stream};
     for playlist in ["x".repeat(300), "é".repeat(200)] {
         let mut title = DiscTitle::empty();
         title.playlist = playlist;
         title.streams = vec![
             mpeg2_video(),
-            Stream::Audio(AudioStream {
-                pid: 0x1100,
-                codec: Codec::Ac3,
-                channels: AudioChannels::Stereo,
-                language: "eng".into(),
-                sample_rate: SampleRate::S48,
-                secondary: false,
-                purpose: LabelPurpose::Normal,
-                label: Default::default(),
-            }),
+            Stream::Audio(audio_stream(0x1100, Codec::Ac3)),
         ];
         title.chapters = vec![Chapter {
             time_secs: 0.0,
@@ -593,18 +546,10 @@ fn mpeg2_picture(i: u64) -> Vec<u8> {
 // A clip of 250 pictures 40 ms apart under marks of 0 to 100 s; picture 126 is an hour ahead.
 #[test]
 fn a_damaged_time_is_counted_by_every_file_output() {
-    use crate::disc::{ColorSpace, FrameRate, HdrFormat, Resolution};
+    use crate::disc::FrameRate;
     let hevc = crate::disc::Stream::Video(crate::disc::VideoStream {
-        pid: 0x1011,
-        codec: crate::disc::Codec::Hevc,
-        resolution: Resolution::R1080p,
         frame_rate: FrameRate::F24,
-        hdr: HdrFormat::Sdr,
-        color_space: ColorSpace::Bt709,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, crate::disc::Codec::Hevc)
     });
     let dir = tempfile::tempdir().unwrap();
     for scheme in ["mkv", "mp4", "mpg", "demux"] {
@@ -613,13 +558,8 @@ fn a_damaged_time_is_counted_by_every_file_output() {
         title.streams = vec![if mpg { mpeg2_video() } else { hevc.clone() }];
         title.codec_privates = vec![(!mpg).then(hvcc)];
         title.clips = vec![crate::disc::Clip {
-            clip_id: "00001".into(),
-            in_time: 0,
-            out_time: 4_500_000,
-            duration_secs: 100.0,
-            source_packets: 0,
             feed_span: Some((0, 1_000_000)),
-            marks_on_pes_clock: true,
+            ..clip("00001", 0, 4_500_000)
         }];
         let path = dir.path().join(format!("t.{scheme}"));
         let out = match scheme {
@@ -658,19 +598,10 @@ fn a_damaged_time_is_counted_by_every_file_output() {
 // A title whose every track the container refuses costs nothing either.
 #[test]
 fn a_title_with_only_refused_tracks_leaves_the_existing_file_alone() {
-    use crate::disc::{AudioChannels, AudioStream, Codec, LabelPurpose, SampleRate, Stream};
+    use crate::disc::{Codec, Stream};
     let title = |codec| {
         let mut t = DiscTitle::empty();
-        t.streams = vec![Stream::Audio(AudioStream {
-            pid: 0x1100,
-            codec,
-            channels: AudioChannels::Stereo,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
-            label: Default::default(),
-        })];
+        t.streams = vec![Stream::Audio(audio_stream(0x1100, codec))];
         t.codec_privates = vec![None];
         t
     };

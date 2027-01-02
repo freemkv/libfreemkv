@@ -1,6 +1,6 @@
 use super::*;
 use crate::udf::fixture::{
-    DirSpec, MemDisc, PART_START, build_file_icb_ads, build_udf_skeleton, file, lay_dir,
+    MemDisc, PART_START, build_file_icb_ads, build_udf_skeleton, dir_at, file, lay_dir,
 };
 
 struct CountingDisc {
@@ -31,16 +31,7 @@ fn parsed_with(
 ) -> (UdfFs, CountingDisc) {
     let mut inner = MemDisc::new();
     build_udf_skeleton(&mut inner, 10);
-    lay_dir(
-        &mut inner,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 20,
-            files,
-            subdirs: vec![],
-        },
-    );
+    lay_dir(&mut inner, &dir_at("", 10, 20, files, vec![]));
     let mut disc = CountingDisc {
         inner,
         reads: vec![],

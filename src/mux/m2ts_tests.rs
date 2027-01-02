@@ -1,9 +1,8 @@
 use super::*;
-use crate::disc::{
-    Codec, ColorSpace, ContentFormat, DiscTitle, FrameRate, HdrFormat, Resolution,
-    Stream as DiscStream, VideoStream,
-};
+use crate::disc::{Codec, ContentFormat, DiscTitle, FrameRate, Stream as DiscStream, VideoStream};
 use crate::pes::{PesFrame, PesSink as _};
+use crate::test_util::parts;
+use crate::test_util::parts::{audio_stream, pes_frame, subtitle_stream, video_stream};
 
 const VIDEO_PID: u16 = 0x1011;
 
@@ -16,16 +15,8 @@ fn make_title() -> DiscTitle {
         size_bytes: 0,
         clips: Vec::new(),
         streams: vec![DiscStream::Video(VideoStream {
-            pid: VIDEO_PID,
-            codec: Codec::Hevc,
-            resolution: Resolution::R1080p,
             frame_rate: FrameRate::F24,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt709,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(VIDEO_PID, Codec::Hevc)
         })],
         chapters: Vec::new(),
         extents: Vec::new(),
@@ -114,18 +105,7 @@ fn h264_avcc_parameter_sets_are_emitted_as_annex_b() {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let sink = SharedSink(shared.clone());
     let mut stream = M2tsStream::create(sink, &title).unwrap();
-    stream
-        .write(&PesFrame {
-            discard_padding_ns: 0,
-            coding: None,
-            source: None,
-            track: 0,
-            pts: 0,
-            keyframe: true,
-            data: es,
-            duration_ns: None,
-        })
-        .unwrap();
+    stream.write(&pes_frame(0, 0, true, es)).unwrap();
     stream.finish().unwrap();
     drop(stream);
 
@@ -157,18 +137,7 @@ fn vc1_video_is_wired_to_the_non_nal_path() {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let sink = SharedSink(shared.clone());
     let mut stream = M2tsStream::create(sink, &title).unwrap();
-    stream
-        .write(&PesFrame {
-            discard_padding_ns: 0,
-            coding: None,
-            source: None,
-            track: 0,
-            pts: 0,
-            keyframe: true,
-            data: es.clone(),
-            duration_ns: None,
-        })
-        .unwrap();
+    stream.write(&pes_frame(0, 0, true, es.clone())).unwrap();
     stream.finish().unwrap();
     drop(stream);
 
@@ -185,16 +154,7 @@ fn m2ts_stream_forwards_keyframe_to_rai() {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let sink = SharedSink(shared.clone());
     let mut stream = M2tsStream::create(sink, &title).unwrap();
-    let frame = PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data: fake_idr_pes_data(),
-        duration_ns: None,
-    };
+    let frame = pes_frame(0, 0, true, fake_idr_pes_data());
     stream.write(&frame).unwrap();
     stream.finish().unwrap();
     drop(stream);
@@ -235,7 +195,7 @@ fn lpcm_round_trips_through_m2ts_write_and_read() {
     // The parser emits 24-bit WAVE-order PCM; the M2TS writer must re-synthesise
     // the BD LPCM header, pad channel and BD channel order so our own m2ts://
     // reader (LpcmParser::new) recovers identical PCM.
-    use crate::disc::{AudioChannels, AudioStream, LabelPurpose, SampleRate};
+    use crate::disc::{AudioChannels, AudioStream};
     use crate::mux::codec::CodecParser;
     const AUDIO_PID: u16 = 0x1100;
     for (channels, samples) in [
@@ -250,14 +210,8 @@ fn lpcm_round_trips_through_m2ts_write_and_read() {
     ] {
         let mut title = make_title();
         title.streams.push(DiscStream::Audio(AudioStream {
-            pid: AUDIO_PID,
-            codec: Codec::Lpcm,
             channels,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
-            label: Default::default(),
+            ..audio_stream(AUDIO_PID, Codec::Lpcm)
         }));
         let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
@@ -265,16 +219,12 @@ fn lpcm_round_trips_through_m2ts_write_and_read() {
         let pcm: Vec<u8> = (0..samples * ch * 3).map(|i| (i % 251) as u8).collect();
         for (i, chunk) in [&pcm[..], &pcm[..]].iter().enumerate() {
             stream
-                .write(&PesFrame {
-                    discard_padding_ns: 0,
-                    coding: None,
-                    source: None,
-                    track: 1,
-                    pts: i as i64 * samples as i64 * 1_000_000_000 / 48_000,
-                    keyframe: true,
-                    data: chunk.to_vec(),
-                    duration_ns: None,
-                })
+                .write(&pes_frame(
+                    1,
+                    i as i64 * samples as i64 * 1_000_000_000 / 48_000,
+                    true,
+                    chunk.to_vec(),
+                ))
                 .unwrap();
         }
         stream.finish().unwrap();
@@ -317,14 +267,9 @@ fn lpcm_title(channels: crate::disc::AudioChannels, rate: crate::disc::SampleRat
     title
         .streams
         .push(DiscStream::Audio(crate::disc::AudioStream {
-            pid: 0x1100,
-            codec: Codec::Lpcm,
             channels,
-            language: "eng".into(),
             sample_rate: rate,
-            secondary: false,
-            purpose: crate::disc::LabelPurpose::Normal,
-            label: Default::default(),
+            ..audio_stream(0x1100, Codec::Lpcm)
         }));
     title
 }
@@ -345,20 +290,16 @@ fn uncarriable_lpcm_is_dropped_from_the_output_at_create() {
     let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
     for track in [0, 1] {
         stream
-            .write(&PesFrame {
-                discard_padding_ns: 0,
-                coding: None,
-                source: None,
+            .write(&pes_frame(
                 track,
-                pts: 0,
-                keyframe: true,
-                data: if track == 0 {
+                0,
+                true,
+                if track == 0 {
                     fake_idr_pes_data()
                 } else {
                     vec![0; 12]
                 },
-                duration_ns: None,
-            })
+            ))
             .unwrap();
     }
     stream.finish().unwrap();
@@ -385,16 +326,7 @@ fn lpcm_reuses_the_source_channel_assignment() {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
     stream
-        .write(&PesFrame {
-            discard_padding_ns: 0,
-            coding: None,
-            source: None,
-            track: 1,
-            pts: 0,
-            keyframe: true,
-            data: vec![0; 240 * 4 * 3],
-            duration_ns: None,
-        })
+        .write(&pes_frame(1, 0, true, vec![0; 240 * 4 * 3]))
         .unwrap();
     stream.finish().unwrap();
     drop(stream);
@@ -416,16 +348,7 @@ fn lpcm_ignores_an_untagged_foreign_layout_byte() {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
     stream
-        .write(&PesFrame {
-            discard_padding_ns: 0,
-            coding: None,
-            source: None,
-            track: 1,
-            pts: 0,
-            keyframe: true,
-            data: vec![0; 240 * 4 * 3],
-            duration_ns: None,
-        })
+        .write(&pes_frame(1, 0, true, vec![0; 240 * 4 * 3]))
         .unwrap();
     stream.finish().unwrap();
     drop(stream);
@@ -456,16 +379,7 @@ fn sixteen_bit_lpcm_is_repacked_as_16_bit_bd_lpcm() {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let mut stream = M2tsStream::create(SharedSink(shared.clone()), &title).unwrap();
     stream
-        .write(&PesFrame {
-            discard_padding_ns: 0,
-            coding: None,
-            source: None,
-            track: 1,
-            pts: 0,
-            keyframe: true,
-            data: vec![0; 240 * 2 * 2],
-            duration_ns: None,
-        })
+        .write(&pes_frame(1, 0, true, vec![0; 240 * 2 * 2]))
         .unwrap();
     stream.finish().unwrap();
     drop(stream);
@@ -522,16 +436,7 @@ fn pes_times(ts: &[u8], pid: u16) -> Vec<(u64, Option<u64>)> {
 }
 
 fn frame(track: usize, pts: i64, keyframe: bool, data: Vec<u8>) -> PesFrame {
-    PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track,
-        pts,
-        keyframe,
-        data,
-        duration_ns: None,
-    }
+    pes_frame(track, pts, keyframe, data)
 }
 
 // Design §7 (MPG3-3): field pairs detected from the ES bytes across a network:// hop,
@@ -706,16 +611,7 @@ fn mux_one_frame_each(title: &DiscTitle, data: &[Vec<u8>]) -> (Vec<u16>, Vec<u8>
 }
 
 fn ac3_audio(pid: u16) -> DiscStream {
-    DiscStream::Audio(crate::disc::AudioStream {
-        pid,
-        codec: Codec::Ac3,
-        channels: crate::disc::AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: crate::disc::SampleRate::S48,
-        secondary: false,
-        purpose: crate::disc::LabelPurpose::Normal,
-        label: Default::default(),
-    })
+    DiscStream::Audio(audio_stream(pid, Codec::Ac3))
 }
 
 // DVD ids (video 0xE0, audio 0xBD80) are not 13-bit TS PIDs: the header must name
@@ -776,14 +672,7 @@ fn out_of_range_video_moves_into_the_video_range_and_bd_pids_stay() {
     title.streams.push(ac3_audio(0x1101));
     title
         .streams
-        .push(DiscStream::Subtitle(crate::disc::SubtitleStream {
-            pid: 0x1200,
-            codec: Codec::Pgs,
-            language: "eng".into(),
-            forced: false,
-            qualifier: crate::disc::LabelQualifier::None,
-            codec_data: None,
-        }));
+        .push(DiscStream::Subtitle(subtitle_stream(0x1200, Codec::Pgs)));
     title.codec_privates = vec![None; 5];
     let audio = vec![0x0B, 0x77, 1, 2];
     let sub = vec![0x16, 0, 0];
@@ -1001,14 +890,7 @@ fn stream_types_read_back_as_their_codecs() {
     }
     title
         .streams
-        .push(DiscStream::Subtitle(crate::disc::SubtitleStream {
-            pid: 0x1200,
-            codec: Codec::Pgs,
-            language: "eng".into(),
-            forced: false,
-            qualifier: crate::disc::LabelQualifier::None,
-            codec_data: None,
-        }));
+        .push(DiscStream::Subtitle(subtitle_stream(0x1200, Codec::Pgs)));
     title.codec_privates = vec![None; title.streams.len()];
     let mut data = vec![fake_idr_pes_data()];
     data.extend((0..codecs.len() + 1).map(|_| vec![0x0B, 0x77, 1, 2]));
@@ -1157,15 +1039,7 @@ fn a_trimmed_dependent_view_resumes_at_its_next_anchor() {
     title.streams.push(ac3_audio(0x1100));
     title.codec_privates = vec![Some(es::avcc(&sps.nal())), None, None];
     // Marks 1 s to 10 s on the 45 kHz clock.
-    title.clips = vec![crate::disc::Clip {
-        marks_on_pes_clock: true,
-        feed_span: None,
-        clip_id: "00001".into(),
-        in_time: 45_000,
-        out_time: 450_000,
-        duration_secs: 9.0,
-        source_packets: 0,
-    }];
+    title.clips = vec![parts::clip("00001", 45_000, 450_000)];
     let base_au = |idr, i| es::length_prefixed(&[es::h264_slice(&sps, idr, 0, i, None)]);
     let dep_au = |b1, b3| es::length_prefixed(&[vec![0x14, b1, 0x00, b3, 0x11]]);
     let mut frames = vec![
@@ -1240,15 +1114,7 @@ fn vc1_is_written_on_the_extended_stream_id() {
 #[test]
 fn seam_drops_that_empty_or_gut_the_file_fail() {
     let mut title = make_title();
-    title.clips = vec![crate::disc::Clip {
-        marks_on_pes_clock: true,
-        feed_span: None,
-        clip_id: "00001".into(),
-        in_time: 45_000,
-        out_time: 450_000,
-        duration_secs: 9.0,
-        source_packets: 0,
-    }];
+    title.clips = vec![parts::clip("00001", 45_000, 450_000)];
     let finish = |pts: &[i64]| {
         let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
@@ -1325,15 +1191,7 @@ fn wmv3_video_is_left_out_and_reported() {
 #[test]
 fn a_half_shown_clip_finishes() {
     let mut title = make_title();
-    title.clips = vec![crate::disc::Clip {
-        marks_on_pes_clock: true,
-        feed_span: None,
-        clip_id: "00001".into(),
-        in_time: 45_000,
-        out_time: 450_000,
-        duration_secs: 9.0,
-        source_packets: 0,
-    }];
+    title.clips = vec![parts::clip("00001", 45_000, 450_000)];
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let mut stream = M2tsStream::create(SharedSink(shared), &title).unwrap();
     for s in 0..=30 {
@@ -1425,13 +1283,8 @@ fn title_of_clips(n: u64) -> DiscTitle {
     let len = 1_000_000 / n;
     title.clips = (0..n)
         .map(|i| crate::disc::Clip {
-            clip_id: format!("{i}").into(),
-            in_time: 0,
-            out_time: 4_500_000,
-            duration_secs: 100.0,
-            source_packets: 0,
             feed_span: Some((i * len, (i + 1) * len)),
-            marks_on_pes_clock: true,
+            ..parts::clip(&format!("{i}"), 0, 4_500_000)
         })
         .collect();
     title

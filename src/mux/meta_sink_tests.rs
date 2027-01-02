@@ -1,5 +1,6 @@
 use super::*;
 use crate::disc::Chapter;
+use crate::test_util::parts::{audio_stream, clip, subtitle_stream, video_stream};
 use std::fs::File;
 
 fn chaps() -> Vec<Chapter> {
@@ -68,22 +69,11 @@ fn vtt_times_carry_hours_minutes_and_seconds() {
 // json:// marks the MVC dependent view and only that.
 #[test]
 fn json_marks_the_mvc_dependent_view() {
-    use crate::disc::{
-        Codec, ColorSpace, DiscTitle, FrameRate, HdrFormat, MVC_DEPENDENT_LABEL, Resolution,
-        Stream as DiscStream, VideoStream,
-    };
+    use crate::disc::{Codec, DiscTitle, MVC_DEPENDENT_LABEL, Stream as DiscStream, VideoStream};
     let video = |label: &str| {
         DiscStream::Video(VideoStream {
-            pid: 0x1011,
-            codec: Codec::H264,
-            resolution: Resolution::R1080p,
-            frame_rate: FrameRate::F23_976,
-            hdr: HdrFormat::Sdr,
-            color_space: ColorSpace::Bt709,
-            display_aspect: None,
-            secondary: false,
             label: label.to_string().into(),
-            measured_cicp: None,
+            ..video_stream(0x1011, Codec::H264)
         })
     };
     let mut t = DiscTitle::empty();
@@ -110,21 +100,12 @@ fn chapters_format_selected_by_extension() {
 
 #[test]
 fn title_json_carries_streams_and_chapters() {
-    use crate::disc::{AudioChannels, AudioStream, Codec, DiscTitle};
-    use crate::disc::{LabelPurpose, SampleRate, Stream as DiscStream};
+    use crate::disc::Stream as DiscStream;
+    use crate::disc::{Codec, DiscTitle};
     let mut t = DiscTitle::empty();
     t.playlist = "MAIN".into();
     t.chapters = chaps();
-    t.streams = vec![DiscStream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::TrueHd,
-        channels: AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
-    })];
+    t.streams = vec![DiscStream::Audio(audio_stream(0x1100, Codec::TrueHd))];
     let v = title_json(&t);
     assert_eq!(v["playlist"], "MAIN");
     // Normalized profile schema: streams split into typed arrays.
@@ -150,17 +131,12 @@ fn title_json_carries_streams_and_chapters() {
 #[test]
 fn unknown_audio_layout_reports_unknown_channels() {
     use crate::disc::{AudioChannels, AudioStream, Codec, DiscTitle};
-    use crate::disc::{LabelPurpose, SampleRate, Stream as DiscStream};
+    use crate::disc::{SampleRate, Stream as DiscStream};
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::DtsHdMa,
         channels: AudioChannels::Unknown,
-        language: "eng".into(),
         sample_rate: SampleRate::Unknown,
-        secondary: false,
-        purpose: LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1100, Codec::DtsHdMa)
     })];
     let v = title_json(&t);
     let a = &v["audio"][0];
@@ -174,20 +150,14 @@ fn unknown_audio_layout_reports_unknown_channels() {
 fn video_json_carries_resolution_and_hdr() {
     use crate::disc::Codec;
     use crate::disc::{
-        ColorSpace, DiscTitle, FrameRate, HdrFormat, Resolution, Stream as DiscStream, VideoStream,
+        ColorSpace, DiscTitle, HdrFormat, Resolution, Stream as DiscStream, VideoStream,
     };
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStream::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
         resolution: Resolution::R2160p,
-        frame_rate: FrameRate::F23_976,
         hdr: HdrFormat::Hdr10,
         color_space: ColorSpace::Bt2020,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     })];
     let vid = &title_json(&t)["video"][0];
     assert_eq!(vid["codec"], "hevc");
@@ -205,9 +175,9 @@ fn video_json_carries_resolution_and_hdr() {
 #[test]
 fn json_restores_dropped_stream_fields_from_title() {
     use crate::disc::{
-        AudioChannels, AudioStream, Codec, ColorSpace, DiscTitle, FrameRate, HdrFormat,
-        LabelPurpose, LabelQualifier, MeasuredCicp, Resolution, SampleRate, Stream as DiscStream,
-        SubtitleStream, VideoStream,
+        AudioStream, Codec, ColorSpace, DiscTitle, FrameRate, HdrFormat, LabelPurpose,
+        LabelQualifier, MeasuredCicp, Resolution, Stream as DiscStream, SubtitleStream,
+        VideoStream,
     };
     use serde_json::json;
     let mut t = DiscTitle::empty();
@@ -230,22 +200,13 @@ fn json_restores_dropped_stream_fields_from_title() {
             }),
         }),
         DiscStream::Audio(AudioStream {
-            pid: 0x1100,
-            codec: Codec::Ac3,
-            channels: AudioChannels::Stereo,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
             secondary: true,
             purpose: LabelPurpose::Commentary,
-            label: Default::default(),
+            ..audio_stream(0x1100, Codec::Ac3)
         }),
         DiscStream::Subtitle(SubtitleStream {
-            pid: 0x1200,
-            codec: Codec::Pgs,
-            language: "eng".into(),
-            forced: false,
             qualifier: LabelQualifier::DescriptiveService,
-            codec_data: None,
+            ..subtitle_stream(0x1200, Codec::Pgs)
         }),
     ];
     let v = title_json(&t);
@@ -280,14 +241,8 @@ fn json_restores_dropped_stream_fields_from_title() {
 fn enriching_a_document_without_stream_arrays_does_not_panic() {
     let mut t = DiscTitle::empty();
     t.streams = vec![crate::disc::Stream::Audio(crate::disc::AudioStream {
-        pid: 0x1100,
-        codec: crate::disc::Codec::Ac3,
-        channels: crate::disc::AudioChannels::Stereo,
-        language: "eng".into(),
         sample_rate: crate::disc::SampleRate::Unknown,
-        secondary: false,
-        purpose: crate::disc::LabelPurpose::Normal,
-        label: Default::default(),
+        ..audio_stream(0x1100, crate::disc::Codec::Ac3)
     })];
     let mut doc = serde_json::json!({});
     enrich_streams(&mut doc, &t);
@@ -310,46 +265,18 @@ fn combo_sample_rates_keep_both_rates() {
 #[test]
 fn json_per_kind_cursors_and_title_fields() {
     use crate::disc::{
-        AudioChannels, AudioStream, Clip, Codec, ColorSpace, ContentFormat, DiscTitle, FrameRate,
-        HdrFormat, LabelPurpose, LabelQualifier, Resolution, SampleRate, Stream as DiscStream,
-        SubtitleStream, VideoStream,
+        Clip, Codec, ColorSpace, ContentFormat, DiscTitle, Resolution, Stream as DiscStream,
+        VideoStream,
     };
     let vid = |pid| {
         DiscStream::Video(VideoStream {
-            pid,
-            codec: Codec::Hevc,
             resolution: Resolution::R2160p,
-            frame_rate: FrameRate::F23_976,
-            hdr: HdrFormat::Sdr,
             color_space: ColorSpace::Bt2020,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(pid, Codec::Hevc)
         })
     };
-    let aud = |pid| {
-        DiscStream::Audio(AudioStream {
-            pid,
-            codec: Codec::Ac3,
-            channels: AudioChannels::Stereo,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
-            label: Default::default(),
-        })
-    };
-    let sub = |pid| {
-        DiscStream::Subtitle(SubtitleStream {
-            pid,
-            codec: Codec::Pgs,
-            language: "eng".into(),
-            forced: false,
-            qualifier: LabelQualifier::None,
-            codec_data: None,
-        })
-    };
+    let aud = |pid| DiscStream::Audio(audio_stream(pid, Codec::Ac3));
+    let sub = |pid| DiscStream::Subtitle(subtitle_stream(pid, Codec::Pgs));
     let mut t = DiscTitle::empty();
     t.streams = vec![
         aud(0x1100),
@@ -362,13 +289,8 @@ fn json_per_kind_cursors_and_title_fields() {
     t.content_format = ContentFormat::BdTs;
     t.playlist_id = 801;
     t.clips = vec![Clip {
-        marks_on_pes_clock: true,
-        feed_span: None,
-        clip_id: "00007".into(),
-        in_time: 0,
-        out_time: 45_000,
-        duration_secs: 1.0,
         source_packets: 42,
+        ..clip("00007", 0, 45_000)
     }];
     let v = title_json(&t);
     for (kind, pids) in [

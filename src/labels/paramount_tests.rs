@@ -714,23 +714,13 @@ fn a_feature_name_without_audio_is_not_the_feature() {
 
 #[test]
 fn parse_surfaces_the_feature_playlist() {
-    use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
-    let dir = |name: &str, icb, files, subdirs| DirSpec {
-        name: name.to_string(),
-        icb_lba: icb,
-        dir_data_lba: icb + 1,
-        files,
-        subdirs,
-    };
+    use crate::udf::fixture::{dir, file_with, mount};
     let xml = br#"<playlist name="Feature" id="00800" aud="eng" duration="7000" />"#.to_vec();
     let files = vec![file_with("playlists.xml", 60, 2000, xml, true)];
     let sub = dir("00000", 40, files, vec![]);
     let jar = dir("JAR", 30, vec![], vec![sub]);
     let root = dir("", 10, vec![], vec![dir("BDMV", 20, vec![], vec![jar])]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+    let (mut disc, udf) = mount(&root);
     let got = parse(&mut disc, &udf).expect("labels");
     assert_eq!(got.feature_playlist.and_then(|h| h.playlist_id), Some(800));
 }

@@ -1,8 +1,9 @@
 use super::*;
 use crate::disc::{
-    AudioChannels, AudioStream, Codec, ColorSpace, ContentFormat, FrameRate, HdrFormat, Resolution,
-    SampleRate, Stream, VideoStream,
+    AudioChannels, AudioStream, Codec, ColorSpace, ContentFormat, HdrFormat, Resolution, Stream,
+    VideoStream,
 };
+use crate::test_util::parts::{audio_stream, pes_frame, video_stream};
 use std::net::TcpListener;
 
 // LAN targets are valid for `network://`: loopback, private, link-local,
@@ -141,26 +142,16 @@ fn sample_title() -> DiscTitle {
         clips: Vec::new(),
         streams: vec![
             Stream::Video(VideoStream {
-                pid: 0x1011,
-                codec: Codec::Hevc,
                 resolution: Resolution::R2160p,
-                frame_rate: FrameRate::F23_976,
                 hdr: HdrFormat::Hdr10,
                 color_space: ColorSpace::Bt2020,
-                display_aspect: None,
-                secondary: false,
                 label: "Main".into(),
-                measured_cicp: None,
+                ..video_stream(0x1011, Codec::Hevc)
             }),
             Stream::Audio(AudioStream {
-                pid: 0x1100,
-                codec: Codec::TrueHd,
                 channels: AudioChannels::Surround71,
-                language: "eng".into(),
-                sample_rate: SampleRate::S48,
-                secondary: false,
-                purpose: crate::disc::LabelPurpose::Normal,
                 label: "English".into(),
+                ..audio_stream(0x1100, Codec::TrueHd)
             }),
         ],
         chapters: Vec::new(),
@@ -198,16 +189,7 @@ fn network_pes_roundtrip() {
     let mut writer = NetworkStream::connect_unvetted(&addr.to_string())
         .unwrap()
         .meta(&dt);
-    let frame = pes::PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 90000,
-        keyframe: true,
-        data: vec![0x47; 192],
-        duration_ns: None,
-    };
+    let frame = pes_frame(0, 90000, true, vec![0x47; 192]);
     pes::PesSink::write(&mut writer, &frame).unwrap();
     pes::PesSink::finish(&mut writer).unwrap();
 
@@ -259,16 +241,7 @@ fn flush_to_accepted(writer: &mut NetworkStream, accepted: &std::sync::mpsc::Rec
 }
 
 fn one_frame() -> crate::pes::PesFrame {
-    crate::pes::PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data: vec![0x47; 192],
-        duration_ns: None,
-    }
+    pes_frame(0, 0, true, vec![0x47; 192])
 }
 
 // A sender that fails mid-title (never finished, or finished incomplete) must
@@ -482,16 +455,7 @@ fn write_on_read_side_is_read_only_error() {
     let addr2 = listener.local_addr().unwrap();
     let h = std::thread::spawn(move || {
         let mut ns = NetworkStream::accept_from(listener, None, false).unwrap();
-        let frame = pes::PesFrame {
-            discard_padding_ns: 0,
-            coding: None,
-            source: None,
-            track: 0,
-            pts: 0,
-            keyframe: true,
-            data: vec![0u8; 8],
-            duration_ns: None,
-        };
+        let frame = pes_frame(0, 0, true, vec![0u8; 8]);
         // Read side: writing must be a typed StreamReadOnly error.
         let err = pes::PesSink::write(&mut ns, &frame).expect_err("read side write must error");
         err.kind()
@@ -536,16 +500,12 @@ fn header_written_once_then_all_frames_roundtrip() {
         .unwrap()
         .meta(&dt);
     for i in 0..5u8 {
-        let frame = pes::PesFrame {
-            discard_padding_ns: 0,
-            coding: None,
-            source: None,
-            track: (i % 2) as usize,
-            pts: i as i64 * 90_000,
-            keyframe: i == 0,
-            data: vec![i; 100 + i as usize],
-            duration_ns: None,
-        };
+        let frame = pes_frame(
+            (i % 2) as usize,
+            i as i64 * 90_000,
+            i == 0,
+            vec![i; 100 + i as usize],
+        );
         pes::PesSink::write(&mut writer, &frame).unwrap();
     }
     pes::PesSink::finish(&mut writer).unwrap();
@@ -849,16 +809,7 @@ fn a_halt_aware_receiver_uses_keepalive_not_an_idle_limit() {
         w.flush().unwrap();
     }
     std::thread::sleep(std::time::Duration::from_millis(700));
-    let frame = pes::PesFrame {
-        discard_padding_ns: 0,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data: vec![7; 4],
-        duration_ns: None,
-    };
+    let frame = pes_frame(0, 0, true, vec![7; 4]);
     pes::PesSink::write(&mut writer, &frame).unwrap();
     pes::PesSink::finish(&mut writer).unwrap();
     let (keepalive, read) = handle.join().unwrap();
@@ -903,16 +854,7 @@ fn opus_track_timing_and_padding_survive_network_to_mkv() {
     use crate::pes::{self, PesSink as _, PesSource as _};
     let mut title = sample_title();
     title.streams.truncate(1);
-    title.streams[0] = Stream::Audio(AudioStream {
-        pid: 0x1100,
-        codec: Codec::Opus,
-        channels: AudioChannels::Stereo,
-        language: "eng".into(),
-        sample_rate: SampleRate::S48,
-        secondary: false,
-        purpose: crate::disc::LabelPurpose::Normal,
-        label: Default::default(),
-    });
+    title.streams[0] = Stream::Audio(audio_stream(0x1100, Codec::Opus));
     title.codec_privates = vec![Some(b"OpusHead\x01\x02".to_vec())];
     let timing = pes::TrackTiming {
         codec_delay_ns: 6_500_000,
@@ -920,13 +862,8 @@ fn opus_track_timing_and_padding_survive_network_to_mkv() {
     };
     let frame = pes::PesFrame {
         discard_padding_ns: -2_500_000,
-        coding: None,
-        source: None,
-        track: 0,
-        pts: 0,
-        keyframe: true,
-        data: vec![0xFC, 1, 2, 3],
         duration_ns: Some(20_000_000),
+        ..pes_frame(0, 0, true, vec![0xFC, 1, 2, 3])
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

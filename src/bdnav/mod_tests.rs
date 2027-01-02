@@ -1,6 +1,6 @@
 use super::mobj::tests::{build as build_mobj, cmd};
 use super::*;
-use crate::udf::fixture::{DirSpec, MemDisc, build_udf_skeleton, file_with, lay_dir};
+use crate::udf::fixture::{MemDisc, dir, file_with, mount, volume};
 
 // Encode one 12-byte `index.bdmv` playback object: `object_type` in the top
 // two bits of byte 0 (1 = HDMV, `id_ref` big-endian @6; 2 = BD-J). Mirrors
@@ -43,27 +43,17 @@ fn resolve_feature_end_to_end_resolves_playlist() {
     let mobj_bytes = build_mobj(&[&[play_pl_11]]);
     let index_bytes = build_index(hdmv_obj(0));
 
-    let mut disc = MemDisc::new();
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 12,
-        dir_data_lba: 13,
-        files: vec![
+    let bdmv = dir(
+        "BDMV",
+        12,
+        vec![
             file_with("index.bdmv", 14, 500, index_bytes, true),
             file_with("MovieObject.bdmv", 15, 600, mobj_bytes, true),
         ],
-        subdirs: vec![],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+        vec![],
+    );
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
 
     assert_eq!(
         resolve_feature(&mut disc, &udf, |id| id == 11),
@@ -80,54 +70,34 @@ fn resolve_feature_abstains_on_malformed_index() {
     let play_pl_11 = cmd((1 << 5) | 2, 0x80, 0, 0, 11, 0);
     let mobj_bytes = build_mobj(&[&[play_pl_11]]);
 
-    let mut disc = MemDisc::new();
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 12,
-        dir_data_lba: 13,
-        files: vec![
+    let bdmv = dir(
+        "BDMV",
+        12,
+        vec![
             file_with("index.bdmv", 14, 500, b"INDX".to_vec(), true),
             file_with("MovieObject.bdmv", 15, 600, mobj_bytes, true),
         ],
-        subdirs: vec![],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
+        vec![],
+    );
+    let root = dir("", 10, vec![], vec![bdmv]);
+    let (mut disc, udf) = mount(&root);
 
     assert_eq!(resolve_feature(&mut disc, &udf, |id| id == 11), None);
 }
 
 // A BDMV folder holding these two navigation files.
 fn nav_disc(index_bytes: Vec<u8>, mobj_bytes: Vec<u8>) -> MemDisc {
-    let mut disc = MemDisc::new();
-    let bdmv = DirSpec {
-        name: "BDMV".to_string(),
-        icb_lba: 12,
-        dir_data_lba: 13,
-        files: vec![
+    let bdmv = dir(
+        "BDMV",
+        12,
+        vec![
             file_with("index.bdmv", 14, 500, index_bytes, true),
             file_with("MovieObject.bdmv", 15, 600, mobj_bytes, true),
         ],
-        subdirs: vec![],
-    };
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![bdmv],
-    };
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    disc
+        vec![],
+    );
+    let root = dir("", 10, vec![], vec![bdmv]);
+    volume(&root)
 }
 
 // The one warning a lost navigation file leaves.

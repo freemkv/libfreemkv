@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::extent;
 
 /// Build a table with the real on-disc layout: 8-byte header + N 16-byte
 /// records. `recs` are `(index, start_spn, end_spn)`.
@@ -19,16 +20,9 @@ fn build_tbl(recs: &[(u16, u32, u32)]) -> Vec<u8> {
 
 #[test]
 fn clip_byte_to_lba_walks_extents() {
-    use crate::disc::Extent;
     let extents = vec![
-        Extent {
-            start_lba: 100,
-            sector_count: 10,
-        }, // clip bytes [0, 20480)
-        Extent {
-            start_lba: 500,
-            sector_count: 10,
-        }, // clip bytes [20480, 40960)
+        extent(100, 10), // clip bytes [0, 20480)
+        extent(500, 10), // clip bytes [20480, 40960)
     ];
     assert_eq!(clip_byte_to_lba(&extents, 0), Some(100));
     assert_eq!(clip_byte_to_lba(&extents, 2048), Some(101));

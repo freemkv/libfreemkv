@@ -86,6 +86,32 @@ pub(crate) struct DirSpec {
     pub(crate) subdirs: Vec<DirSpec>,
 }
 
+/// Directory `name`, its FID list in the block after its ICB.
+pub(crate) fn dir(
+    name: &str,
+    icb_lba: u32,
+    files: Vec<FileSpec>,
+    subdirs: Vec<DirSpec>,
+) -> DirSpec {
+    dir_at(name, icb_lba, icb_lba + 1, files, subdirs)
+}
+
+pub(crate) fn dir_at(
+    name: &str,
+    icb_lba: u32,
+    dir_data_lba: u32,
+    files: Vec<FileSpec>,
+    subdirs: Vec<DirSpec>,
+) -> DirSpec {
+    DirSpec {
+        name: name.to_string(),
+        icb_lba,
+        dir_data_lba,
+        files,
+        subdirs,
+    }
+}
+
 /// Build an Extended File Entry ICB (tag 266) with one allocation descriptor.
 pub(crate) fn build_file_icb(size: u64, data_lba: u32, long_ad: bool) -> [u8; 2048] {
     let mut s = [0u8; 2048];
@@ -216,6 +242,21 @@ pub(crate) fn build_udf_skeleton(disc: &mut MemDisc, root_icb_lba: u32) {
     fsd[0..2].copy_from_slice(&256u16.to_le_bytes());
     fsd[404..408].copy_from_slice(&root_icb_lba.to_le_bytes());
     disc.put(PART_START, fsd);
+}
+
+/// A disc holding only the tree under `root`.
+pub(crate) fn volume(root: &DirSpec) -> MemDisc {
+    let mut disc = MemDisc::new();
+    build_udf_skeleton(&mut disc, root.icb_lba);
+    lay_dir(&mut disc, root);
+    disc
+}
+
+/// [`volume`], and the filesystem read back from it.
+pub(crate) fn mount(root: &DirSpec) -> (MemDisc, super::UdfFs) {
+    let mut disc = volume(root);
+    let fs = super::read_filesystem(&mut disc).expect("fs");
+    (disc, fs)
 }
 
 pub(crate) fn file(name: &str, icb_lba: u32, data_lba: u32, size: u64, long_ad: bool) -> FileSpec {

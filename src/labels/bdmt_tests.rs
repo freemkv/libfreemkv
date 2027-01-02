@@ -213,13 +213,7 @@ fn disc_with_dl(files: &[(&str, Vec<u8>)], dl: bool) -> (crate::udf::fixture::Me
         .enumerate()
         .map(|(i, (n, c))| file_with(n, 30 + i as u32, 100 + 2_000 * i as u32, c.clone(), true))
         .collect();
-    let dir = |name: &str, icb, data, files, subdirs| DirSpec {
-        name: name.into(),
-        icb_lba: icb,
-        dir_data_lba: data,
-        files,
-        subdirs,
-    };
+    let dir = |name: &str, icb, data, files, subdirs| dir_at(name, icb, data, files, subdirs);
     let leaf = if dl {
         dir("DL", 16, 17, dl_files, vec![])
     } else {
@@ -228,11 +222,7 @@ fn disc_with_dl(files: &[(&str, Vec<u8>)], dl: bool) -> (crate::udf::fixture::Me
     let meta = dir("META", 14, 15, vec![], vec![leaf]);
     let bdmv = dir("BDMV", 12, 13, vec![], vec![meta]);
     let root = dir("", 10, 11, vec![], vec![bdmv]);
-    let mut disc = MemDisc::new();
-    build_udf_skeleton(&mut disc, 10);
-    lay_dir(&mut disc, &root);
-    let udf = crate::udf::read_filesystem(&mut disc).expect("fs");
-    (disc, udf)
+    mount(&root)
 }
 
 #[test]

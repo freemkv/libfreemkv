@@ -1,14 +1,8 @@
 use super::*;
+use crate::test_util::parts::pes_packet;
 
 fn make_pes(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        source: None,
-        pid: 0x1100,
-        pts,
-        dts: None,
-        data,
-        discontinuity: false,
-    }
+    pes_packet(0x1100, pts, data)
 }
 
 /// A valid MPEG-1 Layer III header: sync 0xFFF, version MPEG-1 (11), layer

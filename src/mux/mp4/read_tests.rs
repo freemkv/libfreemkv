@@ -1,5 +1,6 @@
 use super::*;
 use crate::pes::PesSink as _;
+use crate::test_util::parts::{audio_stream, pes_frame, video_stream};
 
 // A `len`-byte unit holding one whole length-prefixed NAL of `fill` bytes.
 fn nal(len: usize, fill: u8) -> Vec<u8> {
@@ -158,42 +159,21 @@ fn sample_offsets_advances_through_distinct_sizes_within_one_chunk() {
 
 #[test]
 fn a_sample_past_the_end_is_left_out_and_counted() {
-    use crate::disc::{
-        Codec, DiscTitle, FrameRate, HdrFormat, Resolution, Stream as DiscStreamE, VideoStream,
-    };
+    use crate::disc::{Codec, DiscTitle, Stream as DiscStreamE, VideoStream};
     use crate::mux::mp4::Mp4Sink;
-    use crate::pes::PesFrame;
     use std::io::Cursor;
 
     // The MP4 writer requires a primary video track, so build an HEVC one.
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStreamE::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
-        resolution: Resolution::R1080p,
-        frame_rate: FrameRate::F23_976,
-        hdr: HdrFormat::Sdr,
         color_space: crate::disc::ColorSpace::Unknown,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     })];
     t.codec_privates = vec![Some(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE])];
     let mut buf = Vec::new();
     {
         let mut sink = Mp4Sink::create(Cursor::new(&mut buf), &t).unwrap();
-        sink.write(&PesFrame {
-            discard_padding_ns: 0,
-            track: 0,
-            pts: 0,
-            keyframe: true,
-            data: nal(700, 0x11),
-            duration_ns: None,
-            source: None,
-            coding: None,
-        })
-        .unwrap();
+        sink.write(&pes_frame(0, 0, true, nal(700, 0x11))).unwrap();
         sink.finish().unwrap();
     }
     // Faststart puts `moov` near the front, so a 64 KiB truncation keeps the
@@ -231,36 +211,20 @@ fn write_then_read_round_trip() {
     // Mux a small A/V title to an in-memory MP4, then demux it back and
     // check the streams, codec_private, and sample payloads survive.
     use crate::disc::{
-        AudioChannels, AudioStream, Codec, DiscTitle, FrameRate, HdrFormat, LabelPurpose,
-        SampleRate, Stream as DiscStreamE, VideoStream,
+        AudioChannels, AudioStream, Codec, DiscTitle, Stream as DiscStreamE, VideoStream,
     };
     use crate::mux::mp4::Mp4Sink;
-    use crate::pes::PesFrame;
     use std::io::Cursor;
 
     let mut t = DiscTitle::empty();
     t.streams = vec![
         DiscStreamE::Video(VideoStream {
-            pid: 0x1011,
-            codec: Codec::Hevc,
-            resolution: Resolution::R1080p,
-            frame_rate: FrameRate::F23_976,
-            hdr: HdrFormat::Sdr,
             color_space: crate::disc::ColorSpace::Unknown,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(0x1011, Codec::Hevc)
         }),
         DiscStreamE::Audio(AudioStream {
-            pid: 0x1100,
-            codec: Codec::Ac3,
             channels: AudioChannels::Surround51,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
-            label: Default::default(),
+            ..audio_stream(0x1100, Codec::Ac3)
         }),
     ];
     let hvcc = vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
@@ -288,16 +252,7 @@ fn write_then_read_round_trip() {
 
     let mut buf = Vec::new();
     {
-        let mk = |track, pts, key, data: Vec<u8>| PesFrame {
-            discard_padding_ns: 0,
-            track,
-            pts,
-            keyframe: key,
-            data,
-            duration_ns: None,
-            source: None,
-            coding: None,
-        };
+        let mk = |track, pts, key, data: Vec<u8>| pes_frame(track, pts, key, data);
         let mut sink = Mp4Sink::create(Cursor::new(&mut buf), &t).unwrap();
         sink.write(&mk(0, 0, true, vid0.clone())).unwrap();
         sink.write(&mk(1, 0, true, ac3.clone())).unwrap();
@@ -426,27 +381,17 @@ fn b_frame_presentation_order_survives_the_mp4_round_trip() {
     // Four samples in DECODE order, classic I-P-B-B reorder: at 25 fps the
     // composition offsets are [0, +2, -1, -1] — negative, exercising the signed
     // version-1 path (prior tests left composition time unconstrained).
-    use crate::disc::{
-        Codec, DiscTitle, FrameRate, HdrFormat, Resolution, Stream as DiscStreamE, VideoStream,
-    };
+    use crate::disc::{Codec, DiscTitle, FrameRate, Stream as DiscStreamE, VideoStream};
     use crate::mux::mp4::Mp4Sink;
-    use crate::pes::PesFrame;
     use std::io::Cursor;
 
     const FRAME_NS: i64 = 40_000_000; // 25 fps, exact
 
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStreamE::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
-        resolution: Resolution::R1080p,
         frame_rate: FrameRate::F25,
-        hdr: HdrFormat::Sdr,
         color_space: crate::disc::ColorSpace::Unknown,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     })];
     t.codec_privates = vec![Some(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE])];
 
@@ -462,17 +407,8 @@ fn b_frame_presentation_order_survives_the_mp4_round_trip() {
     {
         let mut sink = Mp4Sink::create(Cursor::new(&mut buf), &t).unwrap();
         for (i, &(pts, fill)) in plan.iter().enumerate() {
-            sink.write(&PesFrame {
-                discard_padding_ns: 0,
-                track: 0,
-                pts,
-                keyframe: i == 0,
-                data: nal(64 + i * 8, fill),
-                duration_ns: None,
-                source: None,
-                coding: None,
-            })
-            .unwrap();
+            sink.write(&pes_frame(0, pts, i == 0, nal(64 + i * 8, fill)))
+                .unwrap();
         }
         sink.finish().unwrap();
     }
@@ -513,11 +449,8 @@ fn b_frame_presentation_order_survives_the_mp4_round_trip() {
 // `mvhd.duration` in movie timescale (§8.2.2, §8.4.2).
 #[test]
 fn declared_track_duration_equals_frame_count_times_frame_duration() {
-    use crate::disc::{
-        Codec, DiscTitle, FrameRate, HdrFormat, Resolution, Stream as DiscStreamE, VideoStream,
-    };
+    use crate::disc::{Codec, DiscTitle, FrameRate, Stream as DiscStreamE, VideoStream};
     use crate::mux::mp4::Mp4Sink;
-    use crate::pes::PesFrame;
     use std::io::Cursor;
 
     const FRAME_NS: i64 = 40_000_000; // 25 fps, exact
@@ -525,16 +458,9 @@ fn declared_track_duration_equals_frame_count_times_frame_duration() {
 
     let mut t = DiscTitle::empty();
     t.streams = vec![DiscStreamE::Video(VideoStream {
-        pid: 0x1011,
-        codec: Codec::Hevc,
-        resolution: Resolution::R1080p,
         frame_rate: FrameRate::F25,
-        hdr: HdrFormat::Sdr,
         color_space: crate::disc::ColorSpace::Unknown,
-        display_aspect: None,
-        secondary: false,
-        label: Default::default(),
-        measured_cicp: None,
+        ..video_stream(0x1011, Codec::Hevc)
     })];
     t.codec_privates = vec![Some(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE])];
 
@@ -542,17 +468,8 @@ fn declared_track_duration_equals_frame_count_times_frame_duration() {
     {
         let mut sink = Mp4Sink::create(Cursor::new(&mut buf), &t).unwrap();
         for i in 0..FRAMES {
-            sink.write(&PesFrame {
-                discard_padding_ns: 0,
-                track: 0,
-                pts: i as i64 * FRAME_NS,
-                keyframe: i == 0,
-                data: nal(128, 0x55),
-                duration_ns: None,
-                source: None,
-                coding: None,
-            })
-            .unwrap();
+            sink.write(&pes_frame(0, i as i64 * FRAME_NS, i == 0, nal(128, 0x55)))
+                .unwrap();
         }
         sink.finish().unwrap();
     }
@@ -600,36 +517,21 @@ fn declared_track_duration_equals_frame_count_times_frame_duration() {
 #[allow(clippy::unusual_byte_groupings)]
 fn moov_tree_carries_the_mandatory_track_header_and_media_boxes() {
     use crate::disc::{
-        AudioChannels, AudioStream, Codec, DiscTitle, FrameRate, HdrFormat, LabelPurpose,
-        Resolution, SampleRate, Stream as DiscStreamE, VideoStream,
+        AudioChannels, AudioStream, Codec, DiscTitle, FrameRate, Stream as DiscStreamE, VideoStream,
     };
     use crate::mux::mp4::Mp4Sink;
-    use crate::pes::PesFrame;
     use std::io::Cursor;
 
     let mut t = DiscTitle::empty();
     t.streams = vec![
         DiscStreamE::Video(VideoStream {
-            pid: 0x1011,
-            codec: Codec::Hevc,
-            resolution: Resolution::R1080p,
             frame_rate: FrameRate::F25,
-            hdr: HdrFormat::Sdr,
             color_space: crate::disc::ColorSpace::Unknown,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(0x1011, Codec::Hevc)
         }),
         DiscStreamE::Audio(AudioStream {
-            pid: 0x1100,
-            codec: Codec::Ac3,
             channels: AudioChannels::Surround51,
-            language: "eng".into(),
-            sample_rate: SampleRate::S48,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
-            label: Default::default(),
+            ..audio_stream(0x1100, Codec::Ac3)
         }),
     ];
     t.codec_privates = vec![Some(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE]), None];
@@ -651,28 +553,10 @@ fn moov_tree_carries_the_mandatory_track_header_and_media_boxes() {
     {
         let mut sink = Mp4Sink::create(Cursor::new(&mut buf), &t).unwrap();
         for i in 0..4i64 {
-            sink.write(&PesFrame {
-                discard_padding_ns: 0,
-                track: 0,
-                pts: i * 40_000_000,
-                keyframe: i == 0,
-                data: nal(128, 0x55),
-                duration_ns: None,
-                source: None,
-                coding: None,
-            })
-            .unwrap();
-            sink.write(&PesFrame {
-                discard_padding_ns: 0,
-                track: 1,
-                pts: i * 32_000_000,
-                keyframe: true,
-                data: ac3.clone(),
-                duration_ns: None,
-                source: None,
-                coding: None,
-            })
-            .unwrap();
+            sink.write(&pes_frame(0, i * 40_000_000, i == 0, nal(128, 0x55)))
+                .unwrap();
+            sink.write(&pes_frame(1, i * 32_000_000, true, ac3.clone()))
+                .unwrap();
         }
         sink.finish().unwrap();
     }
@@ -1334,34 +1218,20 @@ fn a_dts_ddts_rate_outside_sample_rate_is_not_read_as_its_family_base() {
 // A 96 kHz DTS-HD MA track written by Mp4Sink reads back as 96 kHz.
 #[test]
 fn a_96k_dts_hd_track_round_trips_its_rate() {
-    use crate::disc::{AudioChannels, AudioStream, Codec, DiscTitle, LabelPurpose};
+    use crate::disc::{AudioChannels, AudioStream, Codec, DiscTitle};
     use crate::mux::mp4::Mp4Sink;
-    use crate::pes::PesFrame;
     use std::io::Cursor;
 
     let mut t = DiscTitle::empty();
     t.streams = vec![
         DiscStream::Video(VideoStream {
-            pid: 0x1011,
-            codec: Codec::Hevc,
-            resolution: Resolution::R1080p,
-            frame_rate: crate::disc::FrameRate::F23_976,
-            hdr: crate::disc::HdrFormat::Sdr,
             color_space: crate::disc::ColorSpace::Unknown,
-            display_aspect: None,
-            secondary: false,
-            label: Default::default(),
-            measured_cicp: None,
+            ..video_stream(0x1011, Codec::Hevc)
         }),
         DiscStream::Audio(AudioStream {
-            pid: 0x1100,
-            codec: Codec::DtsHdMa,
             channels: AudioChannels::Surround51,
-            language: "eng".into(),
             sample_rate: SampleRate::S96,
-            secondary: false,
-            purpose: LabelPurpose::Normal,
-            label: Default::default(),
+            ..audio_stream(0x1100, Codec::DtsHdMa)
         }),
     ];
     t.codec_privates = vec![Some(vec![0xAA, 0xBB, 0xCC]), None];
@@ -1373,28 +1243,10 @@ fn a_96k_dts_hd_track_round_trips_its_rate() {
     {
         let mut sink = Mp4Sink::create(Cursor::new(&mut buf), &t).unwrap();
         for i in 0..2i64 {
-            sink.write(&PesFrame {
-                discard_padding_ns: 0,
-                track: 0,
-                pts: i * 41_708_333,
-                keyframe: i == 0,
-                data: nal(64, 0x11),
-                duration_ns: None,
-                source: None,
-                coding: None,
-            })
-            .unwrap();
-            sink.write(&PesFrame {
-                discard_padding_ns: 0,
-                track: 1,
-                pts: i * 5_333_333,
-                keyframe: true,
-                data: core.clone(),
-                duration_ns: None,
-                source: None,
-                coding: None,
-            })
-            .unwrap();
+            sink.write(&pes_frame(0, i * 41_708_333, i == 0, nal(64, 0x11)))
+                .unwrap();
+            sink.write(&pes_frame(1, i * 5_333_333, true, core.clone()))
+                .unwrap();
         }
         sink.finish().unwrap();
     }

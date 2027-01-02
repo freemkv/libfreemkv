@@ -222,67 +222,53 @@ fn bd_disc(aacs: Option<bool>) -> MemDisc {
 // A BD with one 2 h title; `aacs` adds /AACS (Unit_Key_RO.inf, Content000.cer, MKB_RO.inf).
 // `extra` adds directories under /BDMV.
 fn bd_disc_with(aacs: Option<bool>, extra: Vec<DirSpec>) -> MemDisc {
-    let mut bdmv = DirSpec {
-        name: "BDMV".into(),
-        icb_lba: 22,
-        dir_data_lba: 23,
-        files: vec![file_with(
+    let mut bdmv = dir(
+        "BDMV",
+        22,
+        vec![file_with(
             "index.bdmv",
             43,
             630,
             b"INDX0200".to_vec(),
             false,
         )],
-        subdirs: vec![
-            DirSpec {
-                name: "PLAYLIST".into(),
-                icb_lba: 24,
-                dir_data_lba: 25,
-                files: vec![file_with("00800.mpls", 44, 700, mpls_2h(), false)],
-                subdirs: vec![],
-            },
-            DirSpec {
-                name: "CLIPINF".into(),
-                icb_lba: 26,
-                dir_data_lba: 27,
-                files: vec![file_with("00001.clpi", 45, 720, clpi(), false)],
-                subdirs: vec![],
-            },
-            DirSpec {
-                name: "STREAM".into(),
-                icb_lba: 28,
-                dir_data_lba: 29,
-                files: vec![file("00001.m2ts", 46, 5_000, 1_000 * 2048, true)],
-                subdirs: vec![],
-            },
+        vec![
+            dir(
+                "PLAYLIST",
+                24,
+                vec![file_with("00800.mpls", 44, 700, mpls_2h(), false)],
+                vec![],
+            ),
+            dir(
+                "CLIPINF",
+                26,
+                vec![file_with("00001.clpi", 45, 720, clpi(), false)],
+                vec![],
+            ),
+            dir(
+                "STREAM",
+                28,
+                vec![file("00001.m2ts", 46, 5_000, 1_000 * 2048, true)],
+                vec![],
+            ),
         ],
-    };
+    );
     bdmv.subdirs.extend(extra);
     let mut subdirs = vec![bdmv];
     if let Some(bee) = aacs {
-        subdirs.push(DirSpec {
-            name: "AACS".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![
+        subdirs.push(dir(
+            "AACS",
+            20,
+            vec![
                 file_with("Unit_Key_RO.inf", 40, 600, vec![0xAB; 64], false),
                 file_with("Content000.cer", 41, 610, cert(bee), false),
                 file_with("MKB_RO.inf", 42, 620, mkb_gen(70), false),
             ],
-            subdirs: vec![],
-        });
+            vec![],
+        ));
     }
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs,
-    };
-    let mut mem = MemDisc::new();
-    build_udf_skeleton(&mut mem, 10);
-    lay_dir(&mut mem, &root);
-    mem
+    let root = dir("", 10, vec![], subdirs);
+    volume(&root)
 }
 
 // A drive over an unencrypted BD that scans successfully.
@@ -399,16 +385,15 @@ fn live_unreadable_uk_ro_is_recorded_scan_continues() {
         let mut mem = bd_disc(Some(bee));
         lay_dir(
             &mut mem,
-            &DirSpec {
-                name: "AACS".into(),
-                icb_lba: 20,
-                dir_data_lba: 21,
-                files: vec![
+            &dir(
+                "AACS",
+                20,
+                vec![
                     file_with("Content000.cer", 41, 610, cert(bee), false),
                     file_with("MKB_RO.inf", 42, 620, mkb_gen(70), false),
                 ],
-                subdirs: vec![],
-            },
+                vec![],
+            ),
         );
         let mut rig = Rig::new(mem, |_| {});
         let d = Disc::scan(&mut rig.drive, &with_hc()).expect("absent: scan goes on");
@@ -625,23 +610,8 @@ fn a_bus_that_dies_mid_ake_ends_the_scan() {
 }
 
 fn dvd_disc() -> MemDisc {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![DirSpec {
-            name: "VIDEO_TS".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: Vec::new(),
-            subdirs: vec![],
-        }],
-    };
-    let mut mem = MemDisc::new();
-    build_udf_skeleton(&mut mem, 10);
-    lay_dir(&mut mem, &root);
-    mem
+    let root = dir("", 10, vec![], vec![dir("VIDEO_TS", 20, vec![], vec![])]);
+    volume(&root)
 }
 
 #[test]
@@ -682,28 +652,20 @@ fn a_dvd_with_an_aacs_folder_scans_as_a_dvd() {
     let mut mem = dvd_disc();
     lay_dir(
         &mut mem,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![
-                DirSpec {
-                    name: "VIDEO_TS".into(),
-                    icb_lba: 20,
-                    dir_data_lba: 21,
-                    files: Vec::new(),
-                    subdirs: vec![],
-                },
-                DirSpec {
-                    name: "AACS".into(),
-                    icb_lba: 22,
-                    dir_data_lba: 23,
-                    files: vec![file_with("Content000.cer", 41, 610, cert(true), false)],
-                    subdirs: vec![],
-                },
+        &dir(
+            "",
+            10,
+            vec![],
+            vec![
+                dir("VIDEO_TS", 20, vec![], vec![]),
+                dir(
+                    "AACS",
+                    22,
+                    vec![file_with("Content000.cer", 41, 610, cert(true), false)],
+                    vec![],
+                ),
             ],
-        },
+        ),
     );
     let mut rig = Rig::new(mem, |t| t.profile = 0x0010);
     let d = Disc::scan(&mut rig.drive, &with_hc()).expect("scan");
@@ -795,35 +757,29 @@ fn hddvd_disc() -> MemDisc {
 }
 
 fn hddvd_disc_with(scrambled: bool) -> MemDisc {
-    let root = DirSpec {
-        name: String::new(),
-        icb_lba: 10,
-        dir_data_lba: 11,
-        files: Vec::new(),
-        subdirs: vec![
-            DirSpec {
-                name: "HVDVD_TS".into(),
-                icb_lba: 20,
-                dir_data_lba: 21,
-                files: vec![file_with("MAIN.EVO", 100, 5_000, evo(scrambled), true)],
-                subdirs: vec![],
-            },
-            DirSpec {
-                name: "AACS!".into(),
-                icb_lba: 22,
-                dir_data_lba: 23,
-                files: vec![
+    let root = dir(
+        "",
+        10,
+        vec![],
+        vec![
+            dir(
+                "HVDVD_TS",
+                20,
+                vec![file_with("MAIN.EVO", 100, 5_000, evo(scrambled), true)],
+                vec![],
+            ),
+            dir(
+                "AACS!",
+                22,
+                vec![
                     file_with("MKBROM.AACS", 101, 900, mkb_gen(70), false),
                     file_with("VTKF000.AACS", 102, 910, vec![0xAB; 64], false),
                 ],
-                subdirs: vec![],
-            },
+                vec![],
+            ),
         ],
-    };
-    let mut mem = MemDisc::new();
-    build_udf_skeleton(&mut mem, 10);
-    lay_dir(&mut mem, &root);
-    mem
+    );
+    volume(&root)
 }
 
 const VTKF_LBA: u32 = PART_START + 910;
@@ -930,13 +886,12 @@ fn image_unreadable_uk_ro_is_recorded_not_fatal() {
     let mut mem = bd_disc(Some(false));
     lay_dir(
         &mut mem,
-        &DirSpec {
-            name: "AACS".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files: vec![file_with("Content000.cer", 41, 610, cert(false), false)],
-            subdirs: vec![],
-        },
+        &dir(
+            "AACS",
+            20,
+            vec![file_with("Content000.cer", 41, 610, cert(false), false)],
+            vec![],
+        ),
     );
     let d = Disc::scan_image(&mut mem, 9_999, &ScanOptions::default()).expect("scan");
     assert!(d.aacs.is_none());
@@ -1340,18 +1295,7 @@ fn live_scan_keeps_the_layer_estimate_without_a_drive_answer() {
 // A disc of no known format sends no layer read.
 #[test]
 fn live_scan_of_an_unknown_format_sends_no_layer_read() {
-    let mut mem = MemDisc::new();
-    build_udf_skeleton(&mut mem, 10);
-    lay_dir(
-        &mut mem,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![],
-        },
-    );
+    let mem = volume(&dir("", 10, vec![], vec![]));
     let mut rig = Rig::new(mem, |_| {});
     let d = Disc::scan(&mut rig.drive, &ScanOptions::default()).expect("scan");
     assert_eq!(d.format, DiscFormat::Unknown);
@@ -1449,16 +1393,7 @@ fn identify_goes_on_past_a_hanging_mkb_and_ends_on_a_dead_bus() {
 // bd_disc with `files` alone in its AACS directory.
 fn bd_disc_with_aacs(files: Vec<FileSpec>) -> MemDisc {
     let mut mem = bd_disc(Some(false));
-    lay_dir(
-        &mut mem,
-        &DirSpec {
-            name: "AACS".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        },
-    );
+    lay_dir(&mut mem, &dir("AACS", 20, files, vec![]));
     mem
 }
 
@@ -1606,20 +1541,13 @@ fn a_stop_after_the_title_scan_ends_an_image_scan() {
         }
     }
     let xml = b"<x><di:name>Movie</di:name></x>".to_vec();
-    let dl = DirSpec {
-        name: "DL".into(),
-        icb_lba: 52,
-        dir_data_lba: 53,
-        files: vec![file_with("bdmt_eng.xml", 54, 750, xml, false)],
-        subdirs: vec![],
-    };
-    let meta = DirSpec {
-        name: "META".into(),
-        icb_lba: 50,
-        dir_data_lba: 51,
-        files: Vec::new(),
-        subdirs: vec![dl],
-    };
+    let dl = dir(
+        "DL",
+        52,
+        vec![file_with("bdmt_eng.xml", 54, 750, xml, false)],
+        vec![],
+    );
+    let meta = dir("META", 50, vec![], vec![dl]);
     let halt = crate::halt::Halt::new();
     let mut src = StopAt(
         bd_disc_with(None, vec![meta]),
@@ -1852,31 +1780,23 @@ fn dvd_disc_with_an_aacs_folder() -> MemDisc {
     let mut mem = dvd_disc();
     lay_dir(
         &mut mem,
-        &DirSpec {
-            name: String::new(),
-            icb_lba: 10,
-            dir_data_lba: 11,
-            files: Vec::new(),
-            subdirs: vec![
-                DirSpec {
-                    name: "VIDEO_TS".into(),
-                    icb_lba: 20,
-                    dir_data_lba: 21,
-                    files: Vec::new(),
-                    subdirs: vec![],
-                },
-                DirSpec {
-                    name: "AACS".into(),
-                    icb_lba: 22,
-                    dir_data_lba: 23,
-                    files: vec![
+        &dir(
+            "",
+            10,
+            vec![],
+            vec![
+                dir("VIDEO_TS", 20, vec![], vec![]),
+                dir(
+                    "AACS",
+                    22,
+                    vec![
                         file_with("Content000.cer", 41, 610, cert(true), false),
                         file_with("Unit_Key_RO.inf", 40, 600, vec![0xAB; 64], false),
                     ],
-                    subdirs: vec![],
-                },
+                    vec![],
+                ),
             ],
-        },
+        ),
     );
     mem
 }
@@ -1923,16 +1843,7 @@ fn a_drive_that_dies_in_the_prefetch_walk_is_asked_no_more() {
         })
         .collect();
     let mut mem = dvd_disc();
-    lay_dir(
-        &mut mem,
-        &DirSpec {
-            name: "VIDEO_TS".into(),
-            icb_lba: 20,
-            dir_data_lba: 21,
-            files,
-            subdirs: vec![],
-        },
-    );
+    lay_dir(&mut mem, &dir("VIDEO_TS", 20, files, vec![]));
     let mut rig = Rig::new(mem, |t| {
         t.profile = 0x0010;
         t.fail_read = Some(Box::new(|lba, n, history| {

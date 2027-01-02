@@ -3,10 +3,11 @@
 //! require ffmpeg/ffprobe and are also run by CI.
 
 use super::*;
-use crate::disc::{Codec, SubtitleStream};
+use crate::disc::Codec;
 use crate::mux::mkv::{MkvMuxer, MkvTrack};
 use crate::mux::mkvstream::MkvStream;
 use crate::pes::{PesFrame, PesSource, SourcePos};
+use crate::test_util::parts::{pes_frame, pes_packet, subtitle_stream};
 use std::io::Cursor;
 use std::path::Path;
 use std::process::Command;
@@ -57,25 +58,11 @@ fn clear(number: u16) -> Vec<u8> {
 }
 
 fn packet(data: Vec<u8>, pts: Option<i64>) -> PesPacket {
-    PesPacket {
-        pid: 0x1200,
-        pts,
-        dts: None,
-        data,
-        source: None,
-        discontinuity: false,
-    }
+    pes_packet(0x1200, pts, data)
 }
 
 fn subtitle_track() -> MkvTrack {
-    MkvTrack::subtitle(&SubtitleStream {
-        pid: 0x1200,
-        codec: Codec::Pgs,
-        language: "eng".into(),
-        forced: false,
-        qualifier: crate::labels::LabelQualifier::None,
-        codec_data: None,
-    })
+    MkvTrack::subtitle(&subtitle_stream(0x1200, Codec::Pgs))
 }
 
 fn mux(frames: &[Frame]) -> Vec<u8> {
@@ -529,14 +516,8 @@ fn pes_wire_roundtrip_preserves_clear_payload_and_zero_duration() {
     let original = sparse_sequence();
     for frame in original {
         let pes = PesFrame {
-            discard_padding_ns: 0,
-            track: 2,
-            pts: frame.pts_ns,
-            data: frame.data.clone(),
-            keyframe: true,
             duration_ns: frame.duration_ns,
-            source: None,
-            coding: None,
+            ..pes_frame(2, frame.pts_ns, true, frame.data.clone())
         };
         let mut wire = Vec::new();
         pes.serialize(&mut wire).unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_util::parts::pes_packet;
 
 // A sequence header for `w`x`h` with aspect code 1 and frame-rate code `rate`, then a
 // sequence extension whose progressive_sequence bit is `progressive`.
@@ -176,14 +177,7 @@ fn a_damaged_first_lpcm_header_does_not_set_the_track_layout() {
     let packets: Vec<PsPacket> = demux.feed(&head).into_iter().chain(demux.flush()).collect();
     let mut written = Vec::new();
     for p in packets {
-        let pes = crate::mux::ts::PesPacket {
-            source: None,
-            pid: 0xBDA0,
-            pts: None,
-            dts: None,
-            data: p.data,
-            discontinuity: false,
-        };
+        let pes = pes_packet(0xBDA0, None, p.data);
         written.extend(parser.parse(&pes).into_iter().flat_map(|f| f.data));
     }
     assert_eq!(parser.lost_units(), 1);
