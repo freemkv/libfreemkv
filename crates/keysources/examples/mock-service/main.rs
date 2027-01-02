@@ -11,7 +11,7 @@ const USAGE: &str = "\
 A mock key service that follows PROTOCOL.md. It reports each request, says which rule one
 breaks, and gives the name, the size and the SHA-256 of each BD+ file it gets.
 
-cargo run --example mock-service -- [options]
+cargo run -p freemkv-keysources --example mock-service -- [options]
 
   --port N        listen on 127.0.0.1:N (default 8787; 0 takes a free port)
   --token TOKEN   accept only this token (default: every one)

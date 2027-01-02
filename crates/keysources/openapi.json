@@ -8,7 +8,7 @@
   },
   "externalDocs": {
     "description": "PROTOCOL.md",
-    "url": "https://github.com/freemkv/freemkv-keysources/blob/main/PROTOCOL.md"
+    "url": "https://github.com/freemkv/libfreemkv/blob/main/crates/keysources/PROTOCOL.md"
   },
   "servers": [
     { "url": "https://keys.example", "description": "A placeholder for the address the user enters" }

@@ -1,8 +1,7 @@
-//! Where the Unit Keys of an AACS disc come from: [`KeydbSource`] is a local `keydb.cfg`, and
-//! [`OnlineSource`] a key service. Both are a [`source::KeySource`]. An application chooses and
-//! orders its sources.
+#![doc = include_str!("../README.md")]
 
 mod candidates;
+mod certificates;
 mod error;
 mod halt;
 mod key_files;
@@ -12,6 +11,7 @@ mod keydb;
 /// from it (e.g. a per-disc Volume-ID index).
 pub mod keydb_format;
 mod keydb_index;
+#[cfg(feature = "online")]
 mod online;
 mod paths;
 pub mod source;
@@ -20,12 +20,14 @@ pub mod source;
 mod test_fixtures;
 
 pub use candidates::{Candidate, Candidates, Found, Kept, Missing, Origin};
+pub use certificates::Certificates;
 pub use error::Error;
 pub use key_files::{KeyFile, KeyFiles};
 pub use keydb::{KeydbSource, UpdateResult};
 pub use keydb_format::{DiscEntry, KeyDb};
 #[cfg(feature = "test-hooks")]
 pub use online::set_last_decode_reachability;
+#[cfg(feature = "online")]
 pub use online::{
     DecodeReachability, KeyserverAnswer, KeyserverUrlRejection, OnlineSource,
     check_keyserver_url_static, clean_pasted, is_blocked_ip, take_last_decode_reachability,

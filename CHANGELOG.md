@@ -2,7 +2,7 @@
 
 ## [1.9.0] — UNRELEASED
 
-**The crate `libfreemkv` is gone. This repository is ten crates now, and [freemkv-engine](https://github.com/freemkv/freemkv-engine) puts them together.** What was `libfreemkv::X` is `freemkv_engine::X`, with the same behaviour, error codes and texts. What is said below of `Disc`, `ResolveCtx`, `init_drive`, scans and rips is true of the engine. The crates have the version of the release, not 0.1.
+**The crate `libfreemkv` is gone. This repository is eleven crates now, and [freemkv-engine](https://github.com/freemkv/freemkv-engine) puts them together.** What was `libfreemkv::X` is `freemkv_engine::X`, with the same behaviour, error codes and texts. What is said below of `Disc`, `ResolveCtx`, `init_drive`, scans and rips is true of the engine. The crates have the version of the release, not 0.1.
 
 ### Added
 
@@ -27,6 +27,14 @@
 - `init_drive` sets up a drive, and `scsi::Error` and `scsi::Result` name what its commands return. Use these names in a transport of your own.
 - **Facts about an AACS disc, for a report:** `Disc::aacs_facts` gives the copy control flags of each CPS unit of a Blu-ray, the ID of the content certificate, the hash of the BD-J root certificate, and the size and version of the lists of revoked hosts and drives. `Disc::read_media_serial` asks the drive for the serial number of a pressed disc, which few discs have; it is redacted in debug output. A scan or a rip calls neither. What no published specification covers (most of it for UHD) is unknown, not guessed, except the ID of a UHD's certificate, which is read where players look for it.
 - **The C libraries are a download of their own.** Each release has `freemkv-disc-libraries-*` for Linux, macOS and Windows: the three shared libraries under the names that programs look for, with their headers, and a checksum beside each file.
+- **`keysources` finds the unit keys of a disc** in a local `keydb.cfg` or with a key service. It was the repository freemkv-keysources, whose [changelog](https://github.com/freemkv/freemkv-keysources/blob/main/CHANGELOG.md) has its history up to 1.8.15. Take the crate `freemkv-keysources` from this repository now; its names are the same. Without its feature `online`, which is on by default, it has no network code. New in it:
+  - For programs that log in to a drive themselves: `Certificates` gives the login of `aacs` the host certificates of several places, and asks a place only when those before it did not open the drive.
+  - **The online key service can supply the host certificate a stock drive needs to give its Volume ID.** `OnlineSource` asks for it with the token and nothing about the disc or drive. The answer is kept in memory only and shared by all drives until 00:00 UTC, so a running program makes one request a day, or two when the first got no answer. Without an answer the scan goes on after 15 seconds at most; a Stop ends the wait at once.
+  - **The BD+ files of a disc are sent to the key service the user entered, when that service asks for them.** They are the files `*.svm` of the disc's `BDSVM` folder, unchanged, and not those of `BDSVM/BACKUP`. They are sent in the background after the answer, also when the service has no key, and once per disc. From a drive they are read while the keys are looked up, which can take half a minute, and stay in memory until they are sent; from an image or a folder they are read while they are sent. Nothing waits for the upload, and a failure is a debug line in the log. Files that cannot be read whole are not sent. A service that is not asked for keys, as when the local `keydb.cfg` has them, gets nothing.
+  - The key service protocol is documented in PROTOCOL.md, so that anyone can run a service, with example requests and answers in `tests/protocol` and a mock service in `examples/mock-service`.
+  - **A disc that is not in your `keydb.cfg` can open all the same.** The processing and device keys in the file are now tried on every disc that the file does not list, as other players do. This needs the Volume ID, which the drive gives. For an image that freemkv made, the program asks for the disc when only the Volume ID is missing. The disc itself tells a right key from a wrong one, so a wrong key never comes out. When none fits, the key service is asked as before.
+  - **A `keydb.cfg` that works in VLC works here too.** An entry may go over several lines with a `\` at the end of each, have its tags in lower case, have no blanks around `|` and `=`, and have a key in several parts. The title keys of an HD DVD (`T`) are used. A comment may follow any field of a device key. A file with a title that is not UTF-8 is read, where it was refused as a whole; that letter shows as `�`. What was read before is read the same way. A file that you pick or download, or that an update brings, is taken when it can be read, also as a `.zip` or `.gz`, and is saved as it came.
+  - For programs that use this crate: `KeyFiles` reads `KEYDB.cfg` files, lists of processing keys and host certificate files as one. It gives every host certificate, and `Candidates`: the keys that can be those of a disc, one after the other in the order of libaacs, each worked out only when it is asked for.
 
 ### Changed
 
@@ -944,6 +952,15 @@
 - `aacs::variant::{derive_media_key_variant, media_key_variant_from_kp}` take the key correction data as a last argument (`&[0; 16]` is what they used), as the library holds none.
 - `MediaKeyVariantError` and `MkbClassError` have no `code()`: use `aacs::variant_error_code` and `aacs::mkb_class_error_code`. Their text is a sentence, not the code.
 - `HostCert` wipes its private keys when it is dropped. So its fields can no longer be moved out of it: clone them, or borrow.
+- `keysources`:
+  - **`OnlineSource` speaks version 1 of the key service protocol, and no other.** It tells the service which disc it has, sends what the service then asks for, and nothing else, and asks for the keys. The configured URL is the base address of the service. One that ends in `/decode`, as before, works on without a change; one with a `?` or `#` is refused.
+  - **A token that the key service does not accept is reported as that (E7029), also when the service answers 404.** A 404 to the request for the keys means that the service has no key for the disc. The test request after a 404 is gone.
+  - A key service may answer with Unit Keys only. A VUK in the local `keydb.cfg` still works.
+  - The title of the disc is no longer sent to the key service.
+  - HTTP 422 from a key service now means that the URL is wrong (E7041).
+  - Saving a keydb to a folder that does not answer fails after 4.5 minutes, also on a network folder, where it was 60 seconds without progress.
+  - The log of the key sources says in words why a request failed. The number (E7028 to E7041) is in the message that the program shows.
+  - **For programs that use this crate: it no longer needs libfreemkv, only its crate `aacs`.** `KeySource` and `ResolveCtx` are traits of this crate, in the module `source`, with an error of its own, `Error`. They were libfreemkv's. `KeydbSource::save` is `write`, and `OnlineSource::test_connection` is `check_service`.
 
 ### Removed
 
@@ -956,6 +973,8 @@
 - `labels::clpi_audit`, a check of clip information against the playlists that no program uses, and `labels::analyze` in normal builds: it needs the feature `test-util` now.
 - The setting for the number of decrypt threads: `set_decrypt_threads`, `decrypt_threads`, `decrypt::MAX_THREADS` and the environment variable `FREEMKV_THREADS`. Every disc is decrypted on one thread, as more threads cost CPU and did not make a rip faster, so the setting did nothing for a rip. The search for a device key uses all cores, at most eight, as it did without a setting. Remove the calls; the variable is ignored.
 - `labels::DiscMetadata`, with the field of `labels::analyze` that held it, and `diag::fps_str` (`FrameRate` has the same text, and `unknown`).
+- From `keysources`:
+  - What no program used: `MultiSource` (`KeyRing` of freemkv-engine asks a list of sources in order), `keydb_search_paths`, `check_keyserver_url` and `KeyserverUrlFault` (`KeyserverUrlRejection::is_temporary` tells the two apart), the method `KeydbSource::host_certs()` without an argument (the one of the `KeySource` trait stays), the accessors `find_vuk`, `get_vid`, `get_uk`, `get_uks`, `iter_disc_entries`, `host_certs` and `host_certs_ranked` of `KeyDb` (`find_disc` and its public fields have all of it), and the re-exports `MIN_SAMPLE_UNITS` and `DiscInputs`.
 
 ## [1.8.15] — 2026-12-30
 

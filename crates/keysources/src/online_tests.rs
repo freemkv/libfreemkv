@@ -1,12 +1,38 @@
 use super::disc::{Keys, ask_keys, read_keys};
 use super::*;
-use crate::test_fixtures::{Beats, log_of};
+use crate::test_fixtures::log_of;
 use std::io::Write as _;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::AtomicU64;
 
 #[path = "online/disc_tests.rs"]
 mod disc_exchange;
+
+/// Counts the progress it hears of.
+#[derive(Default)]
+struct Beats {
+    count: AtomicU64,
+    // Each call under way holds a clone.
+    busy: Arc<()>,
+}
+
+impl Beats {
+    fn get(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+    fn is_busy(&self) -> bool {
+        Arc::strong_count(&self.busy) > 1
+    }
+}
+
+impl Progress for Beats {
+    fn bump(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+    fn busy(&self) -> Box<dyn std::any::Any> {
+        Box::new(self.busy.clone())
+    }
+}
 
 // ── The address and the token as entered ───────────────────────────────
 

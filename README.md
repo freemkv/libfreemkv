@@ -10,7 +10,7 @@
 
 # libfreemkv
 
-Ten Rust crates to read optical discs: 4K UHD, Blu-ray, HD DVD and DVD. Each is of use on its own.
+Eleven Rust crates to read optical discs: 4K UHD, Blu-ray, HD DVD and DVD. Each is of use on its own.
 [freemkv-engine](https://github.com/freemkv/freemkv-engine) puts them together: it scans a disc, finds its keys, reads,
 decrypts and converts it. The programs of [freemkv](https://github.com/freemkv/freemkv) are built on that.
 
@@ -19,6 +19,7 @@ decrypts and converts it. The programs of [freemkv](https://github.com/freemkv/f
 | [`aacs`](crates/aacs) | Parse AACS files, log in to the drive, derive keys and decrypt Blu-ray, UHD and HD DVD content in memory |
 | [`css`](crates/css) | Log in to a DVD drive, find the title keys of a DVD and descramble it |
 | [`drive`](crates/drive) | List, open and identify optical drives, read their discs and eject them, on four systems |
+| [`keysources`](crates/keysources) | Find the unit keys of an AACS disc in a local `keydb.cfg` or with a key service |
 | [`menus`](crates/menus) | Find out what a disc plays first, from its own navigation |
 | [`mkv`](crates/mkv) | Write and read Matroska files |
 | [`mp4`](crates/mp4) | Write and read MP4 files |
@@ -52,7 +53,7 @@ Build the documentation of all with `cargo doc --workspace --exclude freemkv-com
 ## Keys
 
 DVDs (CSS) decrypt without any key file. Blu-ray, UHD and HD DVD (AACS) need the keys of the disc, which you supply, for
-example with [freemkv-keysources](https://github.com/freemkv/freemkv-keysources). No key material is in this repository.
+example in a file that [`keysources`](crates/keysources) reads. No key material is in this repository.
 
 ## Platform Support
 

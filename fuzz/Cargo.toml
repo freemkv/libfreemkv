@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 aacs = { package = "freemkv-aacs", path = "../crates/aacs" }
+freemkv-keysources = { path = "../crates/keysources", default-features = false }
 
 [[bin]]
 name = "parsers"

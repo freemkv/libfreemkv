@@ -2,9 +2,9 @@
 name = "freemkv-keysources"
 version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 license = "MIT"
-description = "Where the Unit Keys of an AACS disc come from: a local keydb.cfg, or a key service"
+description = "Find the unit keys of an AACS disc in a local keydb.cfg or with a key service"
 repository = "https://github.com/freemkv/libfreemkv"
 publish = false
 

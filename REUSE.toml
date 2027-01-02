@@ -37,6 +37,8 @@ path = [
     "LICENSE",
     "**/*.c",
     "**/*.mp2",
+    "**/*.bin",
+    "**/*.tar",
     "**/*.class",
     "**/PROVENANCE",
     "tests/*.txt",

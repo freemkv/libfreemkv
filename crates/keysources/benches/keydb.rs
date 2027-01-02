@@ -5,8 +5,8 @@
 //! lookup is an open + fstat, a binary search and one row read. The RSS lines (Linux only)
 //! show what each holds.
 //!
-//! Run with `cargo bench --bench keydb`. `KEYDB_BENCH_ROWS` overrides the disc
-//! row count (default 181 000, the size of the public UHD keydb). Plain
+//! Run with `cargo bench -p freemkv-keysources --bench keydb`. `KEYDB_BENCH_ROWS`
+//! overrides the disc row count (default 181 000, the size of the public UHD keydb). Plain
 //! `fn main` timing with `std::time::Instant`; no bench framework.
 
 use std::hint::black_box;

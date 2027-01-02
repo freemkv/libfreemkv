@@ -118,6 +118,11 @@ jobs:
         working-directory: libfreemkv
       - run: cargo +stable clippy --workspace --all-targets -- -D warnings
         working-directory: libfreemkv
+      # `keysources` without its network code, as the C libraries take it, and with a mock service.
+      - run: cargo +stable clippy -p freemkv-keysources --no-default-features --all-targets -- -D warnings
+        working-directory: libfreemkv
+      - run: cargo +stable clippy -p freemkv-keysources --features http-on-loopback --test mock_service -- -D warnings
+        working-directory: libfreemkv
 
   # The drive code of macOS and Windows: no job above compiles it.
   lint-macos:
@@ -175,6 +180,12 @@ jobs:
       # `--tests` skips doctests; the keys compile_fail doctests enforce spec LK19.
       - run: cargo test --workspace --doc
         working-directory: libfreemkv
+      # `keysources` without its network code, which the workspace has on.
+      - run: cargo test -p freemkv-keysources --no-default-features --tests
+        working-directory: libfreemkv
+      # The client of the key service and the mock service, over a real connection.
+      - run: cargo test -p freemkv-keysources --features http-on-loopback --test mock_service
+        working-directory: libfreemkv
 
   # The memory orderings in `scsi::fd_handoff` (and `halt`) compile to the same instructions
   # on x86_64, so the WRONG ones pass every run; loom enumerates the executions
@@ -231,7 +242,7 @@ jobs:
       - run: cargo deny --all-features check advisories bans licenses sources
         working-directory: libfreemkv
 
-  # Did this change break anything downstream? libfreemkv sits below all three
+  # Did this change break anything downstream? libfreemkv sits below both
   # dependents; a break here is worth strictly more than anywhere else. Runs
   # their suites (not just check) — a behavioural change keeps signatures but
   # fails a dependent's tests, which is the shape worth catching. This caught an
@@ -253,13 +264,9 @@ jobs:
       # Every dependent builds against THIS libfreemkv commit, each of its crates included.
       - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
         with:
-          checkout: freemkv-unlock freemkv-keysources freemkv-engine freemkv-i18n freemkv
-          self: freemkv-keysources
-          patch: &every-crate libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
-      - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
-        with:
+          checkout: freemkv-unlock freemkv-engine freemkv-i18n freemkv
           self: freemkv-engine
-          patch: *every-crate
+          patch: &every-crate libfreemkv freemkv-engine freemkv-i18n freemkv-unlock
       - uses: freemkv/.github/.github/actions/checkout-siblings@dadfa6fdc1a3744e7d28d7ae90f0fc3e639cf7cb # v1 + the crates of a workspace
         with:
           self: freemkv
@@ -298,11 +305,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
-            freemkv-keysources
             freemkv-engine
             freemkv
-      - run: cargo test --tests
-        working-directory: freemkv-keysources
       - run: cargo test --tests
         working-directory: freemkv-engine
       - run: cargo test --tests

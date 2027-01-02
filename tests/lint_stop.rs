@@ -385,6 +385,11 @@ fn no_thread_sleep_on_op_paths() {
             "pause",
             "the default for a caller that cannot cancel; the engine brings its own",
         ),
+        (
+            "crates/keysources/src/online.rs",
+            "poll",
+            "20 ms slices, each of which looks at the caller's stop flag",
+        ),
     ];
     let srcs = production();
     let mut hits = Vec::new();
@@ -482,6 +487,11 @@ fn no_raw_halt_loads_in_production() {
             "crates/drive/src/scsi/macos.rs",
             "cancel_byte",
             "from_arc bridge: the token as the macOS shim's cancel byte",
+        ),
+        (
+            "crates/keysources/src/halt.rs",
+            "is_set",
+            "the crate takes the bare flag, so that it needs no `drive`",
         ),
     ];
     const ATOMIC_OPS: &[&str] = &[

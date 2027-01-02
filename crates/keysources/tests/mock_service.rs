@@ -1,6 +1,6 @@
 //! The client against the mock key service, which checks each request and the BD+ files.
 //!
-//! `cargo test --test mock_service --features http-on-loopback`
+//! `cargo test -p freemkv-keysources --test mock_service --features http-on-loopback`
 
 #[path = "../examples/mock-service/service.rs"]
 mod service;
