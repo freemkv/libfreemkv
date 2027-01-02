@@ -1,6 +1,6 @@
 //! The AACS value types: the keys from the `aacs` crate, and the host certificate of a drive login.
 
-pub use ::aacs::types::{DeviceKey, MediaKey, ProcessingKey, UnitKey, Vid, Vuk};
+pub use ::aacs::types::{DeviceKey, MediaKey, MediaSerial, ProcessingKey, UnitKey, Vid, Vuk};
 
 /// Host certificate + private key for AACS SCSI authentication.
 #[derive(Clone)]

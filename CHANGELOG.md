@@ -14,6 +14,7 @@
 - **A key source can ask for the BD+ files of a disc.** `ResolveCtx::bdplus_files` gives every `*.svm` file of `BDSVM`, unchanged, and not those of `BDSVM/BACKUP`. They are read only when a source calls it: from a drive at once, from an image or a folder one by one while they are used (`SectorSource::reopen`). A file that cannot be read whole is an error, never a part of it. An `OnlineSource` of freemkv-keysources sends them to the key service the user entered, when that service asks for them.
 - `aacs::variant_error_code` and `aacs::mkb_class_error_code` give the error codes (E7100–E7109) of a failed media key derivation.
 - `init_drive` sets up a drive, and `scsi::Error` and `scsi::Result` name what its commands return. Use these names in a transport of your own.
+- **Facts about an AACS disc, for a report:** `Disc::aacs_facts` gives the copy control flags of each CPS unit of a Blu-ray, the ID of the content certificate, the hash of the BD-J root certificate, and the size and version of the lists of revoked hosts and drives. `Disc::read_media_serial` asks the drive for the serial number of a pressed disc, which few discs have; it is redacted in debug output. A scan or a rip calls neither. What no published specification covers (most of it for UHD) is unknown, not guessed.
 
 ### Changed
 

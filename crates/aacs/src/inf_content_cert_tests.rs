@@ -23,3 +23,45 @@ fn a_blank_certificate_does_not_parse() {
     assert_eq!(cert.version, AacsVersion::V10);
     assert!(!cert.bus_encryption);
 }
+
+const HASH: [u8; 20] = [0xB7; 20];
+
+/// A certificate of type 0x00 with `units` usage-file hashes, as `[BD]` Table 2-1 lays it out.
+fn bd_cert(units: u16) -> Vec<u8> {
+    let mut c = vec![0u8; 68 + 20 * usize::from(units) + 40];
+    c[14..20].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+    c[24..26].copy_from_slice(&(42 + 20 * units).to_be_bytes());
+    c[46..66].copy_from_slice(&HASH);
+    c[66..68].copy_from_slice(&units.to_be_bytes());
+    c
+}
+
+#[test]
+fn a_certificate_gives_its_id_and_the_bdj_root_hash() {
+    let cert = parse_content_cert(&bd_cert(2)).unwrap();
+    assert_eq!(cert.id, Some([1, 2, 3, 4, 5, 6]));
+    assert_eq!(cert.bdj_root_hash, Some(HASH));
+    // All zero: the disc has no BD-J root certificate.
+    let mut none = bd_cert(2);
+    none[46..66].fill(0);
+    assert_eq!(parse_content_cert(&none).unwrap().bdj_root_hash, None);
+}
+
+/// Cut short, or with a section of another layout: no hash, but still a certificate.
+#[test]
+fn a_hash_is_read_only_from_a_section_of_the_known_layout() {
+    let whole = bd_cert(1);
+    for len in 20..whole.len() {
+        let cert = parse_content_cert(&whole[..len]).unwrap();
+        assert_eq!(cert.id, Some([1, 2, 3, 4, 5, 6]));
+        assert_eq!(cert.bdj_root_hash.is_some(), len >= 68, "{len}");
+    }
+    let mut other = bd_cert(1);
+    other[25] += 1;
+    assert_eq!(parse_content_cert(&other).unwrap().bdj_root_hash, None);
+    // No published layout of an AACS 2 certificate: unknown, not guessed.
+    let mut uhd = bd_cert(1);
+    uhd[0] = 0x10;
+    let cert = parse_content_cert(&uhd).unwrap();
+    assert_eq!((cert.id, cert.bdj_root_hash), (None, None));
+}

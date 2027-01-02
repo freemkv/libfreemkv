@@ -245,14 +245,13 @@ impl TrueHdParser {
     }
 
     // Emit or drop every unit at the buffer front. `eos`: no more data is coming for it.
-    fn take_units(&mut self, eos: bool) -> Vec<Frame> {
-        let mut frames = Vec::new();
-
+    fn take_units(&mut self, eos: bool, frames: &mut Vec<Frame>) {
+        let most = frames.len() + MAX_UNITS_PER_CALL;
         loop {
             if self.acc.len() < 4 {
                 break;
             }
-            if frames.len() >= MAX_UNITS_PER_CALL {
+            if frames.len() >= most {
                 let bytes = self.acc.len();
                 tracing::warn!(target: "mux", bytes, "truehd: too many access units in one packet; the rest of it is discarded");
                 self.acc.clear();
@@ -501,8 +500,6 @@ impl TrueHdParser {
         if self.acc.len() > MAX_TRUEHD_BUF {
             self.acc.clear();
         }
-
-        frames
     }
 }
 
@@ -645,12 +642,15 @@ fn mlp_parity_ok(au: &[u8], header_size: usize, substr_header_size: usize) -> bo
 
 impl CodecParser for TrueHdParser {
     fn parse(&mut self, pes: &PesPacket) -> Vec<Frame> {
+        super::parse_cloned(self, pes)
+    }
+
+    fn parse_into(&mut self, pes: PesPacket, frames: &mut Vec<Frame>) {
         // B1: a concealed/lost gap means the buffered TrueHD AU is TRUNCATED.
         // Splicing post-gap bytes onto it corrupts framing; drop the partial so
         // PTS re-seeds from the post-gap PES. Handled before the empty-data guard (defensive).
-        let mut frames = Vec::new();
         if pes.discontinuity {
-            frames = self.take_units(true);
+            self.take_units(true, frames);
             self.acc.clear();
             self.misframed = false;
             self.zero_run = 0;
@@ -663,7 +663,7 @@ impl CodecParser for TrueHdParser {
             }
         }
         if pes.data.is_empty() {
-            return frames;
+            return;
         }
 
         // Capture the PTS base only at an AU boundary (buf empty): a PES that
@@ -701,18 +701,18 @@ impl CodecParser for TrueHdParser {
             self.resync_from = self.next_pts_ns;
         }
 
-        let evicted = self.acc.push(pes);
+        let evicted = self.acc.push(&pes);
         if evicted > 0 {
             tracing::warn!(target: "mux", bytes = evicted, "truehd: the buffer limit was reached; the oldest bytes were discarded");
             self.cut_run(evicted, DropReason::BufferLimit);
         }
 
-        frames.extend(self.take_units(false));
-        frames
+        self.take_units(false, frames);
     }
 
     fn flush(&mut self) -> Vec<Frame> {
-        let frames = self.take_units(true);
+        let mut frames = Vec::new();
+        self.take_units(true, &mut frames);
         // A unit that never completed: cut short, or with a false length over others.
         if self.acc.len() >= 4 && !self.acc.as_slice().starts_with(&AC3_SYNC) {
             self.tally.record_edge_drop(

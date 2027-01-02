@@ -271,6 +271,14 @@ pub(crate) fn run_cert_route(
     aacs_unlocker().unlock_from(&mut ScsiAdapter::new(drive), supply)
 }
 
+/// The Pre-recorded Media Serial Number, in a login of its own with certificates from `supply`.
+pub(crate) fn read_media_serial(
+    drive: &mut crate::drive::Drive,
+    supply: &mut dyn fu::HostCertSupply,
+) -> std::result::Result<Option<[u8; 16]>, fu::CertRouteFailure> {
+    aacs_unlocker().read_media_serial(&mut ScsiAdapter::new(drive), supply)
+}
+
 // The DISC-keyed unlockers in dispatch order, each with the bus route it provides. The AACS
 // one holds no certificates here: [`run_cert_route`] gives it a supply to ask.
 fn disc_unlockers() -> Vec<(Box<dyn fu::Unlocker>, BusRoute)> {

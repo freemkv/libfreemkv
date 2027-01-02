@@ -402,3 +402,38 @@ fn a_damaged_host_revocation_list_names_nobody_past_the_damage() {
         "a count beyond the record"
     );
 }
+
+/// A list's version is the MKB's (`[C]` §3.2.5.1.2); its entries are those of all its blocks.
+#[test]
+fn a_revocation_list_gives_its_entries_and_version() {
+    let mut mkb = type_and_version(MKB_TYPE_4_PRERECORDED, 68);
+    assert_eq!(host_revocation_list(&mkb), None, "no list");
+    let hosts = revocation_list(&[&[(0, host(5)), (3, host(9))], &[(0, host(20))]]);
+    let mut drives = revocation_list(&[&[]]);
+    drives[0] = REC_DRIVE_REVOCATION_LIST;
+    mkb.extend(drives);
+    mkb.extend(&hosts);
+    let list = |entries| {
+        let version = 68;
+        Some(RevocationList { version, entries })
+    };
+    assert_eq!(host_revocation_list(&mkb), list(3));
+    assert_eq!(drive_revocation_list(&mkb), list(0), "a list of none");
+    assert_eq!(host_revocation_list(&hosts), None, "no version");
+}
+
+/// A count is given only when the blocks hold what the record's total claims.
+#[test]
+fn a_damaged_revocation_list_has_no_count() {
+    let whole = revocation_list(&[&[(0, host(5))], &[(0, host(9))]]);
+    for len in 0..whole.len() - 4 {
+        let mut mkb = type_and_version(MKB_TYPE_4_PRERECORDED, 68);
+        mkb.extend(rec(REC_HOST_REVOCATION_LIST, &whole[4..4 + len]));
+        // The signature of the last block is not needed for the count.
+        assert_eq!(host_revocation_list(&mkb).is_some(), len >= 68, "{len}");
+    }
+    let mut mkb = type_and_version(MKB_TYPE_4_PRERECORDED, 68);
+    mkb.extend(rec(REC_HOST_REVOCATION_LIST, &[0xFF; 60]));
+    assert_eq!(host_revocation_list(&mkb), None);
+    assert_eq!(host_revocation_list(&[0; 64]), None);
+}

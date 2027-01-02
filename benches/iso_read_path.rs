@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{bench_mib, encrypted_unit, measure, report};
+use common::{bench_mib, encrypted_unit, measure, repeat, report, setup, wanted};
 use libfreemkv::sector::{FileSectorSource, SectorSource};
 use libfreemkv::test_util::keyed_reader;
 use std::io::Write;
@@ -19,6 +19,15 @@ const SECTOR: usize = 2048;
 const LEAD: u32 = 300;
 
 fn main() {
+    let cases = [0, 1].into_iter().flat_map(|threads| {
+        [510u16, 1536, 3072, 8190].map(|batch| (name(batch, threads), batch, threads))
+    });
+    let cases: Vec<_> = cases
+        .filter(|c| wanted(&format!("iso_read/{}", c.0)))
+        .collect();
+    if cases.is_empty() {
+        return;
+    }
     let mib = bench_mib(1024);
     let dir = match std::env::var_os("FREEMKV_BENCH_DIR") {
         Some(d) => tempfile::tempdir_in(d),
@@ -27,15 +36,24 @@ fn main() {
     .expect("bench dir");
     let path = dir.path().join("bench.iso");
     let units = (mib * 1024 * 1024 / 6144) as u32;
-    write_image(&path, units);
+    setup(|| write_image(&path, units));
     let file_sectors = units * 3;
     println!("iso read path bench: {mib} MiB image at {}", path.display());
-    for threads in [0, 1] {
-        for batch in [510u16, 1536, 3072, 8190] {
-            run(&path, file_sectors, batch, threads);
+    for (name, batch, threads) in cases {
+        for _ in 0..repeat() {
+            run(&name, &path, file_sectors, batch, threads);
         }
     }
     libfreemkv::set_decrypt_threads(0);
+}
+
+fn name(batch: u16, threads: usize) -> String {
+    libfreemkv::set_decrypt_threads(threads);
+    let threads = match threads {
+        0 => format!("default({})", libfreemkv::decrypt_threads()),
+        n => n.to_string(),
+    };
+    format!("iso read batch {batch} threads {threads}")
 }
 
 fn write_image(path: &std::path::Path, units: u32) {
@@ -50,7 +68,7 @@ fn write_image(path: &std::path::Path, units: u32) {
     w.flush().expect("flush image");
 }
 
-fn run(path: &std::path::Path, file_sectors: u32, batch: u16, threads: usize) {
+fn run(name: &str, path: &std::path::Path, file_sectors: u32, batch: u16, threads: usize) {
     libfreemkv::set_decrypt_threads(threads);
     let file = FileSectorSource::open(path).expect("open image");
     let mut reader = keyed_reader(file, KEY, &[(LEAD, LEAD + file_sectors)]);
@@ -75,14 +93,5 @@ fn run(path: &std::path::Path, file_sectors: u32, batch: u16, threads: usize) {
         u64::from(file_sectors) * SECTOR as u64,
         "whole file read"
     );
-    let threads = match threads {
-        0 => format!("default({})", libfreemkv::decrypt_threads()),
-        n => n.to_string(),
-    };
-    report(
-        &format!("iso read batch {batch} threads {threads}"),
-        bytes,
-        wall,
-        cpu,
-    );
+    report(name, bytes, wall, cpu);
 }

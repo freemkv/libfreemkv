@@ -20,6 +20,29 @@ fn udf_name_parse_never_panics() {
 }
 
 #[test]
+fn aacs_file_parsers_never_panic() {
+    use crate::aacs::{cci, inf, mkb};
+    // One block of Basic CCI, so the sweep reaches its data.
+    let mut usage = vec![0u8; 16];
+    usage[1] = 1;
+    usage.extend([1, 1, 1, 0, 0, 0x84]);
+    sweep("aacs_usage", &usage, |b| {
+        let _ = cci::parse_cps_unit_usage(b, mkb::AacsVersion::V10);
+    });
+    sweep("aacs_cert", &[0x00, 0x80], |b| {
+        let _ = inf::parse_content_cert(b);
+    });
+    // Version record, then a Host Revocation List of 48 bytes.
+    let mut lists = vec![0x10, 0, 0, 12, 0, 4, 0x10, 3, 0, 0, 0, 68];
+    lists.extend([0x21, 0, 0, 48, 0, 0, 0, 1, 0, 0, 0, 1]);
+    sweep("aacs_revocation", &lists, |b| {
+        let _ = mkb::host_revocation_list(b);
+        let _ = mkb::drive_revocation_list(b);
+        let _ = mkb::host_is_revoked(b, &[0, 0, 0, 0, 0, 5]);
+    });
+}
+
+#[test]
 fn ps_demuxer_feed_never_panics() {
     // Stateful, unlike the others: the demuxer carries a buffer across feeds.
     // Each case is fed to a FRESH demuxer, then a shared one — the shared pass
