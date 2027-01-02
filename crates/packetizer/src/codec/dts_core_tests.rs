@@ -1,5 +1,4 @@
 use super::*;
-use crate::test_util::dts::dts_au;
 
 #[test]
 fn dts_high_amode_channel_counts_are_declared() {
